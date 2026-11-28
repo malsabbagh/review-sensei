@@ -125,13 +125,21 @@ function normalizeJsonValue(value: unknown): unknown {
 }
 
 /**
- * Deterministic compact canonical JSON matching Python's `canonical_json_dumps`
- * and escaping `<` and `>` as `\u003c` and `\u003e` for HTML comment safety.
+ * Deterministic compact canonical JSON matching Python's `canonical_json_dumps`.
+ * HTML-comment angle-bracket escaping must only be applied when embedding JSON
+ * in HTML comment markers via `escapeHtmlCommentJson`, never before hashing.
  */
 export function canonicalJsonString(value: unknown): string {
-  return JSON.stringify(normalizeJsonValue(value))
-    .replaceAll("<", "\\u003c")
-    .replaceAll(">", "\\u003e");
+  return JSON.stringify(normalizeJsonValue(value));
+}
+
+/**
+ * Escapes `<` and `>` as `\u003c` and `\u003e` when embedding canonical JSON
+ * inside an HTML comment marker (`<!-- ... -->`), matching Python's
+ * `format_v6_record_marker`.
+ */
+export function escapeHtmlCommentJson(json: string): string {
+  return json.replaceAll("<", "\\u003c").replaceAll(">", "\\u003e");
 }
 
 export async function sha256Hex(value: string | Uint8Array): Promise<string> {

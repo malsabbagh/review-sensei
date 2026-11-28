@@ -25,6 +25,7 @@ import {
   V6_ESCROW_IV_BYTES,
   V6EscrowCrypto,
   canonicalJsonString,
+  escapeHtmlCommentJson,
   redactSensitiveText,
   sha256Hex,
 } from "../src/v6-escrow-crypto";
@@ -37,6 +38,7 @@ import {
   V6PrCoordinatorEngine,
   buildCanonicalSlotKey,
   canonicalSlotHost,
+  parseAndVerifyPrLedgerMarker,
   serializeV6RouteResponseBody,
   type V6AuditEvent,
   type V6Clock,
@@ -374,9 +376,10 @@ async function buildLedgerComment(
 ): Promise<LiveIssueComment> {
   const canonical = canonicalJsonString(payload);
   const sha = await sha256Hex(canonical);
+  const encoded = escapeHtmlCommentJson(canonical);
   return {
     id: 9001,
-    body: `<!-- reviewsensei:v6:record sha256=${sha} payload=${canonical} -->`,
+    body: `<!-- reviewsensei:v6:record sha256=${sha} payload=${encoded} -->`,
     login,
     userType,
     association: "NONE",
@@ -3923,7 +3926,9 @@ describe("v6 acquire response redaction", () => {
     });
     const author = { login: "reviewsensei[bot]", userType: "Bot", association: "NONE", performedViaAppId: 12345 };
     provider.comments.set(5001, {
-      ...author, id: 5001, body: `<!-- reviewsensei:v6:record sha256=${await sha256Hex(intent)} payload=${intent} -->`,
+      ...author,
+      id: 5001,
+      body: `<!-- reviewsensei:v6:record sha256=${await sha256Hex(intent)} payload=${escapeHtmlCommentJson(intent)} -->`,
     });
     const effect = {
       ...author, id: 5002, performedViaAppId: evidence === "other-app" ? 321 : 12345,
@@ -3983,7 +3988,7 @@ describe("v6 acquire response redaction", () => {
       target_location: `/repos/${PILOT_REPO}/issues/42/comments`,
     };
     const canonicalIntent = canonicalJsonString(intentPayload);
-    const intentBody = `<!-- reviewsensei:v6:record sha256=${await sha256Hex(canonicalIntent)} payload=${canonicalIntent} -->`;
+    const intentBody = `<!-- reviewsensei:v6:record sha256=${await sha256Hex(canonicalIntent)} payload=${escapeHtmlCommentJson(canonicalIntent)} -->`;
     provider.comments.set(5001, {
       id: 5001,
       body: intentBody,
@@ -4127,7 +4132,7 @@ describe("v6 resumable Gate 2 reconciliation", () => {
       target_location: `/repos/${PILOT_REPO}/issues/42/comments`,
     };
     const canonicalIntent = canonicalJsonString(intentPayload);
-    const intentBody = `<!-- reviewsensei:v6:record sha256=${await sha256Hex(canonicalIntent)} payload=${canonicalIntent} -->`;
+    const intentBody = `<!-- reviewsensei:v6:record sha256=${await sha256Hex(canonicalIntent)} payload=${escapeHtmlCommentJson(canonicalIntent)} -->`;
     const receiptPayload = {
       schema: "reviewsensei:v6:receipt:v1",
       record_id: `receipt:${operationId}:1`,
@@ -4138,7 +4143,7 @@ describe("v6 resumable Gate 2 reconciliation", () => {
       completed_at: "2026-11-27T00:00:05Z",
     };
     const canonicalReceipt = canonicalJsonString(receiptPayload);
-    const receiptBody = `<!-- reviewsensei:v6:record sha256=${await sha256Hex(canonicalReceipt)} payload=${canonicalReceipt} -->`;
+    const receiptBody = `<!-- reviewsensei:v6:record sha256=${await sha256Hex(canonicalReceipt)} payload=${escapeHtmlCommentJson(canonicalReceipt)} -->`;
     return { intentBody, receiptBody };
   }
 
@@ -5227,5 +5232,105 @@ describe("v6 resumable Gate 2 reconciliation", () => {
       false,
     );
     expect(sql.cursorRows.has(slotKeyDo)).toBe(false);
+  });
+
+  it("matches Python canonical_sha256 without pre-escaping < or > while accepting \\u003c/\\u003e in HTML markers", async () => {
+    const sample = { text: "a < b && c > d -> <!-- x -->" };
+    const canonical = canonicalJsonString(sample);
+    expect(canonical).toBe('{"text":"a < b && c > d -> <!-- x -->"}');
+    // Pre-computed with Python's canonical_sha256({"text": "a < b && c > d -> <!-- x -->"})
+    expect(await sha256Hex(canonical)).toBe(
+      "764d520fa36b9d4c3918419b411c5ec928d6a7a42fb71789b8b2aa7d5192d3eb",
+    );
+
+    const ledgerPayload = {
+      schema: "reviewsensei:v6:batch-output:v1",
+      record_id: "batch-output:op:0:1",
+      summary: "x < y && y > z",
+    };
+    const canonicalLedger = canonicalJsonString(ledgerPayload);
+    const ledgerSha = await sha256Hex(canonicalLedger);
+    const escapedLedger = escapeHtmlCommentJson(canonicalLedger);
+    expect(escapedLedger).toBe(
+      '{"record_id":"batch-output:op:0:1","schema":"reviewsensei:v6:batch-output:v1","summary":"x \\u003c y && y \\u003e z"}',
+    );
+    const validMarker = `<!-- reviewsensei:v6:record sha256=${ledgerSha} payload=${escapedLedger} -->`;
+    const parsed = await parseAndVerifyPrLedgerMarker(validMarker);
+    expect(parsed).toEqual({ sha256: ledgerSha, payload: ledgerPayload });
+
+    const invalidUnescapedOpen = `<!-- reviewsensei:v6:record sha256=${ledgerSha} payload={"summary":"<!-- x"} -->`;
+    const invalidUnescapedClose = `<!-- reviewsensei:v6:record sha256=${ledgerSha} payload={"summary":"x -->"} -->`;
+    expect(await parseAndVerifyPrLedgerMarker(invalidUnescapedOpen)).toBeNull();
+    expect(await parseAndVerifyPrLedgerMarker(invalidUnescapedClose)).toBeNull();
+
+    // Mention-reply target_digest verification hashes raw unescaped canonicalJsonString({ body }),
+    // which includes <!-- reviewsensei:v6:effect ... --> and literal angle brackets.
+    const { env, engine, provider, store, slotKey42 } = createHarness();
+    const op = "v6:987654321:42:issue_reply:24";
+    const acq = await engine.handleAcquire(env, {
+      oidc_token: "oidc-run-1",
+      pull_request: 42,
+      head_sha: HEAD_SHA_1,
+      capabilities: ["issue_reply"],
+      operation_id: op,
+    });
+    expect(acq.status).toBe(200);
+    await engine.handleRelease(env, {
+      oidc_token: "oidc-run-1",
+      slot_key: slotKey42,
+      generation: 1,
+      lease_epoch: 1,
+      reservation_id: acq.body.reservation_id,
+    });
+    const payloadSha = "b".repeat(64);
+    const replyBody = `Note: x < y && y > z\n\n<!-- reviewsensei:v6:effect op=${op} sha256=${payloadSha} -->`;
+    const intentCanonical = canonicalJsonString({
+      schema: "reviewsensei:v6:intent:v1",
+      record_id: `intent:${op}:1`,
+      operation_id: op,
+      writer_epoch: 1,
+      generation: 1,
+      pr_head_sha: HEAD_SHA_1,
+      effect_kind: "issue_reply",
+      payload_sha256: payloadSha,
+      target_digest: await sha256Hex(canonicalJsonString({ body: replyBody })),
+      target_location: `/repos/${PILOT_REPO}/issues/42/comments`,
+    });
+    const author = {
+      login: "reviewsensei[bot]",
+      userType: "Bot",
+      association: "NONE",
+      performedViaAppId: 12345,
+    };
+    provider.comments.set(5001, {
+      ...author,
+      id: 5001,
+      body: `<!-- reviewsensei:v6:record sha256=${await sha256Hex(intentCanonical)} payload=${escapeHtmlCommentJson(intentCanonical)} -->`,
+    });
+    provider.comments.set(5002, {
+      ...author,
+      id: 5002,
+      body: replyBody,
+    });
+    const result = await engine.handleCompleteReconcile(env, {
+      oidc_token: "oidc-run-1",
+      slot_key: slotKey42,
+      generation: 1,
+      reconciliation_outcome: "adopted_missing_receipt",
+      reconciliation_evidence: {
+        old_generation: 1,
+        intent_resolutions: [
+          {
+            operation_id: op,
+            intent_comment_id: 5001,
+            resolution: "adopted_effect",
+            native_effect_kind: "issue_comment",
+            native_effect_id: 5002,
+          },
+        ],
+      },
+    });
+    expect(result.status).toBe(200);
+    expect((await store.getSlot(slotKey42))?.state).toBe("IDLE");
   });
 });

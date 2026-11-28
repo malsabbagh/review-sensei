@@ -628,12 +628,12 @@ function stateConflictDiagnostic(state: CoordinatorState, slot: SlotRecord): V6D
   }
 }
 
-interface ParsedPrLedgerRecord {
+export interface ParsedPrLedgerRecord {
   sha256: string;
   payload: Record<string, unknown>;
 }
 
-async function parseAndVerifyPrLedgerMarker(
+export async function parseAndVerifyPrLedgerMarker(
   body: string,
 ): Promise<ParsedPrLedgerRecord | null> {
   if (typeof body !== "string") {
