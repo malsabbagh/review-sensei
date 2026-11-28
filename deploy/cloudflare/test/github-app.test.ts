@@ -1530,4 +1530,90 @@ describe("v6 onboarding for post-cutover installation events", () => {
       }
     }
   });
+
+  it("defaults fresh installs and managed v5 reinstalls to official v6 when V6_WORKFLOW_TAG='v6'", async () => {
+    const gaEnv: WorkerEnv = {
+      ...env(),
+      V6_WORKFLOW_TAG: "v6",
+    };
+    const expectedV6Caller = readFileSync(
+      new URL("../fixtures/v6-new-install-caller.yml", import.meta.url),
+      "utf8",
+    );
+
+    // 1. Fresh install on any repository proposes official v6 caller (no receipt headers), uninstall workflow, and .reviewsensei.yml.
+    const freshGithub = new FakeGitHub();
+    const freshService = new GitHubSetupService(gaEnv, freshGithub as unknown as GitHubApi);
+    const freshResults = await freshService.process(delivery());
+    expect(freshResults).toEqual([
+      {
+        repository: "acme/widgets",
+        status: "created",
+        pull_request_number: 42,
+      },
+    ]);
+    const freshTree = freshGithub.requests.find((r) => r.method === "POST" && r.path.endsWith("/git/trees"));
+    const freshTreeEntries = (freshTree?.body?.tree as Array<{ path: string; content: string }>) ?? [];
+    expect(freshTreeEntries.map((e) => e.path)).toEqual([
+      ".github/workflows/review-sensei-review.yml",
+      ".github/workflows/review-sensei-uninstall.yml",
+      CONFIG_PATH,
+    ]);
+    expect(freshTreeEntries[0]?.content).toBe(expectedV6Caller);
+    expect(freshTreeEntries[0]?.content).not.toContain("enrollment receipt");
+
+    // 2. Reinstall on an existing managed v5 repo with customized .reviewsensei.yml replaces only the workflow caller.
+    const customConfig = "version: 1\ngithub:\n  reviews: advisory\n";
+    const v5Caller = buildSetupFiles("v5")[0].content;
+    const v5Uninstall = buildSetupFiles("v5")[1].content;
+    const upgradeGithub = new FakeGitHub();
+    upgradeGithub.files = {
+      [".github/workflows/review-sensei-review.yml"]: v5Caller,
+      [".github/workflows/review-sensei-uninstall.yml"]: v5Uninstall,
+      [CONFIG_PATH]: customConfig,
+    };
+    const upgradeService = new GitHubSetupService(gaEnv, upgradeGithub as unknown as GitHubApi);
+    const upgradeResults = await upgradeService.process(delivery());
+    expect(upgradeResults).toEqual([
+      {
+        repository: "acme/widgets",
+        status: "created",
+        pull_request_number: 42,
+      },
+    ]);
+    const upgradeTree = upgradeGithub.requests.find((r) => r.method === "POST" && r.path.endsWith("/git/trees"));
+    const upgradeEntries = (upgradeTree?.body?.tree as Array<{ path: string; content: string }>) ?? [];
+    expect(upgradeEntries).toEqual([
+      {
+        path: ".github/workflows/review-sensei-review.yml",
+        mode: "100644",
+        type: "blob",
+        content: expectedV6Caller,
+      },
+    ]);
+
+    // 3. Reinstall on a repo already using the current v6 caller returns skipped_current.
+    const currentGithub = new FakeGitHub();
+    currentGithub.files = {
+      [".github/workflows/review-sensei-review.yml"]: expectedV6Caller,
+      [".github/workflows/review-sensei-uninstall.yml"]: v5Uninstall,
+      [CONFIG_PATH]: customConfig,
+    };
+    const currentService = new GitHubSetupService(gaEnv, currentGithub as unknown as GitHubApi);
+    expect(await currentService.process(delivery())).toEqual([
+      { repository: "acme/widgets", status: "skipped_current" },
+    ]);
+
+    // 4. Reinstall on a repo with a custom unrecognized workflow returns skipped_unknown_setup.
+    const customWfGithub = new FakeGitHub();
+    customWfGithub.files = {
+      [".github/workflows/review-sensei-review.yml"]: "name: custom-user-workflow\non: push\n",
+      [".github/workflows/review-sensei-uninstall.yml"]: null,
+      [CONFIG_PATH]: customConfig,
+    };
+    const customWfService = new GitHubSetupService(gaEnv, customWfGithub as unknown as GitHubApi);
+    expect(await customWfService.process(delivery())).toEqual([
+      { repository: "acme/widgets", status: "skipped_unknown_setup" },
+    ]);
+  });
 });

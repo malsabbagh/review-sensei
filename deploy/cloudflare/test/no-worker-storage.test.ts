@@ -60,9 +60,10 @@ describe("worker storage and v6 coordinator boundary", () => {
     for (const token of FORBIDDEN_BINDINGS) {
       expect(text).not.toContain(token);
     }
-    expect(parsed.vars.PUBLIC_WORKFLOW_TAG).toBe("v5");
-    expect(parsed.vars.V6_REPOSITORIES).toBe("malsabbagh/review-sensei");
-    expect(parsed.vars.V6_WORKFLOW_TAG).toBe("v6");
+    expect(parsed.vars).toEqual({
+      PUBLIC_WORKFLOW_TAG: "v5",
+      V6_WORKFLOW_TAG: "v6",
+    });
     expect(parsed.durable_objects?.bindings).toEqual([
       { name: "V6_PR_COORDINATOR", class_name: "V6PrCoordinator" },
     ]);

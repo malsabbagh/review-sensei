@@ -1,10 +1,12 @@
 import {
   V6_ONBOARDING_PAUSED_CODE,
   V6_ONBOARDING_TAG,
+  configuredV6WorkflowTag,
   generateOnboardingReceipt,
   onboardingRuntimeMatches,
   readV6Onboarding,
   setupSelectionStatus,
+  v6EnabledRepositories,
   type V6Onboarding,
 } from "./v6-onboarding";
 import type { WorkerEnv } from "./env";
@@ -26,6 +28,7 @@ import {
   SETUP_WORKFLOW_PATH,
   importLegacySetupConfiguration,
   setupPullRequestBody,
+  setupV6PullRequestBody,
   type LegacySetupImport,
   buildCurrentV3SetupFiles,
   buildHistoricalV3SetupFiles,
@@ -49,6 +52,7 @@ import {
   buildPinnedV4SetupFiles,
   buildSetupFiles,
   buildV6NewInstallSetupFiles,
+  buildV6SetupFiles,
   previousMinimalV5Config,
   validatePublicWorkflowSha,
   validatePublicWorkflowTag,
@@ -410,6 +414,18 @@ async function isManagedLegacyConfiguration(content: string): Promise<boolean> {
   );
 }
 
+async function isRecognizedManagedSetupFile(
+  path: string,
+  content: string,
+): Promise<boolean> {
+  return (
+    looksLikeManagedV5Setup(path, content) ||
+    looksLikeManagedV4Setup(path, content) ||
+    looksLikeManagedV3Setup(path, content) ||
+    (await looksLikeLegacySetup(path, content))
+  );
+}
+
 async function classifySetupFiles(
   files: Record<string, string | null>,
   publicWorkflowTag: string,
@@ -734,11 +750,19 @@ export class GitHubSetupService {
     const publicWorkflowTag = validatePublicWorkflowTag(
       this.env.PUBLIC_WORKFLOW_TAG ?? "",
     );
+    const configuredV6Tag = configuredV6WorkflowTag(this.env);
+    const defaultV6Tag =
+      onboarding === null && v6EnabledRepositories(this.env).size === 0 && configuredV6Tag !== null
+        ? validatePublicWorkflowTag(configuredV6Tag)
+        : undefined;
     // Validate that the tag exists before creating a caller that follows it.
     // The tag itself is the release channel; the broker resolves it again when
     // a workflow requests a capability.
-    await this.resolvePublicWorkflowSha(publicWorkflowTag);
-    const setupFiles = buildSetupFiles(publicWorkflowTag);
+    await this.resolvePublicWorkflowSha(defaultV6Tag ?? publicWorkflowTag);
+    const setupFiles =
+      defaultV6Tag !== undefined
+        ? buildV6SetupFiles(defaultV6Tag)
+        : buildSetupFiles(publicWorkflowTag);
     const results: SetupResult[] = [];
     const requestedPermissions: Record<string, string> = {
       contents: "write",
@@ -761,6 +785,7 @@ export class GitHubSetupService {
           setupFiles,
           publicWorkflowTag,
           onboarding === null ? undefined : { policy: onboarding, delivery },
+          defaultV6Tag,
         ),
       );
     }
@@ -835,6 +860,7 @@ export class GitHubSetupService {
     setupFiles: readonly { path: string; content: string }[],
     publicWorkflowTag: string,
     onboarding?: { policy: V6Onboarding; delivery: VerifiedDelivery },
+    defaultV6Tag?: string,
   ): Promise<SetupResult> {
     const { branch: baseBranch, id, fork } = await this.defaultRepository(repository, installationToken);
     const selection = onboarding?.delivery.onboarding;
@@ -905,6 +931,36 @@ export class GitHubSetupService {
         replaceCaller = true;
         setupFiles = [v6Caller];
       }
+    } else if (defaultV6Tag !== undefined) {
+      const v6SetupFiles = buildV6SetupFiles(defaultV6Tag);
+      v6Caller = v6SetupFiles[0];
+      publicWorkflowTag = defaultV6Tag;
+      const files = await this.readSetupFiles(repository, installationToken, baseBranch);
+      const caller = files[SETUP_WORKFLOW_PATH];
+      if (caller === v6Caller.content) return { repository, status: "skipped_current" };
+      if (!Object.values(files).every((content) => content === null)) {
+        if (caller === null || !(await isRecognizedManagedSetupFile(SETUP_WORKFLOW_PATH, caller))) {
+          return { repository, status: "skipped_unknown_setup" };
+        }
+        if (files[CONFIG_PATH] !== null) {
+          replaceCaller = true;
+          setupFiles =
+            files[SETUP_UNINSTALL_WORKFLOW_PATH] === null
+              ? [v6Caller, v6SetupFiles[1]]
+              : [v6Caller];
+        } else {
+          const uninstall = files[SETUP_UNINSTALL_WORKFLOW_PATH];
+          if (
+            uninstall !== null &&
+            !(await isRecognizedManagedSetupFile(SETUP_UNINSTALL_WORKFLOW_PATH, uninstall))
+          ) {
+            return { repository, status: "skipped_unknown_setup" };
+          }
+          setupFiles = v6SetupFiles;
+        }
+      } else {
+        setupFiles = v6SetupFiles;
+      }
     } else {
       const setupState = await this.inspectRepositorySetup(repository, installationToken, baseBranch, publicWorkflowTag);
       if (setupState === "current") return { repository, status: "skipped_current" };
@@ -972,14 +1028,17 @@ export class GitHubSetupService {
         title: SETUP_PULL_REQUEST_TITLE,
         head: branch,
         base: baseBranch,
-        body: installationId === undefined ? setupPullRequestBody(importedConfiguration?.carried ?? []) :
-          "This setup proposes the ReviewSensei v6 caller for GitHub App installation " + installationId +
-          " and repository " + repositoryId + ". The caller routes same-repository, non-draft automatic reviews, " +
-          "manual dispatch, and authorized top-level and inline mentions; manual dispatch and authorized mention paths " +
-          "are implemented and pending hosted Actions qualification on the signed release. Fork review, bounded " +
-          "review-remaining, maintainer commands, automatic thread resolution, and the native App check remain " +
-          "unsupported migration exceptions. Before merging, verify the signed v6 workflow, settle prior ReviewSensei " +
-          "write obligations, and complete the v5 writer fence and token drain. Review the proposed files together on this branch.",
+        body: installationId !== undefined
+          ? "This setup proposes the ReviewSensei v6 caller for GitHub App installation " + installationId +
+            " and repository " + repositoryId + ". The caller routes same-repository, non-draft automatic reviews, " +
+            "manual dispatch, and authorized top-level and inline mentions; manual dispatch and authorized mention paths " +
+            "are implemented and pending hosted Actions qualification on the signed release. Fork review, bounded " +
+            "review-remaining, maintainer commands, automatic thread resolution, and the native App check remain " +
+            "unsupported migration exceptions. Before merging, verify the signed v6 workflow, settle prior ReviewSensei " +
+            "write obligations, and complete the v5 writer fence and token drain. Review the proposed files together on this branch."
+          : defaultV6Tag !== undefined
+            ? setupV6PullRequestBody(importedConfiguration?.carried ?? [], replaceCaller)
+            : setupPullRequestBody(importedConfiguration?.carried ?? []),
       },
     );
     if (response.status === 422) {

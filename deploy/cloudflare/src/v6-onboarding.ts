@@ -16,12 +16,15 @@ export const V6_ONBOARDING_TAG = "v6";
 export const V6_ONBOARDING_WORKFLOW = ".github/workflows/review-sensei-v6.yml";
 export const V6_ONBOARDING_PAUSED_CODE = "v6_onboarding_paused";
 
-/** Return lowercase repository slugs admitted on v6 via V6_REPOSITORIES or legacy V6_PILOT_REPOSITORIES. */
+/** Return the configured v6 workflow tag if non-empty, else null. */
+export function configuredV6WorkflowTag(env: WorkerEnv): string | null {
+  const tag = env.V6_WORKFLOW_TAG?.trim() || env.V6_PILOT_WORKFLOW_TAG?.trim() || "";
+  return tag || null;
+}
+
+/** Return explicit lowercase pilot repository slugs listed in V6_PILOT_REPOSITORIES. */
 export function v6EnabledRepositories(env: WorkerEnv): Set<string> {
-  return new Set([
-    ...parseRepositoryCsv(env.V6_REPOSITORIES),
-    ...parseRepositoryCsv(env.V6_PILOT_REPOSITORIES),
-  ]);
+  return parseRepositoryCsv(env.V6_PILOT_REPOSITORIES);
 }
 
 /** Return lowercase repository slugs blocked from new v6 lease acquisitions. */
@@ -271,8 +274,26 @@ export async function requireV6Admission(
     if (!(now >= firstPrAfter)) throw new Error("v6_lease_unauthorized_tuple");
     return { installationId: activation.installationId, tagObject: policy.tagObject, sourceSha: policy.sourceSha, firstPrAfter };
   }
-  if ((policy && Array.from(policy.activations.values()).some(item => item.repository === slug)) ||
-      !v6EnabledRepositories(env).has(slug)) {
+  if (policy !== null) {
+    if (
+      Array.from(policy.activations.values()).some((item) => item.repository === slug) ||
+      !v6EnabledRepositories(env).has(slug)
+    ) {
+      throw new Error("v6_lease_unauthorized_tuple");
+    }
+    return null;
+  }
+  const enabledRepos = v6EnabledRepositories(env);
+  if (enabledRepos.size > 0) {
+    if (!enabledRepos.has(slug)) {
+      throw new Error("v6_lease_unauthorized_tuple");
+    }
+    return null;
+  }
+  const hasWorkflowTarget =
+    configuredV6WorkflowTag(env) !== null ||
+    Boolean(env.V6_WORKFLOW_REF?.trim() || env.V6_PILOT_WORKFLOW_REF?.trim());
+  if (!hasWorkflowTarget) {
     throw new Error("v6_lease_unauthorized_tuple");
   }
   return null;
