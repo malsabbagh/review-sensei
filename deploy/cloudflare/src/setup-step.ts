@@ -3,6 +3,11 @@ import { GitHubApi } from "./github-api";
 import { hasSetupPermissions, processDelivery, type VerifiedDelivery } from "./github-app";
 import { sha256Hex, signSetupCursor, verifySetupCursor, type SetupCursorClaims } from "./signed-mac";
 import { continuationErrorCode } from "./setup-continuation";
+import {
+  V6_ONBOARDING_PAUSED_CODE,
+  readV6Onboarding,
+  setupSelectionStatus,
+} from "./v6-onboarding";
 
 export const SETUP_CONTINUE_URL = "https://setup.internal/github/setup-continue";
 const PAGE_SIZE = 100;
@@ -55,6 +60,13 @@ function logSetupFailure(deliveryId: string, errorCode: string, failureCount: nu
   });
 }
 
+function logSetupHold(deliveryId: string, reason: string): void {
+  console.info("github_setup_held", {
+    delivery_id: deliveryId,
+    reason,
+  });
+}
+
 export function scheduleSetupContinue(
   env: WorkerEnv,
   ctx: WorkerExecution,
@@ -86,12 +98,26 @@ export async function runSignedSetupStep(
   cursorToken: string,
   ctx: WorkerExecution,
   deps: SetupStepDeps = {},
-): Promise<"continued" | "complete" | "stopped"> {
+): Promise<"continued" | "complete" | "held" | "stopped"> {
   const secret = env.REVIEWSENSEI_SIGNING_KEY ?? "";
   const now = deps.now ?? Date.now();
   const claims = await verifySetupCursor(secret, cursorToken, now);
   if (claims === null) {
     throw new Error("setup_continuation_invalid");
+  }
+  if (claims.onboarding !== undefined) {
+    let onboardingPolicy;
+    try {
+      onboardingPolicy = readV6Onboarding(env);
+    } catch {
+      logSetupFailure(claims.deliveryId, "configuration_unavailable", claims.failureCount + 1);
+      return "stopped";
+    }
+    if (onboardingPolicy !== null &&
+        (await setupSelectionStatus(onboardingPolicy, claims.onboarding)) === "paused") {
+      logSetupHold(claims.deliveryId, V6_ONBOARDING_PAUSED_CODE);
+      return "held";
+    }
   }
   const github = deps.github ?? new GitHubApi(env);
   let view: { permissions: Record<string, string>; repositories: string[] };
@@ -130,6 +156,10 @@ export async function runSignedSetupStep(
       await processOneRepository(env, claims, repository, view.permissions);
     }
   } catch (error) {
+    if (error instanceof Error && error.message === V6_ONBOARDING_PAUSED_CODE) {
+      logSetupHold(claims.deliveryId, V6_ONBOARDING_PAUSED_CODE);
+      return "held";
+    }
     const failureCount = claims.failureCount + 1;
     const code = continuationErrorCode(error);
     logSetupFailure(claims.deliveryId, code, failureCount);
@@ -171,6 +201,7 @@ async function scheduleNext(
     expiry: now + 10 * 60 * 1000,
     listingSha256: digest,
     failureCount,
+    onboarding: claims.onboarding,
   });
   scheduleSetupContinue(env, ctx, cursor);
 }
@@ -191,6 +222,7 @@ async function processOneRepository(
     action: "created",
     installationId: claims.installationId,
     deliveryId: claims.deliveryId,
+    onboarding: claims.onboarding,
     repository,
     repositories: [repository],
     suspended: false,
