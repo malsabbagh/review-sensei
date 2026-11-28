@@ -39,7 +39,7 @@ class TrustedRecoveryWorkflowTests(unittest.TestCase):
         self.assertEqual(_pre_recovery_v5_workflow("v5"), old)
         self.assertEqual(
             SetupPlanBuilder().build("owner/repo").files[0].content,
-            (ROOT / ".github/workflows/review-sensei-review.yml").read_text(),
+            (ROOT / "examples/github-actions/review-sensei-review.yml").read_text(),
         )
 
     def test_default_caller_matches_selected_released_runner_input_types(self):
@@ -82,7 +82,7 @@ class TrustedRecoveryWorkflowTests(unittest.TestCase):
         )
         for caller in (
             _tagged_workflow("v5"),
-            (ROOT / ".github/workflows/review-sensei-review.yml").read_text(),
+            (ROOT / "examples/github-actions/review-sensei-review.yml").read_text(),
         ):
             passed = caller_reusable_with_keys(caller)
             self.assertEqual(len(passed), 18)

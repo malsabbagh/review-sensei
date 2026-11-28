@@ -633,7 +633,6 @@ class InlineCallerResolverTests(unittest.TestCase):
     def test_generated_callers_run_trigger_as_a_standalone_script(self):
         expected = 'PYTHONPATH=src python "$resolver"'
         for name, text in (
-            ("repository", REPO_CALLER.read_text(encoding="utf-8")),
             ("example", EXAMPLE_CALLER.read_text(encoding="utf-8")),
             ("generated", _tagged_workflow("v5")),
         ):
@@ -660,16 +659,14 @@ class InlineCallerResolverTests(unittest.TestCase):
         self.assertIn("Resolve ReviewSensei workflow trigger metadata", result.stdout)
 
     def test_generated_callers_embed_the_same_inline_resolver(self):
-        repo = REPO_CALLER.read_text(encoding="utf-8")
         example = EXAMPLE_CALLER.read_text(encoding="utf-8")
         generated = _tagged_workflow("v5")
-        self.assertEqual(inline_resolver_script(repo), inline_resolver_script(example))
         self.assertEqual(
-            inline_resolver_script(repo), inline_resolver_script(generated)
+            inline_resolver_script(example), inline_resolver_script(generated)
         )
 
     def test_inline_rescan_routing_requires_the_same_explicit_command(self):
-        script = inline_resolver_script(REPO_CALLER.read_text(encoding="utf-8"))
+        script = inline_resolver_script(EXAMPLE_CALLER.read_text(encoding="utf-8"))
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             pull = root / "pull.json"
@@ -729,9 +726,8 @@ class InlineCallerResolverTests(unittest.TestCase):
                 self.assertFalse(output.exists())
 
     def test_embedded_command_prefilter_covers_every_parser_accepted_command(self):
-        prefilter = inline_command_prefilter(REPO_CALLER.read_text(encoding="utf-8"))
+        prefilter = inline_command_prefilter(EXAMPLE_CALLER.read_text(encoding="utf-8"))
         for name, text in (
-            ("example", EXAMPLE_CALLER.read_text(encoding="utf-8")),
             ("generated", _tagged_workflow("v5")),
             (
                 "worker-template",
@@ -856,7 +852,6 @@ class InlineCallerResolverTests(unittest.TestCase):
         self.assertEqual(
             inline_command_prefilter_paths(ROOT),
             {
-                ".github/workflows/review-sensei-review.yml",
                 "deploy/cloudflare/fixtures/merge-focused-v4-caller.yml",
                 "deploy/cloudflare/fixtures/released-v5-keyword-rescan-caller.yml",
                 "deploy/cloudflare/fixtures/released-v5-pre-recovery-caller.yml",
@@ -921,7 +916,7 @@ class InlineCallerResolverTests(unittest.TestCase):
                     inline_command_prefilter_paths(root)
 
     def test_inline_fallback_matches_trigger_module_outputs(self):
-        script = inline_resolver_script(REPO_CALLER.read_text(encoding="utf-8"))
+        script = inline_resolver_script(EXAMPLE_CALLER.read_text(encoding="utf-8"))
         pull = _pull(head_sha="016017b" + ("0" * 33))
         cases = (
             ("issue_comment", "@sensei please re-scan commit 016017b"),

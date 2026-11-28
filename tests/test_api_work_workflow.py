@@ -218,7 +218,7 @@ class CallerWorkflowTests(unittest.TestCase):
     def test_normal_review_routing_and_preflight_make_no_business_http(self):
         from tests.test_ci_policy import _run_block_containing
 
-        caller = Path(".github/workflows/review-sensei-review.yml").read_text()
+        caller = Path("examples/github-actions/review-sensei-review.yml").read_text()
         runner = Path(".github/workflows/review-sensei-run.yml").read_text()
         route = _run_block_containing(
             caller, 'pull_json="$RUNNER_TEMP/review-sensei-pull.json"'

@@ -374,6 +374,19 @@ def qualify(selection, output, *, reserved=False):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(raw)
         hashes[relative] = hashlib.sha256(raw).hexdigest()
+    caller_text = (snapshot / ".github/workflows/review-sensei-review.yml").read_text(
+        encoding="utf-8", errors="strict"
+    )
+    if "review-sensei-v6.yml" in caller_text:
+        for relative in (
+            ".github/workflows/review-sensei-v6.yml",
+            "examples/github-actions/review-sensei-review.yml",
+        ):
+            raw = source_file(source, relative)
+            path = snapshot / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(raw)
+            hashes[relative] = hashlib.sha256(raw).hexdigest()
     project = tomllib.loads((snapshot / "pyproject.toml").read_text())["project"]
     version = project["version"]
     docs.version_tuple("v" + version)

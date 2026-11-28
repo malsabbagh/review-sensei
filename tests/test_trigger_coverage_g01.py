@@ -184,12 +184,23 @@ class TriggerCoverageG01Tests(unittest.TestCase):
         )
 
         comment_spoofed_guard = checked_in.replace(
-            "github.event.comment.user.type != 'Bot'",
-            "true # github.event.comment.user.type != 'Bot'",
+            "github.event.comment.user.type == 'User'",
+            "true # github.event.comment.user.type == 'User'",
         )
         spoofed_report = inspect_caller_subscription_contract(comment_spoofed_guard)
         self.assertFalse(spoofed_report.enforces_non_bot_comments)
         self.assertFalse(spoofed_report.matches_approved_boundary)
+
+        example = (ROOT / "examples/github-actions/review-sensei-review.yml").read_text(
+            encoding="utf-8"
+        )
+        v5_spoofed_guard = example.replace(
+            "github.event.comment.user.type != 'Bot'",
+            "true # github.event.comment.user.type != 'Bot'",
+        )
+        v5_spoofed_report = inspect_caller_subscription_contract(v5_spoofed_guard)
+        self.assertFalse(v5_spoofed_report.enforces_non_bot_comments)
+        self.assertFalse(v5_spoofed_report.matches_approved_boundary)
 
     def test_decision_table_covers_all_required_event_families(self) -> None:
         covered_families = {rule.family for rule in EVENT_DECISION_TABLE}
