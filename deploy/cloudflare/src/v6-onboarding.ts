@@ -90,10 +90,11 @@ export function readV6Onboarding(env: WorkerEnv): V6Onboarding | null {
   const policy = object(value);
   const startAt = timestamp(policy?.start_at);
   const setupEnabled = policy?.setup_enabled;
+  const apiUrl = env.GITHUB_API_URL ?? "https://api.github.com";
   if (policy === null || Object.keys(policy).length !== (setupEnabled === undefined ? 5 : 6) ||
       (setupEnabled !== undefined && typeof setupEnabled !== "boolean") ||
       !positiveInteger(policy.app_id) || String(policy.app_id) !== env.GITHUB_APP_ID || env.PUBLIC_WORKFLOW_TAG !== "v5" ||
-      !["https://api.github.com", "https://api.github.com/"].includes(env.GITHUB_API_URL ?? "https://api.github.com") ||
+      (apiUrl !== "https://api.github.com" && apiUrl !== "https://api.github.com/") ||
       !Number.isFinite(startAt) ||
       typeof policy.tag_object !== "string" || !SHA1.test(policy.tag_object) ||
       typeof policy.source_sha !== "string" || !SHA1.test(policy.source_sha) ||

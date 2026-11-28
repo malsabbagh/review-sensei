@@ -49,7 +49,7 @@ async function signature(body: Uint8Array): Promise<string> {
   return `sha256=${hex}`;
 }
 
-async function webhook(repositories: string[], options: { signingKey?: string; self?: boolean; onboarding?: boolean; cutoff?: string; omitIds?: boolean; event?: string; action?: string } = {}) {
+async function webhook(repositories: string[], options: { signingKey?: string; self?: boolean; onboarding?: boolean; apiUrl?: string; cutoff?: string; omitIds?: boolean; event?: string; action?: string } = {}) {
   const payload = installationPayload(repositories, options.onboarding ? "2026-11-28T12:00:00Z" : undefined, !options.omitIds);
   const body = new TextEncoder().encode(JSON.stringify({
     ...payload,
@@ -68,6 +68,7 @@ async function webhook(repositories: string[], options: { signingKey?: string; s
   const ctx: WorkerExecution = { waitUntil: (promise) => { tasks.push(promise); } };
   const env = {
     GITHUB_APP_ID: "12345",
+    GITHUB_API_URL: options.apiUrl,
     GITHUB_APP_PRIVATE_KEY: "unused",
     GITHUB_APP_WEBHOOK_SECRET: SECRET,
     PUBLIC_WORKFLOW_TAG: "v5",
@@ -154,17 +155,19 @@ describe("stateless installation webhooks", () => {
   });
 });
 
-it("binds the initial authenticated install generation and repository IDs to its continuation", async () => {
-  const { response, init } = await webhook(["acme/one", "acme/two"], { onboarding: true });
-  expect(response.status).toBe(202);
-  const cursor = JSON.parse(String(init?.body)).cursor as string;
-  const fingerprint = createHash("sha256").update(JSON.stringify([
-    Date.parse("2026-11-28T11:00:00Z"), "e".repeat(40), "f".repeat(40),
-  ])).digest("hex");
-  expect(await verifySetupCursor(SIGNING_KEY, cursor)).toMatchObject({ onboarding: {
-    createdAt: Date.parse("2026-11-28T12:00:00Z"), policySha256: fingerprint, repositoryIds: [100, 101],
-  } });
-});
+it.each([undefined, "https://api.github.com", "https://api.github.com/"])(
+  "binds the authenticated install generation and repository IDs for the public GitHub API (%s)", async (apiUrl) => {
+    const { response, init } = await webhook(["acme/one", "acme/two"], { onboarding: true, apiUrl });
+    expect(response.status).toBe(202);
+    const cursor = JSON.parse(String(init?.body)).cursor as string;
+    const fingerprint = createHash("sha256").update(JSON.stringify([
+      Date.parse("2026-11-28T11:00:00Z"), "e".repeat(40), "f".repeat(40),
+    ])).digest("hex");
+    expect(await verifySetupCursor(SIGNING_KEY, cursor)).toMatchObject({ onboarding: {
+      createdAt: Date.parse("2026-11-28T12:00:00Z"), policySha256: fingerprint, repositoryIds: [100, 101],
+    } });
+  },
+);
 
 it.each([
   { cutoff: "2026-11-28T12:00:01Z" },
@@ -176,6 +179,15 @@ it.each([
   const cursor = JSON.parse(String(init?.body)).cursor as string;
   expect(await verifySetupCursor(SIGNING_KEY, cursor)).not.toHaveProperty("onboarding");
 });
+
+it.each(["https://example.test", "http://api.github.com", "https://api.github.com/api/v3", "https://api.github.com:443"])(
+  "rejects unsupported v6 API settings before scheduling setup (%s)", async (apiUrl) => {
+    const { response, calls } = await webhook(["acme/one", "acme/two"], { onboarding: true, apiUrl });
+    expect(response.status).toBe(503);
+    expect(calls).toEqual([]);
+    expect(processDelivery).not.toHaveBeenCalled();
+  },
+);
 
 it("holds an authenticated post-cutover event with no stable selection", async () => {
   const { response, calls } = await webhook(["acme/one", "acme/two"], { onboarding: true, omitIds: true });
