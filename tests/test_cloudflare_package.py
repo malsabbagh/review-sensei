@@ -108,7 +108,6 @@ class CloudflarePackageTests(unittest.TestCase):
             config["vars"],
             {
                 "PUBLIC_WORKFLOW_TAG": "v5",
-                "V6_REPOSITORIES": "malsabbagh/review-sensei",
                 "V6_WORKFLOW_TAG": "v6",
             },
         )

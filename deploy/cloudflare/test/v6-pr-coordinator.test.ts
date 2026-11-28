@@ -1669,24 +1669,6 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
         session_attestation: v5Authority,
       }),
     ).resolves.toEqual({ token: "v5-read-tok", capability: "review_actions" });
-
-    // Non-pilot V6_REPOSITORIES also fences v5 writers.
-    const officialBroker = new TokenBroker(
-      baseEnv({
-        V6_PILOT_REPOSITORIES: undefined,
-        V6_PILOT_WORKFLOW_REF: undefined,
-        V6_REPOSITORIES: PILOT_REPO,
-        V6_WORKFLOW_TAG: "v6",
-      }),
-      fakeGithub as never,
-    );
-    await expect(
-      officialBroker.exchange({
-        oidc_token: pilotJwt,
-        capability: "review_publish",
-        session_attestation: v5Authority,
-      }),
-    ).rejects.toThrow("broker_v6_pilot_v5_writer_disabled");
   });
 
   it("routes /github/v6/lease/* via worker.fetch to V6PrCoordinator Durable Object and respects admission hold", async () => {
@@ -2522,7 +2504,7 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     expect(badSha.status).toBe(403);
     expect(badSha.body.diagnostic).toMatchObject({ code: "v6_lease_unauthorized_tuple" });
 
-    // Official non-pilot V6_REPOSITORIES + V6_WORKFLOW_TAG accept review-sensei-v6.yml@refs/tags/<tag>.
+    // Official V6_WORKFLOW_TAG accepts review-sensei-v6.yml@refs/tags/<tag> with no repo allowlist.
     const officialTag = "v6";
     const officialWorkflowRef = `malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/${officialTag}`;
     const officialEnv = {
@@ -2530,7 +2512,6 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
       V6_PILOT_REPOSITORIES: undefined,
       V6_PILOT_WORKFLOW_REF: undefined,
       V6_PILOT_WORKFLOW_TAG: undefined,
-      V6_REPOSITORIES: PILOT_REPO,
       V6_WORKFLOW_TAG: officialTag,
     };
     provider.registerOidc(
@@ -2550,6 +2531,203 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     });
     expect(officialAcq.status).toBe(200);
     expect(officialAcq.body.state).toBe("ACTIVE");
+  });
+
+  it("admits any installed non-fork repo when V6_WORKFLOW_TAG='v6' without any repo allowlist while keeping v5 writers enabled and rollback enforced", async () => {
+    const { engine, provider } = createHarness({
+      V6_PILOT_REPOSITORIES: undefined,
+      V6_PILOT_WORKFLOW_REF: undefined,
+      V6_PILOT_WORKFLOW_TAG: undefined,
+      V6_WORKFLOW_TAG: "v6",
+    });
+    const gaEnv = baseEnv({
+      V6_PILOT_REPOSITORIES: undefined,
+      V6_PILOT_WORKFLOW_REF: undefined,
+      V6_PILOT_WORKFLOW_TAG: undefined,
+      V6_WORKFLOW_TAG: "v6",
+    });
+
+    provider.registerOidc(
+      "oidc-ga-other-repo",
+      makeClaims({
+        repository: NON_PILOT_REPO,
+        repository_owner: "acme",
+        workflow_ref: `${NON_PILOT_REPO}/.github/workflows/review-sensei-review.yml@refs/pull/42/merge`,
+        job_workflow_ref: "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/v6",
+        job_workflow_sha: WORKFLOW_SHA,
+      }),
+    );
+    const acquired = await engine.handleAcquire(gaEnv, {
+      oidc_token: "oidc-ga-other-repo",
+      pull_request: 42,
+      head_sha: HEAD_SHA_1,
+      capabilities: ["review_publish"],
+    });
+    expect(acquired.status).toBe(200);
+    expect(acquired.body.state).toBe("ACTIVE");
+
+    // Wrong workflow ref, bad SHA, fork PR, and rollback repo remain refused.
+    provider.registerOidc(
+      "oidc-ga-bad-wf",
+      makeClaims({
+        repository: NON_PILOT_REPO,
+        repository_owner: "acme",
+        job_workflow_ref: "attacker/repo/.github/workflows/x.yml@refs/tags/v6",
+        job_workflow_sha: WORKFLOW_SHA,
+      }),
+    );
+    expect(
+      (
+        await engine.handleAcquire(gaEnv, {
+          oidc_token: "oidc-ga-bad-wf",
+          pull_request: 42,
+          head_sha: HEAD_SHA_1,
+          capabilities: ["review_publish"],
+        })
+      ).status,
+    ).toBe(403);
+
+    provider.registerOidc(
+      "oidc-ga-bad-sha",
+      makeClaims({
+        repository: NON_PILOT_REPO,
+        repository_owner: "acme",
+        job_workflow_ref: "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/v6",
+        job_workflow_sha: "f".repeat(40),
+      }),
+    );
+    expect(
+      (
+        await engine.handleAcquire(gaEnv, {
+          oidc_token: "oidc-ga-bad-sha",
+          pull_request: 42,
+          head_sha: HEAD_SHA_1,
+          capabilities: ["review_publish"],
+        })
+      ).status,
+    ).toBe(403);
+
+    provider.prBindings.set(43, {
+      head_sha: HEAD_SHA_1,
+      base_repo_id: 987654321,
+      state: "open",
+      head_repo_id: 555555,
+      is_fork_pr: true,
+    });
+    expect(
+      (
+        await engine.handleAcquire(gaEnv, {
+          oidc_token: "oidc-ga-other-repo",
+          pull_request: 43,
+          head_sha: HEAD_SHA_1,
+          capabilities: ["review_publish"],
+        })
+      ).status,
+    ).toBe(403);
+
+    const rollbackEnv = { ...gaEnv, V6_ROLLBACK_REPOSITORIES: NON_PILOT_REPO };
+    expect(
+      (
+        await engine.handleAcquire(rollbackEnv, {
+          oidc_token: "oidc-ga-other-repo",
+          pull_request: 44,
+          head_sha: HEAD_SHA_1,
+          capabilities: ["review_publish"],
+        })
+      ).status,
+    ).toBe(403);
+
+    // Existing v5 repositories keep receiving v5 write tokens when V6_WORKFLOW_TAG='v6' without a pilot allowlist.
+    const fakeGithub = {
+      publicWorkflowRuntimeShas: vi.fn(async () => ({
+        commitSha: WORKFLOW_SHA,
+        refSha: WORKFLOW_SHA,
+      })),
+      installationFor: vi.fn(async () => 2468),
+      installationToken: vi.fn(async () => ({ token: "meta-tok" })),
+      repositoryInfo: vi.fn(async () => ({ id: 987654321, fork: false })),
+      capabilityToken: vi.fn(async () => "v5-write-tok"),
+      pullRequestHead: vi.fn(async () => HEAD_SHA_1),
+    };
+    Object.assign(fakeGithub, { withRequestLifetime: vi.fn(() => fakeGithub) });
+    const kp = await crypto.subtle.generateKey(
+      {
+        name: "RSASSA-PKCS1-v1_5",
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: "SHA-256",
+      },
+      true,
+      ["sign", "verify"],
+    );
+    const pubJwk = await crypto.subtle.exportKey("jwk", kp.publicKey);
+    const b64url = (data: Uint8Array) =>
+      Buffer.from(data).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    const nowSec = Math.floor(Date.now() / 1000);
+    const hdr = b64url(new TextEncoder().encode(JSON.stringify({ alg: "RS256", kid: "k1" })));
+    const pld = b64url(
+      new TextEncoder().encode(
+        JSON.stringify({
+          ...makeClaims({
+            iat: nowSec,
+            exp: nowSec + 300,
+            repository: NON_PILOT_REPO,
+            repository_owner: "acme",
+            workflow_ref: `${NON_PILOT_REPO}/.github/workflows/review-sensei-review.yml@refs/pull/42/merge`,
+            job_workflow_ref: "malsabbagh/review-sensei/.github/workflows/review-sensei-run.yml@refs/tags/v5",
+            run_id: "20001",
+            run_attempt: "1",
+          }),
+          repository_id: "987654321",
+          actor_id: "42",
+        }),
+      ),
+    );
+    const sig = new Uint8Array(
+      await crypto.subtle.sign(
+        "RSASSA-PKCS1-v1_5",
+        kp.privateKey,
+        new TextEncoder().encode(`${hdr}.${pld}`),
+      ),
+    );
+    const v5Jwt = `${hdr}.${pld}.${b64url(sig)}`;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(JSON.stringify({ keys: [{ ...pubJwk, kid: "k1", use: "sig", alg: "RS256" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    try {
+      resetOidcJwksCacheForTesting();
+      const broker = new TokenBroker(gaEnv, fakeGithub as never);
+      await expect(
+        broker.exchange({
+          oidc_token: v5Jwt,
+          capability: "review_publish",
+          session_attestation: {
+            version: 3,
+            purpose: "review",
+            repository: NON_PILOT_REPO,
+            repository_id: 987654321,
+            pull_request: 42,
+            head_sha: HEAD_SHA_1,
+            run_id: "20001",
+            run_attempt: 1,
+            job: "hosted",
+            job_workflow_ref:
+              "malsabbagh/review-sensei/.github/workflows/review-sensei-run.yml@refs/tags/v5",
+            job_workflow_sha: WORKFLOW_SHA,
+            issued_at: nowSec,
+            expires_at: nowSec + 300,
+            audience: "reviewsensei-run-action",
+            source: { kind: "pull_request", id: 42, updated_at: null, body_sha256: null },
+          },
+        }),
+      ).resolves.toEqual({ token: "v5-write-tok", capability: "review_publish" });
+    } finally {
+      fetchSpy.mockRestore();
+      resetOidcJwksCacheForTesting();
+    }
   });
 
 

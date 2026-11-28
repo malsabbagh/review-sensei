@@ -2037,6 +2037,20 @@ export function buildV6NewInstallSetupFiles(
   ];
 }
 
+export function buildV6SetupFiles(
+  v6WorkflowTag: string = "v6",
+): readonly [SetupFile, ...SetupFile[]] {
+  const tag = validatePublicWorkflowTag(v6WorkflowTag);
+  const caller = v6NewInstallCaller.replace(
+    "review-sensei-v6.yml@v6",
+    `review-sensei-v6.yml@${tag}`,
+  );
+  return [
+    { path: SETUP_WORKFLOW_PATH, content: caller },
+    ...buildSetupFiles().filter((file) => file.path !== SETUP_WORKFLOW_PATH),
+  ];
+}
+
 export function buildHistoricalV3SetupFiles(
   publicWorkflowSha: string,
 ): readonly SetupFile[] {
@@ -2128,5 +2142,47 @@ export function setupPullRequestBody(
     "generated files, including .reviewsensei.yml and the retired config " +
     "location; it does not delete learnings or secrets. No private keys, " +
     "installation tokens, or webhook bodies are included in these files.";
+  return body;
+}
+
+/**
+ * Pull request body for official v6 installs and v5 -> v6 workflow migrations.
+ */
+export function setupV6PullRequestBody(
+  importedSettings: readonly string[] = [],
+  replaceCaller = false,
+): string {
+  if (replaceCaller) {
+    return (
+      "This pull request updates `.github/workflows/review-sensei-review.yml` " +
+      "to use the official ReviewSensei v6 workflow (`review-sensei-v6.yml@v6`). " +
+      "Your existing `.reviewsensei.yml` configuration and uninstall workflow are " +
+      "preserved unchanged. Reviews run with ReviewSensei's single-writer v6 " +
+      "coordinator while cloud credentials continue to be read by name only " +
+      "(`OLLAMA_API_KEY`, `OPENROUTER_API_KEY`, or `OPENAI_API_KEY`). No private " +
+      "keys, installation tokens, or webhook bodies are included in these files."
+    );
+  }
+  let body =
+    "This pull request adds or updates the ReviewSensei review workflow to " +
+    "use the official v6 workflow (`review-sensei-v6.yml@v6`), the canonical " +
+    "`.reviewsensei.yml` configuration at the repository root, and a manual " +
+    "uninstall-cleanup workflow. ";
+  if (importedSettings.length > 0) {
+    body +=
+      "This setup read the retired `.github/review-sensei/config.yml` once " +
+      "and carried these settings into `.reviewsensei.yml`: " +
+      importedSettings.join(", ") +
+      ". Review the generated file before merging; nothing reads the retired " +
+      "file once this pull request is merged. ";
+  } else {
+    body +=
+      "Configuration lives in `.reviewsensei.yml` at the repository root of the " +
+      "default branch and belongs to you from here on. ";
+  }
+  body +=
+    "Cloud credentials are read by name only (`OLLAMA_API_KEY`, " +
+    "`OPENROUTER_API_KEY`, or `OPENAI_API_KEY`); no private keys, installation " +
+    "tokens, or webhook bodies are included in these files.";
   return body;
 }
