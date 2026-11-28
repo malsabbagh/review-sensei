@@ -73,10 +73,10 @@ BASE_SHA = "0" * 40
 
 
 def _workflow_ref_for_sha(workflow_sha: str) -> str:
-    """Return the exact pinned pilot workflow ref for ``workflow_sha``."""
+    """Return the exact pinned v6 workflow ref for ``workflow_sha``."""
 
     return (
-        "malsabbagh/review-sensei/.github/workflows/review-sensei-v6-pilot.yml@"
+        "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@"
         f"{workflow_sha}"
     )
 
@@ -450,7 +450,7 @@ def _verify_install_provenance(
 def _build_offline_venv_and_install(
     temp_root: Path,
 ) -> tuple[Path, Path, dict[str, Any]]:
-    """Execute the actual `.github/workflows/review-sensei-v6-pilot.yml` install step via bash."""
+    """Execute the actual `.github/workflows/review-sensei-v6.yml` install step via bash."""
 
     git_origin = temp_root / "workflow-origin"
     git_origin.mkdir(parents=True, exist_ok=True)
@@ -570,9 +570,9 @@ def _build_offline_venv_and_install(
     for dep_name in _collect_transitive_deps(seed_dists):
         _materialize_installed_dist_wheel(dep_name, wheelhouse)
 
-    # Extract & qualify actual Steps 1, 2, and 3 from .github/workflows/review-sensei-v6-pilot.yml.
+    # Extract & qualify actual Steps 1, 2, and 3 from .github/workflows/review-sensei-v6.yml.
     wf_doc = yaml.safe_load(
-        (ROOT / ".github" / "workflows" / "review-sensei-v6-pilot.yml").read_text(
+        (ROOT / ".github" / "workflows" / "review-sensei-v6.yml").read_text(
             encoding="utf-8"
         )
     )
@@ -603,7 +603,7 @@ def _build_offline_venv_and_install(
     install_step = next(
         step
         for step in wf_steps
-        if step.get("name") == "Install ReviewSensei v6 pilot runner"
+        if step.get("name") == "Install ReviewSensei v6 runner"
     )
     install_script = str(install_step["run"])
 
@@ -734,7 +734,7 @@ def _build_offline_venv_and_install(
     cli_bin = venv_dir / "bin" / "review-sensei-github"
     clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     help_proc = subprocess.run(
-        [str(cli_bin), "v6-pilot-run", "--help"],
+        [str(cli_bin), "v6-run", "--help"],
         check=True,
         cwd=str(temp_root),
         env=clean_env,
@@ -744,9 +744,7 @@ def _build_offline_venv_and_install(
     )
     for required_flag in ("--analyze-fresh-pr", "--policy-root", "--operation-id"):
         if required_flag not in help_proc.stdout:
-            raise RuntimeError(
-                f"v6-pilot-run --help missing expected flag {required_flag}"
-            )
+            raise RuntimeError(f"v6-run --help missing expected flag {required_flag}")
     return venv_dir, cli_bin, provenance
 
 

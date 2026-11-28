@@ -377,9 +377,9 @@ def qualify(selection, output, *, reserved=False):
     caller_text = (snapshot / ".github/workflows/review-sensei-review.yml").read_text(
         encoding="utf-8", errors="strict"
     )
-    if "review-sensei-v6-pilot.yml" in caller_text:
+    if "review-sensei-v6.yml" in caller_text:
         for relative in (
-            ".github/workflows/review-sensei-v6-pilot.yml",
+            ".github/workflows/review-sensei-v6.yml",
             "examples/github-actions/review-sensei-review.yml",
         ):
             raw = source_file(source, relative)

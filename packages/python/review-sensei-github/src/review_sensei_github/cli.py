@@ -40,6 +40,7 @@ from review_sensei_github.review_guidance import (
 _PUBLIC = (
     "review",
     "review-run",
+    "v6-run",
     "v6-pilot-run",
     "restart-run",
     "restart-handoff",
@@ -59,6 +60,7 @@ _PUBLIC = (
 _HELP = {
     "review": "engine review plus hosted hooks",
     "review-run": "one metered review lifecycle",
+    "v6-run": "one v6 per-PR coordinator review lifecycle",
     "v6-pilot-run": "one opt-in v6 per-PR coordinator recovery lifecycle",
     "restart-run": "one registered serialized fresh review",
     "restart-handoff": "offline evidence mapping for a current-head human review",
@@ -345,7 +347,7 @@ def _main(argv: list[str] | None = None) -> int:
                 return diagnostic.returned(1)
     if command.startswith("-") or command in {"publish", "reply", "command"}:
         return _publication(args)
-    if command == "v6-pilot-run":
+    if command in {"v6-run", "v6-pilot-run"}:
         from .v6_pilot_runner import run_v6_pilot_cli
 
         try:

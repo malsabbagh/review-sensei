@@ -602,7 +602,7 @@ class SurfaceTests(unittest.TestCase):
             for name in [
                 "review-sensei-run.yml",
                 "review-sensei-review.yml",
-                "review-sensei-v6-pilot.yml",
+                "review-sensei-v6.yml",
             ]:
                 text = (ROOT / ".github/workflows" / name).read_text()
                 if name == "review-sensei-run.yml":
@@ -657,7 +657,7 @@ class SurfaceTests(unittest.TestCase):
     def test_incompatible_install_secret_permission_and_metadata_paths_fail(self):
         original = (ROOT / ".github/workflows/review-sensei-run.yml").read_text()
         caller = (ROOT / ".github/workflows/review-sensei-review.yml").read_text()
-        pilot = (ROOT / ".github/workflows/review-sensei-v6-pilot.yml").read_text()
+        v6_workflow = (ROOT / ".github/workflows/review-sensei-v6.yml").read_text()
         for old, new in [
             ('"review-sensei==$expected_version"', '"review-sensei"'),
             ("GITHUB_TOKEN: ${{ github.token }}", 'GITHUB_TOKEN: ""'),
@@ -679,7 +679,7 @@ class SurfaceTests(unittest.TestCase):
                     original.replace(old, new)
                 )
                 (folder / "review-sensei-review.yml").write_text(caller)
-                (folder / "review-sensei-v6-pilot.yml").write_text(pilot)
+                (folder / "review-sensei-v6.yml").write_text(v6_workflow)
                 with self.subTest(old=old), self.assertRaises(ValueError):
                     surface.validate_surface(root)
 

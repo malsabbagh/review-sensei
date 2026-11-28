@@ -314,7 +314,7 @@ class ActionPinPolicyTests(InstalledAccountingChecks, unittest.TestCase):
         self.assertEqual(
             check_workflow_text(
                 "jobs:\n  call:\n    uses: "
-                "malsabbagh/review-sensei/.github/workflows/review-sensei-v6-pilot.yml@"
+                "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@"
                 + "v6\n"
             ),
             [],
@@ -1814,7 +1814,7 @@ class ActionPinPolicyTests(InstalledAccountingChecks, unittest.TestCase):
         self.assertIn("# ReviewSensei new-install channel: v6", dogfood)
         self.assertEqual(
             dogfood.count(
-                "uses: malsabbagh/review-sensei/.github/workflows/review-sensei-v6-pilot.yml@v6"
+                "uses: malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6"
             ),
             1,
         )
@@ -2240,7 +2240,7 @@ class ActionPinPolicyTests(InstalledAccountingChecks, unittest.TestCase):
                     self.assertNotIn("ENABLE_UBICLOUD_HOSTED", line)
                     self.assertNotIn("ubicloud-standard-2", line)
                     if (
-                        workflow.name == "review-sensei-v6-pilot.yml"
+                        workflow.name == "review-sensei-v6.yml"
                         and line
                         == 'runs-on: ${{ fromJSON(needs.plan.outputs.runner_kind == \'local\' && \'["self-hosted","linux","x64","ollama"]\' || \'"ubuntu-latest"\') }}'
                     ):
@@ -3058,10 +3058,13 @@ class ReusablePublishGuardTests(unittest.TestCase):
                 self.assertIn('"$CREDENTIAL_ENV" "$credential_value"', credential)
                 self.assertNotIn("--allow-write", credential)
 
-    def test_v6_pilot_workflow_is_read_only_pinned_and_fork_isolated(self):
+    def test_v6_workflow_is_read_only_pinned_and_fork_isolated(self):
         root = Path(__file__).resolve().parents[1]
-        v6_workflow = root / ".github" / "workflows" / "review-sensei-v6-pilot.yml"
-        self.assertTrue(v6_workflow.is_file(), "missing review-sensei-v6-pilot.yml")
+        v6_workflow = root / ".github" / "workflows" / "review-sensei-v6.yml"
+        self.assertTrue(v6_workflow.is_file(), "missing review-sensei-v6.yml")
+        self.assertFalse(
+            (root / ".github" / "workflows" / "review-sensei-v6-pilot.yml").exists()
+        )
         text = v6_workflow.read_text(encoding="utf-8")
         self.assertEqual(check_workflow_text(text, source=v6_workflow.name), [])
         self.assertIn("workflow_call:", text)
@@ -3087,9 +3090,9 @@ class ReusablePublishGuardTests(unittest.TestCase):
         self.assertIn("persist-credentials: false", text)
         self.assertIn("head.repo.fork != true", text)
         self.assertIn("head.repo.full_name == github.repository", text)
-        self.assertIn("v6-pilot-run", text)
+        self.assertIn("v6-run", text)
         self.assertIn('git --git-dir="$source_dir" archive "$workflow_commit"', text)
-        self.assertIn("v6-pilot-run --help", text)
+        self.assertIn("v6-run --help", text)
         self.assertIn("--analyze-fresh-pr", text)
         self.assertIn('--policy-root "$GITHUB_WORKSPACE/trusted-policy"', text)
         self.assertNotIn('pip install "review-sensei-github==', text)
@@ -3103,12 +3106,13 @@ class ReusablePublishGuardTests(unittest.TestCase):
             "examples/github-actions/review-sensei-review.yml",
         ):
             v5_text = (root / v5_file).read_text(encoding="utf-8")
+            self.assertNotIn("review-sensei-v6.yml", v5_text)
             self.assertNotIn("review-sensei-v6-pilot.yml", v5_text)
         dogfood_text = (
             root / ".github" / "workflows" / "review-sensei-review.yml"
         ).read_text(encoding="utf-8")
         self.assertIn(
-            "malsabbagh/review-sensei/.github/workflows/review-sensei-v6-pilot.yml@v6",
+            "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6",
             dogfood_text,
         )
 

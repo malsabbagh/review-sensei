@@ -262,7 +262,7 @@ class CallerRunnerInputContractTests(unittest.TestCase):
         self.assertEqual(callers["example"], _prepared_recovery_workflow("v5"))
         repo_caller = REPO_CALLER.read_text(encoding="utf-8")
         self.assertIn(
-            "malsabbagh/review-sensei/.github/workflows/review-sensei-v6-pilot.yml@v6",
+            "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6",
             repo_caller,
         )
         for secret in (

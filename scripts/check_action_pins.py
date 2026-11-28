@@ -23,7 +23,7 @@ _WORKFLOW_SUFFIXES = {".yaml", ".yml"}
 _PUBLIC_REUSABLE_TAGS = frozenset(
     {
         "malsabbagh/review-sensei/.github/workflows/review-sensei-run.yml@v5",
-        "malsabbagh/review-sensei/.github/workflows/review-sensei-v6-pilot.yml@v6",
+        "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6",
     }
 )
 

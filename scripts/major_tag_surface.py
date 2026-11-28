@@ -86,17 +86,17 @@ def _validate_provider_secrets(call: dict) -> dict:
     return secrets
 
 
-def _validate_v6_pilot_surface(root: Path, caller: dict) -> list[str]:
-    pilot_path = ".github/workflows/review-sensei-v6-pilot.yml"
-    pilot_text = root.joinpath(pilot_path).read_bytes().decode("utf-8", errors="strict")
-    pilot = workflow_data(pilot_text)
-    if check_workflow_text(pilot_text, source=pilot_path):
+def _validate_v6_surface(root: Path, caller: dict) -> list[str]:
+    v6_path = ".github/workflows/review-sensei-v6.yml"
+    v6_text = root.joinpath(v6_path).read_bytes().decode("utf-8", errors="strict")
+    v6_workflow = workflow_data(v6_text)
+    if check_workflow_text(v6_text, source=v6_path):
         raise ValueError(
             "promoted surface contains unpinned/unsupported Action references"
         )
-    call = pilot.get("on", {}).get("workflow_call")
+    call = v6_workflow.get("on", {}).get("workflow_call")
     if not isinstance(call, dict):
-        raise ValueError("promoted v6 pilot runner is not a reusable workflow")
+        raise ValueError("promoted v6 runner is not a reusable workflow")
     inputs = call.get("inputs", {})
     required = {
         name
@@ -109,19 +109,17 @@ def _validate_v6_pilot_surface(root: Path, caller: dict) -> list[str]:
         or inputs[name].get("type") != "string"
         for name in minimum_required
     ):
-        raise ValueError("v6 pilot invocation identity contract is incompatible")
+        raise ValueError("v6 invocation identity contract is incompatible")
     secrets = _validate_provider_secrets(call)
-    for job in pilot.get("jobs", {}).values():
-        permissions = job.get("permissions", pilot.get("permissions", {}))
+    for job in v6_workflow.get("jobs", {}).values():
+        permissions = job.get("permissions", v6_workflow.get("permissions", {}))
         if not isinstance(permissions, dict) or any(
             v == "write" and k != "id-token" for k, v in permissions.items()
         ):
-            raise ValueError(
-                "reusable v6 pilot runner expands repository write permissions"
-            )
+            raise ValueError("reusable v6 runner expands repository write permissions")
     return _validate_caller_jobs(
         caller,
-        workflow_fragment="/.github/workflows/review-sensei-v6-pilot.yml@",
+        workflow_fragment="/.github/workflows/review-sensei-v6.yml@",
         inputs=inputs,
         required_inputs=required,
         secrets=secrets,
@@ -162,7 +160,7 @@ def validate_surface(root: Path):
         secrets=secrets,
     )
     if not calls:
-        calls = _validate_v6_pilot_surface(root, caller)
+        calls = _validate_v6_surface(root, caller)
     if not calls:
         raise ValueError("promoted caller does not invoke the reusable runner")
     example_path = root / "examples" / "github-actions" / "review-sensei-review.yml"

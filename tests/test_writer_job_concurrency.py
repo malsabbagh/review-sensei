@@ -109,7 +109,7 @@ class WriterJobConcurrencyTests(unittest.TestCase):
         repo_caller = CALLERS[0].read_text(encoding="utf-8")
         repo_jobs = _job_bodies(repo_caller)
         self.assertEqual(set(repo_jobs), {"review"})
-        self.assertIn("review-sensei-v6-pilot.yml@v6", repo_caller)
+        self.assertIn("review-sensei-v6.yml@v6", repo_caller)
         self.assertNotIn(GROUP_PREFIX, repo_caller)
         self.assertIsNone(_concurrency_group(repo_jobs["review"]))
 
