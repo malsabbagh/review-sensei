@@ -13,8 +13,24 @@ import { PUBLIC_REPOSITORY, SETUP_WORKFLOW_PATH } from "./setup-content";
 import { parseRepositoryCsv } from "./v6-escrow-crypto";
 
 export const V6_ONBOARDING_TAG = "v6";
-export const V6_ONBOARDING_WORKFLOW = ".github/workflows/review-sensei-v6-pilot.yml";
+export const V6_ONBOARDING_WORKFLOW = ".github/workflows/review-sensei-v6.yml";
 export const V6_ONBOARDING_PAUSED_CODE = "v6_onboarding_paused";
+
+/** Return lowercase repository slugs admitted on v6 via V6_REPOSITORIES or legacy V6_PILOT_REPOSITORIES. */
+export function v6EnabledRepositories(env: WorkerEnv): Set<string> {
+  return new Set([
+    ...parseRepositoryCsv(env.V6_REPOSITORIES),
+    ...parseRepositoryCsv(env.V6_PILOT_REPOSITORIES),
+  ]);
+}
+
+/** Return lowercase repository slugs blocked from new v6 lease acquisitions. */
+export function v6RollbackRepositories(env: WorkerEnv): Set<string> {
+  return new Set([
+    ...parseRepositoryCsv(env.V6_ROLLBACK_REPOSITORIES),
+    ...parseRepositoryCsv(env.V6_PILOT_ROLLBACK_REPOSITORIES),
+  ]);
+}
 const CONFIG_LIMIT = 4096;
 const LEGACY_TOKEN_DRAIN_MS = 60 * 60 * 1000;
 const RECEIPT = /^[A-Za-z0-9_-]{43}$/;
@@ -256,7 +272,7 @@ export async function requireV6Admission(
     return { installationId: activation.installationId, tagObject: policy.tagObject, sourceSha: policy.sourceSha, firstPrAfter };
   }
   if ((policy && Array.from(policy.activations.values()).some(item => item.repository === slug)) ||
-      !parseRepositoryCsv(env.V6_PILOT_REPOSITORIES).has(slug)) {
+      !v6EnabledRepositories(env).has(slug)) {
     throw new Error("v6_lease_unauthorized_tuple");
   }
   return null;

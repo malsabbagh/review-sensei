@@ -24,6 +24,14 @@ export interface WorkerEnv {
   V6_PR_COORDINATOR?: DurableObjectNamespace;
   /** Verified first-time installation evidence. Absent disables new-install onboarding. */
   V6_NEW_INSTALL_ONBOARDING?: string;
+  /** Comma-separated owner/repo slugs admitted to v6 workflows. */
+  V6_REPOSITORIES?: string;
+  /** Pinned v6 reusable workflow ref (owner/repo/path@ref). */
+  V6_WORKFLOW_REF?: string;
+  /** Optional validated v6 reusable workflow tag. */
+  V6_WORKFLOW_TAG?: string;
+  /** Comma-separated owner/repo slugs blocked from new v6 lease acquisitions during rollback. */
+  V6_ROLLBACK_REPOSITORIES?: string;
   /** Comma-separated opt-in owner/repo slugs for v6 pilot isolation. */
   V6_PILOT_REPOSITORIES?: string;
   /** Pinned v6 reusable workflow ref (owner/repo/path@ref). */

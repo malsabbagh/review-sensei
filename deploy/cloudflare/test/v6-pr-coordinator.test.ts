@@ -1666,6 +1666,24 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
         session_attestation: v5Authority,
       }),
     ).resolves.toEqual({ token: "v5-read-tok", capability: "review_actions" });
+
+    // Non-pilot V6_REPOSITORIES also fences v5 writers.
+    const officialBroker = new TokenBroker(
+      baseEnv({
+        V6_PILOT_REPOSITORIES: undefined,
+        V6_PILOT_WORKFLOW_REF: undefined,
+        V6_REPOSITORIES: PILOT_REPO,
+        V6_WORKFLOW_TAG: "v6",
+      }),
+      fakeGithub as never,
+    );
+    await expect(
+      officialBroker.exchange({
+        oidc_token: pilotJwt,
+        capability: "review_publish",
+        session_attestation: v5Authority,
+      }),
+    ).rejects.toThrow("broker_v6_pilot_v5_writer_disabled");
   });
 
   it("routes /github/v6/lease/* via worker.fetch to V6PrCoordinator Durable Object and respects admission hold", async () => {
@@ -2500,6 +2518,35 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     });
     expect(badSha.status).toBe(403);
     expect(badSha.body.diagnostic).toMatchObject({ code: "v6_lease_unauthorized_tuple" });
+
+    // Official non-pilot V6_REPOSITORIES + V6_WORKFLOW_TAG accept review-sensei-v6.yml@refs/tags/<tag>.
+    const officialTag = "v6";
+    const officialWorkflowRef = `malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/${officialTag}`;
+    const officialEnv = {
+      ...env,
+      V6_PILOT_REPOSITORIES: undefined,
+      V6_PILOT_WORKFLOW_REF: undefined,
+      V6_PILOT_WORKFLOW_TAG: undefined,
+      V6_REPOSITORIES: PILOT_REPO,
+      V6_WORKFLOW_TAG: officialTag,
+    };
+    provider.registerOidc(
+      "oidc-official-tag",
+      makeClaims({
+        run_id: "20003",
+        run_attempt: "1",
+        job_workflow_ref: officialWorkflowRef,
+        job_workflow_sha: WORKFLOW_SHA,
+      }),
+    );
+    const officialAcq = await engine.handleAcquire(officialEnv, {
+      oidc_token: "oidc-official-tag",
+      pull_request: 43,
+      head_sha: HEAD_SHA_1,
+      capabilities: ["review_publish"],
+    });
+    expect(officialAcq.status).toBe(200);
+    expect(officialAcq.body.state).toBe("ACTIVE");
   });
 
 
@@ -2528,7 +2575,7 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     clock.now = Date.parse("2026-11-02T01:02:00Z");
     provider.registerOidc("onboarded-workflow", makeClaims({
       workflow_ref: PILOT_REPO + "/.github/workflows/review-sensei-review.yml@refs/pull/42/merge",
-      job_workflow_ref: "malsabbagh/review-sensei/.github/workflows/review-sensei-v6-pilot.yml@refs/tags/v6",
+      job_workflow_ref: "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/v6",
     }));
     const request = {
       oidc_token: "onboarded-workflow", pull_request: 42, head_sha: HEAD_SHA_1, capabilities: ["review_publish"],
@@ -2559,7 +2606,7 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
       const claims = makeClaims({
         event_name: event, ref,
         workflow_ref: PILOT_REPO + "/.github/workflows/review-sensei-review.yml@" + ref,
-        job_workflow_ref: "malsabbagh/review-sensei/.github/workflows/review-sensei-v6-pilot.yml@refs/tags/v6",
+        job_workflow_ref: "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/v6",
       });
       provider.registerOidc("entry-" + event, claims);
       const response = await engine.handleStatus(env, { ...admission, oidc_token: "entry-" + event });

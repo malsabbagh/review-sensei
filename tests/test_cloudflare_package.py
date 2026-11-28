@@ -38,14 +38,14 @@ class CloudflarePackageTests(unittest.TestCase):
         import yaml
 
         caller_path = CLOUDFLARE / "fixtures" / "v6-new-install-caller.yml"
-        callee_path = ROOT / ".github" / "workflows" / "review-sensei-v6-pilot.yml"
+        callee_path = ROOT / ".github" / "workflows" / "review-sensei-v6.yml"
         caller = yaml.load(caller_path.read_text(), Loader=yaml.BaseLoader)
         callee = yaml.load(callee_path.read_text(), Loader=yaml.BaseLoader)
         job = caller["jobs"]["review"]
         contract = callee["on"]["workflow_call"]
         self.assertEqual(
             job["uses"],
-            "malsabbagh/review-sensei/.github/workflows/review-sensei-v6-pilot.yml@v6",
+            "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6",
         )
         self.assertLessEqual(set(job["with"]), set(contract["inputs"]))
         self.assertLessEqual(
@@ -58,9 +58,7 @@ class CloudflarePackageTests(unittest.TestCase):
         )
         self.assertEqual(set(job["secrets"]), set(contract["secrets"]))
         self.assertEqual(caller["permissions"], callee["permissions"])
-        self.assertEqual(
-            caller["permissions"], callee["jobs"]["v6-pilot"]["permissions"]
-        )
+        self.assertEqual(caller["permissions"], callee["jobs"]["v6"]["permissions"])
         self.assertEqual(
             set(caller["on"]),
             {
@@ -72,7 +70,7 @@ class CloudflarePackageTests(unittest.TestCase):
         )
         self.assertEqual(job["with"]["event"], "${{ github.event_name }}")
         self.assertEqual(set(caller["jobs"]), {"review"})
-        self.assertEqual(callee["jobs"]["v6-pilot"]["needs"], "plan")
+        self.assertEqual(callee["jobs"]["v6"]["needs"], "plan")
         self.assertNotIn("id-token", callee["jobs"]["plan"]["permissions"])
         self.assertIn("head.repo.full_name == github.repository", job["if"])
 
