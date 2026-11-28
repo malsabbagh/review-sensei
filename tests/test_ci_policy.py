@@ -302,12 +302,20 @@ class ActionPinPolicyTests(InstalledAccountingChecks, unittest.TestCase):
         """
         self.assertEqual(check_workflow_text(text), [])
 
-    def test_public_reusable_workflow_uses_the_managed_v5_tag(self):
+    def test_public_reusable_workflow_uses_the_managed_v5_and_v6_tags(self):
         self.assertEqual(
             check_workflow_text(
                 "jobs:\n  call:\n    uses: "
                 "malsabbagh/review-sensei/.github/workflows/review-sensei-run.yml@"
                 + "v5\n"
+            ),
+            [],
+        )
+        self.assertEqual(
+            check_workflow_text(
+                "jobs:\n  call:\n    uses: "
+                "malsabbagh/review-sensei/.github/workflows/review-sensei-v6-pilot.yml@"
+                + "v6\n"
             ),
             [],
         )
@@ -317,6 +325,9 @@ class ActionPinPolicyTests(InstalledAccountingChecks, unittest.TestCase):
         )
         self.assertEqual(len(violations), 1)
         self.assertIn("40-character commit SHA", violations[0])
+        other_v6 = check_workflow_text("steps:\n  - uses: actions/checkout@v6\n")
+        self.assertEqual(len(other_v6), 1)
+        self.assertIn("40-character commit SHA", other_v6[0])
 
     def test_mutable_or_undocumented_actions_are_rejected(self):
         text = """
@@ -437,13 +448,9 @@ class ActionPinPolicyTests(InstalledAccountingChecks, unittest.TestCase):
         self.assertNotIn("rescan.search(comment_body)", text)
 
     def test_generated_review_workflow_routes_comments_read_only(self):
-        workflow = (
-            Path(__file__).resolve().parents[1]
-            / ".github"
-            / "workflows"
-            / "review-sensei-review.yml"
-        )
-        text = workflow.read_text(encoding="utf-8")
+        root = Path(__file__).resolve().parents[1]
+        v5_workflow = root / "examples" / "github-actions" / "review-sensei-review.yml"
+        text = v5_workflow.read_text(encoding="utf-8")
         # The caller grants no write scope: the broker authorizes every
         # publication, so a widened caller permission can never publish.
         self.assertIn("pull-requests: read", text)
@@ -473,6 +480,32 @@ class ActionPinPolicyTests(InstalledAccountingChecks, unittest.TestCase):
             text,
         )
         self.assertIn("github.event.comment.pull_request_url", text)
+        dogfood = (
+            root / ".github" / "workflows" / "review-sensei-review.yml"
+        ).read_text(encoding="utf-8")
+        for read_perm in (
+            "contents: read",
+            "pull-requests: read",
+            "issues: read",
+            "checks: read",
+            "actions: read",
+            "id-token: write",
+        ):
+            self.assertIn(read_perm, dogfood)
+        for write_perm in (
+            "contents: write",
+            "pull-requests: write",
+            "issues: write",
+            "checks: write",
+            "actions: write",
+        ):
+            self.assertNotIn(write_perm, dogfood)
+        self.assertIn("github.event.issue.pull_request", dogfood)
+        self.assertIn("github.event.comment.user.type == 'User'", dogfood)
+        self.assertIn(
+            'contains(fromJSON(\'["OWNER","MEMBER","COLLABORATOR"]\'), github.event.comment.author_association)',
+            dogfood,
+        )
         repository_gate = text.find(
             '[[ ! "${REPOSITORY}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]'
         )
@@ -532,10 +565,7 @@ class ActionPinPolicyTests(InstalledAccountingChecks, unittest.TestCase):
             "    # and whether anything is published.\n"
             "    needs: resolve-trigger\n"
         )
-        for relative in (
-            ".github/workflows/review-sensei-review.yml",
-            "examples/github-actions/review-sensei-review.yml",
-        ):
+        for relative in ("examples/github-actions/review-sensei-review.yml",):
             with self.subTest(relative=relative):
                 text = (root / relative).read_text(encoding="utf-8")
                 self.assertIn(arm, text)
@@ -1779,12 +1809,25 @@ class ActionPinPolicyTests(InstalledAccountingChecks, unittest.TestCase):
             repo_root / "examples" / "github-actions" / "review-sensei-review.yml"
         ).read_text(encoding="utf-8")
         self.assertEqual(example, _prepared_recovery_workflow("v5"))
-        self.assertEqual(example, dogfood)
-        self.assertEqual(dogfood, _tagged_workflow("v5"))
+        self.assertEqual(example, _tagged_workflow("v5"))
+        self.assertIn("# ReviewSensei setup version: 5", dogfood)
+        self.assertIn("# ReviewSensei new-install channel: v6", dogfood)
+        self.assertEqual(
+            dogfood.count(
+                "uses: malsabbagh/review-sensei/.github/workflows/review-sensei-v6-pilot.yml@v6"
+            ),
+            1,
+        )
+        self.assertIn("id-token: write", dogfood)
+        self.assertIn("github.event.pull_request.head.repo.fork == false", dogfood)
         self.assertIn(
-            "uses: malsabbagh/review-sensei/.github/workflows/review-sensei-run.yml@v5",
+            "github.event.pull_request.head.repo.full_name == github.repository",
             dogfood,
         )
+        for secret in ("OLLAMA_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY"):
+            self.assertIn(f"{secret}: ${{{{ secrets.{secret} }}}}", dogfood)
+        self.assertNotIn("vars.", dogfood)
+        self.assertNotIn("secrets: inherit", dogfood)
 
     def test_bootstrap_validator_refuses_unknown_operations_and_unsafe_refs(self):
         root = Path(__file__).resolve().parents[1]
@@ -2111,10 +2154,7 @@ class ActionPinPolicyTests(InstalledAccountingChecks, unittest.TestCase):
             "inputs.pull_request_number && format('PR #{0} manual', inputs.pull_request_number) || 'manual' }}\""
         )
         root = Path(__file__).resolve().parents[1]
-        for relative in (
-            ".github/workflows/review-sensei-review.yml",
-            "examples/github-actions/review-sensei-review.yml",
-        ):
+        for relative in ("examples/github-actions/review-sensei-review.yml",):
             with self.subTest(relative=relative):
                 text = (root / relative).read_text(encoding="utf-8")
                 self.assertIn(quoted, text)
@@ -3052,12 +3092,18 @@ class ReusablePublishGuardTests(unittest.TestCase):
         for block in _run_blocks(text):
             self.assertNotIn("${{ inputs.", block)
         for v5_file in (
-            ".github/workflows/review-sensei-review.yml",
             ".github/workflows/review-sensei-run.yml",
             "examples/github-actions/review-sensei-review.yml",
         ):
             v5_text = (root / v5_file).read_text(encoding="utf-8")
             self.assertNotIn("review-sensei-v6-pilot.yml", v5_text)
+        dogfood_text = (
+            root / ".github" / "workflows" / "review-sensei-review.yml"
+        ).read_text(encoding="utf-8")
+        self.assertIn(
+            "malsabbagh/review-sensei/.github/workflows/review-sensei-v6-pilot.yml@v6",
+            dogfood_text,
+        )
 
 
 class PythonWorkflowConcurrencyParityTests(unittest.TestCase):

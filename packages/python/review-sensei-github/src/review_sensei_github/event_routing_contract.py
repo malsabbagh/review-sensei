@@ -546,20 +546,37 @@ def inspect_caller_subscription_contract(
                 unapproved.append(f"{trigger_name}:{item}")
 
     if_guards = _extract_job_if_expressions(lines)
-    enforces_non_bot = "github.event.comment.user.type != 'Bot'" in if_guards
+    enforces_non_bot = (
+        "github.event.comment.user.type != 'Bot'" in if_guards
+        or "github.event.comment.user.type == 'User'" in if_guards
+    )
     enforces_associations = all(
         f"github.event.comment.author_association == '{role}'" in if_guards
         for role in ("OWNER", "MEMBER", "COLLABORATOR")
+    ) or (
+        'contains(fromJSON(\'["OWNER","MEMBER","COLLABORATOR"]\'), github.event.comment.author_association)'
+        in if_guards
     )
     enforces_pr_issue = "github.event.issue.pull_request" in if_guards
 
-    expected_permissions = {
+    expected_v5_permissions = {
         "contents": "read",
         "pull-requests": "read",
         "issues": "read",
         "id-token": "write",
     }
-    read_only_caller_permissions = top_permissions == expected_permissions
+    expected_v6_permissions = {
+        "contents": "read",
+        "pull-requests": "read",
+        "issues": "read",
+        "checks": "read",
+        "actions": "read",
+        "id-token": "write",
+    }
+    read_only_caller_permissions = top_permissions in (
+        expected_v5_permissions,
+        expected_v6_permissions,
+    )
 
     return CallerSubscriptionReport(
         pull_request_types=on_triggers.get("pull_request", ()),

@@ -91,7 +91,6 @@ class WriterJobConcurrencyTests(unittest.TestCase):
         copies = {
             "generated": generated,
             "prepared": prepared,
-            "repository": CALLERS[0].read_text(encoding="utf-8"),
             "example": CALLERS[1].read_text(encoding="utf-8"),
         }
         for name, text in copies.items():
@@ -107,6 +106,12 @@ class WriterJobConcurrencyTests(unittest.TestCase):
                 self.assertEqual(set(found), {"review-or-reply"})
                 self.assertNotIn(GROUP_PREFIX, text)
                 self.assertIsNone(_concurrency_group(found["review-or-reply"]))
+        repo_caller = CALLERS[0].read_text(encoding="utf-8")
+        repo_jobs = _job_bodies(repo_caller)
+        self.assertEqual(set(repo_jobs), {"review"})
+        self.assertIn("review-sensei-v6-pilot.yml@v6", repo_caller)
+        self.assertNotIn(GROUP_PREFIX, repo_caller)
+        self.assertIsNone(_concurrency_group(repo_jobs["review"]))
 
     def test_command_path_takes_no_caller_supplied_result_file(self):
         command = _job_bodies(RUN_WORKFLOW.read_text(encoding="utf-8"))["command"]

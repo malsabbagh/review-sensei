@@ -50,6 +50,84 @@ def workflow_data(text):
     return value
 
 
+def _validate_caller_jobs(
+    caller,
+    *,
+    workflow_fragment: str,
+    inputs: dict,
+    required_inputs: set[str],
+    secrets: dict,
+) -> list[str]:
+    calls = []
+    for job in caller.get("jobs", {}).values():
+        if workflow_fragment not in job.get("uses", ""):
+            continue
+        supplied = job.get("with", {})
+        if (
+            not set(supplied) <= set(inputs)
+            or not required_inputs <= set(supplied)
+            or job.get("secrets") == "inherit"
+        ):
+            raise ValueError("caller/reusable invocation or secret contract differs")
+        if not set(job.get("secrets", {})) <= set(secrets):
+            raise ValueError("caller exposes an undeclared secret")
+        calls.append(job["uses"])
+    return calls
+
+
+def _validate_provider_secrets(call: dict) -> dict:
+    secrets = call.get("secrets", {})
+    if set(secrets) != {
+        "OLLAMA_API_KEY",
+        "OPENROUTER_API_KEY",
+        "OPENAI_API_KEY",
+    } or any(value.get("required") is not False for value in secrets.values()):
+        raise ValueError("provider secrets must remain explicitly optional")
+    return secrets
+
+
+def _validate_v6_pilot_surface(root: Path, caller: dict) -> list[str]:
+    pilot_path = ".github/workflows/review-sensei-v6-pilot.yml"
+    pilot_text = root.joinpath(pilot_path).read_bytes().decode("utf-8", errors="strict")
+    pilot = workflow_data(pilot_text)
+    if check_workflow_text(pilot_text, source=pilot_path):
+        raise ValueError(
+            "promoted surface contains unpinned/unsupported Action references"
+        )
+    call = pilot.get("on", {}).get("workflow_call")
+    if not isinstance(call, dict):
+        raise ValueError("promoted v6 pilot runner is not a reusable workflow")
+    inputs = call.get("inputs", {})
+    required = {
+        name
+        for name, spec in inputs.items()
+        if isinstance(spec, dict) and spec.get("required") is True
+    }
+    minimum_required = {"repository", "repository_id", "pull_request_number"}
+    if not minimum_required <= set(inputs) or any(
+        inputs.get(name, {}).get("required") is not True
+        or inputs[name].get("type") != "string"
+        for name in minimum_required
+    ):
+        raise ValueError("v6 pilot invocation identity contract is incompatible")
+    secrets = _validate_provider_secrets(call)
+    for job in pilot.get("jobs", {}).values():
+        permissions = job.get("permissions", pilot.get("permissions", {}))
+        if not isinstance(permissions, dict) or any(
+            v == "write" and k != "id-token" for k, v in permissions.items()
+        ):
+            raise ValueError(
+                "reusable v6 pilot runner expands repository write permissions"
+            )
+    return _validate_caller_jobs(
+        caller,
+        workflow_fragment="/.github/workflows/review-sensei-v6-pilot.yml@",
+        inputs=inputs,
+        required_inputs=required,
+        secrets=secrets,
+    )
+
+
 def validate_surface(root: Path):
     paths = [
         ".github/workflows/review-sensei-run.yml",
@@ -75,29 +153,36 @@ def validate_surface(root: Path):
         for name in required
     ):
         raise ValueError("reusable invocation identity contract is incompatible")
-    secrets = call.get("secrets", {})
-    if set(secrets) != {
-        "OLLAMA_API_KEY",
-        "OPENROUTER_API_KEY",
-        "OPENAI_API_KEY",
-    } or any(value.get("required") is not False for value in secrets.values()):
-        raise ValueError("provider secrets must remain explicitly optional")
-    calls = []
-    for job in caller.get("jobs", {}).values():
-        if "/.github/workflows/review-sensei-run.yml@" not in job.get("uses", ""):
-            continue
-        supplied = job.get("with", {})
-        if (
-            not set(supplied) <= set(inputs)
-            or not required <= set(supplied)
-            or job.get("secrets") == "inherit"
-        ):
-            raise ValueError("caller/reusable invocation or secret contract differs")
-        if not set(job.get("secrets", {})) <= set(secrets):
-            raise ValueError("caller exposes an undeclared secret")
-        calls.append(job["uses"])
+    secrets = _validate_provider_secrets(call)
+    calls = _validate_caller_jobs(
+        caller,
+        workflow_fragment="/.github/workflows/review-sensei-run.yml@",
+        inputs=inputs,
+        required_inputs=required,
+        secrets=secrets,
+    )
+    if not calls:
+        calls = _validate_v6_pilot_surface(root, caller)
     if not calls:
         raise ValueError("promoted caller does not invoke the reusable runner")
+    example_path = root / "examples" / "github-actions" / "review-sensei-review.yml"
+    if example_path.is_file():
+        example_text = example_path.read_bytes().decode("utf-8", errors="strict")
+        if check_workflow_text(
+            example_text, source="examples/github-actions/review-sensei-review.yml"
+        ):
+            raise ValueError(
+                "promoted surface contains unpinned/unsupported Action references"
+            )
+        example_calls = _validate_caller_jobs(
+            workflow_data(example_text),
+            workflow_fragment="/.github/workflows/review-sensei-run.yml@",
+            inputs=inputs,
+            required_inputs=required,
+            secrets=secrets,
+        )
+        if not example_calls:
+            raise ValueError("example v5 caller does not invoke the reusable runner")
     jobs = runner.get("jobs", {})
     bootstrap = jobs.get("bootstrap", {})
     if bootstrap.get("permissions") != {"contents": "read"}:

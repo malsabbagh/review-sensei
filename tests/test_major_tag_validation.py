@@ -599,7 +599,11 @@ class SurfaceTests(unittest.TestCase):
             root = Path(temp)
             folder = root / ".github/workflows"
             folder.mkdir(parents=True)
-            for name in ["review-sensei-run.yml", "review-sensei-review.yml"]:
+            for name in [
+                "review-sensei-run.yml",
+                "review-sensei-review.yml",
+                "review-sensei-v6-pilot.yml",
+            ]:
                 text = (ROOT / ".github/workflows" / name).read_text()
                 if name == "review-sensei-run.yml":
                     data = surface.workflow_data(text)
@@ -653,6 +657,7 @@ class SurfaceTests(unittest.TestCase):
     def test_incompatible_install_secret_permission_and_metadata_paths_fail(self):
         original = (ROOT / ".github/workflows/review-sensei-run.yml").read_text()
         caller = (ROOT / ".github/workflows/review-sensei-review.yml").read_text()
+        pilot = (ROOT / ".github/workflows/review-sensei-v6-pilot.yml").read_text()
         for old, new in [
             ('"review-sensei==$expected_version"', '"review-sensei"'),
             ("GITHUB_TOKEN: ${{ github.token }}", 'GITHUB_TOKEN: ""'),
@@ -674,6 +679,7 @@ class SurfaceTests(unittest.TestCase):
                     original.replace(old, new)
                 )
                 (folder / "review-sensei-review.yml").write_text(caller)
+                (folder / "review-sensei-v6-pilot.yml").write_text(pilot)
                 with self.subTest(old=old), self.assertRaises(ValueError):
                     surface.validate_surface(root)
 
@@ -1180,7 +1186,7 @@ class FullGateTests(unittest.TestCase):
         self.assertEqual(receipt["github_wheel_sha256"], "e" * 64)
         self.assertEqual(receipt["pypi_publication"], self.publication)
         self.assertTrue(receipt["surface"]["data_only"])
-        self.assertEqual(len(receipt["source_data_sha256"]), 5)
+        self.assertEqual(len(receipt["source_data_sha256"]), 7)
         self.assertFalse(any("packages/npm/" in path for path in self.reads))
         manifest = (ROOT / installer.HOSTED_MANIFEST).read_bytes()
         self.assertEqual(

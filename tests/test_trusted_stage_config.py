@@ -254,18 +254,25 @@ class CallerRunnerInputContractTests(unittest.TestCase):
             with self.subTest(input=retired):
                 self.assertNotIn(retired, runner_inputs)
         callers = {
-            "repo": REPO_CALLER.read_text(encoding="utf-8"),
             "example": EXAMPLE_CALLER.read_text(encoding="utf-8"),
             "generated": _tagged_workflow("v5"),
             "generated-stable": _tagged_workflow("stable"),
             "historical-parity": _provider_parity_workflow("v4"),
         }
         self.assertEqual(callers["example"], _prepared_recovery_workflow("v5"))
+        repo_caller = REPO_CALLER.read_text(encoding="utf-8")
         self.assertIn(
-            "malsabbagh/review-sensei/.github/workflows/review-sensei-run.yml@v5",
-            callers["repo"],
+            "malsabbagh/review-sensei/.github/workflows/review-sensei-v6-pilot.yml@v6",
+            repo_caller,
         )
-        for name in ("repo", "example", "generated", "generated-stable"):
+        for secret in (
+            "OLLAMA_API_KEY",
+            "OPENROUTER_API_KEY",
+            "OPENAI_API_KEY",
+        ):
+            self.assertIn(f"{secret}: ${{{{ secrets.{secret} }}}}", repo_caller)
+        self.assertNotIn("stages_dir", repo_caller)
+        for name in ("example", "generated", "generated-stable"):
             with self.subTest(caller=name):
                 passed = caller_reusable_with_keys(callers[name])
                 self.assertEqual(

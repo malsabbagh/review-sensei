@@ -362,9 +362,9 @@ class CloudflarePackageTests(unittest.TestCase):
         self.assertEqual(_released_runner_switch_v4_workflow("v4"), canonical)
         self.assertEqual(
             _tagged_workflow("v5"),
-            (ROOT / ".github" / "workflows" / "review-sensei-review.yml").read_text(
-                encoding="utf-8"
-            ),
+            (
+                ROOT / "examples" / "github-actions" / "review-sensei-review.yml"
+            ).read_text(encoding="utf-8"),
         )
         ts_source = (
             CLOUDFLARE / "src" / "released-runner-switch-v4-caller.ts"
