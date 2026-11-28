@@ -48,7 +48,7 @@ jobs:
         github.event.comment.user.type == 'User' &&
         contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
         (contains(github.event.comment.body, '@reviewsensei') || contains(github.event.comment.body, '@sensei'))))
-    uses: malsabbagh/review-sensei/.github/workflows/review-sensei-v6-pilot.yml@v6
+    uses: malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6
     with:
       repository: ${{ github.repository }}
       repository_id: ${{ github.repository_id }}

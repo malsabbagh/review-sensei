@@ -4,7 +4,8 @@ The checker intentionally reads workflow text without executing or resolving
 any workflow expressions. Local actions and Docker actions are valid without a
 commit SHA; third-party actions must carry a full 40-character SHA and an
 inline release-tag comment, except for the public ReviewSensei reusable
-workflow whose protected `@v5` tag is the setup-v4 update channel. A single
+workflows whose protected `@v5` and `@v6` tags are the operator-managed
+update channels. A single
 workflow must also pin each Action repository at exactly one commit.
 """
 
@@ -22,6 +23,7 @@ _WORKFLOW_SUFFIXES = {".yaml", ".yml"}
 _PUBLIC_REUSABLE_TAGS = frozenset(
     {
         "malsabbagh/review-sensei/.github/workflows/review-sensei-run.yml@v5",
+        "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6",
     }
 )
 
@@ -93,8 +95,8 @@ def check_workflow_text(text: str, *, source: str = "workflow") -> list[str]:
         reference = match.group("reference")
         if reference.startswith("./") or reference.startswith("docker://"):
             continue
-        # The ReviewSensei reusable workflow is intentionally the sole
-        # tag-following dependency: v5 is the operator-managed release channel.
+        # The ReviewSensei reusable workflows are intentionally the sole
+        # tag-following dependencies: v5 and v6 are operator-managed channels.
         # The broker resolves the tag and verifies the executing SHA at runtime.
         if reference in _PUBLIC_REUSABLE_TAGS:
             continue

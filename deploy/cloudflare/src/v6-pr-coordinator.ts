@@ -1,4 +1,4 @@
-import { V6_ONBOARDING_TAG, onboardingRuntimeMatches, requireV6Admission, verifyOnboardingEventRef } from "./v6-onboarding";
+import { V6_ONBOARDING_TAG, onboardingRuntimeMatches, requireV6Admission, v6RollbackRepositories, verifyOnboardingEventRef } from "./v6-onboarding";
 import { DurableObject } from "cloudflare:workers";
 import { brokerDiagnostic } from "./broker-diagnostics";
 import type { BrokerDispatchControl } from "./broker-dispatch-control";
@@ -1524,14 +1524,14 @@ export class V6PrCoordinatorEngine {
       host,
       clockMarginMs,
       crypto: escrowCrypto,
-      rollbackRepos: parseRepositoryCsv(env.V6_PILOT_ROLLBACK_REPOSITORIES),
+      rollbackRepos: v6RollbackRepositories(env),
       readToken,
     };
   }
 
   private async verifyPinnedWorkflow(env: WorkerEnv, claims: OidcClaims): Promise<void> {
-    const pinnedRef = env.V6_PILOT_WORKFLOW_REF?.trim();
-    const pinnedTag = env.V6_PILOT_WORKFLOW_TAG?.trim();
+    const pinnedRef = env.V6_WORKFLOW_REF?.trim() || env.V6_PILOT_WORKFLOW_REF?.trim();
+    const pinnedTag = env.V6_WORKFLOW_TAG?.trim() || env.V6_PILOT_WORKFLOW_TAG?.trim();
 
     if (pinnedRef) {
       if (claims.job_workflow_ref !== pinnedRef) {

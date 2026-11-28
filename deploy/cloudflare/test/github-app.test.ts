@@ -1079,7 +1079,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
       expect(await new GitHubSetupService(runtime, fake).process(initial)).toMatchObject([{ status: "created" }]);
       const tree = fake.requests.find(({ path }) => path.endsWith("/git/trees"))?.body?.tree as Array<{path: string; content: string}>;
       const workflow = tree.find(({ path }) => path === SETUP_FILE_PATHS[0])?.content;
-      expect(workflow).toContain("malsabbagh/review-sensei/.github/workflows/review-sensei-v6-pilot.yml@v6");
+      expect(workflow).toContain("malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6");
       expect(workflow).toContain("# ReviewSensei v6 installation ID: " + installationId);
       expect(fake.requests.find(({ path, method }) => method === "POST" && path.endsWith("/pulls"))?.body)
         .toMatchObject({ head: "review-sensei/setup-v6-" + installationId });
@@ -1096,7 +1096,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
     expect(await new GitHubSetupService(runtime, fake).process(initial)).toMatchObject([{ status: "created" }]);
     const tree = fake.requests.find(({ path }) => path.endsWith("/git/trees"))?.body?.tree as Array<{path: string; content: string}>;
     expect(tree.map(file => file.path)).toEqual([SETUP_FILE_PATHS[0]]);
-    expect(tree[0]?.content).toContain("review-sensei-v6-pilot.yml@v6");
+    expect(tree[0]?.content).toContain("review-sensei-v6.yml@v6");
     expect(fake.requests.some(({ path, method }) => method === "POST" && path.endsWith("/pulls"))).toBe(true);
   });
 
@@ -1441,7 +1441,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
       const receipt = /^# ReviewSensei v6 enrollment receipt: ([A-Za-z0-9_-]{43})$/m.exec(caller)?.[1];
       const callee = /^    uses: (.+)@v6$/m.exec(caller)?.[1];
       expect(receipt).toBeDefined();
-      expect(callee).toBe("malsabbagh/review-sensei/.github/workflows/review-sensei-v6-pilot.yml");
+      expect(callee).toBe("malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml");
       const claims: oidc.OidcClaims = {
         iss: "https://token.actions.githubusercontent.com", aud: "sts.reviewsensei.dev", exp: 2, iat: 1,
         sub: "fixture", jti: "fixture", repository: "acme/widgets", repository_owner: "acme",
