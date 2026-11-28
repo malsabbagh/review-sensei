@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import type { WorkerEnv, WorkerExecution } from "../src/env";
 import { signSetupCursor, verifySetupCursor } from "../src/signed-mac";
@@ -147,6 +148,68 @@ describe("signed setup continuation", () => {
       expect(logged).not.toContain("secret-name");
     } finally {
       error.mockRestore();
+    }
+  });
+
+  it("holds an already-queued v6 continuation when onboarding is paused", async () => {
+    const startAt = "2026-11-28T11:00:00Z";
+    const tagObject = "e".repeat(40);
+    const sourceSha = "f".repeat(40);
+    const policySha256 = createHash("sha256")
+      .update(JSON.stringify([Date.parse(startAt), tagObject, sourceSha]))
+      .digest("hex");
+    const calls: string[] = [];
+    const processed: string[] = [];
+    const runtime = {
+      ...env(),
+      SELF: {
+        fetch: async (input: RequestInfo | URL) => {
+          calls.push(String(input));
+          return new Response("{}", { status: 202 });
+        },
+      },
+      V6_NEW_INSTALL_ONBOARDING: JSON.stringify({
+        app_id: 12345,
+        setup_enabled: false,
+        start_at: startAt,
+        tag_object: tagObject,
+        source_sha: sourceSha,
+        activations: [],
+      }),
+    } as unknown as WorkerEnv;
+    const cursor = await signSetupCursor(KEY, {
+      installationId: 2468,
+      deliveryId: "delivery-queued",
+      page: 1,
+      offset: 0,
+      expiry: Date.now() + 60_000,
+      listingSha256: "",
+      failureCount: 0,
+      onboarding: {
+        createdAt: Date.parse("2026-11-28T12:00:00Z"),
+        policySha256,
+        repositoryIds: [101, 102],
+      },
+    });
+    const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+    const installationSetupView = vi.fn();
+    try {
+      const result = await runSignedSetupStep(runtime, cursor, { waitUntil: () => undefined }, {
+        github: { installationSetupView } as never,
+        processRepository: async (repository) => {
+          processed.push(repository);
+        },
+      });
+      expect(result).toBe("held");
+      expect(processed).toEqual([]);
+      expect(calls).toEqual([]);
+      expect(installationSetupView).not.toHaveBeenCalled();
+      expect(info).toHaveBeenCalledWith("github_setup_held", {
+        delivery_id: "delivery-queued",
+        reason: "v6_onboarding_paused",
+      });
+    } finally {
+      info.mockRestore();
     }
   });
 });

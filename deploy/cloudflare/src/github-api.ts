@@ -806,7 +806,12 @@ export class GitHubApi {
     return typeof id === "number" && Number.isSafeInteger(id) && id > 0 ? id : null;
   }
 
+  /** Verify the live installation ID and UTC epoch-millisecond creation time match. */
   async installationGenerationMatches(repository: string, installationId: number, createdAt: number): Promise<boolean> {
+    if (!Number.isSafeInteger(installationId) || installationId <= 0 ||
+        !Number.isSafeInteger(createdAt) || createdAt <= 0) {
+      return false;
+    }
     const data = await this.repositoryInstallation(repository);
     return data?.id === installationId && typeof data.created_at === "string" &&
       Date.parse(data.created_at) === createdAt && data.suspended_at == null;

@@ -29,9 +29,10 @@ from review_sensei_github.v6_pilot_runner import (
     run_v6_pilot_cli,
 )
 from review_sensei_github.v6_recovery_ledger import extract_v6_record_markers
-from review_sensei_github.v6_workflow_event import plan_workflow
+from review_sensei_github.v6_workflow_event import plan_workflow, workflow_plan_digest
 
 from review_sensei.errors import ReviewInputError
+from review_sensei.hosted import plan_hosted_execution
 from review_sensei.models import ProviderResponse, ReviewResult
 from tests.test_v6_one_writer_runner import (
     APP_ID,
@@ -243,10 +244,10 @@ class InstalledWorkflowTests(unittest.TestCase):
                 ),
             )
         )
-        registry = self.sandbox.enter_context(
+        self.registry = self.sandbox.enter_context(
             patch("review_sensei_github.v6_workflow_event.default_registry")
         )
-        registry.return_value.create.return_value = self.provider
+        self.registry.return_value.create.return_value = self.provider
         self.sandbox.enter_context(
             patch.dict(
                 os.environ,
@@ -342,7 +343,15 @@ class InstalledWorkflowTests(unittest.TestCase):
             event.update(action="opened", pull_request=self.pull)
         return copy.deepcopy(event)
 
-    def invoke(self, kind, payload=None, *, plan=False):
+    def invoke(
+        self,
+        kind,
+        payload=None,
+        *,
+        plan=False,
+        extra_args=(),
+        env_overrides=None,
+    ):
         path = self.tmp / "event.json"
         path.write_text(
             json.dumps(payload if payload is not None else self.event(kind)),
@@ -366,6 +375,8 @@ class InstalledWorkflowTests(unittest.TestCase):
             "REPOSITORY_ID": str(REPO_ID),
             "POLICY_ROOT": str(self.tmp),
         }
+        if env_overrides:
+            env.update(env_overrides)
         with patch.dict(os.environ, env), redirect_stdout(io.StringIO()):
             if plan:
                 plan_workflow()
@@ -393,6 +404,7 @@ class InstalledWorkflowTests(unittest.TestCase):
                     str(self.tmp / "result.json"),
                     "--step-summary-path",
                     str(self.tmp / "summary"),
+                    *extra_args,
                 ]
             )
         return json.loads((self.tmp / "result.json").read_text())
@@ -663,3 +675,290 @@ class InstalledWorkflowTests(unittest.TestCase):
                 self.invoke(event)
         self.provider.complete.assert_not_called()
         self.assertEqual(self.writes, [])
+
+    def _reset_pr_surface(self):
+        self.pr = _SimulatedPRSurface()
+        self.store = _SimulatedCoordinatorStore(clock=lambda: self.now, pr=self.pr)
+        self.coordinator = V6CoordinatorClient(
+            base_url="https://coordinator.invalid",
+            oidc_token_provider=lambda: "fixture",
+            opener=self.store.opener,
+            clock=lambda: self.now,
+        )
+        self.sandbox.enter_context(
+            patch(
+                "review_sensei_github.v6_pilot_runner.V6CoordinatorClient",
+                return_value=self.coordinator,
+            )
+        )
+        self.writes.clear()
+
+    def test_mention_provider_model_and_endpoint_overrides_in_both_modes(self):
+        config_path = self.tmp / ".reviewsensei.yml"
+        overrides = (
+            "--provider",
+            "openai-compatible",
+            "--model",
+            "custom-model",
+            "--provider-base-url",
+            "https://custom.example/v1",
+            "--allow-custom-endpoint",
+        )
+        for writes in (False, True):
+            config_path.write_text(
+                f"schema: 1\ngithub:\n  writes: {'true' if writes else 'false'}\n",
+                encoding="utf-8",
+            )
+            for kind in ("issue_comment", "pull_request_review_comment"):
+                with self.subTest(writes=writes, kind=kind):
+                    self._reset_pr_surface()
+                    self.registry.reset_mock()
+                    self.provider.complete.reset_mock()
+                    comment_id = 180 if writes else 18
+                    source = {**self.source, "id": comment_id}
+                    payload = self.event(kind)
+                    payload["comment"] = source
+                    status_cm = (
+                        patch.object(
+                            self.coordinator,
+                            "status",
+                            return_value=SimpleNamespace(
+                                state="IDLE", slot_key="fixture"
+                            ),
+                        )
+                        if not writes
+                        else ExitStack()
+                    )
+                    with (
+                        status_cm,
+                        patch.object(
+                            self.http,
+                            "request",
+                            side_effect=lambda method, path, *, token, _s=source: (
+                                (200, _s)
+                                if path.endswith(f"/comments/{comment_id}")
+                                else self.get(method, path, token=token)
+                            ),
+                        ),
+                        patch.object(
+                            self.http,
+                            "paginate",
+                            side_effect=lambda *, path, token, _s=source, **kw: (
+                                [self.root, _s]
+                                if path.endswith("/comments")
+                                else self.paginate(path=path, token=token, **kw)
+                            ),
+                        ),
+                    ):
+                        result = self.invoke(
+                            kind,
+                            payload,
+                            extra_args=overrides,
+                            env_overrides={"OPENAI_API_KEY": "sk-test-custom"},
+                        )
+                    self.assertEqual(
+                        result["status"],
+                        "completed" if writes else "analyzed",
+                        result,
+                    )
+                    settings = self.registry.return_value.create.call_args.args[0]
+                    self.assertEqual(settings.name, "openai-compatible")
+                    self.assertEqual(settings.model, "custom-model")
+                    self.assertEqual(settings.base_url, "https://custom.example/v1")
+                    self.assertTrue(settings.allow_custom_endpoint)
+
+    def test_mention_rejects_disallowed_endpoint_and_plan_drift_before_inference(self):
+        config_path = self.tmp / ".reviewsensei.yml"
+        for writes in (False, True):
+            config_path.write_text(
+                f"schema: 1\ngithub:\n  writes: {'true' if writes else 'false'}\n",
+                encoding="utf-8",
+            )
+            with self.subTest(case="disallowed-endpoint", writes=writes):
+                self._reset_pr_surface()
+                self.provider.complete.reset_mock()
+                self.registry.reset_mock()
+                status_cm = (
+                    patch.object(
+                        self.coordinator,
+                        "status",
+                        return_value=SimpleNamespace(state="IDLE", slot_key="fixture"),
+                    )
+                    if not writes
+                    else ExitStack()
+                )
+                with status_cm:
+                    result = self.invoke(
+                        "issue_comment",
+                        extra_args=(
+                            "--provider",
+                            "openai-compatible",
+                            "--model",
+                            "custom-model",
+                            "--provider-base-url",
+                            "https://custom.example/v1",
+                        ),
+                        env_overrides={"OPENAI_API_KEY": "sk-test-custom"},
+                    )
+                self.assertEqual(result["status"], "hold", result)
+                self.assertEqual(result["diagnostic"], "v6_invalid_provider_endpoint")
+                self.registry.return_value.create.assert_not_called()
+                self.provider.complete.assert_not_called()
+
+        expected_sha = workflow_plan_digest(plan_hosted_execution())
+        for extra in (
+            ("--model", "drifted-model"),
+            (
+                "--provider-base-url",
+                "https://custom.example/v1",
+                "--allow-custom-endpoint",
+            ),
+        ):
+            with self.subTest(extra=extra), self.assertRaises(ReviewInputError) as ctx:
+                self.invoke(
+                    "issue_comment",
+                    extra_args=extra,
+                    env_overrides={"V6_EXPECTED_PLAN_SHA": expected_sha},
+                )
+            self.assertEqual(ctx.exception.diagnostic, "v6_workflow_plan_changed")
+        self.registry.return_value.create.assert_not_called()
+        self.provider.complete.assert_not_called()
+
+    def test_root_inline_mention_uses_own_id_and_rejects_malformed_root(self):
+        for case in ("omitted", "explicit-none"):
+            with self.subTest(case=case):
+                self._reset_pr_surface()
+                self.provider.complete.reset_mock()
+                root_comment = {**self.root, "body": "@reviewsensei explain this root"}
+                if case == "omitted":
+                    root_comment.pop("in_reply_to_id", None)
+                payload = self.event("pull_request_review_comment")
+                payload["comment"] = root_comment
+                with (
+                    patch.object(
+                        self.http,
+                        "request",
+                        side_effect=lambda method, path, *, token, _rc=root_comment: (
+                            (200, _rc)
+                            if path.endswith("/comments/17")
+                            else self.get(method, path, token=token)
+                        ),
+                    ),
+                    patch.object(
+                        self.http,
+                        "paginate",
+                        side_effect=lambda *, path, token, _rc=root_comment, **kw: (
+                            [_rc]
+                            if path.endswith("/comments")
+                            else self.paginate(path=path, token=token, **kw)
+                        ),
+                    ),
+                ):
+                    result = self.invoke("pull_request_review_comment", payload)
+                self.assertEqual(result["status"], "completed", result)
+                self.assertEqual(len(self.writes), 1)
+                self.assertTrue(self.writes[0].endswith("/comments/17/replies"))
+
+        for bad_root in (0, -1, True, "17", {}):
+            with self.subTest(bad_root=bad_root):
+                self.provider.complete.reset_mock()
+                bad_comment = {
+                    **self.root,
+                    "body": "@reviewsensei explain this root",
+                    "in_reply_to_id": bad_root,
+                }
+                payload = self.event("pull_request_review_comment")
+                payload["comment"] = bad_comment
+                with self.assertRaisesRegex(ReviewInputError, "v6_invalid_thread_root"):
+                    self.invoke("pull_request_review_comment", payload)
+                self.provider.complete.assert_not_called()
+
+    def test_workflow_event_cli_contract_rejects_invalid_combinations(self):
+        event_path = self.tmp / "event.json"
+        event_path.write_text(json.dumps(self.event("pull_request")), encoding="utf-8")
+        base_argv = [
+            "--repository",
+            self.slug,
+            "--repository-id",
+            str(REPO_ID),
+            "--pull-request",
+            str(PR_NUMBER),
+            "--workflow-sha",
+            WORKFLOW_SHA,
+            "--event",
+            "pull_request",
+            "--head-sha",
+            HEAD_A,
+            "--workflow-event-path",
+            str(event_path),
+            "--outcome",
+            str(self.tmp / "bad.json"),
+        ]
+        for extra in (
+            ["--analyze-fresh-pr"],  # missing --policy-root
+            ["--policy-root", str(self.tmp)],  # missing --analyze-fresh-pr
+            [
+                "--analyze-fresh-pr",
+                "--policy-root",
+                str(self.tmp),
+                "--initial-findings-json",
+                str(self.tmp / "findings.json"),
+            ],
+            [
+                "--analyze-fresh-pr",
+                "--policy-root",
+                str(self.tmp),
+                "--affirmative-non-submission",
+            ],
+        ):
+            with (
+                self.subTest(extra=extra),
+                self.assertRaisesRegex(
+                    ReviewInputError, "trusted fresh-analysis configuration"
+                ),
+            ):
+                run_v6_pilot_cli(base_argv + extra)
+
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GITHUB_EVENT_NAME": "pull_request",
+                    "GITHUB_REF": f"refs/pull/{PR_NUMBER}/merge",
+                },
+            ),
+            self.assertRaisesRegex(ReviewInputError, "derived from the event"),
+        ):
+            run_v6_pilot_cli(
+                base_argv
+                + [
+                    "--analyze-fresh-pr",
+                    "--policy-root",
+                    str(self.tmp),
+                    "--effect-kind",
+                    "issue_reply",
+                ]
+            )
+
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GITHUB_EVENT_NAME": "pull_request",
+                    "GITHUB_REF": f"refs/pull/{PR_NUMBER}/merge",
+                },
+            ),
+            self.assertRaisesRegex(
+                ReviewInputError, "operation identity differs from the event"
+            ),
+        ):
+            run_v6_pilot_cli(
+                base_argv
+                + [
+                    "--analyze-fresh-pr",
+                    "--policy-root",
+                    str(self.tmp),
+                    "--operation-id",
+                    "wrong-op-id",
+                ]
+            )

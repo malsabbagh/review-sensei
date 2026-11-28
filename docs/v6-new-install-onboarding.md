@@ -21,8 +21,10 @@ reuses the existing proposal or respects its closure, including after cleanup.
 A later install gets a distinct installation ID. An exact managed v5 workflow
 can be replaced at its existing path. The replacement leaves repository
 configuration, cleanup workflow, unrelated workflows, and PR recovery evidence
-in place. An edited caller, competing setup PR, incomplete open-PR read, or
-activation from a different installation generation holds the proposal.
+in place. The Worker scans up to 500 open pull requests across five pages of
+100 before opening a proposal; an edited caller, competing setup PR,
+incomplete open-PR read (`skipped_open_pull_requests_incomplete`), or activation
+from a different installation generation holds the proposal.
 
 The optional `V6_NEW_INSTALL_ONBOARDING` variable is a bounded JSON object.
 
@@ -34,9 +36,19 @@ The optional `V6_NEW_INSTALL_ONBOARDING` variable is a bounded JSON object.
 | `tag_object`, `source_sha` | Exact signed annotated `v6` object and peeled immutable release commit |
 | `activations` | Array, initially empty. Each entry has `installation_id`, `repository_id`, lowercase `repository`, the proposal's signed `receipt`, and optional observed UTC `fenced_at`. |
 
-Unconfigured production keeps its current setup and broker behavior.
-`setup_enabled=false` pauses post-cutoff proposals and preserves active
-fences. The bounded activation list is for a limited rollout. Wider use needs
+Unconfigured production (`V6_NEW_INSTALL_ONBOARDING` unset) keeps its current
+setup and broker behavior. When `V6_NEW_INSTALL_ONBOARDING` is configured with
+`setup_enabled=false` (or omitted), post-cutoff `installation.created`
+deliveries and any already-queued v6 continuations are intentionally held
+(`v6_onboarding_paused`): no setup PR is opened, no fallback to v5 occurs, and
+existing `activations` and v5 writer fences stay active. To resume held
+deliveries after enabling `setup_enabled=true`, redeliver the original
+authenticated `installation.created` webhook from the GitHub App's Recent
+Deliveries within GitHub's 3-day webhook delivery retention window (or perform
+a deliberate reinstall if the retention window has passed). Repeated
+redelivery is idempotent and opens at most one setup PR per repository via the
+deterministic `review-sensei/setup-v6-<installation-id>` branch history check.
+The bounded activation list is for a limited rollout. Wider use needs
 a reviewed way to maintain the same rollout evidence without expanding the PR
 recovery ledger.
 

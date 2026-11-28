@@ -25,7 +25,12 @@ import {
   processDelivery,
 } from "./github-app";
 import { freshSetupCursor, signSetupCursor } from "./signed-mac";
-import { requireV6Admission, attestInstallDelivery, verifyOnboardingEventRef } from "./v6-onboarding";
+import {
+  V6_ONBOARDING_PAUSED_CODE,
+  requireV6Admission,
+  attestInstallDelivery,
+  verifyOnboardingEventRef,
+} from "./v6-onboarding";
 import { runSignedSetupStep, scheduleSetupContinue } from "./setup-step";
 
 export { V6PrCoordinator };
@@ -52,7 +57,8 @@ export function setupErrorCode(error: unknown): string {
   const message = error instanceof Error ? error.message.trim() : "";
   if (/^github_[a-z0-9_]{1,80}$/.test(message) ||
       message === "v6_installation_identity_unavailable" ||
-      message === "v6_installation_selection_unavailable") {
+      message === "v6_installation_selection_unavailable" ||
+      message === V6_ONBOARDING_PAUSED_CODE) {
     return message;
   }
   if (message === "GitHub App installation lacks setup permissions") {
@@ -640,6 +646,17 @@ async function webhook(
   } catch (error) {
     if (error instanceof WebhookPayloadError) {
       return response({ accepted: false }, 202);
+    }
+    if (error instanceof Error && error.message === V6_ONBOARDING_PAUSED_CODE) {
+      console.info("github_setup_held", {
+        delivery_id: deliveryId,
+        reason: V6_ONBOARDING_PAUSED_CODE,
+      });
+      return response(
+        { accepted: true, held: true, reason: V6_ONBOARDING_PAUSED_CODE },
+        202,
+        true,
+      );
     }
     const errorCode = setupErrorCode(error);
     console.error("github_setup_failed", {

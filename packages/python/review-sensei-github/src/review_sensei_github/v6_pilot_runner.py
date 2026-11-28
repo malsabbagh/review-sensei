@@ -675,7 +675,12 @@ class V6PilotRunner:
             if operation is not None and operation.conversation is not None:
                 calls = "unknown"
                 reply, _ = analyze_mention(
-                    operation, _load_trusted_configuration(config.policy_root)
+                    operation,
+                    _load_trusted_configuration(config.policy_root),
+                    provider=config.provider,
+                    model=config.model,
+                    provider_base_url=config.provider_base_url,
+                    allow_custom_endpoint=config.allow_custom_endpoint,
                 )
                 calls = reply[0]["provider_calls"]
                 body = reply[0]["body"]
@@ -1689,7 +1694,21 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
                 cli_model=options.model,
                 environ=filtered_hosted_environ(),
             )
-            if workflow_plan_digest(current) != expected_plan:
+            effective_base_url = (
+                options.provider_base_url.strip()
+                if isinstance(options.provider_base_url, str)
+                and options.provider_base_url.strip()
+                else current.base_url
+            )
+            effective_allow_custom = (
+                bool(options.allow_custom_endpoint) or current.allow_custom_endpoint
+            )
+            effective_current = replace(
+                current,
+                base_url=effective_base_url,
+                allow_custom_endpoint=effective_allow_custom,
+            )
+            if workflow_plan_digest(effective_current) != expected_plan:
                 raise ReviewInputError(
                     "trusted inference plan changed",
                     diagnostic="v6_workflow_plan_changed",
@@ -1774,7 +1793,12 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
                 capabilities=(mention.operation,),
                 observed_evidence_digests=(mention.source_digest or "",),
                 initial_result_loader=lambda: analyze_mention(
-                    mention, _load_trusted_configuration(options.policy_root)
+                    mention,
+                    _load_trusted_configuration(options.policy_root),
+                    provider=options.provider,
+                    model=options.model,
+                    provider_base_url=options.provider_base_url,
+                    allow_custom_endpoint=options.allow_custom_endpoint,
                 ),
             )
     outcome = run_v6_pilot(

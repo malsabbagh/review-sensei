@@ -1,9 +1,10 @@
 import {
+  V6_ONBOARDING_PAUSED_CODE,
   V6_ONBOARDING_TAG,
   generateOnboardingReceipt,
   onboardingRuntimeMatches,
   readV6Onboarding,
-  setupSelectionMatches,
+  setupSelectionStatus,
   type V6Onboarding,
 } from "./v6-onboarding";
 import type { WorkerEnv } from "./env";
@@ -61,6 +62,8 @@ export const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024;
 const MAX_SETUP_FILE_BYTES = 128 * 1024;
 const SETUP_BRANCH_PREFIX = "review-sensei/setup-v5";
 const SETUP_COMMIT_MESSAGE = "Add ReviewSensei review setup files";
+const OPEN_SETUP_SCAN_PAGE_SIZE = 100;
+const MAX_OPEN_SETUP_SCAN_PAGES = 5;
 const SETUP_APP_LOGIN = "reviewsensei[bot]";
 const REPOSITORY_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const DELIVERY_ID_PATTERN = /^[\x21-\x7e]{1,200}$/;
@@ -722,9 +725,11 @@ export class GitHubSetupService {
     }
 
     const onboarding = readV6Onboarding(this.env);
-    if (delivery.onboarding !== undefined &&
-        (onboarding === null || !(await setupSelectionMatches(onboarding, delivery.onboarding)))) {
-      throw new GitHubSetupError("configuration_unavailable");
+    if (delivery.onboarding !== undefined) {
+      if (onboarding === null) throw new GitHubSetupError("configuration_unavailable");
+      const selectionState = await setupSelectionStatus(onboarding, delivery.onboarding);
+      if (selectionState === "paused") throw new GitHubSetupError(V6_ONBOARDING_PAUSED_CODE);
+      if (selectionState !== "matched") throw new GitHubSetupError("configuration_unavailable");
     }
     const publicWorkflowTag = validatePublicWorkflowTag(
       this.env.PUBLIC_WORKFLOW_TAG ?? "",
@@ -862,8 +867,12 @@ export class GitHubSetupService {
       if (prior !== null) return { repository, status: "skipped_pull_request_exists", pull_request_number: prior };
 
       if (selection !== undefined) {
-        if (await this.hasCompetingSetupPullRequest(repository, installationToken, installBranch, id)) {
+        const competing = await this.scanCompetingSetupPullRequests(repository, installationToken, installBranch, id);
+        if (competing === "competing") {
           return { repository, status: "skipped_unknown_setup" };
+        }
+        if (competing === "incomplete") {
+          return { repository, status: "skipped_open_pull_requests_incomplete" };
         }
         const runtime = await this.github.publicWorkflowRuntimeShas(V6_ONBOARDING_TAG);
         if (!onboardingRuntimeMatches(policy, runtime)) throw new GitHubSetupError("public_workflow_ref_invalid");
@@ -965,10 +974,12 @@ export class GitHubSetupService {
         base: baseBranch,
         body: installationId === undefined ? setupPullRequestBody(importedConfiguration?.carried ?? []) :
           "This setup proposes the ReviewSensei v6 caller for GitHub App installation " + installationId +
-          " and repository " + repositoryId + ". The caller handles same-repository, non-draft automatic reviews. " +
-          "Manual review, top-level and inline mention handling, and fork review need separate qualification. " +
-          "Before merging, verify the signed v6 workflow, settle prior ReviewSensei write obligations, " +
-          "and complete the v5 writer fence and token drain. Review the proposed files together on this branch.",
+          " and repository " + repositoryId + ". The caller routes same-repository, non-draft automatic reviews, " +
+          "manual dispatch, and authorized top-level and inline mentions; manual dispatch and authorized mention paths " +
+          "are implemented and pending hosted Actions qualification on the signed release. Fork review, bounded " +
+          "review-remaining, maintainer commands, automatic thread resolution, and the native App check remain " +
+          "unsupported migration exceptions. Before merging, verify the signed v6 workflow, settle prior ReviewSensei " +
+          "write obligations, and complete the v5 writer fence and token drain. Review the proposed files together on this branch.",
       },
     );
     if (response.status === 422) {
@@ -1247,27 +1258,42 @@ export class GitHubSetupService {
     return true;
   }
 
-  private async hasCompetingSetupPullRequest(
+  private async scanCompetingSetupPullRequests(
     repository: string,
     token: string,
     branch: string,
     repositoryId: number,
-  ): Promise<boolean> {
-    const response = await this.request(
-      "GET",
-      "/repos/" + repositoryPath(repository) + "/pulls?state=open&per_page=30",
-      token,
-    );
-    const data = requireSuccessful(response);
-    if (!Array.isArray(data) || data.length > 30 || response.hasNextPage) return true;
-    return data.some((item) => {
-      if (!isObject(item) || !isObject(item.head)) return true;
-      const head = item.head;
-      if (typeof head.ref !== "string") return true;
-      if (!/^review-sensei\/setup(?:-|$)/.test(head.ref)) return false;
-      if (!isObject(head.repo) || !positiveInteger(head.repo.id)) return true;
-      return head.repo.id === repositoryId && head.ref !== branch;
-    });
+  ): Promise<"none" | "competing" | "incomplete"> {
+    for (let page = 1; page <= MAX_OPEN_SETUP_SCAN_PAGES; page += 1) {
+      const response = await this.request(
+        "GET",
+        `/repos/${repositoryPath(repository)}/pulls?state=open&per_page=${OPEN_SETUP_SCAN_PAGE_SIZE}&page=${page}`,
+        token,
+      );
+      const data = requireSuccessful(response);
+      if (!Array.isArray(data) || data.length > OPEN_SETUP_SCAN_PAGE_SIZE) {
+        return "incomplete";
+      }
+      for (const item of data) {
+        if (!isObject(item) || !isObject(item.head) || typeof item.head.ref !== "string") {
+          return "incomplete";
+        }
+        if (!/^review-sensei\/setup(?:-|$)/.test(item.head.ref)) continue;
+        if (!isObject(item.head.repo) || !positiveInteger(item.head.repo.id)) {
+          return "incomplete";
+        }
+        if (item.head.repo.id === repositoryId && item.head.ref !== branch) {
+          return "competing";
+        }
+      }
+      const hasMore =
+        response.hasNextPage === true ||
+        (response.hasNextPage === undefined && data.length === OPEN_SETUP_SCAN_PAGE_SIZE);
+      if (!hasMore) {
+        return "none";
+      }
+    }
+    return "incomplete";
   }
 
   private async earlierInstallationPullRequest(

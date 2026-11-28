@@ -49,7 +49,7 @@ async function signature(body: Uint8Array): Promise<string> {
   return `sha256=${hex}`;
 }
 
-async function webhook(repositories: string[], options: { signingKey?: string; self?: boolean; onboarding?: boolean; apiUrl?: string; cutoff?: string; omitIds?: boolean; event?: string; action?: string } = {}) {
+async function webhook(repositories: string[], options: { signingKey?: string; self?: boolean; onboarding?: boolean; setupEnabled?: boolean; rawOnboarding?: string; apiUrl?: string; cutoff?: string; omitIds?: boolean; event?: string; action?: string; invalidSignature?: boolean } = {}) {
   const payload = installationPayload(repositories, options.onboarding ? "2026-11-28T12:00:00Z" : undefined, !options.omitIds);
   const body = new TextEncoder().encode(JSON.stringify({
     ...payload,
@@ -66,20 +66,25 @@ async function webhook(repositories: string[], options: { signingKey?: string; s
   };
   const tasks: Promise<unknown>[] = [];
   const ctx: WorkerExecution = { waitUntil: (promise) => { tasks.push(promise); } };
+  const onboardingValue = options.rawOnboarding !== undefined
+    ? options.rawOnboarding
+    : options.onboarding
+      ? JSON.stringify({
+          app_id: 12345,
+          setup_enabled: options.setupEnabled ?? true,
+          start_at: options.cutoff ?? "2026-11-28T11:00:00Z",
+          tag_object: "e".repeat(40),
+          source_sha: "f".repeat(40),
+          activations: [],
+        })
+      : undefined;
   const env = {
     GITHUB_APP_ID: "12345",
     GITHUB_API_URL: options.apiUrl,
     GITHUB_APP_PRIVATE_KEY: "unused",
     GITHUB_APP_WEBHOOK_SECRET: SECRET,
     PUBLIC_WORKFLOW_TAG: "v5",
-    ...(options.onboarding ? { V6_NEW_INSTALL_ONBOARDING: JSON.stringify({
-      app_id: 12345,
-      setup_enabled: true,
-      start_at: options.cutoff ?? "2026-11-28T11:00:00Z",
-      tag_object: "e".repeat(40),
-      source_sha: "f".repeat(40),
-      activations: [],
-    }) } : {}),
+    ...(onboardingValue !== undefined ? { V6_NEW_INSTALL_ONBOARDING: onboardingValue } : {}),
     REVIEWSENSEI_SIGNING_KEY: options.signingKey === undefined ? SIGNING_KEY : options.signingKey,
     SELF: options.self === false ? undefined : self,
   } as unknown as WorkerEnv;
@@ -91,7 +96,7 @@ async function webhook(repositories: string[], options: { signingKey?: string; s
         "content-type": "application/json",
         "x-github-event": options.event ?? "installation",
         "x-github-delivery": "delivery-1",
-        "x-hub-signature-256": await signature(body),
+        "x-hub-signature-256": options.invalidSignature ? "sha256=" + "0".repeat(64) : await signature(body),
       },
       body,
     }),
@@ -194,5 +199,28 @@ it("holds an authenticated post-cutover event with no stable selection", async (
   expect(response.status).toBe(503);
   expect(await response.json()).toMatchObject({ error_code: "v6_installation_selection_unavailable" });
   expect(calls).toEqual([]);
+  expect(processDelivery).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["single-repo", ["acme/one"]],
+  ["multi-repo", ["acme/one", "acme/two"]],
+] as const)("holds %s post-cutoff install intentionally when setup_enabled is false", async (_label, repos) => {
+  const { response, calls } = await webhook([...repos], { onboarding: true, setupEnabled: false });
+  expect(response.status).toBe(202);
+  expect(await response.json()).toEqual({ accepted: true, held: true, reason: "v6_onboarding_paused" });
+  expect(calls).toEqual([]);
+  expect(processDelivery).not.toHaveBeenCalled();
+});
+
+it("preserves invalid-config 503 and invalid-signature 401 checks with onboarding configured", async () => {
+  const invalidConfig = await webhook(["acme/one"], { rawOnboarding: "{not-json" });
+  expect(invalidConfig.response.status).toBe(503);
+  expect(await invalidConfig.response.json()).toMatchObject({ error: "setup_unavailable", error_code: "setup_failed" });
+  expect(processDelivery).not.toHaveBeenCalled();
+
+  const invalidSig = await webhook(["acme/one"], { onboarding: true, setupEnabled: false, invalidSignature: true });
+  expect(invalidSig.response.status).toBe(401);
+  expect(await invalidSig.response.json()).toEqual({ error: "signature_invalid" });
   expect(processDelivery).not.toHaveBeenCalled();
 });

@@ -114,6 +114,8 @@ class FakeGitHub {
   repositoryIds = new Map<string, number>();
   setupHistory: unknown[] = [];
   setupHistoryTruncated = false;
+  setupHistoryPages = new Map<number, { data: unknown[]; hasNextPage?: boolean; status?: number }>();
+  setupHistoryStatus = 200;
   earlierInstallationPullRequest: number | null = null;
   fork = false;
   files: SetupFiles = Object.fromEntries(SETUP_FILE_PATHS.map((path) => [path, null]));
@@ -172,8 +174,25 @@ class FakeGitHub {
         },
       };
     }
-    if (method === "GET" && path.includes("/pulls?state=open&per_page=30")) {
-      return { status: 200, data: this.setupHistory, hasNextPage: this.setupHistoryTruncated };
+    if (method === "GET" && path.includes("/pulls?state=open&per_page=100&page=")) {
+      const pageMatch = /&page=(\d+)$/.exec(path);
+      const page = pageMatch ? Number(pageMatch[1]) : 1;
+      const customPage = this.setupHistoryPages.get(page);
+      if (customPage !== undefined) {
+        return {
+          status: customPage.status ?? 200,
+          data: customPage.status && customPage.status >= 400 ? { message: "error" } : customPage.data,
+          hasNextPage: customPage.hasNextPage,
+        };
+      }
+      if (this.setupHistoryStatus !== 200) {
+        return { status: this.setupHistoryStatus, data: { message: "error" } };
+      }
+      return {
+        status: 200,
+        data: page === 1 ? this.setupHistory : [],
+        hasNextPage: this.setupHistoryTruncated,
+      };
     }
     if (method === "GET" && path.includes("state=all&per_page=1")) {
       const number = this.earlierInstallationPullRequest;
@@ -1083,7 +1102,11 @@ describe("v6 onboarding for post-cutover installation events", () => {
 
   it("holds for customized callers, competing setup PRs, and incomplete open-PR reads", async () => {
     const { runtime, initial } = await verifiedSetup();
-    for (const state of ["custom caller", "competing PR", "truncated"]) {
+    for (const [state, expectedStatus] of [
+      ["custom caller", "skipped_unknown_setup"],
+      ["competing PR", "skipped_unknown_setup"],
+      ["truncated", "skipped_open_pull_requests_incomplete"],
+    ] as const) {
       const fake = new FakeGitHub();
       fake.files[SETUP_FILE_PATHS[0]] = state === "custom caller" ? "name: Customer-owned workflow\n" : null;
       fake.setupHistoryTruncated = state === "truncated";
@@ -1092,8 +1115,88 @@ describe("v6 onboarding for post-cutover installation events", () => {
         head: { ref: "review-sensei/setup-v5-000000000000-v5", repo: { id: 101 } },
       }];
       expect(await new GitHubSetupService(runtime, fake).process(initial)).toEqual([
+        { repository: "acme/widgets", status: expectedStatus },
+      ]);
+      expect(mutationRequests(fake)).toEqual([]);
+    }
+  });
+
+  it("paginates busy open-PR lists up to a definitive result and holds incomplete or failed reads", async () => {
+    const { runtime, initial } = await verifiedSetup();
+    const ordinaryPr = (n: number) => ({
+      state: "open",
+      head: { ref: `feature/pr-${n}`, repo: { id: 101 } },
+    });
+
+    // 30 ordinary open PRs on page 1 -> succeeds
+    {
+      const fake = new FakeGitHub();
+      fake.setupHistoryPages.set(1, {
+        data: Array.from({ length: 30 }, (_, i) => ordinaryPr(i + 1)),
+        hasNextPage: false,
+      });
+      expect(await new GitHubSetupService(runtime, fake).process(initial)).toMatchObject([{ status: "created" }]);
+    }
+
+    // 101+ ordinary open PRs across pages 1 and 2 -> succeeds
+    {
+      const fake = new FakeGitHub();
+      fake.setupHistoryPages.set(1, {
+        data: Array.from({ length: 100 }, (_, i) => ordinaryPr(i + 1)),
+        hasNextPage: true,
+      });
+      fake.setupHistoryPages.set(2, {
+        data: [ordinaryPr(101), ordinaryPr(102)],
+        hasNextPage: false,
+      });
+      expect(await new GitHubSetupService(runtime, fake).process(initial)).toMatchObject([{ status: "created" }]);
+      expect(fake.requests.filter(({ path }) => path.includes("/pulls?state=open")).length).toBe(2);
+    }
+
+    // Competing setup PR on page 2 -> skipped_unknown_setup with zero mutations
+    {
+      const fake = new FakeGitHub();
+      fake.setupHistoryPages.set(1, {
+        data: Array.from({ length: 100 }, (_, i) => ordinaryPr(i + 1)),
+        hasNextPage: true,
+      });
+      fake.setupHistoryPages.set(2, {
+        data: [
+          ordinaryPr(101),
+          { state: "open", head: { ref: "review-sensei/setup-v5-000000000000-v5", repo: { id: 101 } } },
+        ],
+        hasNextPage: false,
+      });
+      expect(await new GitHubSetupService(runtime, fake).process(initial)).toEqual([
         { repository: "acme/widgets", status: "skipped_unknown_setup" },
       ]);
+      expect(mutationRequests(fake)).toEqual([]);
+    }
+
+    // Exceeds scan bound (5 full pages with hasNextPage=true) -> skipped_open_pull_requests_incomplete
+    {
+      const fake = new FakeGitHub();
+      for (let page = 1; page <= 5; page += 1) {
+        fake.setupHistoryPages.set(page, {
+          data: Array.from({ length: 100 }, (_, i) => ordinaryPr((page - 1) * 100 + i + 1)),
+          hasNextPage: true,
+        });
+      }
+      expect(await new GitHubSetupService(runtime, fake).process(initial)).toEqual([
+        { repository: "acme/widgets", status: "skipped_open_pull_requests_incomplete" },
+      ]);
+      expect(mutationRequests(fake)).toEqual([]);
+    }
+
+    // Failed read on page 2 -> fails closed with zero mutations
+    {
+      const fake = new FakeGitHub();
+      fake.setupHistoryPages.set(1, {
+        data: Array.from({ length: 100 }, (_, i) => ordinaryPr(i + 1)),
+        hasNextPage: true,
+      });
+      fake.setupHistoryPages.set(2, { data: [], status: 500 });
+      await expect(new GitHubSetupService(runtime, fake).process(initial)).rejects.toThrow("github_request_transient_500");
       expect(mutationRequests(fake)).toEqual([]);
     }
   });
@@ -1167,14 +1270,91 @@ describe("v6 onboarding for post-cutover installation events", () => {
     }
   });
 
-  it("refuses a signed retry when setup is paused or the approved ref has changed", async () => {
+  it("holds a signed retry when setup is paused and refuses when the approved ref has changed", async () => {
     const { runtime, initial } = await verifiedSetup();
     const policy = JSON.parse(runtime.V6_NEW_INSTALL_ONBOARDING);
-    for (const change of [{ setup_enabled: false }, { tag_object: "7".repeat(40) }]) {
+    for (const [change, expectedError] of [
+      [{ setup_enabled: false }, "v6_onboarding_paused"],
+      [{ tag_object: "7".repeat(40) }, "configuration_unavailable"],
+    ] as const) {
       const fake = new FakeGitHub();
       const paused = { ...runtime, V6_NEW_INSTALL_ONBOARDING: JSON.stringify({ ...policy, ...change }) };
-      await expect(new GitHubSetupService(paused, fake).process(initial)).rejects.toThrow("configuration_unavailable");
+      await expect(new GitHubSetupService(paused, fake).process(initial)).rejects.toThrow(expectedError);
       expect(fake.installationToken).not.toHaveBeenCalled();
+    }
+  });
+
+  it("holds post-cutoff installs while paused without v5 fallback, and creates at most one setup PR on resume and redelivery", async () => {
+    const { runtime } = await verifiedSetup();
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-11-28T14:00:00Z"));
+    const fake = new FakeGitHub();
+    fake.repositoryIds.set("/repos/acme/one", 101);
+    fake.repositoryIds.set("/repos/acme/two", 102);
+    const request = vi.spyOn(GitHubApi.prototype, "request").mockImplementation(fake.request.bind(fake));
+    const setupToken = vi.spyOn(GitHubApi.prototype, "installationToken").mockImplementation(fake.installationToken);
+    const legacyTag = vi.spyOn(GitHubApi.prototype, "publicWorkflowSha").mockResolvedValue(SHA);
+    const workflowRuntime = vi.spyOn(GitHubApi.prototype, "publicWorkflowRuntimeShas").mockImplementation(fake.publicWorkflowRuntimeShas);
+    const generation = vi.spyOn(GitHubApi.prototype, "installationGenerationMatches").mockImplementation(fake.installationGenerationMatches);
+    const view = vi.spyOn(GitHubApi.prototype, "installationSetupView").mockResolvedValue({
+      permissions: ALL_PERMISSIONS,
+      repositories: ["acme/one", "acme/two"],
+    });
+    const sendWebhook = async (config: WorkerEnv, repositories: Array<{ id: number; full_name: string }>, deliveryId: string) => {
+      const event = JSON.stringify({
+        action: "created",
+        installation: { id: 2468, created_at: "2026-11-28T12:00:00Z", permissions: ALL_PERMISSIONS },
+        repositories,
+      });
+      const tasks: Promise<unknown>[] = [];
+      const ctx = { waitUntil: (task: Promise<unknown>) => tasks.push(task) };
+      const selfConfig: WorkerEnv = {
+        ...config,
+        SELF: { fetch: async (url, init) => worker.fetch(new Request(url, init), selfConfig, ctx) },
+      };
+      const res = await worker.fetch(new Request("https://github.reviewsensei.dev/github/webhook", {
+        method: "POST",
+        headers: {
+          "content-length": String(Buffer.byteLength(event)),
+          "x-github-event": "installation",
+          "x-github-delivery": deliveryId,
+          "x-hub-signature-256": "sha256=" + createHmac("sha256", config.GITHUB_APP_WEBHOOK_SECRET).update(event).digest("hex"),
+        },
+        body: event,
+      }), selfConfig, ctx);
+      for (const task of tasks) await task;
+      return res;
+    };
+    try {
+      const policy = JSON.parse(runtime.V6_NEW_INSTALL_ONBOARDING);
+      const pausedConfig: WorkerEnv = {
+        ...runtime,
+        V6_NEW_INSTALL_ONBOARDING: JSON.stringify({ ...policy, setup_enabled: false }),
+      };
+      for (const repos of [
+        [{ id: 101, full_name: "acme/one" }],
+        [{ id: 101, full_name: "acme/one" }, { id: 102, full_name: "acme/two" }],
+      ]) {
+        const res = await sendWebhook(pausedConfig, repos, "delivery-paused");
+        expect(res.status).toBe(202);
+        expect(await res.json()).toEqual({ accepted: true, held: true, reason: "v6_onboarding_paused" });
+      }
+      expect(mutationRequests(fake)).toEqual([]);
+      expect(fake.installationToken).not.toHaveBeenCalled();
+
+      // Resume with setup_enabled=true and redeliver -> creates exactly 1 PR
+      const resumed = await sendWebhook(runtime, [{ id: 101, full_name: "acme/one" }], "delivery-resumed-1");
+      expect(resumed.status).toBe(202);
+      expect(await resumed.json()).toEqual({ accepted: true });
+      expect(mutationRequests(fake).filter(({ method, path }) => method === "POST" && path.endsWith("/pulls")).length).toBe(1);
+
+      // Repeated redelivery after PR was opened -> idempotent, zero additional PRs
+      fake.earlierInstallationPullRequest = 42;
+      const beforeMutations = mutationRequests(fake).length;
+      const redelivered = await sendWebhook(runtime, [{ id: 101, full_name: "acme/one" }], "delivery-resumed-2");
+      expect(redelivered.status).toBe(202);
+      expect(mutationRequests(fake).length).toBe(beforeMutations);
+    } finally {
+      for (const spy of [now, request, setupToken, legacyTag, workflowRuntime, generation, view]) spy.mockRestore();
     }
   });
 

@@ -14,6 +14,7 @@ import { parseRepositoryCsv } from "./v6-escrow-crypto";
 
 export const V6_ONBOARDING_TAG = "v6";
 export const V6_ONBOARDING_WORKFLOW = ".github/workflows/review-sensei-v6-pilot.yml";
+export const V6_ONBOARDING_PAUSED_CODE = "v6_onboarding_paused";
 const CONFIG_LIMIT = 4096;
 const LEGACY_TOKEN_DRAIN_MS = 60 * 60 * 1000;
 const RECEIPT = /^[A-Za-z0-9_-]{43}$/;
@@ -160,6 +161,9 @@ export async function attestInstallDelivery(
     repositoryIds.add(repository.id);
   }
   if (selected.size > 0 || repositoryIds.size === 0) throw new Error("v6_installation_selection_unavailable");
+  if (!policy.setupEnabled) {
+    throw new Error(V6_ONBOARDING_PAUSED_CODE);
+  }
   return {
     createdAt,
     policySha256: await sha256Hex(policyIdentity(policy)),
@@ -167,9 +171,21 @@ export async function attestInstallDelivery(
   };
 }
 
+export async function setupSelectionStatus(
+  policy: V6Onboarding,
+  selection: SetupInstallSelection,
+): Promise<"matched" | "paused" | "mismatch"> {
+  if (
+    selection.createdAt < policy.startAt ||
+    selection.policySha256 !== await sha256Hex(policyIdentity(policy))
+  ) {
+    return "mismatch";
+  }
+  return policy.setupEnabled ? "matched" : "paused";
+}
+
 export async function setupSelectionMatches(policy: V6Onboarding, selection: SetupInstallSelection): Promise<boolean> {
-  return policy.setupEnabled && selection.createdAt >= policy.startAt &&
-    selection.policySha256 === await sha256Hex(policyIdentity(policy));
+  return (await setupSelectionStatus(policy, selection)) === "matched";
 }
 
 function receiptMessage(env: WorkerEnv, policy: V6Onboarding, identity: SetupInstallIdentity): string {

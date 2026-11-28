@@ -7,7 +7,7 @@ import json
 import os
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, TypeGuard
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -247,7 +247,8 @@ def resolve_workflow_event(
     ):
         raise refuse("v6_mention_unauthorized")
     inline = event is GitHubEventKind.PULL_REQUEST_REVIEW_COMMENT
-    root = comment.get("in_reply_to_id", source_id) if inline else source_id
+    raw_root = comment.get("in_reply_to_id") if inline else None
+    root = source_id if raw_root is None else raw_root
     if not _positive(root):
         raise refuse("v6_invalid_thread_root")
     kind = "inline" if inline else "issue"
@@ -327,12 +328,40 @@ def resolve_workflow_event(
 
 
 def analyze_mention(
-    operation: WorkflowOperation, configuration: ProductConfiguration
+    operation: WorkflowOperation,
+    configuration: ProductConfiguration,
+    *,
+    provider: str | None = None,
+    model: str | None = None,
+    provider_base_url: str | None = None,
+    allow_custom_endpoint: bool = False,
+    expected_plan_sha: str | None = None,
 ) -> tuple[tuple[dict[str, Any], ...], tuple[str, ...]]:
     """Prepare authorized live context only when the PR ledger requests a fresh result."""
     assert operation.conversation is not None and operation.source_digest is not None
+    plan, settings = v6_provider_settings(
+        configuration,
+        provider=provider,
+        model=model,
+        provider_base_url=provider_base_url,
+        allow_custom_endpoint=allow_custom_endpoint,
+    )
+    expected = (
+        expected_plan_sha
+        if expected_plan_sha is not None
+        else os.environ.get("V6_EXPECTED_PLAN_SHA")
+    )
+    if expected:
+        effective_plan = replace(
+            plan,
+            base_url=settings.base_url
+            if settings.base_url is not None
+            else plan.base_url,
+            allow_custom_endpoint=settings.allow_custom_endpoint,
+        )
+        if workflow_plan_digest(effective_plan) != expected:
+            raise refuse("v6_workflow_plan_changed")
     prepared = operation.conversation()
-    _, settings = v6_provider_settings(configuration)
     tracker = ResourceBudgetTracker(
         ResourceBudget.create(
             max_provider_calls=configuration.advanced.resources.max_provider_calls
