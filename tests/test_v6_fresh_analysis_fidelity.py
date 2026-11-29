@@ -1192,6 +1192,85 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
             )
             self.assertEqual(seen_budgets[1].max_provider_calls, 2)
 
+    def test_oversized_optional_supplemental_docs_trim_via_admit_prompt_context_without_dropping_normal_files(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy_root = root / "policy"
+            (policy_root / "docs" / "adr").mkdir(parents=True)
+            (policy_root / ".reviewsensei.yml").write_text(
+                "\n".join(
+                    [
+                        "schema: 1",
+                        "inference:",
+                        "  backend: openai-compatible",
+                        "  model: gpt-4o-mini",
+                        "advanced:",
+                        "  endpoint:",
+                        "    base_url: https://api.openai.com/v1",
+                        "    allow_custom_endpoint: true",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            # >60 KiB of optional ADR supplemental docs exceeding batch_prompt_bytes=49_152.
+            (policy_root / "docs" / "adr" / "0001-large.md").write_text(
+                "# ADR 0001\n\n" + ("architecture guidance line\n" * 1300),
+                encoding="utf-8",
+            )
+            (policy_root / "docs" / "adr" / "0002-large.md").write_text(
+                "# ADR 0002\n\n" + ("additional guidance line\n" * 1300),
+                encoding="utf-8",
+            )
+
+            repo_dir = root / "repo"
+            repo_dir.mkdir()
+            _git(repo_dir, "init")
+            (repo_dir / "src").mkdir()
+            (repo_dir / "src" / "app.py").write_text(
+                "def greet(name: str) -> str:\n    return name\n",
+                encoding="utf-8",
+            )
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "base")
+            base_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            (repo_dir / "src" / "app.py").write_text(
+                "def greet(name: str) -> str:\n    return f'hello {name}'\n",
+                encoding="utf-8",
+            )
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "head")
+            head_sha = _git(repo_dir, "rev-parse", "HEAD")
+            transport = _export_repo_transport(
+                repo_dir, base_sha=base_sha, head_sha=head_sha
+            )
+
+            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
+                ctx = prepare_v6_fresh_analysis_context(
+                    owner=OWNER,
+                    repo=REPO,
+                    pull_request=PR_NUMBER,
+                    head_sha=head_sha,
+                    workflow_token_transport=transport,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    policy_root=policy_root,
+                    batch_prompt_bytes=49_152,
+                )
+
+            self.assertFalse(ctx.has_unsupported)
+            self.assertEqual(ctx.non_text_changes, ())
+            self.assertEqual(len(ctx.planned_batches), 1)
+            self.assertEqual(ctx.planned_batches[0].paths, ("src/app.py",))
+            inv_by_path = {row["path"]: row for row in ctx.inventory}
+            self.assertEqual(inv_by_path["src/app.py"]["disposition"], "text")
+            self.assertNotEqual(
+                inv_by_path["src/app.py"].get("reason"),
+                "single_line_exceeds_review_limit",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

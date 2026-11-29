@@ -25,8 +25,10 @@ from review_sensei.configuration import (
 )
 from review_sensei.context import (
     ContextSnapshot,
+    PromptContextOverflow,
     RepositoryContextStore,
     SymbolAwareContextPolicy,
+    admit_prompt_context,
     build_review_context_selection,
 )
 from review_sensei.convergence import (
@@ -1423,6 +1425,41 @@ def _measure_prompt_bytes(
         verified_mirrors=verified_mirrors,
     )
     analysis = analyze_diff(diff_text, limits=req.limits) if diff_text else None
+    changed_paths = analysis.changed_paths if analysis is not None else ()
+
+    def _measure_stage(stage: Any, stage_categories: tuple[Any, ...]) -> int:
+        if req.lens_contexts:
+            try:
+                admission = admit_prompt_context(
+                    req,
+                    active_category_ids=tuple(cat.id for cat in stage_categories),
+                    changed_paths=changed_paths,
+                    render=lambda selected: formatter_service._format_prompt(
+                        stage,
+                        selected,
+                        active_categories=stage_categories,
+                        max_prompt_bytes=max_prompt_bytes,
+                        analysis=analysis,
+                    ),
+                    fits=lambda prompt: len(prompt.encode("utf-8")) <= max_prompt_bytes,
+                    prompt_ceiling_bytes=max_prompt_bytes,
+                )
+                return len(admission.prompt.encode("utf-8"))
+            except PromptContextOverflow as exc:
+                return (
+                    exc.rendered_prompt_bytes
+                    if exc.rendered_prompt_bytes is not None
+                    else max_prompt_bytes + 1
+                )
+        rendered = formatter_service._format_prompt(
+            stage,
+            req,
+            active_categories=stage_categories,
+            max_prompt_bytes=max_prompt_bytes,
+            analysis=analysis,
+        )
+        return len(rendered.encode("utf-8"))
+
     max_rendered = 0
     for stage in formatter_service.stages:
         stage_categories = (
@@ -1432,14 +1469,7 @@ def _measure_prompt_bytes(
         )
         if not stage_categories:
             continue
-        rendered = formatter_service._format_prompt(
-            stage,
-            req,
-            active_categories=stage_categories,
-            max_prompt_bytes=max_prompt_bytes,
-            analysis=analysis,
-        )
-        max_rendered = max(max_rendered, len(rendered.encode("utf-8")))
+        max_rendered = max(max_rendered, _measure_stage(stage, stage_categories))
     return max_rendered
 
 
