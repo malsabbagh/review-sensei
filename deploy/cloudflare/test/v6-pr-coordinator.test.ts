@@ -38,6 +38,7 @@ import {
   V6PrCoordinatorEngine,
   buildCanonicalSlotKey,
   canonicalSlotHost,
+  isAllowedFirstPrCapabilities,
   parseAndVerifyPrLedgerMarker,
   serializeV6RouteResponseBody,
   type V6AuditEvent,
@@ -149,6 +150,9 @@ class FakeV6Provider implements V6ProviderAdapter {
   commentsSinceOverride: LiveIssueCommentPage | null = null;
   issueCommentsSinceArgs: string[] = [];
   issueCommentsSinceOptions: Array<IssueCommentsScanOptions | undefined> = [];
+  readOnlyTokenScopes: Array<string | undefined> = [];
+  checkRunTokens: string[] = [];
+  mintedPermissionsHistory: Array<Record<string, "read" | "write">> = [];
   commentCreatedAtMs = new Map<number, number>();
   botLogin = "reviewsensei[bot]";
   mintQueue: Array<() => Promise<{ token: string; permissions: Record<string, string>; expiresAt: string; expiresAtMs: number }>> = [];
@@ -198,8 +202,15 @@ class FakeV6Provider implements V6ProviderAdapter {
     return this.installationId;
   }
 
-  async readOnlyToken(): Promise<string> {
-    return "ghs_internal_readonly_never_disclosed";
+  async readOnlyToken(
+    _installationId: number,
+    _repository: string,
+    scope?: "status" | "actions" | "checks",
+  ): Promise<string> {
+    this.readOnlyTokenScopes.push(scope);
+    return scope === "checks"
+      ? "ghs_internal_checks_readonly_never_disclosed"
+      : "ghs_internal_readonly_never_disclosed";
   }
 
   async repositoryInfo(): Promise<{ id: number; fork: boolean } | null> {
@@ -285,7 +296,8 @@ class FakeV6Provider implements V6ProviderAdapter {
     return this.reviewComments.get(commentId) ?? null;
   }
 
-  async checkRun(_repo: string, checkRunId: number): Promise<LiveCheckRun | null> {
+  async checkRun(_repo: string, checkRunId: number, token: string): Promise<LiveCheckRun | null> {
+    this.checkRunTokens.push(token);
     return this.checkRuns.get(checkRunId) ?? null;
   }
 
@@ -295,6 +307,7 @@ class FakeV6Provider implements V6ProviderAdapter {
     permissions: Record<string, "read" | "write">,
   ) {
     this.calls.mints += 1;
+    this.mintedPermissionsHistory.push({ ...permissions });
     const scripted = this.mintQueue.shift();
     if (scripted) {
       return scripted();
@@ -5510,5 +5523,364 @@ describe("v6 resumable Gate 2 reconciliation", () => {
     });
     expect(result.status).toBe(200);
     expect((await store.getSlot(slotKey42))?.state).toBe("IDLE");
+  });
+
+  it("allows deduplicated multi-capability subsets per event on firstPrAfter onboarding while rejecting empty, duplicate, unknown, or cross-event sets", async () => {
+    const setupOnboarded = async () => {
+      const harness = createHarness({
+        V6_PILOT_REPOSITORIES: undefined,
+        V6_PILOT_WORKFLOW_REF: undefined,
+      });
+      const { env, clock, provider } = harness;
+      const approvedConfiguration = {
+        app_id: 12345,
+        start_at: "2026-11-01T00:00:00Z",
+        tag_object: "e".repeat(40),
+        source_sha: WORKFLOW_SHA,
+        activations: [],
+      };
+      const identity = { installationId: 67890, repositoryId: 987654321, repository: PILOT_REPO };
+      env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify(approvedConfiguration);
+      const receipt = await generateOnboardingReceipt(env, readV6Onboarding(env)!, identity);
+      env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify({
+        ...approvedConfiguration,
+        activations: [
+          {
+            installation_id: identity.installationId,
+            repository_id: identity.repositoryId,
+            repository: identity.repository,
+            receipt,
+            fenced_at: "2026-11-02T00:00:00Z",
+          },
+        ],
+      });
+      clock.now = Date.parse("2026-11-02T01:02:00Z");
+      provider.runtimeShas = { commitSha: WORKFLOW_SHA, refSha: "e".repeat(40) };
+      provider.prBindings.set(42, {
+        ...provider.prBindings.get(42)!,
+        created_at: "2026-11-02T01:00:01Z",
+      });
+      const registerEvent = (token: string, event: string) => {
+        const ref =
+          event === "workflow_dispatch" || event === "issue_comment"
+            ? "refs/heads/main"
+            : "refs/pull/42/merge";
+        provider.registerOidc(
+          token,
+          makeClaims({
+            event_name: event,
+            ref,
+            workflow_ref: PILOT_REPO + "/.github/workflows/review-sensei-review.yml@" + ref,
+            job_workflow_ref:
+              "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/v6",
+          }),
+        );
+      };
+      for (const event of [
+        "pull_request",
+        "workflow_dispatch",
+        "issue_comment",
+        "pull_request_review_comment",
+      ]) {
+        registerEvent(`onboard-${event}`, event);
+      }
+      return harness;
+    };
+
+    const allowedCases: Array<{
+      event: string;
+      capabilities: string[];
+      expectedPermissions: Record<string, "read" | "write">;
+    }> = [
+      {
+        event: "pull_request",
+        capabilities: ["review_publish", "check_publish"],
+        expectedPermissions: { contents: "read", pull_requests: "write", checks: "write" },
+      },
+      {
+        event: "pull_request",
+        capabilities: ["review_publish", "check_publish", "thread_resolve"],
+        expectedPermissions: { contents: "write", pull_requests: "write", checks: "write" },
+      },
+      {
+        event: "workflow_dispatch",
+        capabilities: ["review_publish", "check_publish", "thread_resolve"],
+        expectedPermissions: { contents: "write", pull_requests: "write", checks: "write" },
+      },
+      {
+        event: "pull_request_review_comment",
+        capabilities: ["inline_reply", "thread_resolve"],
+        expectedPermissions: { contents: "write", pull_requests: "write" },
+      },
+      {
+        event: "pull_request_review_comment",
+        capabilities: ["inline_reply", "review_publish", "check_publish", "thread_resolve"],
+        expectedPermissions: { contents: "write", pull_requests: "write", checks: "write" },
+      },
+      {
+        event: "issue_comment",
+        capabilities: ["issue_reply", "review_publish", "check_publish", "thread_resolve"],
+        expectedPermissions: { contents: "write", pull_requests: "write", checks: "write" },
+      },
+    ];
+
+    for (const testCase of allowedCases) {
+      const { env, engine, provider } = await setupOnboarded();
+      expect(isAllowedFirstPrCapabilities(testCase.event, testCase.capabilities)).toBe(true);
+      const res = await engine.handleAcquire(env, {
+        oidc_token: `onboard-${testCase.event}`,
+        pull_request: 42,
+        head_sha: HEAD_SHA_1,
+        capabilities: testCase.capabilities,
+      });
+      expect(res.status).toBe(200);
+      expect(provider.calls.mints).toBe(1);
+      expect(provider.mintedPermissionsHistory).toEqual([testCase.expectedPermissions]);
+    }
+
+    const { env, engine, provider } = await setupOnboarded();
+    // Direct gate helper checks fail closed on empty, duplicate, unknown, non-array, and cross-event sets.
+    expect(isAllowedFirstPrCapabilities("pull_request", [])).toBe(false);
+    expect(isAllowedFirstPrCapabilities("pull_request", ["review_publish", "review_publish"])).toBe(false);
+    expect(isAllowedFirstPrCapabilities("pull_request", ["unknown_capability"])).toBe(false);
+    expect(isAllowedFirstPrCapabilities("pull_request", { pull_requests: "write" })).toBe(false);
+    expect(isAllowedFirstPrCapabilities("pull_request", ["inline_reply"])).toBe(false);
+    expect(isAllowedFirstPrCapabilities("unknown_event", ["review_publish"])).toBe(false);
+
+    // Invalid capability shapes fail closed with 400 broker_capability_invalid before minting.
+    for (const badCaps of [[], ["review_publish", "review_publish"], ["unknown_capability"]]) {
+      const res = await engine.handleAcquire(env, {
+        oidc_token: "onboard-pull_request",
+        pull_request: 42,
+        head_sha: HEAD_SHA_1,
+        capabilities: badCaps,
+      });
+      expect(res.status).toBe(400);
+      expect(res.body.diagnostic).toMatchObject({ code: "broker_capability_invalid" });
+    }
+
+    // Cross-event, disallowed-known, and permission-map objects fail closed with 403 v6_lease_unauthorized_tuple.
+    const unauthorizedCases: Array<{ event: string; capabilities: unknown }> = [
+      { event: "pull_request", capabilities: ["inline_reply"] },
+      { event: "pull_request", capabilities: ["review_publish", "inline_reply"] },
+      { event: "pull_request", capabilities: ["issue_reply"] },
+      { event: "workflow_dispatch", capabilities: ["inline_reply"] },
+      { event: "workflow_dispatch", capabilities: ["issue_reply"] },
+      { event: "issue_comment", capabilities: ["inline_reply"] },
+      { event: "pull_request_review_comment", capabilities: ["issue_reply"] },
+      { event: "pull_request", capabilities: ["learning_write"] },
+      { event: "pull_request", capabilities: ["review_session"] },
+      { event: "pull_request", capabilities: ["review_status"] },
+      { event: "pull_request", capabilities: ["review_actions"] },
+      { event: "pull_request", capabilities: { pull_requests: "write" } },
+    ];
+    for (const testCase of unauthorizedCases) {
+      const res = await engine.handleAcquire(env, {
+        oidc_token: `onboard-${testCase.event}`,
+        pull_request: 42,
+        head_sha: HEAD_SHA_1,
+        capabilities: testCase.capabilities,
+      });
+      expect(res.status).toBe(403);
+      expect(res.body.diagnostic).toMatchObject({ code: "v6_lease_unauthorized_tuple" });
+    }
+    expect(provider.calls.mints).toBe(0);
+  });
+
+  it("verifies APPROVED and COMMENTED pull_request_review adoption (rejecting PENDING) and check_run adoption with checks-scoped reads", async () => {
+    const setupReconcilingWithIntent = async (
+      capabilities: string[],
+      operationId: string,
+      effectKind: string,
+      targetLocation: string,
+    ) => {
+      const harness = createHarness();
+      const { env, engine, provider, slotKey42 } = harness;
+      const acq = await engine.handleAcquire(env, {
+        oidc_token: "oidc-run-1",
+        pull_request: 42,
+        head_sha: HEAD_SHA_1,
+        capabilities,
+        operation_id: operationId,
+      });
+      expect(acq.status).toBe(200);
+      const rel = await engine.handleRelease(env, {
+        oidc_token: "oidc-run-1",
+        slot_key: slotKey42,
+        generation: 1,
+        lease_epoch: 1,
+        reservation_id: acq.body.reservation_id,
+      });
+      expect(rel.status).toBe(200);
+
+      const payloadSha = "d".repeat(64);
+      const intentCanonical = canonicalJsonString({
+        schema: "reviewsensei:v6:intent:v1",
+        record_id: `intent:${operationId}:1`,
+        operation_id: operationId,
+        writer_epoch: 1,
+        generation: 1,
+        pr_head_sha: HEAD_SHA_1,
+        effect_kind: effectKind,
+        payload_sha256: payloadSha,
+        target_digest: "e".repeat(64),
+        target_location: targetLocation,
+      });
+      provider.comments.set(5101, {
+        id: 5101,
+        login: "reviewsensei[bot]",
+        userType: "Bot",
+        association: "NONE",
+        performedViaAppId: 12345,
+        body: `<!-- reviewsensei:v6:record sha256=${await sha256Hex(intentCanonical)} payload=${escapeHtmlCommentJson(intentCanonical)} -->`,
+      });
+      return { ...harness, payloadSha };
+    };
+
+    // 1. pull_request_review states: APPROVED and COMMENTED succeed -> IDLE; PENDING fails closed -> HOLD.
+    for (const [state, expectedStatus, expectedSlotState] of [
+      ["APPROVED", 200, "IDLE"],
+      ["COMMENTED", 200, "IDLE"],
+      ["PENDING", 409, "HOLD"],
+    ] as const) {
+      const { env, engine, provider, store, slotKey42, payloadSha } =
+        await setupReconcilingWithIntent(
+          ["review_publish", "check_publish", "thread_resolve"],
+          `op-review-${state.toLowerCase()}`,
+          "pull_request_review",
+          `/repos/${PILOT_REPO}/pulls/42/reviews`,
+        );
+      provider.reviews.set(6101, {
+        id: 6101,
+        login: "reviewsensei[bot]",
+        userType: "Bot",
+        commit_id: HEAD_SHA_1,
+        body: `Summary\n<!-- reviewsensei:v6:effect op=op-review-${state.toLowerCase()} sha256=${payloadSha} -->`,
+        state,
+        performedViaAppId: 12345,
+      });
+      const rec = await engine.handleCompleteReconcile(env, {
+        oidc_token: "oidc-run-1",
+        slot_key: slotKey42,
+        generation: 1,
+        reconciliation_outcome: "adopted_missing_receipt",
+        reconciliation_evidence: {
+          old_generation: 1,
+          intent_resolutions: [
+            {
+              operation_id: `op-review-${state.toLowerCase()}`,
+              intent_comment_id: 5101,
+              resolution: "adopted_effect",
+              native_effect_kind: "pull_request_review",
+              native_effect_id: 6101,
+            },
+          ],
+        },
+      });
+      expect(rec.status).toBe(expectedStatus);
+      expect((await store.getSlot(slotKey42))?.state).toBe(expectedSlotState);
+      if (expectedStatus === 409) {
+        expect(rec.body.diagnostic).toMatchObject({
+          code: "v6_lease_reconciliation_evidence_invalid",
+        });
+      }
+    }
+
+    // 2. check_run adoption with check_publish uses checks-scoped read token and verifies appId, head_sha, and output marker.
+    {
+      const op = "op-check-adopt";
+      const { env, engine, provider, store, slotKey42, payloadSha } =
+        await setupReconcilingWithIntent(
+          ["review_publish", "check_publish"],
+          op,
+          "check_run",
+          `/repos/${PILOT_REPO}/check-runs`,
+        );
+      provider.checkRuns.set(7101, {
+        id: 7101,
+        appId: 12345,
+        head_sha: HEAD_SHA_1,
+        external_id: "reviewsensei-review-v1",
+        name: "ReviewSensei",
+        status: "completed",
+        conclusion: "success",
+        outputTitle: "ReviewSensei check passed",
+        outputSummary: `All checks clear.\n<!-- reviewsensei:v6:effect op=${op} sha256=${payloadSha} -->`,
+        outputText: null,
+      });
+      const rec = await engine.handleCompleteReconcile(env, {
+        oidc_token: "oidc-run-1",
+        slot_key: slotKey42,
+        generation: 1,
+        reconciliation_outcome: "adopted_missing_receipt",
+        reconciliation_evidence: {
+          old_generation: 1,
+          intent_resolutions: [
+            {
+              operation_id: op,
+              intent_comment_id: 5101,
+              resolution: "adopted_effect",
+              native_effect_kind: "check_run",
+              native_effect_id: 7101,
+            },
+          ],
+        },
+      });
+      expect(rec.status).toBe(200);
+      expect(rec.body.state).toBe("IDLE");
+      expect((await store.getSlot(slotKey42))?.state).toBe("IDLE");
+      expect(provider.readOnlyTokenScopes).toContain("checks");
+      expect(provider.checkRunTokens).toEqual(["ghs_internal_checks_readonly_never_disclosed"]);
+    }
+
+    // 3. check_run adoption fails closed to HOLD on head_sha mismatch, appId mismatch, or missing effect marker.
+    for (const badField of ["head_sha", "appId", "marker"] as const) {
+      const op = `op-check-bad-${badField}`;
+      const { env, engine, provider, store, slotKey42, payloadSha } =
+        await setupReconcilingWithIntent(
+          ["check_publish"],
+          op,
+          "check_run",
+          `/repos/${PILOT_REPO}/check-runs`,
+        );
+      provider.checkRuns.set(7102, {
+        id: 7102,
+        appId: badField === "appId" ? 99999 : 12345,
+        head_sha: badField === "head_sha" ? HEAD_SHA_2 : HEAD_SHA_1,
+        external_id: null,
+        name: "ReviewSensei",
+        status: "completed",
+        conclusion: "success",
+        outputTitle: "ReviewSensei",
+        outputSummary:
+          badField === "marker"
+            ? "Missing effect marker"
+            : `<!-- reviewsensei:v6:effect op=${op} sha256=${payloadSha} -->`,
+        outputText: null,
+      });
+      const rec = await engine.handleCompleteReconcile(env, {
+        oidc_token: "oidc-run-1",
+        slot_key: slotKey42,
+        generation: 1,
+        reconciliation_outcome: "adopted_missing_receipt",
+        reconciliation_evidence: {
+          old_generation: 1,
+          intent_resolutions: [
+            {
+              operation_id: op,
+              intent_comment_id: 5101,
+              resolution: "adopted_effect",
+              native_effect_kind: "check_run",
+              native_effect_id: 7102,
+            },
+          ],
+        },
+      });
+      expect(rec.status).toBe(409);
+      expect(rec.body.diagnostic).toMatchObject({
+        code: "v6_lease_reconciliation_evidence_invalid",
+      });
+      expect((await store.getSlot(slotKey42))?.state).toBe("HOLD");
+    }
   });
 });
