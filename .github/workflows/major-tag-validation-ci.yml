@@ -5,12 +5,17 @@ on:
     paths:
       - ".github/workflows/major-tag-validation*.yml"
       - "scripts/major_tag*.py"
+      - "scripts/major_tag_checkout.sh"
       - "scripts/pypi_channel_publication.py"
       - "scripts/dispatch_major_tag_validation.py"
       - "scripts/qualify_v5_candidate.py"
+      - "scripts/qualify_v6_*.py"
+      - ".github/workflows/review-sensei-v6.yml"
+      - ".github/workflows/review-sensei-review.yml"
       - "tests/test_v5_candidate.py"
       - "scripts/qualify_published_cli.py"
       - "tests/test_major_tag_validation.py"
+      - "tests/test_v6_channel_qualification.py"
       - "tests/test_pypi_channel_publication.py"
       - "tests/published_cli/**"
       - "requirements/major-tag-validation.txt"
@@ -22,12 +27,17 @@ on:
     paths:
       - ".github/workflows/major-tag-validation*.yml"
       - "scripts/major_tag*.py"
+      - "scripts/major_tag_checkout.sh"
       - "scripts/pypi_channel_publication.py"
       - "scripts/dispatch_major_tag_validation.py"
       - "scripts/qualify_v5_candidate.py"
+      - "scripts/qualify_v6_*.py"
+      - ".github/workflows/review-sensei-v6.yml"
+      - ".github/workflows/review-sensei-review.yml"
       - "tests/test_v5_candidate.py"
       - "scripts/qualify_published_cli.py"
       - "tests/test_major_tag_validation.py"
+      - "tests/test_v6_channel_qualification.py"
       - "tests/test_pypi_channel_publication.py"
       - "tests/published_cli/**"
       - "requirements/major-tag-validation.txt"
@@ -58,6 +68,7 @@ jobs:
       - name: Check mocked event, release, race, artifact and failure contracts
         run: |
           python -m unittest discover -s tests -p test_major_tag_validation.py
+          python -m unittest discover -s tests -p test_v6_channel_qualification.py
           python -m unittest discover -s tests -p test_v5_candidate.py
           python -m unittest discover -s tests -p test_pypi_channel_publication.py
           python -m unittest discover -s tests/published_cli -p test_bootstrap.py
@@ -90,5 +101,36 @@ jobs:
             ${{ runner.temp }}/major-validator-regression/seam_boundaries/results.json
             ${{ runner.temp }}/major-validator-regression/operations/results.json
             ${{ runner.temp }}/major-validator-regression/operation_state/results.json
+          if-no-files-found: error
+          retention-days: 30
+
+  v6-source:
+    name: Called-source regression / ${{ matrix.os }} / Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.11", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Build and exercise the workflow commit as an installed consumer
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        run: >-
+          python scripts/qualify_v6_source.py --checkout . --source-sha "$SOURCE_SHA"
+          --output "$RUNNER_TEMP/v6-source"
+      - name: Retain source, wheel hashes and installed results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: v6-source-${{ matrix.os }}-py${{ matrix.python }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/v6-source/summary.json
           if-no-files-found: error
           retention-days: 30

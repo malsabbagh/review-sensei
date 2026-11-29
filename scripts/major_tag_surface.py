@@ -86,7 +86,9 @@ def _validate_provider_secrets(call: dict) -> dict:
     return secrets
 
 
-def _validate_v6_surface(root: Path, caller: dict) -> list[str]:
+def _validate_v6_surface(
+    root: Path, caller: dict, *, workflow_source=False
+) -> list[str]:
     v6_path = ".github/workflows/review-sensei-v6.yml"
     v6_text = root.joinpath(v6_path).read_bytes().decode("utf-8", errors="strict")
     v6_workflow = workflow_data(v6_text)
@@ -117,6 +119,8 @@ def _validate_v6_surface(root: Path, caller: dict) -> list[str]:
             v == "write" and k != "id-token" for k, v in permissions.items()
         ):
             raise ValueError("reusable v6 runner expands repository write permissions")
+    if workflow_source:
+        _require_v6_source_entry(v6_workflow)
     return _validate_caller_jobs(
         caller,
         workflow_fragment="/.github/workflows/review-sensei-v6.yml@",
@@ -124,6 +128,90 @@ def _validate_v6_surface(root: Path, caller: dict) -> list[str]:
         required_inputs=required,
         secrets=secrets,
     )
+
+
+def _require_v6_source_entry(workflow):
+    jobs = workflow["jobs"]
+    plan_steps = jobs["plan"]["steps"]
+    source_checkouts = [
+        step for step in plan_steps if step.get("with", {}).get("path") == "v6-source"
+    ]
+    if len(source_checkouts) != 1:
+        raise ValueError("v6 plan requires one checkout of the called workflow source")
+    checkout = source_checkouts[0]
+    if (
+        not checkout.get("uses", "").startswith("actions/checkout@")
+        or checkout["with"].get("repository") != "malsabbagh/review-sensei"
+        or checkout["with"].get("ref") != "${{ job.workflow_sha }}"
+        or checkout["with"].get("persist-credentials") is not False
+    ):
+        raise ValueError(
+            "v6 plan checkout must bind to the callee SHA without credentials"
+        )
+    entries = [step for step in plan_steps if step.get("id") == "entry"]
+    if len(entries) != 1 or not all(
+        fragment in entries[0].get("run", "")
+        for fragment in (
+            '"$python_bin" -m pip install "$GITHUB_WORKSPACE/v6-source" "$GITHUB_WORKSPACE/v6-source/packages/python/review-sensei-github"',
+            '"$python_bin" -I -m review_sensei_github.v6_workflow_event',
+        )
+    ):
+        raise ValueError(
+            "v6 plan must install both source projects and run the planner"
+        )
+    runner = jobs["v6"]
+    steps = runner["steps"]
+    install = [
+        step for step in steps if step.get("name") == "Install ReviewSensei v6 runner"
+    ]
+    run = [step for step in steps if step.get("name") == "Run ReviewSensei v6 review"]
+    if (
+        runner.get("needs") != "plan"
+        or len(install) != 1
+        or len(run) != 1
+        or any(
+            step.get("env", {}).get("REVIEW_SENSEI_WORKFLOW_SHA")
+            != "${{ job.workflow_sha }}"
+            for step in (install[0], run[0])
+        )
+    ):
+        raise ValueError("v6 runner installation and entry must bind to the callee SHA")
+    script = " ".join(install[0]["run"].replace("\\\n", " ").split())
+    if not all(
+        fragment in script
+        for fragment in (
+            'fetch --depth=1 https://github.com/malsabbagh/review-sensei.git "$REVIEW_SENSEI_WORKFLOW_SHA"',
+            'rev-parse "${REVIEW_SENSEI_WORKFLOW_SHA}^{commit}"',
+            'archive "$workflow_commit"',
+            '-m pip wheel --disable-pip-version-check --no-deps --wheel-dir "$wheel_dir" "$src_checkout" "$src_checkout/packages/python/review-sensei-github"',
+            '-m pip install --disable-pip-version-check "$wheel_dir"/*.whl',
+            "review_sensei_v6_workflow_commit=",
+            "review_sensei_v6_wheel_sha256",
+        )
+    ) or not all(
+        fragment in run[0]["run"]
+        for fragment in (
+            "v6-run",
+            '--workflow-sha "$REVIEW_SENSEI_WORKFLOW_SHA"',
+            '"$RUNNER_TEMP/review-sensei-v6-venv/bin/review-sensei-github" "${args[@]}"',
+        )
+    ):
+        raise ValueError(
+            "v6 runner must build, identify and execute both called-source wheels"
+        )
+
+
+def validate_v6_source_surface(root: Path):
+    caller_path = ".github/workflows/review-sensei-review.yml"
+    text = (root / caller_path).read_text(encoding="utf-8")
+    if check_workflow_text(text, source=caller_path):
+        raise ValueError("v6 caller contains unpinned/unsupported Action references")
+    calls = _validate_v6_surface(root, workflow_data(text), workflow_source=True)
+    if not calls or set(calls) != {
+        "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6"
+    }:
+        raise ValueError("v6 caller must invoke the public v6 workflow channel")
+    return {"status": "PASS", "data_only": True, "caller_references": calls}
 
 
 def validate_surface(root: Path):

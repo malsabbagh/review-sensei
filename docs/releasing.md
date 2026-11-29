@@ -28,8 +28,8 @@ The v5 owner verifies both Python publications and the installed wheels before p
 
 After a separately authorized signed major-channel move, follow
 [major-channel validation](major-tag-validation.md). The validator binds the
-exact tag object/source and attested published wheel, reuses the installed CLI
-harness, and documents the default-branch dispatch needed for historical targets.
+exact tag object and source. Its four installed lanes qualify the attested
+published wheel pair for v5 or the wheel pair built from the called commit for v6.
 
 ## GitHub Release draft and publication
 
@@ -546,12 +546,34 @@ reviewed source, marker metadata and immutable tag/run provenance.
 
 ## Public reusable-workflow tag channel
 
-For the next release, apply the [PyPI publication policy](#pypi-publication-and-v5-promotion)
+For v5, apply the [PyPI publication policy](#pypi-publication-and-v5-promotion)
 before the channel operation. npm/native builds or publication may remain
 pending or failed; they do not hold v5. Signed immutable engine source, both
 verified Python publications, workflow drainage, compatible readers, downstream
 tests and the exact old-object lease remain required. This does not change the
 separately authorized active 0.8.4 / 0.3.4 promotion.
+
+### Verify a v6 workflow candidate
+
+Select the exact reviewed main commit containing the v6 caller and callable.
+Use its successful protected main CI run, including CodeQL, both built
+distributions and **Smoke the installed v6 workflow entry points**. From the
+trusted validator checkout, qualify the candidate against the recorded signed
+old v6 object immediately before a separately authorized leased move.
+
+```sh
+python scripts/qualify_v6_candidate.py --source "$candidate_sha" \
+  --old-v6-object "$old_v6_object" --output "$evidence_directory"
+```
+
+The `v6-candidate.json` receipt records the old object and source, candidate
+commit, workflow hashes and installed CI run, job and attempts. Check the
+cohort and drain requirements, verify the owner's new signed local v6 object
+peels to that candidate, and use the recorded old object for the push lease.
+After readback, [validate the promoted object](major-tag-validation.md#actual-promotion-mechanism).
+The same object-bound default-branch dispatch can revalidate the current v6
+independently of this pre-move procedure. A workflow-only update can retain
+both Python package versions.
 
 ### Verify the candidate before an authorized move
 

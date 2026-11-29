@@ -349,7 +349,7 @@ jobs:
         run: python scripts/check_sdist_contract.py
       - name: Record distribution digests
         shell: bash
-        run: sha256sum dist/*.tar.gz dist/*.whl | tee dist/SHA256SUMS
+        run: sha256sum dist/*.tar.gz dist/*.whl dist/github/*.whl | tee dist/SHA256SUMS
       - name: Upload distributions
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -440,6 +440,14 @@ jobs:
           # Publication proof tests also require these optional verifiers.
           "$wheel_venv/bin/python" -I -m unittest discover -s "$suite" -p 'test_quarantine_v3*.py' -v
           "$wheel_venv/bin/python" -I -m unittest discover -s "$suite/launcher_qualification" -v
+      - name: Smoke the installed v6 workflow entry points
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/review-sensei-wheel-venv/bin/python" -I \
+            "$GITHUB_WORKSPACE/tests/published_cli/v6_workflow_smoke.py" "$SOURCE_SHA" \
+            "$GITHUB_WORKSPACE"/dist/*.whl "$GITHUB_WORKSPACE"/dist/github/*.whl
 
   installed-shard:
     name: Installed dist-safe shard (${{ matrix.shard }}/6)

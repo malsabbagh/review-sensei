@@ -75,7 +75,7 @@ _LEGACY_HEAD_SHA = "3" * 40
 
 
 def _capture_service_prompt(
-    *, diff_text: str, policy: SupplementalDocumentPolicy, root: Path = _REPO_ROOT
+    *, diff_text: str, policy: SupplementalDocumentPolicy, root: Path
 ) -> tuple[dict[str, object], int, list[str]]:
     captured: list[str] = []
 
@@ -118,11 +118,21 @@ def _capture_service_prompt(
     )
 
 
+def _install_pr497_workflow(root: Path) -> None:
+    # Match the recorded diff's preimage, including its original line numbers.
+    workflow = root / ".github" / "workflows" / "ci.yml"
+    workflow.parent.mkdir(parents=True, exist_ok=True)
+    base = _PR497_PATCH.with_name("pr497-codeql-base.yml")
+    workflow.write_text(
+        base.read_text(encoding="utf-8"), encoding="utf-8", newline="\n"
+    )
+
+
 def _seed_source_root(tmp: Path, *, version_only_action_updates: bool) -> Path:
     root = tmp / "repo"
     (root / "docs" / "adr").mkdir(parents=True)
     (root / "docs" / "architecture").mkdir(parents=True)
-    (root / ".github" / "workflows").mkdir(parents=True)
+    _install_pr497_workflow(root)
     (root / "AGENTS.md").write_text(
         "# Pinned Agent Rules\nMust hold.\n", encoding="utf-8", newline="\n"
     )
@@ -160,10 +170,6 @@ def _seed_source_root(tmp: Path, *, version_only_action_updates: bool) -> Path:
         encoding="utf-8",
         newline="\n",
     )
-    shutil.copy2(
-        _REPO_ROOT / ".github" / "workflows" / "ci.yml",
-        root / ".github" / "workflows" / "ci.yml",
-    )
     flag = "true" if version_only_action_updates else "false"
     (root / ".reviewsensei.yml").write_text(
         "schema: 1\n"
@@ -184,6 +190,13 @@ def _seed_source_root(tmp: Path, *, version_only_action_updates: bool) -> Path:
 
 
 class VersionOnlyDependencyScopeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.pr497_root = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        shutil.copyfile(_REPO_ROOT / "AGENTS.md", cls.pr497_root / "AGENTS.md")
+        shutil.copytree(_REPO_ROOT / "docs", cls.pr497_root / "docs")
+        _install_pr497_workflow(cls.pr497_root)
+
     def test_pr497_regression_fixture_scopes_documents_and_reduces_context(
         self,
     ) -> None:
@@ -192,7 +205,7 @@ class VersionOnlyDependencyScopeTests(unittest.TestCase):
         classification = classify_supplemental_scope(
             analysis,
             policy=SupplementalDocumentPolicy(),
-            context_root=_REPO_ROOT,
+            context_root=self.pr497_root,
         )
         self.assertEqual(classification.kind, "version-only-github-action-update")
         self.assertEqual(
@@ -201,10 +214,12 @@ class VersionOnlyDependencyScopeTests(unittest.TestCase):
         )
 
         before_dict, before_bytes, before_prompts = _capture_service_prompt(
+            root=self.pr497_root,
             diff_text=diff_text,
             policy=SupplementalDocumentPolicy(version_only_action_updates=False),
         )
         after_dict, after_bytes, after_prompts = _capture_service_prompt(
+            root=self.pr497_root,
             diff_text=diff_text,
             policy=SupplementalDocumentPolicy(version_only_action_updates=True),
         )
@@ -271,6 +286,7 @@ class VersionOnlyDependencyScopeTests(unittest.TestCase):
             "           config-file: ./.github/codeql/codeql-config.yml\n"
         )
         perm_dict, _, _ = _capture_service_prompt(
+            root=self.pr497_root,
             diff_text=perm_diff,
             policy=SupplementalDocumentPolicy(version_only_action_updates=True),
         )
@@ -497,7 +513,7 @@ class VersionOnlyDependencyScopeTests(unittest.TestCase):
         sel_off = build_review_context_selection(
             DEFAULT_CATEGORY_CATALOG.categories,
             changed_paths=analysis.changed_paths,
-            context_store=RepositoryContextStore(_REPO_ROOT),
+            context_store=RepositoryContextStore(self.pr497_root),
             changed_lines=analysis.changed_lines,
             diff_analysis=analysis,
             document_policy=SupplementalDocumentPolicy.from_configuration(cfg_off),
@@ -516,7 +532,7 @@ class VersionOnlyDependencyScopeTests(unittest.TestCase):
         sel_custom = build_review_context_selection(
             DEFAULT_CATEGORY_CATALOG.categories,
             changed_paths=analysis.changed_paths,
-            context_store=RepositoryContextStore(_REPO_ROOT),
+            context_store=RepositoryContextStore(self.pr497_root),
             changed_lines=analysis.changed_lines,
             diff_analysis=analysis,
             document_policy=SupplementalDocumentPolicy.from_configuration(cfg_custom),
@@ -550,7 +566,7 @@ class VersionOnlyDependencyScopeTests(unittest.TestCase):
         scoped = build_review_context_selection(
             DEFAULT_CATEGORY_CATALOG.categories,
             changed_paths=analysis.changed_paths,
-            context_store=RepositoryContextStore(_REPO_ROOT),
+            context_store=RepositoryContextStore(self.pr497_root),
             changed_lines=analysis.changed_lines,
             diff_analysis=analysis,
             document_policy=SupplementalDocumentPolicy(
@@ -560,7 +576,7 @@ class VersionOnlyDependencyScopeTests(unittest.TestCase):
         ordinary = build_review_context_selection(
             DEFAULT_CATEGORY_CATALOG.categories,
             changed_paths=analysis.changed_paths,
-            context_store=RepositoryContextStore(_REPO_ROOT),
+            context_store=RepositoryContextStore(self.pr497_root),
             changed_lines=analysis.changed_lines,
             diff_analysis=analysis,
             document_policy=SupplementalDocumentPolicy(

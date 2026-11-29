@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Qualify the v6 workflow's two locally built wheels at one exact commit."""
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+from qualify_published_cli import (
+    HOSTED_MANIFEST,
+    exact_version,
+    hosted_version,
+    qualify_installed,
+)
+
+
+@dataclass(frozen=True)
+class WorkflowSource:
+    checkout: Path
+    sha: str
+
+    def __post_init__(self):
+        if not re.fullmatch(r"[0-9a-f]{40}", self.sha):
+            raise ValueError("v6 source must be an exact commit SHA")
+
+    @property
+    def git(self):
+        return ["git", "--no-replace-objects", "-C", str(self.checkout)]
+
+    def versions(self, env):
+        def manifest(path):
+            return subprocess.check_output(
+                [*self.git, "show", f"{self.sha}:{path}"],
+                env=env,
+                text=True,
+                timeout=15,
+            )
+
+        project = tomllib.loads(manifest("pyproject.toml"))["project"]
+        if project.get("name") != "review-sensei":
+            raise ValueError("v6 source names a different engine distribution")
+        version = exact_version(project["version"])
+        return version, hosted_version(manifest(HOSTED_MANIFEST), version)
+
+    def build_wheels(self, python, wheels, env):
+        head = subprocess.check_output(
+            [*self.git, "rev-parse", "--verify", "HEAD^{commit}"],
+            env=env,
+            text=True,
+            timeout=15,
+        ).strip()
+        if head != self.sha:
+            raise ValueError("v6 checkout differs from the selected workflow commit")
+        # As in the runner, build the committed archive. Untracked, ignored or
+        # locally edited files in the checkout cannot become build inputs.
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile() as archive:
+            source = Path(tmp)
+            subprocess.run(
+                [*self.git, "archive", "--format=tar", self.sha],
+                env=env,
+                stdout=archive,
+                check=True,
+                timeout=60,
+            )
+            archive.seek(0)
+            with tarfile.open(fileobj=archive, mode="r:") as contents:
+                contents.extractall(source, filter="data")
+            subprocess.run(
+                [
+                    str(python),
+                    "-I",
+                    "-m",
+                    "pip",
+                    "--isolated",
+                    "--disable-pip-version-check",
+                    "wheel",
+                    "--no-cache-dir",
+                    "--no-deps",
+                    "--index-url",
+                    "https://pypi.org/simple",
+                    "--wheel-dir",
+                    str(wheels),
+                    str(source),
+                    str(source / "packages/python/review-sensei-github"),
+                ],
+                cwd=source,
+                env=env,
+                check=True,
+                timeout=180,
+            )
+
+    def smoke(self, python, root, env, wheel, github_wheel):
+        subprocess.run(
+            [str(python), "-I", "-m", "pip", "check"],
+            cwd=root,
+            env=env,
+            check=True,
+            timeout=30,
+        )
+        fixture = (
+            Path(__file__).resolve().parents[1]
+            / "tests/published_cli/v6_workflow_smoke.py"
+        )
+        result = subprocess.check_output(
+            [str(python), "-I", str(fixture), self.sha, str(wheel), str(github_wheel)],
+            cwd=root,
+            env=env,
+            text=True,
+            timeout=60,
+        )
+        receipt = json.loads(result)
+        if (
+            receipt.get("source_sha") != self.sha
+            or receipt.get("planner") != "PASS"
+            or receipt.get("v6-run") != "PASS"
+        ):
+            raise ValueError(
+                "installed v6 smoke receipt differs from the selected source or entry points"
+            )
+        return receipt
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkout", type=Path, required=True)
+    parser.add_argument("--source-sha", required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    if args.output.exists():
+        parser.error("output must be a new directory to prevent stale receipts")
+    source = WorkflowSource(args.checkout.resolve(), args.source_sha)
+    return qualify_installed(
+        args.output,
+        mode="v6-workflow-source",
+        workflow_source=source,
+    )
+
+
+if __name__ == "__main__":
+    sys.exit(main())

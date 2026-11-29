@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pypi_channel_publication as pypi
 import release_docs as docs
-from qualify_published_cli import HOSTED_MANIFEST, hosted_version
+from qualify_published_cli import HOSTED_MANIFEST, exact_version, hosted_version
 
 MAJOR = re.compile(r"v(?:0|[1-9][0-9]*)\Z")
 DIGEST = re.compile(r"[a-f0-9]{64}\Z")
@@ -97,13 +97,48 @@ def signed_major(tag):
         or value.get("verification", {}).get("verified") is not True
     ):
         raise ValueError("major tag signature/object is not verified by GitHub")
+    if tag == "v6":
+        # GitHub verifies the signature against the tagger's account. Resolve
+        # that account on the exact object, never on a floating ref or by name/email.
+        query = """query($oid: GitObjectID!) {
+          repository(owner: "malsabbagh", name: "review-sensei") {
+            object(oid: $oid) { ... on Tag { oid tagger { user { login } } } }
+          }
+        }"""
+        result = docs.gh_run(
+            [
+                "gh",
+                "api",
+                "graphql",
+                "--hostname",
+                "github.com",
+                "-f",
+                "query=" + query,
+                "-f",
+                "oid=" + object_sha,
+            ],
+            "GitHub v6 release owner verification",
+            text=True,
+        )
+        owner = json.loads(result.stdout)["data"]["repository"]["object"]
+        if (
+            owner.get("oid") != object_sha
+            or (owner.get("tagger", {}).get("user") or {}).get("login")
+            != docs.REPOSITORY.split("/")[0]
+        ):
+            raise ValueError("verified v6 tag must be signed by the release owner")
     return object_sha, sha(value["object"]["sha"])
 
 
 def bind_event(selection, tag_object, source):
-    if selection["mode"] == "v5-candidate":
-        if selection["channel"] != "v5" or sha(selection["tag_object"]) != tag_object:
-            raise ValueError("reviewed v5 lease changed before candidate qualification")
+    if selection["mode"] in {"v5-candidate", "v6-candidate"}:
+        if (
+            selection["mode"] != selection["channel"] + "-candidate"
+            or sha(selection["tag_object"]) != tag_object
+        ):
+            raise ValueError(
+                "reviewed channel lease changed before candidate qualification"
+            )
         return {
             **selection,
             "source_sha": sha(selection["source_sha"]),
@@ -311,15 +346,27 @@ def verify_wheel(asset, binding, version, output):
     return digest
 
 
+def require_reviewed_source(source):
+    if docs.api(f"compare/{sha(source)}...main").get("status") not in {
+        "ahead",
+        "identical",
+    }:
+        raise ValueError("selected source is not an ancestor of reviewed main")
+
+
 def assert_current(receipt, *, before_move=False):
     if (
-        (receipt.get("mode") == "v5-candidate") != before_move
+        (receipt.get("mode") in {"v5-candidate", "v6-candidate"}) != before_move
         or ("previous_source_sha" in receipt) != before_move
-        or (before_move and receipt["channel"] != "v5")
+        or (before_move and receipt["mode"] != receipt["channel"] + "-candidate")
     ):
         raise ValueError(
             "pre-move and promoted-channel receipts cannot be interchanged"
         )
+    if receipt["channel"] == "v6":
+        if receipt.get("qualification") != "workflow-source":
+            raise ValueError("v6 requires workflow-source evidence")
+        require_reviewed_source(receipt["source_sha"])
     if signed_major(receipt["channel"]) != (
         receipt["tag_object"],
         receipt["previous_source_sha"] if before_move else receipt["source_sha"],
@@ -327,6 +374,10 @@ def assert_current(receipt, *, before_move=False):
         raise ValueError(
             "major tag changed during validation; no current-channel qualification"
         )
+    if receipt["channel"] == "v6":
+        return
+    if receipt.get("qualification") == "workflow-source":
+        raise ValueError("workflow-source qualification is exclusive to v6")
     if docs.tag_identity(receipt["release_tag"]) != (
         receipt["release_tag_object"],
         receipt.get("release_source_sha", receipt["source_sha"]),
@@ -352,47 +403,7 @@ def assert_current(receipt, *, before_move=False):
         raise ValueError("Python/GitHub core release sources differ")
 
 
-def qualify(selection, output, *, reserved=False):
-    from major_tag_surface import validate_surface
-
-    if not reserved:
-        output.mkdir(parents=True, exist_ok=False)
-    selected = bind_event(selection, *signed_major(selection["channel"]))
-    source = selected["source_sha"]
-    snapshot = output / "source-data"
-    relatives = [
-        "pyproject.toml",
-        HOSTED_MANIFEST,
-        "docs/site/data/site-manifest.json",
-        ".github/workflows/review-sensei-run.yml",
-        ".github/workflows/review-sensei-review.yml",
-    ]
-    hashes = {}
-    for relative in relatives:
-        raw = source_file(source, relative)
-        path = snapshot / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(raw)
-        hashes[relative] = hashlib.sha256(raw).hexdigest()
-    caller_text = (snapshot / ".github/workflows/review-sensei-review.yml").read_text(
-        encoding="utf-8", errors="strict"
-    )
-    if "review-sensei-v6.yml" in caller_text:
-        for relative in (
-            ".github/workflows/review-sensei-v6.yml",
-            "examples/github-actions/review-sensei-review.yml",
-        ):
-            raw = source_file(source, relative)
-            path = snapshot / relative
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(raw)
-            hashes[relative] = hashlib.sha256(raw).hexdigest()
-    project = tomllib.loads((snapshot / "pyproject.toml").read_text())["project"]
-    version = project["version"]
-    docs.version_tuple("v" + version)
-    if project.get("name") != "review-sensei":
-        raise ValueError("tagged package manifest names a different distribution")
-    github_version = hosted_version((snapshot / HOSTED_MANIFEST).read_text(), version)
+def published_evidence(source, version, github_version, snapshot, output):
     facts = json.loads((snapshot / "docs/site/data/site-manifest.json").read_text())[
         "release_facts"
     ]
@@ -407,8 +418,6 @@ def qualify(selection, output, *, reserved=False):
         raise ValueError("GitHub and PyPI core release sources differ")
     if engine["run_id"] != binding["run_id"]:
         raise ValueError("published release run/source differs from PyPI publication")
-    if docs.api(f"compare/{source}...main").get("status") not in {"ahead", "identical"}:
-        raise ValueError("released source is not an ancestor of reviewed main")
     assets = published_assets(release["id"], binding)
     wheel_digest = verify_wheel(
         assets[f"review_sensei-{version}-py3-none-any.whl"], binding, version, output
@@ -421,14 +430,7 @@ def qualify(selection, output, *, reserved=False):
     github_wheel_digest = publication["projects"]["review-sensei-github"]["artifacts"][
         f"review_sensei_github-{github_version}-py3-none-any.whl"
     ]["sha256"]
-    try:
-        surface = validate_surface(snapshot)
-    except ValueError as error:
-        surface = {"status": "ERROR", "data_only": True, "error": str(error)}
-    receipt = {
-        **selected,
-        "version": version,
-        "github_version": github_version,
+    return {
         "release_tag": "v" + version,
         "release_tag_object": immutable_object,
         "release_source_sha": immutable_source,
@@ -437,40 +439,100 @@ def qualify(selection, output, *, reserved=False):
         "wheel_sha256": wheel_digest,
         "github_wheel_sha256": github_wheel_digest,
         "pypi_publication": publication,
+    }
+
+
+def snapshot_file(snapshot, source, relative, hashes):
+    raw = source_file(source, relative)
+    path = snapshot / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(raw)
+    hashes[relative] = hashlib.sha256(raw).hexdigest()
+
+
+def qualify(selection, output, *, reserved=False):
+    from major_tag_surface import validate_surface, validate_v6_source_surface
+
+    if not reserved:
+        output.mkdir(parents=True, exist_ok=False)
+    selected = bind_event(selection, *signed_major(selection["channel"]))
+    source = selected["source_sha"]
+    require_reviewed_source(source)
+    snapshot = output / "source-data"
+    hashes = {}
+    caller = ".github/workflows/review-sensei-review.yml"
+    for relative in ("pyproject.toml", HOSTED_MANIFEST, caller):
+        snapshot_file(snapshot, source, relative, hashes)
+    project = tomllib.loads((snapshot / "pyproject.toml").read_text())["project"]
+    version = project["version"]
+    if project.get("name") != "review-sensei":
+        raise ValueError("tagged package manifest names a different distribution")
+    github_version = hosted_version((snapshot / HOSTED_MANIFEST).read_text(), version)
+    if selected["channel"] == "v6":
+        exact_version(version)
+        snapshot_file(
+            snapshot, source, ".github/workflows/review-sensei-v6.yml", hashes
+        )
+        evidence = {"qualification": "workflow-source"}
+        validate = validate_v6_source_surface
+    else:
+        docs.version_tuple("v" + version)
+        relatives = [
+            "docs/site/data/site-manifest.json",
+            ".github/workflows/review-sensei-run.yml",
+        ]
+        if "review-sensei-v6.yml" in (snapshot / caller).read_text(encoding="utf-8"):
+            relatives.extend(
+                [
+                    ".github/workflows/review-sensei-v6.yml",
+                    "examples/github-actions/review-sensei-review.yml",
+                ]
+            )
+        for relative in relatives:
+            snapshot_file(snapshot, source, relative, hashes)
+        evidence = published_evidence(source, version, github_version, snapshot, output)
+        validate = validate_surface
+    try:
+        surface = validate(snapshot)
+    except ValueError as error:
+        surface = {"status": "ERROR", "data_only": True, "error": str(error)}
+    receipt = {
+        **selected,
+        **evidence,
+        "version": version,
+        "github_version": github_version,
         "source_data_sha256": hashes,
         "surface": surface,
         "status": "PASS" if surface["status"] == "PASS" else "ERROR",
         "gaps": [
             "No live provider, broker or PR publication execution",
             "Push payloads exposing only a peeled source cannot identify a same-source re-sign before admission; dispatch binds the exact object",
-            "Installed CLI limits are representative; native/npm package execution is outside the PyPI lane",
+            "Installed CLI limits are representative; native/npm package execution is outside the installed CLI lane",
         ],
     }
     if surface["status"] != "PASS":
         receipt["error"] = surface["error"]
-    assert_current(receipt, before_move=selected["mode"] == "v5-candidate")
+    assert_current(
+        receipt, before_move=selected["mode"] in {"v5-candidate", "v6-candidate"}
+    )
     return receipt
 
 
 def workflow_outputs(receipt):
-    if receipt.get("mode") == "v5-candidate" or "previous_source_sha" in receipt:
+    if (
+        receipt.get("mode") in {"v5-candidate", "v6-candidate"}
+        or "previous_source_sha" in receipt
+    ):
         raise ValueError("pre-move evidence cannot emit promoted-channel outputs")
     values = {"eligible": str(receipt["status"] == "PASS").lower()}
     if receipt["status"] == "PASS":
-        values.update(
-            {
-                key: receipt[key]
-                for key in [
-                    "version",
-                    "github_version",
-                    "wheel_sha256",
-                    "github_wheel_sha256",
-                    "source_sha",
-                    "tag_object",
-                    "channel",
-                ]
-            }
-        )
+        keys = ["version", "github_version", "source_sha", "tag_object", "channel"]
+        if receipt["channel"] == "v6":
+            if receipt.get("qualification") != "workflow-source":
+                raise ValueError("v6 requires workflow-source evidence")
+        else:
+            keys.extend(["wheel_sha256", "github_wheel_sha256"])
+        values.update({key: receipt[key] for key in keys})
     if any(
         not isinstance(value, str) or "\n" in value or "\r" in value
         for value in values.values()

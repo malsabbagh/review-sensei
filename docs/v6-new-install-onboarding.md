@@ -33,7 +33,7 @@ The optional `V6_NEW_INSTALL_ONBOARDING` variable is a bounded JSON object.
 | `app_id` | Numeric ID of the configured GitHub.com App |
 | `setup_enabled` | Enables proposals. Defaults to false. |
 | `start_at` | Rollout boundary in UTC as `YYYY-MM-DDTHH:MM:SSZ` |
-| `tag_object`, `source_sha` | Exact signed annotated `v6` object and peeled immutable release commit |
+| `tag_object`, `source_sha` | Exact signed annotated `v6` object and peeled reviewed workflow commit |
 | `activations` | Array, initially empty. Each entry has `installation_id`, `repository_id`, lowercase `repository`, the proposal's signed `receipt`, and optional observed UTC `fenced_at`. |
 
 Unconfigured production (`V6_NEW_INSTALL_ONBOARDING` unset) keeps its current
@@ -57,7 +57,7 @@ recovery ledger.
 The public v5 cut is `40b4f52face3402fc3a9cd51387bde7cf53c3951`. The locally
 prepared v6 cut at `b8bf8668407263e9ceff67572c7ea271c90e5d73` lacks the
 entry points below. This candidate includes changes to both the hosted
-`review-sensei-v6-pilot.yml` callable and its Worker.
+`review-sensei-v6.yml` callable and its Worker.
 
 | Entry point | v5 onboarding | Candidate v6 |
 | --- | --- | --- |
@@ -92,15 +92,14 @@ progress reporting. [GitHub protected branches](https://docs.github.com/en/repos
 
 ## Rollout sequence
 
-1. Qualify a fresh immutable release containing the caller, callable, installed
-   runner and Worker changes together. Use protected exact-commit CI and
-   CodeQL, release publication and both-package installed-consumer
-   qualification. Check each eligible cohort's runner, provider, workflow
-   permissions and required checks. Verify the new release tags and signatures.
-   The prepared v6 tag points to the older release. Create a separately
-   approved signed release-aligned v6 ref, reconcile any local/remote conflict
-   explicitly, and verify its peeled commit and public callable reachability
-   before enabling proposals. Preserve all immutable package tags.
+1. Qualify the exact reviewed workflow candidate and the compatible Worker
+   through protected CI and CodeQL. Use the [v6 candidate gate](releasing.md#verify-a-v6-workflow-candidate)
+   to verify the installed planner and runner from both source-built wheels.
+   Check each eligible cohort's runner, provider, workflow permissions and
+   required checks. A separately approved channel move uses the signed old
+   object lease. Verify the promoted object's signature, peeled source, public
+   callable reachability and [post-move qualification](major-tag-validation.md)
+   before enabling proposals.
 2. Deploy the qualified Worker with proposals disabled. Verify the build,
    traffic, bindings, legacy v5 admission and the exact reachable v6 ref.
    Choose the cutoff when the serving rollout is ready. Enable proposals for

@@ -1,8 +1,9 @@
 # Major-channel validation
 
 `major-tag-validation.yml` validates a public workflow channel without moving
-tags, publishing packages, invoking providers or writing to PRs. It reuses the
-exact installed-PyPI qualifier from `published-cli.yml`. Before a future v5
+tags, publishing packages, invoking providers or writing to PRs. For `v6`
+it tests both wheels built from the signed workflow commit. Other numeric
+major channels use the exact installed-PyPI qualifier from `published-cli.yml`. Before a future v5
 move, the owner runs the [candidate gate](releasing.md#verify-the-candidate-before-an-authorized-move)
 against the recorded old object and the automatic installed-Python receipts.
 That receipt is scoped to the old-object lease. Post-move rechecks and workflow
@@ -18,7 +19,35 @@ time: GitHub can omit events for pushes containing more than three tags.
 
 The gate uses the existing `release_docs.py` GitHub-verified annotated-signature
 policy. Lightweight and nested tags fail. The major object's peeled source
-must match the event. Its exact stable immutable release tag, Python and site
+must match the event and belong to reviewed `main` history.
+
+### v6 workflow source
+
+The gate binds the GitHub-verified tagger account on the exact signed object to
+the repository owner. It reads the caller, the public `review-sensei-v6.yml`
+callable and both package manifests at the peeled commit. The planner must
+install both projects from its `job.workflow_sha` checkout. The runner must
+build its wheel pair from the called commit, record its source and both wheel
+digests, and invoke the installed `review-sensei-github v6-run`.
+
+Each Linux/macOS, Python 3.11/3.14 lane fetches protected `main` without
+persisting credentials. It requires the frozen validator and admitted source
+to be exact commit objects in that history before selecting either locally.
+The source has its own worktree. The lane builds both wheels from its Git archive.
+GitHub Actions cache access is disabled for the entire promotion validator,
+including default-branch dispatches. The final job runs the frozen validator on
+a separate runner and reads the gate receipt. Each installed lane checks
+the exact manifest versions, hosted dependency pin, installed import origins
+and dependency consistency. A synthetic PR served over loopback runs the
+installed planner and console command through the disabled automatic-review
+policy. The full six installed suites also run. Each lane's `summary.json`
+records its commit, two wheel hashes, entry results and suite counts. These
+hashes identify the wheels built in that lane. Python publication has its own
+immutable tag, release and attestation evidence.
+
+### Published Python channels
+
+For v5 and the other published-wheel channels, the exact stable immutable release tag, Python and site
 manifests, published GitHub release, authoritative release binding, asset
 digests and successful source-bound Python release jobs must agree. Overall
 Release success and npm assembly/publication are not admission requirements. Channel numbers
@@ -62,8 +91,8 @@ the signed core's known workflow. Split releases still require the complete
 Python run, including its result recorder. Pages uses its own full-distribution gate.
 See [ADR 0095](adr/0095-pypi-qualified-major-channel.md) for next-release rollout.
 
-Tagged workflow files are parsed as bounded data and never executed by this
-validator. Selected checks cover caller/reusable inputs, explicit optional
+Tagged workflow files are parsed as bounded data in the admission job.
+The published-wheel surface checks cover caller/reusable inputs, explicit optional
 provider secrets, repository read permissions, Action pins, four exact-version
 installation lanes, source-based version resolution and two publication
 metadata-token paths. Duplicate YAML keys, aliases and executable tags fail.
@@ -75,8 +104,8 @@ retained as a diagnostic, not a proven runtime failure. Substituting caller
 
 ## Installed CLI and stale promotions
 
-Linux/macOS Python 3.11/3.14 lanes install only the exact public wheel in fresh
-environments. Credentials, pip overrides and source import paths are removed;
+The four installed lanes use fresh environments. Published-wheel lanes install
+the verified public pair. Credentials, pip overrides and source import paths are removed;
 imports must resolve inside that environment's `site-packages`. The existing
 five suites exercise config precedence, machine output, exit status, limits,
 error paths, fixture/loopback transport/cancellation and mocked operation safety.
@@ -123,11 +152,28 @@ workflow run must qualify anew and cannot borrow an earlier run's receipt.
 
 All lanes freeze validation code to one protected default-branch checkout SHA.
 Same-channel concurrency cancels older runs. The final job requires every CLI
-lane to pass and rechecks the exact major object/source, immutable release and
-asset inventory, both signed Python tags and exact PyPI artifact identities. Green evidence names an exact object/source; the tag can move
+lane to pass and rechecks the exact major object/source. For v6 it rechecks the
+owner signature and reviewed-main ancestry. Published-wheel channels also
+recheck the immutable release, asset inventory, both signed Python tags and
+exact PyPI artifact identities. Green evidence names an exact object/source; the tag can move
 again after the last read. A later head is never silently substituted.
 
 ## Actual promotion mechanism
+
+Before a future v6 move, use the [v6 candidate gate](releasing.md#verify-a-v6-workflow-candidate).
+Its receipt binds the signed **old** object and the proposed source. To
+revalidate an **already promoted** v6 after this validator reaches main, use
+the default-branch dispatch bridge below with `--channel v6` and the current
+signed object and peeled source from the promotion record.
+
+```sh
+python scripts/dispatch_major_tag_validation.py --channel v6 \
+  --tag-object "$promoted_v6_object" --source-sha "$promoted_v6_source"
+```
+
+The helper checks the current identity and prints the command. With separate
+authorization, add `--dispatch` to submit the four source lanes and final
+recheck on main. This path requires no tag move.
 
 Tag-push workflows run from the tagged revision. A new workflow on main is
 absent from already immutable releases: it cannot retroactively validate the
@@ -182,11 +228,10 @@ object/source and installed 0.6.21. The hosted lane failed later with
 `action_required: paused`; no publication success or command-lane execution
 is claimed. The static context warning did not cause that runtime failure.
 
-`major-tag-validation-ci.yml` runs the event/gate contract tests and the actual
-installed harness on Linux/macOS for changes to this validator. Its immutable
-regression baseline is 0.6.21 with the digest above; it does not substitute that
-baseline for the newly promoted version in the major-tag workflow. A future
-project version bump does not require an unpublished wheel for these CI checks.
+`major-tag-validation-ci.yml` runs the event/gate contract tests, the immutable
+0.6.23/0.1.1 published-wheel regression, and the four v6 source lanes for
+changes to the validator. Protected source CI exercises both installed v6
+entry points on the exact candidate distribution build.
 
 No new tag, dispatch, release or paid provider call was performed. Before merge,
 the new tag-push trigger cannot be proven live. Future authorized execution must
