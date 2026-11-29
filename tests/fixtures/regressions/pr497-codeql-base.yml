@@ -1,0 +1,912 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# Superseded PR heads need no more compute; reviewed main runs still finish.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  # Each lane's complete inventory is split across runners. Every shard computes
+  # the same complete plan; the lane job below proves the shards' union.
+  compatibility-shard:
+    name: Compatibility shard (Python ${{ matrix.python-version }}, ${{ matrix.os }}, ${{ matrix.shard }}/${{ matrix.shards }})
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [linux-3.11, windows-3.12, macos-3.13, linux-3.14]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        exclude:
+          - {lane: windows-3.12, shard: 6}
+          - {lane: windows-3.12, shard: 7}
+          - {lane: windows-3.12, shard: 8}
+          - {lane: macos-3.13, shard: 6}
+          - {lane: macos-3.13, shard: 7}
+          - {lane: macos-3.13, shard: 8}
+        include:
+          - {lane: linux-3.11, os: ubuntu-latest, python-version: "3.11", shards: 8, costs: linux311}
+          - {lane: windows-3.12, os: windows-latest, python-version: "3.12", shards: 5}
+          - {lane: macos-3.13, os: macos-latest, python-version: "3.13", shards: 5}
+          - {lane: linux-3.14, os: ubuntu-latest, python-version: "3.14", shards: 8, costs: linux}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: |
+            requirements/*.txt
+            pyproject.toml
+            packages/python/review-sensei-github/pyproject.toml
+      - name: Install package and CI tools
+        run: |
+          python -m pip install -r requirements/test.txt
+          python -m pip install -e .
+          python -m pip install -e packages/python/review-sensei-github --no-deps
+      - name: Compile sources
+        run: python -m compileall -q src
+      # Complete-inventory macOS timings: run 43723162022, artifact 14169439774.
+      # Its tests failed; these are scheduling hints, never passing evidence.
+      - name: Run every macOS test in isolated processes
+        if: runner.os == 'macOS'
+        run: python scripts/run_checkout_tests.py --workers 4 --controller-module test_provider_common_flow --costs tests/fixtures/checkout-class-seconds-macos.json --shard "${{ matrix.shard }}/${{ matrix.shards }}" --report "${{ runner.temp }}/checkout-timings.json"
+      # Linux 3.14 timings: run 43723162022, artifact 14172687965. Linux 3.11
+      # runs about twice as long with different class ratios, so it uses its own
+      # sharded timings: run 43748051487, artifact 14178101935. Both failed tests.
+      - name: Run every Linux test in isolated processes
+        if: runner.os == 'Linux'
+        run: python scripts/run_checkout_tests.py --workers 4 --controller-module test_provider_common_flow --costs "tests/fixtures/checkout-class-seconds-${{ matrix.costs }}.json" --shard "${{ matrix.shard }}/${{ matrix.shards }}" --report "${{ runner.temp }}/checkout-timings.json"
+      # Complete-inventory Windows timings: run 43748051487, artifact 14177504251.
+      # Its tests failed; preserve all tests and use timings only for scheduling.
+      - name: Run every Windows test in isolated processes
+        if: runner.os == 'Windows'
+        run: python scripts/run_checkout_tests.py --workers 4 --controller-module test_provider_common_flow --costs tests/fixtures/checkout-class-seconds-windows.json --shard "${{ matrix.shard }}/${{ matrix.shards }}" --report "${{ runner.temp }}/checkout-timings.json"
+
+      - name: Retain checkout inventory and worker timings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: checkout-timings-${{ matrix.os }}-py${{ matrix.python-version }}-shard${{ matrix.shard }}
+          path: ${{ runner.temp }}/checkout-timings.json
+          if-no-files-found: warn
+
+  compatibility:
+    name: Compatibility (Python ${{ matrix.python-version }}, ${{ matrix.os }})
+    needs: compatibility-shard
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, python-version: "3.11", shards: 8}
+          - {os: windows-latest, python-version: "3.12", shards: 5}
+          - {os: macos-latest, python-version: "3.13", shards: 5}
+          - {os: ubuntu-latest, python-version: "3.14", shards: 8}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Download every shard's inventory and timings
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: checkout-timings-${{ matrix.os }}-py${{ matrix.python-version }}-shard*
+          path: shard-reports
+      - name: Prove the shards ran the complete inventory exactly once
+        shell: bash
+        run: python scripts/verify_test_shards.py --shards ${{ matrix.shards }} --report "$RUNNER_TEMP/checkout-timings.json" shard-reports/*/checkout-timings.json
+      - name: Retain merged checkout inventory and worker timings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: checkout-timings-${{ matrix.os }}-py${{ matrix.python-version }}
+          path: ${{ runner.temp }}/checkout-timings.json
+          if-no-files-found: warn
+
+  static-quality:
+    name: Static quality checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            requirements/*.txt
+            pyproject.toml
+            packages/python/review-sensei-github/pyproject.toml
+      - name: Install package and CI tools
+        run: |
+          python -m pip install -r requirements/ci.txt
+          python -m pip install -e .
+          python -m pip install -e packages/python/review-sensei-github --no-deps
+      - name: Preserve registered quarantine creation slots
+        env:
+          REGISTRY_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: python scripts/check_quarantine_registry.py --base-revision "$REGISTRY_BASE"
+      - name: Format check
+        run: python -m ruff format --check setup.py src tests scripts packages/python/review-sensei-github
+      - name: Lint check
+        run: python -m ruff check setup.py src tests scripts packages/python/review-sensei-github
+      - name: Type check
+        run: python -m mypy src packages/python/review-sensei-github/src
+      - name: Compile sources
+        run: python -m compileall -q src
+
+  coverage-shard:
+    name: Branch coverage shard (${{ matrix.shard }}/10)
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Python 3.14 measures branches through sys.monitoring at negligible cost.
+      # Under 3.11's trace hook this lane took twice as long; Linux 3.11
+      # remains covered by its compatibility lane.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: |
+            requirements/*.txt
+            pyproject.toml
+            packages/python/review-sensei-github/pyproject.toml
+      - name: Install package and CI tools
+        run: |
+          python -m pip install -r requirements/ci.txt
+          python -m pip install -e .
+          python -m pip install -e packages/python/review-sensei-github --no-deps
+      # Linux 3.14 class timings (run 43756386148, artifact 14180867810).
+      # Its tests failed; this changes scheduling, not test or coverage scope.
+      - name: Branch coverage
+        env:
+          COVERAGE_CORE: sysmon
+        run: |
+          python scripts/run_checkout_tests.py --workers 4 --controller-module test_provider_common_flow --coverage --costs tests/fixtures/checkout-class-seconds-coverage.json --shard "${{ matrix.shard }}/10" --report "$RUNNER_TEMP/checkout-timings.json"
+          mkdir -p "$RUNNER_TEMP/coverage-shard"
+          # A shard that owns no tests (original-root fallback) has no data.
+          if [ -f .coverage ]; then cp .coverage "$RUNNER_TEMP/coverage-shard/.coverage.shard${{ matrix.shard }}"; fi
+
+      - name: Retain checkout inventory, worker timings and coverage data
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: checkout-timings-quality-shard${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/checkout-timings.json
+            ${{ runner.temp }}/coverage-shard/
+          include-hidden-files: true
+          if-no-files-found: warn
+
+  quality:
+    name: Quality gates
+    needs: [static-quality, coverage-shard]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: |
+            requirements/*.txt
+            pyproject.toml
+            packages/python/review-sensei-github/pyproject.toml
+      - name: Install coverage tools
+        run: python -m pip install -r requirements/test.txt
+      - name: Download every coverage shard
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: checkout-timings-quality-shard*
+          path: shard-reports
+      - name: Branch coverage
+        shell: bash
+        run: |
+          python scripts/verify_test_shards.py --shards 10 --report "$RUNNER_TEMP/checkout-timings.json" shard-reports/*/checkout-timings.json
+          python -m coverage combine --keep shard-reports/*/coverage-shard/.coverage.shard*
+          python -m coverage report --precision=2 --show-missing --fail-under=80
+
+      - name: Retain merged checkout inventory and worker timings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: checkout-timings-quality
+          path: ${{ runner.temp }}/checkout-timings.json
+          if-no-files-found: warn
+      - name: Require static quality checks
+        if: always()
+        run: |
+          if [ "${{ needs.static-quality.result }}" != success ]; then
+            echo "Static quality checks result was ${{ needs.static-quality.result }}" >&2
+            exit 1
+          fi
+
+  schemas:
+    name: Schemas and Action pins
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            requirements/*.txt
+            pyproject.toml
+            packages/python/review-sensei-github/pyproject.toml
+      - name: Install package and CI tools
+        run: |
+          python -m pip install -r requirements/test.txt
+          python -m pip install -e .
+          python -m pip install -e packages/python/review-sensei-github --no-deps
+      - name: Check immutable Action pins
+        run: python scripts/check_action_pins.py
+      - name: Validate JSON contracts
+        run: python scripts/validate_json_contracts.py
+      - name: Validate versioned public schemas
+        run: python scripts/validate_public_schemas.py
+      - name: Fetch immutable legacy reader source
+        run: |
+          for commit in 5a121dfe39fb978c7d71def0d08dc570aad83f1d 70305207647c22595660e5ebb9e4a33991489ffe 647a2db3a17e0e01e7c3017e5cecde9cc7a1ec10 39764935c7e1a66012833b51bc152d67700b1b8c ba89418d21898d14e6d1e535a5409c47c7cff3b2; do
+            git fetch --no-tags --depth=1 origin "$commit"
+          done
+      - name: Verify legacy and current reader compatibility
+        run: |
+          python -B scripts/check_review_reader_compatibility.py
+          python -B scripts/check_partition_reader_compatibility.py
+          python -B scripts/check_eligibility_v4_reader_compatibility.py
+      - name: Validate evaluation corpus
+        run: python scripts/validate_evaluation_corpus.py
+      - name: Validate site manifest
+        run: python scripts/validate_site_manifest.py
+      - name: Check generated site pages
+        run: python scripts/build_site_pages.py --check
+      - name: Validate protection policy contract
+        run: python scripts/check_protection_policy.py --policy .github/protection-policy.json --promotion-ledger .publication/publication-ledger.jsonl
+      - name: Prove CodeQL findings gate on committed fixtures
+        run: |
+          set +e
+          python scripts/check_codeql_findings.py \
+            --sarif-dir tests/fixtures/codeql/clean \
+            --baseline security/codeql-baseline.json \
+            --expected-reports 0 \
+            --expected-languages python,javascript-typescript
+          clean_status=$?
+          python scripts/check_codeql_findings.py \
+            --sarif-dir tests/fixtures/codeql/seeded-warning \
+            --baseline security/codeql-baseline.json \
+            --expected-reports 0 \
+            --expected-languages python
+          seeded_status=$?
+          python scripts/check_codeql_findings.py \
+            --sarif-dir tests/fixtures/codeql/malformed \
+            --baseline security/codeql-baseline.json \
+            --expected-reports 1
+          malformed_status=$?
+          set -e
+          failed=0
+          if [ "$clean_status" -ne 0 ]; then
+            echo "clean fixture must pass the findings gate" >&2
+            failed=1
+          fi
+          if [ "$seeded_status" -eq 0 ]; then
+            echo "seeded warning fixture must fail the findings gate" >&2
+            failed=1
+          fi
+          if [ "$malformed_status" -eq 0 ]; then
+            echo "malformed SARIF fixture must fail the findings gate" >&2
+            failed=1
+          fi
+          if [ "$failed" -ne 0 ]; then
+            exit 1
+          fi
+      - name: Run deterministic fixture evaluation
+        run: |
+          python -m review_sensei evaluate --mode fixture \
+            --corpus evaluation/v1/corpus.json \
+            --output "$RUNNER_TEMP/evaluation-report.json"
+
+  package-build:
+    name: Build distributions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            requirements/*.txt
+            pyproject.toml
+            packages/python/review-sensei-github/pyproject.toml
+      - name: Install build tools
+        run: python -m pip install -r requirements/ci.txt
+      - name: Build sdist and wheel
+        shell: bash
+        run: |
+          rm -rf dist
+          python -m build --outdir dist
+          python -m build --wheel --outdir dist/github packages/python/review-sensei-github
+      - name: Check sdist contents against the distribution contract
+        run: python scripts/check_sdist_contract.py
+      - name: Record distribution digests
+        shell: bash
+        run: sha256sum dist/*.tar.gz dist/*.whl | tee dist/SHA256SUMS
+      - name: Upload distributions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: review-sensei-distributions
+          path: dist/**
+
+  package-verify:
+    name: Verify distributions outside checkout
+    needs: package-build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Download the exact built distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: review-sensei-distributions
+          path: dist
+      - name: Verify wheel, downstream and launcher suites outside checkout
+        shell: bash
+        run: |
+          sha256sum -c dist/SHA256SUMS
+          wheel_venv="$RUNNER_TEMP/review-sensei-wheel-venv"
+          python -m venv "$wheel_venv"
+          "$wheel_venv/bin/python" -m pip install dist/*.whl
+          cd "$RUNNER_TEMP"
+          "$wheel_venv/bin/python" - <<'PY'
+          import importlib.resources
+          import pathlib
+          import sys
+
+          import review_sensei
+
+          package_path = pathlib.Path(review_sensei.__file__).resolve()
+          prefix = pathlib.Path(sys.prefix).resolve()
+          assert prefix in package_path.parents, (package_path, prefix)
+          for name in (
+              "review-category.schema.json",
+              "review-stage.schema.json",
+              "learning-entry.schema.json",
+              "evaluation-corpus.schema.json",
+              "evaluation-report.schema.json",
+              "promotion-record.schema.json",
+          ):
+              assert importlib.resources.files("review_sensei").joinpath("schemas", name).is_file()
+          PY
+          "$wheel_venv/bin/python" -I -m review_sensei --help
+          "$wheel_venv/bin/python" -I -c "import importlib.util; assert importlib.util.find_spec('review_sensei_github') is None"
+          "$wheel_venv/bin/python" - <<'PY'
+          import subprocess
+          import sys
+
+          help_text = subprocess.check_output(
+              [sys.executable, "-m", "review_sensei", "--help"], text=True
+          )
+          if "--github-session-ledger" in help_text or " resolve-hosted-openrouter" in help_text:
+              raise SystemExit("engine help still exposes hosted commands")
+          PY
+          "$wheel_venv/bin/python" -m pip install --disable-pip-version-check "$GITHUB_WORKSPACE"/dist/*.whl "$GITHUB_WORKSPACE"/dist/github/*.whl
+          sdist_root="$RUNNER_TEMP/review-sensei-sdist"
+          mkdir -p "$sdist_root"
+          tar -xzf "$GITHUB_WORKSPACE"/dist/*.tar.gz -C "$sdist_root"
+          suite="$(printf '%s\n' "$sdist_root"/review_sensei-*/tests | head -n 1)"
+          test -d "$suite/dist_safe"
+          test -d "$suite/downstream"
+          test -f "$suite/fake_github_http.py"
+          test ! -e "$suite/test_ci_policy.py"
+          export REVIEWSENSEI_CHECKOUT_ROOT="$GITHUB_WORKSPACE"
+          export REVIEWSENSEI_DIST_SAFE_LANE=1
+          REVIEWSENSEI_EXPECTED_VERSION="$(cd "$GITHUB_WORKSPACE" && python -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')"
+          export REVIEWSENSEI_EXPECTED_VERSION
+          # The dist-safe suite runs from these exact distributions in the
+          # installed shards below.
+          "$wheel_venv/bin/python" -I -m unittest discover -s "$suite/downstream" -v
+          # Exercise canonical custom-endpoint authority using the exact wheel
+          # and an injected transport; this suite forbids socket connections.
+          "$wheel_venv/bin/python" -I "$GITHUB_WORKSPACE/tests/published_cli/openai_configuration.py" \
+            --wheel "$GITHUB_WORKSPACE"/dist/*.whl \
+            --expected-version "$REVIEWSENSEI_EXPECTED_VERSION" \
+            --report "$RUNNER_TEMP/openai-configuration-wheel.json"
+          "$wheel_venv/bin/python" -m pip check
+          # Keep the bare-wheel consumer lane above independent of test tools.
+          # The separate installed launcher qualification needs the same pinned
+          # YAML/signature tools as the frozen post-hold release verifier.
+          "$wheel_venv/bin/python" -m pip install -r "$GITHUB_WORKSPACE/requirements/major-tag-validation.txt"
+          # Publication proof tests also require these optional verifiers.
+          "$wheel_venv/bin/python" -I -m unittest discover -s "$suite" -p 'test_quarantine_v3*.py' -v
+          "$wheel_venv/bin/python" -I -m unittest discover -s "$suite/launcher_qualification" -v
+
+  installed-shard:
+    name: Installed dist-safe shard (${{ matrix.shard }}/6)
+    needs: package-build
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Download the exact built distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: review-sensei-distributions
+          path: dist
+      - name: Run this shard of the dist-safe suite outside checkout
+        shell: bash
+        run: |
+          sha256sum -c dist/SHA256SUMS
+          wheel_venv="$RUNNER_TEMP/review-sensei-wheel-venv"
+          python -m venv "$wheel_venv"
+          "$wheel_venv/bin/python" -m pip install --disable-pip-version-check "$GITHUB_WORKSPACE"/dist/*.whl "$GITHUB_WORKSPACE"/dist/github/*.whl
+          cd "$RUNNER_TEMP"
+          sdist_root="$RUNNER_TEMP/review-sensei-sdist"
+          mkdir -p "$sdist_root"
+          tar -xzf "$GITHUB_WORKSPACE"/dist/*.tar.gz -C "$sdist_root"
+          suite="$(printf '%s\n' "$sdist_root"/review_sensei-*/tests | head -n 1)"
+          test -d "$suite/dist_safe"
+          test -f "$suite/fake_github_http.py"
+          test ! -e "$suite/test_ci_policy.py"
+          export REVIEWSENSEI_CHECKOUT_ROOT="$GITHUB_WORKSPACE"
+          export REVIEWSENSEI_DIST_SAFE_LANE=1
+          REVIEWSENSEI_EXPECTED_VERSION="$(cd "$GITHUB_WORKSPACE" && python -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')"
+          export REVIEWSENSEI_EXPECTED_VERSION
+          # Advisory unit timings from fully accounted CI run 43626273898,
+          # including failures; see tests/fixtures/installed-timing-source.json.
+          "$wheel_venv/bin/python" -I "$GITHUB_WORKSPACE/scripts/run_installed_test_suites.py" \
+            --start-directory "$suite/dist_safe" --workers 4 --pattern 'test*.py' \
+            --split-module test_quarantine_contract.py \
+            --reviewed-local-hook test_approval_lifecycle_contract \
+            --reviewed-local-hook test_controlled_restart_contract \
+            --reviewed-local-hook test_default_human_inventory_contract \
+            --reviewed-local-hook test_native_group_contract \
+            --reviewed-local-hook test_provider_common_flow_contract \
+            --reviewed-local-hook test_quarantine_contract \
+            --costs "$GITHUB_WORKSPACE/tests/fixtures/installed-unit-seconds.json" \
+            --shard "${{ matrix.shard }}/6" \
+            --report "$RUNNER_TEMP/installed-suite-timings.json"
+      - name: Retain installed suite inventory and worker timings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: installed-suite-timings-shard${{ matrix.shard }}
+          path: ${{ runner.temp }}/installed-suite-timings.json
+          if-no-files-found: warn
+
+  package:
+    name: Build and verify package
+    needs: [package-build, package-verify, installed-shard]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Download every installed shard's inventory and timings
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: installed-suite-timings-shard*
+          path: shard-reports
+      - name: Prove the shards ran the complete installed inventory exactly once
+        shell: bash
+        run: python scripts/verify_test_shards.py --shards 6 --report "$RUNNER_TEMP/installed-suite-timings.json" shard-reports/*/installed-suite-timings.json
+      - name: Retain merged installed suite inventory and worker timings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: installed-suite-timings
+          path: ${{ runner.temp }}/installed-suite-timings.json
+          if-no-files-found: warn
+      - name: Require built and verified distributions
+        if: always()
+        run: |
+          for result in "Build distributions=${{ needs.package-build.result }}" "Verify distributions outside checkout=${{ needs.package-verify.result }}"; do
+            if [ "${result##*=}" != success ]; then
+              echo "${result%=*} result was ${result##*=}" >&2
+              exit 1
+            fi
+          done
+
+  npm:
+    name: Node launcher and npm package contracts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            requirements/*.txt
+            pyproject.toml
+            packages/python/review-sensei-github/pyproject.toml
+      - name: Install package and CI tools
+        run: |
+          python -m pip install -r requirements/test.txt
+          python -m pip install -e .
+          python -m pip install -e packages/python/review-sensei-github --no-deps
+      - name: Run launcher tests
+        run: node --test packages/npm/cli/test/launcher.test.js
+      - name: Validate npm manifests and synthetic package cases
+        run: python -m unittest tests.test_npm_distribution -v
+      - name: Pack launcher without lifecycle hooks
+        run: npm pack --ignore-scripts --dry-run --json packages/npm/cli
+      - name: Validate publication boundary
+        # The manifest is intentionally excluded from the public projection;
+        # private CI must validate it, while public CI must not require it.
+        if: ${{ hashFiles('.publication/exclusions.json') != '' }}
+        run: python scripts/validate_publication_boundary.py --print-files
+
+  linux-standalone:
+    name: Linux standalone baseline (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-arm64-gnu
+            os: ubuntu-24.04-arm
+          - target: linux-x64-gnu
+            os: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - name: Build and smoke on Debian 12
+        shell: bash
+        run: bash scripts/build_linux_standalone_in_container.sh "${{ matrix.target }}"
+
+      - name: Archive exact Linux native candidate
+        run: python scripts/qualify_candidate_artifacts.py archive --target "${{ matrix.target }}" --input "dist/standalone/${{ matrix.target }}/review-sensei" --output "dist/candidate-native/${{ matrix.target }}" --source-sha "${{ github.sha }}"
+      - name: Retain exact Linux native candidate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: candidate-native-${{ matrix.target }}
+          path: dist/candidate-native/${{ matrix.target }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  intel-standalone:
+    # Preserve the required-check name consumed by release qualification.
+    name: Intel macOS standalone ABI and parity
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          # Keep the existing Intel interpreter qualification unchanged.
+          python-version: '3.11.9'
+      - name: Install core native oracle
+        run: python scripts/install_standalone_oracle.py --target darwin-x64
+      - name: Install pinned PyInstaller
+        run: python -m pip install --disable-pip-version-check -r packaging/standalone/requirements.txt
+      - name: Build Intel standalone
+        run: python scripts/build_standalone.py --target darwin-x64 --output dist/standalone/darwin-x64
+      - name: Verify frozen engine package boundary
+        run: python scripts/check_standalone_crypto.py --bundle dist/standalone/darwin-x64/review-sensei --report "$RUNNER_TEMP/engine-boundary.json"
+      - name: Retain strict native CLI parity
+        env:
+          PYTHONPATH: src
+        run: |
+          python scripts/standalone_smoke.py \
+            --executable dist/standalone/darwin-x64/review-sensei/review-sensei \
+            --repository "$GITHUB_WORKSPACE" \
+            --diff evaluation/v1/diffs/off-by-one.patch \
+            --fixture-response evaluation/v1/responses/off-by-one.json \
+            --base-ref "$(git rev-parse HEAD^)" \
+            --head-ref "$(git rev-parse HEAD)"
+      - name: Retain verified engine boundary evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: frozen-intel-engine-boundary
+          path: ${{ runner.temp }}/engine-boundary.json
+          if-no-files-found: warn
+
+      - name: Archive exact Intel native candidate
+        run: python scripts/qualify_candidate_artifacts.py archive --target darwin-x64 --input dist/standalone/darwin-x64/review-sensei --output dist/candidate-native/darwin-x64 --source-sha "${{ github.sha }}"
+      - name: Retain exact Intel native candidate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: candidate-native-darwin-x64
+          path: dist/candidate-native/darwin-x64
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  native-candidate:
+    name: Additional native candidate (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            os: macos-15
+          - target: win32-x64
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            packaging/standalone/requirements.txt
+            requirements/*.txt
+            pyproject.toml
+            packages/python/review-sensei-github/pyproject.toml
+      - name: Install native oracle and pinned builder
+        run: |
+          python scripts/install_standalone_oracle.py --target "${{ matrix.target }}"
+          python -m pip install -r packaging/standalone/requirements.txt
+      - name: Build missing candidate target
+        run: python scripts/build_standalone.py --target "${{ matrix.target }}" --output "dist/standalone/${{ matrix.target }}"
+      - name: Smoke and archive native candidate
+        shell: bash
+        env:
+          PYTHONPATH: src
+        run: |
+          set -euo pipefail
+          executable="dist/standalone/${{ matrix.target }}/review-sensei/review-sensei"
+          if [[ "${{ matrix.target }}" == win32-x64 ]]; then executable+=".exe"; fi
+          python scripts/standalone_smoke.py --executable "$executable" --repository "$GITHUB_WORKSPACE" --diff evaluation/v1/diffs/off-by-one.patch --fixture-response evaluation/v1/responses/off-by-one.json --base-ref "$(git rev-parse HEAD^)" --head-ref "$(git rev-parse HEAD)"
+          python scripts/qualify_candidate_artifacts.py archive --target "${{ matrix.target }}" --input "dist/standalone/${{ matrix.target }}/review-sensei" --output "dist/candidate-native/${{ matrix.target }}" --source-sha "$(git rev-parse HEAD)"
+      - name: Retain exact native candidate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: candidate-native-${{ matrix.target }}
+          path: dist/candidate-native/${{ matrix.target }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  candidate-npm:
+    name: Assemble exact candidate npm tarballs
+    needs: [linux-standalone, intel-standalone, native-candidate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+      - name: Install pinned pack CLI
+        run: npm install --global npm@11.5.1
+      - name: Download all five exact native bundles
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: candidate-native-*
+          path: dist/candidate-download
+          merge-multiple: false
+      - name: Verify native receipts, assemble and pack without lifecycle scripts
+        run: python scripts/qualify_candidate_artifacts.py assemble --input dist/candidate-download --output dist/candidate-npm --source-sha "${{ github.sha }}"
+      - name: Retain exact unpublished npm tarballs and provenance
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: candidate-npm-tarballs
+          path: dist/candidate-npm/packed
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  candidate-consumer:
+    name: Installed candidate launcher and native (${{ matrix.target }})
+    needs: candidate-npm
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            os: macos-15
+          - target: darwin-x64
+            os: macos-15-intel
+          - target: linux-arm64-gnu
+            os: ubuntu-24.04-arm
+          - target: linux-x64-gnu
+            os: ubuntu-latest
+          - target: win32-x64
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            requirements/*.txt
+            pyproject.toml
+            packages/python/review-sensei-github/pyproject.toml
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+      - name: Install parity oracle and pinned installer
+        run: |
+          python -m pip install .
+          npm install --global npm@11.5.1
+      - name: Download exact packed candidates
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: candidate-npm-tarballs
+          path: dist/candidate-packed
+      - name: Install selected local tarballs offline and smoke actual installed bytes
+        run: python scripts/qualify_candidate_artifacts.py consume --target "${{ matrix.target }}" --input dist/candidate-packed --output dist/candidate-consumer --source-sha "${{ github.sha }}"
+      - name: Retain installed candidate evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: candidate-consumer-${{ matrix.target }}
+          path: dist/candidate-consumer
+          if-no-files-found: error
+          retention-days: 7
+
+  workers:
+    name: Cloudflare Worker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: deploy/cloudflare/package-lock.json
+      - name: Install Worker dependencies
+        working-directory: deploy/cloudflare
+        run: npm ci
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            requirements/*.txt
+            pyproject.toml
+            packages/python/review-sensei-github/pyproject.toml
+      - name: Install Python IPC qualification dependencies
+        run: |
+          python -m pip install -r requirements/test.txt
+          python -m pip install -e .
+          python -m pip install -e packages/python/review-sensei-github --no-deps
+      - name: Qualify every production Worker composition in isolated processes
+        env:
+          EPIC238_F_MEASUREMENTS: ${{ runner.temp }}/feedback-broker-ipc-metrics.json
+        run: python scripts/run_worker_qualifications.py --report "${{ runner.temp }}/worker-qualification-timings.json"
+      - name: Retain complete Worker qualification outcomes and timings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: worker-qualification-timings
+          path: |
+            ${{ runner.temp }}/worker-qualification-timings.json
+            ${{ runner.temp }}/feedback-broker-ipc-metrics.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Run Worker tests
+        working-directory: deploy/cloudflare
+        run: npm test
+      - name: Typecheck Worker
+        working-directory: deploy/cloudflare
+        run: npm run typecheck
+      - name: Generate Worker bindings
+        working-directory: deploy/cloudflare
+        run: npx wrangler types "$RUNNER_TEMP/reviewsensei-worker-env.d.ts"
+      - name: Validate Worker dry-run bundle
+        working-directory: deploy/cloudflare
+        run: npx wrangler deploy --dry-run --outdir "$RUNNER_TEMP/reviewsensei-64-worker"
+
+  codeql:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [python, javascript-typescript]
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        with:
+          languages: ${{ matrix.language }}
+          config-file: ./.github/codeql/codeql-config.yml
+      - uses: github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        with:
+          # Upload is intentionally disabled until the repository capability is
+          # enabled; the deterministic local gate below remains enforcement.
+          upload: never
+          output: ${{ runner.temp }}/codeql-results
+          category: review-sensei/language:${{ matrix.language }}
+      - name: Enforce reviewed CodeQL findings baseline
+        if: ${{ success() }}
+        run: |
+          python scripts/check_codeql_findings.py \
+            --sarif-dir "$RUNNER_TEMP/codeql-results" \
+            --baseline security/codeql-baseline.json \
+            --expected-reports 0 \
+            --expected-languages "${{ matrix.language }}"
+      - name: Archive CodeQL SARIF
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: codeql-sarif-${{ matrix.language }}
+          path: ${{ runner.temp }}/codeql-results
+          if-no-files-found: error
+
+  required-checks:
+    name: Required checks
+    if: ${{ !cancelled() }}
+    needs: [compatibility, quality, schemas, package, npm, linux-standalone, intel-standalone, native-candidate, candidate-npm, candidate-consumer, workers, codeql, compatibility-shard, static-quality, coverage-shard, package-build, package-verify, installed-shard]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every gate
+        run: |
+          # A skipped required job is intentionally not accepted: branch
+          # protection must never treat an incomplete gate as green.
+          require_success() {
+            if [ "$1" != success ]; then
+              echo "Required gate result was $1" >&2
+              return 1
+            fi
+          }
+          require_success "${{ needs.compatibility.result }}"
+          require_success "${{ needs.quality.result }}"
+          require_success "${{ needs.schemas.result }}"
+          require_success "${{ needs.package.result }}"
+          require_success "${{ needs.npm.result }}"
+          require_success "${{ needs.linux-standalone.result }}"
+          require_success "${{ needs.intel-standalone.result }}"
+          require_success "${{ needs.native-candidate.result }}"
+          require_success "${{ needs.candidate-npm.result }}"
+          require_success "${{ needs.candidate-consumer.result }}"
+          require_success "${{ needs.workers.result }}"
+          require_success "${{ needs.codeql.result }}"
+          require_success "${{ needs.compatibility-shard.result }}"
+          require_success "${{ needs.static-quality.result }}"
+          require_success "${{ needs.coverage-shard.result }}"
+          require_success "${{ needs.package-build.result }}"
+          require_success "${{ needs.package-verify.result }}"
+          require_success "${{ needs.installed-shard.result }}"
