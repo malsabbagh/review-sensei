@@ -1742,7 +1742,11 @@ def _merge_decision_passes(
                     candidates.append(copied)
 
     def _sum_bounded(field: str) -> int:
-        total = sum(int(dp.get(field) or 0) for dp in decision_passes)  # type: ignore[arg-type]
+        total = 0
+        for dp in decision_passes:
+            raw_value = dp.get(field)
+            if isinstance(raw_value, int) and not isinstance(raw_value, bool):
+                total += raw_value
         return max(0, min(1_000_000_000, total))
 
     all_dp_complete = (
@@ -1819,22 +1823,22 @@ def _merge_batch_results(
         trimmed_summary = res.summary.strip()
         if trimmed_summary:
             summaries.append(trimmed_summary)
-        dp_candidates = (
-            res.decision_pass.get("candidates")
-            if isinstance(res.decision_pass, Mapping)
-            and isinstance(res.decision_pass.get("candidates"), list)
-            and len(res.decision_pass["candidates"]) == len(res.comments)
-            else None
-        )
+        dp_candidates: list[object] | None = None
+        if isinstance(res.decision_pass, Mapping):
+            raw_dp_candidates = res.decision_pass.get("candidates")
+            if isinstance(raw_dp_candidates, list) and len(raw_dp_candidates) == len(
+                res.comments
+            ):
+                dp_candidates = raw_dp_candidates
         for idx, comment in enumerate(res.comments):
             key = (comment.path, comment.line, comment.side, comment.body.strip())
             if key not in seen_keys:
                 seen_keys.add(key)
                 merged_comments.append(comment)
-                if dp_candidates is not None and isinstance(
-                    dp_candidates[idx], Mapping
-                ):
-                    kept_decision_candidates.append(dp_candidates[idx])
+                if dp_candidates is not None:
+                    cand = dp_candidates[idx]
+                    if isinstance(cand, Mapping):
+                        kept_decision_candidates.append(cand)
         for proposal in res.learning_proposals:
             prop_key = (proposal.title.strip(), proposal.rule.strip(), proposal.scope)
             if prop_key not in seen_proposals:
@@ -2376,21 +2380,25 @@ def prepare_v6_fresh_analysis_context(
 
     verified_mirrors: tuple[VerifiedMirrorAttestation, ...] = ()
     if policy_root is not None and configuration.advanced.generated_mirrors:
-        top = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(policy_root),
-                "-c",
-                "core.hooksPath=",
-                "rev-parse",
-                "--show-toplevel",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if top.returncode == 0 and top.stdout.strip():
+        try:
+            top = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(policy_root),
+                    "-c",
+                    "core.hooksPath=",
+                    "rev-parse",
+                    "--show-toplevel",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            top = None
+        if top is not None and top.returncode == 0 and top.stdout.strip():
             verified_mirrors = verify_generated_mirrors(
                 Path(top.stdout.strip()),
                 rules=configuration.advanced.generated_mirrors,
