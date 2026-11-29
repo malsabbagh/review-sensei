@@ -2192,6 +2192,9 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         ]
         self.assertEqual(len(receipts), 1)
         self.assertEqual(receipts[0].github_effect_id, 5001)
+        self.assertEqual(intent_1_c["performed_via_github_app"]["id"], APP_ID)
+        self.assertNotIn("performed_via_github_app", submitted)
+        self.assertEqual(receipts[0].payload_sha256, intent_1.payload_sha256)
 
         # Verify Gen 2 coordinator transitions: complete-reconcile (adopted_missing_receipt) -> acquire -> release -> complete-reconcile (clean_receipts)!
         recon_calls = [
@@ -3230,6 +3233,20 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             and rec.operation_id == "op-lost-reply-same-run"
         ]
         self.assertEqual(len(receipts), 1)
+        self.assertEqual(receipts[0].github_effect_id, pr.reviews[0]["id"])
+        self.assertNotIn("performed_via_github_app", pr.reviews[0])
+        intent_records = [
+            (comment, rec)
+            for comment in pr.comments
+            for rec in extract_v6_record_markers(comment["body"])
+            if isinstance(rec, WriteIntentRecord)
+            and rec.operation_id == receipts[0].operation_id
+        ]
+        self.assertEqual(len(intent_records), 1)
+        intent_comment, intent = intent_records[0]
+        self.assertEqual(intent_comment["performed_via_github_app"]["id"], APP_ID)
+        self.assertEqual(intent.payload_sha256, receipts[0].payload_sha256)
+        self.assertEqual(intent.writer_epoch, receipts[0].writer_epoch)
 
     def test_mixed_adopted_effect_and_proved_not_submitted_passes_gate2_and_rejects_hold(
         self,

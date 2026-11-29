@@ -1279,6 +1279,7 @@ def _classify_submitted_review(
     operation_id: str,
     payload_sha256: str,
     expected_head_sha: str | None,
+    expected_state: str | None,
 ) -> tuple[bool, bool]:
     """Check a bound bot's submitted review against the exact durable intent."""
     body = payload.get("body")
@@ -1294,6 +1295,7 @@ def _classify_submitted_review(
         and payload.get("commit_id") == expected_head_sha
         and payload.get("state")
         in ("COMMENTED", "APPROVED", "CHANGES_REQUESTED", "DISMISSED")
+        and (expected_state is None or payload["state"] == expected_state)
         and markers == [(operation_id, payload_sha256)]
         and body.rstrip().endswith(_effect_tag(operation_id, payload_sha256))
     )
@@ -1310,9 +1312,15 @@ def _classify_effect(
     expected_bot_login: str | None,
     expected_bot_user_id: int | None,
     review_writer: _NativeReviewWriter | None,
+    effect_kind: str,
     require_submitted_review: bool = False,
 ) -> tuple[bool, bool]:
     """Return (matched, contradictory) for a listed effect or its direct readback."""
+    expected_state = {
+        "pr_review_publish": "COMMENTED",
+        "companion_prose_review_publish": "COMMENTED",
+        "pr_approval_publish": "APPROVED",
+    }.get(effect_kind)
     if review_writer is not None:
         if review_writer.app_id != expected_app_id:
             return False, False
@@ -1325,13 +1333,17 @@ def _classify_effect(
             expected_bot_user_id=review_writer.user_id,
         )
         if bound_bot and (
-            app is None or require_submitted_review or payload.get("state") == "PENDING"
+            expected_state is not None
+            or app is None
+            or require_submitted_review
+            or payload.get("state") == "PENDING"
         ):
             return _classify_submitted_review(
                 payload,
                 operation_id=operation_id,
                 payload_sha256=payload_sha256,
                 expected_head_sha=expected_head_sha,
+                expected_state=expected_state,
             )
         if not bound_bot:
             # Only the bound App or immutable bot ID can contradict its own
@@ -1357,7 +1369,7 @@ def _classify_effect(
         expected_bot_user_id=expected_bot_user_id,
     ):
         return False, True
-    return _matches_effect_payload(
+    matched = _matches_effect_payload(
         payload,
         operation_id=operation_id,
         payload_sha256=payload_sha256,
@@ -1365,7 +1377,14 @@ def _classify_effect(
         expected_app_id=expected_app_id,
         expected_bot_login=expected_bot_login,
         expected_bot_user_id=expected_bot_user_id,
-    ), False
+    )
+    if (
+        matched
+        and expected_state is not None
+        and payload.get("state") != expected_state
+    ):
+        return False, True
+    return matched, False
 
 
 def _match_native_effects_for_intent(
@@ -1470,6 +1489,7 @@ def _match_native_effects_for_intent(
             expected_bot_login=expected_bot_login,
             expected_bot_user_id=expected_bot_user_id,
             review_writer=review_writer,
+            effect_kind=intent.effect_kind,
         )
         if conflict:
             contradictory = True
@@ -3106,6 +3126,7 @@ class V6RecoveryEngine:
             expected_bot_user_id=request.expected_bot_user_id,
             expected_head_sha=expected_head_sha,
             review_writer=review_writer,
+            effect_kind=effect_kind or request.effect_kind,
             require_submitted_review=require_submitted_review,
         )
         if matched:
@@ -3195,6 +3216,7 @@ class V6RecoveryEngine:
                 expected_bot_login=request.expected_bot_login,
                 expected_bot_user_id=request.expected_bot_user_id,
                 review_writer=review_writer,
+                effect_kind=effective_kind,
             )
             if conflict:
                 return False, False, None, 0

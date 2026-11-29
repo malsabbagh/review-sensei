@@ -454,6 +454,9 @@ class SimulatedGitHubPR:
                 "body": str(body["body"]),
                 "commit_id": body.get("commit_id"),
                 "event": body.get("event"),
+                "state": {"COMMENT": "COMMENTED", "APPROVE": "APPROVED"}.get(
+                    body.get("event"), "PENDING"
+                ),
                 **_app_meta(),
             }
             self.reviews.append(review)
@@ -1087,127 +1090,160 @@ class V6ReleaseGateTests(unittest.TestCase):
         self.assertEqual(summary.conflicting_records, ())
 
     def test_lost_native_review_with_app_attributed_intent(self) -> None:
-        verified_reviews = (
-            "unattributed list and readback",
-            "attributed list and unattributed readback",
-            "unattributed list and attributed readback",
-            "unrelated review alongside submitted review",
-        )
-        for case in (
-            *verified_reviews,
-            "missing intent attribution",
-            "different bot",
-            "different App",
-            "pending review",
-            "wrong commit",
-            "duplicate review",
-            "duplicate with App attribution",
-            "conflicting attributed bot alongside submitted review",
-            "conflicting App alongside submitted review",
+        # GitHub accepted one attributed COMMENT; vary only the API surfaces used
+        # to reconcile its lost response. The intent is a separate issue comment.
+        verified_reviews = {
+            "attributed list and readback": (True, True),
+            "unattributed list and readback": (False, False),
+            "attributed list and unattributed readback": (True, False),
+            "unattributed list and attributed readback": (False, True),
+            "unrelated review alongside submitted review": (False, False),
+        }
+        refused_at_readback = (
             "different readback id",
             "different readback author",
             "conflicting attributed readback",
             "pending attributed readback",
             "incomplete attributed readback",
+            "approved readback on comment intent",
+        )
+        refused_at_list = (
+            "missing intent attribution",
+            "different bot",
+            "different App",
+            "pending review",
+            "changes requested on comment intent",
+            "dismissed attributed review",
+            "wrong commit",
+            "duplicate review",
+            "duplicate with App attribution",
+            "conflicting attributed bot alongside submitted review",
+            "conflicting App alongside submitted review",
             "different marker",
             "missing commit",
-        ):
+        )
+        for case in (*verified_reviews, *refused_at_list, *refused_at_readback):
             with self.subTest(case=case):
                 pr = SimulatedGitHubPR()
                 pr.add_comment(
                     format_v6_record_marker(_make_unresolved_record()), is_app=True
                 )
                 path = f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews"
+                listed_app_ids = []
+                readback_app_ids = []
+
+                def list_reviews(call, default):
+                    status, headers, rows = default()
+                    if urlsplit(call["path"]).path != path or not rows:
+                        return status, headers, rows
+                    review = rows[0]
+                    if (
+                        not verified_reviews.get(case, (False, False))[0]
+                        and case != "dismissed attributed review"
+                    ):
+                        review.pop("performed_via_github_app")
+                    if case == "different bot":
+                        review["user"] = {**review["user"], "id": BOT_USER_ID + 1}
+                    elif case == "different App":
+                        review["performed_via_github_app"] = {"id": APP_ID + 1}
+                    elif case in (
+                        "pending review",
+                        "changes requested on comment intent",
+                        "dismissed attributed review",
+                    ):
+                        review["state"] = {
+                            "pending review": "PENDING",
+                            "changes requested on comment intent": "CHANGES_REQUESTED",
+                            "dismissed attributed review": "DISMISSED",
+                        }[case]
+                    elif case == "different marker":
+                        review["body"] = review["body"].replace(
+                            "sha256=", "sha256=" + "0" * 64
+                        )
+                    elif case == "missing commit":
+                        del review["commit_id"]
+                    elif case == "wrong commit":
+                        review["commit_id"] = "b" * 40
+                    elif case.startswith("duplicate"):
+                        duplicate = {**review, "id": review["id"] + 1}
+                        if case == "duplicate with App attribution":
+                            duplicate["performed_via_github_app"] = {"id": APP_ID}
+                        rows.append(duplicate)
+                    elif case.endswith("alongside submitted review"):
+                        other = {
+                            **review,
+                            "id": review["id"] + 1,
+                            "performed_via_github_app": {"id": APP_ID},
+                        }
+                        if case == "conflicting App alongside submitted review":
+                            other["performed_via_github_app"] = {"id": APP_ID + 1}
+                        else:
+                            other["user"] = {**review["user"], "id": BOT_USER_ID + 1}
+                        if case == "unrelated review alongside submitted review":
+                            other["body"] = "A separate review on this pull request."
+                        rows.append(other)
+                    listed_app_ids.append(
+                        (review.get("performed_via_github_app") or {}).get("id")
+                    )
+                    return status, headers, rows
 
                 def publish(call, default):
                     status, headers, response = default()
                     if call["method"] == "POST" and call["path"] == path:
-                        review = pr.reviews[-1]
-                        if case != "attributed list and unattributed readback":
-                            review.pop("performed_via_github_app")
-                        review["state"] = "COMMENTED"
-                        if case == "different bot":
-                            review["user"] = {**review["user"], "id": BOT_USER_ID + 1}
-                        elif case == "different App":
-                            review["performed_via_github_app"] = {"id": APP_ID + 1}
-                        elif case == "pending review":
-                            review["state"] = "PENDING"
-                        elif case == "different marker":
-                            review["body"] = review["body"].replace(
-                                "sha256=", "sha256=" + "0" * 64
-                            )
-                        elif case == "missing commit":
-                            review.pop("commit_id")
-                        elif case == "wrong commit":
-                            review["commit_id"] = "b" * 40
-                        elif case == "duplicate review":
-                            pr.reviews.append({**review, "id": review["id"] + 1})
-                        elif case == "duplicate with App attribution":
-                            pr.reviews.append(
-                                {
-                                    **review,
-                                    "id": review["id"] + 1,
-                                    "performed_via_github_app": {"id": APP_ID},
-                                }
-                            )
-                        elif case in (
-                            "conflicting attributed bot alongside submitted review",
-                            "conflicting App alongside submitted review",
-                            "unrelated review alongside submitted review",
-                        ):
-                            other = {**review, "id": review["id"] + 1}
-                            other["performed_via_github_app"] = {"id": APP_ID}
-                            if case == "conflicting App alongside submitted review":
-                                other["performed_via_github_app"] = {"id": APP_ID + 1}
-                            else:
-                                other["user"] = {
-                                    **review["user"],
-                                    "id": BOT_USER_ID + 1,
-                                }
-                            if case == "unrelated review alongside submitted review":
-                                other["body"] = (
-                                    "A separate review on this pull request."
-                                )
-                            pr.reviews.append(other)
+                        self.assertEqual(
+                            response["performed_via_github_app"],
+                            _app_meta()["performed_via_github_app"],
+                        )
+                        self.assertEqual(response["state"], "COMMENTED")
                         raise TimeoutError("response unavailable after submission")
                     if (
                         call["method"] == "POST"
                         and "issues/" in call["path"]
                         and case == "missing intent attribution"
                     ):
-                        if "reviewsensei:v6:intent:v1" in response.get("body", ""):
-                            response.pop("performed_via_github_app")
+                        self.assertIsInstance(response["body"], str)
+                        if any(
+                            isinstance(r, WriteIntentRecord)
+                            for r in extract_v6_record_markers(response["body"])
+                        ):
+                            self.assertEqual(
+                                response.pop("performed_via_github_app"),
+                                _app_meta()["performed_via_github_app"],
+                            )
+                            pr.comments[-1].pop("performed_via_github_app")
                     if call["method"] == "GET" and call["path"].startswith(path + "/"):
-                        if case == "attributed list and unattributed readback":
-                            response = dict(response)
+                        if not verified_reviews.get(case, (False, False))[
+                            1
+                        ] and case not in (
+                            "pending attributed readback",
+                            "incomplete attributed readback",
+                            "conflicting attributed readback",
+                        ):
                             response.pop("performed_via_github_app")
-                        elif case == "unattributed list and attributed readback":
-                            response = {
-                                **response,
-                                "performed_via_github_app": {"id": APP_ID},
-                            }
-                        elif case == "different readback id":
+                        if case == "different readback id":
                             response["id"] += 1
-                        elif case == "conflicting attributed readback":
-                            response["performed_via_github_app"] = {"id": APP_ID}
+                        elif case in (
+                            "different readback author",
+                            "conflicting attributed readback",
+                        ):
                             response["user"] = {
                                 **response["user"],
                                 "id": BOT_USER_ID + 1,
                             }
                         elif case == "incomplete attributed readback":
-                            response["performed_via_github_app"] = {"id": APP_ID}
-                            response.pop("commit_id")
+                            del response["commit_id"]
                         elif case == "pending attributed readback":
-                            response["performed_via_github_app"] = {"id": APP_ID}
                             response["state"] = "PENDING"
-                        elif case == "different readback author":
-                            response["user"] = {
-                                **response["user"],
-                                "id": BOT_USER_ID + 1,
-                            }
+                        elif case == "approved readback on comment intent":
+                            response["state"] = "APPROVED"
+                        readback_app_ids.append(
+                            (response.get("performed_via_github_app") or {}).get("id")
+                        )
                     return status, headers, response
 
-                client, _, app = _build_client(pr, broker_interceptor=publish)
+                client, _, app = _build_client(
+                    pr, workflow_interceptor=list_reviews, broker_interceptor=publish
+                )
                 req = replace(
                     _make_request(), expected_bot_login=None, expected_bot_user_id=None
                 )
@@ -1216,6 +1252,45 @@ class V6ReleaseGateTests(unittest.TestCase):
                     c for c in app.calls if c["path"] == path and c["method"] == "POST"
                 ]
                 self.assertEqual(len(review_posts), 1)
+                self.assertEqual(review_posts[0]["body"]["event"], "COMMENT")
+                intent_comments = [
+                    comment
+                    for comment in pr.comments
+                    if any(
+                        isinstance(r, WriteIntentRecord)
+                        for r in extract_v6_record_markers(comment["body"])
+                    )
+                ]
+                self.assertEqual(len(intent_comments), 1)
+                if case == "missing intent attribution":
+                    self.assertNotIn("performed_via_github_app", intent_comments[0])
+                else:
+                    self.assertEqual(
+                        intent_comments[0]["performed_via_github_app"],
+                        _app_meta()["performed_via_github_app"],
+                    )
+                    self.assertEqual(intent_comments[0]["user"], _app_meta()["user"])
+                self.assertEqual(len(pr.reviews), 1)
+                self.assertEqual(
+                    pr.reviews[0]["performed_via_github_app"],
+                    _app_meta()["performed_via_github_app"],
+                )
+                self.assertTrue(listed_app_ids)
+                direct_paths = [
+                    c["path"]
+                    for c in app.calls
+                    if c["method"] == "GET" and c["path"].startswith(path + "/")
+                ]
+                self.assertEqual(
+                    direct_paths,
+                    []
+                    if case in refused_at_list
+                    else [f"{path}/{pr.reviews[0]['id']}"],
+                )
+                if case in verified_reviews:
+                    listed, targeted = verified_reviews[case]
+                    self.assertEqual(set(listed_app_ids), {APP_ID if listed else None})
+                    self.assertEqual(readback_app_ids, [APP_ID if targeted else None])
                 receipts = [
                     r
                     for r in pr.collect_ledger_records()
@@ -1227,13 +1302,10 @@ class V6ReleaseGateTests(unittest.TestCase):
                     self.assertEqual(
                         [r.github_effect_id for r in receipts], [pr.reviews[0]["id"]]
                     )
-                    self.assertTrue(
-                        any(
-                            c["method"] == "GET"
-                            and c["path"] == f"{path}/{pr.reviews[0]['id']}"
-                            for c in app.calls
-                        )
-                    )
+                    (intent,) = extract_v6_record_markers(intent_comments[0]["body"])
+                    self.assertEqual(receipts[0].operation_id, intent.operation_id)
+                    self.assertEqual(receipts[0].payload_sha256, intent.payload_sha256)
+                    self.assertEqual(receipts[0].writer_epoch, intent.writer_epoch)
                 else:
                     self.assertIsInstance(outcome, RecoveryHold)
                     self.assertEqual(outcome.blocker, "lost_write_outcome_unverified")

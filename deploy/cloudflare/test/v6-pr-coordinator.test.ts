@@ -5794,6 +5794,7 @@ describe("v6 resumable Gate 2 reconciliation", () => {
         state,
         performedViaAppId,
       });
+      const reviewRead = vi.spyOn(provider, "pullRequestReview");
       const rec = await engine.handleCompleteReconcile(env, {
         oidc_token: "oidc-run-1",
         slot_key: slotKey42,
@@ -5814,6 +5815,11 @@ describe("v6 resumable Gate 2 reconciliation", () => {
       });
       expect(rec.status).toBe(expectedStatus);
       expect((await store.getSlot(slotKey42))?.state).toBe(expectedSlotState);
+      expect(reviewRead.mock.calls.map(([repo, pr, id]) => [repo, pr, id])).toEqual([
+        [PILOT_REPO, 42, 6101],
+      ]);
+      expect([...provider.comments.keys()]).toEqual([5101]);
+      expect(provider.calls.writes).toBe(0);
       if (expectedStatus === 409) {
         expect(rec.body.diagnostic).toMatchObject({
           code: "v6_lease_reconciliation_evidence_invalid",
