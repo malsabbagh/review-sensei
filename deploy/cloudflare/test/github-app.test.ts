@@ -1448,6 +1448,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
       const receipt = /^# ReviewSensei v6 enrollment receipt: ([A-Za-z0-9_-]{43})$/m.exec(caller)?.[1];
       const callee = /^    uses: (.+)@v6$/m.exec(caller)?.[1];
       expect(receipt).toBeDefined();
+      expect(caller.endsWith(buildV6SetupFiles()[0].content)).toBe(true);
       expect(callee).toBe("malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml");
       const claims: oidc.OidcClaims = {
         iss: "https://token.actions.githubusercontent.com", aud: "sts.reviewsensei.dev", exp: 2, iat: 1,
@@ -1638,17 +1639,29 @@ describe("v6 onboarding for post-cutover installation events", () => {
       },
     ]);
 
-    // 3. Reinstall on a repo already using the current v6 caller returns skipped_current.
-    const currentGithub = new FakeGitHub();
-    currentGithub.files = {
-      [".github/workflows/review-sensei-review.yml"]: expectedV6Caller,
-      [".github/workflows/review-sensei-uninstall.yml"]: v5Uninstall,
-      [CONFIG_PATH]: customConfig,
-    };
-    const currentService = new GitHubSetupService(gaEnv, currentGithub as unknown as GitHubApi);
-    expect(await currentService.process(delivery())).toEqual([
-      { repository: "acme/widgets", status: "skipped_current" },
-    ]);
+    // Both generated shapes remain recognizable on the default branch and on retry.
+    const previousCaller = expectedV6Caller.replace(/^      hosted_runner: .*\n/m, "");
+    expect(createHash("sha256").update(previousCaller).digest("hex")).toBe(
+      "5a998a6413429999db474ef2c390a26ffbe6dc888d8ab93a20a8c081c3cda499",
+    );
+    const customRunner = expectedV6Caller.replace(/^      hosted_runner: .*/m, "      hosted_runner: team-runner");
+    for (const [caller, baseStatus, retryStatus] of [
+      [expectedV6Caller, "skipped_current", "created"],
+      [previousCaller, "skipped_current", "created"],
+      [customRunner, "skipped_unknown_setup", "skipped_branch_conflict"],
+    ] as const) {
+      const current = new FakeGitHub();
+      current.files[SETUP_FILE_PATHS[0]] = caller;
+      expect(await new GitHubSetupService(gaEnv, current).process(delivery())).toMatchObject([{ status: baseStatus }]);
+      expect(mutationRequests(current)).toEqual([]);
+
+      const retry = new FakeGitHub();
+      retry.branchExists = true;
+      retry.branchFiles = Object.fromEntries(buildV6SetupFiles().map(file => [file.path, file.content]));
+      retry.branchFiles[SETUP_FILE_PATHS[0]] = caller;
+      expect(await new GitHubSetupService(gaEnv, retry).process(delivery())).toMatchObject([{ status: retryStatus }]);
+      expect(retry.requests.some(r => r.path.endsWith("/git/trees"))).toBe(false);
+    }
 
     // 4. Reinstall on a repo with a custom unrecognized workflow returns skipped_unknown_setup.
     const customWfGithub = new FakeGitHub();

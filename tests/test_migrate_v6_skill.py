@@ -153,7 +153,7 @@ class MigrateRepoToV6Tests(unittest.TestCase):
             ],
             has_config=True,
             has_uninstall=False,
-            custom_overrides=[],
+            custom_overrides=["hosted_runner input"],
         )
 
         # Pre-existing remote branch skips safely
@@ -202,7 +202,16 @@ class MigrateRepoToV6Tests(unittest.TestCase):
         ):
             if args[:2] == ["gh", "api"]:
                 return _proc(args, returncode=1, stderr="Not Found (HTTP 404)")
+            if args[:2] == ["git", "add"]:
+                assert cwd is not None
+                emitted = (cwd / self.mod.WORKFLOW_PATH).read_text(encoding="utf-8")
+                self.assertEqual(
+                    emitted, self.mod.RESOURCE_CALLER.read_text(encoding="utf-8")
+                )
             if args[:3] == ["gh", "pr", "create"]:
+                self.assertIn(
+                    "ENABLE_UBICLOUD_HOSTED=true", args[args.index("--body") + 1]
+                )
                 return _proc(args, returncode=0, stdout="")
             if args[:3] == ["gh", "pr", "list"]:
                 return _proc(
@@ -213,8 +222,9 @@ class MigrateRepoToV6Tests(unittest.TestCase):
             return _proc(args, returncode=0, stdout="configured")
 
         with mock.patch.object(self.mod, "_run", side_effect=fake_empty_stdout):
+            canonical = self.mod.RESOURCE_CALLER.read_text(encoding="utf-8")
             created = self.mod.apply_migration(
-                ready, branch="chore/v6", caller_text="v6\n"
+                ready, branch="chore/v6", caller_text=canonical
             )
         self.assertEqual(created.status, "pr_created")
         self.assertEqual(created.pr_url, "https://github.com/acme/widgets/pull/12")

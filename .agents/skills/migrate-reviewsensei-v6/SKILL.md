@@ -38,8 +38,10 @@ to the official v6 caller defined in
    python3 .agents/skills/migrate-reviewsensei-v6/scripts/migrate_repo_to_v6.py \
      --repo <owner>/<repo-a> --repo <owner>/<repo-b> --dry-run
    ```
-   Check any `overrides=...` warnings (for example `ENABLE_UBICLOUD_HOSTED` or
-   `hosted_runner`), which are dropped when switching to the canonical v6 caller.
+   Review any reported runner overrides. The v6 caller selects
+   `ubicloud-standard-2` in private repositories with the Actions variable
+   `ENABLE_UBICLOUD_HOSTED=true`. Other repositories use `ubuntu-latest`.
+   Carry any other intended custom hosted label into the migration PR before merging.
 
 2. **Open migration PRs (`--apply`):**
    ```bash

@@ -256,6 +256,11 @@ async function looksLikeLegacySetup(path: string, content: string): Promise<bool
   return expected.includes(await sha256Hex(content));
 }
 
+function matchesV6SetupCaller(actual: string | null, expected: string): boolean {
+  // Old setup trees omit just this input. Keep the expected tag and any enrollment headers intact.
+  return actual === expected || actual === expected.replace(/^      hosted_runner: [^\n]+\n/m, "");
+}
+
 async function looksLikeCurrentSetup(
   path: string,
   content: string,
@@ -918,7 +923,7 @@ export class GitHubSetupService {
     if (v6Caller !== undefined) {
       const files = await this.readSetupFiles(repository, installationToken, baseSha!);
       const caller = files[SETUP_WORKFLOW_PATH];
-      if (caller === v6Caller.content) return { repository, status: "skipped_current" };
+      if (matchesV6SetupCaller(caller, v6Caller.content)) return { repository, status: "skipped_current" };
       if (!Object.values(files).every(content => content === null)) {
         const tag = caller == null ? undefined : [...caller.matchAll(PUBLIC_WORKFLOW_TAG_REFERENCE)][0]?.[1];
         if (tag !== DEFAULT_PUBLIC_WORKFLOW_TAG || caller == null ||
@@ -936,7 +941,7 @@ export class GitHubSetupService {
       publicWorkflowTag = defaultV6Tag;
       const files = await this.readSetupFiles(repository, installationToken, baseBranch);
       const caller = files[SETUP_WORKFLOW_PATH];
-      if (caller === v6Caller.content) return { repository, status: "skipped_current" };
+      if (matchesV6SetupCaller(caller, v6Caller.content)) return { repository, status: "skipped_current" };
       if (!Object.values(files).every((content) => content === null)) {
         if (caller === null || !(await isRecognizedManagedSetupFile(SETUP_WORKFLOW_PATH, caller))) {
           return { repository, status: "skipped_unknown_setup" };
@@ -1260,6 +1265,7 @@ export class GitHubSetupService {
       for (const file of v6Files) {
         const actual = files[file.path];
         if (actual === file.content) continue;
+        if (file.path === SETUP_WORKFLOW_PATH && matchesV6SetupCaller(actual, file.content)) continue;
         if (file.path !== CONFIG_PATH || typeof actual !== "string") return false;
         // Current bytes matched above. Before this update both channels used
         // the v5 renderer for retired imports and the same full starter config.

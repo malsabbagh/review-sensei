@@ -26,8 +26,10 @@ selects authoritative preflight, command and hosted-provider jobs.
 The operator must choose an Ubuntu-compatible trusted Linux runner. Arrays and
 runner groups are unsupported. Local Ollama retains its existing label array.
 Provider configuration, App permissions, broker capabilities, OIDC workflow
-identity and this repository's CI routing are unchanged. Generated callers do
-not set the optional input; operators opt trusted callers in explicitly.
+identity and this repository's CI routing are unchanged. The v5 generator
+omits the optional input. Generated v6 callers select `ubicloud-standard-2`
+when the repository is private and `ENABLE_UBICLOUD_HOSTED` is `true`.
+They select `ubuntu-latest` otherwise.
 
 ## Consequences
 

@@ -69,6 +69,11 @@ class CloudflarePackageTests(unittest.TestCase):
             },
         )
         self.assertEqual(job["with"]["event"], "${{ github.event_name }}")
+        self.assertEqual(
+            job["with"]["hosted_runner"],
+            "${{ github.event.repository.private == true && "
+            "vars.ENABLE_UBICLOUD_HOSTED == 'true' && 'ubicloud-standard-2' || 'ubuntu-latest' }}",
+        )
         self.assertEqual(set(caller["jobs"]), {"review"})
         self.assertEqual(callee["jobs"]["v6"]["needs"], "plan")
         self.assertNotIn("id-token", callee["jobs"]["plan"]["permissions"])

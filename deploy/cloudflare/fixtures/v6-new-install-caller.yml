@@ -50,6 +50,7 @@ jobs:
         (contains(github.event.comment.body, '@reviewsensei') || contains(github.event.comment.body, '@sensei'))))
     uses: malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6
     with:
+      hosted_runner: ${{ github.event.repository.private == true && vars.ENABLE_UBICLOUD_HOSTED == 'true' && 'ubicloud-standard-2' || 'ubuntu-latest' }}
       repository: ${{ github.repository }}
       repository_id: ${{ github.repository_id }}
       pull_request_number: ${{ format('{0}', github.event.pull_request.number || github.event.issue.number || inputs.pull_request_number) }}

@@ -710,27 +710,25 @@ Reusable-workflow callers can optionally set `with.hosted_runner` to one
 Ubuntu-compatible Linux runner label, such as `ubicloud-standard-2` or an
 operator-owned label. Omitted and empty inputs use `ubuntu-latest`. Labels must
 contain 1-128 letters, digits, dots, underscores, or hyphens and start with a
-letter or digit; JSON arrays, runner groups, spaces, and expressions are not
-supported. The read-only bootstrap stays on `ubuntu-latest` and validates the
-input before scheduling preflight, command, and hosted-provider jobs on that
-runner. The local Ollama job keeps `[self-hosted, linux, x64, ollama]`; this
-infrastructure input does not select an inference backend or grant permissions.
-ReviewSensei's own repository workflows retain their existing runner routing.
+letter or digit. The caller can use an Actions expression that resolves to one
+label. GitHub schedules the read-only planner or bootstrap on that label.
+Subsequent hosted jobs use its validated output. Local Ollama analysis runs
+on `[self-hosted, linux, x64, ollama]`.
 
-After the public `v5` channel includes this input, an operator can opt a trusted
-caller into Ubicloud with its existing repository variable:
+The v6 setup and migration tools generate the following input. To opt in, make
+`ubicloud-standard-2` available to the private repository and set its Actions
+variable `ENABLE_UBICLOUD_HOSTED` to `true`. Public repositories and private
+repositories without the opt-in use `ubuntu-latest`.
 
 ```yml
     with:
-      hosted_runner: ${{ vars.ENABLE_UBICLOUD_HOSTED == 'true' && 'ubicloud-standard-2' || 'ubuntu-latest' }}
+      hosted_runner: ${{ github.event.repository.private == true && vars.ENABLE_UBICLOUD_HOSTED == 'true' && 'ubicloud-standard-2' || 'ubuntu-latest' }}
       # Keep the caller's existing invocation inputs and named secrets.
 ```
 
-Do not add this argument to a caller of an older reusable workflow that does
-not declare it: GitHub rejects unknown workflow inputs. Updating `main` alone
-does not activate tag-pinned callers; the approved `v5` release and broker
-workflow identity must advance together. No setup variable or credential is
-created by this feature.
+For a caller using an older reusable workflow, check that its pinned revision
+declares `hosted_runner` before adding the input. GitHub validates inputs
+against that revision.
 
 When explicitly enabled, same-repository pull requests can run automatic review
 with either provider mode: cloud on a GitHub-hosted runner or local Ollama on
