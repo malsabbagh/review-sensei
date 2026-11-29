@@ -2145,6 +2145,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         owner_1_c = pr.add_comment(format_v6_record_marker(owner_1), is_app=True)
         coord_store.owner_comment_id = owner_1_c["id"]
 
+        review_body = f"Gen 1 review\n{_effect_tag('op-1', unresolved.payload_sha256)}"
+        event = "APPROVE" if kind == "pr_approval_publish" else "COMMENT"
         intent_1 = WriteIntentRecord(
             record_id="intent:op-1:1",
             operation_id="op-1",
@@ -2153,14 +2155,14 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             effect_kind=kind,
             payload_sha256=unresolved.payload_sha256,
             target_digest=canonical_sha256(
-                {"repo": REPO_ID, "pr": PR_NUMBER, "head": HEAD_A}
+                {"event": event, "commit_id": HEAD_A, "body": review_body}
             ),
             generation=1,
             target_location=f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews",
         )
         intent_1_c = pr.add_comment(format_v6_record_marker(intent_1), is_app=True)
         submitted = pr.add_review(
-            f"Gen 1 review\n{_effect_tag('op-1', unresolved.payload_sha256)}",
+            review_body,
             commit_id=HEAD_A,
             review_id=5001,
             state=state,

@@ -1457,6 +1457,11 @@ class V6ReleaseGateTests(unittest.TestCase):
             with self.subTest(kind=kind, event=event, later_state=later_state):
                 pr = SimulatedGitHubPR()
                 digest = canonical_sha256({"body": "Submitted review", "event": event})
+                request_body = {
+                    "event": event,
+                    "commit_id": HEAD_SHA,
+                    "body": f"Submitted review\n<!-- reviewsensei:v6:effect op=op-event sha256={digest} -->",
+                }
                 intent = WriteIntentRecord(
                     record_id="intent:op-event:1",
                     operation_id="op-event",
@@ -1465,20 +1470,12 @@ class V6ReleaseGateTests(unittest.TestCase):
                     pr_head_sha=HEAD_SHA,
                     effect_kind=kind,
                     target_location=path,
-                    target_digest=digest,
+                    target_digest=canonical_sha256(request_body),
                     payload_sha256=digest,
                 )
                 anchor = pr.add_comment(format_v6_record_marker(intent), is_app=True)
                 status, _, posted = pr.handle_broker_request(
-                    {
-                        "method": "POST",
-                        "path": path,
-                        "body": {
-                            "event": event,
-                            "commit_id": HEAD_SHA,
-                            "body": f"Submitted review\n<!-- reviewsensei:v6:effect op=op-event sha256={digest} -->",
-                        },
-                    }
+                    {"method": "POST", "path": path, "body": request_body}
                 )
                 review = pr.reviews[0]
                 self.assertEqual(
