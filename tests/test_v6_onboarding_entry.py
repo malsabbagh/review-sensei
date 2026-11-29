@@ -29,7 +29,8 @@ from review_sensei_github.v6_pilot_runner import (
     run_v6_pilot_cli,
 )
 from review_sensei_github.v6_recovery_ledger import extract_v6_record_markers
-from review_sensei_github.v6_workflow_event import plan_workflow, workflow_plan_digest
+from review_sensei_github.v6_workflow_event import main as run_planner
+from review_sensei_github.v6_workflow_event import workflow_plan_digest
 
 from review_sensei.errors import ReviewInputError
 from review_sensei.hosted import plan_hosted_execution
@@ -183,6 +184,7 @@ class InstalledWorkflowTests(unittest.TestCase):
             "body": "@reviewsensei explain this return",
             "user": self.actor,
             "author_association": "MEMBER",
+            "performed_via_github_app": None,
             "issue_url": f"https://api.github.com/repos/{self.slug}/issues/{PR_NUMBER}",
             "pull_request_url": f"https://api.github.com/repos/{self.slug}/pulls/{PR_NUMBER}",
             "diff_hunk": "@@ -1 +1 @@\n-old\n+new",
@@ -379,7 +381,7 @@ class InstalledWorkflowTests(unittest.TestCase):
             env.update(env_overrides)
         with patch.dict(os.environ, env), redirect_stdout(io.StringIO()):
             if plan:
-                plan_workflow()
+                run_planner()
                 return (self.tmp / "output").read_text()
             run_v6_pilot_cli(
                 [
@@ -580,6 +582,88 @@ class InstalledWorkflowTests(unittest.TestCase):
                 "v6_policy_mentions_disabled",
             )
             self.assertEqual(self.provider.complete.call_count, 2)
+
+    def test_verify_planner_distinguishes_direct_and_app_attributed_maintainer(self):
+        self.source.update(body="@reviewsensei verify", author_association="OWNER")
+        output = self.tmp / "output"
+        for kind in ("issue_comment", "pull_request_review_comment"):
+            with self.subTest(kind=kind):
+                payload = self.event(kind)
+                # The event alone need not identify the App. Bind the REST source.
+                del payload["comment"]["performed_via_github_app"]
+                self.assertIn("enabled=true\n", self.invoke(kind, payload, plan=True))
+                output.unlink()
+                with (
+                    patch.dict(
+                        self.source,
+                        {"performed_via_github_app": {"id": 7, "slug": "fixture-app"}},
+                    ),
+                    self.assertRaises(SystemExit) as failure,
+                ):
+                    self.invoke(kind, payload, plan=True)
+                self.assertTrue(
+                    str(failure.exception).startswith(
+                        "::error::v6_mention_skipped_app_attributed."
+                    )
+                )
+                self.assertIn("authorized maintainer must post", str(failure.exception))
+                self.assertNotIn("fixture-app", str(failure.exception))
+                self.assertFalse(output.exists())
+        self.registry.return_value.create.assert_not_called()
+        self.assertEqual(self.writes, [])
+
+    def test_verify_planner_keeps_uncertain_and_unauthorized_sources_denied(self):
+        self.source["body"] = "@reviewsensei verify"
+        payload = self.event("issue_comment")
+        app = {"id": 7}
+        unauthorized = "v6_mention_skipped_unauthorized"
+        for fields, reason in (
+            ({"performed_via_github_app": {}}, unauthorized),
+            ({"performed_via_github_app": False}, unauthorized),
+            ({"performed_via_github_app": {"id": True}}, unauthorized),
+            (
+                {
+                    "user": {**self.actor, "type": "Bot"},
+                    "performed_via_github_app": app,
+                },
+                unauthorized,
+            ),
+            (
+                {"user": {**self.actor, "id": 43}, "performed_via_github_app": app},
+                unauthorized,
+            ),
+            (
+                {"author_association": "NONE", "performed_via_github_app": app},
+                unauthorized,
+            ),
+            (
+                {"body": "edited", "performed_via_github_app": app},
+                "v6_mention_skipped_edited_source",
+            ),
+            (
+                {"id": 999, "performed_via_github_app": app},
+                "v6_mention_binding_invalid",
+            ),
+        ):
+            with self.subTest(fields=fields), patch.dict(self.source, fields):
+                with self.assertRaises(ReviewInputError) as failure:
+                    self.invoke("issue_comment", payload, plan=True)
+                self.assertEqual(failure.exception.diagnostic, reason)
+
+        payload["comment"]["performed_via_github_app"] = app
+        with patch.dict(self.source):
+            del self.source["performed_via_github_app"]
+            with self.assertRaisesRegex(
+                ReviewInputError, "v6_mention_skipped_unauthorized"
+            ):
+                self.invoke("issue_comment", payload, plan=True)
+        with self.assertRaisesRegex(
+            ReviewInputError, "v6_mention_skipped_unauthorized"
+        ):
+            self.invoke("issue_comment", payload, plan=True)
+        self.assertFalse((self.tmp / "output").exists())
+        self.registry.return_value.create.assert_not_called()
+        self.assertEqual(self.writes, [])
 
     def test_top_level_mention_and_replay(self):
         self.check_mention("issue_comment")

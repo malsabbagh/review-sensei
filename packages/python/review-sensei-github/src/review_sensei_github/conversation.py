@@ -644,7 +644,6 @@ class ConversationPublisher:
                 or author.get("type") != "User"
                 or type(author.get("id")) is not int
                 or author["id"] != source_actor_id
-                or source.get("performed_via_github_app") is not None
             ):
                 return ReplyResult(status="skipped_unauthorized")
         if (assessment_selector is not None or source_actor_id is not None) and (
@@ -665,6 +664,17 @@ class ConversationPublisher:
         )
         if skip_status is not None:
             return ReplyResult(status=skip_status)
+
+        if source_actor_id is not None:
+            app = source.get("performed_via_github_app")
+            if app is not None:
+                if (
+                    isinstance(app, dict)
+                    and type(app.get("id")) is int
+                    and app["id"] > 0
+                ):
+                    return ReplyResult(status="skipped_app_attributed")
+                return ReplyResult(status="skipped_unauthorized")
 
         status, pr = self.http.request(
             "GET",
