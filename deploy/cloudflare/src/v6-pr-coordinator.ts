@@ -174,7 +174,11 @@ export interface V6ProviderAdapter {
   workflowRuntimeShas(refOrTag: string): Promise<PublicWorkflowRuntimeShas>;
   appBotLogin(): Promise<string>;
   installationFor(repository: string): Promise<number | null>;
-  readOnlyToken(installationId: number, repository: string, scope?: "status" | "actions"): Promise<string>;
+  readOnlyToken(
+    installationId: number,
+    repository: string,
+    scope?: "status" | "actions" | "checks",
+  ): Promise<string>;
   repositoryInfo(repository: string, token: string): Promise<{ id: number; fork: boolean; default_branch?: string } | null>;
   pullRequestBinding(
     repository: string,
@@ -298,6 +302,41 @@ const ALLOWED_NATIVE_EFFECT_KINDS = new Set([
   "check_run",
 ]);
 const ALLOWED_HOLD_RESOLUTIONS = new Set(["reconciled_clean", "enter_reconcile"]);
+
+const V6_FIRST_PR_ALLOWED_CAPABILITIES: Record<string, ReadonlySet<string>> = {
+  pull_request_review_comment: new Set([
+    "inline_reply",
+    "review_publish",
+    "check_publish",
+    "thread_resolve",
+  ]),
+  issue_comment: new Set([
+    "issue_reply",
+    "review_publish",
+    "check_publish",
+    "thread_resolve",
+  ]),
+  pull_request: new Set(["review_publish", "check_publish", "thread_resolve"]),
+  workflow_dispatch: new Set(["review_publish", "check_publish", "thread_resolve"]),
+};
+
+/** Validates that `capabilities` is a non-empty deduplicated subset allowed for an onboarded v6 event. */
+export function isAllowedFirstPrCapabilities(eventName: string, capabilities: unknown): boolean {
+  const allowed = Object.hasOwn(V6_FIRST_PR_ALLOWED_CAPABILITIES, eventName)
+    ? V6_FIRST_PR_ALLOWED_CAPABILITIES[eventName]
+    : undefined;
+  if (!allowed || !Array.isArray(capabilities) || capabilities.length === 0) {
+    return false;
+  }
+  const seen = new Set<string>();
+  for (const cap of capabilities) {
+    if (typeof cap !== "string" || !allowed.has(cap) || seen.has(cap)) {
+      return false;
+    }
+    seen.add(cap);
+  }
+  return true;
+}
 
 const SYSTEM_CLOCK: V6Clock = {
   nowMs: () => Date.now(),
@@ -1273,12 +1312,14 @@ export class GitHubV6ProviderAdapter implements V6ProviderAdapter {
   async readOnlyToken(
     installationId: number,
     repository: string,
-    scope: "status" | "actions" = "status",
+    scope: "status" | "actions" | "checks" = "status",
   ): Promise<string> {
     const perms: Record<string, "read" | "write"> =
       scope === "actions"
         ? { actions: "read", contents: "read", pull_requests: "read" }
-        : { contents: "read", pull_requests: "read" };
+        : scope === "checks"
+          ? { checks: "read" }
+          : { contents: "read", pull_requests: "read" };
     return this.github.capabilityToken(installationId, repository, perms);
   }
 
@@ -2069,11 +2110,7 @@ export class V6PrCoordinatorEngine {
     const pullRequest = body.pull_request;
     const headSha = body.head_sha;
     if (edge.firstPrAfter !== undefined) {
-      const event = edge.claims.event_name;
-      const allowed = event === "pull_request_review_comment"
-        ? ["inline_reply"]
-        : event === "issue_comment" ? ["issue_reply", "review_publish"] : ["review_publish"];
-      if (!Array.isArray(body.capabilities) || body.capabilities.length !== 1 || !allowed.includes(body.capabilities[0])) {
+      if (!isAllowedFirstPrCapabilities(edge.claims.event_name, body.capabilities)) {
         return diagnosticResponse(403, "v6_lease_unauthorized_tuple", { rayId });
       }
     }
@@ -3745,7 +3782,12 @@ export class V6PrCoordinatorEngine {
       await verifyReply(issueComment.body);
       return;
     }
-    const run = await this.provider.checkRun(edge.claims.repository, effectId, edge.readToken);
+    const checksReadToken = await this.provider.readOnlyToken(
+      edge.installationId,
+      edge.claims.repository,
+      "checks",
+    );
+    const run = await this.provider.checkRun(edge.claims.repository, effectId, checksReadToken);
     if (
       run === null ||
       (run.appId !== null && run.appId !== edge.appId) ||
