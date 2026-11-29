@@ -443,12 +443,12 @@ def _scan_review_threads(
     visibility: RepositoryVisibility,
     granted_scopes: Collection[str],
     now_epoch: float | None,
-) -> list[dict[str, Any]] | None:
+) -> list[Mapping[str, Any]] | None:
     """Paginate PR review threads via read-only workflow token. Returns None on failure."""
 
     after: str | None = None
     seen_cursors: set[str] = set()
-    all_nodes: list[dict[str, Any]] = []
+    all_nodes: list[Mapping[str, Any]] = []
     for _ in range(_MAX_SCAN_PAGES):
         resp = dual_client.execute(
             "graphql_review_threads",
@@ -498,7 +498,7 @@ def _scan_review_threads(
                 or type(node.get("isResolved")) is not bool
             ):
                 return None
-            all_nodes.append(dict(node))
+            all_nodes.append(node)
         has_next = page_info.get("hasNextPage")
         if type(has_next) is not bool:
             return None

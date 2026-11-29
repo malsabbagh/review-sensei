@@ -452,13 +452,12 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
             head_sha = _git(repo_dir, "rev-parse", "HEAD")
 
             # Compare fast-path drops src/b.py completely while tree/blob has both.
+            patch_a = "@@ -1 +1 @@\n-x = 1\n+x = 2\n"
             incomplete_v3_diff = (
                 "diff --git a/src/a.py b/src/a.py\n"
                 "--- a/src/a.py\n"
                 "+++ b/src/a.py\n"
-                "@@ -1 +1 @@\n"
-                "-x = 1\n"
-                "+x = 2\n"
+                f"{patch_a}"
             )
 
             def _compare(
@@ -471,7 +470,13 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                     {},
                     {
                         "merge_base_commit": {"sha": base_sha},
-                        "files": [{"filename": "src/a.py", "status": "modified"}],
+                        "files": [
+                            {
+                                "filename": "src/a.py",
+                                "status": "modified",
+                                "patch": patch_a,
+                            }
+                        ],
                     },
                 )
 
@@ -532,42 +537,43 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                 self.assertIn("src/a.py", combined)
                 self.assertIn("src/b.py", combined)
 
-                # 413/oversized single blob without Compare patch is explicitly accounted unsupported (never dropped).
-                bad_blobs = dict(transport.blobs)
-                b_sha = next(
-                    e["sha"]
-                    for e in transport.trees[
-                        (transport.commits[head_sha]["tree"]["sha"], True)
-                    ]["tree"]
-                    if e["path"] == "src/b.py"
-                )
-                bad_blobs[b_sha] = GitHubResponseTooLargeError("too large")
-                oversized_transport = _DictGitTransport(
-                    commits=transport.commits,
-                    trees=transport.trees,
-                    blobs=bad_blobs,
-                    compare_handler=_compare,
-                    pr_head_sha=head_sha,
-                    pr_base_sha=base_sha,
-                )
-                ctx_unsup = prepare_v6_fresh_analysis_context(
-                    owner=OWNER,
-                    repo=REPO,
-                    pull_request=PR_NUMBER,
-                    head_sha=head_sha,
-                    workflow_token_transport=oversized_transport,
-                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
-                    provider="openai-compatible",
-                    model="gpt-4o-mini",
-                    allow_custom_endpoint=True,
-                )
-                self.assertTrue(ctx_unsup.has_unsupported)
-                self.assertTrue(
-                    any(
-                        e.get("path") == "src/b.py" and e.get("status") == "unsupported"
-                        for e in ctx_unsup.non_text_changes
-                    )
-                )
+                # A refused blob leaves a gap whether Compare supplied a patch
+                # (src/a.py) or omitted the path entirely (src/b.py).
+                self.assertEqual(inv_paths["src/a.py"]["reason"], "compare_reconciled")
+                tree_key = (transport.commits[head_sha]["tree"]["sha"], True)
+                for entry in transport.trees[tree_key]["tree"]:
+                    refused_path = entry["path"]
+                    with self.subTest(refused_path=refused_path):
+                        oversized_transport = _DictGitTransport(
+                            commits=transport.commits,
+                            trees=transport.trees,
+                            blobs={
+                                **transport.blobs,
+                                entry["sha"]: GitHubResponseTooLargeError(),
+                            },
+                            compare_handler=_compare,
+                            pr_head_sha=head_sha,
+                            pr_base_sha=base_sha,
+                        )
+                        ctx_unsup = prepare_v6_fresh_analysis_context(
+                            owner=OWNER,
+                            repo=REPO,
+                            pull_request=PR_NUMBER,
+                            head_sha=head_sha,
+                            workflow_token_transport=oversized_transport,
+                            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                            provider="openai-compatible",
+                            model="gpt-4o-mini",
+                            allow_custom_endpoint=True,
+                        )
+                        self.assertTrue(ctx_unsup.has_unsupported)
+                        gap = next(
+                            e
+                            for e in ctx_unsup.non_text_changes
+                            if e["path"] == refused_path
+                        )
+                        self.assertEqual(gap["status"], "unsupported")
+                        self.assertEqual(gap["hunk_ids"], [])
 
                 # Missing tree fails closed with v6_diff_inventory_incomplete BEFORE any model call.
                 missing_tree_transport = _DictGitTransport(
@@ -4756,8 +4762,28 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
         coord_hold_tk.token_cleared = False
         coord_hold_tk.predecessor_terminal = True
 
-        def _pre_batch_fail() -> V6FreshAnalysisContext:
-            raise V6FreshAnalysisError("v6_diff_budget_exceeded", "diff fetch blocked")
+        def _prepare_with_incomplete_tree() -> V6FreshAnalysisContext:
+            transport = _DictGitTransport(
+                commits={},
+                blobs={},
+                trees={
+                    (BASE_SHA, True): {"truncated": True, "tree": []},
+                    (BASE_SHA, False): {"truncated": False, "tree": None},
+                },
+                compare_handler=lambda _path, _headers: (
+                    200,
+                    {},
+                    {"merge_base_commit": {"sha": BASE_SHA}},
+                ),
+            )
+            return prepare_v6_fresh_analysis_context(
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                workflow_token_transport=transport,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            )
 
         out_hold_tk = V6PilotRunner(
             coordinator=V6CoordinatorClient(
@@ -4787,12 +4813,22 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                 expected_bot_user_id=BOT_USER_ID,
                 policy_digest=policy_digest,
                 configuration_digest=config_digest,
-                fresh_analysis_context_loader=_pre_batch_fail,
+                fresh_analysis_context_loader=_prepare_with_incomplete_tree,
             )
         )
         self.assertEqual(out_hold_tk.status, "hold")
         self.assertEqual(out_hold_tk.model_calls_started, 0)
         self.assertEqual(out_hold_tk.operation_model_calls_total, 2)
+        self.assertEqual(
+            [
+                record.reason_code
+                for comment in pr_hold_tk.comments
+                for record in extract_v6_record_markers(comment["body"], strict=True)
+                if isinstance(record, DurableHoldRecord)
+                and record.operation_id == "op-hold-takeover-calls"
+            ],
+            ["v6_diff_inventory_incomplete"],
+        )
 
     def test_split_batch_plan_inline_vs_parts_resume_and_fail_closed_corruption(
         self,

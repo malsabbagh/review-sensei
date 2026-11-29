@@ -23,6 +23,22 @@ ReviewSensei v6 replaces fixed recovery read and page-count ceilings with GitHub
 
 ## Consequences
 
+The Python runner decodes REST and GraphQL records incrementally, checks the
+end of the response and keeps a runner-local temporary index of the evidence.
+Each scratch file retains the records appended to it until its last record
+reference is released. The diff engine still holds
+the decoded text for the files it compares. An oversized optional Compare
+response triggers the merge-base and tree walk. A server-truncated recursive
+tree requires a complete directory walk. Raw blobs must match their Git
+object IDs. A Compare patch counts toward coverage only after the runner
+reconciles it with the immutable file contents. A missing or refused required
+blob leaves coverage incomplete. Streaming applies to workflow-token bulk
+reads. The App broker's authority checks and write responses retain their
+existing response bounds. GitHub can still refuse a page, throttle a read or
+reject a write.
+The installed runner qualification covers the review of changed text past
+512 KiB, a late pause record, an incomplete page and a refused review POST.
+
 - Long-lived and multi-round PRs recover without artificial 75-call or 512-call read ceilings and without burning App installation quota on bulk pagination.
 - Permission misconfigurations (`403`) fail closed with exact `(endpoint_id, credential, missing_scope)` diagnostics instead of masking scope gaps behind App fallback.
 - Stale or overlapping runners cannot overwrite active intents or receipts, and lost write responses reconcile idempotently without duplicate reviews or fallback model calls.
