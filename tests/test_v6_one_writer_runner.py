@@ -338,7 +338,9 @@ class _SimulatedCoordinatorStore:
                             r.get("commit_id") is None
                             or r.get("commit_id") == intent.pr_head_sha
                         )
-                        and r.get("state") != "PENDING"
+                        # The provider requires a nonempty state before Gate 2 rejects drafts.
+                        and isinstance(r.get("state"), str)
+                        and r["state"] not in ("", "PENDING")
                         # The Worker resolves its own bot via App metadata.
                         and verify_app_authored_record(
                             r,
@@ -2054,6 +2056,48 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         for attributed in (True, False):
             with self.subTest(review_attributed=attributed):
                 self._assert_cold_review_recovery(attributed=attributed)
+
+    def test_cold_runner_holds_when_status_lacks_the_trusted_app_id(self) -> None:
+        pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        review = pr.add_review("Submitted review", commit_id=HEAD_A, review_id=5001)
+        del review["performed_via_github_app"]
+        now = 1_764_200_000.0
+        store = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr)
+        store.state = "RECONCILING"
+        store.generation = 1
+        store.token_cleared = True
+        store.slot_key = f"v6-pr:github.com::{INSTALLATION_ID}:{REPO_ID}:{PR_NUMBER}"
+        reads = _ScriptedTransport(pr.handle_wf)
+        runner = V6PilotRunner(
+            coordinator=V6CoordinatorClient(
+                base_url="https://coordinator.invalid",
+                oidc_token_provider=lambda: "oidc-test",
+                opener=store.opener,
+                clock=lambda: now,
+            ),
+            workflow_token_transport=reads,
+            app_transport_factory=lambda _: self.fail("unexpected writer acquisition"),
+            clock=lambda: now,
+        )
+        outcome = runner.run(
+            V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id="op-1",
+            )
+        )
+        self.assertEqual(outcome.status, "hold")
+        self.assertEqual(outcome.diagnostic, "v6_coordinator_status_failed")
+        self.assertEqual(outcome.model_calls_started, 0)
+        self.assertEqual(
+            [route for route, _ in store.calls], ["/github/v6/lease/status"]
+        )
+        self.assertEqual(reads.calls, [])
+        self.assertEqual(pr.comments, [])
+        self.assertEqual([r["id"] for r in pr.reviews], [5001])
 
     def _assert_cold_review_recovery(self, *, attributed: bool) -> None:
         from unittest.mock import patch

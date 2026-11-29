@@ -1107,6 +1107,10 @@ class V6ReleaseGateTests(unittest.TestCase):
         self.assertNotEqual(digest, different_digest)
         other_digest_marker = marker.replace(digest, different_digest)
         other_operation_marker = marker.replace(f"op={operation} ", f"op={operation}0 ")
+        draft_bodies = {
+            "other operation alongside submitted review": f"Separate draft\n{other_operation_marker}",
+            "unmarked draft alongside submitted review": "Separate draft",
+        }
         # Scenario, expected outcome, intent App, listed App, targeted App.
         cases = [
             ("attributed list and readback", "receipt", APP_ID, APP_ID, APP_ID),
@@ -1140,6 +1144,13 @@ class V6ReleaseGateTests(unittest.TestCase):
                 APP_ID,
             ),
             ("missing intent attribution", "list hold", None, None, None),
+            (
+                "unmarked draft alongside submitted review",
+                "receipt",
+                APP_ID,
+                APP_ID,
+                APP_ID,
+            ),
             ("different App", "list hold", APP_ID, APP_ID + 1, None),
         ]
         for scenario in (
@@ -1228,8 +1239,8 @@ class V6ReleaseGateTests(unittest.TestCase):
                         }
                         if case == "conflicting App alongside submitted review":
                             other["performed_via_github_app"] = {"id": APP_ID + 1}
-                        elif case == "other operation alongside submitted review":
-                            other["body"] = f"Separate draft\n{other_operation_marker}"
+                        elif case in draft_bodies:
+                            other["body"] = draft_bodies[case]
                             other["state"] = "PENDING"
                             del other["commit_id"]
                         else:
@@ -1335,10 +1346,11 @@ class V6ReleaseGateTests(unittest.TestCase):
                     elif case == "different marker":
                         self.assertTrue(first["body"].endswith(other_digest_marker))
                         self.assertNotIn(marker, first["body"])
-                    elif case == "other operation alongside submitted review":
+                    elif case in draft_bodies:
                         submitted, draft = listed
                         self.assertTrue(submitted["body"].endswith(marker))
-                        self.assertTrue(draft["body"].endswith(other_operation_marker))
+                        self.assertEqual(draft["body"], draft_bodies[case])
+                        self.assertNotIn(marker, draft["body"])
                         self.assertNotEqual(submitted["id"], draft["id"])
                         self.assertEqual(draft["state"], "PENDING")
                         self.assertNotIn("commit_id", draft)
@@ -1399,13 +1411,15 @@ class V6ReleaseGateTests(unittest.TestCase):
             base_repo_id=REPO_ID,
             pr_number=PR_NUMBER,
         )
-        for kind, event, state, adopted in (
-            ("pr_approval_publish", "APPROVE", "APPROVED", True),
-            ("pr_approval_publish", "COMMENT", "COMMENTED", False),
-            ("pull_request_review", "REQUEST_CHANGES", "CHANGES_REQUESTED", True),
-            ("pr_review_publish", "REQUEST_CHANGES", "CHANGES_REQUESTED", False),
+        for kind, event, state, later_state, adopted in (
+            ("pr_approval_publish", "APPROVE", "APPROVED", None, True),
+            ("pr_approval_publish", "APPROVE", "APPROVED", "DISMISSED", False),
+            ("pr_approval_publish", "COMMENT", "COMMENTED", None, False),
+            ("pull_request_review", "REQUEST_CHANGES", "CHANGES_REQUESTED", None, True),
+            ("pull_request_review", "APPROVE", "APPROVED", "DISMISSED", True),
+            ("pr_review_publish", "REQUEST_CHANGES", "CHANGES_REQUESTED", None, False),
         ):
-            with self.subTest(kind=kind, event=event):
+            with self.subTest(kind=kind, event=event, later_state=later_state):
                 pr = SimulatedGitHubPR()
                 digest = canonical_sha256({"body": "Submitted review", "event": event})
                 intent = WriteIntentRecord(
@@ -1431,9 +1445,15 @@ class V6ReleaseGateTests(unittest.TestCase):
                         },
                     }
                 )
-                self.assertEqual((status, posted["state"]), (201, state))
+                review = pr.reviews[0]
+                self.assertEqual(
+                    (status, posted["state"], review["state"]), (201, state, state)
+                )
+                if later_state is not None:
+                    # GitHub's separate dismissal operation has already changed the listed review.
+                    review["state"] = later_state
                 # The intent supplies the App identity when GitHub omits it on the review.
-                del pr.reviews[0]["performed_via_github_app"]
+                del review["performed_via_github_app"]
                 client, _, app = _build_client(pr)
                 result = V6RecoveryEngine(client).reconcile_takeover_read_only(
                     owner=OWNER,
