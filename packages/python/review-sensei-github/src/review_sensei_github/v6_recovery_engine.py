@@ -391,6 +391,13 @@ class RecoveryRequest:
 
 
 @dataclass(frozen=True)
+class _NativeReviewWriter:
+    app_id: int
+    user_id: int
+    login: str
+
+
+@dataclass(frozen=True)
 class _CollectedLedger:
     owners: tuple[OwnerMarkerRecord, ...]
     intents: tuple[WriteIntentRecord, ...]
@@ -400,6 +407,7 @@ class _CollectedLedger:
     unresolved_results: tuple[UnresolvedResultRecord, ...]
     hints: tuple[AdvisoryProgressHint, ...]
     app_marker_comments: tuple[PaginatedRecord, ...]
+    review_writers: Mapping[WriteIntentRecord, _NativeReviewWriter]
     anchor_comment_id: int | None
     comment_ids_by_record_id: Mapping[str, int]
     owner_comment_ids_by_generation: Mapping[int, int]
@@ -1224,12 +1232,123 @@ def _approval_effect_matches(
     )
 
 
+def _native_review_writer(
+    intent: WriteIntentRecord,
+    comment: Any,
+    *,
+    expected_app_id: int | None,
+    expected_bot_login: str | None,
+    expected_bot_user_id: int | None,
+) -> _NativeReviewWriter | None:
+    """Bind the review bot to the App on the exact PR-resident write intent."""
+    if (
+        expected_app_id is None
+        or _canonical_native_effect_kind(intent.effect_kind) != "pull_request_review"
+        or not isinstance(comment, Mapping)
+        or comment.get("body") != format_v6_record_marker(intent)
+        or not verify_app_authored_record(
+            comment,
+            expected_app_id=expected_app_id,
+            expected_bot_login=expected_bot_login,
+            expected_bot_user_id=expected_bot_user_id,
+        )
+    ):
+        return None
+    app = comment.get("performed_via_github_app")
+    user = comment.get("user")
+    if not isinstance(app, Mapping) or not isinstance(user, Mapping):
+        return None
+    slug = app.get("slug")
+    uid, login = user.get("id"), user.get("login")
+    if (
+        not isinstance(slug, str)
+        or not slug
+        or type(uid) is not int
+        or uid <= 0
+        or user.get("type") != "Bot"
+        or not isinstance(login, str)
+        or login.casefold() != f"{slug}[bot]".casefold()
+    ):
+        return None
+    return _NativeReviewWriter(expected_app_id, uid, login)
+
+
+def _classify_effect(
+    payload: Mapping[str, Any],
+    *,
+    operation_id: str,
+    payload_sha256: str,
+    expected_head_sha: str | None,
+    expected_app_id: int | None,
+    expected_bot_login: str | None,
+    expected_bot_user_id: int | None,
+    review_writer: _NativeReviewWriter | None,
+    require_submitted_review: bool = False,
+) -> tuple[bool, bool]:
+    """Return (matched, contradictory) for a listed effect or its direct readback."""
+    attributed = payload.get("performed_via_github_app") is not None
+    if review_writer is not None:
+        # The immutable bot identity comes from the App-attributed intent. An
+        # explicit App on either representation must still match the leased App.
+        if (
+            review_writer.app_id != expected_app_id
+            or not isinstance(payload.get("user"), Mapping)
+            or not verify_app_authored_record(
+                payload,
+                expected_app_id=review_writer.app_id if attributed else None,
+                expected_bot_login=review_writer.login,
+                expected_bot_user_id=review_writer.user_id,
+            )
+        ):
+            return False, False
+    if review_writer is not None and (
+        require_submitted_review or not attributed or payload.get("state") == "PENDING"
+    ):
+        body = payload.get("body")
+        if not isinstance(body, str):
+            return False, False
+        markers = _EFFECT_OP_RE.findall(body)
+        if not any(op == operation_id for op, _ in markers):
+            return False, False
+        matched = (
+            type(payload.get("id")) is int
+            and payload["id"] > 0
+            and expected_head_sha is not None
+            and payload.get("commit_id") == expected_head_sha
+            and payload.get("state")
+            in ("COMMENTED", "APPROVED", "CHANGES_REQUESTED", "DISMISSED")
+            and markers == [(operation_id, payload_sha256)]
+            and body.rstrip().endswith(_effect_tag(operation_id, payload_sha256))
+        )
+        return matched, not matched
+    if _has_contradictory_effect_marker(
+        payload,
+        operation_id=operation_id,
+        payload_sha256=payload_sha256,
+        expected_head_sha=expected_head_sha,
+        expected_app_id=expected_app_id,
+        expected_bot_login=expected_bot_login,
+        expected_bot_user_id=expected_bot_user_id,
+    ):
+        return False, True
+    return _matches_effect_payload(
+        payload,
+        operation_id=operation_id,
+        payload_sha256=payload_sha256,
+        expected_head_sha=expected_head_sha,
+        expected_app_id=expected_app_id,
+        expected_bot_login=expected_bot_login,
+        expected_bot_user_id=expected_bot_user_id,
+    ), False
+
+
 def _match_native_effects_for_intent(
     intent: WriteIntentRecord,
     *,
     expected_app_id: int | None,
     expected_bot_login: str | None,
     expected_bot_user_id: int | None,
+    review_writer: _NativeReviewWriter | None,
     reviews: Sequence[PaginatedRecord],
     issue_comments: Sequence[PaginatedRecord],
     review_comments: Sequence[PaginatedRecord],
@@ -1316,7 +1435,7 @@ def _match_native_effects_for_intent(
             ]
             if not any(line.strip() for line in non_ledger_lines):
                 continue
-        if _has_contradictory_effect_marker(
+        matched, conflict = _classify_effect(
             rec.payload,
             operation_id=intent.operation_id,
             payload_sha256=intent.payload_sha256,
@@ -1324,18 +1443,12 @@ def _match_native_effects_for_intent(
             expected_app_id=expected_app_id,
             expected_bot_login=expected_bot_login,
             expected_bot_user_id=expected_bot_user_id,
-        ):
+            review_writer=review_writer,
+        )
+        if conflict:
             contradictory = True
             continue
-        if _matches_effect_payload(
-            rec.payload,
-            operation_id=intent.operation_id,
-            payload_sha256=intent.payload_sha256,
-            expected_app_id=expected_app_id,
-            expected_bot_login=expected_bot_login,
-            expected_bot_user_id=expected_bot_user_id,
-            expected_head_sha=intent.pr_head_sha,
-        ):
+        if matched:
             if kind == "pr_approval_publish" and not _approval_effect_matches(
                 rec.payload, intent
             ):
@@ -2737,6 +2850,7 @@ class V6RecoveryEngine:
     ) -> _CollectedLedger:
         owners: list[OwnerMarkerRecord] = []
         intents: list[WriteIntentRecord] = []
+        review_writers: dict[WriteIntentRecord, _NativeReviewWriter] = {}
         receipts: list[CompletionReceiptRecord] = []
         non_submissions: list[NonSubmissionProofRecord] = []
         holds: list[DurableHoldRecord] = []
@@ -2808,6 +2922,15 @@ class V6RecoveryEngine:
                         owner_comment_ids_by_generation.setdefault(rec.generation, cid)
                 elif isinstance(rec, WriteIntentRecord):
                     intents.append(rec)
+                    writer = _native_review_writer(
+                        rec,
+                        payload,
+                        expected_app_id=expected_app_id,
+                        expected_bot_login=expected_bot_login,
+                        expected_bot_user_id=expected_bot_user_id,
+                    )
+                    if writer is not None:
+                        review_writers[rec] = writer
                 elif isinstance(rec, CompletionReceiptRecord):
                     receipts.append(rec)
                 elif isinstance(rec, NonSubmissionProofRecord):
@@ -2843,6 +2966,7 @@ class V6RecoveryEngine:
             unresolved_results=tuple(unresolved_results),
             hints=tuple(hints),
             app_marker_comments=tuple(app_marker_comments),
+            review_writers=review_writers,
             anchor_comment_id=anchor_comment_id,
             comment_ids_by_record_id=comment_ids_by_record_id,
             owner_comment_ids_by_generation=owner_comment_ids_by_generation,
@@ -2893,6 +3017,8 @@ class V6RecoveryEngine:
         operation_id: str | None = None,
         effect_kind: str | None = None,
         intent: WriteIntentRecord | None = None,
+        review_writer: _NativeReviewWriter | None = None,
+        require_submitted_review: bool = False,
     ) -> tuple[bool, bool, str | int | None]:
         """Return ``(outcome_known, landed, verified_effect_id)`` via broker."""
 
@@ -2937,12 +3063,15 @@ class V6RecoveryEngine:
         ):
             return False, False, None
         if (effect_kind or request.effect_kind) == "pr_approval_publish" and (
-            intent is None
-            or resp.body.get("id") != candidate_effect_id
-            or not _approval_effect_matches(resp.body, intent)
+            intent is None or not _approval_effect_matches(resp.body, intent)
         ):
             return False, False, None
-        if _matches_effect_payload(
+        if (
+            canonical_kind == "pull_request_review"
+            and resp.body.get("id") != candidate_effect_id
+        ):
+            return False, False, None
+        matched, _ = _classify_effect(
             resp.body,
             operation_id=target_op_id,
             payload_sha256=expected_payload_sha256,
@@ -2950,7 +3079,10 @@ class V6RecoveryEngine:
             expected_bot_login=request.expected_bot_login,
             expected_bot_user_id=request.expected_bot_user_id,
             expected_head_sha=expected_head_sha,
-        ):
+            review_writer=review_writer,
+            require_submitted_review=require_submitted_review,
+        )
+        if matched:
             verified_id = resp.body.get("id", candidate_effect_id)
             return True, True, verified_id
         return False, False, None
@@ -2968,6 +3100,7 @@ class V6RecoveryEngine:
         operation_id: str | None = None,
         effect_kind: str | None = None,
         intent: WriteIntentRecord | None = None,
+        review_writer: _NativeReviewWriter | None = None,
     ) -> tuple[bool, bool, str | int | None, int]:
         """Determine whether the target mutation landed without duplicate writes."""
 
@@ -3024,10 +3157,11 @@ class V6RecoveryEngine:
             surfaces = rescan.records
 
         candidate_ids: list[str | int] = []
+        require_submitted_review = False
         for record in surfaces:
             if not isinstance(record.payload, Mapping):
                 continue
-            if _has_contradictory_effect_marker(
+            matched, conflict = _classify_effect(
                 record.payload,
                 operation_id=target_op_id,
                 payload_sha256=expected_payload_sha256,
@@ -3035,19 +3169,17 @@ class V6RecoveryEngine:
                 expected_app_id=request.expected_app_id,
                 expected_bot_login=request.expected_bot_login,
                 expected_bot_user_id=request.expected_bot_user_id,
-            ):
+                review_writer=review_writer,
+            )
+            if conflict:
                 return False, False, None, 0
-            if _matches_effect_payload(
-                record.payload,
-                operation_id=target_op_id,
-                payload_sha256=expected_payload_sha256,
-                expected_app_id=request.expected_app_id,
-                expected_bot_login=request.expected_bot_login,
-                expected_bot_user_id=request.expected_bot_user_id,
-                expected_head_sha=expected_head_sha,
-            ):
+            if matched:
                 effect_id = record.payload.get("id", record.record_id)
                 candidate_ids.append(effect_id)
+                require_submitted_review = (
+                    review_writer is not None
+                    and record.payload.get("performed_via_github_app") is None
+                )
 
         if not candidate_ids:
             return True, False, None, 0
@@ -3066,6 +3198,8 @@ class V6RecoveryEngine:
             operation_id=target_op_id,
             effect_kind=effective_kind,
             intent=intent,
+            review_writer=review_writer,
+            require_submitted_review=require_submitted_review,
         )
         if not known:
             return False, False, None, readbacks
@@ -4405,6 +4539,7 @@ class V6RecoveryEngine:
 
             matched_ids, contradictory = _match_native_effects_for_intent(
                 intent,
+                review_writer=collected.review_writers.get(intent),
                 expected_app_id=expected_app_id,
                 expected_bot_login=expected_bot_login,
                 expected_bot_user_id=expected_bot_user_id,
@@ -7429,6 +7564,7 @@ class V6RecoveryEngine:
                         expected_head_sha=existing_intent.pr_head_sha,
                         rescan_before_verify=False,
                         intent=existing_intent,
+                        review_writer=collected.review_writers.get(existing_intent),
                     )
                 )
                 readback_gets += gets
@@ -7826,6 +7962,11 @@ class V6RecoveryEngine:
             )
             effect_payload_sha256 = canonical_sha256(effect_payload)
 
+            review_writer = (
+                collected.review_writers.get(current_intent)
+                if current_intent is not None
+                else None
+            )
             if current_intent is None:
                 if request.pre_publish_head_verifier is not None:
                     try:
@@ -7900,6 +8041,13 @@ class V6RecoveryEngine:
                 )
                 created_intent_id = verify_write_response_readback(
                     intent_resp, expected_marker=current_intent
+                )
+                review_writer = _native_review_writer(
+                    current_intent,
+                    intent_resp.body,
+                    expected_app_id=request.expected_app_id,
+                    expected_bot_login=request.expected_bot_login,
+                    expected_bot_user_id=request.expected_bot_user_id,
                 )
                 if type(created_intent_id) is int and created_intent_id > 0:
                     intent_cid = created_intent_id
@@ -8047,6 +8195,7 @@ class V6RecoveryEngine:
                         expected_head_sha=request.ownership_proof.pr_head_sha,
                         rescan_before_verify=True,
                         intent=current_intent,
+                        review_writer=review_writer,
                     )
                 )
                 readback_gets += gets

@@ -20,6 +20,7 @@ import shutil
 import tempfile
 import unittest
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -1084,6 +1085,114 @@ class V6ReleaseGateTests(unittest.TestCase):
         self.assertEqual(summary.completed_operations, ("op-active",))
         self.assertEqual(summary.unreconciled_intents, (pending_intent,))
         self.assertEqual(summary.conflicting_records, ())
+
+    def test_lost_native_review_with_app_attributed_intent(self) -> None:
+        for case in (
+            "matching review",
+            "missing intent attribution",
+            "different bot",
+            "different App",
+            "pending review",
+            "wrong commit",
+            "duplicate review",
+            "different readback id",
+            "different readback author",
+            "conflicting attributed readback",
+            "pending attributed readback",
+            "incomplete attributed readback",
+            "different marker",
+            "missing commit",
+        ):
+            with self.subTest(case=case):
+                pr = SimulatedGitHubPR()
+                pr.add_comment(
+                    format_v6_record_marker(_make_unresolved_record()), is_app=True
+                )
+                path = f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews"
+
+                def publish(call, default):
+                    status, headers, response = default()
+                    if call["method"] == "POST" and call["path"] == path:
+                        review = pr.reviews[-1]
+                        review.pop("performed_via_github_app")
+                        review["state"] = "COMMENTED"
+                        if case == "different bot":
+                            review["user"] = {**review["user"], "id": BOT_USER_ID + 1}
+                        elif case == "different App":
+                            review["performed_via_github_app"] = {"id": APP_ID + 1}
+                        elif case == "pending review":
+                            review["state"] = "PENDING"
+                        elif case == "different marker":
+                            review["body"] = review["body"].replace(
+                                "sha256=", "sha256=" + "0" * 64
+                            )
+                        elif case == "missing commit":
+                            review.pop("commit_id")
+                        elif case == "wrong commit":
+                            review["commit_id"] = "b" * 40
+                        elif case == "duplicate review":
+                            pr.reviews.append({**review, "id": review["id"] + 1})
+                        raise TimeoutError("response unavailable after submission")
+                    if (
+                        call["method"] == "POST"
+                        and "issues/" in call["path"]
+                        and case == "missing intent attribution"
+                    ):
+                        if "reviewsensei:v6:intent:v1" in response.get("body", ""):
+                            response.pop("performed_via_github_app")
+                    if call["method"] == "GET" and call["path"].startswith(path + "/"):
+                        if case == "different readback id":
+                            response["id"] += 1
+                        elif case == "conflicting attributed readback":
+                            response["performed_via_github_app"] = {"id": APP_ID}
+                            response["user"] = {
+                                **response["user"],
+                                "id": BOT_USER_ID + 1,
+                            }
+                        elif case == "incomplete attributed readback":
+                            response["performed_via_github_app"] = {"id": APP_ID}
+                            response.pop("commit_id")
+                        elif case == "pending attributed readback":
+                            response["performed_via_github_app"] = {"id": APP_ID}
+                            response["state"] = "PENDING"
+                        elif case == "different readback author":
+                            response["user"] = {
+                                **response["user"],
+                                "id": BOT_USER_ID + 1,
+                            }
+                    return status, headers, response
+
+                client, _, app = _build_client(pr, broker_interceptor=publish)
+                req = replace(
+                    _make_request(), expected_bot_login=None, expected_bot_user_id=None
+                )
+                outcome = V6RecoveryEngine(client).recover_and_publish(req)
+                review_posts = [
+                    c for c in app.calls if c["path"] == path and c["method"] == "POST"
+                ]
+                self.assertEqual(len(review_posts), 1)
+                receipts = [
+                    r
+                    for r in pr.collect_ledger_records()
+                    if isinstance(r, CompletionReceiptRecord)
+                ]
+                if case == "matching review":
+                    self.assertIsInstance(outcome, RecoveryCompleted)
+                    self.assertEqual(outcome.model_calls_started, 0)
+                    self.assertEqual(
+                        [r.github_effect_id for r in receipts], [pr.reviews[0]["id"]]
+                    )
+                    self.assertTrue(
+                        any(
+                            c["method"] == "GET"
+                            and c["path"] == f"{path}/{pr.reviews[0]['id']}"
+                            for c in app.calls
+                        )
+                    )
+                else:
+                    self.assertIsInstance(outcome, RecoveryHold)
+                    self.assertEqual(outcome.blocker, "lost_write_outcome_unverified")
+                    self.assertFalse(receipts)
 
     def test_gate_6_lost_write_response_reconciles_with_zero_duplicates_and_model_calls(
         self,

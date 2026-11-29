@@ -5771,10 +5771,12 @@ describe("v6 resumable Gate 2 reconciliation", () => {
     };
 
     // 1. pull_request_review states: APPROVED and COMMENTED succeed -> IDLE; PENDING fails closed -> HOLD.
-    for (const [state, expectedStatus, expectedSlotState] of [
-      ["APPROVED", 200, "IDLE"],
-      ["COMMENTED", 200, "IDLE"],
-      ["PENDING", 409, "HOLD"],
+    for (const [state, performedViaAppId, expectedStatus, expectedSlotState] of [
+      ["APPROVED", 12345, 200, "IDLE"],
+      ["COMMENTED", 12345, 200, "IDLE"],
+      ["COMMENTED", null, 200, "IDLE"],
+      ["COMMENTED", 54321, 409, "HOLD"],
+      ["PENDING", null, 409, "HOLD"],
     ] as const) {
       const { env, engine, provider, store, slotKey42, payloadSha } =
         await setupReconcilingWithIntent(
@@ -5790,7 +5792,7 @@ describe("v6 resumable Gate 2 reconciliation", () => {
         commit_id: HEAD_SHA_1,
         body: `Summary\n<!-- reviewsensei:v6:effect op=op-review-${state.toLowerCase()} sha256=${payloadSha} -->`,
         state,
-        performedViaAppId: 12345,
+        performedViaAppId,
       });
       const rec = await engine.handleCompleteReconcile(env, {
         oidc_token: "oidc-run-1",

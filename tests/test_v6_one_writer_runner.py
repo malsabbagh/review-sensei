@@ -338,7 +338,16 @@ class _SimulatedCoordinatorStore:
                             r.get("commit_id") is None
                             or r.get("commit_id") == intent.pr_head_sha
                         )
-                        and verify_app_authored_record(r, expected_app_id=APP_ID)
+                        and r.get("state") != "PENDING"
+                        # The Worker resolves its own bot via App metadata.
+                        and verify_app_authored_record(
+                            r,
+                            expected_app_id=APP_ID
+                            if r.get("performed_via_github_app") is not None
+                            else None,
+                            expected_bot_login=BOT_LOGIN,
+                            expected_bot_user_id=BOT_USER_ID,
+                        )
                         and _effect_tag(intent.operation_id, intent.payload_sha256)
                         in r["body"]
                         for r in pr.reviews
@@ -2090,11 +2099,12 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             target_location=f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews",
         )
         intent_1_c = pr.add_comment(format_v6_record_marker(intent_1), is_app=True)
-        pr.add_review(
+        submitted = pr.add_review(
             f"Gen 1 review\n{_effect_tag('op-1', unresolved.payload_sha256)}",
             commit_id=HEAD_A,
             review_id=5001,
         )
+        submitted.pop("performed_via_github_app")
 
         # Worker revokes old token (204) -> slot moves to RECONCILING (token_cleared=True), NEVER IDLE!
         drain_res = coord_client.drain(
@@ -2159,9 +2169,6 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 operation_id="op-1",
                 run_id=5002,
                 workflow_sha=WORKFLOW_SHA,
-                expected_app_id=APP_ID,
-                expected_bot_login=BOT_LOGIN,
-                expected_bot_user_id=BOT_USER_ID,
             )
         )
         self.assertEqual(outcome.status, "completed")
@@ -3165,6 +3172,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 dropped_once = True
                 status, headers, body = pr.handle_app(call)
                 assert status in (200, 201) and body is not None
+                pr.reviews[-1].pop("performed_via_github_app")
                 raise GitHubHTTPTransientError("simulated dropped HTTP reply")
             return pr.handle_app(call)
 
@@ -3199,9 +3207,6 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 run_id=5002,
                 run_attempt=1,
                 workflow_sha=WORKFLOW_SHA,
-                expected_app_id=APP_ID,
-                expected_bot_login=BOT_LOGIN,
-                expected_bot_user_id=BOT_USER_ID,
                 initial_result_loader=_initial_loader,
             )
         )
