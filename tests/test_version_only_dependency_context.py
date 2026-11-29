@@ -122,7 +122,10 @@ def _install_pr497_workflow(root: Path) -> None:
     # Match the recorded diff's preimage, including its original line numbers.
     workflow = root / ".github" / "workflows" / "ci.yml"
     workflow.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(_PR497_PATCH.with_name("pr497-codeql-base.yml"), workflow)
+    base = _PR497_PATCH.with_name("pr497-codeql-base.yml")
+    workflow.write_text(
+        base.read_text(encoding="utf-8"), encoding="utf-8", newline="\n"
+    )
 
 
 def _seed_source_root(tmp: Path, *, version_only_action_updates: bool) -> Path:
