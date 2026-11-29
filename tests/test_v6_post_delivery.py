@@ -19,6 +19,12 @@ from review_sensei_github.v6_credential_matrix import (
     GitHubEventKind,
     RepositoryVisibility,
 )
+from review_sensei_github.v6_maintainer_commands import (
+    V6MaintainerDisposition,
+    V6MaintainerState,
+    format_maintainer_state_comment,
+    load_v6_maintainer_state,
+)
 from review_sensei_github.v6_post_delivery import run_v6_post_delivery
 from review_sensei_github.v6_recovery_engine import (
     RecoveryCompleted,
@@ -28,6 +34,7 @@ from review_sensei_github.v6_recovery_engine import (
 from review_sensei_github.v6_recovery_ledger import (
     AdvisoryProgressHint,
     CompletionReceiptRecord,
+    MaintainerStateRecord,
 )
 from review_sensei_github.v6_transport import DualCredentialGitHubClient
 from review_sensei_github.v6_workflow_event import WorkflowOperation, analyze_mention
@@ -37,7 +44,13 @@ from review_sensei.configuration import (
     ProductConfiguration,
     default_configuration,
 )
-from review_sensei.models import ConversationReply, ProviderResponse, ReviewResult
+from review_sensei.context import finding_lifecycle_for_comment
+from review_sensei.models import (
+    ConversationReply,
+    ProviderResponse,
+    ReviewComment,
+    ReviewResult,
+)
 
 OWNER = "octo"
 REPO = "repo"
@@ -151,6 +164,7 @@ class _RecordingTransport:
 
 class _FakeGitHub:
     def __init__(self) -> None:
+        self.head_sha: str = HEAD_A
         self.pr_user: dict[str, Any] = _human_user()
         self.reviews: list[dict[str, Any]] = []
         self.check_runs: list[dict[str, Any]] = []
@@ -167,7 +181,7 @@ class _FakeGitHub:
                 {"X-RateLimit-Remaining": "999"},
                 {
                     "state": "open",
-                    "head": {"sha": HEAD_A},
+                    "head": {"sha": self.head_sha},
                     "user": dict(self.pr_user),
                 },
             )
@@ -912,6 +926,678 @@ class V6PostDeliveryTests(unittest.TestCase):
             "This thread remains open for a maintainer to resolve.",
             payloads[0]["body"],
         )
+
+    def test_maintainer_dispositions_unlock_check_and_approve_exact_head_only(
+        self,
+    ) -> None:
+        fp_1 = finding_lifecycle_for_comment(
+            ReviewComment(
+                path="src/a.py",
+                line=10,
+                body="Null deref",
+                blocking=True,
+                effective_blocking=True,
+                side="RIGHT",
+            )
+        ).fingerprint
+        fp_2 = finding_lifecycle_for_comment(
+            ReviewComment(
+                path="src/b.py",
+                line=20,
+                body="Second bug",
+                blocking=True,
+                effective_blocking=True,
+                side="RIGHT",
+            )
+        ).fingerprint
+
+        one_finding_env = _review_envelope(
+            review_status="complete",
+            findings=[
+                {
+                    "path": "src/a.py",
+                    "line": 10,
+                    "body": "Null deref",
+                    "blocking": True,
+                    "effective_blocking": True,
+                }
+            ],
+        )
+        two_finding_env = _review_envelope(
+            review_status="complete",
+            findings=[
+                {
+                    "path": "src/a.py",
+                    "line": 10,
+                    "body": "Null deref",
+                    "blocking": True,
+                    "effective_blocking": True,
+                },
+                {
+                    "path": "src/b.py",
+                    "line": 20,
+                    "body": "Second bug",
+                    "blocking": True,
+                    "effective_blocking": True,
+                },
+            ],
+        )
+
+        # 1. Exact-head disposition clears both finding gate AND open App blocking thread.
+        state_a = V6MaintainerState(
+            head_sha=HEAD_A,
+            dispositions=(
+                V6MaintainerDisposition(
+                    fingerprint=fp_1,
+                    action="accept-risk",
+                    reason="acceptable risk",
+                    actor="alice",
+                    head_sha=HEAD_A,
+                    recorded_at="2026-11-29T00:00:00Z",
+                ),
+            ),
+        )
+        gh_ok = _FakeGitHub()
+        gh_ok.threads = [
+            {
+                "id": "THREAD-DISP-1",
+                "isResolved": False,
+                "comments": {
+                    "nodes": [
+                        {
+                            "databaseId": 101,
+                            "body": "Null deref\n\n"
+                            + finding_marker(
+                                repository_id=REPO_ID,
+                                pull_request=PR_NUMBER,
+                                head_sha=HEAD_A,
+                                base_sha=BASE_A,
+                                result=_dummy_result(),
+                                blocking=True,
+                                fingerprint=fp_1,
+                            ),
+                            "author": {"login": "reviewsensei", "__typename": "Bot"},
+                        }
+                    ]
+                },
+            }
+        ]
+        c_ok, _, _ = gh_ok.client()
+        out_ok = run_v6_post_delivery(
+            dual_client=c_ok,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-disp-ok",
+                pr_head_sha=HEAD_A,
+                receipt=_receipt("op-disp-ok"),
+                github_effect_id=7100,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                published_payloads=(one_finding_env,),
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            maintainer_state=state_a,
+        )
+        self.assertEqual(out_ok.check_conclusion, "success")
+        self.assertIsNotNone(out_ok.approval_review_id)
+        self.assertEqual(gh_ok.reviews[0]["state"], "APPROVED")
+
+        # 2. Stale-head disposition (state_a for HEAD_A) MUST NOT unlock a newer head (HEAD_B).
+        head_b = "c" * 40
+        gh_stale = _FakeGitHub()
+        gh_stale.head_sha = head_b
+        c_stale, _, _ = gh_stale.client()
+        out_stale = run_v6_post_delivery(
+            dual_client=c_stale,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=head_b,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-disp-stale",
+                pr_head_sha=head_b,
+                receipt=_receipt("op-disp-stale"),
+                github_effect_id=7101,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                published_payloads=(one_finding_env,),
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            maintainer_state=state_a,
+        )
+        self.assertEqual(out_stale.check_conclusion, "failure")
+        self.assertIsNone(out_stale.approval_review_id)
+        self.assertEqual(gh_stale.reviews, [])
+
+        # 3. Partial disposition (only fp_1 disposed, fp_2 still open) stays fail-closed.
+        gh_partial = _FakeGitHub()
+        c_partial, _, _ = gh_partial.client()
+        out_partial = run_v6_post_delivery(
+            dual_client=c_partial,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-disp-partial",
+                pr_head_sha=HEAD_A,
+                receipt=_receipt("op-disp-partial"),
+                github_effect_id=7102,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                published_payloads=(two_finding_env,),
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            maintainer_state=state_a,
+        )
+        self.assertEqual(out_partial.check_conclusion, "failure")
+        self.assertIsNone(out_partial.approval_review_id)
+        self.assertEqual(fp_2 in state_a.disposed_fingerprints_for_head(HEAD_A), False)
+
+    def test_reassessed_human_fingerprints_unlock_only_cleared_human_findings(
+        self,
+    ) -> None:
+        fp_h1 = finding_lifecycle_for_comment(
+            ReviewComment(
+                path="src/a.py",
+                line=5,
+                body="Human check 1",
+                blocking=False,
+                effective_blocking=False,
+                needs_human=True,
+                side="RIGHT",
+            )
+        ).fingerprint
+        fp_h2 = finding_lifecycle_for_comment(
+            ReviewComment(
+                path="src/b.py",
+                line=8,
+                body="Human check 2",
+                blocking=False,
+                effective_blocking=False,
+                needs_human=True,
+                side="RIGHT",
+            )
+        ).fingerprint
+
+        single_human_env = _review_envelope(
+            review_status="complete",
+            findings=[
+                {
+                    "path": "src/a.py",
+                    "line": 5,
+                    "body": "Human check 1",
+                    "blocking": False,
+                    "effective_blocking": False,
+                    "needs_human": True,
+                }
+            ],
+        )
+        two_human_env = _review_envelope(
+            review_status="complete",
+            findings=[
+                {
+                    "path": "src/a.py",
+                    "line": 5,
+                    "body": "Human check 1",
+                    "blocking": False,
+                    "effective_blocking": False,
+                    "needs_human": True,
+                },
+                {
+                    "path": "src/b.py",
+                    "line": 8,
+                    "body": "Human check 2",
+                    "blocking": False,
+                    "effective_blocking": False,
+                    "needs_human": True,
+                },
+            ],
+        )
+
+        # 1. Passing reassessed_human_fingerprints clears needs_human finding & non-blocking human thread.
+        gh_ok = _FakeGitHub()
+        gh_ok.threads = [
+            {
+                "id": "THREAD-HUMAN-1",
+                "isResolved": False,
+                "comments": {
+                    "nodes": [
+                        {
+                            "databaseId": 201,
+                            "body": "Human check 1\n\n"
+                            + finding_marker(
+                                repository_id=REPO_ID,
+                                pull_request=PR_NUMBER,
+                                head_sha=HEAD_A,
+                                base_sha=BASE_A,
+                                result=_dummy_result(),
+                                blocking=False,
+                                fingerprint=fp_h1,
+                                needs_human=True,
+                            ),
+                            "author": {"login": "reviewsensei", "__typename": "Bot"},
+                        }
+                    ]
+                },
+            }
+        ]
+        c_ok, _, _ = gh_ok.client()
+        out_ok = run_v6_post_delivery(
+            dual_client=c_ok,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-reassess-ok",
+                pr_head_sha=HEAD_A,
+                receipt=_receipt("op-reassess-ok"),
+                github_effect_id=7200,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                published_payloads=(single_human_env,),
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            reassessed_human_fingerprints=(fp_h1,),
+        )
+        self.assertEqual(out_ok.check_conclusion, "success")
+        self.assertIsNotNone(out_ok.approval_review_id)
+
+        # 2. Loaded from MaintainerStateRecord on HEAD_A unlocks HEAD_A, NOT HEAD_B.
+        ms = MaintainerStateRecord(
+            record_id="ms-reassess",
+            operation_id="op-reassess",
+            pr_head_sha=HEAD_A,
+            paused=False,
+            reassessed_human_fingerprints=(fp_h1,),
+            actor="reviewsensei[bot]",
+            updated_at="2026-11-29T00:05:00Z",
+        )
+        state_a = load_v6_maintainer_state(
+            [
+                {
+                    "id": 1,
+                    "body": format_maintainer_state_comment(ms),
+                    **_app_meta(),
+                }
+            ],
+            head_sha=HEAD_A,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        gh_ms = _FakeGitHub()
+        c_ms, _, _ = gh_ms.client()
+        out_ms = run_v6_post_delivery(
+            dual_client=c_ms,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-reassess-ms",
+                pr_head_sha=HEAD_A,
+                receipt=_receipt("op-reassess-ms"),
+                github_effect_id=7201,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                published_payloads=(single_human_env,),
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            maintainer_state=state_a,
+        )
+        self.assertEqual(out_ms.check_conclusion, "success")
+        self.assertIsNotNone(out_ms.approval_review_id)
+
+        # 3. Uncleared second needs_human finding still withholds Check Run and APPROVE.
+        gh_rem = _FakeGitHub()
+        c_rem, _, _ = gh_rem.client()
+        out_rem = run_v6_post_delivery(
+            dual_client=c_rem,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-reassess-rem",
+                pr_head_sha=HEAD_A,
+                receipt=_receipt("op-reassess-rem"),
+                github_effect_id=7202,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                published_payloads=(two_human_env,),
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            reassessed_human_fingerprints=(fp_h1,),
+        )
+        self.assertEqual(out_rem.check_conclusion, "action_required")
+        self.assertIsNone(out_rem.approval_review_id)
+        self.assertIn("human_adjudication_open", out_rem.diagnostics)
+        self.assertNotEqual(fp_h2, fp_h1)
+
+    def test_coverage_and_media_acceptance_unlock_exact_head_and_fail_closed_otherwise(
+        self,
+    ) -> None:
+        inv_1 = "1" * 64
+        partial_env = _review_envelope(review_status="partial")
+        binary_partial_env = {
+            **_review_envelope(review_status="partial"),
+            "coverage": {
+                "schema_version": "1.0",
+                "enumeration_complete": True,
+                "fully_reviewed": False,
+                "enumerated_paths": ["src/a.py", "assets/logo.png"],
+                "files": [
+                    {"path": "src/a.py", "outcome": "reviewed"},
+                    {
+                        "path": "assets/logo.png",
+                        "outcome": "unsupported",
+                        "reason": "binary",
+                    },
+                ],
+                "hunks": [],
+            },
+        }
+        mixed_budget_partial_env = {
+            **_review_envelope(review_status="partial"),
+            "coverage": {
+                "schema_version": "1.0",
+                "enumeration_complete": True,
+                "fully_reviewed": False,
+                "enumerated_paths": ["src/big.py", "assets/logo.png"],
+                "files": [
+                    {
+                        "path": "src/big.py",
+                        "outcome": "budget-exhausted",
+                        "reason": "provider-call-budget",
+                    },
+                    {
+                        "path": "assets/logo.png",
+                        "outcome": "unsupported",
+                        "reason": "binary",
+                    },
+                ],
+                "hunks": [],
+            },
+        }
+
+        # 1. accepted_coverage unlocks partial review on exact head & inventory.
+        cov_state = V6MaintainerState(
+            head_sha=HEAD_A,
+            accepted_coverage=(f"{HEAD_A}:{inv_1}",),
+        )
+        gh_cov = _FakeGitHub()
+        c_cov, _, _ = gh_cov.client()
+        out_cov = run_v6_post_delivery(
+            dual_client=c_cov,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-cov-ok",
+                pr_head_sha=HEAD_A,
+                receipt=_receipt("op-cov-ok"),
+                github_effect_id=7300,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                published_payloads=(partial_env,),
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            maintainer_state=cov_state,
+            inventory_sha256=inv_1,
+        )
+        self.assertEqual(out_cov.check_conclusion, "success")
+        self.assertIsNotNone(out_cov.approval_review_id)
+
+        # Mismatched inventory_sha256 keeps check & approval withheld.
+        gh_cov_bad_inv = _FakeGitHub()
+        c_cov_bad, _, _ = gh_cov_bad_inv.client()
+        out_cov_bad = run_v6_post_delivery(
+            dual_client=c_cov_bad,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-cov-bad-inv",
+                pr_head_sha=HEAD_A,
+                receipt=_receipt("op-cov-bad-inv"),
+                github_effect_id=7301,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                published_payloads=(partial_env,),
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            maintainer_state=cov_state,
+            inventory_sha256="9" * 64,
+        )
+        self.assertEqual(out_cov_bad.check_conclusion, "action_required")
+        self.assertIsNone(out_cov_bad.approval_review_id)
+
+        # 2. accepted_media unlocks binary-only partial coverage, but NOT budget-exhausted text file.
+        media_state = V6MaintainerState(
+            head_sha=HEAD_A,
+            accepted_media=(HEAD_A,),
+        )
+        gh_media_ok = _FakeGitHub()
+        c_media_ok, _, _ = gh_media_ok.client()
+        out_media_ok = run_v6_post_delivery(
+            dual_client=c_media_ok,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-media-ok",
+                pr_head_sha=HEAD_A,
+                receipt=_receipt("op-media-ok"),
+                github_effect_id=7302,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                published_payloads=(binary_partial_env,),
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            maintainer_state=media_state,
+        )
+        self.assertEqual(out_media_ok.check_conclusion, "success")
+        self.assertIsNotNone(out_media_ok.approval_review_id)
+
+        gh_media_fail = _FakeGitHub()
+        c_media_fail, _, _ = gh_media_fail.client()
+        out_media_fail = run_v6_post_delivery(
+            dual_client=c_media_fail,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-media-fail",
+                pr_head_sha=HEAD_A,
+                receipt=_receipt("op-media-fail"),
+                github_effect_id=7303,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                published_payloads=(mixed_budget_partial_env,),
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            maintainer_state=media_state,
+        )
+        self.assertEqual(out_media_fail.check_conclusion, "action_required")
+        self.assertIsNone(out_media_fail.approval_review_id)
+
+        # 3. accepted_media with missing coverage manifest (coverage=None) stays fail-closed.
+        gh_media_nocov = _FakeGitHub()
+        c_media_nocov, _, _ = gh_media_nocov.client()
+        out_media_nocov = run_v6_post_delivery(
+            dual_client=c_media_nocov,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-media-nocov",
+                pr_head_sha=HEAD_A,
+                receipt=_receipt("op-media-nocov"),
+                github_effect_id=7304,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                published_payloads=(partial_env,),
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            maintainer_state=media_state,
+        )
+        self.assertEqual(out_media_nocov.check_conclusion, "action_required")
+        self.assertIsNone(out_media_nocov.approval_review_id)
+
+    def test_apply_maintainer_clearances_does_not_misalign_raw_fingerprints(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_post_delivery import _apply_maintainer_clearances
+
+        c1 = ReviewComment(
+            path="src/a.py",
+            line=10,
+            body="First bug",
+            blocking=True,
+            effective_blocking=True,
+            side="RIGHT",
+        )
+        c2 = ReviewComment(
+            path="src/b.py",
+            line=20,
+            body="Second bug",
+            blocking=True,
+            effective_blocking=True,
+            side="RIGHT",
+        )
+        res = ReviewResult(
+            summary="Review summary",
+            comments=(c1, c2),
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="complete",
+        )
+        # Reordered / misaligned raw_comments with c2's raw fingerprint at index 0 must NOT clear c1!
+        raw_comments = [
+            {
+                "path": "src/b.py",
+                "line": 20,
+                "body": "Second bug",
+                "fingerprint": "b" * 64,
+            }
+        ]
+        filtered = _apply_maintainer_clearances(
+            res,
+            raw_comments,
+            disposed_fps=frozenset({"b" * 64}),
+            cleared_human_fps=frozenset(),
+        )
+        self.assertTrue(filtered.comments[0].blocks_approval)
+        self.assertFalse(filtered.comments[1].blocks_approval)
 
 
 if __name__ == "__main__":
