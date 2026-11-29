@@ -302,7 +302,8 @@ def _pr_body(info: RepoInspection) -> str:
         override_list = ", ".join(info.custom_overrides)
         lines.append(
             f"- Review the previous runner settings ({override_list}). The v6 caller uses "
-            "`ubicloud-standard-2` for private repositories with `ENABLE_UBICLOUD_HOSTED=true` "
+            "`ubicloud-standard-2` for private repositories owned by `malsabbagh` or "
+            "opted in with `ENABLE_UBICLOUD_HOSTED=true`, "
             "and `ubuntu-latest` otherwise. Carry any other custom label into this PR before merging."
         )
     return "\n".join(lines)

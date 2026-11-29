@@ -39,8 +39,9 @@ to the official v6 caller defined in
      --repo <owner>/<repo-a> --repo <owner>/<repo-b> --dry-run
    ```
    Review any reported runner overrides. The v6 caller selects
-   `ubicloud-standard-2` in private repositories with the Actions variable
-   `ENABLE_UBICLOUD_HOSTED=true`. Other repositories use `ubuntu-latest`.
+   `ubicloud-standard-2` in private repositories owned by `malsabbagh` or
+   opted in with the Actions variable `ENABLE_UBICLOUD_HOSTED=true`. Other
+   repositories use `ubuntu-latest`.
    Carry any other intended custom hosted label into the migration PR before merging.
 
 2. **Open migration PRs (`--apply`):**

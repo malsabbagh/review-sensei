@@ -28,7 +28,8 @@ runner groups are unsupported. Local Ollama retains its existing label array.
 Provider configuration, App permissions, broker capabilities, OIDC workflow
 identity and this repository's CI routing are unchanged. The v5 generator
 omits the optional input. Generated v6 callers select `ubicloud-standard-2`
-when the repository is private and `ENABLE_UBICLOUD_HOSTED` is `true`.
+when the repository is private and either belongs to the upstream maintainer
+(`malsabbagh`, GitHub owner ID `13791232`) or has `ENABLE_UBICLOUD_HOSTED=true`.
 They select `ubuntu-latest` otherwise.
 
 ## Consequences

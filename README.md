@@ -715,14 +715,15 @@ label. GitHub schedules the read-only planner or bootstrap on that label.
 Subsequent hosted jobs use its validated output. Local Ollama analysis runs
 on `[self-hosted, linux, x64, ollama]`.
 
-The v6 setup and migration tools generate the following input. To opt in, make
-`ubicloud-standard-2` available to the private repository and set its Actions
-variable `ENABLE_UBICLOUD_HOSTED` to `true`. Public repositories and private
-repositories without the opt-in use `ubuntu-latest`.
+The v6 setup and migration tools generate the following input. Private repositories
+owned by `malsabbagh` (GitHub owner ID `13791232`) use the owner's Ubicloud runner.
+Other private repositories can opt in by making `ubicloud-standard-2` available
+and setting the Actions variable `ENABLE_UBICLOUD_HOSTED` to `true`. Public
+repositories and other private repositories without the opt-in use `ubuntu-latest`.
 
 ```yml
     with:
-      hosted_runner: ${{ github.event.repository.private == true && vars.ENABLE_UBICLOUD_HOSTED == 'true' && 'ubicloud-standard-2' || 'ubuntu-latest' }}
+      hosted_runner: ${{ github.event.repository.private == true && (github.repository_owner_id == '13791232' || vars.ENABLE_UBICLOUD_HOSTED == 'true') && 'ubicloud-standard-2' || 'ubuntu-latest' }}
       # Keep the caller's existing invocation inputs and named secrets.
 ```
 

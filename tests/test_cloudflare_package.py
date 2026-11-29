@@ -72,7 +72,8 @@ class CloudflarePackageTests(unittest.TestCase):
         self.assertEqual(
             job["with"]["hosted_runner"],
             "${{ github.event.repository.private == true && "
-            "vars.ENABLE_UBICLOUD_HOSTED == 'true' && 'ubicloud-standard-2' || 'ubuntu-latest' }}",
+            "(github.repository_owner_id == '13791232' || vars.ENABLE_UBICLOUD_HOSTED == 'true') "
+            "&& 'ubicloud-standard-2' || 'ubuntu-latest' }}",
         )
         self.assertEqual(set(caller["jobs"]), {"review"})
         self.assertEqual(callee["jobs"]["v6"]["needs"], "plan")
