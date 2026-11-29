@@ -18,6 +18,7 @@ classifiers = [
 ]
 dependencies = [
   "cryptography>=44,<51",
+  "ijson>=3.6,<4",
   "review-sensei==0.9.0",
 ]
 

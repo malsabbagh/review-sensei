@@ -61,8 +61,8 @@ from .v6_credential_matrix import (
 )
 from .v6_maintainer_commands import (
     V6MaintainerState,
-    _fetch_issue_comments,
     _reconstruct_batch_plan_manifests,
+    read_maintainer_surface,
 )
 from .v6_recovery_engine import (
     RecoveryCompleted,
@@ -467,12 +467,12 @@ def _scan_review_threads(
     visibility: RepositoryVisibility,
     granted_scopes: Collection[str],
     now_epoch: float | None,
-) -> list[dict[str, Any]] | None:
+) -> list[Mapping[str, Any]] | None:
     """Paginate PR review threads via read-only workflow token. Returns None on failure."""
 
     after: str | None = None
     seen_cursors: set[str] = set()
-    all_nodes: list[dict[str, Any]] = []
+    all_nodes: list[Mapping[str, Any]] = []
     for _ in range(_MAX_SCAN_PAGES):
         resp = dual_client.execute(
             "graphql_review_threads",
@@ -522,7 +522,7 @@ def _scan_review_threads(
                 or type(node.get("isResolved")) is not bool
             ):
                 return None
-            all_nodes.append(dict(node))
+            all_nodes.append(node)
         has_next = page_info.get("hasNextPage")
         if type(has_next) is not bool:
             return None
@@ -1273,11 +1273,10 @@ def _maybe_publish_approval(
 
     @cache
     def ledger() -> list[V6LedgerRecord]:
-        comments = _fetch_issue_comments(
+        comments = read_maintainer_surface(
             dual_client,
-            owner=owner,
-            repo=repo,
-            pull_request=pull_request,
+            endpoint_id="pr_issue_comments",
+            path=f"/repos/{owner}/{repo}/issues/{pull_request}/comments",
             event=event,
             visibility=visibility,
             granted_scopes=granted_scopes,
@@ -1739,18 +1738,17 @@ def load_latest_v6_review_envelope(
     """Load the latest verified App-authored review envelope and ``inventory_sha256`` on ``head_sha``."""
 
     if comments is None:
-        resolved_comments = _fetch_issue_comments(
+        resolved_comments = read_maintainer_surface(
             dual_client,
-            owner=owner,
-            repo=repo,
-            pull_request=pull_request,
+            endpoint_id="pr_issue_comments",
+            path=f"/repos/{owner}/{repo}/issues/{pull_request}/comments?per_page=100",
             event=event,
             visibility=visibility,
             granted_scopes=granted_scopes,
             now_epoch=now_epoch,
         )
     else:
-        resolved_comments = list(comments)
+        resolved_comments = [c for c in comments if isinstance(c, Mapping)]
 
     all_records: list[V6LedgerRecord] = []
     result_parts: list[ResultPartRecord] = []

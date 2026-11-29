@@ -13,8 +13,9 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, BinaryIO, Literal
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from review_sensei.configuration import default_configuration
@@ -22,6 +23,7 @@ from review_sensei.errors import ReviewInputError, ReviewSenseiError
 from review_sensei.hosted import plan_hosted_execution
 
 from .errors import GitHubHTTPTransientError, GitHubResponseTooLargeError
+from .http import _header_value
 from .v6_coordinator_client import (
     DEFAULT_COORDINATOR_BASE_URL,
     V6CoordinatorClient,
@@ -50,6 +52,7 @@ from .v6_maintainer_commands import (
     execute_v6_maintainer_command,
     format_maintainer_state_comment,
     load_v6_maintainer_state,
+    read_maintainer_surface,
     record_reassessed_human_fingerprints,
 )
 from .v6_pagination import NoProgressGuard
@@ -81,6 +84,7 @@ from .v6_recovery_ledger import (
     redact_secrets,
     verify_app_authored_record,
 )
+from .v6_review_reads import RAW_BLOB_MEDIA, ReviewJSONReader, read_git_blob
 from .v6_transport import DualCredentialGitHubClient, DualCredentialTransport
 from .v6_workflow_event import (
     WorkflowOperation,
@@ -300,6 +304,44 @@ class UrllibGitHubTransport:
         self.api_url = api_url.rstrip("/")
         self.opener = opener
         self.timeout_seconds = float(timeout_seconds)
+        self.review_reader = ReviewJSONReader()
+
+    def request_review_input(
+        self, endpoint_id: str, method: str, path: str, **kwargs: Any
+    ) -> tuple[int, Mapping[str, str], Any]:
+        """Called after the credential matrix authorizes a workflow-token read."""
+        return self.request(method, path, review_endpoint=endpoint_id, **kwargs)
+
+    def _read_review_input(
+        self, response: BinaryIO, headers: Mapping[str, str], blob_sha: str | None
+    ) -> Any:
+        encoding = _header_value(headers, "Content-Encoding")
+        if encoding is not None and encoding.strip().lower() != "identity":
+            raise ReviewInputError(
+                "GitHub returned an unexpected content encoding for an identity request",
+                diagnostic="v6_github_response_encoding",
+            )
+        length = _header_value(headers, "Content-Length")
+        if blob_sha is not None:
+            # Raw Git blobs can contain any media type. Their Git object ID
+            # authenticates the exact representation before any text is used.
+            return read_git_blob(response, length, blob_sha)
+        media = (
+            (_header_value(headers, "Content-Type") or "")
+            .partition(";")[0]
+            .strip()
+            .lower()
+        )
+        if media != "application/json" and not (
+            media.startswith("application/")
+            and media.endswith("+json")
+            and media != RAW_BLOB_MEDIA
+        ):
+            raise ReviewInputError(
+                "GitHub returned a non-JSON media type for a JSON review input",
+                diagnostic="v6_github_response_media_type",
+            )
+        return self.review_reader.read(response, length)
 
     def request(
         self,
@@ -309,6 +351,7 @@ class UrllibGitHubTransport:
         headers: Mapping[str, str] | None = None,
         body: dict[str, Any] | None = None,
         timeout_seconds: float | None = None,
+        review_endpoint: str | None = None,
     ) -> tuple[int, Mapping[str, str], Any]:
         if not isinstance(path, str) or not path.startswith("/") or "\n" in path:
             raise ReviewInputError(
@@ -334,6 +377,23 @@ class UrllibGitHubTransport:
             headers=req_headers,
             method=method,
         )
+        # Compare (JSON or raw diff) is an optional bounded fast path. A size
+        # refusal there takes the merge-base and tree-walk path.
+        stream_input = review_endpoint is not None and review_endpoint not in (
+            "pr_compare",
+            "pr_diff",
+        )
+        accept_header = (request.get_header("Accept") or "").lower()
+        blob_sha = None
+        if stream_input:
+            request.add_header("Accept-Encoding", "identity")
+            if review_endpoint == "git_blob" and accept_header == RAW_BLOB_MEDIA:
+                blob_sha = urlsplit(path).path.rsplit("/", 1)[-1]
+                if _SHA1_40_RE.fullmatch(blob_sha) is None:
+                    raise ReviewInputError(
+                        "raw Git blob reads require a full object ID",
+                        diagnostic="v6_invalid_blob_sha",
+                    )
         effective_timeout = (
             self.timeout_seconds
             if timeout_seconds is None
@@ -347,6 +407,15 @@ class UrllibGitHubTransport:
                     if getattr(response, "headers", None) is not None
                     else {}
                 )
+                if stream_input and status == 200:
+                    return (
+                        status,
+                        resp_headers,
+                        self._read_review_input(response, resp_headers, blob_sha),
+                    )
+                if stream_input and 200 <= status < 300:
+                    # An accepted, empty or partial response supplies no review evidence.
+                    return status, resp_headers, None
                 raw = response.read(_MAX_GITHUB_BODY_BYTES + 1)
                 if len(raw) > _MAX_GITHUB_BODY_BYTES:
                     raise GitHubResponseTooLargeError(
@@ -354,7 +423,6 @@ class UrllibGitHubTransport:
                         diagnostic="v6_response_too_large",
                     )
                 text = bytes(raw).decode("utf-8", errors="strict") if raw else ""
-                accept_header = req_headers.get("Accept", "").lower()
                 content_type = str(
                     resp_headers.get("Content-Type")
                     or resp_headers.get("content-type")
@@ -853,44 +921,16 @@ class V6PilotRunner:
         endpoint_id: str,
         initial_path: str,
         config: V6PilotRunConfig,
-        max_pages: int = 10,
     ) -> list[Mapping[str, Any]]:
-        items: list[Mapping[str, Any]] = []
-        path: str | None = initial_path
-        seen: set[str] = set()
-        for _ in range(max_pages):
-            if path is None or path in seen:
-                break
-            seen.add(path)
-            resp = dual_client.execute(
-                endpoint_id,
-                method="GET",
-                path=path,
-                event=config.event,
-                visibility=config.visibility,
-                granted_scopes=config.granted_scopes,
-                credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
-                now_epoch=self.clock(),
-            )
-            if resp.status != 200 or not isinstance(resp.body, list):
-                raise ReviewInputError(
-                    f"failed to fetch {endpoint_id} for v6 runner",
-                    diagnostic="v6_maintainer_state_load_failed",
-                )
-            for entry in resp.body:
-                if isinstance(entry, Mapping):
-                    items.append(entry)
-            if resp.link_next_url is None:
-                return items
-            next_url = resp.link_next_url
-            if next_url.startswith("https://"):
-                idx = next_url.find("/repos/")
-                if idx < 0:
-                    break
-                path = next_url[idx:]
-            else:
-                path = next_url
-        return items
+        return read_maintainer_surface(
+            dual_client,
+            endpoint_id=endpoint_id,
+            path=initial_path,
+            event=config.event,
+            visibility=config.visibility,
+            granted_scopes=config.granted_scopes,
+            now_epoch=self.clock(),
+        )
 
     def _execute_maintainer_command(
         self,
@@ -923,15 +963,12 @@ class V6PilotRunner:
             initial_path=f"/repos/{config.owner}/{config.repo}/issues/{config.pull_request}/comments?per_page=100",
             config=config,
         )
-        try:
-            reviews: list[Mapping[str, Any]] = self._paginate_workflow_get(
-                dual_client,
-                endpoint_id="pr_reviews",
-                initial_path=f"/repos/{config.owner}/{config.repo}/pulls/{config.pull_request}/reviews?per_page=100",
-                config=config,
-            )
-        except ReviewInputError:
-            reviews = []
+        reviews = self._paginate_workflow_get(
+            dual_client,
+            endpoint_id="pr_reviews",
+            initial_path=f"/repos/{config.owner}/{config.repo}/pulls/{config.pull_request}/reviews?per_page=100",
+            config=config,
+        )
 
         existing_owners: list[OwnerMarkerRecord] = []
         existing_record_ids: set[str] = set()
@@ -960,14 +997,6 @@ class V6PilotRunner:
                 if isinstance(rec, OwnerMarkerRecord):
                     existing_owners.append(rec)
 
-        guard = NoProgressGuard(operation_id=config.operation_id)
-        current_gen_owner_cid = engine._persist_owner_marker_if_needed(
-            request=request,
-            guard=guard,
-            prior_hint=None,
-            existing_owners=tuple(existing_owners),
-        )
-
         cmd_result = execute_v6_maintainer_command(
             body=cmd_body,
             actor=cmd_actor,
@@ -989,7 +1018,16 @@ class V6PilotRunner:
             cmd_result.state_record is not None
             and cmd_result.state_record.record_id in existing_record_ids
         )
-        issue_reply_already_posted = any(
+        inline_command = config.event == GitHubEventKind.PULL_REQUEST_REVIEW_COMMENT
+        reply_comments = issue_comments
+        if inline_command and cmd_result.reply_body and op.root_id is not None:
+            reply_comments = self._paginate_workflow_get(
+                dual_client,
+                endpoint_id="pr_review_comments",
+                initial_path=f"/repos/{config.owner}/{config.repo}/pulls/{config.pull_request}/comments?per_page=100",
+                config=config,
+            )
+        reply_already_posted = any(
             verify_app_authored_record(
                 c,
                 expected_app_id=expected_app_id,
@@ -998,13 +1036,21 @@ class V6PilotRunner:
             )
             and isinstance(c.get("body"), str)
             and reply_marker in c["body"]
-            for c in issue_comments
+            for c in reply_comments
         )
         issue_comments_path = (
             f"/repos/{config.owner}/{config.repo}/issues/{config.pull_request}/comments"
         )
 
-        if config.event == GitHubEventKind.PULL_REQUEST_REVIEW_COMMENT:
+        guard = NoProgressGuard(operation_id=config.operation_id)
+        current_gen_owner_cid = engine._persist_owner_marker_if_needed(
+            request=request,
+            guard=guard,
+            prior_hint=None,
+            existing_owners=tuple(existing_owners),
+        )
+
+        if inline_command:
             if cmd_result.state_record is not None and not state_already_persisted:
                 dual_client.execute(
                     "write_intent_comment",
@@ -1019,47 +1065,30 @@ class V6PilotRunner:
                     },
                     now_epoch=self.clock(),
                 )
-            if cmd_result.reply_body and op.root_id is not None:
-                try:
-                    inline_comments = self._paginate_workflow_get(
-                        dual_client,
-                        endpoint_id="pr_review_comments",
-                        initial_path=f"/repos/{config.owner}/{config.repo}/pulls/{config.pull_request}/comments?per_page=100",
-                        config=config,
-                    )
-                except ReviewInputError:
-                    inline_comments = []
-                inline_reply_posted = any(
-                    verify_app_authored_record(
-                        c,
-                        expected_app_id=expected_app_id,
-                        expected_bot_login=config.expected_bot_login,
-                        expected_bot_user_id=config.expected_bot_user_id,
-                    )
-                    and isinstance(c.get("body"), str)
-                    and reply_marker in c["body"]
-                    for c in inline_comments
+            if (
+                cmd_result.reply_body
+                and op.root_id is not None
+                and not reply_already_posted
+            ):
+                dual_client.execute(
+                    "inline_reply",
+                    method="POST",
+                    path=(
+                        f"/repos/{config.owner}/{config.repo}/pulls/"
+                        f"{config.pull_request}/comments/{op.root_id}/replies"
+                    ),
+                    event=config.event,
+                    visibility=config.visibility,
+                    granted_scopes=config.granted_scopes,
+                    credential_kind=CredentialKind.APP_BROKER,
+                    body={"body": f"{cmd_result.reply_body}\n\n{reply_marker}"},
+                    now_epoch=self.clock(),
                 )
-                if not inline_reply_posted:
-                    dual_client.execute(
-                        "inline_reply",
-                        method="POST",
-                        path=(
-                            f"/repos/{config.owner}/{config.repo}/pulls/"
-                            f"{config.pull_request}/comments/{op.root_id}/replies"
-                        ),
-                        event=config.event,
-                        visibility=config.visibility,
-                        granted_scopes=config.granted_scopes,
-                        credential_kind=CredentialKind.APP_BROKER,
-                        body={"body": f"{cmd_result.reply_body}\n\n{reply_marker}"},
-                        now_epoch=self.clock(),
-                    )
         else:
             if (
                 cmd_result.state_comment_body is not None
                 and not state_already_persisted
-                and not issue_reply_already_posted
+                and not reply_already_posted
             ):
                 dual_client.execute(
                     "issue_reply",
@@ -1072,7 +1101,7 @@ class V6PilotRunner:
                     body={"body": f"{cmd_result.state_comment_body}\n\n{reply_marker}"},
                     now_epoch=self.clock(),
                 )
-            elif cmd_result.reply_body and not issue_reply_already_posted:
+            elif cmd_result.reply_body and not reply_already_posted:
                 dual_client.execute(
                     "issue_reply",
                     method="POST",

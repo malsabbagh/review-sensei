@@ -1,5 +1,12 @@
 # Architecture
 
+## v6 GitHub review inputs
+
+The Python runner reads paginated evidence with the workflow credential and
+reconstructs large diffs from immutable Git objects. The Cloudflare broker
+applies its own request and response limits to its authority checks and writes.
+See [ADR 0144](adr/0144-github-governed-recovery.md) and [data handling](data-handling.md#storage-and-logging).
+
 ## Quarantined review lineage
 
 [ADR 0115](adr/0115-quarantined-review-lineage.md) proposes an explicit isolated
