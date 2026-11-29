@@ -532,6 +532,18 @@ class CloudflarePackageTests(unittest.TestCase):
         self.assertIn("does not invent a SHA-based concurrency key", readme)
         self.assertIn("reusable workflow", readme)
 
+    def test_migrate_v6_skill_caller_matches_canonical_fixture(self):
+        skill_dir = ROOT / ".agents" / "skills" / "migrate-reviewsensei-v6"
+        self.assertTrue((skill_dir / "SKILL.md").is_file())
+        self.assertTrue((skill_dir / "scripts" / "migrate_repo_to_v6.py").is_file())
+        skill_caller = (
+            skill_dir / "resources" / "review-sensei-review-v6.yml"
+        ).read_text(encoding="utf-8")
+        canonical_caller = (
+            CLOUDFLARE / "fixtures" / "v6-new-install-caller.yml"
+        ).read_text(encoding="utf-8")
+        self.assertEqual(skill_caller, canonical_caller)
+
 
 if __name__ == "__main__":
     unittest.main()
