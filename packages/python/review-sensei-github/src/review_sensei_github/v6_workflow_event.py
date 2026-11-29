@@ -380,8 +380,6 @@ def analyze_mention(
             provider_calls=tracker.provider_calls,
         ) from exc
     text = escape_markdown_text(reply.body)
-    if reply.resolve and operation.operation == "inline_reply":
-        text += "\n\nThis thread remains open for a maintainer to resolve."
     return (
         {
             "schema": "reviewsensei:v6:mention-reply:v1",
@@ -390,6 +388,7 @@ def analyze_mention(
             "source_id": operation.source_id,
             "root_id": operation.root_id,
             "body": text,
+            "resolve": bool(reply.resolve),
             "provider_calls": tracker.provider_calls,
         },
     ), (operation.source_digest,)
