@@ -7,7 +7,7 @@ import json
 import os
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, TypeGuard
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -38,6 +38,12 @@ from .v6_fresh_analysis import (
     v6_provider_settings,
 )
 from .v6_recovery_ledger import canonical_sha256
+from .v6_reply_reassessment import (
+    DEFAULT_APP_SLUG,
+    V6ReassessmentContext,
+    load_v6_reassessment_context,
+    reassess_v6_human_reply,
+)
 
 COMMENT_EVENTS = {
     GitHubEventKind.ISSUE_COMMENT,
@@ -87,6 +93,9 @@ class WorkflowOperation:
     root_id: int | None = None
     source_digest: str | None = None
     conversation: Callable[[], PreparedConversation] | None = None
+    reassessment_context: Callable[[], V6ReassessmentContext | None] | None = field(
+        default=None, repr=False, compare=False
+    )
 
 
 def resolve_workflow_event(
@@ -316,6 +325,19 @@ def resolve_workflow_event(
             raise refuse("v6_maintainer_command_requires_migration")
     if parse_maintainer_command(body, actor=author["login"], head_sha=head) is not None:
         raise refuse("v6_maintainer_command_requires_migration")
+
+    def load_reassessment() -> V6ReassessmentContext | None:
+        return load_v6_reassessment_context(
+            http=http,
+            token=token,
+            repository=repository,
+            pull_request=pull_request,
+            head_sha=head,
+            human_reply=body,
+            app_slug=DEFAULT_APP_SLUG,
+            include_published_reviews=False,
+        )
+
     return WorkflowOperation(
         head,
         kind + "_reply",
@@ -324,6 +346,7 @@ def resolve_workflow_event(
         root,
         digest,
         lambda: prepare(defer=False),
+        reassessment_context=load_reassessment,
     )
 
 
@@ -336,6 +359,16 @@ def analyze_mention(
     provider_base_url: str | None = None,
     allow_custom_endpoint: bool = False,
     expected_plan_sha: str | None = None,
+    reassessment_context: V6ReassessmentContext | None = None,
+    http: GitHubHttp | None = None,
+    token: str | None = None,
+    repository: str | None = None,
+    pull_request: int | None = None,
+    human_reply: str | None = None,
+    app_slug: str = DEFAULT_APP_SLUG,
+    expected_app_id: int | None = None,
+    expected_bot_login: str | None = None,
+    expected_bot_user_id: int | None = None,
 ) -> tuple[tuple[dict[str, Any], ...], tuple[str, ...]]:
     """Prepare authorized live context only when the PR ledger requests a fresh result."""
     assert operation.conversation is not None and operation.source_digest is not None
@@ -368,6 +401,101 @@ def analyze_mention(
             or ResourceBudget.create().max_provider_calls
         )
     )
+
+    effective_reassessment_ctx: V6ReassessmentContext | None = None
+    if operation.operation in {"issue_reply", "inline_reply"}:
+        # Fail closed when pending needs_human state cannot be verified so
+        # transient/API lookup errors never degrade reassessment into ordinary chat.
+        try:
+            if reassessment_context is not None:
+                effective_reassessment_ctx = reassessment_context
+            elif (
+                http is not None
+                and token is not None
+                and repository
+                and type(
+                    effective_pr := (
+                        pull_request
+                        if pull_request is not None
+                        else getattr(
+                            getattr(prepared, "context", None),
+                            "pull_request_number",
+                            None,
+                        )
+                    )
+                )
+                is int
+                and effective_pr > 0
+            ):
+                effective_reassessment_ctx = load_v6_reassessment_context(
+                    http=http,
+                    token=token,
+                    repository=repository,
+                    pull_request=effective_pr,
+                    head_sha=operation.head_sha,
+                    human_reply=human_reply,
+                    app_slug=app_slug,
+                    expected_app_id=expected_app_id,
+                    expected_bot_login=expected_bot_login,
+                    expected_bot_user_id=expected_bot_user_id,
+                    include_published_reviews=False,
+                )
+            elif operation.reassessment_context is not None:
+                effective_reassessment_ctx = operation.reassessment_context()
+        except ReviewSenseiError as exc:
+            raise V6FreshAnalysisError(
+                getattr(exc, "diagnostic", None) or "v6_reassessment_context_failed",
+                provider_calls=tracker.provider_calls,
+            ) from exc
+
+    if (
+        effective_reassessment_ctx is not None
+        and effective_reassessment_ctx.pending_findings
+    ):
+        effective_reply_text = (
+            human_reply
+            if human_reply is not None
+            else effective_reassessment_ctx.human_reply
+        )
+        if (
+            not isinstance(effective_reply_text, str)
+            or not effective_reply_text.strip()
+        ):
+            raise V6FreshAnalysisError(
+                "v6_reassessment_human_reply_missing",
+                provider_calls=tracker.provider_calls,
+            )
+        try:
+            outcome = reassess_v6_human_reply(
+                provider=default_registry().create(settings),
+                context=effective_reassessment_ctx,
+                human_reply=effective_reply_text,
+                model=settings.model,
+                tracker=tracker,
+            )
+        except ReviewSenseiError as exc:
+            raise V6FreshAnalysisError(
+                getattr(exc, "diagnostic", None) or "v6_mention_analysis_failed",
+                provider_calls=tracker.provider_calls,
+            ) from exc
+        reassessment_text = escape_markdown_text(outcome.reply_body)
+        reassessment_payload: dict[str, Any] = {
+            "schema": "reviewsensei:v6:mention-reply:v1",
+            "kind": operation.operation,
+            "source": operation.source_digest,
+            "source_id": operation.source_id,
+            "root_id": operation.root_id,
+            "body": reassessment_text,
+            "resolve": False,
+            "provider_calls": outcome.provider_calls,
+            "reassessment": outcome.to_reassessment_dict(),
+        }
+        if outcome.resolved_inline_fingerprints:
+            reassessment_payload["resolved_finding_fingerprints"] = list(
+                outcome.resolved_inline_fingerprints
+            )
+        return (reassessment_payload,), (operation.source_digest,)
+
     try:
         reply = ConversationService(default_registry().create(settings)).reply(
             prepared.context,
