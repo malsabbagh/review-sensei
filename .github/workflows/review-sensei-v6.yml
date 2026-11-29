@@ -39,6 +39,11 @@ on:
         required: false
         default: pr_review_publish
         type: string
+      hosted_runner:
+        description: Single Linux runner label for hosted jobs; empty uses ubuntu-latest
+        required: false
+        default: ubuntu-latest
+        type: string
     secrets:
       OLLAMA_API_KEY:
         required: false
@@ -66,19 +71,37 @@ jobs:
       (github.event_name != 'pull_request' && github.event_name != 'pull_request_review_comment') ||
       (github.event.pull_request.draft != true && github.event.pull_request.head.repo.fork != true &&
        github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.hosted_runner || 'ubuntu-latest' }}
     permissions:
       contents: read
       pull-requests: read
       issues: read
     outputs:
+      hosted_runner: ${{ steps.hosted-runner.outputs.label }}
       runner_kind: ${{ steps.entry.outputs.runner_kind }}
       credential: ${{ steps.entry.outputs.credential }}
       plan_sha: ${{ steps.entry.outputs.plan_sha }}
       head: ${{ steps.entry.outputs.head_sha }}
       policy: ${{ steps.entry.outputs.policy }}
       enabled: ${{ steps.entry.outputs.enabled }}
+      artifacts: ${{ steps.entry.outputs.artifacts }}
     steps:
+      - name: Resolve hosted runner label
+        id: hosted-runner
+        env:
+          HOSTED_RUNNER: ${{ inputs.hosted_runner }}
+        run: |
+          set -euo pipefail
+          if [[ "${HOSTED_RUNNER:-}" =~ ^[[:space:]]*$ ]]; then
+            runner="ubuntu-latest"
+          else
+            runner="${HOSTED_RUNNER:-}"
+          fi
+          if [[ ! "$runner" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo '::error::hosted_runner must be one Linux runner label (1-128 letters, digits, dots, underscores, or hyphens); arrays and runner groups are unsupported' >&2
+            exit 1
+          fi
+          printf 'label=%s\n' "$runner" >> "$GITHUB_OUTPUT"
       - name: Check out the reusable workflow source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -124,7 +147,7 @@ jobs:
   v6:
     needs: plan
     if: needs.plan.outputs.enabled == 'true' && contains(fromJSON('["hosted","local"]'), needs.plan.outputs.runner_kind)
-    runs-on: ${{ fromJSON(needs.plan.outputs.runner_kind == 'local' && '["self-hosted","linux","x64","ollama"]' || '"ubuntu-latest"') }}
+    runs-on: ${{ fromJSON(needs.plan.outputs.runner_kind == 'local' && '["self-hosted","linux","x64","ollama"]' || format('"{0}"', needs.plan.outputs.hosted_runner || 'ubuntu-latest')) }}
     permissions:
       contents: read
       pull-requests: read
@@ -299,3 +322,12 @@ jobs:
             args+=(--operation-id "$OPERATION_ID")
           fi
           "$RUNNER_TEMP/review-sensei-v6-venv/bin/review-sensei-github" "${args[@]}"
+
+      - name: Upload diagnostics artifact
+        if: always() && !cancelled() && needs.plan.outputs.artifacts == 'diagnostics'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: review-sensei-diagnostics
+          path: ${{ runner.temp }}/v6-outcome.json
+          if-no-files-found: warn
+          retention-days: 7

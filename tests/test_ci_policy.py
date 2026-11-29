@@ -2239,12 +2239,16 @@ class ActionPinPolicyTests(InstalledAccountingChecks, unittest.TestCase):
                 for line in runs_on_lines:
                     self.assertNotIn("ENABLE_UBICLOUD_HOSTED", line)
                     self.assertNotIn("ubicloud-standard-2", line)
-                    if (
-                        workflow.name == "review-sensei-v6.yml"
-                        and line
-                        == 'runs-on: ${{ fromJSON(needs.plan.outputs.runner_kind == \'local\' && \'["self-hosted","linux","x64","ollama"]\' || \'"ubuntu-latest"\') }}'
-                    ):
-                        self.assertIn("    needs: plan", lines)
+                    if workflow.name == "review-sensei-v6.yml":
+                        self.assertTrue(
+                            line
+                            == "runs-on: ${{ inputs.hosted_runner || 'ubuntu-latest' }}"
+                            or line
+                            == 'runs-on: ${{ fromJSON(needs.plan.outputs.runner_kind == \'local\' && \'["self-hosted","linux","x64","ollama"]\' || format(\'"{0}"\', needs.plan.outputs.hosted_runner || \'ubuntu-latest\')) }}',
+                            msg=f"{workflow.name} has unrecognized runner: {line}",
+                        )
+                        if "needs.plan.outputs." in line:
+                            self.assertIn("    needs: plan", lines)
                         continue
                     if workflow.name == "review-sensei-run.yml":
                         self.assertTrue(
@@ -3115,6 +3119,135 @@ class ReusablePublishGuardTests(unittest.TestCase):
             "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6",
             dogfood_text,
         )
+
+    def test_v6_workflow_supports_hosted_runner_and_diagnostics_artifact(self):
+        import yaml
+
+        root = Path(__file__).resolve().parents[1]
+        v6_path = root / ".github" / "workflows" / "review-sensei-v6.yml"
+        text = v6_path.read_text(encoding="utf-8")
+        workflow = yaml.load(text, Loader=yaml.BaseLoader)
+        inputs = workflow["on"]["workflow_call"]["inputs"]
+        self.assertEqual(
+            inputs["hosted_runner"],
+            {
+                "description": "Single Linux runner label for hosted jobs; empty uses ubuntu-latest",
+                "required": "false",
+                "default": "ubuntu-latest",
+                "type": "string",
+            },
+        )
+        plan_job = workflow["jobs"]["plan"]
+        self.assertEqual(
+            plan_job["runs-on"], "${{ inputs.hosted_runner || 'ubuntu-latest' }}"
+        )
+        self.assertEqual(
+            plan_job["outputs"]["hosted_runner"],
+            "${{ steps.hosted-runner.outputs.label }}",
+        )
+        self.assertEqual(
+            plan_job["outputs"]["artifacts"],
+            "${{ steps.entry.outputs.artifacts }}",
+        )
+        v6_job = workflow["jobs"]["v6"]
+        self.assertEqual(
+            v6_job["runs-on"],
+            "${{ fromJSON(needs.plan.outputs.runner_kind == 'local' && "
+            '\'["self-hosted","linux","x64","ollama"]\' || '
+            "format('\"{0}\"', needs.plan.outputs.hosted_runner || 'ubuntu-latest')) }}",
+        )
+        self.assertNotIn("inputs.hosted_runner", v6_job["runs-on"])
+
+        steps = v6_job["steps"]
+        step_names = [step.get("name") for step in steps]
+        self.assertIn("Run ReviewSensei v6 review", step_names)
+        self.assertIn("Upload diagnostics artifact", step_names)
+        self.assertLess(
+            step_names.index("Run ReviewSensei v6 review"),
+            step_names.index("Upload diagnostics artifact"),
+        )
+        upload_step = steps[step_names.index("Upload diagnostics artifact")]
+        self.assertEqual(
+            upload_step["if"],
+            "always() && !cancelled() && needs.plan.outputs.artifacts == 'diagnostics'",
+        )
+        self.assertEqual(
+            upload_step["uses"],
+            "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+        )
+        self.assertIn(
+            "uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7",
+            text,
+        )
+        self.assertEqual(
+            upload_step["with"],
+            {
+                "name": "review-sensei-diagnostics",
+                "path": "${{ runner.temp }}/v6-outcome.json",
+                "if-no-files-found": "warn",
+                "retention-days": "7",
+            },
+        )
+
+    @unittest.skipIf(os.name == "nt", "hosted Linux script requires POSIX Bash")
+    def test_v6_hosted_runner_label_validation_defaults_and_rejects_invalid_shapes(
+        self,
+    ):
+        root = Path(__file__).resolve().parents[1]
+        text = (root / ".github" / "workflows" / "review-sensei-v6.yml").read_text(
+            encoding="utf-8"
+        )
+        plan_section = _job_section(text, "plan")
+        step = _step_block(plan_section, "Resolve hosted runner label")
+        script = textwrap.dedent(_run_blocks(step)[0])
+        for supplied, expected in (
+            (None, "ubuntu-latest"),
+            ("", "ubuntu-latest"),
+            ("   ", "ubuntu-latest"),
+            ("ubuntu-latest", "ubuntu-latest"),
+            ("ubicloud-standard-2", "ubicloud-standard-2"),
+            ("company_linux.x64", "company_linux.x64"),
+            ("r" * 128, "r" * 128),
+        ):
+            with self.subTest(supplied=supplied), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "outputs"
+                environment = dict(os.environ, GITHUB_OUTPUT=str(output))
+                environment.pop("HOSTED_RUNNER", None)
+                if supplied is not None:
+                    environment["HOSTED_RUNNER"] = supplied
+                result = subprocess.run(
+                    ["bash", "-c", script],
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output.read_text(), f"label={expected}\n")
+        for supplied in (
+            "ubuntu latest",
+            "-runner",
+            "r" * 129,
+            '["self-hosted","linux"]',
+            '{"group":"linux"}',
+            "ubuntu-latest\nother=runner",
+            "$(touch unsafe)",
+            "${{ vars.RUNNER }}",
+        ):
+            with self.subTest(supplied=supplied), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "outputs"
+                result = subprocess.run(
+                    ["bash", "-c", script],
+                    env=dict(
+                        os.environ, GITHUB_OUTPUT=str(output), HOSTED_RUNNER=supplied
+                    ),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(
+                    "hosted_runner must be one Linux runner label", result.stderr
+                )
+                self.assertFalse(output.exists())
 
 
 class PythonWorkflowConcurrencyParityTests(unittest.TestCase):
