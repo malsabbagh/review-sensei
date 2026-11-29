@@ -694,22 +694,12 @@ class V6PilotRunner:
                 credential_kind=CredentialKind.APP_BROKER,
                 now_epoch=self.clock(),
             )
-            run_resp = client.execute(
-                "broker_active_writer_fence",
-                method="GET",
-                path=f"/repos/{config.owner}/{config.repo}/actions/runs/{proof.run_id}",
-                event=config.event,
-                visibility=config.visibility,
-                granted_scopes=config.granted_scopes,
-                credential_kind=CredentialKind.APP_BROKER,
-                now_epoch=self.clock(),
-            )
             slot_status = self.coordinator.status(
                 pull_request=config.pull_request,
                 slot_key=grant.slot_key,
+                verify_active_run=True,
             )
             pr_body = pr_resp.body if isinstance(pr_resp.body, Mapping) else {}
-            run_body = run_resp.body if isinstance(run_resp.body, Mapping) else {}
             raw_head = pr_body.get("head")
             head_info: Mapping[str, Any] = (
                 raw_head if isinstance(raw_head, Mapping) else {}
@@ -726,6 +716,9 @@ class V6PilotRunner:
                 slot_status.state != "ACTIVE"
                 or slot_status.reservation_id != grant.reservation_id
                 or slot_status.generation != grant.generation
+                or slot_status.owner_run_id != str(proof.run_id)
+                or slot_status.owner_run_attempt != proof.run_attempt
+                or slot_status.active_run_status != "in_progress"
             ):
                 raise StaleWriterOwnershipError(
                     f"coordinator slot {grant.slot_key} no longer ACTIVE for this reservation",
@@ -737,9 +730,9 @@ class V6PilotRunner:
                 "pr_head_sha": head_info.get("sha"),
                 "pr_state": pr_body.get("state"),
                 "active_writer_epoch": slot_status.lease_epoch,
-                "active_run_id": run_body.get("id"),
-                "active_run_attempt": run_body.get("run_attempt"),
-                "run_status": run_body.get("status"),
+                "active_run_id": int(slot_status.owner_run_id),
+                "active_run_attempt": slot_status.owner_run_attempt,
+                "run_status": slot_status.active_run_status,
                 "verified_by_broker": True,
             }
 

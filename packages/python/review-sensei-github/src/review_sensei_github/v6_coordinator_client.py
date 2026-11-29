@@ -312,6 +312,7 @@ class V6SlotStatus:
     token_cleared: bool = False
     last_reason_code: str | None = None
     updated_at_ms: int | None = None
+    active_run_status: str | None = None
 
 
 class _RefuseRedirects(HTTPRedirectHandler):
@@ -963,6 +964,7 @@ class V6CoordinatorClient:
         slot_key: str | None = None,
         control_budget: Mapping[str, Any] | None = None,
         analysis_head_sha: str | None = None,
+        verify_active_run: bool = False,
     ) -> V6SlotStatus:
         """Query current slot state via ``POST /github/v6/lease/status``."""
 
@@ -976,13 +978,22 @@ class V6CoordinatorClient:
 
         if analysis_head_sha is not None:
             payload["analysis_head_sha"] = analysis_head_sha
+        if verify_active_run:
+            payload["verify_active_run"] = True
         data = self._post("/github/v6/lease/status", payload)
         if (
             analysis_head_sha is not None
             and data.get("analysis_head_sha") != analysis_head_sha
         ):
             raise V6CoordinatorError("missing exact-head analysis admission")
+        if verify_active_run and data.get("active_run_status") != "in_progress":
+            raise V6CoordinatorError(
+                "missing broker confirmation of the current active run"
+            )
         return V6SlotStatus(
+            active_run_status=data.get("active_run_status")
+            if verify_active_run
+            else None,
             slot_key=validate_v6_slot_key(
                 _require_str(data.get("slot_key"), name="slot_key")
             ),

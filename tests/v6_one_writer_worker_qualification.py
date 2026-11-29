@@ -770,6 +770,7 @@ class _SimulatedGitHubState:
     oidc_key: rsa.RSAPrivateKey
     app_key: rsa.RSAPrivateKey
     workflow_sha: str
+    private: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
     requests_log: list[tuple[str, str]] = field(default_factory=list)
     active_tokens: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -779,6 +780,7 @@ class _SimulatedGitHubState:
     runner_mint_count: int = 0
     prs: dict[int, dict[str, Any]] = field(default_factory=dict)
     run_attempts: dict[tuple[str, int], dict[str, Any]] = field(default_factory=dict)
+    private_current_run_readers: list[str] = field(default_factory=list)
     next_comment_id: int = 1000
     next_review_id: int = 5000
     crash_hook: _CrashHook | None = None
@@ -1153,10 +1155,32 @@ def _make_github_handler(
                 )
                 return
 
-            ok, status, _ = self._authenticate_rest(write=False)
+            ok, status, reader = self._authenticate_rest(write=False)
             if not ok:
                 self._send_json(status, {"message": "Bad credentials"})
                 return
+
+            if state.private and path.startswith(f"/repos/{REPO_FULL}/actions/runs/"):
+                with state.lock:
+                    if reader == "workflow":
+                        actions_read = True
+                    else:
+                        permissions = state.active_tokens[self._bearer_token()][
+                            "permissions"
+                        ]
+                        actions_read = permissions.get("actions") in {"read", "write"}
+                        reader = (
+                            "writer"
+                            if "write" in permissions.values()
+                            else "read-only app"
+                        )
+                    if "/attempts/" not in path:
+                        state.private_current_run_readers.append(reader)
+                if not actions_read:
+                    self._send_json(
+                        403, {"message": "Resource not accessible by integration"}
+                    )
+                    return
 
             if path == f"/repos/{REPO_FULL}":
                 self._send_json(
@@ -1166,7 +1190,7 @@ def _make_github_handler(
                         "name": REPO,
                         "full_name": REPO_FULL,
                         "fork": False,
-                        "private": False,
+                        "private": state.private,
                         "owner": {"id": 1, "login": OWNER, "type": "User"},
                     },
                 )
@@ -1966,7 +1990,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         )
         argv = [
             str(self.cli_bin),
-            "v6-pilot-run",
+            "v6-run",
             "--repository",
             REPO_FULL,
             "--repository-id",
@@ -2617,6 +2641,103 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             out_43_r3,
             sum_43_r3,
         )
+
+    def test_private_writer_requires_current_run_evidence_at_the_write_boundary(
+        self,
+    ) -> None:
+        self.gh_state.private = True
+        provider, port = self._start_mock_provider()
+        policy = self._write_trusted_policy("private-policy", port)
+        for pr, run, current in [
+            (81, 9801, "active"),
+            (82, 9802, "stale"),
+            (83, 9803, "missing"),
+        ]:
+            with self.subTest(current=current):
+                self.gh_state.ensure_pr(pr)
+                self.gh_state.set_run_attempt(
+                    str(run), 1, status="in_progress", conclusion=None
+                )
+                if current == "stale":
+                    self.gh_state.set_run_attempt(
+                        str(run), 2, status="in_progress", conclusion=None
+                    )
+                elif current == "missing":
+                    # The attempt-specific endpoint identifies its attempt by URL.
+                    # The current-run endpoint must independently name its attempt.
+                    self.gh_state.run_attempts[(str(run), 1)].pop("run_attempt")
+                self.gh_state.private_current_run_readers.clear()
+                before_calls = provider.calls
+                outcome = self.tmp_path / f"private-{pr}.json"
+                event_path = self.tmp_path / f"event-{pr}.json"
+                repo = {
+                    "full_name": REPO_FULL,
+                    "id": REPO_ID,
+                    "fork": False,
+                    "private": True,
+                }
+                event_path.write_text(
+                    json.dumps(
+                        {
+                            "action": "opened",
+                            "repository": repo,
+                            "pull_request": {
+                                "number": pr,
+                                "head": {"sha": HEAD_SHA, "repo": repo},
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                args = self._runner_argv(
+                    pr_number=pr,
+                    run_id=run,
+                    operation_id=None,
+                    outcome_path=outcome,
+                    step_summary_path=self.tmp_path / f"private-{pr}.md",
+                    analyze_fresh_pr=True,
+                    policy_root=policy,
+                )
+                result = subprocess.run(
+                    [*args, "--workflow-event-path", str(event_path)],
+                    cwd=self.tmp_path,
+                    env=self._runner_env(
+                        run_id=run,
+                        run_attempt=1,
+                        extra_env={
+                            "GITHUB_EVENT_NAME": "pull_request",
+                            "GITHUB_REPOSITORY": REPO_FULL,
+                            "GITHUB_REPOSITORY_ID": str(REPO_ID),
+                            "GITHUB_REF": f"refs/pull/{pr}/merge",
+                            "OPENAI_API_KEY": PROVIDER_API_KEY,
+                            "REVIEWSENSEI_PROVIDER": "openai-compatible",
+                            "REVIEWSENSEI_MODEL": "gpt-4o-mini",
+                        },
+                    ),
+                    capture_output=True,
+                    text=True,
+                    timeout=45,
+                )
+                report = json.loads(outcome.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    set(self.gh_state.private_current_run_readers), {"read-only app"}
+                )
+                reviews = self.gh_state.prs[pr]["reviews"]
+                if current == "active":
+                    self.assertEqual(result.returncode, 0, report)
+                    self.assertEqual(report["status"], "completed")
+                    self.assertTrue(report["lease_released"])
+                    self.assertEqual(len(reviews), 1)
+                    self.assertGreater(provider.calls, before_calls)
+                else:
+                    self.assertNotEqual(result.returncode, 0, report)
+                    self.assertFalse(report["lease_released"])
+                    self.assertEqual(reviews, [])
+                    self.assertEqual(provider.calls, before_calls)
+                    self.assertEqual(report["model_calls_started"], 0)
+                    self.assertIn(
+                        "v6_lease_unauthorized_tuple", str(report["diagnostic"])
+                    )
 
     def test_workflow_fresh_pr_analysis_and_cold_rerun_recovery(self) -> None:
         """Test 1: archive-installed CLI runs fresh PR analysis without --operation-id, crashes before receipt, and cold rerun recovers with 0 extra provider calls."""
