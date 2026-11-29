@@ -61,6 +61,8 @@ export interface SetupFile {
   content: string;
 }
 
+type SetupChannel = "v5" | "v6";
+
 export const SETUP_WORKFLOW_PATH = ".github/workflows/review-sensei-review.yml";
 export const SETUP_UNINSTALL_WORKFLOW_PATH =
   ".github/workflows/review-sensei-uninstall.yml";
@@ -1387,21 +1389,21 @@ export function previousMinimalV5Config(): string {
 }
 
 /**
- * Current setup-v5 configuration with every packaged default.
+ * Starter configuration for a new installation on the selected channel.
  *
- * Values match the packaged defaults for the local-ollama backend. The byte
- * equivalence with the Python builder is pinned by
- * test_current_config_matches_ts_builder_bytes.
+ * Values match the packaged defaults for the local-ollama backend. The v5
+ * output matches the Python setup builder byte for byte.
  */
-export function currentConfigFile(): string {
+export function currentConfigFile(channel: SetupChannel = "v5"): string {
   return (
     `# ReviewSensei setup version: ${SETUP_VERSION}\n` +
     "# Configuration version. Leave this at 1.\n" +
     "schema: 1\n" +
     "\n" +
-    "# ReviewSensei caller HTTP attempts per authenticated Actions run.\n" +
-    "api_request_limit: 512\n" +
-    "\n" +
+    (channel === "v5"
+      ? "# ReviewSensei caller HTTP attempts per authenticated Actions run.\n" +
+        "api_request_limit: 512\n\n"
+      : "") +
     "# Backend and model used for review.\n" +
     "inference:\n" +
     "  # local-ollama, cloud-ollama, openrouter, or openai-compatible\n" +
@@ -1423,9 +1425,11 @@ export function currentConfigFile(): string {
     "  learning: disabled\n" +
     "  # none or diagnostics\n" +
     "  artifacts: none\n" +
-    "  # enabled uses the shared operation entry. disabled keeps the previous paths.\n" +
-    "  # The measured P1 profile does not fit 60 ordinary dispatches (#267).\n" +
-    "  operation_entry: enabled\n" +
+    (channel === "v5"
+      ? "  # enabled uses the shared operation entry. disabled keeps the previous paths.\n" +
+        "  # The measured P1 profile does not fit 60 ordinary dispatches (#267).\n" +
+        "  operation_entry: enabled\n"
+      : "") +
     "\n" +
     "# Optional limits and endpoint overrides.\n" +
     "advanced:\n" +
@@ -1445,9 +1449,6 @@ export function currentConfigFile(): string {
     "  egress:\n" +
     "    # Permit non-loopback provider traffic\n" +
     "    allow_data_egress: false\n" +
-    "  large_changes:\n" +
-    "    # Split a large diff into bounded review slices\n" +
-    "    orchestrate: false\n" +
     "  resources:\n" +
     "    # Provider request timeout in seconds\n" +
     "    timeout_seconds: 900\n" +
@@ -1675,6 +1676,7 @@ function legacySetupValues(content: string): {
 
 export function importLegacySetupConfiguration(
   content: string,
+  channel: SetupChannel = "v5",
 ): LegacySetupImport {
   const parsed = legacySetupValues(content);
   let values = parsed.values;
@@ -1861,8 +1863,8 @@ export function importLegacySetupConfiguration(
           learningPrs ? "pull-requests" : proposals ? "proposals" : "disabled"
         }`,
         `  artifacts: ${artifactsFlag ? "diagnostics" : "none"}`,
-        "  operation_entry: enabled",
       );
+      if (channel === "v5") body.push("  operation_entry: enabled");
     }
     if (endpoint !== null) {
       body.push(
@@ -1960,22 +1962,23 @@ export function preparedRecoveryWorkflowTemplate(publicWorkflowTag: string): str
   return currentPreRecoveryV5WorkflowTemplate(publicWorkflowTag);
 }
 
+function currentSetupFiles(
+  caller: string,
+  channel: SetupChannel,
+): readonly [SetupFile, ...SetupFile[]] {
+  return [
+    { path: SETUP_WORKFLOW_PATH, content: caller },
+    { path: SETUP_UNINSTALL_WORKFLOW_PATH, content: currentUninstallWorkflow() },
+    { path: CONFIG_PATH, content: currentConfigFile(channel) },
+  ];
+}
+
 /** Released-compatible setup-v5 output, pending runner-first recovery activation. */
 export function buildTaggedV4SetupFiles(
   publicWorkflowTag: string,
 ): readonly SetupFile[] {
   const tag = validatePublicWorkflowTag(publicWorkflowTag);
-  return [
-    {
-      path: SETUP_WORKFLOW_PATH,
-      content: currentPreRecoveryV5WorkflowTemplate(tag),
-    },
-    {
-      path: SETUP_UNINSTALL_WORKFLOW_PATH,
-      content: currentUninstallWorkflow(),
-    },
-    { path: CONFIG_PATH, content: currentConfigFile() },
-  ];
+  return currentSetupFiles(currentPreRecoveryV5WorkflowTemplate(tag), "v5");
 }
 
 /** Released setup-v4 output retained for exact managed migration recognition. */
@@ -2031,10 +2034,7 @@ export function buildV6NewInstallSetupFiles(
   const caller = "# ReviewSensei v6 installation ID: " + installationId +
     "\n# ReviewSensei v6 repository ID: " + repositoryId +
     "\n# ReviewSensei v6 enrollment receipt: " + receipt + "\n" + v6NewInstallCaller;
-  return [
-    { path: SETUP_WORKFLOW_PATH, content: caller },
-    ...buildSetupFiles().filter(file => file.path !== SETUP_WORKFLOW_PATH),
-  ];
+  return currentSetupFiles(caller, "v6");
 }
 
 export function buildV6SetupFiles(
@@ -2045,10 +2045,7 @@ export function buildV6SetupFiles(
     "review-sensei-v6.yml@v6",
     `review-sensei-v6.yml@${tag}`,
   );
-  return [
-    { path: SETUP_WORKFLOW_PATH, content: caller },
-    ...buildSetupFiles().filter((file) => file.path !== SETUP_WORKFLOW_PATH),
-  ];
+  return currentSetupFiles(caller, "v6");
 }
 
 export function buildHistoricalV3SetupFiles(
@@ -2092,8 +2089,7 @@ export function setupPullRequestBody(
     importedSettings.length > 0
       ? "The generated file states the setup-time backend choice plus the " +
         "settings imported from your retired configuration"
-      : "The generated file lists every packaged default so you can change " +
-        "any setting";
+      : "The generated file lists the initial review settings";
   let body =
     "This pull request adds or updates the ReviewSensei review workflow " +
     "(setup version 5): a thin caller that follows the operator-managed " +

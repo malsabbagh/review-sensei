@@ -435,9 +435,25 @@ class _SimulatedCoordinatorStore:
         self.calls.append((route, payload))
 
         if route == "/github/v6/lease/status":
+            active_run = {}
+            if payload.get("verify_active_run") is True:
+                if (
+                    self.pr is None
+                    or self.state != "ACTIVE"
+                    or self.owner_run_id != str(self.pr.run_id)
+                    or self.owner_run_attempt != self.pr.run_attempt
+                    or self.pr.run_status != "in_progress"
+                ):
+                    return self._err(
+                        403,
+                        "v6_lease_unauthorized_tuple",
+                        "v6_lease_unauthorized_tuple",
+                    )
+                active_run = {"active_run_status": self.pr.run_status}
             return self._json(
                 200,
                 {
+                    **active_run,
                     "slot_key": self.slot_key,
                     "state": self.state,
                     "generation": self.generation,
@@ -985,6 +1001,21 @@ class _SimulatedPRSurface:
 
 class V6OneWriterRunnerTests(unittest.TestCase):
     """Comprehensive Phase 4 tests for v6 runner, workflow, and PR-only recovery."""
+
+    def test_status_requires_explicit_active_run_confirmation_when_requested(
+        self,
+    ) -> None:
+        # An older or incomplete status response cannot authorize a write.
+        store = _SimulatedCoordinatorStore(clock=lambda: 100)
+        client = V6CoordinatorClient(
+            base_url="https://coordinator.invalid",
+            oidc_token_provider=lambda: "oidc-test",
+            opener=lambda *_args, **_kwargs: store._json(200, {"state": "ACTIVE"}),
+        )
+        with self.assertRaisesRegex(V6CoordinatorError, "missing broker confirmation"):
+            client.status(
+                pull_request=PR_NUMBER, slot_key=store.slot_key, verify_active_run=True
+            )
 
     def test_marker_escaping_64kib_cap_and_secret_bans(self) -> None:
         slot_key = build_v6_slot_key(

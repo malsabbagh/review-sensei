@@ -190,6 +190,7 @@ export interface V6ProviderAdapter {
     runId: string,
     attempt: string,
     token: string,
+    lookup?: "attempt" | "current",
   ): Promise<WorkflowRunAttemptInfo | null>;
   issueComment(
     repository: string,
@@ -1343,8 +1344,9 @@ export class GitHubV6ProviderAdapter implements V6ProviderAdapter {
     runId: string,
     attempt: string,
     token: string,
+    lookup?: "attempt" | "current",
   ): Promise<WorkflowRunAttemptInfo | null> {
-    return this.github.workflowRunAttempt(repository, runId, attempt, token);
+    return this.github.workflowRunAttempt(repository, runId, attempt, token, lookup);
   }
 
   async issueComment(
@@ -4662,12 +4664,16 @@ export class V6PrCoordinatorEngine {
       "pull_request",
       "slot_key",
       "analysis_head_sha",
+      "verify_active_run",
       "control_budget",
     ]);
     if (
       Object.keys(body).some((key) => !allowedKeys.has(key)) ||
       !isPositiveSafeInt(body.pull_request) ||
       (body.slot_key !== undefined && typeof body.slot_key !== "string") ||
+      (body.verify_active_run !== undefined &&
+        (body.verify_active_run !== true || typeof body.slot_key !== "string" ||
+          body.analysis_head_sha !== undefined)) ||
       (body.analysis_head_sha !== undefined &&
         (typeof body.analysis_head_sha !== "string" || !SHA1_HEX40_PATTERN.test(body.analysis_head_sha)))
     ) {
@@ -4693,6 +4699,31 @@ export class V6PrCoordinatorEngine {
     }
 
     try {
+      if (body.verify_active_run === true) {
+        if (edge.rollbackRepos.has(edge.claims.repository.toLowerCase())) {
+          return diagnosticResponse(403, "v6_lease_rollback_blocked", { rayId });
+        }
+        // A historical attempt can still exist after a rerun. Read the current run
+        // with the coordinator's internal Actions-read credential, then check the slot.
+        const { repository, run_id, run_attempt, job_workflow_sha } = edge.claims;
+        const run = await this.provider.workflowRunAttempt(
+          repository, run_id, run_attempt, edge.readToken, "current",
+        );
+        if (
+          run === null || run.run_id !== run_id || run.run_attempt !== Number(run_attempt) ||
+          run.status !== "in_progress" || run.conclusion !== null
+        ) {
+          return diagnosticResponse(403, "v6_lease_unauthorized_tuple", { rayId });
+        }
+        const owner = await this.readSlot(derivedSlotKey);
+        if (
+          owner === null || owner.state !== "ACTIVE" || owner.owner_run_id !== run_id ||
+          owner.owner_run_attempt !== run.run_attempt || owner.owner_workflow_sha !== job_workflow_sha
+        ) {
+          return diagnosticResponse(403, "v6_lease_unauthorized_tuple", { rayId });
+        }
+        return { status: 200, body: { ...slotStatusView(owner), active_run_status: run.status } };
+      }
       const slot = await this.readSlot(derivedSlotKey);
       const view = slot === null ? absentSlotView(derivedSlotKey) : slotStatusView(slot);
       if (typeof body.analysis_head_sha === "string") {

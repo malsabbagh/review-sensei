@@ -209,7 +209,7 @@ class CloudflarePackageTests(unittest.TestCase):
             '"# Configuration version. Leave this at 1.\\n"',
             '"schema: 1\\n"',
             '"# ReviewSensei caller HTTP attempts per authenticated Actions run.\\n"',
-            '"api_request_limit: 512\\n"',
+            '"api_request_limit: 512\\n\\n"',
             '"# Backend and model used for review.\\n"',
             '"inference:\\n"',
             '"  # local-ollama, cloud-ollama, openrouter, or openai-compatible\\n"',
@@ -244,8 +244,6 @@ class CloudflarePackageTests(unittest.TestCase):
             '"      max_depth: 1\\n"',
             '"    # Permit non-loopback provider traffic\\n"',
             '"    allow_data_egress: false\\n"',
-            '"    # Split a large diff into bounded review slices\\n"',
-            '"    orchestrate: false\\n"',
             '"    # Provider request timeout in seconds\\n"',
             '"    timeout_seconds: 900\\n"',
             '"    # Maximum provider calls for one review\\n"',
@@ -306,9 +304,6 @@ class CloudflarePackageTests(unittest.TestCase):
             "  egress:\n"
             "    # Permit non-loopback provider traffic\n"
             "    allow_data_egress: false\n"
-            "  large_changes:\n"
-            "    # Split a large diff into bounded review slices\n"
-            "    orchestrate: false\n"
             "  resources:\n"
             "    # Provider request timeout in seconds\n"
             "    timeout_seconds: 900\n"
@@ -333,6 +328,8 @@ class CloudflarePackageTests(unittest.TestCase):
         self.assertEqual(configuration.github.artifacts, "none")
         self.assertFalse(configuration.advanced.endpoint.allow_custom_endpoint)
         self.assertFalse(configuration.advanced.context.symbol_context.enabled)
+        self.assertFalse(configuration.advanced.large_changes.orchestrate)
+        self.assertNotIn("large_changes:", content)
         self.assertEqual(configuration.advanced.resources.timeout_seconds, 900)
         self.assertEqual(configuration.advanced.resources.max_provider_calls, 8)
         self.assertIn("# Configuration version. Leave this at 1.", content)
