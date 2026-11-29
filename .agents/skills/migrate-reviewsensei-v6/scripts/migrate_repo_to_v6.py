@@ -19,12 +19,19 @@ UNINSTALL_PATH = ".github/workflows/review-sensei-uninstall.yml"
 V6_REUSABLE_REF = "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6"
 SELF_REPOSITORY = "malsabbagh/review-sensei"
 DEFAULT_BRANCH = "chore/migrate-reviewsensei-v6"
+MAX_WORKFLOW_BYTES = 262_144
 RESOURCE_CALLER = (
     Path(__file__).resolve().parent.parent / "resources" / "review-sensei-review-v6.yml"
 )
 
-_USES_RE = re.compile(r"^\s*uses:\s*([^\s#]+)")
+_USES_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)")
+_HOSTED_RUNNER_RE = re.compile(r"^\s*hosted_runner\s*:")
+_INLINE_COMMENT_RE = re.compile(r"\s+#.*$")
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+class ApiLookupError(RuntimeError):
+    """Raised when a GitHub API lookup fails for reasons other than HTTP 404."""
 
 
 @dataclass(frozen=True)
@@ -62,6 +69,11 @@ def _run(
     )
 
 
+def _is_not_found_error(proc: subprocess.CompletedProcess[str]) -> bool:
+    combined = f"{proc.stderr}\n{proc.stdout}"
+    return "404" in combined and "Not Found" in combined
+
+
 def _gh_api_content(slug: str, rel_path: str, ref: str) -> str | None:
     proc = _run(
         [
@@ -73,9 +85,23 @@ def _gh_api_content(slug: str, rel_path: str, ref: str) -> str | None:
         ],
         check=False,
     )
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return None
-    return base64.b64decode(proc.stdout.strip()).decode("utf-8", errors="replace")
+    if proc.returncode != 0:
+        if _is_not_found_error(proc):
+            return None
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise ApiLookupError(f"failed to inspect {rel_path}: {detail}")
+    raw_b64 = proc.stdout.strip()
+    if not raw_b64:
+        return ""
+    try:
+        raw_bytes = base64.b64decode(raw_b64, validate=False)
+        if len(raw_bytes) > MAX_WORKFLOW_BYTES:
+            raise ApiLookupError(
+                f"{rel_path} exceeds {MAX_WORKFLOW_BYTES} bytes ({len(raw_bytes)})"
+            )
+        return raw_bytes.decode("utf-8", errors="strict")
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ApiLookupError(f"failed to decode {rel_path}: {exc}") from exc
 
 
 def _gh_branch_exists(slug: str, branch: str) -> bool:
@@ -83,7 +109,12 @@ def _gh_branch_exists(slug: str, branch: str) -> bool:
         ["gh", "api", f"repos/{slug}/git/ref/heads/{branch}"],
         check=False,
     )
-    return proc.returncode == 0
+    if proc.returncode == 0:
+        return True
+    if _is_not_found_error(proc):
+        return False
+    detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+    raise ApiLookupError(f"failed to check branch {branch}: {detail}")
 
 
 def _open_pr_url(slug: str, branch: str) -> str | None:
@@ -105,6 +136,8 @@ def _open_pr_url(slug: str, branch: str) -> str | None:
         ],
         check=False,
     )
+    if proc.returncode != 0:
+        return None
     url = proc.stdout.strip()
     return url or None
 
@@ -156,11 +189,31 @@ def _resolve_explicit_repo(slug: str) -> RepoTarget:
     return RepoTarget(slug=data["nameWithOwner"], default_branch=branch)
 
 
+def _active_yaml_lines(workflow_text: str) -> list[str]:
+    active: list[str] = []
+    for raw_line in workflow_text.splitlines():
+        if raw_line.lstrip().startswith("#"):
+            continue
+        active.append(_INLINE_COMMENT_RE.sub("", raw_line))
+    return active
+
+
+def _extract_review_sensei_uses(workflow_text: str) -> list[str]:
+    return [
+        match.group(1)
+        for line in _active_yaml_lines(workflow_text)
+        if (match := _USES_RE.match(line)) is not None
+        and "review-sensei" in match.group(1)
+    ]
+
+
 def _detect_custom_overrides(workflow_text: str) -> list[str]:
+    active_lines = _active_yaml_lines(workflow_text)
+    active_text = "\n".join(active_lines)
     overrides: list[str] = []
-    if "ENABLE_UBICLOUD_HOSTED" in workflow_text or "ubicloud" in workflow_text.lower():
+    if "ENABLE_UBICLOUD_HOSTED" in active_text or "ubicloud" in active_text.lower():
         overrides.append("ENABLE_UBICLOUD_HOSTED / ubicloud runner selection")
-    if "hosted_runner:" in workflow_text:
+    if any(_HOSTED_RUNNER_RE.match(line) for line in active_lines):
         overrides.append("hosted_runner input")
     return overrides
 
@@ -168,31 +221,38 @@ def _detect_custom_overrides(workflow_text: str) -> list[str]:
 def inspect_repo(target: RepoTarget, *, branch: str) -> RepoInspection:
     """Inspect a repository's current ReviewSensei setup on its default branch."""
 
-    workflow = _gh_api_content(target.slug, WORKFLOW_PATH, target.default_branch)
-    has_config = (
-        _gh_api_content(target.slug, CONFIG_PATH, target.default_branch) is not None
-    )
-    has_uninstall = (
-        _gh_api_content(target.slug, UNINSTALL_PATH, target.default_branch) is not None
-    )
-
-    if workflow is None:
+    try:
+        workflow = _gh_api_content(target.slug, WORKFLOW_PATH, target.default_branch)
+        if workflow is None:
+            return RepoInspection(
+                repo=target.slug,
+                default_branch=target.default_branch,
+                status="no_workflow",
+                current_uses=[],
+                has_config=False,
+                has_uninstall=False,
+                custom_overrides=[],
+            )
+        has_config = (
+            _gh_api_content(target.slug, CONFIG_PATH, target.default_branch) is not None
+        )
+        has_uninstall = (
+            _gh_api_content(target.slug, UNINSTALL_PATH, target.default_branch)
+            is not None
+        )
+    except ApiLookupError as exc:
         return RepoInspection(
             repo=target.slug,
             default_branch=target.default_branch,
-            status="no_workflow",
+            status="inspect_error",
             current_uses=[],
-            has_config=has_config,
-            has_uninstall=has_uninstall,
+            has_config=False,
+            has_uninstall=False,
             custom_overrides=[],
+            note=str(exc),
         )
 
-    uses_lines = [
-        match.group(1)
-        for line in workflow.splitlines()
-        if (match := _USES_RE.match(line)) is not None
-        and "review-sensei" in match.group(1)
-    ]
+    uses_lines = _extract_review_sensei_uses(workflow)
     overrides = _detect_custom_overrides(workflow)
 
     if V6_REUSABLE_REF in uses_lines:
@@ -260,12 +320,51 @@ def _clone_repo(slug: str, default_branch: str, dest: Path) -> None:
     raise RuntimeError(f"failed to clone {slug} over SSH or HTTPS")
 
 
+def _ensure_git_identity(repo_dir: Path) -> None:
+    name_proc = _run(["git", "config", "user.name"], cwd=repo_dir, check=False)
+    if name_proc.returncode != 0 or not name_proc.stdout.strip():
+        _run(["git", "config", "user.name", "ReviewSensei Migration"], cwd=repo_dir)
+    email_proc = _run(["git", "config", "user.email"], cwd=repo_dir, check=False)
+    if email_proc.returncode != 0 or not email_proc.stdout.strip():
+        _run(
+            [
+                "git",
+                "config",
+                "user.email",
+                "reviewsensei-migration@users.noreply.github.com",
+            ],
+            cwd=repo_dir,
+        )
+
+
+def _extract_pr_url(stdout: str, slug: str, branch: str) -> str | None:
+    for line in reversed(stdout.splitlines()):
+        candidate = line.strip()
+        if candidate.startswith("https://") or candidate.startswith("http://"):
+            return candidate
+    return _open_pr_url(slug, branch)
+
+
 def apply_migration(
     info: RepoInspection, *, branch: str, caller_text: str
 ) -> RepoInspection:
     """Create a branch with the canonical v6 workflow and open a pull request."""
 
-    if _gh_branch_exists(info.repo, branch):
+    try:
+        branch_exists = _gh_branch_exists(info.repo, branch)
+    except ApiLookupError as exc:
+        return RepoInspection(
+            repo=info.repo,
+            default_branch=info.default_branch,
+            status="apply_error",
+            current_uses=info.current_uses,
+            has_config=info.has_config,
+            has_uninstall=info.has_uninstall,
+            custom_overrides=info.custom_overrides,
+            note=str(exc),
+        )
+
+    if branch_exists:
         return RepoInspection(
             repo=info.repo,
             default_branch=info.default_branch,
@@ -283,9 +382,9 @@ def apply_migration(
         _run(["git", "checkout", "-b", branch], cwd=repo_dir)
         wf_file = repo_dir / WORKFLOW_PATH
         wf_file.parent.mkdir(parents=True, exist_ok=True)
-        wf_file.write_text(caller_text, encoding="utf-8")
-        diff_proc = _run(["git", "status", "--porcelain"], cwd=repo_dir)
-        if not diff_proc.stdout.strip():
+        existing_bytes = wf_file.read_bytes() if wf_file.is_file() else None
+        target_bytes = caller_text.encode("utf-8")
+        if existing_bytes == target_bytes:
             return RepoInspection(
                 repo=info.repo,
                 default_branch=info.default_branch,
@@ -295,12 +394,30 @@ def apply_migration(
                 has_uninstall=info.has_uninstall,
                 custom_overrides=info.custom_overrides,
             )
+        wf_file.write_bytes(target_bytes)
+        _ensure_git_identity(repo_dir)
         _run(["git", "add", WORKFLOW_PATH], cwd=repo_dir)
         _run(
             ["git", "commit", "-m", "ci: migrate ReviewSensei workflow to v6"],
             cwd=repo_dir,
         )
-        _run(["git", "push", "-u", "origin", branch], cwd=repo_dir)
+        push_proc = _run(
+            ["git", "push", "-u", "origin", branch],
+            cwd=repo_dir,
+            check=False,
+        )
+        if push_proc.returncode != 0:
+            detail = push_proc.stderr.strip() or push_proc.stdout.strip()
+            return RepoInspection(
+                repo=info.repo,
+                default_branch=info.default_branch,
+                status="branch_exists_without_pr",
+                current_uses=info.current_uses,
+                has_config=info.has_config,
+                has_uninstall=info.has_uninstall,
+                custom_overrides=info.custom_overrides,
+                note=detail or f"failed to push branch {branch!r}",
+            )
         pr_proc = _run(
             [
                 "gh",
@@ -318,12 +435,25 @@ def apply_migration(
                 _pr_body(info),
             ],
             cwd=repo_dir,
+            check=False,
         )
-        pr_url = pr_proc.stdout.strip().splitlines()[-1].strip()
+        if pr_proc.returncode != 0:
+            detail = pr_proc.stderr.strip() or pr_proc.stdout.strip()
+            return RepoInspection(
+                repo=info.repo,
+                default_branch=info.default_branch,
+                status="pr_create_failed",
+                current_uses=info.current_uses,
+                has_config=info.has_config,
+                has_uninstall=info.has_uninstall,
+                custom_overrides=info.custom_overrides,
+                note=detail or f"pushed branch {branch!r} but gh pr create failed",
+            )
+        pr_url = _extract_pr_url(pr_proc.stdout, info.repo, branch)
         return RepoInspection(
             repo=info.repo,
             default_branch=info.default_branch,
-            status="pr_created",
+            status="pr_created" if pr_url else "pr_created_unknown_url",
             current_uses=info.current_uses,
             has_config=info.has_config,
             has_uninstall=info.has_uninstall,
@@ -354,14 +484,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--dry-run",
-        action="store_true",
+        dest="apply",
+        action="store_false",
         help="Inspect only; do not clone, push, or open pull requests (default).",
     )
     mode.add_argument(
         "--apply",
+        dest="apply",
         action="store_true",
         help="Clone each ready repo, push the migration branch, and open a PR.",
     )
+    parser.set_defaults(apply=False)
     parser.add_argument(
         "--include-self",
         action="store_true",
@@ -399,7 +532,21 @@ def main(argv: list[str] | None = None) -> int:
     for target in targets_by_slug.values():
         info = inspect_repo(target, branch=args.branch)
         if args.apply and info.status == "ready_to_migrate":
-            info = apply_migration(info, branch=args.branch, caller_text=caller_text)
+            try:
+                info = apply_migration(
+                    info, branch=args.branch, caller_text=caller_text
+                )
+            except Exception as exc:
+                info = RepoInspection(
+                    repo=info.repo,
+                    default_branch=info.default_branch,
+                    status="apply_error",
+                    current_uses=info.current_uses,
+                    has_config=info.has_config,
+                    has_uninstall=info.has_uninstall,
+                    custom_overrides=info.custom_overrides,
+                    note=str(exc),
+                )
         results.append(info)
 
     if args.json:
