@@ -53,7 +53,11 @@ from .v6_maintainer_commands import (
     record_reassessed_human_fingerprints,
 )
 from .v6_pagination import NoProgressGuard
-from .v6_post_delivery import load_latest_v6_review_envelope, run_v6_post_delivery
+from .v6_post_delivery import (
+    V6ApprovalWriter,
+    load_latest_v6_review_envelope,
+    run_v6_post_delivery,
+)
 from .v6_recovery_engine import (
     DEFAULT_CLOCK_MARGIN_MS,
     DEFAULT_MUTATION_SANITY_MAX_WRITES,
@@ -183,6 +187,7 @@ def _build_initial_result_loader(
             return run_v6_fresh_pr_analysis(
                 owner=config.owner,
                 repo=config.repo,
+                repository_id=config.repository_id,
                 pull_request=config.pull_request,
                 head_sha=config.head_sha,
                 workflow_token_transport=workflow_token_transport,
@@ -238,6 +243,7 @@ def _build_fresh_analysis_context_loader(
         return prepare_v6_fresh_analysis_context(
             owner=config.owner,
             repo=config.repo,
+            repository_id=config.repository_id,
             pull_request=config.pull_request,
             head_sha=config.head_sha,
             workflow_token_transport=workflow_token_transport,
@@ -552,6 +558,7 @@ class V6PilotRunOutcome:
     check_conclusion: str | None = None
     approval_review_id: int | None = None
     resolved_thread_ids: tuple[str, ...] = ()
+    post_delivery_diagnostics: tuple[str, ...] = ()
     _details: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
@@ -612,6 +619,8 @@ class V6PilotRunOutcome:
             payload["approval_review_id"] = self.approval_review_id
         if self.resolved_thread_ids:
             payload["resolved_thread_ids"] = list(self.resolved_thread_ids)
+        if self.post_delivery_diagnostics:
+            payload["post_delivery_diagnostics"] = list(self.post_delivery_diagnostics)
         return payload
 
 
@@ -668,6 +677,26 @@ class V6PilotRunner:
     def _write_outcome(
         self, config: V6PilotRunConfig, outcome: V6PilotRunOutcome
     ) -> V6PilotRunOutcome:
+        if outcome.post_delivery_diagnostics:
+            codes = ", ".join(f"`{code}`" for code in outcome.post_delivery_diagnostics)
+            guidance = {
+                "approval_blocking_thread_open": "Review the unresolved blocking App thread and its recorded finding.",
+                "approval_human_thread_open": "An unresolved App thread needs a human decision.",
+                "approval_thread_classification_unverified": "The original classification of an open App thread could not be verified.",
+                "approval_write_outcome_unverified": "The approval write has no verified native receipt. Reconcile the recorded intent before any further write.",
+            }
+            details = "\n".join(
+                guidance[code]
+                for code in outcome.post_delivery_diagnostics
+                if code in guidance
+            )
+            write_v6_step_summary(
+                f"### ReviewSensei post-delivery\n\nReview check: "
+                f"{outcome.check_conclusion or 'unconfirmed'}. "
+                f"Native approval: {outcome.approval_review_id or 'unconfirmed'}.\n\n"
+                f"{codes}\n\n{details}\n",
+                sink=config.step_summary_sink,
+            )
         if config.outcome_path is not None:
             config.outcome_path.parent.mkdir(parents=True, exist_ok=True)
             config.outcome_path.write_text(
@@ -1760,6 +1789,8 @@ class V6PilotRunner:
         post_check_conclusion: str | None = None
         post_approval_review_id: int | None = None
         post_resolved_thread_ids: tuple[str, ...] = ()
+        post_delivery_diagnostics: tuple[str, ...] = ()
+        approval_writer: V6ApprovalWriter | None = None
         post_delivery_client: DualCredentialGitHubClient | None = None
         post_maintainer_state: V6MaintainerState | None = pre_loaded_maintainer_state
         post_reassessed_fps: tuple[str, ...] = ()
@@ -1932,6 +1963,19 @@ class V6PilotRunner:
                 ),
             )
 
+            def verify_approval_write(endpoint: str, path: str) -> None:
+                engine.mutation_bound.consume(endpoint, "pr_approval_publish")
+                engine._make_write_pre_attempt_hook(
+                    request=request,
+                    guard=NoProgressGuard(operation_id=request.operation_id),
+                    prior_durable_hint=None,
+                    endpoint_id=endpoint,
+                    target_path=path,
+                )()
+
+            approval_writer = V6ApprovalWriter(
+                grant.generation, grant.lease_epoch, verify_approval_write
+            )
             if _is_command_operation(config) and config.workflow_operation is not None:
                 (
                     recovery_outcome,
@@ -2218,13 +2262,21 @@ class V6PilotRunner:
                         inventory_sha256=post_inventory_sha256,
                         review_published_payloads=post_review_payloads,
                         extra_resolved_fingerprints=post_extra_resolved_fps,
+                        approval_writer=approval_writer,
                     )
                     post_check_run_id = post_outcome.check_run_id
                     post_check_conclusion = post_outcome.check_conclusion
                     post_approval_review_id = post_outcome.approval_review_id
                     post_resolved_thread_ids = post_outcome.resolved_thread_ids
+                    post_delivery_diagnostics = post_outcome.diagnostics
                 except Exception:
-                    pass
+                    post_delivery_diagnostics = ("post_delivery_unavailable",)
+            if approval_writer is not None:
+                if approval_writer.resolution is not None:
+                    current_gen_resolutions.append(approval_writer.resolution)
+                if approval_writer.unresolved_intent:
+                    receipt_verified_before_release = False
+                    diag_code = diag_code or "v6_approval_intent_unresolved"
             try:
                 rel = self.coordinator.release(
                     slot_key=grant.slot_key,
@@ -2380,6 +2432,7 @@ class V6PilotRunner:
                 check_conclusion=post_check_conclusion,
                 approval_review_id=post_approval_review_id,
                 resolved_thread_ids=post_resolved_thread_ids,
+                post_delivery_diagnostics=post_delivery_diagnostics,
             ),
         )
 

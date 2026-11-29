@@ -1004,6 +1004,24 @@ def _mention_effect_matches(
     return intent.effect_kind == "issue_reply"
 
 
+def _approval_effect_matches(
+    payload: Mapping[str, Any], intent: WriteIntentRecord
+) -> bool:
+    body = payload.get("body")
+    return (
+        payload.get("state") == "APPROVED"
+        and payload.get("commit_id") == intent.pr_head_sha
+        and type(payload.get("id")) is int
+        and payload["id"] > 0
+        and isinstance(body, str)
+        and body.endswith(_effect_tag(intent.operation_id, intent.payload_sha256))
+        and canonical_sha256(
+            {"event": "APPROVE", "commit_id": intent.pr_head_sha, "body": body}
+        )
+        == intent.target_digest
+    )
+
+
 def _match_native_effects_for_intent(
     intent: WriteIntentRecord,
     *,
@@ -1116,6 +1134,11 @@ def _match_native_effects_for_intent(
             expected_bot_user_id=expected_bot_user_id,
             expected_head_sha=intent.pr_head_sha,
         ):
+            if kind == "pr_approval_publish" and not _approval_effect_matches(
+                rec.payload, intent
+            ):
+                contradictory = True
+                continue
             if _MENTION_EFFECT.fullmatch(
                 intent.operation_id
             ) and not _mention_effect_matches(rec.payload, intent):
@@ -2210,7 +2233,7 @@ class V6RecoveryEngine:
 
         def _hook() -> None:
             if (
-                endpoint_id in {"issue_reply", "inline_reply"}
+                endpoint_id in {"issue_reply", "inline_reply", "pr_approval_publish"}
                 or (
                     request.event == GitHubEventKind.ISSUE_COMMENT
                     and endpoint_id == "pr_review_publish"
@@ -2709,6 +2732,12 @@ class V6RecoveryEngine:
             intent is None
             or resp.body.get("id") != candidate_effect_id
             or not _mention_effect_matches(resp.body, intent)
+        ):
+            return False, False, None
+        if (effect_kind or request.effect_kind) == "pr_approval_publish" and (
+            intent is None
+            or resp.body.get("id") != candidate_effect_id
+            or not _approval_effect_matches(resp.body, intent)
         ):
             return False, False, None
         if _matches_effect_payload(

@@ -25,7 +25,7 @@ from review_sensei_github.v6_maintainer_commands import (
     format_maintainer_state_comment,
     load_v6_maintainer_state,
 )
-from review_sensei_github.v6_post_delivery import run_v6_post_delivery
+from review_sensei_github.v6_post_delivery import V6ApprovalWriter, run_v6_post_delivery
 from review_sensei_github.v6_recovery_engine import (
     RecoveryCompleted,
     RecoveryHold,
@@ -167,6 +167,7 @@ class _FakeGitHub:
         self.head_sha: str = HEAD_A
         self.pr_user: dict[str, Any] = _human_user()
         self.reviews: list[dict[str, Any]] = []
+        self.comments: list[dict[str, Any]] = []
         self.check_runs: list[dict[str, Any]] = []
         self.threads: list[dict[str, Any]] = []
         self.fail_check_status: int | None = None
@@ -175,6 +176,10 @@ class _FakeGitHub:
 
     def handle_wf(self, call: dict[str, Any]) -> tuple[int, Mapping[str, str], Any]:
         method, path = call["method"], call["path"]
+        if method == "GET" and path.startswith(
+            f"/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}/comments?"
+        ):
+            return 200, {}, list(self.comments)
         if method == "GET" and path == f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}":
             return (
                 200,
@@ -219,6 +224,14 @@ class _FakeGitHub:
 
     def handle_app(self, call: dict[str, Any]) -> tuple[int, Mapping[str, str], Any]:
         method, path, body = call["method"], call["path"], call.get("body") or {}
+        if (
+            method == "POST"
+            and path == f"/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}/comments"
+        ):
+            self._next_id += 1
+            comment = {"id": self._next_id, "body": body["body"], **_app_meta()}
+            self.comments.append(comment)
+            return 201, {}, dict(comment)
         if method == "POST" and path == f"/repos/{OWNER}/{REPO}/check-runs":
             if self.fail_check_status is not None:
                 return self.fail_check_status, {}, {"message": "check failure"}
@@ -417,6 +430,7 @@ class V6PostDeliveryTests(unittest.TestCase):
                 gh = _FakeGitHub()
                 client, _, app_tr = gh.client()
                 out = run_v6_post_delivery(
+                    approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
                     dual_client=client,
                     owner=OWNER,
                     repo=REPO,
@@ -463,6 +477,7 @@ class V6PostDeliveryTests(unittest.TestCase):
         gh.fail_check_status = 403
         client, _, _ = gh.client()
         out = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
             dual_client=client,
             owner=OWNER,
             repo=REPO,
@@ -499,6 +514,7 @@ class V6PostDeliveryTests(unittest.TestCase):
         gh = _FakeGitHub()
         client, _, _ = gh.client()
         out1 = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
             dual_client=client,
             owner=OWNER,
             repo=REPO,
@@ -521,6 +537,7 @@ class V6PostDeliveryTests(unittest.TestCase):
         self.assertEqual(gh.reviews[0]["state"], "APPROVED")
 
         out2 = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
             dual_client=client,
             owner=OWNER,
             repo=REPO,
@@ -633,6 +650,7 @@ class V6PostDeliveryTests(unittest.TestCase):
                     setattr(gh_w, k, v)
                 c_w, _, _ = gh_w.client()
                 out_w = run_v6_post_delivery(
+                    approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
                     dual_client=c_w,
                     owner=OWNER,
                     repo=REPO,
@@ -726,6 +744,7 @@ class V6PostDeliveryTests(unittest.TestCase):
         ]
         client, _, _ = gh.client()
         out_ok = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
             dual_client=client,
             owner=OWNER,
             repo=REPO,
@@ -769,6 +788,7 @@ class V6PostDeliveryTests(unittest.TestCase):
         # Human thread and needs_human thread must NOT be resolved.
         for bad_root_id in (18, 19):
             out_blocked = run_v6_post_delivery(
+                approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
                 dual_client=client,
                 owner=OWNER,
                 repo=REPO,
@@ -839,6 +859,7 @@ class V6PostDeliveryTests(unittest.TestCase):
         ]
         c_fp, _, _ = gh_fp.client()
         out_fp = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
             dual_client=c_fp,
             owner=OWNER,
             repo=REPO,
@@ -1024,6 +1045,7 @@ class V6PostDeliveryTests(unittest.TestCase):
         ]
         c_ok, _, _ = gh_ok.client()
         out_ok = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
             dual_client=c_ok,
             owner=OWNER,
             repo=REPO,
@@ -1060,6 +1082,7 @@ class V6PostDeliveryTests(unittest.TestCase):
         gh_stale.head_sha = head_b
         c_stale, _, _ = gh_stale.client()
         out_stale = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
             dual_client=c_stale,
             owner=OWNER,
             repo=REPO,
@@ -1094,6 +1117,7 @@ class V6PostDeliveryTests(unittest.TestCase):
         gh_partial = _FakeGitHub()
         c_partial, _, _ = gh_partial.client()
         out_partial = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
             dual_client=c_partial,
             owner=OWNER,
             repo=REPO,
@@ -1214,6 +1238,7 @@ class V6PostDeliveryTests(unittest.TestCase):
         ]
         c_ok, _, _ = gh_ok.client()
         out_ok = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
             dual_client=c_ok,
             owner=OWNER,
             repo=REPO,
@@ -1269,6 +1294,7 @@ class V6PostDeliveryTests(unittest.TestCase):
         gh_ms = _FakeGitHub()
         c_ms, _, _ = gh_ms.client()
         out_ms = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
             dual_client=c_ms,
             owner=OWNER,
             repo=REPO,
@@ -1302,6 +1328,7 @@ class V6PostDeliveryTests(unittest.TestCase):
         gh_rem = _FakeGitHub()
         c_rem, _, _ = gh_rem.client()
         out_rem = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
             dual_client=c_rem,
             owner=OWNER,
             repo=REPO,
@@ -1387,6 +1414,7 @@ class V6PostDeliveryTests(unittest.TestCase):
         gh_cov = _FakeGitHub()
         c_cov, _, _ = gh_cov.client()
         out_cov = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
             dual_client=c_cov,
             owner=OWNER,
             repo=REPO,
@@ -1421,6 +1449,7 @@ class V6PostDeliveryTests(unittest.TestCase):
         gh_cov_bad_inv = _FakeGitHub()
         c_cov_bad, _, _ = gh_cov_bad_inv.client()
         out_cov_bad = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
             dual_client=c_cov_bad,
             owner=OWNER,
             repo=REPO,
@@ -1459,6 +1488,7 @@ class V6PostDeliveryTests(unittest.TestCase):
         gh_media_ok = _FakeGitHub()
         c_media_ok, _, _ = gh_media_ok.client()
         out_media_ok = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
             dual_client=c_media_ok,
             owner=OWNER,
             repo=REPO,
@@ -1491,6 +1521,7 @@ class V6PostDeliveryTests(unittest.TestCase):
         gh_media_fail = _FakeGitHub()
         c_media_fail, _, _ = gh_media_fail.client()
         out_media_fail = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
             dual_client=c_media_fail,
             owner=OWNER,
             repo=REPO,
@@ -1524,6 +1555,7 @@ class V6PostDeliveryTests(unittest.TestCase):
         gh_media_nocov = _FakeGitHub()
         c_media_nocov, _, _ = gh_media_nocov.client()
         out_media_nocov = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
             dual_client=c_media_nocov,
             owner=OWNER,
             repo=REPO,

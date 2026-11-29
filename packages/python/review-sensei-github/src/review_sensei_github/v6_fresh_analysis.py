@@ -30,6 +30,7 @@ from review_sensei.context import (
     SymbolAwareContextPolicy,
     admit_prompt_context,
     build_review_context_selection,
+    finding_lifecycle_for_comment,
 )
 from review_sensei.convergence import (
     admit_review_result,
@@ -90,6 +91,7 @@ from review_sensei.validation import (
 )
 
 from .errors import GitHubHTTPError, GitHubResponseTooLargeError
+from .publication import finding_instance_marker, finding_marker
 from .v6_credential_matrix import (
     CredentialKind,
     GitHubEventKind,
@@ -261,6 +263,7 @@ class V6FreshAnalysisContext:
     provider_name: str
     model_name: str | None
     service: Any
+    repository_id: int | None = None
     instructions: str | None = None
     has_unsupported: bool = False
     review_deadline_seconds: int | None = None
@@ -1992,6 +1995,7 @@ def _review_result_to_unresolved_payload(
     result: ReviewResult,
     *,
     diff_sha256: str,
+    publication_scope: tuple[int, int, str, str] | None = None,
     file_inventory: Sequence[Mapping[str, Any]] = (),
     binding_metadata: Mapping[str, Any] | None = None,
     prior_head_sha: str | None = None,
@@ -2004,12 +2008,29 @@ def _review_result_to_unresolved_payload(
     inline_comments: list[dict[str, Any]] = []
     for comment in result.comments:
         if comment.line is not None and comment.side in {"LEFT", "RIGHT"}:
+            body = comment.body
+            if publication_scope is not None:
+                repo_id, pr, head, base = publication_scope
+                lifecycle = finding_lifecycle_for_comment(comment)
+                marker = finding_marker(
+                    repository_id=repo_id,
+                    pull_request=pr,
+                    head_sha=head,
+                    base_sha=base,
+                    result=result,
+                    blocking=comment.blocks_approval,
+                    needs_human=comment.needs_human,
+                    fingerprint=lifecycle.fingerprint,
+                )
+                # Finding prose is display text. Only the publisher supplies scope.
+                body = body.replace("<!-- reviewsensei:", "&lt;!-- reviewsensei:")
+                body = f"{body}\n\n{finding_instance_marker(comment)}\n\n{marker}"
             inline_comments.append(
                 {
                     "path": comment.path,
                     "line": comment.line,
                     "side": comment.side,
-                    "body": comment.body,
+                    "body": body,
                 }
             )
     findings: list[dict[str, Any]] = []
@@ -2149,6 +2170,7 @@ def prepare_v6_fresh_analysis_context(
     pull_request: int,
     head_sha: str,
     workflow_token_transport: DualCredentialTransport,
+    repository_id: int | None = None,
     event: GitHubEventKind = GitHubEventKind.PULL_REQUEST,
     visibility: RepositoryVisibility = RepositoryVisibility.PUBLIC,
     granted_scopes: Collection[str] = (),
@@ -2569,6 +2591,7 @@ def prepare_v6_fresh_analysis_context(
     return V6FreshAnalysisContext(
         owner=owner,
         repo=repo,
+        repository_id=repository_id,
         pull_request=pull_request,
         pr_title=pr_title,
         base_sha=base_sha,
@@ -2777,6 +2800,16 @@ def finalize_v6_fresh_analysis_result(
     return _review_result_to_unresolved_payload(
         merged_result,
         diff_sha256=context.combined_diff_sha256,
+        publication_scope=(
+            (
+                context.repository_id,
+                context.pull_request,
+                context.head_sha,
+                context.base_sha,
+            )
+            if context.repository_id is not None
+            else None
+        ),
         file_inventory=context.inventory,
         binding_metadata={
             "base_sha": context.base_sha,
@@ -2798,6 +2831,7 @@ def run_v6_fresh_pr_analysis(
     pull_request: int,
     head_sha: str,
     workflow_token_transport: DualCredentialTransport,
+    repository_id: int | None = None,
     event: GitHubEventKind = GitHubEventKind.PULL_REQUEST,
     visibility: RepositoryVisibility = RepositoryVisibility.PUBLIC,
     granted_scopes: Collection[str] = (),
@@ -2822,6 +2856,7 @@ def run_v6_fresh_pr_analysis(
     context = prepare_v6_fresh_analysis_context(
         owner=owner,
         repo=repo,
+        repository_id=repository_id,
         pull_request=pull_request,
         head_sha=head_sha,
         workflow_token_transport=workflow_token_transport,

@@ -1529,8 +1529,10 @@ def execute_v6_maintainer_command(
             else ""
         )
         reply = (
-            f"Targeted verification review requested for `{head_sha[:12]}`{disp_note}. "
-            "Check run and approval eligibility will be re-evaluated."
+            f"Rechecking the recorded review of `{head_sha[:12]}`{disp_note} "
+            "for check and native approval eligibility."
+            if effective_complete_review
+            else f"Requesting a fresh verification review for `{head_sha[:12]}`{disp_note}."
         )
         return V6MaintainerCommandResult(
             action="verify",
@@ -1538,7 +1540,7 @@ def execute_v6_maintainer_command(
             paused=False,
             reply_body=reply,
             updated_state=current_state,
-            should_trigger_review=True,
+            should_trigger_review=not effective_complete_review,
             should_refresh_check=True,
             should_recheck_approval=True,
         )
