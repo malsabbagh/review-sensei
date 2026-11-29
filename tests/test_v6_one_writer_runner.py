@@ -342,6 +342,8 @@ class _SimulatedCoordinatorStore:
                         and isinstance(r.get("state"), str)
                         and r["state"] not in ("", "PENDING")
                         # The Worker resolves its own bot via App metadata.
+                        and isinstance(r.get("user"), Mapping)
+                        and r["user"].get("type") == "Bot"
                         and verify_app_authored_record(
                             r,
                             expected_app_id=APP_ID
@@ -2053,9 +2055,15 @@ class V6OneWriterRunnerTests(unittest.TestCase):
 
     def test_key_two_gate_adopted_missing_receipt_and_clean_release(self) -> None:
         """The Key Test: Gen 1 lands review 5001, dies before receipt; replacement adopts + attaches receipt ONCE."""
-        for attributed in (True, False):
-            with self.subTest(review_attributed=attributed):
-                self._assert_cold_review_recovery(attributed=attributed)
+        for kind, state in (
+            ("pr_review_publish", "COMMENTED"),
+            ("pr_approval_publish", "APPROVED"),
+        ):
+            for attributed in (True, False):
+                with self.subTest(kind=kind, review_attributed=attributed):
+                    self._assert_cold_review_recovery(
+                        kind=kind, state=state, attributed=attributed
+                    )
 
     def test_cold_runner_holds_when_status_lacks_the_trusted_app_id(self) -> None:
         pr = _SimulatedPRSurface(head_sha=HEAD_A)
@@ -2099,7 +2107,9 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         self.assertEqual(pr.comments, [])
         self.assertEqual([r["id"] for r in pr.reviews], [5001])
 
-    def _assert_cold_review_recovery(self, *, attributed: bool) -> None:
+    def _assert_cold_review_recovery(
+        self, *, kind: str, state: str, attributed: bool
+    ) -> None:
         from unittest.mock import patch
 
         now = 1_764_200_000.0
@@ -2140,7 +2150,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             operation_id="op-1",
             writer_epoch=grant_1.lease_epoch,
             pr_head_sha=HEAD_A,
-            effect_kind="pr_review_publish",
+            effect_kind=kind,
             payload_sha256=unresolved.payload_sha256,
             target_digest=canonical_sha256(
                 {"repo": REPO_ID, "pr": PR_NUMBER, "head": HEAD_A}
@@ -2153,6 +2163,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             f"Gen 1 review\n{_effect_tag('op-1', unresolved.payload_sha256)}",
             commit_id=HEAD_A,
             review_id=5001,
+            state=state,
         )
         if not attributed:
             submitted.pop("performed_via_github_app")
@@ -2254,6 +2265,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         ]
         self.assertEqual(len(receipts), 1)
         self.assertEqual(receipts[0].github_effect_id, 5001)
+        self.assertEqual(submitted["state"], state)
         self.assertEqual(intent_1_c["performed_via_github_app"]["id"], APP_ID)
         self.assertEqual(
             (submitted.get("performed_via_github_app") or {}).get("id"),
@@ -3753,6 +3765,63 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         self.assertEqual(bad_outcome.status, "hold")
         self.assertEqual(bad_outcome.diagnostic, "v6_invalid_review_envelope")
         del ReviewInputError  # imported for diagnostic assertion
+
+    def test_simulated_coordinator_requires_native_review_actor_for_adoption(
+        self,
+    ) -> None:
+        pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        coord = _SimulatedCoordinatorStore(clock=lambda: 100, pr=pr)
+        coord.generation = 1
+        digest = canonical_sha256({"body": "Review"})
+        intent = WriteIntentRecord(
+            record_id="intent:op-actor:1",
+            operation_id="op-actor",
+            generation=1,
+            writer_epoch=1,
+            pr_head_sha=HEAD_A,
+            effect_kind="pr_review_publish",
+            payload_sha256=digest,
+            target_digest=digest,
+        )
+        anchor = pr.add_comment(format_v6_record_marker(intent))
+        review = pr.add_review(
+            _effect_tag(intent.operation_id, digest), commit_id=HEAD_A
+        )
+        evidence = {
+            "old_generation": 1,
+            "intent_resolutions": [
+                {
+                    "operation_id": intent.operation_id,
+                    "intent_comment_id": anchor["id"],
+                    "resolution": "adopted_effect",
+                    "native_effect_kind": "pull_request_review",
+                    "native_effect_id": review["id"],
+                }
+            ],
+        }
+        actor = review["user"]
+        for attributed in (True, False):
+            for name, user in (
+                ("intact", actor),
+                ("missing author", None),
+                ("missing type", {k: v for k, v in actor.items() if k != "type"}),
+                ("different bot", {**actor, "id": BOT_USER_ID + 1}),
+            ):
+                with self.subTest(attributed=attributed, actor=name):
+                    observed = {**review, "user": user}
+                    if not attributed:
+                        del observed["performed_via_github_app"]
+                    if user is None:
+                        del observed["user"]
+                    pr.reviews = [observed]
+                    self.assertEqual(
+                        coord._verify_pr_reconciliation_evidence(
+                            pr=pr, outcome="adopted_missing_receipt", evidence=evidence
+                        ),
+                        None
+                        if name == "intact"
+                        else "v6_lease_reconciliation_evidence_invalid",
+                    )
 
     def test_simulated_coordinator_rejects_empty_resolutions_and_ambiguous_hold(
         self,

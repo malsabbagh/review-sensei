@@ -1155,6 +1155,7 @@ class V6ReleaseGateTests(unittest.TestCase):
         ]
         for scenario in (
             "different bot",
+            "missing native author",
             "pending review",
             "changes requested on comment intent",
             "dismissed review",
@@ -1172,6 +1173,7 @@ class V6ReleaseGateTests(unittest.TestCase):
         for scenario in (
             "different readback id",
             "different readback author",
+            "missing native author on readback",
             "pending readback",
             "incomplete readback",
             "approved readback on comment intent",
@@ -1202,6 +1204,8 @@ class V6ReleaseGateTests(unittest.TestCase):
                         review["performed_via_github_app"] = {"id": listed_app}
                     if case == "different bot":
                         review["user"] = {**review["user"], "id": BOT_USER_ID + 1}
+                    elif case == "missing native author":
+                        del review["user"]
                     elif case in (
                         "pending review",
                         "changes requested on comment intent",
@@ -1282,6 +1286,8 @@ class V6ReleaseGateTests(unittest.TestCase):
                                 **response["user"],
                                 "id": BOT_USER_ID + 1,
                             }
+                        elif case == "missing native author on readback":
+                            del response["user"]
                         elif case == "incomplete readback":
                             del response["commit_id"]
                         elif case == "pending readback":
@@ -1341,6 +1347,28 @@ class V6ReleaseGateTests(unittest.TestCase):
                     )
                     if case == "different bot":
                         self.assertEqual(first["user"]["id"], BOT_USER_ID + 1)
+                    elif case == "missing native author":
+                        self.assertNotIn("user", first)
+                    elif case == "missing commit":
+                        self.assertNotIn("commit_id", first)
+                    elif case in (
+                        "conflicting App alongside submitted review",
+                        "conflicting attributed bot alongside submitted review",
+                    ):
+                        original, conflicting = listed
+                        self.assertEqual(original["user"]["id"], BOT_USER_ID)
+                        expected_identity = (
+                            (APP_ID + 1, BOT_USER_ID)
+                            if case == "conflicting App alongside submitted review"
+                            else (APP_ID, BOT_USER_ID + 1)
+                        )
+                        self.assertEqual(
+                            (
+                                conflicting["performed_via_github_app"]["id"],
+                                conflicting["user"]["id"],
+                            ),
+                            expected_identity,
+                        )
                     elif case == "dismissed review":
                         self.assertEqual(first["state"], "DISMISSED")
                     elif case == "different marker":
@@ -1375,6 +1403,12 @@ class V6ReleaseGateTests(unittest.TestCase):
                 if case == "wrong head on readback":
                     self.assertEqual(readbacks[0]["commit_id"], "b" * 40)
                     self.assertEqual(listed_pages[-1][0]["commit_id"], HEAD_SHA)
+                elif case == "incomplete readback":
+                    self.assertEqual(listed_pages[-1][0]["commit_id"], HEAD_SHA)
+                    self.assertNotIn("commit_id", readbacks[0])
+                elif case == "missing native author on readback":
+                    self.assertEqual(listed_pages[-1][0]["user"]["id"], BOT_USER_ID)
+                    self.assertNotIn("user", readbacks[0])
                 elif case == "second marker on readback":
                     self.assertTrue(
                         readbacks[0]["body"].endswith(
@@ -1413,6 +1447,7 @@ class V6ReleaseGateTests(unittest.TestCase):
         )
         for kind, event, state, later_state, adopted in (
             ("pr_approval_publish", "APPROVE", "APPROVED", None, True),
+            ("pr_approval_publish", "APPROVE", "APPROVED", "COMMENTED", False),
             ("pr_approval_publish", "APPROVE", "APPROVED", "DISMISSED", False),
             ("pr_approval_publish", "COMMENT", "COMMENTED", None, False),
             ("pull_request_review", "REQUEST_CHANGES", "CHANGES_REQUESTED", None, True),
@@ -1450,7 +1485,7 @@ class V6ReleaseGateTests(unittest.TestCase):
                     (status, posted["state"], review["state"]), (201, state, state)
                 )
                 if later_state is not None:
-                    # GitHub's separate dismissal operation has already changed the listed review.
+                    # A subsequent GET can disagree with the original create response.
                     review["state"] = later_state
                 # The intent supplies the App identity when GitHub omits it on the review.
                 del review["performed_via_github_app"]
@@ -1496,17 +1531,19 @@ class V6ReleaseGateTests(unittest.TestCase):
                     result.reconciliation_evidence["intent_resolutions"], [resolution]
                 )
 
-        # GitHub dismisses a review through a separate endpoint.
-        pr = SimulatedGitHubPR()
-        status, _, _ = pr.handle_broker_request(
-            {
-                "method": "POST",
-                "path": path,
-                "body": {"event": "DISMISS", "body": "Dismiss"},
-            }
-        )
-        self.assertEqual(status, 422)
-        self.assertEqual(pr.reviews, [])
+        # Dismissal uses a separate endpoint. Creating a draft omits the event.
+        for event in ("DISMISS", "PENDING"):
+            with self.subTest(invalid_event=event):
+                pr = SimulatedGitHubPR()
+                status, _, _ = pr.handle_broker_request(
+                    {
+                        "method": "POST",
+                        "path": path,
+                        "body": {"event": event, "body": "Review"},
+                    }
+                )
+                self.assertEqual(status, 422)
+                self.assertEqual(pr.reviews, [])
 
     def test_gate_6_lost_write_response_reconciles_with_zero_duplicates_and_model_calls(
         self,
