@@ -3678,6 +3678,14 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                         "content": base64.b64encode(raw).decode("ascii"),
                     },
                 )
+            if path.startswith(
+                (
+                    f"/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}/comments",
+                    f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews",
+                    f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/comments",
+                )
+            ):
+                return 200, {}, []
             raise AssertionError(f"unexpected call: {call}")
 
         head_sha_val = HEAD_A
@@ -4607,6 +4615,14 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                     f"/repos/{OWNER}/{REPO}/compare/{base_sha}...{head_sha}?per_page=1&page=2"
                 ):
                     return 200, {}, {"merge_base_commit": {"sha": lca_sha}}
+            if path.startswith(
+                (
+                    f"/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}/comments",
+                    f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews",
+                    f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/comments",
+                )
+            ):
+                return 200, {}, []
             raise AssertionError(f"unexpected call: {call}")
 
         with (
@@ -4662,6 +4678,14 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                         "parents": [{"sha": p} for p in commit_parents[sha]],
                     },
                 )
+            if path.startswith(
+                (
+                    f"/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}/comments",
+                    f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews",
+                    f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/comments",
+                )
+            ):
+                return 200, {}, []
             raise AssertionError(f"unexpected call: {call}")
 
         with (
