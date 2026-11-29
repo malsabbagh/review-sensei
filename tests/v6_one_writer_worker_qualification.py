@@ -45,6 +45,7 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from review_sensei_github.v6_recovery_ledger import (
     CompletionReceiptRecord,
     DurableHoldRecord,
+    MaintainerStateRecord,
     NonSubmissionProofRecord,
     OwnerMarkerRecord,
     ResultManifestRecord,
@@ -3520,6 +3521,54 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self._assert_no_secret_leaks(
             self.worker_log, res.stdout, res.stderr, out_p, sum_p
         )
+
+    def test_verified_pause_skips_before_mint_on_small_and_oversized_pages(
+        self,
+    ) -> None:
+        provider, port = self._start_mock_provider()
+        policy = self._write_trusted_policy("pause-policy", port)
+        for pr_number, noise_count in ((61, 0), (62, 15)):
+            with self.subTest(noise_count=noise_count):
+                self.gh_state.ensure_pr(pr_number)
+                for _ in range(noise_count):
+                    self.gh_state.add_app_comment(pr_number, "n" * 40_000)
+                pause = MaintainerStateRecord(
+                    record_id="pause-record",
+                    operation_id="pause-command",
+                    pr_head_sha=HEAD_SHA,
+                    paused=True,
+                    actor="maintainer",
+                    updated_at=_iso_utc(),
+                )
+                self.gh_state.add_app_comment(pr_number, format_v6_record_marker(pause))
+                outcome = self.tmp_path / f"pause-{pr_number}.json"
+                run_id = 10_000 + pr_number
+                result = subprocess.run(
+                    self._runner_argv(
+                        pr_number=pr_number,
+                        operation_id=None,
+                        run_id=run_id,
+                        outcome_path=outcome,
+                        step_summary_path=outcome.with_suffix(".md"),
+                        analyze_fresh_pr=True,
+                        policy_root=policy,
+                    )
+                    + ["--expected-app-id", str(APP_ID)],
+                    cwd=self.tmp_path,
+                    env=self._runner_env(
+                        run_id=run_id, extra_env={"OPENAI_API_KEY": PROVIDER_API_KEY}
+                    ),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                data = json.loads(outcome.read_text())
+                self.assertEqual(data["status"], "skipped")
+                self.assertEqual(data["diagnostic"], "v6_paused_by_maintainer")
+                self.assertEqual(data["model_calls_started"], 0)
+                self.assertEqual(provider.calls, 0)
+                self.assertEqual(self.gh_state.runner_mint_count, 0)
+                self.assertEqual(self.gh_state.prs[pr_number]["reviews"], [])
 
     def test_mismatched_workflow_identity_and_provenance_rejected(self) -> None:
         """Test 8: Mismatched workflow_sha / job_workflow_ref returns 403 (0 tokens) and provenance mismatches fail closed."""

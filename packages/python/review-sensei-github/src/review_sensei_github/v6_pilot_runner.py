@@ -50,6 +50,7 @@ from .v6_maintainer_commands import (
     execute_v6_maintainer_command,
     format_maintainer_state_comment,
     load_v6_maintainer_state,
+    read_maintainer_surface,
     record_reassessed_human_fingerprints,
 )
 from .v6_pagination import NoProgressGuard
@@ -831,44 +832,16 @@ class V6PilotRunner:
         endpoint_id: str,
         initial_path: str,
         config: V6PilotRunConfig,
-        max_pages: int = 10,
     ) -> list[Mapping[str, Any]]:
-        items: list[Mapping[str, Any]] = []
-        path: str | None = initial_path
-        seen: set[str] = set()
-        for _ in range(max_pages):
-            if path is None or path in seen:
-                break
-            seen.add(path)
-            resp = dual_client.execute(
-                endpoint_id,
-                method="GET",
-                path=path,
-                event=config.event,
-                visibility=config.visibility,
-                granted_scopes=config.granted_scopes,
-                credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
-                now_epoch=self.clock(),
-            )
-            if resp.status != 200 or not isinstance(resp.body, list):
-                raise ReviewInputError(
-                    f"failed to fetch {endpoint_id} for v6 runner",
-                    diagnostic="v6_maintainer_state_load_failed",
-                )
-            for entry in resp.body:
-                if isinstance(entry, Mapping):
-                    items.append(entry)
-            if resp.link_next_url is None:
-                return items
-            next_url = resp.link_next_url
-            if next_url.startswith("https://"):
-                idx = next_url.find("/repos/")
-                if idx < 0:
-                    break
-                path = next_url[idx:]
-            else:
-                path = next_url
-        return items
+        return read_maintainer_surface(
+            dual_client,
+            endpoint_id=endpoint_id,
+            path=initial_path,
+            event=config.event,
+            visibility=config.visibility,
+            granted_scopes=config.granted_scopes,
+            now_epoch=self.clock(),
+        )
 
     def _execute_maintainer_command(
         self,
@@ -901,15 +874,12 @@ class V6PilotRunner:
             initial_path=f"/repos/{config.owner}/{config.repo}/issues/{config.pull_request}/comments?per_page=100",
             config=config,
         )
-        try:
-            reviews: list[Mapping[str, Any]] = self._paginate_workflow_get(
-                dual_client,
-                endpoint_id="pr_reviews",
-                initial_path=f"/repos/{config.owner}/{config.repo}/pulls/{config.pull_request}/reviews?per_page=100",
-                config=config,
-            )
-        except ReviewInputError:
-            reviews = []
+        reviews = self._paginate_workflow_get(
+            dual_client,
+            endpoint_id="pr_reviews",
+            initial_path=f"/repos/{config.owner}/{config.repo}/pulls/{config.pull_request}/reviews?per_page=100",
+            config=config,
+        )
 
         existing_owners: list[OwnerMarkerRecord] = []
         existing_record_ids: set[str] = set()
@@ -998,15 +968,12 @@ class V6PilotRunner:
                     now_epoch=self.clock(),
                 )
             if cmd_result.reply_body and op.root_id is not None:
-                try:
-                    inline_comments = self._paginate_workflow_get(
-                        dual_client,
-                        endpoint_id="pr_review_comments",
-                        initial_path=f"/repos/{config.owner}/{config.repo}/pulls/{config.pull_request}/comments?per_page=100",
-                        config=config,
-                    )
-                except ReviewInputError:
-                    inline_comments = []
+                inline_comments = self._paginate_workflow_get(
+                    dual_client,
+                    endpoint_id="pr_review_comments",
+                    initial_path=f"/repos/{config.owner}/{config.repo}/pulls/{config.pull_request}/comments?per_page=100",
+                    config=config,
+                )
                 inline_reply_posted = any(
                     verify_app_authored_record(
                         c,
