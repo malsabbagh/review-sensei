@@ -45,8 +45,15 @@ from .v6_fresh_analysis import (
     run_v6_fresh_pr_analysis,
     verify_live_pr_head,
 )
+from .v6_maintainer_commands import (
+    V6MaintainerState,
+    execute_v6_maintainer_command,
+    format_maintainer_state_comment,
+    load_v6_maintainer_state,
+    record_reassessed_human_fingerprints,
+)
 from .v6_pagination import NoProgressGuard
-from .v6_post_delivery import run_v6_post_delivery
+from .v6_post_delivery import load_latest_v6_review_envelope, run_v6_post_delivery
 from .v6_recovery_engine import (
     DEFAULT_CLOCK_MARGIN_MS,
     DEFAULT_MUTATION_SANITY_MAX_WRITES,
@@ -66,7 +73,9 @@ from .v6_recovery_ledger import (
     CompletionReceiptRecord,
     OwnerMarkerRecord,
     WriterOwnershipProof,
+    extract_v6_record_markers,
     redact_secrets,
+    verify_app_authored_record,
 )
 from .v6_transport import DualCredentialGitHubClient, DualCredentialTransport
 from .v6_workflow_event import (
@@ -423,6 +432,47 @@ class V6PilotRunConfig:
     fresh_analysis_context_loader: Callable[[], V6FreshAnalysisContext] | None = None
     source_comment_id: int | None = None
     source_kind: str | None = None
+    review_remaining: bool = False
+
+
+def _is_command_operation(config: V6PilotRunConfig) -> bool:
+    """Return True when the config targets a PR-resident maintainer command."""
+
+    if config.workflow_operation is not None:
+        return config.workflow_operation.operation == "command"
+    return config.effect_kind == "command" or config.effect_endpoint_id == "command"
+
+
+def _extract_reassessment_cleared_fingerprints(
+    published_payloads: Sequence[Mapping[str, Any]],
+    *,
+    head_sha: str,
+) -> tuple[str, ...]:
+    """Extract non-empty ADR 0061 ``reassessment.cleared_fingerprints`` from mention payloads."""
+
+    if len(published_payloads) != 1 or not isinstance(published_payloads[0], Mapping):
+        return ()
+    entry = published_payloads[0]
+    if entry.get("schema") != "reviewsensei:v6:mention-reply:v1":
+        return ()
+    reassessment = entry.get("reassessment")
+    if not isinstance(reassessment, Mapping):
+        return ()
+    reassess_head = reassessment.get("head_sha")
+    if reassess_head is not None and reassess_head != head_sha:
+        return ()
+    raw_cleared = reassessment.get("cleared_fingerprints")
+    if not isinstance(raw_cleared, Sequence) or isinstance(
+        raw_cleared, (str, bytes, bytearray)
+    ):
+        return ()
+    cleared: list[str] = []
+    for item in raw_cleared:
+        if isinstance(item, str):
+            norm = item.strip().lower()
+            if norm and norm not in cleared:
+                cleared.append(norm)
+    return tuple(cleared)
 
 
 def _is_reply_operation(config: V6PilotRunConfig) -> bool:
@@ -774,6 +824,384 @@ class V6PilotRunner:
         except Exception:
             return
 
+    def _paginate_workflow_get(
+        self,
+        dual_client: DualCredentialGitHubClient,
+        *,
+        endpoint_id: str,
+        initial_path: str,
+        config: V6PilotRunConfig,
+        max_pages: int = 10,
+    ) -> list[Mapping[str, Any]]:
+        items: list[Mapping[str, Any]] = []
+        path: str | None = initial_path
+        seen: set[str] = set()
+        for _ in range(max_pages):
+            if path is None or path in seen:
+                break
+            seen.add(path)
+            resp = dual_client.execute(
+                endpoint_id,
+                method="GET",
+                path=path,
+                event=config.event,
+                visibility=config.visibility,
+                granted_scopes=config.granted_scopes,
+                credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
+                now_epoch=self.clock(),
+            )
+            if resp.status != 200 or not isinstance(resp.body, list):
+                raise ReviewInputError(
+                    f"failed to fetch {endpoint_id} for v6 runner",
+                    diagnostic="v6_maintainer_state_load_failed",
+                )
+            for entry in resp.body:
+                if isinstance(entry, Mapping):
+                    items.append(entry)
+            if resp.link_next_url is None:
+                return items
+            next_url = resp.link_next_url
+            if next_url.startswith("https://"):
+                idx = next_url.find("/repos/")
+                if idx < 0:
+                    break
+                path = next_url[idx:]
+            else:
+                path = next_url
+        return items
+
+    def _execute_maintainer_command(
+        self,
+        *,
+        config: V6PilotRunConfig,
+        grant: V6LeaseGrant,
+        dual_client: DualCredentialGitHubClient,
+        engine: V6RecoveryEngine,
+        request: RecoveryRequest,
+        expected_app_id: int | None,
+    ) -> tuple[
+        RecoveryOutcome | None,
+        str,
+        str | None,
+        int | None,
+        list[dict[str, Any]],
+        bool,
+        V6MaintainerState | None,
+        Sequence[Mapping[str, Any]] | None,
+        tuple[str, ...],
+        str | None,
+    ]:
+        op = config.workflow_operation
+        assert op is not None and op.operation == "command"
+        cmd_body = op.command_body or ""
+        cmd_actor = op.command_actor or ""
+        issue_comments = self._paginate_workflow_get(
+            dual_client,
+            endpoint_id="pr_issue_comments",
+            initial_path=f"/repos/{config.owner}/{config.repo}/issues/{config.pull_request}/comments?per_page=100",
+            config=config,
+        )
+        try:
+            reviews: list[Mapping[str, Any]] = self._paginate_workflow_get(
+                dual_client,
+                endpoint_id="pr_reviews",
+                initial_path=f"/repos/{config.owner}/{config.repo}/pulls/{config.pull_request}/reviews?per_page=100",
+                config=config,
+            )
+        except ReviewInputError:
+            reviews = []
+
+        existing_owners: list[OwnerMarkerRecord] = []
+        existing_record_ids: set[str] = set()
+        for comment in issue_comments:
+            body_text = comment.get("body")
+            if (
+                not isinstance(body_text, str)
+                or "<!-- reviewsensei:v6:" not in body_text
+            ):
+                continue
+            if not verify_app_authored_record(
+                comment,
+                expected_app_id=expected_app_id,
+                expected_bot_login=config.expected_bot_login,
+                expected_bot_user_id=config.expected_bot_user_id,
+            ):
+                continue
+            try:
+                recs = extract_v6_record_markers(body_text, strict=False)
+            except ReviewInputError:
+                continue
+            for rec in recs:
+                rec_id = getattr(rec, "record_id", None)
+                if isinstance(rec_id, str):
+                    existing_record_ids.add(rec_id)
+                if isinstance(rec, OwnerMarkerRecord):
+                    existing_owners.append(rec)
+
+        guard = NoProgressGuard(operation_id=config.operation_id)
+        current_gen_owner_cid = engine._persist_owner_marker_if_needed(
+            request=request,
+            guard=guard,
+            prior_hint=None,
+            existing_owners=tuple(existing_owners),
+        )
+
+        cmd_result = execute_v6_maintainer_command(
+            body=cmd_body,
+            actor=cmd_actor,
+            head_sha=config.head_sha,
+            comments=issue_comments,
+            operation_id=config.operation_id,
+            reviews=reviews,
+            actor_association=op.command_actor_association,
+            actor_user_type=op.command_actor_user_type,
+            trusted_authorized=(op.command_actor_association is None),
+            expected_app_id=expected_app_id,
+            expected_bot_login=config.expected_bot_login,
+            expected_bot_user_id=config.expected_bot_user_id,
+            now_epoch=self.clock(),
+        )
+
+        reply_marker = f"<!-- reviewsensei:command-reply op={config.operation_id} -->"
+        state_already_persisted = (
+            cmd_result.state_record is not None
+            and cmd_result.state_record.record_id in existing_record_ids
+        )
+        issue_reply_already_posted = any(
+            verify_app_authored_record(
+                c,
+                expected_app_id=expected_app_id,
+                expected_bot_login=config.expected_bot_login,
+                expected_bot_user_id=config.expected_bot_user_id,
+            )
+            and isinstance(c.get("body"), str)
+            and reply_marker in c["body"]
+            for c in issue_comments
+        )
+        issue_comments_path = (
+            f"/repos/{config.owner}/{config.repo}/issues/{config.pull_request}/comments"
+        )
+
+        if config.event == GitHubEventKind.PULL_REQUEST_REVIEW_COMMENT:
+            if cmd_result.state_record is not None and not state_already_persisted:
+                dual_client.execute(
+                    "write_intent_comment",
+                    method="POST",
+                    path=issue_comments_path,
+                    event=config.event,
+                    visibility=config.visibility,
+                    granted_scopes=config.granted_scopes,
+                    credential_kind=CredentialKind.APP_BROKER,
+                    body={
+                        "body": format_maintainer_state_comment(cmd_result.state_record)
+                    },
+                    now_epoch=self.clock(),
+                )
+            if cmd_result.reply_body and op.root_id is not None:
+                try:
+                    inline_comments = self._paginate_workflow_get(
+                        dual_client,
+                        endpoint_id="pr_review_comments",
+                        initial_path=f"/repos/{config.owner}/{config.repo}/pulls/{config.pull_request}/comments?per_page=100",
+                        config=config,
+                    )
+                except ReviewInputError:
+                    inline_comments = []
+                inline_reply_posted = any(
+                    verify_app_authored_record(
+                        c,
+                        expected_app_id=expected_app_id,
+                        expected_bot_login=config.expected_bot_login,
+                        expected_bot_user_id=config.expected_bot_user_id,
+                    )
+                    and isinstance(c.get("body"), str)
+                    and reply_marker in c["body"]
+                    for c in inline_comments
+                )
+                if not inline_reply_posted:
+                    dual_client.execute(
+                        "inline_reply",
+                        method="POST",
+                        path=(
+                            f"/repos/{config.owner}/{config.repo}/pulls/"
+                            f"{config.pull_request}/comments/{op.root_id}/replies"
+                        ),
+                        event=config.event,
+                        visibility=config.visibility,
+                        granted_scopes=config.granted_scopes,
+                        credential_kind=CredentialKind.APP_BROKER,
+                        body={"body": f"{cmd_result.reply_body}\n\n{reply_marker}"},
+                        now_epoch=self.clock(),
+                    )
+        else:
+            if (
+                cmd_result.state_comment_body is not None
+                and not state_already_persisted
+                and not issue_reply_already_posted
+            ):
+                dual_client.execute(
+                    "issue_reply",
+                    method="POST",
+                    path=issue_comments_path,
+                    event=config.event,
+                    visibility=config.visibility,
+                    granted_scopes=config.granted_scopes,
+                    credential_kind=CredentialKind.APP_BROKER,
+                    body={"body": f"{cmd_result.state_comment_body}\n\n{reply_marker}"},
+                    now_epoch=self.clock(),
+                )
+            elif cmd_result.reply_body and not issue_reply_already_posted:
+                dual_client.execute(
+                    "issue_reply",
+                    method="POST",
+                    path=issue_comments_path,
+                    event=config.event,
+                    visibility=config.visibility,
+                    granted_scopes=config.granted_scopes,
+                    credential_kind=CredentialKind.APP_BROKER,
+                    body={"body": f"{cmd_result.reply_body}\n\n{reply_marker}"},
+                    now_epoch=self.clock(),
+                )
+
+        if (
+            cmd_result.should_trigger_review
+            and config.event != GitHubEventKind.PULL_REQUEST_REVIEW_COMMENT
+        ):
+            review_op_id = (
+                f"{config.operation_id}:verify"
+                if cmd_result.action == "verify"
+                else default_v6_operation_id(
+                    repository_id=config.repository_id,
+                    pull_request=config.pull_request,
+                    head_sha=config.head_sha,
+                )
+            )
+            review_owner_marker = (
+                replace(
+                    request.owner_marker,
+                    record_id=(
+                        f"owner:{review_op_id}:{grant.generation}:{grant.lease_epoch}"
+                    ),
+                    operation_id=review_op_id,
+                )
+                if request.owner_marker is not None
+                else None
+            )
+            review_request = replace(
+                request,
+                operation_id=review_op_id,
+                ownership_proof=grant.to_ownership_proof(
+                    operation_id=review_op_id,
+                    run_id=config.run_id,
+                    run_attempt=config.run_attempt,
+                ),
+                effect_kind="pr_review_publish",
+                effect_endpoint_id="pr_review_publish",
+                effect_path=None,
+                observed_evidence_digests=None,
+                owner_marker=review_owner_marker,
+                review_remaining=False,
+            )
+            rev_outcome = engine.recover_and_publish(review_request)
+            resolutions: list[dict[str, Any]] = []
+            owner_cid = current_gen_owner_cid
+            verified_before_release = False
+            if isinstance(rev_outcome, RecoveryCompleted):
+                if rev_outcome.owner_comment_id is not None:
+                    owner_cid = rev_outcome.owner_comment_id
+                if rev_outcome.detail_resolutions:
+                    resolutions.extend(
+                        dict(item) for item in rev_outcome.detail_resolutions
+                    )
+                if (
+                    rev_outcome.intent_record is not None
+                    and rev_outcome.intent_record.generation == grant.generation
+                ):
+                    if (
+                        rev_outcome.intent_comment_id is not None
+                        and rev_outcome.receipt_comment_id is not None
+                    ):
+                        resolutions.append(
+                            {
+                                "operation_id": rev_outcome.operation_id,
+                                "intent_comment_id": rev_outcome.intent_comment_id,
+                                "resolution": "receipt_present",
+                                "receipt_comment_id": rev_outcome.receipt_comment_id,
+                            }
+                        )
+                        verified_before_release = True
+                else:
+                    verified_before_release = rev_outcome.receipt_comment_id is not None
+                return (
+                    rev_outcome,
+                    "completed",
+                    None,
+                    owner_cid,
+                    resolutions,
+                    verified_before_release,
+                    cmd_result.updated_state,
+                    None,
+                    cmd_result.resolved_fingerprints,
+                    None,
+                )
+            if isinstance(rev_outcome, RecoveryPaused):
+                return (
+                    rev_outcome,
+                    "paused",
+                    rev_outcome.reason,
+                    owner_cid,
+                    resolutions,
+                    False,
+                    cmd_result.updated_state,
+                    None,
+                    (),
+                    None,
+                )
+            return (
+                rev_outcome,
+                "hold",
+                rev_outcome.blocker,
+                owner_cid,
+                resolutions,
+                False,
+                cmd_result.updated_state,
+                None,
+                (),
+                None,
+            )
+
+        review_payloads: Sequence[Mapping[str, Any]] | None = None
+        review_inv_sha: str | None = None
+        if cmd_result.should_refresh_check or cmd_result.should_recheck_approval:
+            review_payloads, review_inv_sha = load_latest_v6_review_envelope(
+                dual_client=dual_client,
+                owner=config.owner,
+                repo=config.repo,
+                pull_request=config.pull_request,
+                head_sha=config.head_sha,
+                event=config.event,
+                visibility=config.visibility,
+                granted_scopes=config.granted_scopes,
+                expected_app_id=expected_app_id,
+                expected_bot_login=config.expected_bot_login,
+                expected_bot_user_id=config.expected_bot_user_id,
+                now_epoch=self.clock(),
+                comments=issue_comments,
+            )
+
+        return (
+            None,
+            "completed",
+            cmd_result.diagnostic,
+            current_gen_owner_cid,
+            [],
+            True,
+            cmd_result.updated_state,
+            review_payloads,
+            cmd_result.resolved_fingerprints,
+            review_inv_sha,
+        )
+
     def _analyze_read_only(self, config: V6PilotRunConfig) -> V6PilotRunOutcome:
         """Use read-only admission and the same immutable batch plan as the writer."""
         calls: int | Literal["unknown"] = 0
@@ -918,7 +1346,7 @@ class V6PilotRunner:
                     ),
                 )
             if not trusted_cfg.github.writes:
-                if config.analyze_fresh_pr:
+                if config.analyze_fresh_pr and not _is_command_operation(config):
                     return self._analyze_read_only(config)
                 return self._write_outcome(
                     config,
@@ -1235,6 +1663,60 @@ class V6PilotRunner:
                 ),
             )
 
+        pre_loaded_maintainer_state: V6MaintainerState | None = None
+        if config.event == GitHubEventKind.PULL_REQUEST:
+            try:
+                pre_loaded_maintainer_state = load_v6_maintainer_state(
+                    dual_client=read_only_client,
+                    owner=config.owner,
+                    repo=config.repo,
+                    pull_request=config.pull_request,
+                    head_sha=config.head_sha,
+                    event=config.event,
+                    visibility=config.visibility,
+                    granted_scopes=config.granted_scopes,
+                    expected_app_id=effective_expected_app_id,
+                    expected_bot_login=config.expected_bot_login,
+                    expected_bot_user_id=config.expected_bot_user_id,
+                    now_epoch=self.clock(),
+                )
+            except ReviewSenseiError as exc:
+                diag = (
+                    getattr(exc, "diagnostic", None)
+                    or "v6_maintainer_state_load_failed"
+                )
+                self._emit_hold_summary(
+                    config,
+                    slot_key=slot_key,
+                    blocker=diag,
+                    missing_evidence=(redact_secrets(str(exc)),),
+                )
+                return self._write_outcome(
+                    config,
+                    V6PilotRunOutcome(
+                        status="hold",
+                        slot_key=slot_key,
+                        coordinator_state=current_state,
+                        generation=current_generation,
+                        lease_epoch=current_epoch,
+                        takeover_reconciliation=takeover_recon,
+                        diagnostic=diag,
+                    ),
+                )
+            if pre_loaded_maintainer_state.paused:
+                return self._write_outcome(
+                    config,
+                    V6PilotRunOutcome(
+                        status="skipped",
+                        slot_key=slot_key,
+                        coordinator_state=current_state,
+                        generation=current_generation,
+                        lease_epoch=current_epoch,
+                        takeover_reconciliation=takeover_recon,
+                        diagnostic="v6_paused_by_maintainer",
+                    ),
+                )
+
         if config.workflow_operation is not None:
             try:
                 config.workflow_operation.verify()
@@ -1286,6 +1768,12 @@ class V6PilotRunner:
         post_approval_review_id: int | None = None
         post_resolved_thread_ids: tuple[str, ...] = ()
         post_delivery_client: DualCredentialGitHubClient | None = None
+        post_maintainer_state: V6MaintainerState | None = pre_loaded_maintainer_state
+        post_reassessed_fps: tuple[str, ...] = ()
+        post_review_payloads: Sequence[Mapping[str, Any]] | None = None
+        post_extra_resolved_fps: tuple[str, ...] = ()
+        post_inventory_sha256: str | None = None
+        skip_post_delivery = False
         effective_configuration = default_configuration()
         try:
             app_transport = self.app_transport_factory(grant)
@@ -1442,126 +1930,257 @@ class V6PilotRunner:
                 policy_digest=resolved_policy_digest,
                 configuration_digest=resolved_config_digest,
                 fresh_analysis_context_loader=fresh_context_loader,
+                review_remaining=(
+                    config.review_remaining
+                    or (
+                        config.workflow_operation is not None
+                        and config.workflow_operation.review_remaining
+                    )
+                ),
             )
 
-            reaction_id = self._best_effort_add_mention_reaction(
-                dual_client=dual_client,
-                config=config,
-            )
-            try:
-                if takeover_recon is not None and takeover_recon.adopted_effects:
-                    guard = NoProgressGuard(operation_id=config.operation_id)
-                    current_gen_owner_cid = engine._persist_owner_marker_if_needed(
-                        request=request,
-                        guard=guard,
-                        prior_hint=None,
-                        existing_owners=takeover_recon.owner_lineage,
-                    )
-                    adopted_receipt: CompletionReceiptRecord | None = None
-                    adopted_effect_id: str | int | None = None
-                    adopted_receipt_cid: int | None = None
-                    for adopted_intent, effect_id in takeover_recon.adopted_effects:
-                        op_proof = grant.to_ownership_proof(
-                            operation_id=adopted_intent.operation_id,
-                            run_id=config.run_id,
-                            run_attempt=config.run_attempt,
-                        )
-                        op_request = replace(
-                            request,
-                            operation_id=adopted_intent.operation_id,
-                            ownership_proof=op_proof,
-                            effect_kind=adopted_intent.effect_kind,
-                        )
-                        rec, _, rcpt_cid = engine._persist_completion_receipt(
-                            request=op_request,
+            if _is_command_operation(config) and config.workflow_operation is not None:
+                (
+                    recovery_outcome,
+                    outcome_status,
+                    diag_code,
+                    current_gen_owner_cid,
+                    current_gen_resolutions,
+                    receipt_verified_before_release,
+                    post_maintainer_state,
+                    post_review_payloads,
+                    post_extra_resolved_fps,
+                    post_inventory_sha256,
+                ) = self._execute_maintainer_command(
+                    config=config,
+                    grant=grant,
+                    dual_client=dual_client,
+                    engine=engine,
+                    request=request,
+                    expected_app_id=effective_expected_app_id or grant.app_id,
+                )
+                skip_post_delivery = (
+                    recovery_outcome is None and post_review_payloads is None
+                )
+            else:
+                reaction_id = self._best_effort_add_mention_reaction(
+                    dual_client=dual_client,
+                    config=config,
+                )
+                try:
+                    if takeover_recon is not None and takeover_recon.adopted_effects:
+                        guard = NoProgressGuard(operation_id=config.operation_id)
+                        current_gen_owner_cid = engine._persist_owner_marker_if_needed(
+                            request=request,
                             guard=guard,
                             prior_hint=None,
-                            github_effect_id=effect_id,
-                            payload_sha256=adopted_intent.payload_sha256,
+                            existing_owners=takeover_recon.owner_lineage,
                         )
-                        if adopted_intent.operation_id == config.operation_id:
-                            adopted_receipt = rec
-                            adopted_effect_id = effect_id
-                            adopted_receipt_cid = rcpt_cid
-                    if adopted_receipt is not None and adopted_effect_id is not None:
-                        adopted_payloads = next(
-                            (
-                                ur.findings_payload
-                                for ur in takeover_recon.pending_unresolved_results
-                                if ur.operation_id == config.operation_id
-                                and ur.pr_head_sha == grant.head_sha
-                                and ur.payload_sha256 == adopted_receipt.payload_sha256
-                            ),
-                            (),
-                        )
-                        recovery_outcome = RecoveryCompleted(
-                            operation_id=config.operation_id,
-                            pr_head_sha=grant.head_sha,
-                            receipt=adopted_receipt,
-                            github_effect_id=adopted_effect_id,
-                            reconciled_from_existing_effect=True,
-                            used_pr_resident_result=False,
-                            readback_gets_emitted=0,
-                            model_calls_started=0,
-                            owner_comment_id=current_gen_owner_cid,
-                            receipt_comment_id=adopted_receipt_cid,
-                            published_payloads=adopted_payloads,
-                        )
-                        receipt_verified_before_release = (
-                            adopted_receipt_cid is not None
-                        )
-
-                if recovery_outcome is None:
-                    recovery_outcome = engine.recover_and_publish(request)
-                    if isinstance(recovery_outcome, RecoveryCompleted):
-                        if recovery_outcome.owner_comment_id is not None:
-                            current_gen_owner_cid = recovery_outcome.owner_comment_id
-                        if recovery_outcome.detail_resolutions:
-                            current_gen_resolutions.extend(
-                                dict(item)
-                                for item in recovery_outcome.detail_resolutions
+                        adopted_receipt: CompletionReceiptRecord | None = None
+                        adopted_effect_id: str | int | None = None
+                        adopted_receipt_cid: int | None = None
+                        for (
+                            adopted_intent,
+                            effect_id,
+                        ) in takeover_recon.adopted_effects:
+                            op_proof = grant.to_ownership_proof(
+                                operation_id=adopted_intent.operation_id,
+                                run_id=config.run_id,
+                                run_attempt=config.run_attempt,
                             )
+                            op_request = replace(
+                                request,
+                                operation_id=adopted_intent.operation_id,
+                                ownership_proof=op_proof,
+                                effect_kind=adopted_intent.effect_kind,
+                            )
+                            rec, _, rcpt_cid = engine._persist_completion_receipt(
+                                request=op_request,
+                                guard=guard,
+                                prior_hint=None,
+                                github_effect_id=effect_id,
+                                payload_sha256=adopted_intent.payload_sha256,
+                            )
+                            if adopted_intent.operation_id == config.operation_id:
+                                adopted_receipt = rec
+                                adopted_effect_id = effect_id
+                                adopted_receipt_cid = rcpt_cid
                         if (
-                            recovery_outcome.intent_record is not None
-                            and recovery_outcome.intent_record.generation
-                            == grant.generation
+                            adopted_receipt is not None
+                            and adopted_effect_id is not None
                         ):
-                            if (
-                                recovery_outcome.intent_comment_id is not None
-                                and recovery_outcome.receipt_comment_id is not None
-                            ):
-                                current_gen_resolutions.append(
-                                    {
-                                        "operation_id": recovery_outcome.operation_id,
-                                        "intent_comment_id": recovery_outcome.intent_comment_id,
-                                        "resolution": "receipt_present",
-                                        "receipt_comment_id": recovery_outcome.receipt_comment_id,
-                                    }
-                                )
-                                receipt_verified_before_release = True
-                            else:
-                                receipt_verified_before_release = False
-                        else:
-                            receipt_verified_before_release = (
-                                recovery_outcome.receipt_comment_id is not None
+                            adopted_payloads = next(
+                                (
+                                    ur.findings_payload
+                                    for ur in takeover_recon.pending_unresolved_results
+                                    if ur.operation_id == config.operation_id
+                                    and ur.pr_head_sha == grant.head_sha
+                                    and ur.payload_sha256
+                                    == adopted_receipt.payload_sha256
+                                ),
+                                (),
                             )
-            finally:
-                if reaction_id is not None:
-                    self._best_effort_remove_mention_reaction(
-                        dual_client=dual_client,
-                        config=config,
-                        reaction_id=reaction_id,
-                    )
+                            recovery_outcome = RecoveryCompleted(
+                                operation_id=config.operation_id,
+                                pr_head_sha=grant.head_sha,
+                                receipt=adopted_receipt,
+                                github_effect_id=adopted_effect_id,
+                                reconciled_from_existing_effect=True,
+                                used_pr_resident_result=False,
+                                readback_gets_emitted=0,
+                                model_calls_started=0,
+                                owner_comment_id=current_gen_owner_cid,
+                                receipt_comment_id=adopted_receipt_cid,
+                                published_payloads=adopted_payloads,
+                            )
+                            receipt_verified_before_release = (
+                                adopted_receipt_cid is not None
+                            )
 
-            if isinstance(recovery_outcome, RecoveryCompleted):
-                outcome_status = "completed"
-                diag_code = None
-            elif isinstance(recovery_outcome, RecoveryPaused):
-                outcome_status = "paused"
-                diag_code = recovery_outcome.reason
-            else:
-                outcome_status = "hold"
-                diag_code = recovery_outcome.blocker
+                    if recovery_outcome is None:
+                        recovery_outcome = engine.recover_and_publish(request)
+                        if isinstance(recovery_outcome, RecoveryCompleted):
+                            if recovery_outcome.owner_comment_id is not None:
+                                current_gen_owner_cid = (
+                                    recovery_outcome.owner_comment_id
+                                )
+                            if recovery_outcome.detail_resolutions:
+                                current_gen_resolutions.extend(
+                                    dict(item)
+                                    for item in recovery_outcome.detail_resolutions
+                                )
+                            if (
+                                recovery_outcome.intent_record is not None
+                                and recovery_outcome.intent_record.generation
+                                == grant.generation
+                            ):
+                                if (
+                                    recovery_outcome.intent_comment_id is not None
+                                    and recovery_outcome.receipt_comment_id is not None
+                                ):
+                                    current_gen_resolutions.append(
+                                        {
+                                            "operation_id": recovery_outcome.operation_id,
+                                            "intent_comment_id": recovery_outcome.intent_comment_id,
+                                            "resolution": "receipt_present",
+                                            "receipt_comment_id": recovery_outcome.receipt_comment_id,
+                                        }
+                                    )
+                                    receipt_verified_before_release = True
+                                else:
+                                    receipt_verified_before_release = False
+                            else:
+                                receipt_verified_before_release = (
+                                    recovery_outcome.receipt_comment_id is not None
+                                )
+                finally:
+                    if reaction_id is not None:
+                        self._best_effort_remove_mention_reaction(
+                            dual_client=dual_client,
+                            config=config,
+                            reaction_id=reaction_id,
+                        )
+
+                if isinstance(recovery_outcome, RecoveryCompleted):
+                    outcome_status = "completed"
+                    diag_code = None
+                    if _is_reply_operation(config):
+                        cleared_fps = _extract_reassessment_cleared_fingerprints(
+                            recovery_outcome.published_payloads,
+                            head_sha=config.head_sha,
+                        )
+                        if cleared_fps:
+                            current_ms_state = load_v6_maintainer_state(
+                                dual_client=dual_client,
+                                owner=config.owner,
+                                repo=config.repo,
+                                pull_request=config.pull_request,
+                                head_sha=config.head_sha,
+                                event=config.event,
+                                visibility=config.visibility,
+                                granted_scopes=config.granted_scopes,
+                                expected_app_id=effective_expected_app_id
+                                or grant.app_id,
+                                expected_bot_login=config.expected_bot_login,
+                                expected_bot_user_id=config.expected_bot_user_id,
+                                now_epoch=self.clock(),
+                            )
+                            state_rec, updated_ms_state = (
+                                record_reassessed_human_fingerprints(
+                                    previous_state=current_ms_state,
+                                    operation_id=config.operation_id,
+                                    head_sha=config.head_sha,
+                                    cleared_fingerprints=cleared_fps,
+                                    actor=config.expected_bot_login
+                                    or "reviewsensei[bot]",
+                                    updated_at=_iso_utc_from_ms(
+                                        int(self.clock() * 1000)
+                                    ),
+                                )
+                            )
+                            if state_rec is not None:
+                                dual_client.execute(
+                                    "write_intent_comment",
+                                    method="POST",
+                                    path=(
+                                        f"/repos/{config.owner}/{config.repo}/issues/"
+                                        f"{config.pull_request}/comments"
+                                    ),
+                                    event=config.event,
+                                    visibility=config.visibility,
+                                    granted_scopes=config.granted_scopes,
+                                    credential_kind=CredentialKind.APP_BROKER,
+                                    body={
+                                        "body": format_maintainer_state_comment(
+                                            state_rec
+                                        )
+                                    },
+                                    now_epoch=self.clock(),
+                                )
+                            post_maintainer_state = updated_ms_state
+                            post_reassessed_fps = cleared_fps
+                            post_review_payloads, post_inventory_sha256 = (
+                                load_latest_v6_review_envelope(
+                                    dual_client=dual_client,
+                                    owner=config.owner,
+                                    repo=config.repo,
+                                    pull_request=config.pull_request,
+                                    head_sha=config.head_sha,
+                                    event=config.event,
+                                    visibility=config.visibility,
+                                    granted_scopes=config.granted_scopes,
+                                    expected_app_id=effective_expected_app_id
+                                    or grant.app_id,
+                                    expected_bot_login=config.expected_bot_login,
+                                    expected_bot_user_id=config.expected_bot_user_id,
+                                    now_epoch=self.clock(),
+                                )
+                            )
+                    elif post_maintainer_state is None:
+                        try:
+                            post_maintainer_state = load_v6_maintainer_state(
+                                dual_client=dual_client,
+                                owner=config.owner,
+                                repo=config.repo,
+                                pull_request=config.pull_request,
+                                head_sha=config.head_sha,
+                                event=config.event,
+                                visibility=config.visibility,
+                                granted_scopes=config.granted_scopes,
+                                expected_app_id=effective_expected_app_id
+                                or grant.app_id,
+                                expected_bot_login=config.expected_bot_login,
+                                expected_bot_user_id=config.expected_bot_user_id,
+                                now_epoch=self.clock(),
+                            )
+                        except ReviewSenseiError:
+                            post_maintainer_state = None
+                elif isinstance(recovery_outcome, RecoveryPaused):
+                    outcome_status = "paused"
+                    diag_code = recovery_outcome.reason
+                else:
+                    outcome_status = "hold"
+                    diag_code = recovery_outcome.blocker
         except (ReviewSenseiError, V6CoordinatorError) as exc:
             diag_code = getattr(exc, "diagnostic", None) or "v6_runner_failed_closed"
             self._emit_hold_summary(
@@ -1579,7 +2198,7 @@ class V6PilotRunner:
             outcome_status = "hold"
             receipt_verified_before_release = False
         finally:
-            if post_delivery_client is not None:
+            if post_delivery_client is not None and not skip_post_delivery:
                 try:
                     post_outcome = run_v6_post_delivery(
                         dual_client=post_delivery_client,
@@ -1601,6 +2220,11 @@ class V6PilotRunner:
                         expected_bot_login=config.expected_bot_login,
                         expected_bot_user_id=config.expected_bot_user_id,
                         now_epoch=self.clock(),
+                        maintainer_state=post_maintainer_state,
+                        reassessed_human_fingerprints=post_reassessed_fps,
+                        inventory_sha256=post_inventory_sha256,
+                        review_published_payloads=post_review_payloads,
+                        extra_resolved_fingerprints=post_extra_resolved_fps,
                     )
                     post_check_run_id = post_outcome.check_run_id
                     post_check_conclusion = post_outcome.check_conclusion
@@ -1948,6 +2572,8 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
         scope = f"v6:{options.repository_id}:{options.pull_request}"
         if operation.conversation is not None:
             operation_id = f"{scope}:{operation.operation}:{operation.source_id}"
+        elif operation.operation == "command" and operation.source_id is not None:
+            operation_id = f"{scope}:command:{operation.source_id}"
         elif options.event == "workflow_dispatch":
             operation_id = f"{scope}:dispatch:{run_id}"
         elif operation.source_id is not None:
@@ -2011,8 +2637,26 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
             config,
             workflow_operation=operation,
             pre_publish_head_verifier=operation.verify,
+            review_remaining=operation.review_remaining,
         )
-        if operation.conversation is not None:
+        if operation.operation == "command":
+            reply_cap = (
+                "inline_reply" if operation.command_kind == "inline" else "issue_reply"
+            )
+            cmd_capabilities: tuple[str, ...] = (
+                (reply_cap, "review_publish", "check_publish", "thread_resolve")
+                if writes_enabled
+                else (reply_cap,)
+            )
+            config = replace(
+                config,
+                effect_kind="command",
+                effect_endpoint_id="command",
+                capabilities=cmd_capabilities,
+                source_comment_id=operation.source_id,
+                source_kind=operation.command_kind,
+            )
+        elif operation.conversation is not None:
             target = (
                 f"/repos/{options.repository}/issues/{options.pull_request}/comments"
                 if operation.operation == "issue_reply"
@@ -2020,8 +2664,13 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
             )
             mention = operation
             mention_capabilities: tuple[str, ...] = (
-                ("inline_reply", "thread_resolve")
-                if mention.operation == "inline_reply" and writes_enabled
+                (
+                    mention.operation,
+                    "review_publish",
+                    "check_publish",
+                    "thread_resolve",
+                )
+                if writes_enabled
                 else (mention.operation,)
             )
             config = replace(

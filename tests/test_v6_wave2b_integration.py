@@ -1,0 +1,980 @@
+"""End-to-end integration tests for Wave 2B (Gaps #2, #3, and #9)."""
+
+from __future__ import annotations
+
+import copy
+import io
+import json
+import os
+import tempfile
+import unittest
+from contextlib import ExitStack, redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import Mock, patch
+
+from review_sensei_github.http import GitHubHttp
+from review_sensei_github.publication import (
+    finding_instance_marker,
+    finding_marker,
+)
+from review_sensei_github.v6_coordinator_client import V6CoordinatorClient
+from review_sensei_github.v6_credential_matrix import GitHubEventKind
+from review_sensei_github.v6_fresh_analysis import (
+    V6FreshAnalysisContext,
+    V6PlannedBatch,
+    _review_result_to_unresolved_payload,
+)
+from review_sensei_github.v6_maintainer_commands import load_v6_maintainer_state
+from review_sensei_github.v6_pilot_runner import (
+    V6PilotRunConfig,
+    run_v6_pilot,
+    run_v6_pilot_cli,
+)
+from review_sensei_github.v6_recovery_ledger import (
+    BatchOutputRecord,
+    BatchPlanRecord,
+    MaintainerStateRecord,
+    UnresolvedResultRecord,
+    canonical_sha256,
+    extract_v6_record_markers,
+    format_v6_record_marker,
+    record_to_dict,
+)
+from review_sensei_github.v6_workflow_event import resolve_workflow_event
+
+from review_sensei.context import finding_lifecycle_for_comment
+from review_sensei.errors import ReviewInputError
+from review_sensei.human_assessment import finding_instance_fingerprint
+from review_sensei.models import ProviderResponse, ReviewComment, ReviewResult
+from review_sensei.presentation import assign_finding_identifiers
+from tests.test_v6_one_writer_runner import (
+    APP_ID,
+    HEAD_A,
+    OWNER,
+    PR_NUMBER,
+    REPO,
+    REPO_ID,
+    WORKFLOW_SHA,
+    _ScriptedTransport,
+    _SimulatedCoordinatorStore,
+    _SimulatedPRSurface,
+)
+
+BASE_SHA = "b" * 40
+
+
+class _Wave2BHarness(unittest.TestCase):
+    """Shared offline PR + coordinator + workflow CLI harness for Wave 2B E2E tests."""
+
+    def setUp(self) -> None:
+        self.sandbox = ExitStack()
+        self.addCleanup(self.sandbox.close)
+        self.tmp = Path(self.sandbox.enter_context(tempfile.TemporaryDirectory()))
+        self.slug = f"{OWNER}/{REPO}"
+        self.repo_info = {
+            "full_name": self.slug,
+            "id": REPO_ID,
+            "fork": False,
+            "default_branch": "main",
+        }
+        self.pull = {
+            "state": "open",
+            "number": PR_NUMBER,
+            "draft": False,
+            "title": "Wave 2B integration change",
+            "base": {"repo": self.repo_info, "sha": BASE_SHA, "ref": "main"},
+            "head": {"repo": self.repo_info, "sha": HEAD_A, "ref": "feature"},
+        }
+        self.actor = {"type": "User", "id": 42, "login": "maintainer"}
+        self.actor_permission = "write"
+        self.files = [
+            {
+                "filename": "src/a.py",
+                "patch": "@@ -1,2 +1,3 @@\n def check(data):\n+    if len(data) > MAX_SIZE: raise ValueError('too big')\n     return data\n",
+            },
+            {
+                "filename": "src/b.py",
+                "patch": "@@ -1,2 +1,3 @@\n def validate(token):\n+    if not token: raise ValueError('missing token')\n     return token\n",
+            },
+        ]
+        self.root_inline = {
+            "id": 17,
+            "updated_at": "2026-11-29T00:00:00Z",
+            "created_at": "2026-11-29T00:00:00Z",
+            "body": "Initial review comment",
+            "user": self.actor,
+            "author_association": "MEMBER",
+            "issue_url": f"https://api.github.com/repos/{self.slug}/issues/{PR_NUMBER}",
+            "pull_request_url": f"https://api.github.com/repos/{self.slug}/pulls/{PR_NUMBER}",
+            "diff_hunk": "@@ -1,2 +1,3 @@\n+pass",
+            "path": "src/a.py",
+            "in_reply_to_id": None,
+        }
+        self.source_comment = {
+            "id": 18,
+            "updated_at": "2026-11-29T01:00:00Z",
+            "created_at": "2026-11-29T01:00:00Z",
+            "body": "@reviewsensei review status",
+            "user": self.actor,
+            "author_association": "OWNER",
+            "issue_url": f"https://api.github.com/repos/{self.slug}/issues/{PR_NUMBER}",
+            "pull_request_url": f"https://api.github.com/repos/{self.slug}/pulls/{PR_NUMBER}",
+            "diff_hunk": "@@ -1,2 +1,3 @@\n+pass",
+            "path": "src/a.py",
+            "in_reply_to_id": 17,
+        }
+        self.pr = _SimulatedPRSurface(
+            head_sha=HEAD_A, enable_v6_post_delivery_graphql=True
+        )
+        self.now = 1_764_380_000.0
+        self.store = _SimulatedCoordinatorStore(clock=lambda: self.now, pr=self.pr)
+        self.coordinator = V6CoordinatorClient(
+            base_url="https://coordinator.invalid",
+            oidc_token_provider=lambda: "fixture",
+            opener=self.store.opener,
+            clock=lambda: self.now,
+        )
+        self.captured_configs: list[V6PilotRunConfig] = []
+
+        self.http = GitHubHttp(opener=Mock(side_effect=AssertionError("network")))
+        self.http.request = Mock(side_effect=self._http_get)
+        self.http.paginate = Mock(side_effect=self._http_paginate)
+
+        self.provider = SimpleNamespace(
+            name="fixture",
+            model="fixture",
+            complete=Mock(
+                return_value=ProviderResponse(
+                    text='{"body":"Acknowledged.","resolve":false}',
+                    provider="fixture",
+                )
+            ),
+        )
+        self.sandbox.enter_context(
+            patch(
+                "review_sensei_github.v6_workflow_event.workflow_reader",
+                return_value=self.http,
+            )
+        )
+        self.sandbox.enter_context(
+            patch(
+                "review_sensei_github.v6_pilot_runner.V6CoordinatorClient",
+                return_value=self.coordinator,
+            )
+        )
+
+        def _run_pilot(cfg: V6PilotRunConfig, **kwargs: Any) -> Any:
+            self.captured_configs.append(cfg)
+            return run_v6_pilot(
+                cfg,
+                coordinator=self.coordinator,
+                workflow_token_transport=_ScriptedTransport(self.pr.handle_wf),
+                app_transport_factory=lambda _g: _ScriptedTransport(self.pr.handle_app),
+                clock=lambda: self.now,
+                sleeper=lambda _s: None,
+                broker_fence_verifier=lambda _p: {
+                    "repository_id": REPO_ID,
+                    "pull_request": PR_NUMBER,
+                    "pr_head_sha": HEAD_A,
+                    "pr_state": "open",
+                    "active_writer_epoch": self.store.lease_epoch,
+                    "active_run_id": 5002,
+                    "active_run_attempt": 1,
+                    "run_status": "in_progress",
+                    "verified_by_broker": True,
+                },
+            )
+
+        self.sandbox.enter_context(
+            patch(
+                "review_sensei_github.v6_pilot_runner.run_v6_pilot",
+                side_effect=_run_pilot,
+            )
+        )
+        self.registry = self.sandbox.enter_context(
+            patch("review_sensei_github.v6_workflow_event.default_registry")
+        )
+        self.registry.return_value.create.return_value = self.provider
+        self.sandbox.enter_context(
+            patch.dict(
+                os.environ,
+                {
+                    "GITHUB_TOKEN": "fixture",
+                    "GITHUB_ACTOR": "maintainer",
+                    "GITHUB_TRIGGERING_ACTOR": "maintainer",
+                    "GITHUB_ACTOR_ID": "42",
+                    "GITHUB_REPOSITORY": self.slug,
+                    "GITHUB_REPOSITORY_ID": str(REPO_ID),
+                    "GITHUB_RUN_ID": "5002",
+                    "GITHUB_RUN_ATTEMPT": "1",
+                    "GITHUB_API_URL": "https://api.github.com",
+                },
+                clear=True,
+            )
+        )
+        (self.tmp / ".reviewsensei.yml").write_text(
+            "schema: 1\ngithub:\n  writes: true\n  reviews: auto-approve\n",
+            encoding="utf-8",
+        )
+
+    def _http_get(
+        self, method: str, path: str, *, token: str
+    ) -> tuple[int, dict[str, Any]]:
+        self.assertEqual(method, "GET")
+        if path.endswith(f"/pulls/{PR_NUMBER}"):
+            return 200, self.pull
+        if path.endswith("/collaborators/maintainer/permission"):
+            return 200, {"permission": self.actor_permission, "user": self.actor}
+        if path.endswith(f"/comments/{self.source_comment['id']}"):
+            return 200, self.source_comment
+        if path.endswith(f"/comments/{self.root_inline['id']}"):
+            return 200, self.root_inline
+        for rc in self.pr.review_comments:
+            if path.endswith(f"/comments/{rc['id']}"):
+                return 200, rc
+        for ic in self.pr.comments:
+            if path.endswith(f"/comments/{ic['id']}"):
+                return 200, ic
+        if "/contents/" in path:
+            return 404, {}
+        self.fail(f"unexpected GET {path}")
+
+    def _http_paginate(
+        self, *, path: str, token: str, **kwargs: Any
+    ) -> list[dict[str, Any]]:
+        if path.endswith("/files"):
+            return list(self.files)
+        if path.endswith(f"/issues/{PR_NUMBER}/comments"):
+            return list(self.pr.comments)
+        if path.endswith(f"/pulls/{PR_NUMBER}/comments"):
+            return [self.root_inline, self.source_comment, *self.pr.review_comments]
+        if path.endswith(f"/pulls/{PR_NUMBER}/reviews"):
+            return list(self.pr.reviews)
+        self.fail(f"unexpected paginate {path}")
+
+    def _event(self, kind: str) -> dict[str, Any]:
+        ev: dict[str, Any] = {"repository": self.repo_info, "sender": self.actor}
+        if kind == "workflow_dispatch":
+            ev["inputs"] = {
+                "operation": "review",
+                "pull_request_number": str(PR_NUMBER),
+                "review_remaining": "false",
+            }
+        elif kind == "issue_comment":
+            ev.update(
+                action="created",
+                comment=self.source_comment,
+                issue={"number": PR_NUMBER, "pull_request": {}},
+            )
+        elif kind == "pull_request_review_comment":
+            ev.update(
+                action="created",
+                comment=self.source_comment,
+                pull_request=self.pull,
+            )
+        else:
+            ev.update(action="opened", pull_request=self.pull)
+        return copy.deepcopy(ev)
+
+    def _invoke_cli(
+        self, kind: str, payload: dict[str, Any] | None = None
+    ) -> tuple[int, dict[str, Any]]:
+        event_path = self.tmp / "event.json"
+        event_path.write_text(
+            json.dumps(payload if payload is not None else self._event(kind)),
+            encoding="utf-8",
+        )
+        ref = (
+            f"refs/pull/{PR_NUMBER}/merge"
+            if kind in {"pull_request", "pull_request_review_comment"}
+            else "refs/heads/main"
+        )
+        head = HEAD_A if ref.endswith("/merge") else ""
+        outcome_path = self.tmp / "outcome.json"
+        env = {
+            "GITHUB_EVENT_NAME": kind,
+            "GITHUB_EVENT_PATH": str(event_path),
+            "GITHUB_REF": ref,
+            "EVENT_KIND": kind,
+            "PULL_REQUEST": str(PR_NUMBER),
+            "HEAD_SHA": head,
+            "REPOSITORY": self.slug,
+            "REPOSITORY_ID": str(REPO_ID),
+            "POLICY_ROOT": str(self.tmp),
+        }
+        with patch.dict(os.environ, env), redirect_stdout(io.StringIO()):
+            rc = run_v6_pilot_cli(
+                [
+                    "--repository",
+                    self.slug,
+                    "--repository-id",
+                    str(REPO_ID),
+                    "--pull-request",
+                    str(PR_NUMBER),
+                    "--workflow-sha",
+                    WORKFLOW_SHA,
+                    "--event",
+                    kind,
+                    "--head-sha",
+                    head,
+                    "--analyze-fresh-pr",
+                    "--workflow-event-path",
+                    str(event_path),
+                    "--policy-root",
+                    str(self.tmp),
+                    "--outcome",
+                    str(outcome_path),
+                    "--step-summary-path",
+                    str(self.tmp / "summary"),
+                ]
+            )
+        return rc, json.loads(outcome_path.read_text(encoding="utf-8"))
+
+    def _seed_review_envelope_and_thread(
+        self,
+        *,
+        comments: tuple[ReviewComment, ...],
+        review_status: str = "complete",
+        inventory_sha256: str | None = None,
+    ) -> list[str]:
+        result = ReviewResult(
+            summary="Review complete",
+            comments=comments,
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status=review_status,
+        )
+        payloads, digests = _review_result_to_unresolved_payload(
+            result,
+            diff_sha256="d" * 64,
+            binding_metadata=(
+                {"inventory_sha256": inventory_sha256}
+                if inventory_sha256 is not None
+                else None
+            ),
+        )
+        env = dict(payloads[0])
+        if inventory_sha256 is not None:
+            env["inventory_sha256"] = inventory_sha256
+        final_payloads = (env,)
+        rec = UnresolvedResultRecord(
+            record_id="unresolved:op-initial-review",
+            operation_id="op-initial-review",
+            pr_head_sha=HEAD_A,
+            payload_sha256=canonical_sha256(final_payloads),
+            findings_payload=final_payloads,
+            required_evidence_digests=tuple(digests),
+        )
+        self.pr.add_comment(format_v6_record_marker(rec), is_app=True)
+        self.pr.add_review(
+            "Review complete", commit_id=HEAD_A, is_app=True, state="COMMENTED"
+        )
+        fps: list[str] = []
+        for idx, c in enumerate(comments):
+            inst_fp = finding_instance_fingerprint(c)
+            concern_fp = finding_lifecycle_for_comment(c).fingerprint
+            fps.append(inst_fp)
+            if c.line is not None:
+                thread_body = (
+                    f"{c.body}\n\n"
+                    f"{finding_instance_marker(c)}\n\n"
+                    f"{finding_marker(repository_id=REPO_ID, pull_request=PR_NUMBER, head_sha=HEAD_A, base_sha=BASE_SHA, result=result, blocking=c.blocks_approval, fingerprint=concern_fp, needs_human=c.needs_human)}"
+                )
+                self.pr.review_threads.append(
+                    {
+                        "id": f"THREAD-{idx + 1}",
+                        "isResolved": False,
+                        "comments": {
+                            "nodes": [
+                                {
+                                    "databaseId": 1000 + idx,
+                                    "body": thread_body,
+                                    "author": {
+                                        "login": "reviewsensei",
+                                        "__typename": "Bot",
+                                    },
+                                }
+                            ]
+                        },
+                    }
+                )
+        return fps
+
+
+class V6Wave2BIntegrationTests(_Wave2BHarness):
+    """End-to-end integration tests for Gaps #2, #3, and #9."""
+
+    def test_gap2_issue_and_inline_maintainer_commands_and_pause_gating(self) -> None:
+        blocking_comment = ReviewComment(
+            path="src/a.py",
+            line=2,
+            body="Missing explicit bounds check.",
+            blocking=True,
+            effective_blocking=True,
+        )
+        self._seed_review_envelope_and_thread(comments=(blocking_comment,))
+        concern_fp = finding_lifecycle_for_comment(blocking_comment).fingerprint
+        rs_id = assign_finding_identifiers([concern_fp])[concern_fp]
+
+        # 1. Pause via issue_comment persists MaintainerStateRecord(paused=True).
+        self.source_comment = {
+            **self.source_comment,
+            "id": 201,
+            "body": "@reviewsensei review pause",
+        }
+        rc_pause, out_pause = self._invoke_cli("issue_comment")
+        self.assertEqual(rc_pause, 0, out_pause)
+        self.assertEqual(out_pause["status"], "completed")
+        self.assertTrue(out_pause["lease_released"])
+        state = load_v6_maintainer_state(self.pr.comments, head_sha=HEAD_A)
+        self.assertTrue(state.paused)
+
+        # 2. Automatic pull_request event skips cleanly with exit code 0 while paused (zero acquire, zero model calls).
+        acq_before = sum(
+            1 for route, _ in self.store.calls if route == "/github/v6/lease/acquire"
+        )
+        rc_pr_paused, out_pr_paused = self._invoke_cli("pull_request")
+        self.assertEqual(rc_pr_paused, 0, out_pr_paused)
+        self.assertEqual(out_pr_paused["status"], "skipped")
+        self.assertEqual(out_pr_paused["diagnostic"], "v6_paused_by_maintainer")
+        self.assertEqual(out_pr_paused["model_calls_started"], 0)
+        acq_after = sum(
+            1 for route, _ in self.store.calls if route == "/github/v6/lease/acquire"
+        )
+        self.assertEqual(acq_before, acq_after)
+
+        # 3. @reviewsensei verify while paused refuses to trigger a review.
+        self.source_comment = {
+            **self.source_comment,
+            "id": 202,
+            "body": "@reviewsensei verify",
+        }
+        rc_verify_paused, out_verify_paused = self._invoke_cli("issue_comment")
+        self.assertEqual(rc_verify_paused, 0, out_verify_paused)
+        self.assertEqual(out_verify_paused["status"], "completed")
+        self.assertEqual(out_verify_paused["diagnostic"], "v6_paused_by_maintainer")
+        self.assertTrue(out_verify_paused["lease_released"])
+        self.assertIn("paused", self.pr.comments[-1]["body"].lower())
+
+        # 4. @reviewsensei review status reports current paused & open finding state.
+        self.source_comment = {
+            **self.source_comment,
+            "id": 203,
+            "body": "@reviewsensei review status",
+        }
+        rc_status, out_status = self._invoke_cli("issue_comment")
+        self.assertEqual(rc_status, 0, out_status)
+        self.assertEqual(out_status["status"], "completed")
+        self.assertIn("Open blocking findings**: 1", self.pr.comments[-1]["body"])
+
+        # 5. @reviewsensei review continue unpauses; head already has complete review so no new review run.
+        self.source_comment = {
+            **self.source_comment,
+            "id": 204,
+            "body": "@reviewsensei review continue",
+        }
+        rc_cont, out_cont = self._invoke_cli("issue_comment")
+        self.assertEqual(rc_cont, 0, out_cont)
+        self.assertEqual(out_cont["status"], "completed")
+        state_unpaused = load_v6_maintainer_state(self.pr.comments, head_sha=HEAD_A)
+        self.assertFalse(state_unpaused.paused)
+
+        # 6. Inline review comment maintainer command (`override RS-... acceptable risk`)
+        # persists MaintainerStateRecord to PR issue comments, replies inline, resolves thread,
+        # refreshes check run to success, and publishes APPROVE!
+        self.source_comment = {
+            **self.source_comment,
+            "id": 205,
+            "body": f"@reviewsensei override {rs_id} acceptable risk",
+            "in_reply_to_id": 17,
+        }
+        rc_inline_ovr, out_inline_ovr = self._invoke_cli("pull_request_review_comment")
+        self.assertEqual(rc_inline_ovr, 0, out_inline_ovr)
+        self.assertEqual(out_inline_ovr["status"], "completed")
+        self.assertTrue(out_inline_ovr["lease_released"])
+        self.assertEqual(out_inline_ovr["check_conclusion"], "success")
+        self.assertIsNotNone(out_inline_ovr["approval_review_id"])
+        self.assertEqual(out_inline_ovr["resolved_thread_ids"], ["THREAD-1"])
+        self.assertTrue(self.pr.review_threads[0]["isResolved"])
+        self.assertTrue(
+            any(
+                "Recorded human disposition" in rc["body"]
+                for rc in self.pr.review_comments
+            )
+        )
+        self.assertEqual(self.pr.reviews[-1]["state"], "APPROVED")
+
+        # 7. Unauthorized actor is rejected before acquiring write lease.
+        self.actor_permission = "read"
+        self.source_comment = {
+            **self.source_comment,
+            "id": 206,
+            "body": "@reviewsensei review pause",
+        }
+        acq_before_unauth = sum(
+            1 for route, _ in self.store.calls if route == "/github/v6/lease/acquire"
+        )
+        with self.assertRaisesRegex(
+            ReviewInputError, "v6_rescan_permission_unverified"
+        ):
+            self._invoke_cli("issue_comment")
+        acq_after_unauth = sum(
+            1 for route, _ in self.store.calls if route == "/github/v6/lease/acquire"
+        )
+        self.assertEqual(acq_before_unauth, acq_after_unauth)
+        self.actor_permission = "write"
+
+        # 8. Direct runner invocation with unauthorized author_association returns v6_unauthorized_maintainer_command.
+        fresh_pr = _SimulatedPRSurface(
+            head_sha=HEAD_A, enable_v6_post_delivery_graphql=True
+        )
+        fresh_store = _SimulatedCoordinatorStore(clock=lambda: self.now, pr=fresh_pr)
+        fresh_coord = V6CoordinatorClient(
+            base_url="https://coordinator.invalid",
+            oidc_token_provider=lambda: "fixture",
+            opener=fresh_store.opener,
+            clock=lambda: self.now,
+        )
+        self.source_comment = {
+            **self.source_comment,
+            "id": 207,
+            "body": "@reviewsensei review pause",
+            "author_association": "MEMBER",
+        }
+        unauth_payload = self._event("issue_comment")
+        op_cmd = resolve_workflow_event(
+            event=GitHubEventKind.ISSUE_COMMENT,
+            payload=unauth_payload,
+            repository=self.slug,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            expected_head=HEAD_A,
+            ref="refs/heads/main",
+            http=self.http,
+            token="fixture",
+        )
+        from dataclasses import replace as dc_replace
+
+        op_unauth_assoc = dc_replace(op_cmd, command_actor_association="NONE")
+        direct_out = run_v6_pilot(
+            V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:command:207",
+                event=GitHubEventKind.ISSUE_COMMENT,
+                capabilities=(
+                    "issue_reply",
+                    "review_publish",
+                    "check_publish",
+                    "thread_resolve",
+                ),
+                effect_kind="command",
+                effect_endpoint_id="command",
+                run_id=5002,
+                workflow_operation=op_unauth_assoc,
+                expected_app_id=APP_ID,
+            ),
+            coordinator=fresh_coord,
+            workflow_token_transport=_ScriptedTransport(fresh_pr.handle_wf),
+            app_transport_factory=lambda _g: _ScriptedTransport(fresh_pr.handle_app),
+            clock=lambda: self.now,
+            sleeper=lambda _s: None,
+        )
+        self.assertEqual(direct_out.status, "completed", direct_out.to_dict())
+        self.assertEqual(direct_out.diagnostic, "v6_unauthorized_maintainer_command")
+        self.assertFalse(
+            load_v6_maintainer_state(fresh_pr.comments, head_sha=HEAD_A).paused
+        )
+
+    def test_gap2_continue_and_verify_trigger_fresh_review_and_post_delivery(
+        self,
+    ) -> None:
+        batch = V6PlannedBatch(
+            "batch-000",
+            "@@ -1 +1 @@\n-old\n+new",
+            "b" * 64,
+            32,
+            ("src/a.py",),
+            ("h0",),
+            ("h0",),
+        )
+        service = SimpleNamespace(
+            review=Mock(
+                return_value=ReviewResult(
+                    summary="Clean verification review",
+                    comments=(),
+                    provider="fixture",
+                    model="fixture",
+                    review_status="complete",
+                )
+            )
+        )
+        context = V6FreshAnalysisContext(
+            owner=OWNER,
+            repo=REPO,
+            pull_request=PR_NUMBER,
+            pr_title="Change",
+            base_sha=BASE_SHA,
+            merge_base_sha=BASE_SHA,
+            head_sha=HEAD_A,
+            inventory_sha256="c" * 64,
+            inventory=(
+                {
+                    "path": "src/a.py",
+                    "status": "modified",
+                    "disposition": "text",
+                    "hunk_ids": ["h0"],
+                },
+            ),
+            non_text_changes=(),
+            policy_digest="d" * 64,
+            configuration_digest="e" * 64,
+            max_provider_calls=2,
+            planned_batches=(batch,),
+            all_expected_hunk_ids=("h0",),
+            sub_hunks_by_parent={},
+            combined_diff_sha256="f" * 64,
+            provider_name="fixture",
+            model_name="fixture",
+            service=service,
+        )
+
+        # Seed paused state with NO review yet on HEAD_A.
+        paused_rec = MaintainerStateRecord(
+            record_id="maintainer-state:seed-pause",
+            operation_id="op-seed-pause",
+            pr_head_sha=HEAD_A,
+            paused=True,
+            actor="maintainer",
+            updated_at="2025-11-29T00:10:00Z",
+        )
+        self.pr.add_comment(format_v6_record_marker(paused_rec), is_app=True)
+
+        with patch(
+            "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
+            return_value=context,
+        ):
+            # 1. @reviewsensei review continue unpauses and triggers initial review -> check success + APPROVE!
+            self.source_comment = {
+                **self.source_comment,
+                "id": 301,
+                "body": "@reviewsensei review continue",
+            }
+            rc_cont, out_cont = self._invoke_cli("issue_comment")
+            self.assertEqual(rc_cont, 0, out_cont)
+            self.assertEqual(out_cont["status"], "completed")
+            self.assertTrue(out_cont["lease_released"])
+            self.assertEqual(out_cont["check_conclusion"], "success")
+            self.assertIsNotNone(out_cont["approval_review_id"])
+            self.assertEqual(service.review.call_count, 1)
+
+            # 2. Automatic pull_request event is NO LONGER skipped once unpaused.
+            rc_pr, out_pr = self._invoke_cli("pull_request")
+            self.assertEqual(rc_pr, 0, out_pr)
+            self.assertEqual(out_pr["status"], "completed")
+            self.assertEqual(out_pr["model_calls_started"], 0)
+
+            # 3. @reviewsensei verify triggers a fresh verification review even though head already has one.
+            self.source_comment = {
+                **self.source_comment,
+                "id": 302,
+                "body": "@reviewsensei verify",
+            }
+            rc_verify, out_verify = self._invoke_cli("issue_comment")
+            self.assertEqual(rc_verify, 0, out_verify)
+            self.assertEqual(out_verify["status"], "completed")
+            self.assertTrue(out_verify["lease_released"])
+            self.assertEqual(out_verify["check_conclusion"], "success")
+            self.assertEqual(service.review.call_count, 2)
+
+    def test_gap3_review_remaining_routes_from_dispatch_and_comment(self) -> None:
+        b1 = V6PlannedBatch(
+            "batch-000",
+            "@@ -1 +1 @@\n-old1\n+new1",
+            "1" * 64,
+            32,
+            ("src/a.py",),
+            ("h0",),
+            ("h0",),
+        )
+        b2 = V6PlannedBatch(
+            "batch-001",
+            "@@ -1 +1 @@\n-old2\n+new2",
+            "2" * 64,
+            32,
+            ("src/b.py",),
+            ("h1",),
+            ("h1",),
+        )
+        b3 = V6PlannedBatch(
+            "batch-002",
+            "@@ -1 +1 @@\n-old3\n+new3",
+            "3" * 64,
+            32,
+            ("src/c.py",),
+            ("h2",),
+            ("h2",),
+        )
+        inv = (
+            {
+                "path": "src/a.py",
+                "status": "modified",
+                "disposition": "text",
+                "hunk_ids": ["h0"],
+            },
+            {
+                "path": "src/b.py",
+                "status": "modified",
+                "disposition": "text",
+                "hunk_ids": ["h1"],
+            },
+            {
+                "path": "src/c.py",
+                "status": "modified",
+                "disposition": "text",
+                "hunk_ids": ["h2"],
+            },
+        )
+        inv_sha = "c" * 64
+        pol_sha = "d" * 64
+        cfg_sha = "e" * 64
+        calls_seen: list[str] = []
+
+        def _fake_review(prompt_input: Any, **_kwargs: Any) -> ReviewResult:
+            calls_seen.append(str(prompt_input.diff))
+            return ReviewResult(
+                summary="Batch clean",
+                comments=(),
+                provider="fixture",
+                model="fixture",
+                review_status="complete",
+            )
+
+        context = V6FreshAnalysisContext(
+            owner=OWNER,
+            repo=REPO,
+            pull_request=PR_NUMBER,
+            pr_title="Multi-batch PR",
+            base_sha=BASE_SHA,
+            merge_base_sha=BASE_SHA,
+            head_sha=HEAD_A,
+            inventory_sha256=inv_sha,
+            inventory=inv,
+            non_text_changes=(),
+            policy_digest=pol_sha,
+            configuration_digest=cfg_sha,
+            max_provider_calls=1,
+            planned_batches=(b1, b2, b3),
+            all_expected_hunk_ids=("h0", "h1", "h2"),
+            sub_hunks_by_parent={},
+            combined_diff_sha256="f" * 64,
+            provider_name="fixture",
+            model_name="fixture",
+            service=SimpleNamespace(review=_fake_review),
+        )
+
+        # Seed prior partial BatchPlanRecord + completed batch-000 on HEAD_A.
+        prior_plan = BatchPlanRecord(
+            record_id="plan:op-prior",
+            operation_id="op-prior",
+            base_sha=BASE_SHA,
+            merge_base_sha=BASE_SHA,
+            pr_head_sha=HEAD_A,
+            inventory_sha256=inv_sha,
+            policy_digest=pol_sha,
+            configuration_digest=cfg_sha,
+            max_provider_calls=1,
+            batches=tuple(b.to_plan_dict() for b in (b1, b2, b3)),
+            non_text_changes=(),
+        )
+        prior_plan_sha = canonical_sha256(record_to_dict(prior_plan))
+        out_b1 = BatchOutputRecord(
+            record_id="out:op-prior:batch-000:1",
+            operation_id="op-prior",
+            batch_id="batch-000",
+            plan_sha256=prior_plan_sha,
+            attempt=1,
+            hunk_ids_reviewed=("h0",),
+            findings=(),
+            summary="Batch 1 ok",
+            provider="fixture",
+            model="fixture",
+            review_status="complete",
+        )
+        self.pr.add_comment(format_v6_record_marker(prior_plan), is_app=True)
+        self.pr.add_comment(format_v6_record_marker(out_b1), is_app=True)
+
+        with patch(
+            "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
+            return_value=context,
+        ):
+            # 1. workflow_dispatch with review_remaining="true" (budget=1): adopts batch-000, executes ONLY batch-001, pauses before batch-002.
+            dispatch_payload = self._event("workflow_dispatch")
+            dispatch_payload["inputs"]["review_remaining"] = "true"
+            rc_disp, out_disp = self._invoke_cli("workflow_dispatch", dispatch_payload)
+            self.assertEqual(rc_disp, 0, out_disp)
+            self.assertTrue(self.captured_configs[-1].review_remaining)
+            self.assertEqual(out_disp["status"], "paused")
+            self.assertEqual(out_disp["model_calls_started"], 1)
+            self.assertEqual(len(calls_seen), 1)
+            self.assertIn("new2", calls_seen[0])
+
+            # Simulate Coordinator slot returning to IDLE after pause (manual rerun / comment rerun).
+            self.store.state = "IDLE"
+            self.store.reservation_id = None
+
+            # 2. @sensei review remaining (issue_comment): adopts batch-000 & batch-001, executes ONLY batch-002, and publishes!
+            self.source_comment = {
+                **self.source_comment,
+                "id": 401,
+                "body": "@sensei review remaining",
+            }
+            rc_rem, out_rem = self._invoke_cli("issue_comment")
+            self.assertEqual(rc_rem, 0, out_rem)
+            self.assertTrue(self.captured_configs[-1].review_remaining)
+            self.assertEqual(out_rem["status"], "completed")
+            self.assertTrue(out_rem["lease_released"])
+            self.assertEqual(out_rem["model_calls_started"], 1)
+            self.assertEqual(out_rem["check_conclusion"], "success")
+            self.assertIsNotNone(out_rem["approval_review_id"])
+            self.assertEqual(len(calls_seen), 2)
+            self.assertIn("new3", calls_seen[1])
+
+    def test_gap9_reassessment_post_delivery_for_issue_and_inline_replies(self) -> None:
+        c1 = ReviewComment(
+            path="src/a.py",
+            line=2,
+            body="Verify MAX_SIZE enforcement on input length.",
+            blocking=False,
+            effective_blocking=False,
+            needs_human=True,
+        )
+        c2 = ReviewComment(
+            path="src/b.py",
+            line=2,
+            body="Verify missing token check.",
+            blocking=False,
+            effective_blocking=False,
+            needs_human=True,
+        )
+        fp1, fp2 = self._seed_review_envelope_and_thread(comments=(c1, c2))
+
+        # 1. Issue comment reply clears ONLY fp1 (addressed) while fp2 stays unresolved.
+        self.source_comment = {
+            **self.source_comment,
+            "id": 501,
+            "body": "@sensei Added explicit MAX_SIZE check in src/a.py to reject oversized input.",
+        }
+        self.provider.complete.return_value = ProviderResponse(
+            text=json.dumps(
+                {
+                    "reply_body": "MAX_SIZE check in src/a.py verified; src/b.py still needs verification.",
+                    "assessments": [
+                        {
+                            "fingerprint": fp1,
+                            "disposition": "addressed",
+                            "rationale": "MAX_SIZE check is present in src/a.py live diff.",
+                            "reply_excerpt": "Added explicit MAX_SIZE check in src/a.py to reject oversized input.",
+                            "diff_excerpt": "+    if len(data) > MAX_SIZE: raise ValueError('too big')",
+                        },
+                        {
+                            "fingerprint": fp2,
+                            "disposition": "unresolved",
+                            "rationale": "Human reply did not address src/b.py.",
+                            "reply_excerpt": "",
+                            "diff_excerpt": "",
+                        },
+                    ],
+                }
+            ),
+            provider="fixture",
+        )
+        rc_1, out_1 = self._invoke_cli("issue_comment")
+        self.assertEqual(rc_1, 0, out_1)
+        self.assertEqual(out_1["status"], "completed")
+        self.assertTrue(out_1["lease_released"])
+        self.assertEqual(
+            set(self.captured_configs[-1].capabilities),
+            {"issue_reply", "review_publish", "check_publish", "thread_resolve"},
+        )
+        self.assertEqual(out_1["resolved_thread_ids"], ["THREAD-1"])
+        self.assertTrue(self.pr.review_threads[0]["isResolved"])
+        self.assertFalse(self.pr.review_threads[1]["isResolved"])
+        self.assertEqual(out_1["check_conclusion"], "action_required")
+        self.assertIsNone(out_1.get("approval_review_id"))
+        state_1 = load_v6_maintainer_state(self.pr.comments, head_sha=HEAD_A)
+        self.assertEqual(
+            state_1.reassessed_fingerprints_for_head(HEAD_A), frozenset({fp1})
+        )
+
+        # 2. Inline reply clears remaining fp2 -> cumulative MaintainerStateRecord,
+        # resolves THREAD-2, refreshes Check Run to success, and submits APPROVE!
+        self.source_comment = {
+            **self.source_comment,
+            "id": 502,
+            "body": "@sensei Added explicit non-empty token check in src/b.py validate.",
+            "in_reply_to_id": 17,
+        }
+        self.provider.complete.return_value = ProviderResponse(
+            text=json.dumps(
+                {
+                    "reply_body": "Token validation in src/b.py is now verified.",
+                    "assessments": [
+                        {
+                            "fingerprint": fp2,
+                            "disposition": "addressed",
+                            "rationale": "Token check is present in src/b.py live diff.",
+                            "reply_excerpt": "Added explicit non-empty token check in src/b.py validate.",
+                            "diff_excerpt": "+    if not token: raise ValueError('missing token')",
+                        },
+                    ],
+                }
+            ),
+            provider="fixture",
+        )
+        rc_2, out_2 = self._invoke_cli("pull_request_review_comment")
+        self.assertEqual(rc_2, 0, out_2)
+        self.assertEqual(out_2["status"], "completed")
+        self.assertTrue(out_2["lease_released"])
+        self.assertEqual(
+            set(self.captured_configs[-1].capabilities),
+            {"inline_reply", "review_publish", "check_publish", "thread_resolve"},
+        )
+        self.assertEqual(out_2["resolved_thread_ids"], ["THREAD-2"])
+        self.assertTrue(self.pr.review_threads[1]["isResolved"])
+        self.assertEqual(out_2["check_conclusion"], "success")
+        self.assertIsNotNone(out_2["approval_review_id"])
+        self.assertEqual(self.pr.reviews[-1]["state"], "APPROVED")
+        state_2 = load_v6_maintainer_state(self.pr.comments, head_sha=HEAD_A)
+        self.assertEqual(
+            state_2.reassessed_fingerprints_for_head(HEAD_A), frozenset({fp1, fp2})
+        )
+
+        # 3. Idempotent replay of inline reply 502 emits zero duplicate MaintainerStateRecords and zero duplicate APPROVEs.
+        ms_count_before = sum(
+            1
+            for c in self.pr.comments
+            for r in extract_v6_record_markers(c["body"], strict=False)
+            if isinstance(r, MaintainerStateRecord)
+        )
+        reviews_before = len(self.pr.reviews)
+        rc_replay, out_replay = self._invoke_cli("pull_request_review_comment")
+        self.assertEqual(rc_replay, 0, out_replay)
+        self.assertEqual(out_replay["model_calls_started"], 0)
+        ms_count_after = sum(
+            1
+            for c in self.pr.comments
+            for r in extract_v6_record_markers(c["body"], strict=False)
+            if isinstance(r, MaintainerStateRecord)
+        )
+        self.assertEqual(ms_count_before, ms_count_after)
+        self.assertEqual(len(self.pr.reviews), reviews_before)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -96,6 +96,12 @@ class WorkflowOperation:
     reassessment_context: Callable[[], V6ReassessmentContext | None] | None = field(
         default=None, repr=False, compare=False
     )
+    review_remaining: bool = False
+    command_body: str | None = None
+    command_actor: str | None = None
+    command_actor_association: str | None = None
+    command_actor_user_type: str | None = None
+    command_kind: str | None = None
 
 
 def resolve_workflow_event(
@@ -222,18 +228,32 @@ def resolve_workflow_event(
             raise refuse("v6_pr_head_mismatch")
 
     if event not in COMMENT_EVENTS:
-        if (
-            event is GitHubEventKind.WORKFLOW_DISPATCH
-            and str(inputs.get("review_remaining", "false")).lower() != "false"
-        ):
-            raise refuse("v6_remaining_requires_retained_coverage")
+        review_remaining = False
+        if event is GitHubEventKind.WORKFLOW_DISPATCH:
+            raw_remaining = inputs.get("review_remaining")
+            if raw_remaining in (None, ""):
+                review_remaining = False
+            elif isinstance(raw_remaining, bool):
+                review_remaining = raw_remaining
+            elif isinstance(raw_remaining, str) and raw_remaining.strip().lower() in {
+                "true",
+                "false",
+            }:
+                review_remaining = raw_remaining.strip().lower() == "true"
+            else:
+                raise refuse("v6_dispatch_binding_invalid")
 
         def verify_review() -> None:
             verify_head()
             if event is GitHubEventKind.WORKFLOW_DISPATCH:
                 verify_maintainer()
 
-        return WorkflowOperation(head, "review", verify_review)
+        return WorkflowOperation(
+            head,
+            "review",
+            verify_review,
+            review_remaining=review_remaining,
+        )
     comment = _object(payload.get("comment"))
     author = _object(comment.get("user"))
     actor_id = author.get("id")
@@ -304,14 +324,14 @@ def resolve_workflow_event(
         prepare(defer=True)
 
     prepare(defer=True)
+    is_command = False
     if not inline:
         try:
             route = resolve_issue_comment(body, pull).operation
         except ValueError as exc:
             raise refuse("v6_mention_review_target_invalid") from exc
         if route == "review":
-            if issue_comment_requests_remaining(body):
-                raise refuse("v6_remaining_requires_retained_coverage")
+            is_remaining = issue_comment_requests_remaining(body)
             if comment.get("created_at") != updated_at:
                 raise refuse("v6_mention_edited_rescan")
             verify_maintainer()
@@ -320,11 +340,55 @@ def resolve_workflow_event(
                 verify_source()
                 verify_maintainer()
 
-            return WorkflowOperation(head, route, verify_rescan, source_id)
+            return WorkflowOperation(
+                head,
+                route,
+                verify_rescan,
+                source_id,
+                review_remaining=is_remaining,
+            )
         if route == "command":
-            raise refuse("v6_maintainer_command_requires_migration")
-    if parse_maintainer_command(body, actor=author["login"], head_sha=head) is not None:
-        raise refuse("v6_maintainer_command_requires_migration")
+            is_command = True
+            try:
+                parse_maintainer_command(body, actor=author["login"], head_sha=head)
+            except ReviewInputError:
+                pass
+    else:
+        try:
+            is_command = (
+                parse_maintainer_command(body, actor=author["login"], head_sha=head)
+                is not None
+            )
+        except ReviewInputError:
+            is_command = True
+
+    if is_command:
+        if (
+            comment.get("created_at") is not None
+            and comment.get("created_at") != updated_at
+        ):
+            raise refuse("v6_mention_edited_rescan")
+        verify_maintainer()
+
+        def verify_command() -> None:
+            verify_source()
+            verify_maintainer()
+
+        assoc = comment.get("author_association")
+        user_type = author.get("type")
+        return WorkflowOperation(
+            head,
+            "command",
+            verify_command,
+            source_id,
+            root,
+            digest,
+            command_body=body,
+            command_actor=author["login"],
+            command_actor_association=assoc if isinstance(assoc, str) else None,
+            command_actor_user_type=user_type if isinstance(user_type, str) else None,
+            command_kind=kind,
+        )
 
     def load_reassessment() -> V6ReassessmentContext | None:
         return load_v6_reassessment_context(

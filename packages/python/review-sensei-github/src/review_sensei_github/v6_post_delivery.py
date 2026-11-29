@@ -7,9 +7,15 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
 
+from review_sensei.bounded_evidence import (
+    AuthenticatedPart,
+    EvidenceReadBudget,
+    read_partitioned_evidence,
+)
 from review_sensei.configuration import ProductConfiguration, default_configuration
 from review_sensei.context import finding_lifecycle_for_comment
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
+from review_sensei.human_assessment import finding_instance_fingerprint
 from review_sensei.human_file_review import (
     is_human_confirmable_file,
     is_human_confirmable_hunk,
@@ -41,21 +47,39 @@ from .errors import (
     GitHubHTTPRateLimitError,
     GitHubHTTPTransientError,
 )
-from .publication import finding_fingerprint_from_body, finding_publication_scope
+from .publication import (
+    finding_fingerprint_from_body,
+    finding_instance_from_body,
+    finding_publication_scope,
+)
 from .thread_resolution import graphql_app_author
 from .v6_credential_matrix import (
     CredentialKind,
     GitHubEventKind,
     RepositoryVisibility,
 )
-from .v6_maintainer_commands import V6MaintainerState
+from .v6_maintainer_commands import (
+    V6MaintainerState,
+    _reconstruct_batch_plan_manifests,
+)
 from .v6_recovery_engine import (
     RecoveryCompleted,
     RecoveryHold,
     RecoveryOutcome,
     RecoveryPaused,
 )
-from .v6_recovery_ledger import redact_secrets, verify_app_authored_record
+from .v6_recovery_ledger import (
+    BatchPlanRecord,
+    ResultManifestRecord,
+    ResultPartRecord,
+    UnresolvedResultRecord,
+    V6LedgerRecord,
+    _to_json_compatible,
+    canonical_sha256,
+    extract_v6_record_markers,
+    redact_secrets,
+    verify_app_authored_record,
+)
 from .v6_transport import DualCredentialGitHubClient
 
 _REVIEW_ENVELOPE_VERSION = "reviewsensei:v6:review_envelope:v1"
@@ -288,10 +312,15 @@ def _comment_candidate_fingerprints(
         fps.add(finding_lifecycle_for_comment(comment).fingerprint)
     except ReviewSenseiError:
         pass
+    try:
+        fps.add(finding_instance_fingerprint(comment))
+    except ReviewSenseiError:
+        pass
     if isinstance(raw_c, Mapping):
-        raw_fp = raw_c.get("fingerprint")
-        if isinstance(raw_fp, str) and raw_fp.strip():
-            fps.add(raw_fp.strip().lower())
+        for key in ("fingerprint", "concern_fingerprint", "concern"):
+            raw_fp = raw_c.get(key)
+            if isinstance(raw_fp, str) and raw_fp.strip():
+                fps.add(raw_fp.strip().lower())
     return fps
 
 
@@ -501,11 +530,18 @@ def _resolve_threads(
     published_payloads: Sequence[Mapping[str, Any]],
     app_slug: str,
     now_epoch: float | None,
+    disposed_fps: frozenset[str] = frozenset(),
+    cleared_human_fps: frozenset[str] = frozenset(),
+    extra_resolved_fingerprints: Collection[str] = (),
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Resolve App-authored threads requested by inline reply or resolved fingerprints."""
 
     target_root_id: int | None = None
-    target_fingerprints: set[str] = set()
+    target_fingerprints: set[str] = {
+        fp.strip().lower()
+        for fp in extra_resolved_fingerprints
+        if isinstance(fp, str) and fp.strip()
+    }
 
     if effect_kind == "inline_reply" or effect_endpoint_id == "inline_reply":
         for item in published_payloads:
@@ -519,17 +555,20 @@ def _resolve_threads(
             ):
                 target_root_id = item["root_id"]
                 break
-    elif not _is_reply_effect(effect_kind, effect_endpoint_id):
-        for item in published_payloads:
-            if not isinstance(item, Mapping):
-                continue
-            raw_fps = item.get("resolved_finding_fingerprints")
-            if isinstance(raw_fps, Sequence) and not isinstance(
-                raw_fps, (str, bytes, bytearray)
-            ):
-                for fp in raw_fps:
-                    if isinstance(fp, str) and fp.strip():
-                        target_fingerprints.add(fp.strip())
+
+    for item in published_payloads:
+        if not isinstance(item, Mapping):
+            continue
+        is_mention = item.get("schema") == _MENTION_REPLY_SCHEMA
+        if _is_reply_effect(effect_kind, effect_endpoint_id) and not is_mention:
+            continue
+        raw_fps = item.get("resolved_finding_fingerprints")
+        if isinstance(raw_fps, Sequence) and not isinstance(
+            raw_fps, (str, bytes, bytearray)
+        ):
+            for fp in raw_fps:
+                if isinstance(fp, str) and fp.strip():
+                    target_fingerprints.add(fp.strip().lower())
 
     if target_root_id is None and not target_fingerprints:
         return (), ()
@@ -552,6 +591,7 @@ def _resolve_threads(
     if nodes is None:
         return (), ("thread_resolution_lookup_failed",)
 
+    authorized_human_clearances = cleared_human_fps | disposed_fps
     candidate_ids: list[str] = []
     for node in nodes:
         if node.get("isResolved") is not False:
@@ -576,19 +616,34 @@ def _resolve_threads(
             continue
         root_body = root.get("body")
         scope = finding_publication_scope(root_body)
+        requires_human_clearance = False
         if scope is not None:
             if scope[:2] != (repository_id, pull_request):
                 continue
-            if scope[5] is True:
-                # Never bypass pending needs_human adjudication gates.
-                continue
+            requires_human_clearance = scope[5] is True
+        candidate_fps = {
+            fp.lower()
+            for fp in (
+                finding_fingerprint_from_body(root_body),
+                finding_instance_from_body(root_body),
+            )
+            if isinstance(fp, str) and fp
+        }
+        if requires_human_clearance:
+            # Never let ordinary inline_reply resolve=True bypass needs_human gates;
+            # only resolve when verified ADR 0061 reassessment or maintainer disposition cleared it.
+            if (
+                target_fingerprints
+                and (candidate_fps & target_fingerprints)
+                and (candidate_fps & authorized_human_clearances)
+            ):
+                candidate_ids.append(thread_id)
+            continue
         if target_root_id is not None and root.get("databaseId") == target_root_id:
             candidate_ids.append(thread_id)
             continue
-        if target_fingerprints:
-            fp = finding_fingerprint_from_body(root_body)
-            if fp is not None and fp in target_fingerprints:
-                candidate_ids.append(thread_id)
+        if target_fingerprints and (candidate_fps & target_fingerprints):
+            candidate_ids.append(thread_id)
 
     for thread_id in candidate_ids:
         try:
@@ -693,13 +748,15 @@ def _publish_check_run(
     disposed_fps: frozenset[str] = frozenset(),
     cleared_human_fps: frozenset[str] = frozenset(),
     inventory_sha256: str | None = None,
+    published_payloads: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[int | None, str | None, tuple[str, ...]]:
     policy = _review_policy(configuration)
-    if outcome_status == "completed" and isinstance(
-        recovery_outcome, RecoveryCompleted
-    ):
+    effective_payloads: Sequence[Mapping[str, Any]] | None = published_payloads
+    if effective_payloads is None and isinstance(recovery_outcome, RecoveryCompleted):
+        effective_payloads = recovery_outcome.published_payloads
+    if outcome_status == "completed" and effective_payloads is not None:
         result, _, raw_comments, envelope_inv_sha = (
-            _reconstruct_review_envelope_details(recovery_outcome.published_payloads)
+            _reconstruct_review_envelope_details(effective_payloads)
         )
         effective_result = _apply_maintainer_clearances(
             result,
@@ -896,13 +953,20 @@ def _evaluate_open_app_blocking_threads(
             return True
         if scope[:2] != (repository_id, pull_request):
             continue
-        fp = finding_fingerprint_from_body(root_body)
+        candidate_fps = {
+            fp.lower()
+            for fp in (
+                finding_fingerprint_from_body(root_body),
+                finding_instance_from_body(root_body),
+            )
+            if isinstance(fp, str) and fp
+        }
         if scope[4]:
-            if fp is not None and fp in disposed_fps:
+            if candidate_fps & disposed_fps:
                 continue
             return True
         if scope[5] is True:
-            if fp is not None and (fp in disposed_fps or fp in cleared_human_fps):
+            if candidate_fps & (disposed_fps | cleared_human_fps):
                 continue
             return True
     return False
@@ -919,7 +983,7 @@ def _maybe_publish_approval(
     event: GitHubEventKind,
     visibility: RepositoryVisibility,
     granted_scopes: Collection[str],
-    recovery_outcome: RecoveryCompleted,
+    recovery_outcome: RecoveryCompleted | None,
     expected_app_id: int | None,
     expected_bot_login: str | None,
     expected_bot_user_id: int | None,
@@ -928,9 +992,17 @@ def _maybe_publish_approval(
     disposed_fps: frozenset[str] = frozenset(),
     cleared_human_fps: frozenset[str] = frozenset(),
     inventory_sha256: str | None = None,
+    published_payloads: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[int | None, tuple[str, ...]]:
+    effective_payloads = (
+        published_payloads
+        if published_payloads is not None
+        else (
+            recovery_outcome.published_payloads if recovery_outcome is not None else ()
+        )
+    )
     result, has_envelope, raw_comments, envelope_inv_sha = (
-        _reconstruct_review_envelope_details(recovery_outcome.published_payloads)
+        _reconstruct_review_envelope_details(effective_payloads)
     )
     if not has_envelope:
         return None, ("review_incomplete",)
@@ -1089,6 +1161,258 @@ def _maybe_publish_approval(
     return None, ("approval_publication_failed",)
 
 
+def _reconstruct_partitioned_review_result(
+    *,
+    repository: str,
+    pull_request: int,
+    manifest_rec: ResultManifestRecord,
+    result_parts: Sequence[ResultPartRecord],
+) -> UnresolvedResultRecord | None:
+    manifest_dict = _to_json_compatible(manifest_rec.manifest)
+    if not isinstance(manifest_dict, Mapping):
+        return None
+    binding = manifest_dict.get("binding")
+    if not isinstance(binding, Mapping):
+        return None
+    if (
+        binding.get("repository") != repository
+        or binding.get("pull_request") != pull_request
+        or (binding.get("head_sha") or binding.get("pr_head_sha"))
+        != manifest_rec.pr_head_sha
+    ):
+        return None
+    producer = binding.get("producer")
+    if not isinstance(producer, str) or not producer:
+        return None
+
+    parts_by_id = {
+        part.record_id: part
+        for part in result_parts
+        if part.operation_id == manifest_rec.operation_id
+        and part.pr_head_sha == manifest_rec.pr_head_sha
+        and part.payload_sha256 == manifest_rec.payload_sha256
+    }
+    manifest_parts = manifest_dict.get("parts")
+    if not isinstance(manifest_parts, list) or len(manifest_parts) != len(
+        manifest_rec.part_record_ids
+    ):
+        return None
+
+    storage_to_part: dict[str, ResultPartRecord] = {}
+    for idx, (part_rec_id, manifest_ref) in enumerate(
+        zip(manifest_rec.part_record_ids, manifest_parts)
+    ):
+        if not isinstance(manifest_ref, Mapping):
+            return None
+        storage_id = manifest_ref.get("storage_id")
+        part_rec = parts_by_id.get(part_rec_id)
+        if not isinstance(storage_id, str) or part_rec is None:
+            return None
+        if part_rec.part_index != idx or part_rec.part_count != len(
+            manifest_rec.part_record_ids
+        ):
+            return None
+        if (
+            canonical_sha256(_to_json_compatible(part_rec.part_payload))
+            != part_rec.part_sha256
+        ):
+            return None
+        storage_to_part[storage_id] = part_rec
+
+    def _read_part(sid: str) -> AuthenticatedPart:
+        part_rec = storage_to_part.get(sid)
+        if part_rec is None:
+            raise ReviewInputError(f"missing result part {sid!r}")
+        return AuthenticatedPart(
+            document=_to_json_compatible(part_rec.part_payload),
+            producer=producer,
+        )
+
+    try:
+        restored = read_partitioned_evidence(
+            manifest_dict,
+            reader=_read_part,
+            expected_binding=binding,
+            budget=EvidenceReadBudget(),
+        )
+    except ReviewSenseiError:
+        return None
+    if not isinstance(restored, Mapping) or not isinstance(
+        restored.get("findings_payload"), list
+    ):
+        return None
+    raw_findings = restored["findings_payload"]
+    if any(not isinstance(item, Mapping) for item in raw_findings):
+        return None
+    restored_findings = tuple(dict(item) for item in raw_findings)
+    if canonical_sha256(restored_findings) != manifest_rec.payload_sha256:
+        return None
+    try:
+        return UnresolvedResultRecord(
+            record_id=manifest_rec.record_id,
+            operation_id=manifest_rec.operation_id,
+            pr_head_sha=manifest_rec.pr_head_sha,
+            payload_sha256=manifest_rec.payload_sha256,
+            findings_payload=restored_findings,
+            required_evidence_digests=manifest_rec.required_evidence_digests,
+            artifact_cache_sha256=manifest_rec.artifact_cache_sha256,
+        )
+    except ReviewSenseiError:
+        return None
+
+
+def load_latest_v6_review_envelope(
+    *,
+    dual_client: DualCredentialGitHubClient,
+    owner: str,
+    repo: str,
+    pull_request: int,
+    head_sha: str,
+    event: GitHubEventKind,
+    visibility: RepositoryVisibility,
+    granted_scopes: Collection[str],
+    expected_app_id: int | None = None,
+    expected_bot_login: str | None = None,
+    expected_bot_user_id: int | None = None,
+    now_epoch: float | None = None,
+    comments: Sequence[Mapping[str, Any]] | None = None,
+) -> tuple[tuple[Mapping[str, Any], ...], str | None]:
+    """Load the latest verified App-authored review envelope and ``inventory_sha256`` on ``head_sha``."""
+
+    resolved_comments: list[Mapping[str, Any]] = []
+    if comments is not None:
+        resolved_comments.extend(c for c in comments if isinstance(c, Mapping))
+    else:
+        path: str | None = (
+            f"/repos/{owner}/{repo}/issues/{pull_request}/comments?per_page=100"
+        )
+        seen_paths: set[str] = set()
+        for _ in range(_MAX_SCAN_PAGES):
+            if path is None or path in seen_paths:
+                break
+            seen_paths.add(path)
+            resp = dual_client.execute(
+                "pr_issue_comments",
+                method="GET",
+                path=path,
+                event=event,
+                visibility=visibility,
+                granted_scopes=granted_scopes,
+                credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
+                now_epoch=now_epoch,
+            )
+            if resp.status != 200 or not isinstance(resp.body, list):
+                return (), None
+            for entry in resp.body:
+                if isinstance(entry, Mapping):
+                    resolved_comments.append(entry)
+            if resp.link_next_url is None:
+                break
+            next_url = resp.link_next_url
+            if next_url.startswith("https://"):
+                idx = next_url.find("/repos/")
+                if idx < 0:
+                    break
+                path = next_url[idx:]
+            else:
+                path = next_url
+
+    all_records: list[V6LedgerRecord] = []
+    result_parts: list[ResultPartRecord] = []
+    manifests: list[tuple[int, ResultManifestRecord]] = []
+    review_records: list[tuple[int, UnresolvedResultRecord]] = []
+    batch_plans: list[BatchPlanRecord] = []
+
+    for idx, comment in enumerate(resolved_comments):
+        body = comment.get("body")
+        if not isinstance(body, str) or "<!-- reviewsensei:v6:" not in body:
+            continue
+        if not verify_app_authored_record(
+            comment,
+            expected_app_id=expected_app_id,
+            expected_bot_login=expected_bot_login,
+            expected_bot_user_id=expected_bot_user_id,
+        ):
+            continue
+        for raw_line in body.splitlines():
+            stripped = raw_line.strip()
+            if not (
+                stripped.startswith("<!-- reviewsensei:v6:")
+                or "<!-- reviewsensei:v6:record" in stripped
+            ):
+                continue
+            try:
+                parsed = extract_v6_record_markers(stripped, strict=True)
+            except ReviewSenseiError:
+                continue
+            for rec in parsed:
+                all_records.append(rec)
+                if isinstance(rec, BatchPlanRecord) and rec.pr_head_sha == head_sha:
+                    batch_plans.append(rec)
+                elif isinstance(rec, ResultPartRecord) and rec.pr_head_sha == head_sha:
+                    if (
+                        canonical_sha256(_to_json_compatible(rec.part_payload))
+                        == rec.part_sha256
+                    ):
+                        result_parts.append(rec)
+                elif (
+                    isinstance(rec, ResultManifestRecord)
+                    and rec.pr_head_sha == head_sha
+                ):
+                    manifests.append((idx, rec))
+                elif (
+                    isinstance(rec, UnresolvedResultRecord)
+                    and rec.pr_head_sha == head_sha
+                ):
+                    if (
+                        canonical_sha256(_to_json_compatible(rec.findings_payload))
+                        != rec.payload_sha256
+                    ):
+                        continue
+                    if (
+                        len(rec.findings_payload) == 1
+                        and isinstance(rec.findings_payload[0], Mapping)
+                        and rec.findings_payload[0].get("_v6_review_envelope")
+                        == _REVIEW_ENVELOPE_VERSION
+                    ):
+                        review_records.append((idx, rec))
+
+    repository = f"{owner}/{repo}"
+    for idx, manifest in manifests:
+        restored = _reconstruct_partitioned_review_result(
+            repository=repository,
+            pull_request=pull_request,
+            manifest_rec=manifest,
+            result_parts=result_parts,
+        )
+        if (
+            restored is not None
+            and len(restored.findings_payload) == 1
+            and isinstance(restored.findings_payload[0], Mapping)
+            and restored.findings_payload[0].get("_v6_review_envelope")
+            == _REVIEW_ENVELOPE_VERSION
+        ):
+            review_records.append((idx, restored))
+
+    batch_plans.extend(
+        p
+        for p in _reconstruct_batch_plan_manifests(all_records)
+        if p.pr_head_sha == head_sha
+    )
+    latest_inv_sha: str | None = (
+        batch_plans[-1].inventory_sha256 if batch_plans else None
+    )
+    if not review_records:
+        return (), latest_inv_sha
+
+    review_records.sort(key=lambda item: item[0])
+    latest_payloads = tuple(review_records[-1][1].findings_payload)
+    raw_inv = latest_payloads[0].get("inventory_sha256")
+    if isinstance(raw_inv, str) and raw_inv.strip():
+        latest_inv_sha = raw_inv.strip()
+    return latest_payloads, latest_inv_sha
+
+
 def run_v6_post_delivery(
     *,
     dual_client: DualCredentialGitHubClient,
@@ -1113,6 +1437,8 @@ def run_v6_post_delivery(
     maintainer_state: V6MaintainerState | None = None,
     reassessed_human_fingerprints: Collection[str] = (),
     inventory_sha256: str | None = None,
+    review_published_payloads: Sequence[Mapping[str, Any]] | None = None,
+    extra_resolved_fingerprints: Collection[str] = (),
 ) -> V6PostDeliveryOutcome:
     """Execute v6 post-delivery thread resolution, check-run publishing, and auto-approval."""
 
@@ -1143,9 +1469,17 @@ def run_v6_post_delivery(
     )
     cleared_human_fps = param_reassessed | state_reassessed
 
+    thread_payloads: Sequence[Mapping[str, Any]] = (
+        recovery_outcome.published_payloads
+        if isinstance(recovery_outcome, RecoveryCompleted)
+        else ()
+    )
     if (
         outcome_status == "completed"
-        and isinstance(recovery_outcome, RecoveryCompleted)
+        and (
+            isinstance(recovery_outcome, RecoveryCompleted)
+            or bool(extra_resolved_fingerprints)
+        )
         and _has_capability(capabilities, "thread_resolve")
     ):
         resolved_thread_ids, thread_diags = _resolve_threads(
@@ -1159,15 +1493,33 @@ def run_v6_post_delivery(
             granted_scopes=granted_scopes,
             effect_kind=effect_kind,
             effect_endpoint_id=effect_endpoint_id,
-            published_payloads=recovery_outcome.published_payloads,
+            published_payloads=thread_payloads,
             app_slug=app_slug,
             now_epoch=now_epoch,
+            disposed_fps=disposed_fps,
+            cleared_human_fps=cleared_human_fps,
+            extra_resolved_fingerprints=extra_resolved_fingerprints,
         )
         diagnostics.extend(thread_diags)
 
-    if _has_capability(capabilities, "check_publish") and not _is_reply_effect(
-        effect_kind, effect_endpoint_id
-    ):
+    allow_check_and_approval = (
+        not _is_reply_effect(effect_kind, effect_endpoint_id)
+        or review_published_payloads is not None
+    )
+    effective_review_outcome: RecoveryCompleted | None = (
+        recovery_outcome if isinstance(recovery_outcome, RecoveryCompleted) else None
+    )
+    effective_review_payloads: Sequence[Mapping[str, Any]] | None = (
+        review_published_payloads
+        if review_published_payloads is not None
+        else (
+            effective_review_outcome.published_payloads
+            if effective_review_outcome is not None
+            else None
+        )
+    )
+
+    if _has_capability(capabilities, "check_publish") and allow_check_and_approval:
         check_run_id, check_conclusion, check_diags = _publish_check_run(
             dual_client=dual_client,
             owner=owner,
@@ -1184,14 +1536,18 @@ def run_v6_post_delivery(
             disposed_fps=disposed_fps,
             cleared_human_fps=cleared_human_fps,
             inventory_sha256=inventory_sha256,
+            published_payloads=effective_review_payloads,
         )
         diagnostics.extend(check_diags)
 
     if (
         outcome_status == "completed"
-        and isinstance(recovery_outcome, RecoveryCompleted)
+        and (
+            isinstance(recovery_outcome, RecoveryCompleted)
+            or review_published_payloads is not None
+        )
         and _auto_approve_enabled(effective_config)
-        and not _is_reply_effect(effect_kind, effect_endpoint_id)
+        and allow_check_and_approval
         and _has_capability(capabilities, "review_publish")
     ):
         approval_review_id, approval_diags = _maybe_publish_approval(
@@ -1204,7 +1560,7 @@ def run_v6_post_delivery(
             event=event,
             visibility=visibility,
             granted_scopes=granted_scopes,
-            recovery_outcome=recovery_outcome,
+            recovery_outcome=effective_review_outcome,
             expected_app_id=expected_app_id,
             expected_bot_login=expected_bot_login,
             expected_bot_user_id=expected_bot_user_id,
@@ -1213,6 +1569,7 @@ def run_v6_post_delivery(
             disposed_fps=disposed_fps,
             cleared_human_fps=cleared_human_fps,
             inventory_sha256=inventory_sha256,
+            published_payloads=effective_review_payloads,
         )
         diagnostics.extend(approval_diags)
 

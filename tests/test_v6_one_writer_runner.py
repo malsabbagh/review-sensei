@@ -905,6 +905,34 @@ class _SimulatedPRSurface:
                     {"X-RateLimit-Remaining": "4996"},
                     {"errors": [{"message": "Thread not found"}]},
                 )
+        if (
+            method == "POST"
+            and parsed.path.startswith(
+                f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/comments/"
+            )
+            and parsed.path.endswith("/replies")
+        ):
+            parts = parsed.path.split("/")
+            root_id = int(parts[-2])
+            cid = self._next_id
+            self._next_id += 1
+            created_rc = {
+                "id": cid,
+                "in_reply_to_id": root_id,
+                "body": str(body["body"]),
+                "commit_id": self.head_sha,
+                **_app_meta(),
+            }
+            self.review_comments.append(created_rc)
+            return 201, {"X-RateLimit-Remaining": "4996"}, dict(created_rc)
+        if method == "GET" and parsed.path.startswith(
+            f"/repos/{OWNER}/{REPO}/pulls/comments/"
+        ):
+            cid = int(parsed.path.rsplit("/", 1)[-1])
+            for rc in self.review_comments:
+                if rc["id"] == cid:
+                    return 200, {"X-RateLimit-Remaining": "4995"}, dict(rc)
+            return 404, {"X-RateLimit-Remaining": "4995"}, {"message": "Not Found"}
         if method == "GET" and parsed.path.startswith(
             f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews/"
         ):

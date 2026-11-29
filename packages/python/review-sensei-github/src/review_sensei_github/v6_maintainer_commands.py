@@ -1225,6 +1225,7 @@ def _build_next_state_record(
     extra_dispositions: Sequence[V6MaintainerDisposition] = (),
     extra_coverage_token: str | None = None,
     extra_media_token: str | None = None,
+    extra_reassessed_fingerprints: Sequence[str] = (),
     actor: str,
     updated_at: str,
 ) -> tuple[MaintainerStateRecord, V6MaintainerState]:
@@ -1242,9 +1243,16 @@ def _build_next_state_record(
     if extra_media_token is not None and extra_media_token not in media_list:
         media_list.append(extra_media_token)
 
-    reassessed_for_head = tuple(
-        previous_state.reassessed_fingerprints_for_head(head_sha)
-    )
+    reassessed_list = list(previous_state.reassessed_fingerprints_for_head(head_sha))
+    for fp in extra_reassessed_fingerprints:
+        if isinstance(fp, str):
+            normalized = fp.strip().lower()
+            if (
+                _HEX_16_64_RE.fullmatch(normalized) is not None
+                and normalized not in reassessed_list
+            ):
+                reassessed_list.append(normalized)
+    reassessed_for_head = tuple(reassessed_list)
     record_seed = {
         "operation_id": operation_id,
         "pr_head_sha": head_sha,
@@ -1756,6 +1764,47 @@ def execute_v6_maintainer_command(
     )
 
 
+def record_reassessed_human_fingerprints(
+    *,
+    previous_state: V6MaintainerState,
+    operation_id: str,
+    head_sha: str,
+    cleared_fingerprints: Sequence[str],
+    actor: str = _DEFAULT_APP_SLUG,
+    updated_at: str | None = None,
+) -> tuple[MaintainerStateRecord | None, V6MaintainerState]:
+    """Append newly cleared ADR 0061 human-review fingerprints to ``MaintainerStateRecord``."""
+
+    if _SHA1_40_RE.fullmatch(head_sha) is None:
+        raise ReviewInputError(
+            f"head_sha must be a 40-char lowercase hex SHA, got {head_sha!r}",
+            diagnostic="v6_invalid_head_sha",
+        )
+    existing = previous_state.reassessed_fingerprints_for_head(head_sha)
+    new_fps: list[str] = []
+    for raw_fp in cleared_fingerprints:
+        if not isinstance(raw_fp, str):
+            continue
+        normalized = raw_fp.strip().lower()
+        if (
+            _HEX_16_64_RE.fullmatch(normalized) is not None
+            and normalized not in existing
+            and normalized not in new_fps
+        ):
+            new_fps.append(normalized)
+    if not new_fps:
+        return None, previous_state
+    return _build_next_state_record(
+        previous_state=previous_state,
+        operation_id=operation_id,
+        head_sha=head_sha,
+        paused=previous_state.paused,
+        extra_reassessed_fingerprints=new_fps,
+        actor=actor,
+        updated_at=updated_at or _utc_iso(),
+    )
+
+
 __all__ = [
     "AUTHORIZED_ASSOCIATIONS",
     "MAINTAINER_STATE_SCHEMA",
@@ -1766,4 +1815,5 @@ __all__ = [
     "execute_v6_maintainer_command",
     "format_maintainer_state_comment",
     "load_v6_maintainer_state",
+    "record_reassessed_human_fingerprints",
 ]
