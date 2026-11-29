@@ -1,0 +1,1282 @@
+"""Unit tests for v6 cross-push finding history & verification (Gap #8)."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import os
+import subprocess
+import tempfile
+import unittest
+from collections.abc import Mapping
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest import mock
+from urllib.parse import parse_qs, urlsplit
+
+from review_sensei_github.v6_credential_matrix import WORKFLOW_READ_ONLY_SCOPES
+from review_sensei_github.v6_finding_history import (
+    PriorFinding,
+    load_prior_finding_history,
+    reconcile_prior_findings,
+)
+from review_sensei_github.v6_fresh_analysis import (
+    analyze_v6_context,
+    execute_v6_batch,
+    finalize_v6_fresh_analysis_result,
+    prepare_v6_fresh_analysis_context,
+)
+from review_sensei_github.v6_recovery_engine import _evidence_binding_for_request
+from review_sensei_github.v6_recovery_ledger import (
+    ResultManifestRecord,
+    ResultPartRecord,
+    UnresolvedResultRecord,
+    canonical_sha256,
+    format_v6_record_marker,
+)
+
+from review_sensei.bounded_evidence import evidence_manifest, partition_evidence
+from review_sensei.context import finding_lifecycle_for_comment
+from review_sensei.models import (
+    FindingLifecycleRecord,
+    ReviewComment,
+    ReviewRequest,
+    ReviewResult,
+)
+from review_sensei.outcomes import ResourceBudget, RunOutcome
+
+OWNER = "octo-org"
+REPO = "widget"
+REPO_ID = 9001
+PR_NUMBER = 42
+APP_ID = 777
+BOT_LOGIN = "reviewsensei[bot]"
+BOT_USER_ID = 8888
+
+
+def _git(repo_dir: Path, *args: str) -> str:
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test Bot",
+        "GIT_AUTHOR_EMAIL": "bot@example.com",
+        "GIT_COMMITTER_NAME": "Test Bot",
+        "GIT_COMMITTER_EMAIL": "bot@example.com",
+    }
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(repo_dir),
+        env=env,
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    return proc.stdout.strip()
+
+
+class _HistoryGitTransport:
+    """In-memory GitHub transport supporting git history, comments, reviews, and compare."""
+
+    def __init__(
+        self,
+        *,
+        commits: Mapping[str, Mapping[str, Any]],
+        trees: Mapping[tuple[str, bool], Mapping[str, Any]],
+        blobs: Mapping[str, bytes],
+        pr_base_sha: str,
+        pr_head_sha: str,
+        merge_base_sha: str | None = None,
+        issue_comments: list[dict[str, Any]] | None = None,
+        pr_reviews: list[dict[str, Any]] | None = None,
+        pr_review_comments: list[dict[str, Any]] | None = None,
+    ) -> None:
+        self.commits = dict(commits)
+        self.trees = dict(trees)
+        self.blobs = dict(blobs)
+        self.pr_base_sha = pr_base_sha
+        self.pr_head_sha = pr_head_sha
+        self.merge_base_sha = merge_base_sha or pr_base_sha
+        self.issue_comments = list(issue_comments or [])
+        self.pr_reviews = list(pr_reviews or [])
+        self.pr_review_comments = list(pr_review_comments or [])
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        body: dict[str, Any] | None = None,
+        timeout_seconds: float | None = None,
+    ) -> tuple[int, Mapping[str, str], Any]:
+        del method, headers, body, timeout_seconds
+        parsed = urlsplit(path)
+        qs = parse_qs(parsed.query)
+
+        if parsed.path == f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}":
+            return (
+                200,
+                {},
+                {
+                    "number": PR_NUMBER,
+                    "title": "Cross-push PR",
+                    "state": "open",
+                    "head": {"sha": self.pr_head_sha},
+                    "base": {"sha": self.pr_base_sha, "repo": {"id": REPO_ID}},
+                },
+            )
+
+        if parsed.path.startswith(f"/repos/{OWNER}/{REPO}/compare/"):
+            return 200, {}, {"merge_base_commit": {"sha": self.merge_base_sha}}
+
+        if parsed.path.startswith(f"/repos/{OWNER}/{REPO}/git/commits/"):
+            sha = parsed.path.rsplit("/", 1)[-1]
+            commit = self.commits.get(sha)
+            if commit is None:
+                return 404, {}, {"message": "Not Found"}
+            return 200, {}, dict(commit)
+
+        if parsed.path.startswith(f"/repos/{OWNER}/{REPO}/git/trees/"):
+            sha = parsed.path.rsplit("/", 1)[-1]
+            recursive = qs.get("recursive", ["0"])[0] == "1"
+            tree = self.trees.get((sha, recursive)) or (
+                self.trees.get((sha, False)) if recursive else None
+            )
+            if tree is None:
+                return 404, {}, {"message": "Not Found"}
+            return 200, {}, dict(tree)
+
+        if parsed.path.startswith(f"/repos/{OWNER}/{REPO}/git/blobs/"):
+            sha = parsed.path.rsplit("/", 1)[-1]
+            blob = self.blobs.get(sha)
+            if blob is None:
+                return 404, {}, {"message": "Not Found"}
+            return (
+                200,
+                {},
+                {
+                    "sha": sha,
+                    "size": len(blob),
+                    "encoding": "base64",
+                    "content": base64.b64encode(blob).decode("ascii"),
+                },
+            )
+
+        if parsed.path == f"/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}/comments":
+            return 200, {}, list(self.issue_comments)
+
+        if parsed.path == f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews":
+            return 200, {}, list(self.pr_reviews)
+
+        if parsed.path == f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/comments":
+            return 200, {}, list(self.pr_review_comments)
+
+        return 404, {}, {"message": "Not Found"}
+
+
+def _export_transport(
+    repo_dir: Path,
+    *,
+    base_sha: str,
+    head_sha: str,
+    issue_comments: list[dict[str, Any]] | None = None,
+    pr_reviews: list[dict[str, Any]] | None = None,
+    pr_review_comments: list[dict[str, Any]] | None = None,
+) -> _HistoryGitTransport:
+    commits: dict[str, dict[str, Any]] = {}
+    trees: dict[tuple[str, bool], dict[str, Any]] = {}
+    blobs: dict[str, bytes] = {}
+    for sha in _git(repo_dir, "rev-list", "--all").splitlines():
+        tree_sha = _git(repo_dir, "rev-parse", f"{sha}^{{tree}}")
+        c_date = _git(repo_dir, "show", "-s", "--format=%cI", sha)
+        parents_line = _git(repo_dir, "show", "-s", "--format=%P", sha)
+        commits[sha] = {
+            "sha": sha,
+            "tree": {"sha": tree_sha},
+            "committer": {"date": c_date},
+            "parents": [{"sha": p} for p in parents_line.split() if p],
+        }
+        entries: list[dict[str, Any]] = []
+        for line in _git(repo_dir, "ls-tree", "-r", tree_sha).splitlines():
+            mode_type_sha, path = line.split("\t", 1)
+            mode, obj_type, obj_sha = mode_type_sha.split(" ")
+            entries.append(
+                {
+                    "path": path,
+                    "type": obj_type,
+                    "sha": obj_sha,
+                    "mode": mode,
+                }
+            )
+            if obj_type == "blob" and obj_sha not in blobs:
+                blobs[obj_sha] = subprocess.check_output(
+                    ["git", "cat-file", "blob", obj_sha],
+                    cwd=str(repo_dir),
+                )
+        tree_payload = {
+            "sha": tree_sha,
+            "truncated": False,
+            "tree": entries,
+        }
+        trees[(tree_sha, True)] = tree_payload
+        trees[(sha, True)] = tree_payload
+    return _HistoryGitTransport(
+        commits=commits,
+        trees=trees,
+        blobs=blobs,
+        pr_base_sha=base_sha,
+        pr_head_sha=head_sha,
+        merge_base_sha=base_sha,
+        issue_comments=issue_comments,
+        pr_reviews=pr_reviews,
+        pr_review_comments=pr_review_comments,
+    )
+
+
+def _app_issue_comment(
+    *,
+    comment_id: int,
+    record: Any,
+    created_at: str = "2026-11-28T00:00:00Z",
+) -> dict[str, Any]:
+    return {
+        "id": comment_id,
+        "body": format_v6_record_marker(record),
+        "created_at": created_at,
+        "performed_via_github_app": {"id": APP_ID, "slug": "reviewsensei"},
+        "user": {"id": BOT_USER_ID, "login": BOT_LOGIN, "type": "Bot"},
+    }
+
+
+def _unresolved_record_for_comment(
+    *,
+    head_sha: str,
+    comment: ReviewComment,
+    record_id: str = "res-1",
+    operation_id: str = "op-1",
+    carried_forward: tuple[PriorFinding, ...] = (),
+) -> UnresolvedResultRecord:
+    finding_dict = dict(comment.to_dict())
+    if comment.effective_blocking is not None:
+        finding_dict["effective_blocking"] = comment.effective_blocking
+    if comment.needs_human:
+        finding_dict["needs_human"] = True
+    envelope: dict[str, Any] = {
+        "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
+        "review_body": "Prior review",
+        "event": "COMMENT",
+        "comments": [
+            {
+                "path": comment.path,
+                "line": comment.line,
+                "side": comment.side,
+                "body": comment.body,
+            }
+        ]
+        if comment.line is not None
+        else [],
+        "findings": [finding_dict],
+        "review_status": "complete",
+    }
+    if carried_forward:
+        envelope["carried_forward_findings"] = [pf.to_dict() for pf in carried_forward]
+    findings_payload = (envelope,)
+    return UnresolvedResultRecord(
+        record_id=record_id,
+        operation_id=operation_id,
+        pr_head_sha=head_sha,
+        payload_sha256=canonical_sha256(findings_payload),
+        findings_payload=findings_payload,
+        required_evidence_digests=("diff:sha256:" + ("a" * 64),),
+    )
+
+
+class V6FindingHistoryTests(unittest.TestCase):
+    """Tests covering all Gap #8 invariants and cross-push reconciliation paths."""
+
+    def test_first_push_pr_no_prior_history_behaves_identically(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "repo"
+            repo_dir.mkdir()
+            _git(repo_dir, "init")
+            (repo_dir / "src").mkdir()
+            (repo_dir / "src" / "auth.py").write_text(
+                "def login(user):\n    return user\n", encoding="utf-8"
+            )
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "base")
+            base_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            (repo_dir / "src" / "auth.py").write_text(
+                "def login(user):\n    return user.name\n", encoding="utf-8"
+            )
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "push 1")
+            head1_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            transport = _export_transport(
+                repo_dir, base_sha=base_sha, head_sha=head1_sha
+            )
+            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
+                ctx = prepare_v6_fresh_analysis_context(
+                    owner=OWNER,
+                    repo=REPO,
+                    pull_request=PR_NUMBER,
+                    head_sha=head1_sha,
+                    workflow_token_transport=transport,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    allow_custom_endpoint=True,
+                )
+
+            self.assertIsNone(ctx.prior_head_sha)
+            self.assertEqual(ctx.prior_findings, ())
+            self.assertEqual(ctx.incremental_changed_paths, ())
+
+            captured: list[ReviewRequest] = []
+
+            class _CaptureSvc:
+                def run(
+                    self, req: ReviewRequest, budget: ResourceBudget | None = None
+                ) -> SimpleNamespace:
+                    del budget
+                    captured.append(req)
+                    c = ReviewComment(
+                        path="src/auth.py",
+                        line=2,
+                        side="RIGHT",
+                        body="Possible NoneType dereference on user.name",
+                        blocking=True,
+                        severity="high",
+                        category="correctness",
+                        symbol="login",
+                        defect_kind="null_dereference",
+                    )
+                    fp = finding_lifecycle_for_comment(c).fingerprint
+                    return SimpleNamespace(
+                        outcome=RunOutcome("reviewed", provider_calls=1),
+                        result=ReviewResult(
+                            summary="Found 1 issue",
+                            comments=(c,),
+                            provider="openai-compatible",
+                            model="gpt-4o-mini",
+                            review_status="complete",
+                            finding_lifecycles=(FindingLifecycleRecord(fp, "new"),),
+                        ),
+                    )
+
+            ctx_spy = replace(ctx, service=_CaptureSvc())
+            payloads, _digests, calls = analyze_v6_context(ctx_spy)
+            self.assertEqual(calls, 1)
+            self.assertEqual(captured[0].metadata, {})
+            self.assertIsNone(captured[0].instructions)
+            envelope = payloads[0]
+            self.assertIsNone(envelope["prior_head_sha"])
+            self.assertEqual(envelope["resolved_finding_fingerprints"], [])
+            self.assertEqual(envelope["finding_lifecycles"][0]["state"], "new")
+
+    def test_second_push_touching_finding_lines_with_clean_complete_review_resolves_finding(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "repo"
+            repo_dir.mkdir()
+            _git(repo_dir, "init")
+            (repo_dir / "src").mkdir()
+            (repo_dir / "src" / "auth.py").write_text(
+                "def login(user):\n    return user\n", encoding="utf-8"
+            )
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "base")
+            base_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            (repo_dir / "src" / "auth.py").write_text(
+                "def login(user):\n    name = user.name\n    return name\n",
+                encoding="utf-8",
+            )
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "push 1")
+            head1_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            prior_comment = ReviewComment(
+                path="src/auth.py",
+                line=2,
+                side="RIGHT",
+                body="Potential None dereference when accessing user.name",
+                blocking=True,
+                severity="high",
+                category="correctness",
+                symbol="login",
+                defect_kind="null_dereference",
+            )
+            prior_fp = finding_lifecycle_for_comment(prior_comment).fingerprint
+            prior_rec = _unresolved_record_for_comment(
+                head_sha=head1_sha, comment=prior_comment
+            )
+
+            # Push 2 fixes line 2 in src/auth.py.
+            (repo_dir / "src" / "auth.py").write_text(
+                "def login(user):\n    name = user.name if user is not None else 'anon'\n    return name\n",
+                encoding="utf-8",
+            )
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "push 2 fix")
+            head2_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            transport = _export_transport(
+                repo_dir,
+                base_sha=base_sha,
+                head_sha=head2_sha,
+                issue_comments=[_app_issue_comment(comment_id=101, record=prior_rec)],
+            )
+            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
+                ctx = prepare_v6_fresh_analysis_context(
+                    owner=OWNER,
+                    repo=REPO,
+                    pull_request=PR_NUMBER,
+                    head_sha=head2_sha,
+                    workflow_token_transport=transport,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    allow_custom_endpoint=True,
+                    expected_app_id=APP_ID,
+                )
+
+            self.assertEqual(ctx.prior_head_sha, head1_sha)
+            self.assertEqual(len(ctx.prior_findings), 1)
+            self.assertEqual(ctx.prior_findings[0].fingerprint, prior_fp)
+            self.assertIn("src/auth.py", ctx.incremental_changed_paths)
+
+            captured: list[ReviewRequest] = []
+
+            class _CleanSvc:
+                def run(
+                    self, req: ReviewRequest, budget: ResourceBudget | None = None
+                ) -> SimpleNamespace:
+                    del budget
+                    captured.append(req)
+                    return SimpleNamespace(
+                        outcome=RunOutcome("reviewed", provider_calls=1),
+                        result=ReviewResult(
+                            summary="No issues found.",
+                            comments=(),
+                            provider="openai-compatible",
+                            model="gpt-4o-mini",
+                            review_status="complete",
+                        ),
+                    )
+
+            ctx_spy = replace(ctx, service=_CleanSvc())
+            payloads, _digests, _calls = analyze_v6_context(ctx_spy)
+            self.assertEqual(len(captured), 1)
+            self.assertEqual(captured[0].metadata["prior_head_sha"], head1_sha)
+            self.assertEqual(
+                captured[0].metadata["prior_finding_fingerprints"], prior_fp
+            )
+            assert captured[0].instructions is not None
+            self.assertIn("<prior-finding-history", captured[0].instructions)
+            self.assertIn("src/auth.py:2", captured[0].instructions)
+
+            envelope = payloads[0]
+            self.assertEqual(envelope["prior_head_sha"], head1_sha)
+            self.assertEqual(envelope["resolved_finding_fingerprints"], [prior_fp])
+            self.assertEqual(
+                envelope["finding_lifecycles"],
+                [{"fingerprint": prior_fp, "state": "fixed"}],
+            )
+
+    def test_second_push_not_touching_finding_file_never_marks_fixed_on_omission(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "repo"
+            repo_dir.mkdir()
+            _git(repo_dir, "init")
+            (repo_dir / "src").mkdir()
+            (repo_dir / "src" / "auth.py").write_text(
+                "def login(user):\n    return user\n", encoding="utf-8"
+            )
+            (repo_dir / "src" / "other.py").write_text("val = 1\n", encoding="utf-8")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "base")
+            base_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            # Push 1 introduces bug in src/auth.py
+            (repo_dir / "src" / "auth.py").write_text(
+                "def login(user):\n    return user.name\n", encoding="utf-8"
+            )
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "push 1")
+            head1_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            prior_comment = ReviewComment(
+                path="src/auth.py",
+                line=2,
+                side="RIGHT",
+                body="Potential None dereference on user.name",
+                blocking=True,
+                severity="high",
+                category="correctness",
+                symbol="login",
+                defect_kind="null_dereference",
+            )
+            prior_fp = finding_lifecycle_for_comment(prior_comment).fingerprint
+            prior_rec = _unresolved_record_for_comment(
+                head_sha=head1_sha, comment=prior_comment
+            )
+
+            # Push 2 ONLY edits src/other.py; src/auth.py is completely untouched.
+            (repo_dir / "src" / "other.py").write_text("val = 2\n", encoding="utf-8")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "push 2 unrelated")
+            head2_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            transport = _export_transport(
+                repo_dir,
+                base_sha=base_sha,
+                head_sha=head2_sha,
+                issue_comments=[_app_issue_comment(comment_id=102, record=prior_rec)],
+            )
+            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
+                ctx = prepare_v6_fresh_analysis_context(
+                    owner=OWNER,
+                    repo=REPO,
+                    pull_request=PR_NUMBER,
+                    head_sha=head2_sha,
+                    workflow_token_transport=transport,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    allow_custom_endpoint=True,
+                    expected_app_id=APP_ID,
+                )
+
+            self.assertNotIn("src/auth.py", ctx.incremental_changed_paths)
+            self.assertIn("src/other.py", ctx.incremental_changed_paths)
+
+            clean_complete = ReviewResult(
+                summary="Looks clean on this pass.",
+                comments=(),
+                provider="openai-compatible",
+                model="gpt-4o-mini",
+                review_status="complete",
+            )
+            payloads, _ = finalize_v6_fresh_analysis_result(ctx, (clean_complete,))
+            envelope = payloads[0]
+            self.assertEqual(envelope["prior_head_sha"], head1_sha)
+            # Critical Gap #8 invariant: omission on untouched file is NOT a fix!
+            self.assertEqual(envelope["resolved_finding_fingerprints"], [])
+            self.assertEqual(
+                envelope["finding_lifecycles"],
+                [{"fingerprint": prior_fp, "state": "still-present"}],
+            )
+            self.assertEqual(len(envelope["carried_forward_findings"]), 1)
+            self.assertEqual(
+                envelope["carried_forward_findings"][0]["fingerprint"], prior_fp
+            )
+
+    def test_second_push_touching_distant_lines_in_same_file_does_not_resolve_finding(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "repo"
+            repo_dir.mkdir()
+            _git(repo_dir, "init")
+            lines = [f"line_{i} = {i}" for i in range(1, 35)]
+            (repo_dir / "mod.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "base")
+            base_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            lines_p1 = list(lines)
+            lines_p1[1] = "line_2 = bad.attr"
+            (repo_dir / "mod.py").write_text(
+                "\n".join(lines_p1) + "\n", encoding="utf-8"
+            )
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "push 1")
+            head1_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            prior_comment = ReviewComment(
+                path="mod.py",
+                line=2,
+                side="RIGHT",
+                body="Unchecked bad.attr access",
+                blocking=True,
+                severity="high",
+            )
+            prior_fp = finding_lifecycle_for_comment(prior_comment).fingerprint
+            prior_rec = _unresolved_record_for_comment(
+                head_sha=head1_sha, comment=prior_comment
+            )
+
+            # Push 2 only touches line 30, far away from line 2.
+            lines_p2 = list(lines_p1)
+            lines_p2[29] = "line_30 = 999"
+            (repo_dir / "mod.py").write_text(
+                "\n".join(lines_p2) + "\n", encoding="utf-8"
+            )
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "push 2 distant edit")
+            head2_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            transport = _export_transport(
+                repo_dir,
+                base_sha=base_sha,
+                head_sha=head2_sha,
+                issue_comments=[_app_issue_comment(comment_id=103, record=prior_rec)],
+            )
+            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
+                ctx = prepare_v6_fresh_analysis_context(
+                    owner=OWNER,
+                    repo=REPO,
+                    pull_request=PR_NUMBER,
+                    head_sha=head2_sha,
+                    workflow_token_transport=transport,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    allow_custom_endpoint=True,
+                    expected_app_id=APP_ID,
+                )
+
+            clean_complete = ReviewResult(
+                summary="Clean",
+                comments=(),
+                provider="openai-compatible",
+                model="gpt-4o-mini",
+                review_status="complete",
+            )
+            payloads, _ = finalize_v6_fresh_analysis_result(ctx, (clean_complete,))
+            envelope = payloads[0]
+            self.assertEqual(envelope["resolved_finding_fingerprints"], [])
+            self.assertEqual(
+                envelope["finding_lifecycles"],
+                [{"fingerprint": prior_fp, "state": "still-present"}],
+            )
+
+    def test_partial_review_on_second_push_never_establishes_fix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "repo"
+            repo_dir.mkdir()
+            _git(repo_dir, "init")
+            (repo_dir / "app.py").write_text("x = 1\n", encoding="utf-8")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "base")
+            base_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            (repo_dir / "app.py").write_text("x = 1 / 0\n", encoding="utf-8")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "push 1")
+            head1_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            prior_comment = ReviewComment(
+                path="app.py",
+                line=1,
+                side="RIGHT",
+                body="Division by zero",
+                blocking=True,
+                severity="critical",
+            )
+            prior_fp = finding_lifecycle_for_comment(prior_comment).fingerprint
+            prior_rec = _unresolved_record_for_comment(
+                head_sha=head1_sha, comment=prior_comment
+            )
+
+            # Push 2 touches app.py:1 AND introduces a binary file (making merged review partial).
+            (repo_dir / "app.py").write_text("x = 1 / 2\n", encoding="utf-8")
+            (repo_dir / "img.bin").write_bytes(b"\x00\x01\xff")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "push 2 with binary")
+            head2_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            transport = _export_transport(
+                repo_dir,
+                base_sha=base_sha,
+                head_sha=head2_sha,
+                issue_comments=[_app_issue_comment(comment_id=104, record=prior_rec)],
+            )
+            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
+                ctx = prepare_v6_fresh_analysis_context(
+                    owner=OWNER,
+                    repo=REPO,
+                    pull_request=PR_NUMBER,
+                    head_sha=head2_sha,
+                    workflow_token_transport=transport,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    allow_custom_endpoint=True,
+                    expected_app_id=APP_ID,
+                )
+
+            self.assertTrue(ctx.has_unsupported)
+            clean_batch = ReviewResult(
+                summary="Text batch clean",
+                comments=(),
+                provider="openai-compatible",
+                model="gpt-4o-mini",
+                review_status="complete",
+            )
+            payloads, _ = finalize_v6_fresh_analysis_result(ctx, (clean_batch,))
+            envelope = payloads[0]
+            self.assertEqual(envelope["review_status"], "partial")
+            self.assertEqual(envelope["resolved_finding_fingerprints"], [])
+            self.assertEqual(
+                envelope["finding_lifecycles"],
+                [{"fingerprint": prior_fp, "state": "still-present"}],
+            )
+
+    def test_untrusted_human_spoof_corrupt_and_same_head_markers_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "repo"
+            repo_dir.mkdir()
+            _git(repo_dir, "init")
+            (repo_dir / "app.py").write_text("a = 1\n", encoding="utf-8")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "base")
+            base_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            (repo_dir / "app.py").write_text("a = 2\n", encoding="utf-8")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "push 1")
+            head1_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            (repo_dir / "app.py").write_text("a = 3\n", encoding="utf-8")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "push 2")
+            head2_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            spoof_comment = ReviewComment(
+                path="app.py",
+                line=1,
+                side="RIGHT",
+                body="Spoofed finding from human user",
+                blocking=True,
+                severity="high",
+            )
+            spoof_rec = _unresolved_record_for_comment(
+                head_sha=head1_sha, comment=spoof_comment, record_id="spoof-1"
+            )
+            same_head_rec = _unresolved_record_for_comment(
+                head_sha=head2_sha, comment=spoof_comment, record_id="same-head-1"
+            )
+
+            comments = [
+                # 1. Human user spoofing valid SHA-256 v6 marker (even with fake app block)
+                {
+                    "id": 201,
+                    "body": format_v6_record_marker(spoof_rec),
+                    "performed_via_github_app": {"id": APP_ID, "slug": "reviewsensei"},
+                    "user": {"id": 99999, "login": "mallory", "type": "User"},
+                },
+                # 2. Wrong bot / app ID
+                {
+                    "id": 202,
+                    "body": format_v6_record_marker(spoof_rec),
+                    "performed_via_github_app": {"id": 999999, "slug": "other-app"},
+                    "user": {"id": 1234, "login": "other[bot]", "type": "Bot"},
+                },
+                # 3. Corrupt / tampered marker from App
+                {
+                    "id": 203,
+                    "body": "<!-- reviewsensei:v6:record sha256="
+                    + ("0" * 64)
+                    + ' payload={"broken":true} -->',
+                    "performed_via_github_app": {"id": APP_ID, "slug": "reviewsensei"},
+                    "user": {"id": BOT_USER_ID, "login": BOT_LOGIN, "type": "Bot"},
+                },
+                # 4. Valid App record on the SAME head_sha (must be ignored)
+                _app_issue_comment(comment_id=204, record=same_head_rec),
+            ]
+            # Human review + human inline comment must also be rejected
+            reviews = [
+                {
+                    "id": 301,
+                    "commit_id": head1_sha,
+                    "body": "Human review",
+                    "user": {"id": 99999, "login": "mallory", "type": "User"},
+                }
+            ]
+            review_comments = [
+                {
+                    "id": 401,
+                    "pull_request_review_id": 301,
+                    "path": "app.py",
+                    "line": 1,
+                    "side": "RIGHT",
+                    "body": "Spoofed inline comment",
+                    "user": {"id": 99999, "login": "mallory", "type": "User"},
+                }
+            ]
+
+            transport = _export_transport(
+                repo_dir,
+                base_sha=base_sha,
+                head_sha=head2_sha,
+                issue_comments=comments,
+                pr_reviews=reviews,
+                pr_review_comments=review_comments,
+            )
+            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
+                ctx = prepare_v6_fresh_analysis_context(
+                    owner=OWNER,
+                    repo=REPO,
+                    pull_request=PR_NUMBER,
+                    head_sha=head2_sha,
+                    workflow_token_transport=transport,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    allow_custom_endpoint=True,
+                    expected_app_id=APP_ID,
+                    expected_bot_login=BOT_LOGIN,
+                    expected_bot_user_id=BOT_USER_ID,
+                )
+
+            self.assertIsNone(ctx.prior_head_sha)
+            self.assertEqual(ctx.prior_findings, ())
+
+    def test_reraised_finding_on_second_push_is_still_present_not_new_or_duplicated(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "repo"
+            repo_dir.mkdir()
+            _git(repo_dir, "init")
+            (repo_dir / "src").mkdir()
+            (repo_dir / "src" / "auth.py").write_text(
+                "def login(user):\n    return user\n", encoding="utf-8"
+            )
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "base")
+            base_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            (repo_dir / "src" / "auth.py").write_text(
+                "def login(user):\n    return user.name\n", encoding="utf-8"
+            )
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "push 1")
+            head1_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            prior_comment = ReviewComment(
+                path="src/auth.py",
+                line=2,
+                side="RIGHT",
+                body="Potential None dereference when accessing user.name",
+                blocking=True,
+                severity="high",
+                category="correctness",
+                symbol="login",
+                defect_kind="null_dereference",
+            )
+            prior_fp = finding_lifecycle_for_comment(prior_comment).fingerprint
+            prior_rec = _unresolved_record_for_comment(
+                head_sha=head1_sha, comment=prior_comment
+            )
+
+            # Push 2 edits src/auth.py:2 but fails to fix the bug; model re-reports it.
+            (repo_dir / "src" / "auth.py").write_text(
+                "def login(user):\n    return user.name.strip()\n", encoding="utf-8"
+            )
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "push 2 still buggy")
+            head2_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            transport = _export_transport(
+                repo_dir,
+                base_sha=base_sha,
+                head_sha=head2_sha,
+                issue_comments=[_app_issue_comment(comment_id=105, record=prior_rec)],
+            )
+            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
+                ctx = prepare_v6_fresh_analysis_context(
+                    owner=OWNER,
+                    repo=REPO,
+                    pull_request=PR_NUMBER,
+                    head_sha=head2_sha,
+                    workflow_token_transport=transport,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    allow_custom_endpoint=True,
+                    expected_app_id=APP_ID,
+                )
+
+            # Even if the batch initially emitted state="new", reconciliation must mark it "still-present".
+            reraised_comment = ReviewComment(
+                path="src/auth.py",
+                line=2,
+                side="RIGHT",
+                body="user.name.strip() still dereferences user when user is None",
+                blocking=True,
+                severity="high",
+                category="correctness",
+                symbol="login",
+                defect_kind="null_dereference",
+            )
+            reraised_fp = finding_lifecycle_for_comment(reraised_comment).fingerprint
+            self.assertEqual(reraised_fp, prior_fp)
+
+            batch_res = ReviewResult(
+                summary="Still present",
+                comments=(reraised_comment,),
+                provider="openai-compatible",
+                model="gpt-4o-mini",
+                review_status="complete",
+                finding_lifecycles=(FindingLifecycleRecord(reraised_fp, "new"),),
+            )
+            payloads, _ = finalize_v6_fresh_analysis_result(ctx, (batch_res,))
+            envelope = payloads[0]
+            self.assertEqual(envelope["resolved_finding_fingerprints"], [])
+            self.assertEqual(
+                envelope["finding_lifecycles"],
+                [{"fingerprint": prior_fp, "state": "still-present"}],
+            )
+
+            # Semantic re-report (different fingerprint due to omitted symbol/defect_kind, same path + concern)
+            # must also classify as "still-present" and NOT duplicate or mark the prior finding fixed.
+            reworded_comment = ReviewComment(
+                path="src/auth.py",
+                line=2,
+                side="RIGHT",
+                body="Potential None dereference when accessing user.name attribute",
+                blocking=True,
+                severity="high",
+                category="correctness",
+            )
+            reworded_fp = finding_lifecycle_for_comment(reworded_comment).fingerprint
+            self.assertNotEqual(reworded_fp, prior_fp)
+
+            captured_batch_reqs: list[ReviewRequest] = []
+
+            class _RewordedSvc:
+                def run(
+                    self, req: ReviewRequest, budget: ResourceBudget | None = None
+                ) -> SimpleNamespace:
+                    del budget
+                    captured_batch_reqs.append(req)
+                    return SimpleNamespace(
+                        outcome=RunOutcome("reviewed", provider_calls=1),
+                        result=ReviewResult(
+                            summary="Reworded still present",
+                            comments=(reworded_comment,),
+                            provider="openai-compatible",
+                            model="gpt-4o-mini",
+                            review_status="complete",
+                            finding_lifecycles=(
+                                FindingLifecycleRecord(reworded_fp, "new"),
+                            ),
+                        ),
+                    )
+
+            batch_res_reworded, _ = execute_v6_batch(
+                replace(ctx, service=_RewordedSvc()),
+                ctx.planned_batches[0],
+                remaining_provider_calls=1,
+            )
+            self.assertEqual(len(captured_batch_reqs), 1)
+            self.assertEqual(
+                captured_batch_reqs[0].metadata["prior_head_sha"], head1_sha
+            )
+            payloads_reworded, _ = finalize_v6_fresh_analysis_result(
+                ctx, (batch_res_reworded,)
+            )
+            env_reworded = payloads_reworded[0]
+            self.assertEqual(env_reworded["resolved_finding_fingerprints"], [])
+            self.assertEqual(
+                env_reworded["finding_lifecycles"],
+                [{"fingerprint": reworded_fp, "state": "still-present"}],
+            )
+
+    def test_published_reviews_partitioned_manifests_explicit_fix_and_push3_carry_forward(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "repo"
+            repo_dir.mkdir()
+            _git(repo_dir, "init")
+            (repo_dir / "src").mkdir()
+            (repo_dir / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            (repo_dir / "src" / "b.py").write_text("b = 1\n", encoding="utf-8")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "base")
+            base_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            (repo_dir / "src" / "a.py").write_text("a = 1 / 0\n", encoding="utf-8")
+            (repo_dir / "src" / "b.py").write_text("b = 2 / 0\n", encoding="utf-8")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "push 1")
+            head1_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            (repo_dir / "src" / "b.py").write_text("b = 2 / 1\n", encoding="utf-8")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "push 2")
+            head2_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            # 1. Fallback to App-authored published reviews when no ledger markers exist.
+            app_review = {
+                "id": 501,
+                "commit_id": head1_sha,
+                "body": "Review on push 1",
+                "user": {"id": BOT_USER_ID, "login": BOT_LOGIN, "type": "Bot"},
+            }
+            app_inline = {
+                "id": 601,
+                "pull_request_review_id": 501,
+                "path": "src/b.py",
+                "line": 1,
+                "side": "RIGHT",
+                "body": "Division by zero in b.py",
+                "user": {"id": BOT_USER_ID, "login": BOT_LOGIN, "type": "Bot"},
+            }
+            human_reply = {
+                "id": 602,
+                "pull_request_review_id": 501,
+                "in_reply_to_id": 601,
+                "path": "src/a.py",
+                "line": 1,
+                "side": "RIGHT",
+                "body": "Human reply comment should be ignored",
+                "user": {"id": 99999, "login": "dev", "type": "User"},
+            }
+            transport_rev = _export_transport(
+                repo_dir,
+                base_sha=base_sha,
+                head_sha=head2_sha,
+                pr_reviews=[app_review],
+                pr_review_comments=[app_inline, human_reply],
+            )
+            hist_rev = load_prior_finding_history(
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                current_head_sha=head2_sha,
+                workflow_token_transport=transport_rev,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                expected_bot_login=BOT_LOGIN,
+                expected_bot_user_id=BOT_USER_ID,
+            )
+            self.assertEqual(hist_rev.source, "published_review")
+            self.assertEqual(hist_rev.prior_head_sha, head1_sha)
+            self.assertEqual(len(hist_rev.prior_findings), 1)
+            self.assertEqual(hist_rev.prior_findings[0].path, "src/b.py")
+
+            # 2. Partitioned ResultManifestRecord + ResultPartRecord reconstruction.
+            finding_a = ReviewComment(
+                path="src/a.py",
+                line=1,
+                side="RIGHT",
+                body="Division by zero in a.py",
+                blocking=True,
+                severity="high",
+            )
+            finding_b = ReviewComment(
+                path="src/b.py",
+                line=1,
+                side="RIGHT",
+                body="Division by zero in b.py",
+                blocking=True,
+                severity="high",
+            )
+            envelope_p1 = {
+                "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
+                "review_body": "Partitioned review " + ("x" * 2048),
+                "event": "COMMENT",
+                "comments": [
+                    {
+                        "path": "src/a.py",
+                        "line": 1,
+                        "side": "RIGHT",
+                        "body": finding_a.body,
+                    },
+                    {
+                        "path": "src/b.py",
+                        "line": 1,
+                        "side": "RIGHT",
+                        "body": finding_b.body,
+                    },
+                ],
+                "findings": [finding_a.to_dict(), finding_b.to_dict()],
+                "review_status": "complete",
+            }
+            findings_tuple = (envelope_p1,)
+            payload_sha = canonical_sha256(findings_tuple)
+            binding = _evidence_binding_for_request(
+                SimpleNamespace(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    base_sha=base_sha,
+                    merge_base_sha=base_sha,
+                    inventory_sha256="1" * 64,
+                    policy_digest="2" * 64,
+                    configuration_digest="3" * 64,
+                    expected_app_id=APP_ID,
+                ),
+                pr_head_sha=head1_sha,
+            )
+            envelope_doc = {"findings_payload": [envelope_p1]}
+            raw_parts = partition_evidence(envelope_doc, binding=binding, item_count=1)
+            part_recs: list[ResultPartRecord] = []
+            storage_ids: list[str] = []
+            part_cids: list[int] = []
+            issue_comments: list[dict[str, Any]] = []
+            for idx, part_dict in enumerate(raw_parts):
+                rec_id = f"result-part:op-p1:{head1_sha[:12]}:{idx:03d}"
+                storage_ids.append(
+                    f"part_{idx:03d}_{hashlib.sha256(rec_id.encode('utf-8')).hexdigest()[:48]}"
+                )
+                part_rec = ResultPartRecord(
+                    record_id=rec_id,
+                    operation_id="op-p1",
+                    pr_head_sha=head1_sha,
+                    payload_sha256=payload_sha,
+                    part_index=idx,
+                    part_count=len(raw_parts),
+                    part_sha256=canonical_sha256(part_dict),
+                    part_payload=part_dict,
+                )
+                part_recs.append(part_rec)
+                cid = 700 + idx
+                part_cids.append(cid)
+                issue_comments.append(
+                    _app_issue_comment(comment_id=cid, record=part_rec)
+                )
+
+            manifest_dict = evidence_manifest(
+                envelope_doc,
+                binding=binding,
+                item_count=1,
+                parts=raw_parts,
+                storage_ids=tuple(storage_ids),
+            )
+            manifest_rec = ResultManifestRecord(
+                record_id=f"result-manifest:op-p1:{head1_sha[:12]}",
+                operation_id="op-p1",
+                pr_head_sha=head1_sha,
+                payload_sha256=payload_sha,
+                part_record_ids=tuple(p.record_id for p in part_recs),
+                part_comment_ids=tuple(part_cids),
+                manifest=manifest_dict,
+                required_evidence_digests=("diff:sha256:" + ("a" * 64),),
+            )
+            issue_comments.append(
+                _app_issue_comment(comment_id=799, record=manifest_rec)
+            )
+
+            transport_part = _export_transport(
+                repo_dir,
+                base_sha=base_sha,
+                head_sha=head2_sha,
+                issue_comments=issue_comments,
+            )
+            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
+                ctx_p2 = prepare_v6_fresh_analysis_context(
+                    owner=OWNER,
+                    repo=REPO,
+                    pull_request=PR_NUMBER,
+                    head_sha=head2_sha,
+                    workflow_token_transport=transport_part,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    allow_custom_endpoint=True,
+                    expected_app_id=APP_ID,
+                )
+
+            self.assertEqual(ctx_p2.prior_head_sha, head1_sha)
+            self.assertEqual(len(ctx_p2.prior_findings), 2)
+
+            fp_a = finding_lifecycle_for_comment(finding_a).fingerprint
+            fp_b = finding_lifecycle_for_comment(finding_b).fingerprint
+
+            # Push 2 touched src/b.py (resolved), left src/a.py untouched (still-present).
+            payloads_p2, _ = finalize_v6_fresh_analysis_result(
+                ctx_p2,
+                (
+                    ReviewResult(
+                        summary="Clean on b.py",
+                        comments=(),
+                        provider="openai-compatible",
+                        model="gpt-4o-mini",
+                        review_status="complete",
+                    ),
+                ),
+            )
+            env_p2 = payloads_p2[0]
+            self.assertEqual(env_p2["resolved_finding_fingerprints"], [fp_b])
+            self.assertEqual(
+                {
+                    item["fingerprint"]: item["state"]
+                    for item in env_p2["finding_lifecycles"]
+                },
+                {fp_a: "still-present", fp_b: "fixed"},
+            )
+            self.assertEqual(len(env_p2["carried_forward_findings"]), 1)
+            self.assertEqual(env_p2["carried_forward_findings"][0]["fingerprint"], fp_a)
+
+            # 3. Push 3 reads Push 2's UnresolvedResultRecord and still preserves carried-forward finding A,
+            #    and also verifies explicit "fixed" lifecycle evidence.
+            (repo_dir / "src" / "a.py").write_text(
+                "a = 1 / 0  # comment\n", encoding="utf-8"
+            )
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "push 3")
+            head3_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            rec_p2 = UnresolvedResultRecord(
+                record_id="res-p2",
+                operation_id="op-p2",
+                pr_head_sha=head2_sha,
+                payload_sha256=canonical_sha256((env_p2,)),
+                findings_payload=(env_p2,),
+                required_evidence_digests=("diff:sha256:" + ("b" * 64),),
+            )
+            issue_comments.append(_app_issue_comment(comment_id=800, record=rec_p2))
+            transport_p3 = _export_transport(
+                repo_dir,
+                base_sha=base_sha,
+                head_sha=head3_sha,
+                issue_comments=issue_comments,
+            )
+            hist_p3 = load_prior_finding_history(
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                current_head_sha=head3_sha,
+                workflow_token_transport=transport_p3,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                expected_app_id=APP_ID,
+            )
+            self.assertEqual(hist_p3.prior_head_sha, head2_sha)
+            # Only fp_a remains open (fp_b was already resolved in Push 2!).
+            self.assertEqual([pf.fingerprint for pf in hist_p3.prior_findings], [fp_a])
+
+            # Explicit lifecycle "fixed" evidence marks fp_a resolved even if untouched.
+            reconciled_explicit = reconcile_prior_findings(
+                prior_head_sha=head2_sha,
+                prior_findings=hist_p3.prior_findings,
+                merged_result=ReviewResult(
+                    summary="Explicitly verified fixed",
+                    comments=(),
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    review_status="complete",
+                    finding_lifecycles=(FindingLifecycleRecord(fp_a, "fixed"),),
+                ),
+                incremental_changed_paths=(),
+            )
+            self.assertEqual(reconciled_explicit.resolved_finding_fingerprints, (fp_a,))
+            self.assertEqual(
+                reconciled_explicit.resolutions[0].reason, "explicit_verification"
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
