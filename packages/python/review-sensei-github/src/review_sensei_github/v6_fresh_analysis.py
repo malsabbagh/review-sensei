@@ -11,7 +11,7 @@ import subprocess
 import time
 from collections import deque
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -92,6 +92,13 @@ from .v6_credential_matrix import (
     CredentialKind,
     GitHubEventKind,
     RepositoryVisibility,
+)
+from .v6_finding_history import (
+    PriorFinding,
+    build_prior_findings_metadata,
+    format_prior_findings_instructions,
+    load_prior_finding_history,
+    reconcile_prior_findings,
 )
 from .v6_recovery_ledger import canonical_json_bytes, canonical_sha256
 from .v6_transport import DualCredentialGitHubClient, DualCredentialTransport
@@ -266,6 +273,12 @@ class V6FreshAnalysisContext:
     review_mode: str = "merge-focused"
     changed_lines: Mapping[str, frozenset[int]] | None = None
     deleted_lines: Mapping[str, frozenset[int]] | None = None
+    prior_head_sha: str | None = None
+    prior_findings: tuple[PriorFinding, ...] = ()
+    incremental_changed_paths: tuple[str, ...] = ()
+    incremental_changed_lines: Mapping[str, frozenset[int]] | None = None
+    incremental_deleted_lines: Mapping[str, frozenset[int]] | None = None
+    incremental_removed_paths: tuple[str, ...] = ()
 
 
 def filtered_hosted_environ(
@@ -1371,6 +1384,7 @@ def _measure_prompt_bytes(
     head_sha: str,
     model_name: str | None,
     instructions: str | None,
+    metadata: Mapping[str, str] | None = None,
     diff_text: str,
     max_prompt_bytes: int,
     learnings: tuple[LearningEntry, ...] = (),
@@ -1399,6 +1413,7 @@ def _measure_prompt_bytes(
         head_sha=head_sha,
         model=model_name,
         instructions=instructions,
+        metadata=dict(metadata) if metadata else {},
         learnings=learnings,
         propose_learnings=propose_learnings,
         active_category_ids=active_category_ids,
@@ -1949,6 +1964,9 @@ def _review_result_to_unresolved_payload(
     diff_sha256: str,
     file_inventory: Sequence[Mapping[str, Any]] = (),
     binding_metadata: Mapping[str, Any] | None = None,
+    prior_head_sha: str | None = None,
+    resolved_finding_fingerprints: Sequence[str] = (),
+    carried_forward_findings: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[Sequence[Mapping[str, Any]], Sequence[str]]:
     """Convert ``ReviewResult`` into lossless ``UnresolvedResultRecord`` payload and digests."""
 
@@ -1983,7 +2001,13 @@ def _review_result_to_unresolved_payload(
         "model": result.model,
         "review_status": result.review_status,
         "content_digest": result.content_digest(),
+        "prior_head_sha": prior_head_sha,
+        "resolved_finding_fingerprints": sorted(set(resolved_finding_fingerprints)),
     }
+    if carried_forward_findings:
+        envelope["carried_forward_findings"] = [
+            dict(item) for item in carried_forward_findings
+        ]
     if result.evidence_policy != "legacy":
         envelope["evidence_policy"] = result.evidence_policy
     if result.coverage_mode != "full":
@@ -2110,6 +2134,9 @@ def prepare_v6_fresh_analysis_context(
     batch_max_hunks: int = DEFAULT_BATCH_MAX_HUNKS,
     batch_prompt_bytes: int | None = None,
     instructions: str | None = None,
+    expected_app_id: int | None = None,
+    expected_bot_login: str | None = None,
+    expected_bot_user_id: int | None = None,
 ) -> V6FreshAnalysisContext:
     """Resolve immutable ancestry/inventory, reconcile Compare, and build prompt-budgeted batches."""
 
@@ -2415,6 +2442,31 @@ def prepare_v6_fresh_analysis_context(
 
     propose_learnings = configuration.github.learning != "disabled"
 
+    prior_history = load_prior_finding_history(
+        owner=owner,
+        repo=repo,
+        pull_request=pull_request,
+        current_head_sha=head_sha,
+        workflow_token_transport=workflow_token_transport,
+        event=event,
+        visibility=visibility,
+        granted_scopes=granted_scopes,
+        is_ghec=is_ghec,
+        clock=clock,
+        expected_app_id=expected_app_id,
+        expected_bot_login=expected_bot_login,
+        expected_bot_user_id=expected_bot_user_id,
+    )
+    prior_instructions = format_prior_findings_instructions(
+        prior_history.prior_findings,
+        prior_head_sha=prior_history.prior_head_sha,
+        base_instructions=instructions,
+    )
+    prior_metadata = build_prior_findings_metadata(
+        prior_history.prior_findings,
+        prior_head_sha=prior_history.prior_head_sha,
+    )
+
     def _measure_fn(candidate_diff: str) -> int:
         return _measure_prompt_bytes(
             service,
@@ -2425,7 +2477,8 @@ def prepare_v6_fresh_analysis_context(
             base_sha=merge_base_sha,
             head_sha=head_sha,
             model_name=settings.model,
-            instructions=instructions,
+            instructions=prior_instructions,
+            metadata=prior_metadata,
             diff_text=candidate_diff,
             max_prompt_bytes=prompt_ceiling_bytes,
             learnings=learnings,
@@ -2518,6 +2571,12 @@ def prepare_v6_fresh_analysis_context(
         review_mode=convergence_policy.mode,
         changed_lines=changed_lines_map,
         deleted_lines=deleted_lines_map,
+        prior_head_sha=prior_history.prior_head_sha,
+        prior_findings=prior_history.prior_findings,
+        incremental_changed_paths=prior_history.incremental_changed_paths,
+        incremental_changed_lines=prior_history.incremental_changed_lines,
+        incremental_deleted_lines=prior_history.incremental_deleted_lines,
+        incremental_removed_paths=prior_history.incremental_removed_paths,
     )
 
 
@@ -2535,6 +2594,16 @@ def execute_v6_batch(
             "review-wide provider call budget exhausted before batch dispatch",
             provider_calls=0,
         )
+    batch_instructions = format_prior_findings_instructions(
+        context.prior_findings,
+        prior_head_sha=context.prior_head_sha,
+        base_instructions=context.instructions,
+        batch_paths=batch.paths,
+    )
+    batch_metadata = build_prior_findings_metadata(
+        context.prior_findings,
+        prior_head_sha=context.prior_head_sha,
+    )
     req = ReviewRequest(
         diff=batch.diff_text,
         repository=f"{context.owner}/{context.repo}",
@@ -2543,7 +2612,8 @@ def execute_v6_batch(
         base_sha=context.merge_base_sha,
         head_sha=context.head_sha,
         model=context.model_name,
-        instructions=context.instructions,
+        instructions=batch_instructions,
+        metadata=batch_metadata,
         learnings=context.learnings,
         propose_learnings=context.propose_learnings,
         active_category_ids=context.active_category_ids,
@@ -2645,6 +2715,35 @@ def finalize_v6_fresh_analysis_result(
             deleted_lines=context.deleted_lines,
         )
         merged_result = bind_review_verdict(merged_result, policy=convergence_policy)
+
+    resolved_fingerprints: tuple[str, ...] = ()
+    carried_forward_dicts: tuple[dict[str, Any], ...] = ()
+    if context.prior_head_sha is not None or context.prior_findings:
+        unsupported_paths = {
+            str(entry["path"])
+            for entry in context.non_text_changes
+            if entry.get("disposition") in {"unsupported", "binary"}
+            and isinstance(entry.get("path"), str)
+        }
+        reconciliation = reconcile_prior_findings(
+            prior_head_sha=context.prior_head_sha,
+            prior_findings=context.prior_findings,
+            merged_result=merged_result,
+            incremental_changed_paths=context.incremental_changed_paths,
+            incremental_changed_lines=context.incremental_changed_lines or {},
+            incremental_deleted_lines=context.incremental_deleted_lines or {},
+            incremental_removed_paths=context.incremental_removed_paths,
+            unsupported_paths=unsupported_paths,
+        )
+        merged_result = replace(
+            merged_result,
+            finding_lifecycles=reconciliation.finding_lifecycles,
+        )
+        resolved_fingerprints = reconciliation.resolved_finding_fingerprints
+        carried_forward_dicts = tuple(
+            pf.to_dict() for pf in reconciliation.carried_forward_findings
+        )
+
     return _review_result_to_unresolved_payload(
         merged_result,
         diff_sha256=context.combined_diff_sha256,
@@ -2656,6 +2755,9 @@ def finalize_v6_fresh_analysis_result(
             "policy_digest": context.policy_digest,
             "configuration_digest": context.configuration_digest,
         },
+        prior_head_sha=context.prior_head_sha,
+        resolved_finding_fingerprints=resolved_fingerprints,
+        carried_forward_findings=carried_forward_dicts,
     )
 
 
@@ -2681,6 +2783,9 @@ def run_v6_fresh_pr_analysis(
     batch_max_hunks: int = DEFAULT_BATCH_MAX_HUNKS,
     batch_prompt_bytes: int | None = None,
     instructions: str | None = None,
+    expected_app_id: int | None = None,
+    expected_bot_login: str | None = None,
+    expected_bot_user_id: int | None = None,
 ) -> tuple[Sequence[Mapping[str, Any]], Sequence[str]]:
     """Fetch immutable ``merge_base...head`` diff + complete inventory, batch review, and return v6 payload."""
 
@@ -2705,6 +2810,9 @@ def run_v6_fresh_pr_analysis(
         batch_max_hunks=batch_max_hunks,
         batch_prompt_bytes=batch_prompt_bytes,
         instructions=instructions,
+        expected_app_id=expected_app_id,
+        expected_bot_login=expected_bot_login,
+        expected_bot_user_id=expected_bot_user_id,
     )
 
     evidence, digests, _ = analyze_v6_context(context)
