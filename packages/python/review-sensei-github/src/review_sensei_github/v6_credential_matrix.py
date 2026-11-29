@@ -589,6 +589,7 @@ _MATRIX_ENTRIES: tuple[tuple[str, EndpointCredentialRule], ...] = (
     _broker_mutation(
         "pr_approval_publish",
         "/repos/{owner}/{repo}/pulls/{pull_number}/reviews",
+        supported_events=ALL_EVENTS,
         required_permissions=("pull-requests: write",),
         rationale="Publish an eligible PR approval review via the App broker.",
     ),

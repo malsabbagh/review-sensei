@@ -834,19 +834,65 @@ class InstalledWorkflowTests(unittest.TestCase):
             "runner_kind=local",
             (self.tmp / "output").read_text(),
         )
+        batch = V6PlannedBatch(
+            "batch-000",
+            "@@ -1 +1 @@\n-old\n+new",
+            "b" * 64,
+            32,
+            ("file.py",),
+            ("h0",),
+            ("h0",),
+        )
+        rem_context = V6FreshAnalysisContext(
+            owner=OWNER,
+            repo=REPO,
+            pull_request=PR_NUMBER,
+            pr_title="Change",
+            base_sha="b" * 40,
+            merge_base_sha="b" * 40,
+            head_sha=HEAD_A,
+            inventory_sha256="c" * 64,
+            inventory=(
+                {
+                    "path": "file.py",
+                    "status": "modified",
+                    "disposition": "text",
+                    "hunk_ids": ["h0"],
+                },
+            ),
+            non_text_changes=(),
+            policy_digest="d" * 64,
+            configuration_digest="e" * 64,
+            max_provider_calls=1,
+            planned_batches=(batch,),
+            all_expected_hunk_ids=("h0",),
+            sub_hunks_by_parent={},
+            combined_diff_sha256="f" * 64,
+            provider_name="fixture",
+            model_name="fixture",
+            service=SimpleNamespace(review=Mock()),
+        )
         payload = self.event("workflow_dispatch")
         payload["inputs"]["review_remaining"] = "true"
-        with self.assertRaisesRegex(
-            ReviewInputError, "remaining_requires_retained_coverage"
+        with patch(
+            "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
+            return_value=rem_context,
         ):
-            self.invoke("workflow_dispatch", payload)
+            rem_result = self.invoke("workflow_dispatch", payload)
+        self.assertEqual(rem_result["status"], "hold", rem_result)
+        self.assertEqual(
+            rem_result["diagnostic"], "v6_remaining_requires_retained_coverage"
+        )
+        self.assertEqual(rem_result["model_calls_started"], 0)
         for event in ("issue_comment", "pull_request_review_comment"):
             with (
                 self.subTest(event=event),
                 patch.dict(self.source, {"body": "@sensei review pause"}),
-                self.assertRaisesRegex(ReviewInputError, "command_requires_migration"),
             ):
-                self.invoke(event)
+                self._reset_pr_surface()
+                pause_result = self.invoke(event)
+                self.assertEqual(pause_result["status"], "completed", pause_result)
+                self.assertTrue(pause_result["lease_released"])
         self.provider.complete.assert_not_called()
         self.assertEqual(self.writes, [])
 
