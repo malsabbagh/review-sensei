@@ -44,6 +44,7 @@ from review_sensei.validation import (
 from .errors import GitHubHTTPError
 from .http import HISTORY_PAGE_SIZES, GitHubHttp
 from .publication import (
+    APPROVAL_ELIGIBILITY_MARKER_PREFIX,
     approval_eligibility_from_body,
     finding_fingerprint_from_body,
     finding_instance_from_body,
@@ -156,7 +157,10 @@ def _is_bare_dismissal(text: str) -> bool:
     """Return True when text contains only bare dismissal/thanks/approval words."""
 
     if not isinstance(text, str):
-        return True
+        raise ReviewInputError(
+            "human reply text must be a string",
+            diagnostic="v6_reassessment_human_reply_invalid",
+        )
     stripped = _MENTION_TOKEN_RE.sub("", text).strip()
     if len(stripped) < MIN_REPLY_EXCERPT_CHARS:
         return True
@@ -196,7 +200,12 @@ def _is_verified_app_record(
     expected_bot_login: str | None = None,
     expected_bot_user_id: int | None = None,
 ) -> bool:
-    """Verify GitHub App / bot provenance; strictly rejects human accounts."""
+    """Verify GitHub App / bot provenance; strictly rejects human accounts.
+
+    Explicit identity pins (``expected_app_id``, ``expected_bot_login``, or
+    ``expected_bot_user_id``) supersede ``app_slug`` alias matching and are
+    delegated directly to ``verify_app_authored_record``.
+    """
 
     if (
         expected_app_id is not None
@@ -218,16 +227,17 @@ def _is_verified_app_record(
         if str(user_type or "").lower() != "bot":
             return False
         login = user_info.get("login")
-        if isinstance(login, str):
-            aliases = {app_slug.casefold()}
-            if app_slug.casefold().endswith("[bot]"):
-                aliases.add(app_slug[:-5].casefold())
-            if login.casefold() not in aliases:
-                return False
-            return verify_app_authored_record(
-                payload,
-                expected_bot_login=login,
-            )
+        if not isinstance(login, str):
+            return False
+        aliases = {app_slug.casefold()}
+        if app_slug.casefold().endswith("[bot]"):
+            aliases.add(app_slug[:-5].casefold())
+        if login.casefold() not in aliases:
+            return False
+        return verify_app_authored_record(
+            payload,
+            expected_bot_login=login,
+        )
 
     return verify_app_authored_record(payload)
 
@@ -473,10 +483,16 @@ def _build_pending_finding_from_mapping(
         return None
     path = raw.get("path")
     body = raw.get("body")
-    if not isinstance(path, str) or not path.strip():
-        return None
-    if not isinstance(body, str) or not body.strip():
-        return None
+    if (
+        not isinstance(path, str)
+        or not path.strip()
+        or not isinstance(body, str)
+        or not body.strip()
+    ):
+        raise ReviewInputError(
+            "verified pending needs_human finding is missing path or body",
+            diagnostic="v6_reassessment_malformed_pending_finding",
+        )
     try:
         validate_repository_path(
             path, label="pending finding path", allow_glob_chars=True
@@ -487,8 +503,11 @@ def _build_pending_finding_from_mapping(
             label="pending finding body",
             allow_empty=False,
         )
-    except ReviewInputError:
-        return None
+    except ReviewInputError as exc:
+        raise ReviewInputError(
+            "verified pending needs_human finding failed validation",
+            diagnostic="v6_reassessment_malformed_pending_finding",
+        ) from exc
 
     raw_line = raw.get("line")
     line: int | None = raw_line if type(raw_line) is int and raw_line >= 1 else None
@@ -501,6 +520,7 @@ def _build_pending_finding_from_mapping(
         line = None
     elif line is None:
         side = "FILE"
+    inline = side in {"LEFT", "RIGHT"} and line is not None
 
     def _opt_str(key: str) -> str | None:
         val = raw.get(key)
@@ -510,8 +530,6 @@ def _build_pending_finding_from_mapping(
         val = raw.get(key)
         return val if type(val) is bool else None
 
-    concern_fp: str | None = None
-    instance_fp: str | None = None
     try:
         comment = ReviewComment(
             path=path,
@@ -529,16 +547,18 @@ def _build_pending_finding_from_mapping(
             needs_human=True,
         )
         instance_fp = finding_instance_fingerprint(comment)
-        concern_fp = finding_lifecycle_for_comment(comment).fingerprint
-    except ReviewSenseiError:
-        return None
+        concern_fp: str | None = finding_lifecycle_for_comment(comment).fingerprint
+    except ReviewSenseiError as exc:
+        raise ReviewInputError(
+            "verified pending needs_human finding could not be reconstructed",
+            diagnostic="v6_reassessment_malformed_pending_finding",
+        ) from exc
 
     raw_fp = raw.get("fingerprint")
     raw_concern = raw.get("concern_fingerprint") or raw.get("concern")
     if _is_hex(raw_concern, 64):
         concern_fp = str(raw_concern)
     fingerprint = str(raw_fp) if _is_hex(raw_fp, 64) else instance_fp
-    inline = line is not None and side in {"LEFT", "RIGHT"}
     return V6PendingFinding(
         fingerprint=fingerprint,
         path=comment.path,
@@ -677,14 +697,25 @@ def _extract_pending_from_published_reviews(
         if not verified_reviews:
             return ()
 
-        latest_review = verified_reviews[-1]
-        latest_body = latest_review.get("body")
-        if isinstance(latest_body, str) and latest_body:
+        # Scan verified reviews at head_sha newest-first for the authoritative
+        # eligibility document. Reviews without an eligibility marker (e.g., an
+        # ad-hoc comment review) do not erase an earlier same-head inventory,
+        # while a malformed newer marker fails closed rather than revealing an
+        # older record (per ADR 0061).
+        for review in reversed(verified_reviews):
+            review_body = review.get("body")
+            if not isinstance(review_body, str) or not review_body:
+                continue
+            has_marker = APPROVAL_ELIGIBILITY_MARKER_PREFIX in review_body
             try:
-                eligibility = approval_eligibility_from_body(latest_body)
+                eligibility = approval_eligibility_from_body(review_body)
             except ReviewSenseiError:
                 eligibility = None
-            if eligibility is not None and eligibility.human_review is not None:
+            if eligibility is None:
+                if has_marker:
+                    break
+                continue
+            if eligibility.human_review is not None:
                 for item in eligibility.human_review.pending:
                     if (
                         item.fingerprint in extra_resolved
@@ -705,6 +736,7 @@ def _extract_pending_from_published_reviews(
                             source="published_review",
                         )
                     )
+            break
 
     inline_comments = http.paginate(
         path=http.repository_path(repository, f"/pulls/{pull_request}/comments"),
@@ -735,7 +767,17 @@ def _extract_pending_from_published_reviews(
         if not isinstance(comment_body, str) or not comment_body.strip():
             continue
         scope = finding_publication_scope(comment_body)
-        if scope is None or scope[2] != head_sha or scope[5] is not True:
+        if scope is None:
+            continue
+        (
+            _scope_repo_id,
+            _scope_pr,
+            scope_head_sha,
+            _scope_base_sha,
+            _scope_blocking,
+            scope_needs_human,
+        ) = scope
+        if scope_head_sha != head_sha or scope_needs_human is not True:
             continue
         path = item.get("path")
         if not isinstance(path, str) or not path.strip():
@@ -769,7 +811,7 @@ def _extract_pending_from_published_reviews(
                     line=line_val,
                     body=comment_body,
                     side=side,
-                    needs_human=True,
+                    needs_human=scope_needs_human,
                 )
                 fp = finding_instance_fingerprint(comment)
                 concern_fp = (
@@ -792,7 +834,7 @@ def _extract_pending_from_published_reviews(
                 line=line_val,
                 side=side,
                 inline=line_val is not None and side in {"LEFT", "RIGHT"},
-                needs_human=True,
+                needs_human=scope_needs_human,
                 concern_fingerprint=concern_fp,
                 source="published_review",
             )
@@ -1497,6 +1539,11 @@ def reassess_v6_human_reply(
             label="v6 reassessment response",
             allow_empty=False,
         )
+        if tracker.elapsed_ms() >= tracker.budget.timeout_ms:
+            raise ReviewInputError(
+                "v6 reassessment budget exhausted (reason=deadline_exceeded)",
+                diagnostic="deadline_exceeded",
+            )
         try:
             parsed = json.loads(response.text)
         except json.JSONDecodeError:

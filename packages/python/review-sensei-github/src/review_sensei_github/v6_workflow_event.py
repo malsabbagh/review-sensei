@@ -96,9 +96,6 @@ class WorkflowOperation:
     reassessment_context: Callable[[], V6ReassessmentContext | None] | None = field(
         default=None, repr=False, compare=False
     )
-    http: GitHubHttp | None = field(default=None, repr=False, compare=False)
-    repository: str | None = None
-    pull_request: int | None = None
 
 
 def resolve_workflow_event(
@@ -350,9 +347,6 @@ def resolve_workflow_event(
         digest,
         lambda: prepare(defer=False),
         reassessment_context=load_reassessment,
-        http=http,
-        repository=repository,
-        pull_request=pull_request,
     )
 
 
@@ -410,20 +404,19 @@ def analyze_mention(
 
     effective_reassessment_ctx: V6ReassessmentContext | None = None
     if operation.operation in {"issue_reply", "inline_reply"}:
+        # Fail closed when pending needs_human state cannot be verified so
+        # transient/API lookup errors never degrade reassessment into ordinary chat.
         try:
             if reassessment_context is not None:
                 effective_reassessment_ctx = reassessment_context
-            else:
-                effective_http = http if http is not None else operation.http
-                effective_repo = (
-                    repository if repository is not None else operation.repository
-                )
-                effective_pr = (
-                    pull_request
-                    if pull_request is not None
-                    else (
-                        operation.pull_request
-                        if operation.pull_request is not None
+            elif (
+                http is not None
+                and token is not None
+                and repository
+                and type(
+                    effective_pr := (
+                        pull_request
+                        if pull_request is not None
                         else getattr(
                             getattr(prepared, "context", None),
                             "pull_request_number",
@@ -431,28 +424,24 @@ def analyze_mention(
                         )
                     )
                 )
-                if (
-                    effective_http is not None
-                    and token is not None
-                    and effective_repo
-                    and type(effective_pr) is int
-                    and effective_pr > 0
-                ):
-                    effective_reassessment_ctx = load_v6_reassessment_context(
-                        http=effective_http,
-                        token=token,
-                        repository=effective_repo,
-                        pull_request=effective_pr,
-                        head_sha=operation.head_sha,
-                        human_reply=human_reply,
-                        app_slug=app_slug,
-                        expected_app_id=expected_app_id,
-                        expected_bot_login=expected_bot_login,
-                        expected_bot_user_id=expected_bot_user_id,
-                        include_published_reviews=False,
-                    )
-                elif operation.reassessment_context is not None:
-                    effective_reassessment_ctx = operation.reassessment_context()
+                is int
+                and effective_pr > 0
+            ):
+                effective_reassessment_ctx = load_v6_reassessment_context(
+                    http=http,
+                    token=token,
+                    repository=repository,
+                    pull_request=effective_pr,
+                    head_sha=operation.head_sha,
+                    human_reply=human_reply,
+                    app_slug=app_slug,
+                    expected_app_id=expected_app_id,
+                    expected_bot_login=expected_bot_login,
+                    expected_bot_user_id=expected_bot_user_id,
+                    include_published_reviews=False,
+                )
+            elif operation.reassessment_context is not None:
+                effective_reassessment_ctx = operation.reassessment_context()
         except ReviewSenseiError as exc:
             raise V6FreshAnalysisError(
                 getattr(exc, "diagnostic", None) or "v6_reassessment_context_failed",
@@ -468,13 +457,10 @@ def analyze_mention(
             if human_reply is not None
             else effective_reassessment_ctx.human_reply
         )
-        if not effective_reply_text:
-            messages = getattr(getattr(prepared, "context", None), "messages", ())
-            if isinstance(messages, (tuple, list)) and messages:
-                last_body = getattr(messages[-1], "body", None)
-                if isinstance(last_body, str) and last_body.strip():
-                    effective_reply_text = last_body
-        if not effective_reply_text:
+        if (
+            not isinstance(effective_reply_text, str)
+            or not effective_reply_text.strip()
+        ):
             raise V6FreshAnalysisError(
                 "v6_reassessment_human_reply_missing",
                 provider_calls=tracker.provider_calls,

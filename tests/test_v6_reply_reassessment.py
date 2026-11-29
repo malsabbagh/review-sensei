@@ -1069,6 +1069,251 @@ class V6ReplyReassessmentTests(unittest.TestCase):
         )
         self.assertIs(payload["reassessment"]["all_pending_cleared"], False)
 
+        # Contract check: reassessment payload is accepted by v6 recovery planning.
+        from review_sensei_github.v6_credential_matrix import RepositoryVisibility
+        from review_sensei_github.v6_recovery_engine import (
+            RecoveryRequest,
+            _plan_review_and_detail_comments,
+        )
+        from review_sensei_github.v6_recovery_ledger import WriterOwnershipProof
+
+        op_id = f"v6:{REPO_ID}:{PR_NUMBER}:inline_reply:{human_inline['id']}"
+        payload_sha = canonical_sha256(payloads)
+        pr_res = UnresolvedResultRecord(
+            record_id="res-mention-contract",
+            operation_id=op_id,
+            pr_head_sha=HEAD_SHA,
+            payload_sha256=payload_sha,
+            findings_payload=tuple(dict(item) for item in payloads),
+            required_evidence_digests=(operation.source_digest or "",),
+        )
+        req = RecoveryRequest(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            operation_id=op_id,
+            event=GitHubEventKind.PULL_REQUEST_REVIEW_COMMENT,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=(),
+            ownership_proof=WriterOwnershipProof(
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                operation_id=op_id,
+                run_id=1,
+                run_attempt=1,
+                writer_epoch=1,
+                pr_head_sha=HEAD_SHA,
+                verified_by_broker=True,
+            ),
+            effect_kind="inline_reply",
+            effect_endpoint_id="inline_reply",
+            effect_path=f"/repos/{REPOSITORY}/pulls/{PR_NUMBER}/comments/{root_inline['id']}/replies",
+            observed_evidence_digests=(operation.source_digest or "",),
+        )
+        planned = _plan_review_and_detail_comments(
+            req, pr_result=pr_res, payload_sha256=payload_sha
+        )
+        self.assertEqual(planned.payload_sha256, payload_sha)
+        self.assertIn(payload["body"], planned.native_lead_body)
+
+    def test_malformed_pending_needs_human_entry_fails_closed(self) -> None:
+        from review_sensei.errors import ReviewInputError
+
+        malformed_payload = (
+            {
+                "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
+                "review_body": "Review",
+                "event": "COMMENT",
+                "comments": [],
+                "findings": [
+                    {
+                        "path": "../escape.py",
+                        "body": "Bad path",
+                        "needs_human": True,
+                    }
+                ],
+                "review_status": "complete",
+            },
+        )
+        bad_rec = UnresolvedResultRecord(
+            record_id="res-bad",
+            operation_id="op-bad",
+            pr_head_sha=HEAD_SHA,
+            payload_sha256=canonical_sha256(malformed_payload),
+            findings_payload=malformed_payload,
+            required_evidence_digests=("d" * 64,),
+        )
+        server = _FakeGitHubServer(
+            issue_comments=[_app_issue_comment(1001, bad_rec)],
+            files=[],
+        )
+        with self.assertRaises(ReviewInputError) as exc_ctx:
+            load_v6_reassessment_context(
+                http=server.http(),
+                token="ghs_ro",
+                repository=REPOSITORY,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_SHA,
+                human_reply="@sensei Fixed.",
+            )
+        self.assertEqual(
+            exc_ctx.exception.diagnostic, "v6_reassessment_malformed_pending_finding"
+        )
+
+    def test_published_reviews_scans_earlier_eligibility_marker_when_latest_has_none(
+        self,
+    ) -> None:
+        from review_sensei_github.approval import (
+            ApprovalFacts,
+            ReviewApprovalEligibility,
+        )
+        from review_sensei_github.publication import (
+            APPROVAL_ELIGIBILITY_MARKER_PREFIX,
+            approval_eligibility_marker,
+        )
+
+        from review_sensei.human_assessment import (
+            HumanReviewFinding,
+            PendingHumanReview,
+        )
+
+        fp = "d" * 64
+        pending_review = PendingHumanReview(
+            base_sha=BASE_SHA,
+            findings=(
+                HumanReviewFinding(
+                    fingerprint=fp,
+                    path="src/auth.py",
+                    body="Check auth flow.",
+                ),
+            ),
+        )
+        eligibility = ReviewApprovalEligibility(
+            head_sha=HEAD_SHA,
+            result_digest="c" * 64,
+            facts=ApprovalFacts(
+                enabled=True,
+                app_authored=True,
+                review_status="complete",
+                evidence_policy="confirmed",
+                has_blocking_findings=False,
+                has_human_adjudication_findings=True,
+                coverage_blocker=None,
+            ),
+            human_review=pending_review,
+        )
+        r1 = {
+            "id": 4001,
+            "commit_id": HEAD_SHA,
+            "state": "COMMENTED",
+            "body": "Initial\n\n" + approval_eligibility_marker(eligibility),
+            "user": {"id": BOT_USER_ID, "login": BOT_LOGIN, "type": "Bot"},
+        }
+        r2 = {
+            "id": 4002,
+            "commit_id": HEAD_SHA,
+            "state": "COMMENTED",
+            "body": "Follow-up note without eligibility marker.",
+            "user": {"id": BOT_USER_ID, "login": BOT_LOGIN, "type": "Bot"},
+        }
+        server = _FakeGitHubServer(
+            reviews=[r1, r2],
+            files=[{"filename": "src/auth.py", "patch": "@@ -1,1 +1,1 @@\n+ok\n"}],
+        )
+        ctx = load_v6_reassessment_context(
+            http=server.http(),
+            token="ghs_ro",
+            repository=REPOSITORY,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_SHA,
+            human_reply="@sensei Explained.",
+        )
+        self.assertEqual([f.fingerprint for f in ctx.pending_findings], [fp])
+
+        # A newer review with a malformed eligibility marker fails closed without revealing r1.
+        r3_malformed = {
+            "id": 4003,
+            "commit_id": HEAD_SHA,
+            "state": "COMMENTED",
+            "body": f"{APPROVAL_ELIGIBILITY_MARKER_PREFIX} not-valid-base64! -->",
+            "user": {"id": BOT_USER_ID, "login": BOT_LOGIN, "type": "Bot"},
+        }
+        server.reviews.append(r3_malformed)
+        ctx_malformed = load_v6_reassessment_context(
+            http=server.http(),
+            token="ghs_ro",
+            repository=REPOSITORY,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_SHA,
+            human_reply="@sensei Explained.",
+        )
+        self.assertEqual(ctx_malformed.pending_findings, ())
+
+    def test_analyze_mention_missing_human_reply_never_falls_back_to_conversation_messages(
+        self,
+    ) -> None:
+        from types import SimpleNamespace
+
+        from review_sensei_github.v6_fresh_analysis import V6FreshAnalysisError
+        from review_sensei_github.v6_workflow_event import WorkflowOperation
+
+        from review_sensei.models import ConversationMessage
+
+        fp = "e" * 64
+        ctx = V6ReassessmentContext(
+            head_sha=HEAD_SHA,
+            base_sha=BASE_SHA,
+            pending_findings=(
+                V6PendingFinding(
+                    fingerprint=fp,
+                    path="src/a.py",
+                    body="Need explanation.",
+                    line=3,
+                    side="RIGHT",
+                    inline=True,
+                ),
+            ),
+            file_diffs={"src/a.py": "@@ -1,1 +1,1 @@\n+pass\n"},
+            human_reply=None,
+        )
+        prepared = SimpleNamespace(
+            context=SimpleNamespace(
+                messages=(
+                    ConversationMessage(
+                        author=BOT_LOGIN,
+                        body="Bot message that must never be used as human reply.",
+                        created_at="2026-11-29T00:00:00Z",
+                    ),
+                )
+            )
+        )
+        op = WorkflowOperation(
+            head_sha=HEAD_SHA,
+            operation="issue_reply",
+            verify=lambda: None,
+            source_id=10,
+            root_id=10,
+            source_digest="f" * 64,
+            conversation=lambda: prepared,  # type: ignore[return-value]
+        )
+        with (
+            mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}, clear=False),
+            self.assertRaises(V6FreshAnalysisError) as exc_ctx,
+        ):
+            analyze_mention(
+                op,
+                _config_with_mentions(),
+                provider="openai-compatible",
+                model="gpt-4o-mini",
+                allow_custom_endpoint=True,
+                expected_plan_sha="",
+                reassessment_context=ctx,
+            )
+        self.assertEqual(
+            exc_ctx.exception.diagnostic, "v6_reassessment_human_reply_missing"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
