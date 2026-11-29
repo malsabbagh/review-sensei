@@ -5771,12 +5771,12 @@ describe("v6 resumable Gate 2 reconciliation", () => {
     };
 
     // 1. pull_request_review states: APPROVED and COMMENTED succeed -> IDLE; PENDING fails closed -> HOLD.
-    for (const [state, performedViaAppId, expectedStatus, expectedSlotState] of [
-      ["APPROVED", 12345, 200, "IDLE"],
-      ["COMMENTED", 12345, 200, "IDLE"],
-      ["COMMENTED", null, 200, "IDLE"],
-      ["COMMENTED", 54321, 409, "HOLD"],
-      ["PENDING", null, 409, "HOLD"],
+    for (const [reviewId, state, performedViaAppId, expectedStatus, expectedSlotState] of [
+      [6101, "APPROVED", 12345, 200, "IDLE"],
+      [6102, "COMMENTED", 12345, 200, "IDLE"],
+      [6103, "COMMENTED", null, 200, "IDLE"],
+      [6104, "COMMENTED", 54321, 409, "HOLD"],
+      [6105, "PENDING", null, 409, "HOLD"],
     ] as const) {
       const { env, engine, provider, store, slotKey42, payloadSha } =
         await setupReconcilingWithIntent(
@@ -5785,8 +5785,8 @@ describe("v6 resumable Gate 2 reconciliation", () => {
           "pull_request_review",
           `/repos/${PILOT_REPO}/pulls/42/reviews`,
         );
-      provider.reviews.set(6101, {
-        id: 6101,
+      provider.reviews.set(reviewId, {
+        id: reviewId,
         login: "reviewsensei[bot]",
         userType: "Bot",
         commit_id: HEAD_SHA_1,
@@ -5808,7 +5808,7 @@ describe("v6 resumable Gate 2 reconciliation", () => {
               intent_comment_id: 5101,
               resolution: "adopted_effect",
               native_effect_kind: "pull_request_review",
-              native_effect_id: 6101,
+              native_effect_id: reviewId,
             },
           ],
         },
@@ -5816,8 +5816,11 @@ describe("v6 resumable Gate 2 reconciliation", () => {
       expect(rec.status).toBe(expectedStatus);
       expect((await store.getSlot(slotKey42))?.state).toBe(expectedSlotState);
       expect(reviewRead.mock.calls.map(([repo, pr, id]) => [repo, pr, id])).toEqual([
-        [PILOT_REPO, 42, 6101],
+        [PILOT_REPO, 42, reviewId],
       ]);
+      expect(await reviewRead.mock.results[0].value).toMatchObject({
+        id: reviewId, state, performedViaAppId,
+      });
       expect([...provider.comments.keys()]).toEqual([5101]);
       expect(provider.calls.writes).toBe(0);
       if (expectedStatus === 409) {

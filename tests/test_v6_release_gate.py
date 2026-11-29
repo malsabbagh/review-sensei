@@ -26,6 +26,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from review_sensei_github.errors import GitHubHTTPPermissionError
+from review_sensei_github.v6_coordinator_client import build_v6_slot_key
 from review_sensei_github.v6_credential_matrix import (
     WORKFLOW_READ_ONLY_SCOPES,
     CredentialKind,
@@ -1163,6 +1164,8 @@ class V6ReleaseGateTests(unittest.TestCase):
             "pending readback",
             "incomplete readback",
             "approved readback on comment intent",
+            "wrong head on readback",
+            "second marker on readback",
         ):
             for targeted_app in (APP_ID, None):
                 cases.append((scenario, "readback hold", APP_ID, APP_ID, targeted_app))
@@ -1175,7 +1178,7 @@ class V6ReleaseGateTests(unittest.TestCase):
                 pr.add_comment(format_v6_record_marker(unresolved), is_app=True)
                 path = f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews"
                 listed_pages = []
-                readback_app_ids = []
+                readbacks = []
 
                 def list_reviews(call, default):
                     status, headers, rows = default()
@@ -1274,9 +1277,11 @@ class V6ReleaseGateTests(unittest.TestCase):
                             response["state"] = "PENDING"
                         elif case == "approved readback on comment intent":
                             response["state"] = "APPROVED"
-                        readback_app_ids.append(
-                            (response.get("performed_via_github_app") or {}).get("id")
-                        )
+                        elif case == "wrong head on readback":
+                            response["commit_id"] = "b" * 40
+                        elif case == "second marker on readback":
+                            response["body"] += "\n" + other_digest_marker
+                        readbacks.append(response)
                     return status, headers, response
 
                 client, _, app = _build_client(
@@ -1349,8 +1354,22 @@ class V6ReleaseGateTests(unittest.TestCase):
                     else [f"{path}/{pr.reviews[0]['id']}"],
                 )
                 self.assertEqual(
-                    readback_app_ids, [] if expected == "list hold" else [targeted_app]
+                    [
+                        (row.get("performed_via_github_app") or {}).get("id")
+                        for row in readbacks
+                    ],
+                    [] if expected == "list hold" else [targeted_app],
                 )
+                if case == "wrong head on readback":
+                    self.assertEqual(readbacks[0]["commit_id"], "b" * 40)
+                    self.assertEqual(listed_pages[-1][0]["commit_id"], HEAD_SHA)
+                elif case == "second marker on readback":
+                    self.assertTrue(
+                        readbacks[0]["body"].endswith(
+                            marker + "\n" + other_digest_marker
+                        )
+                    )
+                    self.assertTrue(listed_pages[-1][0]["body"].endswith(marker))
                 receipts = [
                     r
                     for r in pr.collect_ledger_records()
@@ -1370,6 +1389,104 @@ class V6ReleaseGateTests(unittest.TestCase):
                     self.assertIsInstance(outcome, RecoveryHold)
                     self.assertEqual(outcome.blocker, "lost_write_outcome_unverified")
                     self.assertFalse(receipts)
+
+    def test_takeover_matches_the_submitted_event_to_the_review_intent(self) -> None:
+        path = f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews"
+        slot = build_v6_slot_key(
+            host="github.com",
+            app_id=APP_ID,
+            installation_id=1,
+            base_repo_id=REPO_ID,
+            pr_number=PR_NUMBER,
+        )
+        for kind, event, state, adopted in (
+            ("pr_approval_publish", "APPROVE", "APPROVED", True),
+            ("pr_approval_publish", "COMMENT", "COMMENTED", False),
+            ("pull_request_review", "REQUEST_CHANGES", "CHANGES_REQUESTED", True),
+            ("pr_review_publish", "REQUEST_CHANGES", "CHANGES_REQUESTED", False),
+        ):
+            with self.subTest(kind=kind, event=event):
+                pr = SimulatedGitHubPR()
+                digest = canonical_sha256({"body": "Submitted review", "event": event})
+                intent = WriteIntentRecord(
+                    record_id="intent:op-event:1",
+                    operation_id="op-event",
+                    generation=1,
+                    writer_epoch=1,
+                    pr_head_sha=HEAD_SHA,
+                    effect_kind=kind,
+                    target_location=path,
+                    target_digest=digest,
+                    payload_sha256=digest,
+                )
+                anchor = pr.add_comment(format_v6_record_marker(intent), is_app=True)
+                status, _, posted = pr.handle_broker_request(
+                    {
+                        "method": "POST",
+                        "path": path,
+                        "body": {
+                            "event": event,
+                            "commit_id": HEAD_SHA,
+                            "body": f"Submitted review\n<!-- reviewsensei:v6:effect op=op-event sha256={digest} -->",
+                        },
+                    }
+                )
+                self.assertEqual((status, posted["state"]), (201, state))
+                # The intent supplies the App identity when GitHub omits it on the review.
+                del pr.reviews[0]["performed_via_github_app"]
+                client, _, app = _build_client(pr)
+                result = V6RecoveryEngine(client).reconcile_takeover_read_only(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    slot_key=slot,
+                    old_generation=1,
+                    event=GitHubEventKind.PULL_REQUEST,
+                    visibility=RepositoryVisibility.PUBLIC,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    expected_app_id=APP_ID,
+                    scan_review_comments=False,
+                    scan_check_runs=False,
+                )
+                self.assertEqual(app.calls, [])
+                self.assertEqual(result.model_calls_started, 0)
+                self.assertEqual(len(pr.reviews), 1)
+                resolution = {
+                    "operation_id": intent.operation_id,
+                    "intent_comment_id": anchor["id"],
+                }
+                if adopted:
+                    self.assertEqual(
+                        result.reconciliation_outcome, "adopted_missing_receipt"
+                    )
+                    self.assertEqual(result.adopted_effects, ((intent, posted["id"]),))
+                    resolution.update(
+                        resolution="adopted_effect",
+                        native_effect_kind="pull_request_review",
+                        native_effect_id=posted["id"],
+                    )
+                else:
+                    self.assertEqual(result.reconciliation_outcome, "ambiguous_hold")
+                    self.assertEqual(result.blocker, "contradictory_effect_match")
+                    self.assertEqual(result.adopted_effects, ())
+                    resolution["resolution"] = "ambiguous_hold"
+                assert result.reconciliation_evidence is not None
+                self.assertEqual(
+                    result.reconciliation_evidence["intent_resolutions"], [resolution]
+                )
+
+        # GitHub dismisses a review through a separate endpoint.
+        pr = SimulatedGitHubPR()
+        status, _, _ = pr.handle_broker_request(
+            {
+                "method": "POST",
+                "path": path,
+                "body": {"event": "DISMISS", "body": "Dismiss"},
+            }
+        )
+        self.assertEqual(status, 422)
+        self.assertEqual(pr.reviews, [])
 
     def test_gate_6_lost_write_response_reconciles_with_zero_duplicates_and_model_calls(
         self,

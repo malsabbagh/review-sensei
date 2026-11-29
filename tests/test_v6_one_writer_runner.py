@@ -2056,6 +2056,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 self._assert_cold_review_recovery(attributed=attributed)
 
     def _assert_cold_review_recovery(self, *, attributed: bool) -> None:
+        from unittest.mock import patch
+
         now = 1_764_200_000.0
         pr = _SimulatedPRSurface(head_sha=HEAD_A)
         coord_store = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr)
@@ -2164,18 +2166,29 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             app_transport_factory=lambda _g: app_tr,
             clock=lambda: now,
         )
-        outcome = runner.run(
-            V6PilotRunConfig(
-                owner=OWNER,
-                repo=REPO,
-                repository_id=REPO_ID,
-                pull_request=PR_NUMBER,
-                head_sha=HEAD_A,
-                operation_id="op-1",
-                run_id=5002,
-                workflow_sha=WORKFLOW_SHA,
-            )
+        config = V6PilotRunConfig(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            operation_id="op-1",
+            run_id=5002,
+            workflow_sha=WORKFLOW_SHA,
         )
+        self.assertIsNone(config.expected_app_id)
+        self.assertIsNone(config.expected_bot_login)
+        self.assertIsNone(config.expected_bot_user_id)
+        with patch.object(
+            V6RecoveryEngine,
+            "reconcile_takeover_read_only",
+            autospec=True,
+            side_effect=V6RecoveryEngine.reconcile_takeover_read_only,
+        ) as takeover:
+            outcome = runner.run(config)
+        takeover.assert_called_once()
+        self.assertEqual(takeover.call_args.kwargs["slot_key"], grant_1.slot_key)
+        self.assertEqual(takeover.call_args.kwargs["expected_app_id"], APP_ID)
         self.assertEqual(outcome.status, "completed")
         self.assertTrue(outcome.lease_released)
         self.assertEqual(outcome.coordinator_state, "IDLE")

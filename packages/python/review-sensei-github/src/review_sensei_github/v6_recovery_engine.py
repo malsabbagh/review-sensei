@@ -17,6 +17,7 @@ import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from enum import Enum, auto
 from pathlib import Path
 from typing import Any, TypeAlias
 from urllib.parse import urlsplit
@@ -1273,6 +1274,12 @@ def _native_review_writer(
     return _NativeReviewWriter(expected_app_id, uid, login)
 
 
+class _EffectMatch(Enum):
+    UNRELATED = auto()
+    MATCHED = auto()
+    CONTRADICTORY = auto()
+
+
 def _classify_submitted_review(
     payload: Mapping[str, Any],
     *,
@@ -1280,14 +1287,14 @@ def _classify_submitted_review(
     payload_sha256: str,
     expected_head_sha: str | None,
     expected_state: str | None,
-) -> tuple[bool, bool]:
+) -> _EffectMatch:
     """Check a bound bot's submitted review against the exact durable intent."""
     body = payload.get("body")
     if not isinstance(body, str):
-        return False, False
+        return _EffectMatch.UNRELATED
     markers = _EFFECT_OP_RE.findall(body)
     if not any(op == operation_id for op, _ in markers):
-        return False, False
+        return _EffectMatch.UNRELATED
     matched = (
         type(payload.get("id")) is int
         and payload["id"] > 0
@@ -1299,7 +1306,11 @@ def _classify_submitted_review(
         and markers == [(operation_id, payload_sha256)]
         and body.rstrip().endswith(_effect_tag(operation_id, payload_sha256))
     )
-    return matched, not matched
+    if matched:
+        return _EffectMatch.MATCHED
+    # The bound writer names this exact operation. A different head, state or
+    # marker conflicts with its durable intent and must hold recovery.
+    return _EffectMatch.CONTRADICTORY
 
 
 def _classify_effect(
@@ -1314,8 +1325,8 @@ def _classify_effect(
     review_writer: _NativeReviewWriter | None,
     effect_kind: str,
     require_submitted_review: bool = False,
-) -> tuple[bool, bool]:
-    """Return (matched, contradictory) for a listed effect or its direct readback."""
+) -> _EffectMatch:
+    """Classify a listed effect or its targeted readback against the intent."""
     expected_state = {
         "pr_review_publish": "COMMENTED",
         "companion_prose_review_publish": "COMMENTED",
@@ -1323,7 +1334,7 @@ def _classify_effect(
     }.get(effect_kind)
     if review_writer is not None:
         if review_writer.app_id != expected_app_id:
-            return False, False
+            return _EffectMatch.UNRELATED
         app = payload.get("performed_via_github_app")
         user = payload.get("user")
         bound_bot = isinstance(user, Mapping) and verify_app_authored_record(
@@ -1354,11 +1365,13 @@ def _classify_effect(
                 type(app_id) is int and app_id == review_writer.app_id
             ) or (type(bot_id) is int and bot_id == review_writer.user_id)
             body = payload.get("body")
-            return False, (
+            if (
                 identifies_writer
                 and isinstance(body, str)
                 and any(op == operation_id for op, _ in _EFFECT_OP_RE.findall(body))
-            )
+            ):
+                return _EffectMatch.CONTRADICTORY
+            return _EffectMatch.UNRELATED
     if _has_contradictory_effect_marker(
         payload,
         operation_id=operation_id,
@@ -1368,7 +1381,7 @@ def _classify_effect(
         expected_bot_login=expected_bot_login,
         expected_bot_user_id=expected_bot_user_id,
     ):
-        return False, True
+        return _EffectMatch.CONTRADICTORY
     matched = _matches_effect_payload(
         payload,
         operation_id=operation_id,
@@ -1383,8 +1396,8 @@ def _classify_effect(
         and expected_state is not None
         and payload.get("state") != expected_state
     ):
-        return False, True
-    return matched, False
+        return _EffectMatch.CONTRADICTORY
+    return _EffectMatch.MATCHED if matched else _EffectMatch.UNRELATED
 
 
 def _match_native_effects_for_intent(
@@ -1480,7 +1493,7 @@ def _match_native_effects_for_intent(
             ]
             if not any(line.strip() for line in non_ledger_lines):
                 continue
-        matched, conflict = _classify_effect(
+        match = _classify_effect(
             rec.payload,
             operation_id=intent.operation_id,
             payload_sha256=intent.payload_sha256,
@@ -1491,10 +1504,10 @@ def _match_native_effects_for_intent(
             review_writer=review_writer,
             effect_kind=intent.effect_kind,
         )
-        if conflict:
+        if match is _EffectMatch.CONTRADICTORY:
             contradictory = True
             continue
-        if matched:
+        if match is _EffectMatch.MATCHED:
             if kind == "pr_approval_publish" and not _approval_effect_matches(
                 rec.payload, intent
             ):
@@ -3117,7 +3130,7 @@ class V6RecoveryEngine:
             and resp.body.get("id") != candidate_effect_id
         ):
             return False, False, None
-        matched, _ = _classify_effect(
+        match = _classify_effect(
             resp.body,
             operation_id=target_op_id,
             payload_sha256=expected_payload_sha256,
@@ -3129,10 +3142,12 @@ class V6RecoveryEngine:
             effect_kind=effect_kind or request.effect_kind,
             require_submitted_review=require_submitted_review,
         )
-        if matched:
-            verified_id = resp.body.get("id", candidate_effect_id)
-            return True, True, verified_id
-        return False, False, None
+        if match is not _EffectMatch.MATCHED:
+            # A listed candidate changed or conflicts with the intent. The
+            # write remains unverified, so the caller holds without replay.
+            return False, False, None
+        verified_id = resp.body.get("id", candidate_effect_id)
+        return True, True, verified_id
 
     def _reconcile_effect_surface(
         self,
@@ -3207,7 +3222,7 @@ class V6RecoveryEngine:
         for record in surfaces:
             if not isinstance(record.payload, Mapping):
                 continue
-            matched, conflict = _classify_effect(
+            match = _classify_effect(
                 record.payload,
                 operation_id=target_op_id,
                 payload_sha256=expected_payload_sha256,
@@ -3218,9 +3233,9 @@ class V6RecoveryEngine:
                 review_writer=review_writer,
                 effect_kind=effective_kind,
             )
-            if conflict:
+            if match is _EffectMatch.CONTRADICTORY:
                 return False, False, None, 0
-            if matched:
+            if match is _EffectMatch.MATCHED:
                 if candidate is not None:
                     # A receipt must identify exactly one submitted effect.
                     return False, False, None, 0
