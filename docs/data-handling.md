@@ -23,9 +23,13 @@ from context documents.
 The v6 Actions runner streams workflow-token reads in chunks. While paginating,
 it keeps offsets in memory and decoded GitHub records in a private temporary
 file on the runner. The file closes when the scan releases its last record.
-The runner also uses a temporary file to count and hash the bytes of each
-immutable Git blob before using its text. These files are local to the job
-and are excluded from artifacts, logs and recovery state.
+The runner spools each raw Git blob to a private file and checks its Git object
+ID before decoding text. It hashes during transfer when GitHub supplies a
+length and rereads the file to hash a chunked response. NUL-containing blobs
+require only chunk buffers in memory. For text, memory use also includes the
+decoded strings and line sequences needed to compare the base and head files.
+The scratch files stay local to the job and are excluded from artifacts, logs
+and recovery state.
 
 The library does not persist review prompts or raw provider responses. The CLI
 writes the selected result document to stdout, or to `--output` when supplied

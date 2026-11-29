@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import codecs
 import hashlib
 import io
 import json
@@ -10,6 +9,7 @@ import re
 import tempfile
 import weakref
 from collections.abc import Iterator, Mapping
+from copy import deepcopy
 from dataclasses import dataclass
 from decimal import Decimal
 from threading import Lock
@@ -44,6 +44,8 @@ class _ResponseChunks:
 
     def read(self, size: int) -> bytes:
         if size == 0:
+            # ijson probes the stream type with read(0). Only a positive-size
+            # read returning no bytes establishes EOF and validates framing.
             return b""
         chunk = self.response.read(min(size, CHUNK_BYTES) if size > 0 else CHUNK_BYTES)
         self.received += len(chunk)
@@ -90,7 +92,10 @@ class _StoredRecord(Mapping[str, Any]):
     length: int
 
     def __getitem__(self, key: str) -> Any:
-        return self.store.load(self.offset, self.length)[key]
+        value = self.store.load(self.offset, self.length)[key]
+        # Consumers expect JSON lists and dicts. Give them their own mutable
+        # fields while sharing the much larger immutable body strings.
+        return deepcopy(value) if isinstance(value, (dict, list)) else value
 
     def __iter__(self) -> Iterator[str]:
         return iter(self.store.load(self.offset, self.length))
@@ -139,6 +144,8 @@ class ReviewJSONReader:
                             self._records = weakref.ref(records)
                         document.event("string", records.append(record.value))
                         record = None
+        except ReviewInputError:
+            raise
         except (ijson.JSONError, UnicodeError, ValueError, OverflowError) as exc:
             raise _incomplete() from exc
         # Exhausting the parser validates the closing delimiter, trailing bytes and EOF.
@@ -148,7 +155,11 @@ class ReviewJSONReader:
 def complete_tree_entries(
     body: Mapping[str, Any],
 ) -> Iterator[tuple[str, str, str, str]]:
-    """A partial tree cannot establish that an omitted path is unchanged."""
+    """Require the Git Trees API's completeness flag and each entry's actual mode.
+
+    An absent path in a partial tree cannot prove deletion. Defaulting a mode
+    to 100644 could classify a symlink as an ordinary file.
+    """
 
     entries = body.get("tree")
     if body.get("truncated") is not False or not isinstance(entries, list):
@@ -182,32 +193,34 @@ def read_git_blob(response: BinaryIO, length: str | None, sha: str) -> GitBlob:
     """Read raw Git bytes, including binary blobs, and verify the immutable object before use."""
 
     source = _ResponseChunks(response, length)
-    # Git's object hash includes the size before the content. Chunked responses
-    # need a complete byte count first. The file closes on every return or error.
-    with tempfile.TemporaryFile() as raw, io.StringIO() as text:
+    digest = hashlib.sha1(usedforsecurity=False)
+    if source.expected is not None:
+        digest.update(f"blob {source.expected}\0".encode("ascii"))
+    with tempfile.TemporaryFile() as raw:
+        has_nul = False
         while chunk := source.read(CHUNK_BYTES):
             raw.write(chunk)
-        digest = hashlib.sha1(
-            f"blob {source.received}\0".encode("ascii"), usedforsecurity=False
-        )
-        decoder = codecs.getincrementaldecoder("utf-8")()
-        binary = False
-        raw.seek(0)
-        while chunk := raw.read(CHUNK_BYTES):
-            digest.update(chunk)
-            if not binary:
-                try:
-                    if b"\0" in chunk:
-                        binary = True
-                    else:
-                        text.write(decoder.decode(chunk))
-                except UnicodeDecodeError:
-                    binary = True
+            has_nul = has_nul or b"\0" in chunk
+            if source.expected is not None:
+                digest.update(chunk)
+        if source.expected is None:
+            # The Git header precedes the content, even for a chunked response.
+            digest.update(f"blob {source.received}\0".encode("ascii"))
+            raw.seek(0)
+            hashlib.file_digest(raw, lambda: digest)
         if digest.hexdigest() != sha:
             raise _incomplete()
-        if not binary:
+        if has_nul:
+            return GitBlob(None)
+
+        raw.seek(0)
+        with (
+            io.TextIOWrapper(raw, encoding="utf-8", newline="") as decoded,
+            io.StringIO() as text,
+        ):
             try:
-                text.write(decoder.decode(b"", final=True))
+                while chars := decoded.read(CHUNK_BYTES):
+                    text.write(chars)
             except UnicodeDecodeError:
-                binary = True
-        return GitBlob(None if binary else text.getvalue())
+                return GitBlob(None)
+            return GitBlob(text.getvalue())

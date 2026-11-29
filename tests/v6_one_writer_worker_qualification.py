@@ -1441,8 +1441,10 @@ def _make_github_handler(
                         )
                     }
                 if pr.get("incomplete_comment_page"):
+                    # Complete HTTP framing around JSON missing its closing bracket.
                     raw = json.dumps(slice_items).encode()[:-1]
                     self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
                     self.send_header("Content-Length", str(len(raw)))
                     self.end_headers()
                     self.wfile.write(raw)

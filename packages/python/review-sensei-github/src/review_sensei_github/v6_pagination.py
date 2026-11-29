@@ -682,7 +682,7 @@ class StabilityVerifiedPaginator:
             if response.status != 200:
                 raise ReviewInputError(
                     f"GitHub returned status {response.status} for a REST page",
-                    diagnostic="v6_invalid_pagination_body",
+                    diagnostic="v6_github_response_status",
                 )
             pages_fetched += 1
             page_records = extractor(response.body)
@@ -857,7 +857,7 @@ class StabilityVerifiedPaginator:
             if response.status != 200:
                 raise ReviewInputError(
                     f"GitHub returned status {response.status} for a GraphQL page",
-                    diagnostic="v6_invalid_pagination_body",
+                    diagnostic="v6_github_response_status",
                 )
             pages_fetched += 1
             page_records, end_cursor, has_next = extractor(response)

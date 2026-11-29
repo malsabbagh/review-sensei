@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import io
 import json
+import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
+import ijson
 from review_sensei_github.errors import (
     GitHubHTTPRateLimitError,
     GitHubResponseTooLargeError,
@@ -25,6 +29,7 @@ from review_sensei_github.v6_pilot_runner import UrllibGitHubTransport
 from review_sensei_github.v6_recovery_ledger import canonical_sha256
 from review_sensei_github.v6_review_reads import (
     CHUNK_BYTES,
+    RAW_BLOB_MEDIA,
     ReviewJSONReader,
     complete_tree_entries,
     read_git_blob,
@@ -35,6 +40,12 @@ from review_sensei.errors import ReviewInputError
 
 
 class FragmentedBody(io.BytesIO):
+    status = 200
+
+    def __init__(self, data: bytes, **headers: str) -> None:
+        super().__init__(data)
+        self.headers = headers
+
     def read(self, size: int = -1) -> bytes:
         if not 0 <= size <= CHUNK_BYTES:
             raise AssertionError(f"unbounded read of {size} bytes")
@@ -42,6 +53,31 @@ class FragmentedBody(io.BytesIO):
 
 
 class ReviewReadTests(unittest.TestCase):
+    def test_nested_evidence_is_isolated_and_scratch_lives_with_its_records(
+        self,
+    ) -> None:
+        rows = [
+            {"user": {"login": "fixture"}, "labels": [{"name": "ready"}]},
+            {"id": 2},
+        ]
+        reader = ReviewJSONReader()
+        with (
+            tempfile.TemporaryFile() as scratch,
+            patch("tempfile.TemporaryFile", return_value=scratch),
+        ):
+            records = reader.read(FragmentedBody(json.dumps(rows).encode()), None)
+            first = records[0]
+            first["user"]["login"] = "changed"
+            first["labels"][0]["name"] = "changed"
+            self.assertEqual(canonical_sha256(first), canonical_sha256(rows[0]))
+            self.assertEqual(records[1]["id"], 2)
+            del records
+            self.assertFalse(scratch.closed)
+            self.assertEqual(dict(first), rows[0])
+            del first
+            gc.collect()
+            self.assertTrue(scratch.closed)
+
     def test_whole_records_survive_chunk_and_page_boundaries(self) -> None:
         rows = [{"id": n, "body": "β" * 6000} for n in range(1, 53)]
         wire = json.dumps(rows, ensure_ascii=False).encode()
@@ -73,27 +109,55 @@ class ReviewReadTests(unittest.TestCase):
                 raised.exception.diagnostic, "v6_github_response_incomplete"
             )
 
-    def test_large_raw_object_without_length_verifies_bytes_at_eof(self) -> None:
+    def test_missing_array_end_is_detected_even_with_exact_http_length(self) -> None:
+        valid = b'[{"id":1}]'
+        reader = ReviewJSONReader()
+        self.assertEqual(
+            reader.read(FragmentedBody(valid), str(len(valid)))[0]["id"], 1
+        )
+        unfinished = valid[:-1]
+        with self.assertRaises(ReviewInputError) as invalid_json:
+            reader.read(FragmentedBody(unfinished), str(len(unfinished)))
+        self.assertIsInstance(invalid_json.exception.__cause__, ijson.JSONError)
+        # A valid document with a short HTTP body fails the separate framing check.
+        with self.assertRaises(ReviewInputError) as short_body:
+            reader.read(FragmentedBody(valid), str(len(valid) + 1))
+        self.assertIsNone(short_body.exception.__cause__)
+
+    def test_raw_blobs_verify_exact_bytes_with_or_without_a_length(self) -> None:
         raw = ("a" * (512 * 1024) + "変更\n").encode()
-        for content in (raw, raw + b"\0"):
+        for content, expected in (
+            (b"", ""),
+            (raw, raw.decode()),
+            (raw + b"\0", None),
+            (raw + b"\xe2\x82", None),
+        ):
             sha = hashlib.sha1(
                 f"blob {len(content)}\0".encode() + content, usedforsecurity=False
             ).hexdigest()
-            result = read_git_blob(FragmentedBody(content), None, sha)
-            self.assertEqual(
-                result.text, None if b"\0" in content else content.decode()
-            )
-            with self.assertRaises(ReviewInputError):
-                read_git_blob(FragmentedBody(content[:-1]), None, sha)
+            for length in (str(len(content)), None):
+                result = read_git_blob(FragmentedBody(content), length, sha)
+                self.assertEqual(result.text, expected)
+                with self.assertRaises(ReviewInputError):
+                    read_git_blob(FragmentedBody(content), length, "0" * 40)
             with self.assertRaises(ReviewInputError):
                 read_git_blob(FragmentedBody(content), str(len(content) + 1), sha)
 
     def test_declared_truncation_or_incomplete_tree_entry_cannot_be_used(self) -> None:
         item = {"path": "file", "type": "blob", "mode": "100644", "sha": "a" * 40}
+        self.assertEqual(
+            list(complete_tree_entries({"truncated": False, "tree": [item]})),
+            [("file", "a" * 40, "100644", "blob")],
+        )
         for body in (
             {"truncated": True, "tree": [item]},
+            {"truncated": None, "tree": [item]},
             {"tree": [item]},
             {"truncated": False, "tree": [item, {}]},
+            {
+                "truncated": False,
+                "tree": [{k: v for k, v in item.items() if k != "mode"}],
+            },
         ):
             with self.subTest(body=body), self.assertRaises(ReviewInputError):
                 list(complete_tree_entries(body))
@@ -136,8 +200,13 @@ class ReviewReadTests(unittest.TestCase):
                 ],
             }
         ).encode()
-        response = FragmentedBody(wire)
-        response.headers = {"Content-Length": str(len(wire))}  # type: ignore[attr-defined]
+        response = FragmentedBody(
+            wire,
+            **{
+                "Content-Length": str(len(wire)),
+                "Content-Type": "application/graphql-response+json",
+            },
+        )
         transport = UrllibGitHubTransport(
             token="fixture", opener=lambda *a, **kw: response
         )
@@ -158,6 +227,120 @@ class ReviewReadTests(unittest.TestCase):
         self.assertEqual(
             client.total_requests_for(CredentialKind.WORKFLOW_GITHUB_TOKEN), 1
         )
+
+    def test_streamed_reads_check_the_negotiated_representation(self) -> None:
+        raw = "line with CRLF\r\n変更".encode()
+        sha = hashlib.sha1(
+            f"blob {len(raw)}\0".encode() + raw, usedforsecurity=False
+        ).hexdigest()
+        path = f"/repos/o/r/git/blobs/{sha}?example=1"
+        for header in (
+            "application/octet-stream",
+            "text/plain; charset=utf-8",
+            RAW_BLOB_MEDIA,
+        ):
+            opener = Mock(return_value=FragmentedBody(raw, **{"Content-Type": header}))
+            transport = UrllibGitHubTransport(token="fixture", opener=opener)
+            client = DualCredentialGitHubClient(
+                workflow_token_transport=transport, broker_app_transport=transport
+            )
+            response = client.execute(
+                "git_blob",
+                method="GET",
+                path=path,
+                headers={"accept": RAW_BLOB_MEDIA},
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PUBLIC,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                timeout_seconds=3,
+            )
+            self.assertEqual(response.body.text, raw.decode())
+            request = opener.call_args.args[0]
+            self.assertEqual((request.method, request.selector), ("GET", path))
+            self.assertEqual(request.get_header("Accept"), RAW_BLOB_MEDIA)
+            self.assertEqual(request.get_header("Accept-encoding"), "identity")
+            self.assertEqual(opener.call_args.kwargs["timeout"], 3)
+
+        for endpoint, target, headers, diagnostic in (
+            (
+                "pr_issue_comments",
+                "/comments",
+                {"content-type": "text/html"},
+                "v6_github_response_media_type",
+            ),
+            ("pr_issue_comments", "/comments", {}, "v6_github_response_media_type"),
+            (
+                "git_blob",
+                path,
+                {
+                    "content-type": "application/octet-stream",
+                    "content-encoding": "gzip",
+                },
+                "v6_github_response_encoding",
+            ),
+            ("git_blob", "/repos/o/r/git/blobs/latest", {}, "v6_invalid_blob_sha"),
+        ):
+            with self.subTest(endpoint=endpoint, diagnostic=diagnostic):
+                opener = Mock(return_value=FragmentedBody(b"[]", **headers))
+                transport = UrllibGitHubTransport(token="fixture", opener=opener)
+                with self.assertRaises(ReviewInputError) as raised:
+                    transport.request_review_input(
+                        endpoint,
+                        "GET",
+                        target,
+                        headers={"Accept": RAW_BLOB_MEDIA}
+                        if endpoint == "git_blob"
+                        else {},
+                    )
+                self.assertEqual(raised.exception.diagnostic, diagnostic)
+                if diagnostic == "v6_invalid_blob_sha":
+                    opener.assert_not_called()
+
+    def test_failed_pages_keep_their_http_status_and_cannot_supply_records(
+        self,
+    ) -> None:
+        for status in (202, 204, 206):
+            body = FragmentedBody(b"" if status == 204 else b"pending")
+            body.status = status
+            transport = UrllibGitHubTransport(
+                token="fixture", opener=Mock(return_value=body)
+            )
+            self.assertEqual(
+                transport.request_review_input("pr_issue_comments", "GET", "/comments"),
+                (status, {}, None),
+            )
+
+        for scan in ("REST", "GraphQL"):
+            server = Mock()
+            server.request_review_input = None
+            server.request.return_value = (502, {}, [])
+            paginator = StabilityVerifiedPaginator(
+                DualCredentialGitHubClient(
+                    workflow_token_transport=server, broker_app_transport=server
+                )
+            )
+            context = dict(
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PUBLIC,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                progress_guard=NoProgressGuard(
+                    operation_id="fixture", recovery_phase="read"
+                ),
+            )
+            with (
+                self.subTest(scan=scan),
+                self.assertRaisesRegex(ReviewInputError, "502") as failed,
+            ):
+                if scan == "REST":
+                    paginator.scan_rest(
+                        endpoint_id="pr_issue_comments", path="/comments", **context
+                    )
+                else:
+                    paginator.scan_graphql(
+                        query="query { viewer { login } }", **context
+                    )
+            self.assertEqual(failed.exception.diagnostic, "v6_github_response_status")
+            server.request.assert_called_once()
 
     def test_server_refusal_shrinks_page_and_quota_stops_the_next_read(self) -> None:
         class Server:

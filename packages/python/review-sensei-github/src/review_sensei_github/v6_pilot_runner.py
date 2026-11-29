@@ -13,7 +13,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, BinaryIO, Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
@@ -23,6 +23,7 @@ from review_sensei.errors import ReviewInputError, ReviewSenseiError
 from review_sensei.hosted import plan_hosted_execution
 
 from .errors import GitHubHTTPTransientError, GitHubResponseTooLargeError
+from .http import _header_value
 from .v6_coordinator_client import (
     DEFAULT_COORDINATOR_BASE_URL,
     V6CoordinatorClient,
@@ -305,6 +306,37 @@ class UrllibGitHubTransport:
         """Called after the credential matrix authorizes a workflow-token read."""
         return self.request(method, path, review_endpoint=endpoint_id, **kwargs)
 
+    def _read_review_input(
+        self, response: BinaryIO, headers: Mapping[str, str], blob_sha: str | None
+    ) -> Any:
+        encoding = _header_value(headers, "Content-Encoding")
+        if encoding is not None and encoding.strip().lower() != "identity":
+            raise ReviewInputError(
+                "GitHub returned an unexpected content encoding for an identity request",
+                diagnostic="v6_github_response_encoding",
+            )
+        length = _header_value(headers, "Content-Length")
+        if blob_sha is not None:
+            # Raw Git blobs can contain any media type. Their Git object ID
+            # authenticates the exact representation before any text is used.
+            return read_git_blob(response, length, blob_sha)
+        media = (
+            (_header_value(headers, "Content-Type") or "")
+            .partition(";")[0]
+            .strip()
+            .lower()
+        )
+        if media != "application/json" and not (
+            media.startswith("application/")
+            and media.endswith("+json")
+            and media != RAW_BLOB_MEDIA
+        ):
+            raise ReviewInputError(
+                "GitHub returned a non-JSON media type for a JSON review input",
+                diagnostic="v6_github_response_media_type",
+            )
+        return self.review_reader.read(response, length)
+
     def request(
         self,
         method: str,
@@ -339,6 +371,23 @@ class UrllibGitHubTransport:
             headers=req_headers,
             method=method,
         )
+        # Compare (JSON or raw diff) is an optional bounded fast path. A size
+        # refusal there takes the merge-base and tree-walk path.
+        stream_input = review_endpoint is not None and review_endpoint not in (
+            "pr_compare",
+            "pr_diff",
+        )
+        accept_header = (request.get_header("Accept") or "").lower()
+        blob_sha = None
+        if stream_input:
+            request.add_header("Accept-Encoding", "identity")
+            if review_endpoint == "git_blob" and accept_header == RAW_BLOB_MEDIA:
+                blob_sha = urlsplit(path).path.rsplit("/", 1)[-1]
+                if _SHA1_40_RE.fullmatch(blob_sha) is None:
+                    raise ReviewInputError(
+                        "raw Git blob reads require a full object ID",
+                        diagnostic="v6_invalid_blob_sha",
+                    )
         effective_timeout = (
             self.timeout_seconds
             if timeout_seconds is None
@@ -352,24 +401,15 @@ class UrllibGitHubTransport:
                     if getattr(response, "headers", None) is not None
                     else {}
                 )
-                accept_header = req_headers.get("Accept", "").lower()
-                # Compare (JSON or raw diff) is an optional fast path. On
-                # overflow the caller resolves the merge base and walks trees.
-                if (
-                    review_endpoint is not None
-                    and status == 200
-                    and review_endpoint not in ("pr_compare", "pr_diff")
-                ):
-                    length = response.headers.get("Content-Length")
-                    if (
-                        review_endpoint == "git_blob"
-                        and accept_header == RAW_BLOB_MEDIA
-                    ):
-                        sha = urlsplit(path).path.rsplit("/", 1)[-1]
-                        parsed: Any = read_git_blob(response, length, sha)
-                    else:
-                        parsed = self.review_reader.read(response, length)
-                    return status, resp_headers, parsed
+                if stream_input and status == 200:
+                    return (
+                        status,
+                        resp_headers,
+                        self._read_review_input(response, resp_headers, blob_sha),
+                    )
+                if stream_input and 200 <= status < 300:
+                    # An accepted, empty or partial response supplies no review evidence.
+                    return status, resp_headers, None
                 raw = response.read(_MAX_GITHUB_BODY_BYTES + 1)
                 if len(raw) > _MAX_GITHUB_BODY_BYTES:
                     raise GitHubResponseTooLargeError(
@@ -383,7 +423,7 @@ class UrllibGitHubTransport:
                     or ""
                 ).lower()
                 if "v3.diff" in accept_header and "json" not in content_type:
-                    parsed = text
+                    parsed: Any = text
                 else:
                     parsed = json.loads(text) if text else None
                 return status, resp_headers, parsed
