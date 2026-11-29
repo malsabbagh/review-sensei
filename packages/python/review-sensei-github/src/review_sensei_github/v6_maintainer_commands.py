@@ -26,10 +26,10 @@ from review_sensei.presentation import assign_finding_identifiers, escape_markdo
 
 from .v6_credential_matrix import (
     WORKFLOW_READ_ONLY_SCOPES,
-    CredentialKind,
     GitHubEventKind,
     RepositoryVisibility,
 )
+from .v6_pagination import NoProgressGuard, StabilityVerifiedPaginator
 from .v6_recovery_ledger import (
     MAINTAINER_STATE_SCHEMA,
     AdvisoryProgressHint,
@@ -50,10 +50,9 @@ from .v6_recovery_ledger import (
     redact_secrets,
     verify_app_authored_record,
 )
-from .v6_transport import DualCredentialGitHubClient
+from .v6_transport import DualCredentialGitHubClient, DualCredentialResponse
 
 _DEFAULT_APP_SLUG = "reviewsensei[bot]"
-_MAX_SCAN_PAGES = 10
 _SHA1_40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX_16_64_RE = re.compile(r"^[0-9a-f]{16,64}$")
 _HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -308,71 +307,39 @@ def format_maintainer_state_comment(
     return marker
 
 
-def _fetch_issue_comments(
+def read_maintainer_surface(
     dual_client: DualCredentialGitHubClient,
     *,
-    owner: str,
-    repo: str,
-    pull_request: int,
+    endpoint_id: str,
+    path: str,
     event: GitHubEventKind,
     visibility: RepositoryVisibility,
     granted_scopes: Collection[str],
     now_epoch: float | None,
 ) -> list[Mapping[str, Any]]:
-    comments: list[Mapping[str, Any]] = []
-    path = f"/repos/{owner}/{repo}/issues/{pull_request}/comments?per_page=100"
-    seen_paths: set[str] = set()
-    for _ in range(_MAX_SCAN_PAGES):
-        if path in seen_paths:
+    """Read the complete PR collection before making a maintainer decision."""
+
+    def checked_get(endpoint: str, **kwargs: Any) -> DualCredentialResponse:
+        response = dual_client.execute(endpoint, **kwargs)
+        if response.status != 200 or not isinstance(response.body, list):
             raise ReviewInputError(
-                "pagination loop detected scanning PR issue comments",
-                diagnostic="v6_maintainer_state_pagination_loop",
-            )
-        seen_paths.add(path)
-        resp = dual_client.execute(
-            "pr_issue_comments",
-            method="GET",
-            path=path,
-            event=event,
-            visibility=visibility,
-            granted_scopes=granted_scopes,
-            credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
-            now_epoch=now_epoch,
-        )
-        if resp.status != 200 or not isinstance(resp.body, list):
-            raise ReviewInputError(
-                "failed to fetch PR issue comments for v6 maintainer state",
+                f"failed to read {endpoint} for v6 maintainer state",
                 diagnostic="v6_maintainer_state_load_failed",
             )
-        for entry in resp.body:
-            if not isinstance(entry, Mapping):
-                raise ReviewInputError(
-                    "malformed PR issue comment entry",
-                    diagnostic="v6_maintainer_state_load_failed",
-                )
-            comments.append(entry)
-        if resp.link_next_url is None:
-            return comments
-        next_url = resp.link_next_url
-        if not isinstance(next_url, str) or not next_url.strip():
-            raise ReviewInputError(
-                "invalid empty pagination link while scanning issue comments",
-                diagnostic="v6_maintainer_state_invalid_pagination_link",
-            )
-        if next_url.startswith("https://"):
-            idx = next_url.find("/repos/")
-            if idx < 0:
-                raise ReviewInputError(
-                    "invalid pagination link while scanning issue comments",
-                    diagnostic="v6_maintainer_state_invalid_pagination_link",
-                )
-            path = next_url[idx:]
-        else:
-            path = next_url
-    raise ReviewInputError(
-        "exceeded pagination limit scanning PR issue comments",
-        diagnostic="v6_maintainer_state_pagination_truncated",
+        return response
+
+    result = StabilityVerifiedPaginator(dual_client).scan_rest(
+        endpoint_id=endpoint_id,
+        path=path,
+        event=event,
+        visibility=visibility,
+        granted_scopes=granted_scopes,
+        progress_guard=NoProgressGuard(operation_id=path, recovery_phase=endpoint_id),
+        phase_name=endpoint_id,
+        now_epoch=now_epoch,
+        execute_fn=checked_get,
     )
+    return [record.payload for record in result.records]
 
 
 def _extract_verified_records(
@@ -539,11 +506,10 @@ def load_v6_maintainer_state(
                 "load_v6_maintainer_state requires comments or dual_client + PR coordinates",
                 diagnostic="v6_maintainer_state_load_failed",
             )
-        resolved_comments: Sequence[Mapping[str, Any]] = _fetch_issue_comments(
+        resolved_comments: Sequence[Mapping[str, Any]] = read_maintainer_surface(
             dual_client,
-            owner=owner,
-            repo=repo,
-            pull_request=pull_request,
+            endpoint_id="pr_issue_comments",
+            path=f"/repos/{owner}/{repo}/issues/{pull_request}/comments?per_page=100",
             event=event,
             visibility=visibility,
             granted_scopes=granted_scopes,
@@ -1354,11 +1320,10 @@ def execute_v6_maintainer_command(
                 "execute_v6_maintainer_command requires comments or dual_client + PR coordinates",
                 diagnostic="v6_maintainer_state_load_failed",
             )
-        resolved_comments = _fetch_issue_comments(
+        resolved_comments = read_maintainer_surface(
             dual_client,
-            owner=owner,
-            repo=repo,
-            pull_request=pull_request,
+            endpoint_id="pr_issue_comments",
+            path=f"/repos/{owner}/{repo}/issues/{pull_request}/comments?per_page=100",
             event=event,
             visibility=visibility,
             granted_scopes=granted_scopes,

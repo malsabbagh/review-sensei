@@ -367,14 +367,14 @@ class V6MaintainerLedgerRecordTests(unittest.TestCase):
             updated_at="2026-11-29T00:05:00Z",
         )
         pages = {
-            f"/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}/comments?per_page=100": (
+            f"/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}/comments?per_page=100&sort=created&direction=asc": (
                 200,
                 {
                     "Link": f'<https://api.github.com/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}/comments?page=2>; rel="next"'
                 },
                 [_human_comment("hello", comment_id=10)],
             ),
-            f"/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}/comments?page=2": (
+            f"/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}/comments?page=2&sort=created&direction=asc": (
                 200,
                 {},
                 [_app_comment(format_maintainer_state_comment(rec), comment_id=11)],
@@ -405,7 +405,7 @@ class V6MaintainerLedgerRecordTests(unittest.TestCase):
         self.assertEqual(len(wf_tr.calls), 2)
         self.assertEqual(app_tr.calls, [])
 
-        # Pagination loop and truncation emit distinct diagnostics.
+        # Both a repeated URL and advancing URLs with no records must stop.
         loop_tr = _RecordingTransport(
             lambda call: (
                 200,
@@ -427,9 +427,8 @@ class V6MaintainerLedgerRecordTests(unittest.TestCase):
                 pull_request=PR_NUMBER,
                 head_sha=HEAD_A,
             )
-        self.assertEqual(
-            loop_ctx.exception.diagnostic, "v6_maintainer_state_pagination_loop"
-        )
+        self.assertEqual(loop_ctx.exception.diagnostic, "v6_recovery_stalled")
+        self.assertEqual(len(loop_tr.calls), 1)
 
         page_counter = {"n": 0}
 
@@ -455,9 +454,8 @@ class V6MaintainerLedgerRecordTests(unittest.TestCase):
                 pull_request=PR_NUMBER,
                 head_sha=HEAD_A,
             )
-        self.assertEqual(
-            trunc_ctx.exception.diagnostic, "v6_maintainer_state_pagination_truncated"
-        )
+        self.assertEqual(trunc_ctx.exception.diagnostic, "v6_recovery_stalled")
+        self.assertEqual(page_counter["n"], 2)
 
     def test_load_v6_maintainer_state_skips_corrupt_historical_app_marker(self) -> None:
         valid_rec = MaintainerStateRecord(
