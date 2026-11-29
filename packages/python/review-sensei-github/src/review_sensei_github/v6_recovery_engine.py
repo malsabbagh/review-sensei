@@ -2911,6 +2911,7 @@ class V6RecoveryEngine:
             if (
                 existing.operation_id == receipt.operation_id
                 and existing.payload_sha256 == receipt.payload_sha256
+                and existing.writer_epoch == receipt.writer_epoch
                 and str(existing.github_effect_id) == str(receipt.github_effect_id)
             ):
                 return existing, collected.comment_ids_by_record_id.get(
@@ -2929,12 +2930,24 @@ class V6RecoveryEngine:
         existing_receipts: Sequence[CompletionReceiptRecord] = (),
         comment_ids_by_record_id: Mapping[str, int] | None = None,
         operation_id: str | None = None,
+        effect_writer_epoch: int | None = None,
     ) -> tuple[CompletionReceiptRecord, int, int | None]:
         target_op_id = operation_id or request.operation_id
+        # A successor fences the receipt write with its current lease. The
+        # receipt identifies the writer epoch of the confirmed native effect.
+        receipt_epoch = (
+            request.ownership_proof.writer_epoch
+            if effect_writer_epoch is None
+            else effect_writer_epoch
+        )
         for existing in existing_receipts:
             if (
                 existing.operation_id == target_op_id
                 and existing.payload_sha256 == payload_sha256
+                and (
+                    effect_writer_epoch is None
+                    or existing.writer_epoch == receipt_epoch
+                )
                 and str(existing.github_effect_id) == str(github_effect_id)
             ):
                 existing_cid = (
@@ -2945,9 +2958,9 @@ class V6RecoveryEngine:
                 return existing, 0, existing_cid
 
         receipt = CompletionReceiptRecord(
-            record_id=f"receipt:{target_op_id}:{request.ownership_proof.writer_epoch}",
+            record_id=f"receipt:{target_op_id}:{receipt_epoch}",
             operation_id=target_op_id,
-            writer_epoch=request.ownership_proof.writer_epoch,
+            writer_epoch=receipt_epoch,
             github_effect_id=github_effect_id,
             payload_sha256=payload_sha256,
             completed_at=_utc_now_iso(),
@@ -3000,6 +3013,11 @@ class V6RecoveryEngine:
             if reconciled is not None:
                 found_receipt, found_cid = reconciled
                 return found_receipt, 0, found_cid
+            if effect_writer_epoch is not None:
+                raise ReviewInputError(
+                    "The adopted effect's receipt write could not be verified.",
+                    diagnostic="lost_write_outcome_unverified",
+                ) from exc
             raise _AmbiguousReceiptOutcomeError(
                 f"receipt write outcome unconfirmed for {request.operation_id!r}"
             ) from exc

@@ -943,6 +943,7 @@ class V6PilotRunner:
         request: RecoveryRequest,
         expected_app_id: int | None,
         current_binding: V6ReviewBinding,
+        owner_comment_id: int | None = None,
     ) -> tuple[
         RecoveryOutcome | None,
         str,
@@ -1017,7 +1018,7 @@ class V6PilotRunner:
 
         review_payloads: Sequence[Mapping[str, Any]] | None = None
         review_inv_sha: str | None = None
-        if not cmd_result.should_trigger_review and (
+        if (cmd_result.action == "verify" or not cmd_result.should_trigger_review) and (
             cmd_result.should_refresh_check or cmd_result.should_recheck_approval
         ):
             try:
@@ -1037,6 +1038,19 @@ class V6PilotRunner:
                     comments=issue_comments,
                     current_binding=current_binding,
                 )
+                if cmd_result.action == "verify" and review_payloads:
+                    complete = review_payloads[0].get("review_status") == "complete"
+                    if cmd_result.should_trigger_review == complete:
+                        cmd_result = replace(
+                            cmd_result,
+                            should_trigger_review=not complete,
+                            reply_body=(
+                                f"Rechecking the recorded review of `{config.head_sha[:12]}` "
+                                "for check and native approval eligibility."
+                                if complete
+                                else f"Requesting a fresh verification review for `{config.head_sha[:12]}`."
+                            ),
+                        )
             except ReviewInputError as exc:
                 if (
                     exc.diagnostic == "v6_review_binding_changed"
@@ -1052,6 +1066,12 @@ class V6PilotRunner:
                     review_payloads = ()
                     cmd_result = replace(
                         cmd_result,
+                        should_trigger_review=False,
+                        reply_body=(
+                            "The recorded review evidence could not be verified. See the workflow summary."
+                            if cmd_result.action == "verify"
+                            else cmd_result.reply_body
+                        ),
                         diagnostic=exc.diagnostic or "v6_review_binding_unverified",
                     )
 
@@ -1085,12 +1105,14 @@ class V6PilotRunner:
         )
 
         guard = NoProgressGuard(operation_id=config.operation_id)
-        current_gen_owner_cid = engine._persist_owner_marker_if_needed(
-            request=request,
-            guard=guard,
-            prior_hint=None,
-            existing_owners=tuple(existing_owners),
-        )
+        current_gen_owner_cid = owner_comment_id
+        if current_gen_owner_cid is None:
+            current_gen_owner_cid = engine._persist_owner_marker_if_needed(
+                request=request,
+                guard=guard,
+                prior_hint=None,
+                existing_owners=tuple(existing_owners),
+            )
 
         if inline_command:
             if cmd_result.state_record is not None and not state_already_persisted:
@@ -2040,6 +2062,60 @@ class V6PilotRunner:
                 verify_approval_write,
                 slot_key=grant.slot_key,
             )
+            if takeover_recon is not None and takeover_recon.adopted_effects:
+                guard = NoProgressGuard(operation_id=config.operation_id)
+                current_gen_owner_cid = engine._persist_owner_marker_if_needed(
+                    request=request,
+                    guard=guard,
+                    prior_hint=None,
+                    existing_owners=takeover_recon.owner_lineage,
+                )
+                adopted_receipt: CompletionReceiptRecord | None = None
+                adopted_effect_id: str | int | None = None
+                adopted_receipt_cid: int | None = None
+                for (
+                    adopted_intent,
+                    effect_id,
+                ) in takeover_recon.adopted_effects:
+                    rec, _, rcpt_cid = engine._persist_completion_receipt(
+                        request=request,
+                        operation_id=adopted_intent.operation_id,
+                        effect_writer_epoch=adopted_intent.writer_epoch,
+                        guard=guard,
+                        prior_hint=None,
+                        github_effect_id=effect_id,
+                        payload_sha256=adopted_intent.payload_sha256,
+                    )
+                    if adopted_intent.operation_id == config.operation_id:
+                        adopted_receipt = rec
+                        adopted_effect_id = effect_id
+                        adopted_receipt_cid = rcpt_cid
+                if adopted_receipt is not None and adopted_effect_id is not None:
+                    adopted_payloads = next(
+                        (
+                            ur.findings_payload
+                            for ur in takeover_recon.pending_unresolved_results
+                            if ur.operation_id == config.operation_id
+                            and ur.pr_head_sha == grant.head_sha
+                            and ur.payload_sha256 == adopted_receipt.payload_sha256
+                        ),
+                        (),
+                    )
+                    recovery_outcome = RecoveryCompleted(
+                        operation_id=config.operation_id,
+                        pr_head_sha=grant.head_sha,
+                        receipt=adopted_receipt,
+                        github_effect_id=adopted_effect_id,
+                        reconciled_from_existing_effect=True,
+                        used_pr_resident_result=False,
+                        readback_gets_emitted=0,
+                        model_calls_started=0,
+                        owner_comment_id=current_gen_owner_cid,
+                        receipt_comment_id=adopted_receipt_cid,
+                        published_payloads=adopted_payloads,
+                    )
+                    receipt_verified_before_release = adopted_receipt_cid is not None
+
             if _is_command_operation(config) and config.workflow_operation is not None:
                 (
                     recovery_outcome,
@@ -2053,6 +2129,7 @@ class V6PilotRunner:
                     post_extra_resolved_fps,
                     post_inventory_sha256,
                 ) = self._execute_maintainer_command(
+                    owner_comment_id=current_gen_owner_cid,
                     current_binding=current_binding,
                     config=config,
                     grant=grant,
@@ -2070,75 +2147,6 @@ class V6PilotRunner:
                     config=config,
                 )
                 try:
-                    if takeover_recon is not None and takeover_recon.adopted_effects:
-                        guard = NoProgressGuard(operation_id=config.operation_id)
-                        current_gen_owner_cid = engine._persist_owner_marker_if_needed(
-                            request=request,
-                            guard=guard,
-                            prior_hint=None,
-                            existing_owners=takeover_recon.owner_lineage,
-                        )
-                        adopted_receipt: CompletionReceiptRecord | None = None
-                        adopted_effect_id: str | int | None = None
-                        adopted_receipt_cid: int | None = None
-                        for (
-                            adopted_intent,
-                            effect_id,
-                        ) in takeover_recon.adopted_effects:
-                            op_proof = grant.to_ownership_proof(
-                                operation_id=adopted_intent.operation_id,
-                                run_id=config.run_id,
-                                run_attempt=config.run_attempt,
-                            )
-                            op_request = replace(
-                                request,
-                                operation_id=adopted_intent.operation_id,
-                                ownership_proof=op_proof,
-                                effect_kind=adopted_intent.effect_kind,
-                            )
-                            rec, _, rcpt_cid = engine._persist_completion_receipt(
-                                request=op_request,
-                                guard=guard,
-                                prior_hint=None,
-                                github_effect_id=effect_id,
-                                payload_sha256=adopted_intent.payload_sha256,
-                            )
-                            if adopted_intent.operation_id == config.operation_id:
-                                adopted_receipt = rec
-                                adopted_effect_id = effect_id
-                                adopted_receipt_cid = rcpt_cid
-                        if (
-                            adopted_receipt is not None
-                            and adopted_effect_id is not None
-                        ):
-                            adopted_payloads = next(
-                                (
-                                    ur.findings_payload
-                                    for ur in takeover_recon.pending_unresolved_results
-                                    if ur.operation_id == config.operation_id
-                                    and ur.pr_head_sha == grant.head_sha
-                                    and ur.payload_sha256
-                                    == adopted_receipt.payload_sha256
-                                ),
-                                (),
-                            )
-                            recovery_outcome = RecoveryCompleted(
-                                operation_id=config.operation_id,
-                                pr_head_sha=grant.head_sha,
-                                receipt=adopted_receipt,
-                                github_effect_id=adopted_effect_id,
-                                reconciled_from_existing_effect=True,
-                                used_pr_resident_result=False,
-                                readback_gets_emitted=0,
-                                model_calls_started=0,
-                                owner_comment_id=current_gen_owner_cid,
-                                receipt_comment_id=adopted_receipt_cid,
-                                published_payloads=adopted_payloads,
-                            )
-                            receipt_verified_before_release = (
-                                adopted_receipt_cid is not None
-                            )
-
                     if recovery_outcome is None:
                         recovery_outcome = engine.recover_and_publish(request)
                         if isinstance(recovery_outcome, RecoveryCompleted):
@@ -2338,6 +2346,10 @@ class V6PilotRunner:
                     post_delivery_diagnostics = post_outcome.diagnostics
                 except Exception:
                     post_delivery_diagnostics = ("post_delivery_unavailable",)
+                if post_review_payloads == () and diag_code:
+                    post_delivery_diagnostics = tuple(
+                        dict.fromkeys((diag_code, *post_delivery_diagnostics))
+                    )
             if approval_writer is not None:
                 if approval_writer.resolution is not None:
                     current_gen_resolutions.append(approval_writer.resolution)
