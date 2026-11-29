@@ -1286,21 +1286,31 @@ def _classify_effect(
     require_submitted_review: bool = False,
 ) -> tuple[bool, bool]:
     """Return (matched, contradictory) for a listed effect or its direct readback."""
-    attributed = payload.get("performed_via_github_app") is not None
+    app = payload.get("performed_via_github_app")
+    attributed = app is not None
     if review_writer is not None:
-        # The immutable bot identity comes from the App-attributed intent. An
-        # explicit App on either representation must still match the leased App.
-        if (
-            review_writer.app_id != expected_app_id
-            or not isinstance(payload.get("user"), Mapping)
-            or not verify_app_authored_record(
-                payload,
-                expected_app_id=review_writer.app_id if attributed else None,
-                expected_bot_login=review_writer.login,
-                expected_bot_user_id=review_writer.user_id,
-            )
-        ):
+        if review_writer.app_id != expected_app_id:
             return False, False
+        user = payload.get("user")
+        if not isinstance(user, Mapping) or not verify_app_authored_record(
+            payload,
+            expected_app_id=review_writer.app_id if attributed else None,
+            expected_bot_login=review_writer.login,
+            expected_bot_user_id=review_writer.user_id,
+        ):
+            # Only the bound App or immutable bot ID can contradict its own
+            # operation. Other reviews on the PR do not speak for this writer.
+            app_id = app.get("id") if isinstance(app, Mapping) else None
+            bot_id = user.get("id") if isinstance(user, Mapping) else None
+            identifies_writer = (
+                type(app_id) is int and app_id == review_writer.app_id
+            ) or (type(bot_id) is int and bot_id == review_writer.user_id)
+            body = payload.get("body")
+            return False, (
+                identifies_writer
+                and isinstance(body, str)
+                and any(op == operation_id for op, _ in _EFFECT_OP_RE.findall(body))
+            )
     if review_writer is not None and (
         require_submitted_review or not attributed or payload.get("state") == "PENDING"
     ):
@@ -3156,8 +3166,7 @@ class V6RecoveryEngine:
                 )
             surfaces = rescan.records
 
-        candidate_ids: list[str | int] = []
-        require_submitted_review = False
+        candidate: tuple[str | int, bool] | None = None
         for record in surfaces:
             if not isinstance(record.payload, Mapping):
                 continue
@@ -3174,25 +3183,25 @@ class V6RecoveryEngine:
             if conflict:
                 return False, False, None, 0
             if matched:
-                effect_id = record.payload.get("id", record.record_id)
-                candidate_ids.append(effect_id)
-                require_submitted_review = (
+                if candidate is not None:
+                    # A receipt must identify exactly one submitted effect.
+                    return False, False, None, 0
+                candidate = (
+                    record.payload.get("id", record.record_id),
                     review_writer is not None
-                    and record.payload.get("performed_via_github_app") is None
+                    and record.payload.get("performed_via_github_app") is None,
                 )
 
-        if not candidate_ids:
+        if candidate is None:
             return True, False, None, 0
-        if len(candidate_ids) > 1:
-            # Duplicate matches must hold rather than silently picking one.
-            return False, False, None, 0
 
+        candidate_id, require_submitted_review = candidate
         readbacks = 1
         known, landed, verified_id = self._verify_candidate_effect_with_broker(
             request=request,
             guard=guard,
             prior_hint=prior_hint,
-            candidate_effect_id=candidate_ids[0],
+            candidate_effect_id=candidate_id,
             expected_payload_sha256=expected_payload_sha256,
             expected_head_sha=expected_head_sha,
             operation_id=target_op_id,

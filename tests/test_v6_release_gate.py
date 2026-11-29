@@ -1095,6 +1095,10 @@ class V6ReleaseGateTests(unittest.TestCase):
             "pending review",
             "wrong commit",
             "duplicate review",
+            "duplicate with App attribution",
+            "conflicting attributed bot alongside submitted review",
+            "conflicting App alongside submitted review",
+            "unrelated review alongside submitted review",
             "different readback id",
             "different readback author",
             "conflicting attributed readback",
@@ -1132,6 +1136,33 @@ class V6ReleaseGateTests(unittest.TestCase):
                             review["commit_id"] = "b" * 40
                         elif case == "duplicate review":
                             pr.reviews.append({**review, "id": review["id"] + 1})
+                        elif case == "duplicate with App attribution":
+                            pr.reviews.append(
+                                {
+                                    **review,
+                                    "id": review["id"] + 1,
+                                    "performed_via_github_app": {"id": APP_ID},
+                                }
+                            )
+                        elif case in (
+                            "conflicting attributed bot alongside submitted review",
+                            "conflicting App alongside submitted review",
+                            "unrelated review alongside submitted review",
+                        ):
+                            other = {**review, "id": review["id"] + 1}
+                            other["performed_via_github_app"] = {"id": APP_ID}
+                            if case == "conflicting App alongside submitted review":
+                                other["performed_via_github_app"] = {"id": APP_ID + 1}
+                            else:
+                                other["user"] = {
+                                    **review["user"],
+                                    "id": BOT_USER_ID + 1,
+                                }
+                            if case == "unrelated review alongside submitted review":
+                                other["body"] = (
+                                    "A separate review on this pull request."
+                                )
+                            pr.reviews.append(other)
                         raise TimeoutError("response unavailable after submission")
                     if (
                         call["method"] == "POST"
@@ -1176,7 +1207,10 @@ class V6ReleaseGateTests(unittest.TestCase):
                     for r in pr.collect_ledger_records()
                     if isinstance(r, CompletionReceiptRecord)
                 ]
-                if case == "matching review":
+                if case in (
+                    "matching review",
+                    "unrelated review alongside submitted review",
+                ):
                     self.assertIsInstance(outcome, RecoveryCompleted)
                     self.assertEqual(outcome.model_calls_started, 0)
                     self.assertEqual(
