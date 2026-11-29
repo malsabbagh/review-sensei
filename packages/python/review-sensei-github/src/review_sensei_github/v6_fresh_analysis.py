@@ -2215,19 +2215,27 @@ def prepare_v6_fresh_analysis_context(
         except (GitHubResponseTooLargeError, GitHubHTTPError, ReviewInputError):
             compare_diff_records_by_path = {}
 
-    text_diffs, file_inventory = _build_authoritative_inventory_and_diffs(
-        read_client=read_client,
-        owner=owner,
-        repo=repo,
-        merge_base_sha=merge_base_sha,
-        head_sha=head_sha,
-        compare_files_by_path=compare_files_by_path,
-        compare_diff_records_by_path=compare_diff_records_by_path,
-        event=event,
-        visibility=visibility,
-        granted_scopes=granted_scopes,
-        clock=clock,
-    )
+    try:
+        text_diffs, file_inventory = _build_authoritative_inventory_and_diffs(
+            read_client=read_client,
+            owner=owner,
+            repo=repo,
+            merge_base_sha=merge_base_sha,
+            head_sha=head_sha,
+            compare_files_by_path=compare_files_by_path,
+            compare_diff_records_by_path=compare_diff_records_by_path,
+            event=event,
+            visibility=visibility,
+            granted_scopes=granted_scopes,
+            clock=clock,
+        )
+    except ReviewInputError as exc:
+        if exc.diagnostic != "v6_github_response_incomplete":
+            raise
+        # Recovery persists inventory failures with the operation's prior call count.
+        raise V6FreshAnalysisError(
+            "v6_diff_inventory_incomplete", str(exc), provider_calls=0
+        ) from exc
 
     if not text_diffs and not file_inventory:
         raise ReviewInputError(

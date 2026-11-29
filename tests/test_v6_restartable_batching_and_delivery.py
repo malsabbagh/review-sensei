@@ -4762,8 +4762,28 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
         coord_hold_tk.token_cleared = False
         coord_hold_tk.predecessor_terminal = True
 
-        def _pre_batch_fail() -> V6FreshAnalysisContext:
-            raise V6FreshAnalysisError("v6_diff_budget_exceeded", "diff fetch blocked")
+        def _prepare_with_incomplete_tree() -> V6FreshAnalysisContext:
+            transport = _DictGitTransport(
+                commits={},
+                blobs={},
+                trees={
+                    (BASE_SHA, True): {"truncated": True, "tree": []},
+                    (BASE_SHA, False): {"truncated": False, "tree": None},
+                },
+                compare_handler=lambda _path, _headers: (
+                    200,
+                    {},
+                    {"merge_base_commit": {"sha": BASE_SHA}},
+                ),
+            )
+            return prepare_v6_fresh_analysis_context(
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                workflow_token_transport=transport,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            )
 
         out_hold_tk = V6PilotRunner(
             coordinator=V6CoordinatorClient(
@@ -4793,12 +4813,22 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                 expected_bot_user_id=BOT_USER_ID,
                 policy_digest=policy_digest,
                 configuration_digest=config_digest,
-                fresh_analysis_context_loader=_pre_batch_fail,
+                fresh_analysis_context_loader=_prepare_with_incomplete_tree,
             )
         )
         self.assertEqual(out_hold_tk.status, "hold")
         self.assertEqual(out_hold_tk.model_calls_started, 0)
         self.assertEqual(out_hold_tk.operation_model_calls_total, 2)
+        self.assertEqual(
+            [
+                record.reason_code
+                for comment in pr_hold_tk.comments
+                for record in extract_v6_record_markers(comment["body"], strict=True)
+                if isinstance(record, DurableHoldRecord)
+                and record.operation_id == "op-hold-takeover-calls"
+            ],
+            ["v6_diff_inventory_incomplete"],
+        )
 
     def test_split_batch_plan_inline_vs_parts_resume_and_fail_closed_corruption(
         self,

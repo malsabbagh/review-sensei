@@ -85,7 +85,9 @@ class ReviewReadTests(unittest.TestCase):
         reader = ReviewJSONReader()
         records = reader.read(FragmentedBody(wire), str(len(wire)))
         # A later page can share scratch space without changing earlier evidence.
-        reader.read(FragmentedBody(b'[{"id":53}]'), None)
+        self.assertEqual(records[0]["id"], 1)
+        next_page = reader.read(FragmentedBody(b'[{"id":53}]'), None)
+        self.assertEqual(dict(next_page[0]), {"id": 53})
         self.assertEqual(
             [canonical_sha256(row) for row in records],
             [canonical_sha256(row) for row in rows],
