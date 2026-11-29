@@ -536,7 +536,12 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         )
         self.assertEqual([r["state"] for r in self.pr.reviews], ["COMMENTED"])
 
-    def _append_partitioned_result(self, result: UnresolvedResultRecord) -> int:
+    def _append_partitioned_result(
+        self,
+        result: UnresolvedResultRecord,
+        *,
+        interleaved_plan: BatchPlanRecord | None = None,
+    ) -> int:
         policy, configuration = self._trusted_digests()
         binding = {
             "repository": self.slug,
@@ -565,6 +570,8 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             part_payload=parts[0],
         )
         part_id = self.pr.add_comment(format_v6_record_marker(part))["id"]
+        if interleaved_plan is not None:
+            self.pr.add_comment(format_v6_record_marker(interleaved_plan))
         manifest = ResultManifestRecord(
             record_id=f"manifest:{result.operation_id}",
             operation_id=result.operation_id,
@@ -633,6 +640,13 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         incomplete_manifest = self.pr.comments[-1]
         self.pr.comments = [incomplete_manifest]
         self._seed_review_envelope_and_thread(comments=())
+        self.assertIs(self.pr.comments[0], incomplete_manifest)
+        self.assertTrue(
+            any(
+                "unresolved:op-initial-review" in c["body"]
+                for c in self.pr.comments[1:]
+            )
+        )
         _, verified = self._verify(470)
         self.assertEqual(verified["approval_review_id"], self.pr.reviews[-1]["id"])
         self.assertEqual(verified["model_calls_started"], 0)
@@ -681,11 +695,9 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         )
         self._verify_changed_inputs()
 
-    def test_verify_uses_latest_plan_across_partitioned_and_inline_history(
-        self,
-    ) -> None:
+    def _initial_review_plan(self) -> BatchPlanRecord:
         context = self._fresh_context()
-        plan = BatchPlanRecord(
+        return BatchPlanRecord(
             record_id="plan:op-initial-review",
             operation_id="op-initial-review",
             base_sha=BASE_SHA,
@@ -698,6 +710,11 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             batches=tuple(b.to_plan_dict() for b in context.planned_batches),
             non_text_changes=(),
         )
+
+    def test_verify_uses_latest_plan_across_partitioned_and_inline_history(
+        self,
+    ) -> None:
+        plan = self._initial_review_plan()
         older = replace(
             plan,
             record_id="plan:older",
@@ -713,6 +730,51 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         _, outcome = self._verify(426)
         self.assertEqual(outcome["approval_review_id"], self.pr.reviews[-1]["id"])
         self.assertEqual(outcome["model_calls_started"], 0)
+
+    def test_verify_uses_the_plan_that_governed_the_retained_result(self) -> None:
+        plan = self._initial_review_plan()
+        for source_id, placement, tagged, approved in (
+            (480, "after", False, False),
+            (481, "between_parts_and_manifest", False, False),
+            (482, "before", False, True),
+            (483, "after", True, True),
+        ):
+            with (
+                self.subTest(placement=placement, tagged=tagged),
+                patch.object(self.pr, "comments", []),
+                patch.object(self.pr, "reviews", []),
+            ):
+                if placement == "before":
+                    self.pr.add_comment(format_v6_record_marker(plan))
+                self._seed_review_envelope_and_thread(
+                    comments=(), include_binding=tagged
+                )
+                if placement == "after":
+                    self.pr.add_comment(format_v6_record_marker(plan))
+                elif placement == "between_parts_and_manifest":
+                    (result,) = extract_v6_record_markers(
+                        self.pr.comments.pop(0)["body"]
+                    )
+                    self.assertIsInstance(result, UnresolvedResultRecord)
+                    self._append_partitioned_result(result, interleaved_plan=plan)
+                rc, outcome = self._verify(source_id)
+                self.assertEqual(rc, 0, outcome)
+                self.assertEqual(outcome["model_calls_started"], 0)
+                if approved:
+                    self.assertEqual(
+                        outcome["approval_review_id"], self.pr.reviews[-1]["id"]
+                    )
+                    self.assertEqual(
+                        [r["state"] for r in self.pr.reviews], ["COMMENTED", "APPROVED"]
+                    )
+                else:
+                    self.assertEqual(
+                        outcome["diagnostic"], "v6_review_binding_unverified"
+                    )
+                    self.assertNotIn("approval_review_id", outcome)
+                    self.assertEqual(
+                        [r["state"] for r in self.pr.reviews], ["COMMENTED"]
+                    )
 
     def test_ambiguous_existing_approval_withholds_a_second_native_post(self) -> None:
         self._seed_review_envelope_and_thread(comments=())

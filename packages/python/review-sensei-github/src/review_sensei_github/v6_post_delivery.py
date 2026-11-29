@@ -77,6 +77,7 @@ from .v6_recovery_engine import (
     verify_write_response_readback,
 )
 from .v6_recovery_ledger import (
+    BatchPlanManifestRecord,
     BatchPlanRecord,
     CompletionReceiptRecord,
     NonSubmissionProofRecord,
@@ -2100,6 +2101,8 @@ def load_latest_v6_review_envelope(
     all_records: list[V6LedgerRecord] = []
     result_parts: list[ResultPartRecord] = []
     part_positions: dict[tuple[str, str, str], int] = {}
+    first_result_position: dict[tuple[str, str], int] = {}
+    latest_plan_position = -1
     manifests: list[tuple[int, ResultManifestRecord]] = []
     review_records: list[tuple[int, UnresolvedResultRecord]] = []
     last_unverified_result = -1
@@ -2129,6 +2132,25 @@ def load_latest_v6_review_envelope(
             for rec in parsed:
                 idx = len(all_records)
                 all_records.append(rec)
+                if (
+                    isinstance(rec, (BatchPlanRecord, BatchPlanManifestRecord))
+                    and rec.pr_head_sha == head_sha
+                ):
+                    latest_plan_position = idx
+                if (
+                    isinstance(
+                        rec,
+                        (
+                            ResultPartRecord,
+                            ResultManifestRecord,
+                            UnresolvedResultRecord,
+                        ),
+                    )
+                    and rec.pr_head_sha == head_sha
+                ):
+                    first_result_position.setdefault(
+                        (rec.operation_id, rec.payload_sha256), idx
+                    )
                 if isinstance(rec, ResultPartRecord) and rec.pr_head_sha == head_sha:
                     part_positions[
                         (rec.operation_id, rec.payload_sha256, rec.record_id)
@@ -2243,6 +2265,18 @@ def load_latest_v6_review_envelope(
         )
     latest_payloads = tuple(latest_result.findings_payload)
     if current_binding is not None:
+        start = first_result_position[
+            (latest_result.operation_id, latest_result.payload_sha256)
+        ]
+        if latest_plan is not None and latest_plan_position > start:
+            try:
+                original_plan = latest_v6_batch_plan(all_records[:start], head_sha)
+            except ReviewInputError:
+                original_plan = None
+            if original_plan != latest_plan:
+                # A later plan cannot supply missing provenance for old analysis.
+                # A result with its own complete binding can still qualify.
+                current_binding.verify(latest_result, None)
         current_binding.verify(latest_result, latest_plan)
     raw_inv = latest_payloads[0].get("inventory_sha256")
     if isinstance(raw_inv, str) and raw_inv.strip():
