@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -61,7 +62,7 @@ from .v6_credential_matrix import (
 )
 from .v6_maintainer_commands import (
     V6MaintainerState,
-    _reconstruct_batch_plan_manifests,
+    latest_v6_batch_plan,
     read_maintainer_surface,
 )
 from .v6_recovery_engine import (
@@ -71,12 +72,15 @@ from .v6_recovery_engine import (
     RecoveryPaused,
     _AmbiguousWriteOutcomeError,
     _approval_effect_matches,
+    _definitive_rejection_diagnostic,
     _effect_tag,
     verify_write_response_readback,
 )
 from .v6_recovery_ledger import (
     BatchPlanRecord,
     CompletionReceiptRecord,
+    NonSubmissionProofRecord,
+    OwnerMarkerRecord,
     ResultManifestRecord,
     ResultPartRecord,
     UnresolvedResultRecord,
@@ -149,6 +153,47 @@ class V6ApprovalWriter:
     before_write: Callable[[str, str], None]
     unresolved_intent: bool = False
     resolution: dict[str, Any] | None = None
+    slot_key: str | None = None
+
+
+@dataclass(frozen=True)
+class V6ReviewBinding:
+    """Inputs that must still match before a completed review can be reused."""
+
+    base_sha: str | None
+    policy_digest: str | None
+    configuration_digest: str | None
+
+    def verify(
+        self, result: UnresolvedResultRecord, plan: BatchPlanRecord | None
+    ) -> None:
+        fields = (
+            ("base_sha", "base", self.base_sha, 40),
+            ("policy_digest", "policy", self.policy_digest, 64),
+            ("configuration_digest", "config", self.configuration_digest, 64),
+        )
+        for name, alias, current, size in fields:
+            values = {
+                tag.split(":", 2)[2]
+                for tag in result.required_evidence_digests
+                if tag.startswith((f"v6:{name}:", f"v6:{alias}:"))
+            }
+            if plan is not None:
+                values.add(getattr(plan, name))
+            if (
+                current is None
+                or re.fullmatch(rf"[0-9a-f]{{{size}}}", current) is None
+                or len(values) != 1
+                or not all(re.fullmatch(rf"[0-9a-f]{{{size}}}", v) for v in values)
+            ):
+                raise ReviewInputError(
+                    "Review input binding is incomplete",
+                    diagnostic="v6_review_binding_unverified",
+                )
+            if current not in values:
+                raise ReviewInputError(
+                    "Review inputs have changed", diagnostic="v6_review_binding_changed"
+                )
 
 
 def _has_capability(
@@ -933,7 +978,12 @@ def _owned_native_review(
 ) -> bool:
     # The native review REST surface may omit performed_via_github_app.
     user = review.get("user")
-    if not isinstance(user, Mapping) or user.get("type") != "Bot":
+    if (
+        not isinstance(user, Mapping)
+        or user.get("type") != "Bot"
+        or type(user.get("id")) is not int
+        or user["id"] <= 0
+    ):
         return False
     if bot_user_id is not None and user.get("id") != bot_user_id:
         return False
@@ -953,25 +1003,61 @@ def _owned_native_review(
 _InlineAnchor = tuple[str, int, str, str]
 
 
+def _proved_unsubmitted(
+    records: Sequence[V6LedgerRecord],
+    intent: WriteIntentRecord,
+    slot_key: str | None = None,
+) -> bool:
+    if intent.generation is None:
+        return False
+    if slot_key is None:
+        slots = {
+            r.slot_key
+            for r in records
+            if isinstance(r, OwnerMarkerRecord)
+            and r.operation_id == intent.operation_id
+            and r.generation == intent.generation
+            and r.lease_epoch == intent.writer_epoch
+            and r.pr_head_sha == intent.pr_head_sha
+        }
+        if len(slots) != 1:
+            return False
+        slot_key = slots.pop()
+    return any(
+        isinstance(r, NonSubmissionProofRecord)
+        and r.slot_key == slot_key
+        and r.generation == intent.generation
+        and r.operation_id == intent.operation_id
+        and r.pr_head_sha == intent.pr_head_sha
+        and r.payload_sha256 == intent.payload_sha256
+        for r in records
+    )
+
+
 def _completed_review_id(
     records: Sequence[V6LedgerRecord], result: UnresolvedResultRecord, review_path: str
 ) -> int | None:
     matching = [
-        r
-        for r in records
-        if getattr(r, "operation_id", None) == result.operation_id
-        and getattr(r, "payload_sha256", None) == result.payload_sha256
+        r for r in records if getattr(r, "operation_id", None) == result.operation_id
     ]
     intents = [r for r in matching if isinstance(r, WriteIntentRecord)]
     receipts = [r for r in matching if isinstance(r, CompletionReceiptRecord)]
-    if len(intents) != 1 or len(receipts) != 1:
+    if len(receipts) != 1 or receipts[0].payload_sha256 != result.payload_sha256:
         return None
-    intent, receipt = intents[0], receipts[0]
+    receipt = receipts[0]
+    completed = [i for i in intents if i.writer_epoch == receipt.writer_epoch]
+    if len(completed) != 1 or any(
+        i.payload_sha256 != result.payload_sha256
+        or i.pr_head_sha != result.pr_head_sha
+        or i.effect_kind != "pr_review_publish"
+        or i.target_location != review_path
+        or (i != completed[0] and not _proved_unsubmitted(records, i))
+        for i in intents
+    ):
+        return None
+    intent = completed[0]
     if (
-        intent.pr_head_sha != result.pr_head_sha
-        or intent.effect_kind != "pr_review_publish"
-        or intent.target_location != review_path
-        or intent.writer_epoch != receipt.writer_epoch
+        _proved_unsubmitted(records, intent)
         or type(receipt.github_effect_id) is not int
         or receipt.github_effect_id <= 0
     ):
@@ -1032,7 +1118,7 @@ def _receipted_inline_findings(
     if (
         record.pr_head_sha != head
         or _completed_review_id(
-            matching, record, f"/repos/{repository}/pulls/{pull_request}/reviews"
+            records, record, f"/repos/{repository}/pulls/{pull_request}/reviews"
         )
         != review_id
         or canonical_sha256(_to_json_compatible(record.findings_payload))
@@ -1168,6 +1254,8 @@ def _maybe_publish_approval(
     published_payloads: Sequence[Mapping[str, Any]] | None = None,
     writer: V6ApprovalWriter | None = None,
     check_confirmed: bool = True,
+    current_binding: V6ReviewBinding | None = None,
+    read_comments: Callable[[], Sequence[Mapping[str, Any]]],
 ) -> tuple[int | None, tuple[str, ...]]:
     effective_payloads = (
         published_payloads
@@ -1217,6 +1305,14 @@ def _maybe_publish_approval(
     pr_head_sha = pr_head.get("sha") if isinstance(pr_head, Mapping) else None
     if pr_resp.body.get("state") != "open" or pr_head_sha != head_sha:
         return None, ("approval_pr_head_mismatch",)
+    if current_binding is not None:
+        base = pr_resp.body.get("base")
+        if (
+            not current_binding.base_sha
+            or not isinstance(base, Mapping)
+            or base.get("sha") != current_binding.base_sha
+        ):
+            return None, ("v6_review_binding_unverified",)
     pr_user = pr_resp.body.get("user")
     if (
         not isinstance(pr_user, Mapping)
@@ -1256,7 +1352,11 @@ def _maybe_publish_approval(
         or rev["id"] <= 0
         or not isinstance(rev.get("user"), Mapping)
         or (
-            rev.get("state") == "APPROVED" and not isinstance(rev.get("commit_id"), str)
+            rev.get("state") == "APPROVED"
+            and (
+                not isinstance(rev.get("commit_id"), str)
+                or re.fullmatch(r"[0-9a-f]{40}", rev["commit_id"]) is None
+            )
         )
         for rev in reviews
     ):
@@ -1270,20 +1370,39 @@ def _maybe_publish_approval(
             rev, expected_app_id, expected_bot_login, expected_bot_user_id
         )
     }
+    for review in reviews:
+        if (
+            review["state"] != "APPROVED"
+            or review["commit_id"] != head_sha
+            or review["id"] in owned_reviews
+        ):
+            continue
+        user = review["user"]
+        app = review.get("performed_via_github_app")
+        login = user.get("login")
+        if (
+            user.get("type") not in ("Bot", "User")
+            or type(user.get("id")) is not int
+            or user["id"] <= 0
+            or not isinstance(login, str)
+            or not login.strip()
+            or login.casefold() == app_slug.casefold()
+            or (expected_bot_user_id is not None and user["id"] == expected_bot_user_id)
+            or (
+                app is not None
+                and (
+                    not isinstance(app, Mapping)
+                    or type(app.get("id")) is not int
+                    or app["id"] == expected_app_id
+                )
+            )
+        ):
+            return None, ("approval_existing_writer_unverified",)
 
     @cache
     def ledger() -> list[V6LedgerRecord]:
-        comments = read_maintainer_surface(
-            dual_client,
-            endpoint_id="pr_issue_comments",
-            path=f"/repos/{owner}/{repo}/issues/{pull_request}/comments",
-            event=event,
-            visibility=visibility,
-            granted_scopes=granted_scopes,
-            now_epoch=now_epoch,
-        )
         records: list[V6LedgerRecord] = []
-        for comment in comments:
+        for comment in read_comments():
             text = comment.get("body")
             if not isinstance(text, str):
                 raise ReviewInputError("Unverified approval ledger comment")
@@ -1469,28 +1588,44 @@ def _publish_eligible_approval(
     if prior:
         intents = [r for r in prior if isinstance(r, WriteIntentRecord)]
         receipts = [r for r in prior if isinstance(r, CompletionReceiptRecord)]
-        if len(intents) != 1 or len(receipts) > 1:
-            return None, ("approval_receipt_ambiguous",)
-        intent = intents[0]
         if (
-            intent.pr_head_sha != head_sha
-            or intent.effect_kind != "pr_approval_publish"
-            or intent.payload_sha256 != digest
-            or intent.target_digest != canonical_sha256(payload)
-            or intent.target_location != review_path
+            not intents
+            or len(receipts) > 1
+            or any(
+                intent.pr_head_sha != head_sha
+                or intent.effect_kind != "pr_approval_publish"
+                or intent.payload_sha256 != digest
+                or intent.target_digest != canonical_sha256(payload)
+                or intent.target_location != review_path
+                for intent in intents
+            )
         ):
             return None, ("approval_receipt_ambiguous",)
-        if (
-            not existing_ids
-            or owned_reviews[existing_ids[0]].get("body") != approval_body
-        ):
+        slot = writer.slot_key if writer is not None else None
+        unsubmitted = [
+            intent for intent in intents if _proved_unsubmitted(prior, intent, slot)
+        ]
+        active = [intent for intent in intents if intent not in unsubmitted]
+        if receipts:
+            if (
+                len(active) != 1
+                or not existing_ids
+                or receipts[0].github_effect_id != existing_ids[0]
+                or receipts[0].payload_sha256 != digest
+                or receipts[0].writer_epoch != active[0].writer_epoch
+                or not _approval_effect_matches(
+                    owned_reviews[existing_ids[0]], active[0]
+                )
+            ):
+                return None, ("approval_receipt_ambiguous",)
+        elif active or existing_ids:
+            # An earlier writer's uncertain POST must be settled by reconciliation.
             return None, ("approval_write_outcome_unverified",)
-        if receipts and (
-            receipts[0].github_effect_id != existing_ids[0]
-            or receipts[0].payload_sha256 != digest
-            or receipts[0].writer_epoch != intent.writer_epoch
+        elif writer is None or any(
+            i.generation is None or i.generation >= writer.generation
+            for i in unsubmitted
         ):
-            return None, ("approval_receipt_ambiguous",)
+            return None, ("approval_write_rejected",)
     if existing_ids:
         return existing_ids[0], ("approval_already_submitted",)
     if not check_confirmed:
@@ -1510,9 +1645,13 @@ def _publish_eligible_approval(
         target_location=review_path,
     )
 
+    bound_bot_id = expected_bot_user_id
+
     def persist(
-        endpoint: str, record: WriteIntentRecord | CompletionReceiptRecord
+        endpoint: str,
+        record: WriteIntentRecord | CompletionReceiptRecord | NonSubmissionProofRecord,
     ) -> int:
+        nonlocal bound_bot_id
         writer.before_write(endpoint, comment_path)
         if isinstance(record, WriteIntentRecord):
             writer.unresolved_intent = True
@@ -1533,6 +1672,16 @@ def _publish_eligible_approval(
         cid = verify_write_response_readback(response, expected_marker=record)
         if type(cid) is not int:
             raise _AmbiguousWriteOutcomeError("missing numeric ledger comment ID")
+        if (
+            isinstance(record, WriteIntentRecord)
+            and isinstance(response.body, Mapping)
+            and expected_app_id is not None
+            and response.body.get("performed_via_github_app") is not None
+            and _owned_native_review(
+                response.body, expected_app_id, expected_bot_login, expected_bot_user_id
+            )
+        ):
+            bound_bot_id = response.body["user"]["id"]
         return cid
 
     try:
@@ -1544,8 +1693,12 @@ def _publish_eligible_approval(
         if (
             isinstance(review, Mapping)
             and _approval_effect_matches(review, intent)
+            and (
+                review.get("performed_via_github_app") is not None
+                or bound_bot_id is not None
+            )
             and _owned_native_review(
-                review, expected_app_id, expected_bot_login, expected_bot_user_id
+                review, expected_app_id, expected_bot_login, bound_bot_id
             )
         ):
             rid = review.get("id")
@@ -1553,8 +1706,52 @@ def _publish_eligible_approval(
                 return rid
         return None
 
+    def record_non_submission(
+        kind: str, diagnostic: str, status: int | None = None
+    ) -> tuple[None, tuple[str, ...]]:
+        if writer.slot_key is None:
+            return None, (diagnostic, "approval_non_submission_unconfirmed")
+        proof = NonSubmissionProofRecord(
+            record_id=f"non-submission:{operation_id}:{writer.generation}:{writer.writer_epoch}",
+            slot_key=writer.slot_key,
+            generation=writer.generation,
+            operation_id=operation_id,
+            pr_head_sha=head_sha,
+            proof_kind=kind,
+            payload_sha256=digest,
+            recorded_at=_utc_iso(
+                now_epoch
+                if now_epoch is not None
+                else datetime.now(timezone.utc).timestamp()
+            ),
+            http_status=status,
+            diagnostic=diagnostic,
+        )
+        try:
+            proof_id = persist("write_intent_comment", proof)
+        except (ReviewSenseiError, _AmbiguousWriteOutcomeError, OSError):
+            return None, (diagnostic, "approval_non_submission_unconfirmed")
+        writer.resolution = {
+            "operation_id": operation_id,
+            "intent_comment_id": intent_id,
+            "resolution": "proved_not_submitted",
+            "proof_comment_id": proof_id,
+        }
+        writer.unresolved_intent = False
+        return None, (diagnostic,)
+
     try:
         writer.before_write("pr_approval_publish", review_path)
+    except (ReviewSenseiError, OSError) as exc:
+        reason = getattr(exc, "diagnostic", None)
+        diagnostic = (
+            reason
+            if reason
+            in ("v6_pr_base_mismatch", "v6_pr_head_mismatch", "v6_pr_not_open")
+            else "approval_pre_dispatch_aborted"
+        )
+        return record_non_submission("pre_dispatch_terminal_abort", diagnostic)
+    try:
         approve_resp = dual_client.execute(
             "pr_approval_publish",
             method="POST",
@@ -1566,6 +1763,13 @@ def _publish_eligible_approval(
             body=payload,
             now_epoch=now_epoch,
         )
+        if approve_resp.status in {400, 404, 409, 410, 413, 422}:
+            diagnostic = _definitive_rejection_diagnostic(
+                approve_resp.status, approve_resp.body
+            )
+            return record_non_submission(
+                "definitive_github_rejection", diagnostic, approve_resp.status
+            )
         rid = (
             receipt_id(approve_resp.body) if approve_resp.status in (200, 201) else None
         )
@@ -1591,7 +1795,23 @@ def _publish_eligible_approval(
         matched = [i for rev in readback or () if (i := receipt_id(rev)) is not None]
         if len(matched) != 1:
             return None, ("approval_write_outcome_unverified",)
-        rid = matched[0]
+        candidate = matched[0]
+        try:
+            verified = dual_client.execute(
+                "broker_effect_verification",
+                method="GET",
+                path=f"{review_path}/{candidate}",
+                event=event,
+                visibility=visibility,
+                granted_scopes=granted_scopes,
+                credential_kind=CredentialKind.APP_BROKER,
+                now_epoch=now_epoch,
+            )
+        except (ReviewSenseiError, OSError):
+            return None, ("approval_write_outcome_unverified",)
+        if verified.status != 200 or receipt_id(verified.body) != candidate:
+            return None, ("approval_write_outcome_unverified",)
+        rid = candidate
     receipt = CompletionReceiptRecord(
         record_id=f"receipt:{operation_id}:{writer.writer_epoch}",
         operation_id=operation_id,
@@ -1734,6 +1954,7 @@ def load_latest_v6_review_envelope(
     now_epoch: float | None = None,
     comments: Sequence[Mapping[str, Any]] | None = None,
     replayed_receipt: CompletionReceiptRecord | None = None,
+    current_binding: V6ReviewBinding | None = None,
 ) -> tuple[tuple[Mapping[str, Any], ...], str | None]:
     """Load the latest verified App-authored review envelope and ``inventory_sha256`` on ``head_sha``."""
 
@@ -1754,7 +1975,6 @@ def load_latest_v6_review_envelope(
     result_parts: list[ResultPartRecord] = []
     manifests: list[tuple[int, ResultManifestRecord]] = []
     review_records: list[tuple[int, UnresolvedResultRecord]] = []
-    batch_plans: list[BatchPlanRecord] = []
 
     for idx, comment in enumerate(resolved_comments):
         body = comment.get("body")
@@ -1780,9 +2000,7 @@ def load_latest_v6_review_envelope(
                 continue
             for rec in parsed:
                 all_records.append(rec)
-                if isinstance(rec, BatchPlanRecord) and rec.pr_head_sha == head_sha:
-                    batch_plans.append(rec)
-                elif isinstance(rec, ResultPartRecord) and rec.pr_head_sha == head_sha:
+                if isinstance(rec, ResultPartRecord) and rec.pr_head_sha == head_sha:
                     if (
                         canonical_sha256(_to_json_compatible(rec.part_payload))
                         == rec.part_sha256
@@ -1827,14 +2045,8 @@ def load_latest_v6_review_envelope(
         ):
             review_records.append((idx, restored))
 
-    batch_plans.extend(
-        p
-        for p in _reconstruct_batch_plan_manifests(all_records)
-        if p.pr_head_sha == head_sha
-    )
-    latest_inv_sha: str | None = (
-        batch_plans[-1].inventory_sha256 if batch_plans else None
-    )
+    latest_plan = latest_v6_batch_plan(all_records, head_sha)
+    latest_inv_sha = latest_plan.inventory_sha256 if latest_plan is not None else None
     if not review_records:
         return (), latest_inv_sha
 
@@ -1852,7 +2064,10 @@ def load_latest_v6_review_envelope(
         return (), latest_inv_sha
     review_records.sort(key=lambda item: item[0])
     latest_result = review_records[-1][1]
-    if batch_plans and latest_result.operation_id != batch_plans[-1].operation_id:
+    if (
+        latest_plan is not None
+        and latest_result.operation_id != latest_plan.operation_id
+    ):
         return (), latest_inv_sha
     if (
         _completed_review_id(
@@ -1864,6 +2079,8 @@ def load_latest_v6_review_envelope(
     ):
         return (), latest_inv_sha
     latest_payloads = tuple(latest_result.findings_payload)
+    if current_binding is not None:
+        current_binding.verify(latest_result, latest_plan)
     raw_inv = latest_payloads[0].get("inventory_sha256")
     if isinstance(raw_inv, str) and raw_inv.strip():
         latest_inv_sha = raw_inv.strip()
@@ -1897,6 +2114,7 @@ def run_v6_post_delivery(
     review_published_payloads: Sequence[Mapping[str, Any]] | None = None,
     extra_resolved_fingerprints: Collection[str] = (),
     approval_writer: V6ApprovalWriter | None = None,
+    current_binding: V6ReviewBinding | None = None,
 ) -> V6PostDeliveryOutcome:
     """Execute v6 post-delivery thread resolution, check-run publishing, and auto-approval."""
 
@@ -1976,36 +2194,70 @@ def run_v6_post_delivery(
             else None
         )
     )
+
+    @cache
+    def read_comments() -> Sequence[Mapping[str, Any]]:
+        return read_maintainer_surface(
+            dual_client,
+            endpoint_id="pr_issue_comments",
+            path=f"/repos/{owner}/{repo}/issues/{pull_request}/comments",
+            event=event,
+            visibility=visibility,
+            granted_scopes=granted_scopes,
+            now_epoch=now_epoch,
+        )
+
+    approval_evidence_diagnostic = None
     if (
         outcome_status == "completed"
         and allow_check_and_approval
         and review_published_payloads is None
-        and not effective_review_payloads
         and effective_review_outcome is not None
-        and effective_review_outcome.reconciled_from_existing_effect
+        and (
+            (
+                not effective_review_payloads
+                and effective_review_outcome.reconciled_from_existing_effect
+            )
+            or (current_binding is not None and _auto_approve_enabled(effective_config))
+        )
         and effective_review_outcome.pr_head_sha == head_sha
     ):
         try:
-            effective_review_payloads, inventory_sha256 = (
-                load_latest_v6_review_envelope(
-                    dual_client=dual_client,
-                    owner=owner,
-                    repo=repo,
-                    pull_request=pull_request,
-                    head_sha=head_sha,
-                    event=event,
-                    visibility=visibility,
-                    granted_scopes=granted_scopes,
-                    expected_app_id=expected_app_id,
-                    expected_bot_login=expected_bot_login,
-                    expected_bot_user_id=expected_bot_user_id,
-                    now_epoch=now_epoch,
-                    replayed_receipt=effective_review_outcome.receipt,
-                )
+            confirmed_payloads, confirmed_inventory = load_latest_v6_review_envelope(
+                dual_client=dual_client,
+                owner=owner,
+                repo=repo,
+                pull_request=pull_request,
+                head_sha=head_sha,
+                event=event,
+                visibility=visibility,
+                granted_scopes=granted_scopes,
+                expected_app_id=expected_app_id,
+                expected_bot_login=expected_bot_login,
+                expected_bot_user_id=expected_bot_user_id,
+                now_epoch=now_epoch,
+                replayed_receipt=effective_review_outcome.receipt,
+                current_binding=current_binding,
+                comments=read_comments(),
             )
-        except (ReviewSenseiError, OSError):
-            effective_review_payloads = ()
-            diagnostics.append("approval_review_receipt_unverified")
+            if confirmed_payloads:
+                effective_review_payloads, inventory_sha256 = (
+                    confirmed_payloads,
+                    confirmed_inventory,
+                )
+            else:
+                approval_evidence_diagnostic = "approval_review_receipt_unverified"
+        except (ReviewSenseiError, OSError) as exc:
+            approval_evidence_diagnostic = (
+                getattr(exc, "diagnostic", None) or "approval_review_receipt_unverified"
+            )
+        if approval_evidence_diagnostic is not None:
+            diagnostics.append(approval_evidence_diagnostic)
+            if (
+                effective_review_outcome.reconciled_from_existing_effect
+                or approval_evidence_diagnostic == "v6_review_binding_changed"
+            ):
+                effective_review_payloads = ()
 
     if _has_capability(capabilities, "check_publish") and allow_check_and_approval:
         check_run_id, check_conclusion, check_diags = _publish_check_run(
@@ -2039,7 +2291,7 @@ def run_v6_post_delivery(
     )
     if evaluate_native_approval and not _has_capability(capabilities, "review_publish"):
         diagnostics.append("approval_publish_capability_unavailable")
-    elif evaluate_native_approval:
+    elif evaluate_native_approval and approval_evidence_diagnostic is None:
         try:
             approval_review_id, approval_diags = _maybe_publish_approval(
                 dual_client=dual_client,
@@ -2062,6 +2314,8 @@ def run_v6_post_delivery(
                 inventory_sha256=inventory_sha256,
                 published_payloads=effective_review_payloads,
                 writer=approval_writer,
+                current_binding=current_binding,
+                read_comments=read_comments,
                 check_confirmed=not _has_capability(capabilities, "check_publish")
                 or check_conclusion == "success",
             )

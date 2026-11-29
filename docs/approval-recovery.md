@@ -22,9 +22,11 @@ its byte limit. Never reset a session or discard decisions to get past that limi
 
 ## Choose the operation from the retained evidence
 
-With a completed v6 review, `@reviewsensei verify` checks its delivery receipt
-and the current head's maintainer decisions. A head that still needs a review
-uses the fresh verification path and can start model calls. The workflow outcome
+With a completed v6 review, `@reviewsensei verify` checks its delivery receipt,
+base commit, trusted policy and configuration before applying the current head's
+maintainer decisions. A changed base, policy or configuration starts fresh
+verification. Missing evidence withholds approval. Fresh verification can start
+model calls. The workflow outcome
 reports the review check in `check_conclusion`, a confirmed native approval in
 `approval_review_id`, and withheld or uncertain finalization in
 `post_delivery_diagnostics` and the Actions step summary.

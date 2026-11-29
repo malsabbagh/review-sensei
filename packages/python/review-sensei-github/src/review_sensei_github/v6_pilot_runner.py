@@ -58,6 +58,7 @@ from .v6_maintainer_commands import (
 from .v6_pagination import NoProgressGuard
 from .v6_post_delivery import (
     V6ApprovalWriter,
+    V6ReviewBinding,
     load_latest_v6_review_envelope,
     run_v6_post_delivery,
 )
@@ -941,6 +942,7 @@ class V6PilotRunner:
         engine: V6RecoveryEngine,
         request: RecoveryRequest,
         expected_app_id: int | None,
+        current_binding: V6ReviewBinding,
     ) -> tuple[
         RecoveryOutcome | None,
         str,
@@ -1012,6 +1014,46 @@ class V6PilotRunner:
             expected_bot_user_id=config.expected_bot_user_id,
             now_epoch=self.clock(),
         )
+
+        review_payloads: Sequence[Mapping[str, Any]] | None = None
+        review_inv_sha: str | None = None
+        if not cmd_result.should_trigger_review and (
+            cmd_result.should_refresh_check or cmd_result.should_recheck_approval
+        ):
+            try:
+                review_payloads, review_inv_sha = load_latest_v6_review_envelope(
+                    dual_client=dual_client,
+                    owner=config.owner,
+                    repo=config.repo,
+                    pull_request=config.pull_request,
+                    head_sha=config.head_sha,
+                    event=config.event,
+                    visibility=config.visibility,
+                    granted_scopes=config.granted_scopes,
+                    expected_app_id=expected_app_id,
+                    expected_bot_login=config.expected_bot_login,
+                    expected_bot_user_id=config.expected_bot_user_id,
+                    now_epoch=self.clock(),
+                    comments=issue_comments,
+                    current_binding=current_binding,
+                )
+            except ReviewInputError as exc:
+                if (
+                    exc.diagnostic == "v6_review_binding_changed"
+                    and cmd_result.action == "verify"
+                    and config.event == GitHubEventKind.ISSUE_COMMENT
+                ):
+                    cmd_result = replace(
+                        cmd_result,
+                        should_trigger_review=True,
+                        reply_body="The reviewed inputs changed. Starting a fresh verification.",
+                    )
+                else:
+                    review_payloads = ()
+                    cmd_result = replace(
+                        cmd_result,
+                        diagnostic=exc.diagnostic or "v6_review_binding_unverified",
+                    )
 
         reply_marker = f"<!-- reviewsensei:command-reply op={config.operation_id} -->"
         state_already_persisted = (
@@ -1219,25 +1261,6 @@ class V6PilotRunner:
                 None,
                 (),
                 None,
-            )
-
-        review_payloads: Sequence[Mapping[str, Any]] | None = None
-        review_inv_sha: str | None = None
-        if cmd_result.should_refresh_check or cmd_result.should_recheck_approval:
-            review_payloads, review_inv_sha = load_latest_v6_review_envelope(
-                dual_client=dual_client,
-                owner=config.owner,
-                repo=config.repo,
-                pull_request=config.pull_request,
-                head_sha=config.head_sha,
-                event=config.event,
-                visibility=config.visibility,
-                granted_scopes=config.granted_scopes,
-                expected_app_id=expected_app_id,
-                expected_bot_login=config.expected_bot_login,
-                expected_bot_user_id=config.expected_bot_user_id,
-                now_epoch=self.clock(),
-                comments=issue_comments,
             )
 
         return (
@@ -1827,6 +1850,7 @@ class V6PilotRunner:
         post_extra_resolved_fps: tuple[str, ...] = ()
         post_inventory_sha256: str | None = None
         skip_post_delivery = False
+        current_binding: V6ReviewBinding | None = None
         effective_configuration = default_configuration()
         try:
             app_transport = self.app_transport_factory(grant)
@@ -1895,6 +1919,14 @@ class V6PilotRunner:
                 )
                 resolved_policy_digest = computed_pol
                 resolved_config_digest = computed_cfg
+
+            current_binding = V6ReviewBinding(
+                config.workflow_operation.base_sha
+                if config.workflow_operation
+                else config.base_sha,
+                resolved_policy_digest,
+                resolved_config_digest,
+            )
 
             now_ms = int(self.clock() * 1000)
             owner_marker = OwnerMarkerRecord(
@@ -2003,7 +2035,10 @@ class V6PilotRunner:
                 )()
 
             approval_writer = V6ApprovalWriter(
-                grant.generation, grant.lease_epoch, verify_approval_write
+                grant.generation,
+                grant.lease_epoch,
+                verify_approval_write,
+                slot_key=grant.slot_key,
             )
             if _is_command_operation(config) and config.workflow_operation is not None:
                 (
@@ -2018,6 +2053,7 @@ class V6PilotRunner:
                     post_extra_resolved_fps,
                     post_inventory_sha256,
                 ) = self._execute_maintainer_command(
+                    current_binding=current_binding,
                     config=config,
                     grant=grant,
                     dual_client=dual_client,
@@ -2207,6 +2243,7 @@ class V6PilotRunner:
                             post_reassessed_fps = cleared_fps
                             post_review_payloads, post_inventory_sha256 = (
                                 load_latest_v6_review_envelope(
+                                    current_binding=current_binding,
                                     dual_client=dual_client,
                                     owner=config.owner,
                                     repo=config.repo,
@@ -2292,6 +2329,7 @@ class V6PilotRunner:
                         review_published_payloads=post_review_payloads,
                         extra_resolved_fingerprints=post_extra_resolved_fps,
                         approval_writer=approval_writer,
+                        current_binding=current_binding,
                     )
                     post_check_run_id = post_outcome.check_run_id
                     post_check_conclusion = post_outcome.check_conclusion
@@ -2329,7 +2367,14 @@ class V6PilotRunner:
                     comp2 = self.coordinator.complete_reconcile(
                         slot_key=grant.slot_key,
                         generation=grant.generation,
-                        reconciliation_outcome="clean_receipts",
+                        reconciliation_outcome=(
+                            "proved_not_submitted"
+                            if any(
+                                item.get("resolution") == "proved_not_submitted"
+                                for item in current_gen_resolutions
+                            )
+                            else "clean_receipts"
+                        ),
                         reconciliation_evidence=clean_evidence,
                         anchor_comment_id=current_gen_owner_cid,
                         head_sha=grant.head_sha,

@@ -11,6 +11,7 @@ import unittest
 import urllib.parse
 from collections.abc import Mapping
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -24,18 +25,23 @@ from review_sensei_github.v6_credential_matrix import GitHubEventKind
 from review_sensei_github.v6_fresh_analysis import (
     V6FreshAnalysisContext,
     V6PlannedBatch,
+    _load_trusted_configuration,
     _review_result_to_unresolved_payload,
+    compute_trusted_policy_and_config_digests,
+    filtered_hosted_environ,
 )
 from review_sensei_github.v6_maintainer_commands import load_v6_maintainer_state
 from review_sensei_github.v6_pilot_runner import (
     V6PilotRunConfig,
     run_v6_pilot,
 )
+from review_sensei_github.v6_recovery_engine import _split_batch_plan_into_parts
 from review_sensei_github.v6_recovery_ledger import (
     BatchOutputRecord,
     BatchPlanRecord,
     CompletionReceiptRecord,
     MaintainerStateRecord,
+    NonSubmissionProofRecord,
     UnresolvedResultRecord,
     WriteIntentRecord,
     canonical_sha256,
@@ -342,6 +348,11 @@ class _Wave2BHarness(unittest.TestCase):
             return rc, {"stderr": stderr.getvalue()}
         return rc, json.loads(outcome_path.read_text(encoding="utf-8"))
 
+    def _trusted_digests(self) -> tuple[str, str]:
+        return compute_trusted_policy_and_config_digests(
+            _load_trusted_configuration(self.tmp), environ=filtered_hosted_environ()
+        )
+
     def _seed_review_envelope_and_thread(
         self,
         *,
@@ -349,6 +360,7 @@ class _Wave2BHarness(unittest.TestCase):
         review_status: str = "complete",
         legacy_inline: bool = False,
         inventory_sha256: str | None = None,
+        include_binding: bool = True,
     ) -> list[str]:
         result = ReviewResult(
             summary="Review complete",
@@ -357,6 +369,7 @@ class _Wave2BHarness(unittest.TestCase):
             model="gpt-4o-mini",
             review_status=review_status,
         )
+        policy, configuration = self._trusted_digests()
         payloads, digests = _review_result_to_unresolved_payload(
             result,
             diff_sha256="d" * 64,
@@ -364,8 +377,13 @@ class _Wave2BHarness(unittest.TestCase):
             if legacy_inline
             else (REPO_ID, PR_NUMBER, HEAD_A, BASE_SHA),
             binding_metadata=(
-                {"inventory_sha256": inventory_sha256}
-                if inventory_sha256 is not None
+                {
+                    "base_sha": self.pull["base"]["sha"],
+                    "policy_digest": policy,
+                    "configuration_digest": configuration,
+                    "inventory_sha256": inventory_sha256,
+                }
+                if include_binding
                 else None
             ),
         )
@@ -509,6 +527,108 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertIn("review_incomplete", outcome["post_delivery_diagnostics"])
         self.assertEqual([r["state"] for r in self.pr.reviews], ["COMMENTED"])
 
+    def test_verify_holds_a_completed_result_without_trusted_bindings(self) -> None:
+        self._seed_review_envelope_and_thread(comments=(), include_binding=False)
+        _, outcome = self._verify(418)
+        self.assertEqual(outcome["diagnostic"], "v6_review_binding_unverified")
+        self.assertEqual(outcome["model_calls_started"], 0)
+        self.assertNotIn("approval_review_id", outcome)
+
+    def _verify_changed_inputs(self) -> None:
+        context = self._fresh_context()
+        self.source_comment.update(id=425, body="@reviewsensei verify")
+        with patch(
+            "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
+            return_value=context,
+        ):
+            rc, outcome = self._invoke_cli("issue_comment")
+        self.assertEqual(rc, 0, outcome)
+        self.assertEqual(context.service.review.call_count, 1)
+        self.assertEqual(outcome["approval_review_id"], self.pr.reviews[-1]["id"])
+        self.assertEqual(
+            [r["state"] for r in self.pr.reviews],
+            ["COMMENTED", "COMMENTED", "APPROVED"],
+        )
+
+    def test_verify_reestablishes_review_after_retarget_with_the_same_head(
+        self,
+    ) -> None:
+        self._seed_review_envelope_and_thread(comments=())
+        self.pull["base"]["sha"] = self.pr.base_sha = "c" * 40
+        self._verify_changed_inputs()
+
+    def test_verify_reestablishes_review_after_trusted_policy_changes(self) -> None:
+        self._seed_review_envelope_and_thread(comments=())
+        config_path = self.tmp / ".reviewsensei.yml"
+        config_path.write_text(config_path.read_text() + "  automatic_reviews: false\n")
+        self._verify_changed_inputs()
+
+    def test_verify_reestablishes_review_after_trusted_config_changes(self) -> None:
+        self._seed_review_envelope_and_thread(comments=())
+        config_path = self.tmp / ".reviewsensei.yml"
+        config_path.write_text(
+            config_path.read_text() + "inference:\n  model: fixture-model\n"
+        )
+        self._verify_changed_inputs()
+
+    def test_verify_uses_latest_plan_across_partitioned_and_inline_history(
+        self,
+    ) -> None:
+        context = self._fresh_context()
+        plan = BatchPlanRecord(
+            record_id="plan:op-initial-review",
+            operation_id="op-initial-review",
+            base_sha=BASE_SHA,
+            merge_base_sha=BASE_SHA,
+            pr_head_sha=HEAD_A,
+            inventory_sha256=context.inventory_sha256,
+            policy_digest=context.policy_digest,
+            configuration_digest=context.configuration_digest,
+            max_provider_calls=2,
+            batches=tuple(b.to_plan_dict() for b in context.planned_batches),
+            non_text_changes=(),
+        )
+        older = replace(
+            plan,
+            record_id="plan:older",
+            operation_id="older",
+            inventory_sha256="0" * 64,
+        )
+        _, parts, manifest = _split_batch_plan_into_parts(older, input_digest="fixture")
+        for record in (*parts, manifest, plan):
+            self.pr.add_comment(format_v6_record_marker(record), is_app=True)
+        self._seed_review_envelope_and_thread(
+            comments=(), inventory_sha256=plan.inventory_sha256
+        )
+        _, outcome = self._verify(426)
+        self.assertEqual(outcome["approval_review_id"], self.pr.reviews[-1]["id"])
+        self.assertEqual(outcome["model_calls_started"], 0)
+
+    def test_ambiguous_existing_approval_withholds_a_second_native_post(self) -> None:
+        self._seed_review_envelope_and_thread(comments=())
+        original = self.pr.add_review(
+            "Previously approved", commit_id=HEAD_A, state="APPROVED"
+        )
+        actor_type = original["user"].pop("type")
+        _, held = self._verify(427)
+        self.assertIn(
+            "approval_existing_writer_unverified", held["post_delivery_diagnostics"]
+        )
+        self.assertNotIn("approval_review_id", held)
+        original["user"]["type"] = actor_type
+        original["commit_id"] = ""
+        _, unreadable = self._verify(439)
+        self.assertIn(
+            "approval_reviews_scan_failed", unreadable["post_delivery_diagnostics"]
+        )
+        self.assertNotIn("approval_review_id", unreadable)
+        original["commit_id"] = HEAD_A
+        _, resolved = self._verify(428)
+        self.assertEqual(resolved["approval_review_id"], original["id"])
+        self.assertEqual(
+            [r["state"] for r in self.pr.reviews], ["COMMENTED", "APPROVED"]
+        )
+
     def test_verify_keeps_clean_check_if_approval_evaluation_raises(self) -> None:
         self._seed_review_envelope_and_thread(comments=())
         with patch(
@@ -530,11 +650,15 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self._seed_review_envelope_and_thread(comments=())
         send = self.pr.handle_app
         attempts = []
+        verified_paths = []
 
         def lose_response(call):
             response = send(call)
+            if call["method"] == "GET" and "/reviews/" in call["path"]:
+                verified_paths.append(call["path"])
             if (call.get("body") or {}).get("event") == "APPROVE":
                 attempts.append(call["path"])
+                self.pr.reviews[-1].pop("performed_via_github_app")
                 raise TimeoutError("response lost after storage")
             return response
 
@@ -544,6 +668,7 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertTrue(first["lease_released"], first)
         self.assertEqual(first["approval_review_id"], replay["approval_review_id"])
         self.assertEqual(len(attempts), 1)
+        self.assertIn(f"{attempts[0]}/{first['approval_review_id']}", verified_paths)
         self.assertEqual(
             [r["state"] for r in self.pr.reviews], ["COMMENTED", "APPROVED"]
         )
@@ -575,6 +700,100 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             self._verify(415)
         self.assertEqual(len(attempts), 1)
         self.assertEqual([r["state"] for r in self.pr.reviews], ["COMMENTED"])
+
+    def test_verify_holds_when_targeted_approval_readback_disagrees(self) -> None:
+        self._seed_review_envelope_and_thread(comments=())
+        send = self.pr.handle_app
+        attempts = []
+
+        def uncertain(call):
+            status, headers, body = send(call)
+            if (call.get("body") or {}).get("event") == "APPROVE":
+                attempts.append(call["path"])
+                raise TimeoutError("response lost after storage")
+            if call["method"] == "GET" and "/reviews/" in call["path"]:
+                body = {**body, "id": body["id"] + 1}
+            return status, headers, body
+
+        with patch.object(self.pr, "handle_app", side_effect=uncertain):
+            _, held = self._verify(429)
+            self.assertFalse(held["lease_released"])
+            self.assertIn(
+                "approval_write_outcome_unverified", held["post_delivery_diagnostics"]
+            )
+            self.assertNotIn("approval_review_id", held)
+            self._verify(430)
+        self.assertEqual(len(attempts), 1)
+
+    def test_definitive_approval_rejection_has_a_recoverable_non_submission_proof(
+        self,
+    ) -> None:
+        self._seed_review_envelope_and_thread(comments=())
+        send = self.pr.handle_app
+
+        def rejected(call):
+            if (call.get("body") or {}).get("event") == "APPROVE":
+                return 422, {}, {"message": "Validation Failed"}
+            return send(call)
+
+        with patch.object(self.pr, "handle_app", side_effect=rejected):
+            _, denied = self._verify(431)
+        self.assertEqual(denied["check_conclusion"], "success")
+        self.assertIn(
+            "definitive_github_rejection_422", denied["post_delivery_diagnostics"]
+        )
+        self.assertTrue(denied["lease_released"], denied)
+        self.assertNotIn("approval_review_id", denied)
+        proofs = [
+            r
+            for c in self.pr.comments
+            for r in extract_v6_record_markers(c["body"])
+            if isinstance(r, NonSubmissionProofRecord)
+        ]
+        self.assertEqual(
+            [(p.proof_kind, p.http_status) for p in proofs],
+            [("definitive_github_rejection", 422)],
+        )
+        _, later = self._verify(432)
+        self.assertEqual(later["approval_review_id"], self.pr.reviews[-1]["id"])
+        self.assertEqual(
+            [r["state"] for r in self.pr.reviews], ["COMMENTED", "APPROVED"]
+        )
+
+    def test_base_change_after_intent_records_no_approval_dispatch(self) -> None:
+        self._seed_review_envelope_and_thread(comments=())
+        send = self.pr.handle_app
+        approvals = []
+
+        def retarget_after_intent(call):
+            response = send(call)
+            payload = call.get("body") or {}
+            if payload.get("event") == "APPROVE":
+                approvals.append(call["path"])
+            if any(
+                isinstance(r, WriteIntentRecord)
+                and r.effect_kind == "pr_approval_publish"
+                for r in extract_v6_record_markers(payload.get("body", ""))
+            ):
+                self.pull["base"]["sha"] = self.pr.base_sha = "c" * 40
+            return response
+
+        with patch.object(self.pr, "handle_app", side_effect=retarget_after_intent):
+            _, outcome = self._verify(438)
+        self.assertEqual(approvals, [])
+        self.assertTrue(outcome["lease_released"], outcome)
+        self.assertNotIn("approval_review_id", outcome)
+        self.assertIn("v6_pr_base_mismatch", outcome["post_delivery_diagnostics"])
+        proofs = [
+            r
+            for c in self.pr.comments
+            for r in extract_v6_record_markers(c["body"])
+            if isinstance(r, NonSubmissionProofRecord)
+        ]
+        self.assertEqual(
+            [(r.proof_kind, r.http_status) for r in proofs],
+            [("pre_dispatch_terminal_abort", None)],
+        )
 
     def test_unsubmitted_native_review_id_cannot_confirm_an_approval(self) -> None:
         self._seed_review_envelope_and_thread(comments=())
@@ -862,6 +1081,7 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertEqual(self.pr.comments, [])
 
     def _fresh_context(self) -> V6FreshAnalysisContext:
+        policy, configuration = self._trusted_digests()
         batch = V6PlannedBatch(
             "batch-000",
             "@@ -1 +1 @@\n-old\n+new",
@@ -887,8 +1107,8 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             repo=REPO,
             pull_request=PR_NUMBER,
             pr_title="Change",
-            base_sha=BASE_SHA,
-            merge_base_sha=BASE_SHA,
+            base_sha=self.pull["base"]["sha"],
+            merge_base_sha=self.pull["base"]["sha"],
             head_sha=HEAD_A,
             inventory_sha256="c" * 64,
             inventory=(
@@ -900,8 +1120,8 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
                 },
             ),
             non_text_changes=(),
-            policy_digest="d" * 64,
-            configuration_digest="e" * 64,
+            policy_digest=policy,
+            configuration_digest=configuration,
             max_provider_calls=2,
             planned_batches=(batch,),
             all_expected_hunk_ids=("h0",),
@@ -1043,8 +1263,7 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             },
         )
         inv_sha = "c" * 64
-        pol_sha = "d" * 64
-        cfg_sha = "e" * 64
+        pol_sha, cfg_sha = self._trusted_digests()
         calls_seen: list[str] = []
 
         def _fake_review(prompt_input: Any, **_kwargs: Any) -> ReviewResult:
