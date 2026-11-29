@@ -695,6 +695,8 @@ class _SimulatedPRSurface:
         self.review_comments: list[dict[str, Any]] = []
         self.check_runs: list[dict[str, Any]] = []
         self.review_threads: list[dict[str, Any]] = []
+        self.reactions: list[dict[str, Any]] = []
+        self.reaction_log: list[tuple[str, str, int, int]] = []
         self.run_id = 5002
         self.run_attempt = 1
         self.run_status = "in_progress"
@@ -829,6 +831,37 @@ class _SimulatedPRSurface:
                 if c["id"] == cid:
                     return 200, {"X-RateLimit-Remaining": "4995"}, dict(c)
             return 404, {"X-RateLimit-Remaining": "4995"}, {"message": "Not Found"}
+        for resource in ("issues", "pulls"):
+            prefix = f"/repos/{OWNER}/{REPO}/{resource}/comments/"
+            if not parsed.path.startswith(prefix):
+                continue
+            rest = parsed.path[len(prefix) :].split("/")
+            if method == "POST" and len(rest) == 2 and rest[1] == "reactions":
+                cid = int(rest[0])
+                rid = self._next_id
+                self._next_id += 1
+                reaction = {
+                    "id": rid,
+                    "comment_id": cid,
+                    "resource": resource,
+                    "content": body.get("content"),
+                }
+                self.reactions.append(reaction)
+                self.reaction_log.append(("POST", resource, cid, rid))
+                return 201, {"X-RateLimit-Remaining": "4995"}, dict(reaction)
+            if method == "DELETE" and len(rest) == 3 and rest[1] == "reactions":
+                cid = int(rest[0])
+                rid = int(rest[2])
+                for idx, item in enumerate(self.reactions):
+                    if (
+                        item["id"] == rid
+                        and item["comment_id"] == cid
+                        and item["resource"] == resource
+                    ):
+                        self.reactions.pop(idx)
+                        self.reaction_log.append(("DELETE", resource, cid, rid))
+                        return 204, {"X-RateLimit-Remaining": "4995"}, None
+                return 404, {"X-RateLimit-Remaining": "4995"}, {"message": "Not Found"}
         raise AssertionError(f"unexpected App call: {call}")
 
 
@@ -4263,6 +4296,131 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 out_auto_off.diagnostic, "v6_policy_automatic_reviews_disabled"
             )
             self.assertEqual(coord_calls, [])
+
+            # operation_entry: disabled skips even when writes=false & analyze_fresh_pr=True
+            (pdir / ".reviewsensei.yml").write_text(
+                "schema: 1\ngithub:\n  operation_entry: disabled\n  writes: false\n  automatic_reviews: true\n",
+                encoding="utf-8",
+            )
+            out_entry_off = runner.run(
+                V6PilotRunConfig(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    head_sha=HEAD_A,
+                    operation_id="op-skip-entry",
+                    event=GitHubEventKind.PULL_REQUEST,
+                    analyze_fresh_pr=True,
+                    policy_root=pdir,
+                )
+            )
+            self.assertEqual(out_entry_off.status, "skipped")
+            self.assertEqual(
+                out_entry_off.diagnostic, "v6_policy_operation_entry_disabled"
+            )
+            self.assertEqual(coord_calls, [])
+
+            # mentions: false skips reply operations, not explicit issue_comment rescans.
+            (pdir / ".reviewsensei.yml").write_text(
+                "schema: 1\ngithub:\n  writes: true\n  mentions: false\n",
+                encoding="utf-8",
+            )
+            out_reply_off = runner.run(
+                V6PilotRunConfig(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    head_sha=HEAD_A,
+                    operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:issue_reply:18",
+                    event=GitHubEventKind.ISSUE_COMMENT,
+                    effect_kind="issue_reply",
+                    effect_endpoint_id="issue_reply",
+                    policy_root=pdir,
+                )
+            )
+            self.assertEqual(out_reply_off.status, "skipped")
+            self.assertEqual(out_reply_off.diagnostic, "v6_policy_mentions_disabled")
+            self.assertEqual(coord_calls, [])
+
+            with self.assertRaises(AssertionError):
+                runner.run(
+                    V6PilotRunConfig(
+                        owner=OWNER,
+                        repo=REPO,
+                        repository_id=REPO_ID,
+                        pull_request=PR_NUMBER,
+                        head_sha=HEAD_A,
+                        operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:rescan:18",
+                        event=GitHubEventKind.ISSUE_COMMENT,
+                        effect_kind="pr_review_publish",
+                        effect_endpoint_id="pr_review_publish",
+                        policy_root=pdir,
+                    )
+                )
+            self.assertEqual(coord_calls, ["status"])
+            coord_calls.clear()
+
+            # Non-reply operation on PULL_REQUEST_REVIEW_COMMENT is NOT skipped
+            # when mentions=false and does NOT emit an eyes reaction.
+            pr_review_on_rc = _SimulatedPRSurface(head_sha=HEAD_A)
+            now = 1_764_200_000.0
+            coord_store = _SimulatedCoordinatorStore(
+                clock=lambda: now, pr=pr_review_on_rc
+            )
+            coord_client = V6CoordinatorClient(
+                base_url="https://coordinator.example",
+                oidc_token_provider=lambda: "oidc.jwt.nonreply",
+                opener=coord_store.opener,
+                clock=lambda: now,
+            )
+            app_transport_nonreply = _ScriptedTransport(pr_review_on_rc.handle_app)
+            nonreply_runner = V6PilotRunner(
+                coordinator=coord_client,
+                workflow_token_transport=_ScriptedTransport(pr_review_on_rc.handle_wf),
+                app_transport_factory=lambda _grant: app_transport_nonreply,
+                clock=lambda: now,
+            )
+            out_nonreply = nonreply_runner.run(
+                V6PilotRunConfig(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    head_sha=HEAD_A,
+                    operation_id="pr_review_publish",
+                    event=GitHubEventKind.PULL_REQUEST_REVIEW_COMMENT,
+                    effect_kind="pr_review_publish",
+                    effect_endpoint_id="pr_review_publish",
+                    workflow_operation=None,
+                    run_id=5002,
+                    run_attempt=1,
+                    workflow_sha=WORKFLOW_SHA,
+                    expected_app_id=APP_ID,
+                    expected_bot_login=BOT_LOGIN,
+                    expected_bot_user_id=BOT_USER_ID,
+                    policy_root=pdir,
+                    initial_result_loader=lambda: (
+                        _make_unresolved(
+                            operation_id="pr_review_publish"
+                        ).findings_payload,
+                        (),
+                    ),
+                )
+            )
+            self.assertNotEqual(out_nonreply.status, "skipped")
+            self.assertNotEqual(out_nonreply.diagnostic, "v6_policy_mentions_disabled")
+            self.assertEqual(out_nonreply.diagnostic, "v6_unsupported_event")
+            self.assertTrue(coord_store.calls)
+            self.assertEqual(pr_review_on_rc.reaction_log, [])
+            self.assertEqual(pr_review_on_rc.reactions, [])
+            self.assertFalse(
+                any(
+                    "/reactions" in call["path"]
+                    for call in app_transport_nonreply.calls
+                )
+            )
 
             # CLI returns exit code 0 when outcome is skipped.
             with (

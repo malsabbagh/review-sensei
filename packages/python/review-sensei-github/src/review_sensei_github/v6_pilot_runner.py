@@ -69,7 +69,6 @@ from .v6_recovery_ledger import (
 )
 from .v6_transport import DualCredentialGitHubClient, DualCredentialTransport
 from .v6_workflow_event import (
-    COMMENT_EVENTS,
     WorkflowOperation,
     analyze_mention,
     read_workflow_event,
@@ -78,6 +77,9 @@ from .v6_workflow_event import (
 
 _SHA1_40_RE = re.compile(r"^[0-9a-f]{40}$")
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+_MENTION_EFFECT_RE = re.compile(
+    r"^v6:[1-9][0-9]*:[1-9][0-9]*:(issue_reply|inline_reply):([1-9][0-9]*)$"
+)
 _MAX_GITHUB_BODY_BYTES = 512 * 1024
 
 
@@ -418,6 +420,47 @@ class V6PilotRunConfig:
     policy_digest: str | None = None
     configuration_digest: str | None = None
     fresh_analysis_context_loader: Callable[[], V6FreshAnalysisContext] | None = None
+    source_comment_id: int | None = None
+    source_kind: str | None = None
+
+
+def _is_reply_operation(config: V6PilotRunConfig) -> bool:
+    """Return True only for conversational mention-reply operations (not rescans)."""
+
+    if config.workflow_operation is not None:
+        return config.workflow_operation.operation in {"issue_reply", "inline_reply"}
+    if config.effect_kind in {"issue_reply", "inline_reply"}:
+        return True
+    if config.effect_endpoint_id in {"issue_reply", "inline_reply"}:
+        return True
+    return _MENTION_EFFECT_RE.fullmatch(config.operation_id) is not None
+
+
+def _mention_reaction_target(config: V6PilotRunConfig) -> tuple[int, str] | None:
+    """Return ``(source_comment_id, source_kind)`` for reply operations when known."""
+
+    if not _is_reply_operation(config):
+        return None
+    if (
+        type(config.source_comment_id) is int
+        and config.source_comment_id > 0
+        and config.source_kind in {"issue", "inline"}
+    ):
+        return config.source_comment_id, config.source_kind
+    op = config.workflow_operation
+    if (
+        op is not None
+        and op.operation in {"issue_reply", "inline_reply"}
+        and type(op.source_id) is int
+        and op.source_id > 0
+    ):
+        kind = "inline" if op.operation == "inline_reply" else "issue"
+        return op.source_id, kind
+    match = _MENTION_EFFECT_RE.fullmatch(config.operation_id)
+    if match is not None:
+        kind = "inline" if match.group(1) == "inline_reply" else "issue"
+        return int(match.group(2)), kind
+    return None
 
 
 def _is_valid_call_report_value(value: Any) -> bool:
@@ -639,6 +682,85 @@ class V6PilotRunner:
 
         return _verify
 
+    def _best_effort_add_mention_reaction(
+        self,
+        *,
+        dual_client: DualCredentialGitHubClient,
+        config: V6PilotRunConfig,
+    ) -> int | None:
+        """Best-effort add the ephemeral 👀 reaction before mention processing."""
+
+        target = _mention_reaction_target(config)
+        if target is None:
+            return None
+        source_comment_id, source_kind = target
+        endpoint_id = (
+            "pull_review_comment_reaction_create"
+            if source_kind == "inline"
+            else "issue_comment_reaction_create"
+        )
+        resource = "pulls" if source_kind == "inline" else "issues"
+        path = (
+            f"/repos/{config.owner}/{config.repo}/{resource}/comments/"
+            f"{source_comment_id}/reactions"
+        )
+        try:
+            response = dual_client.execute(
+                endpoint_id,
+                method="POST",
+                path=path,
+                event=config.event,
+                visibility=config.visibility,
+                granted_scopes=config.granted_scopes,
+                credential_kind=CredentialKind.APP_BROKER,
+                body={"content": "eyes"},
+                now_epoch=self.clock(),
+            )
+        except Exception:
+            return None
+        if response.status in {200, 201} and isinstance(response.body, Mapping):
+            reaction_id = response.body.get("id")
+            if type(reaction_id) is int and reaction_id > 0:
+                return reaction_id
+        return None
+
+    def _best_effort_remove_mention_reaction(
+        self,
+        *,
+        dual_client: DualCredentialGitHubClient,
+        config: V6PilotRunConfig,
+        reaction_id: int,
+    ) -> None:
+        """Best-effort remove the App-authored 👀 reaction before releasing the lease."""
+
+        target = _mention_reaction_target(config)
+        if target is None or type(reaction_id) is not int or reaction_id <= 0:
+            return
+        source_comment_id, source_kind = target
+        endpoint_id = (
+            "pull_review_comment_reaction_delete"
+            if source_kind == "inline"
+            else "issue_comment_reaction_delete"
+        )
+        resource = "pulls" if source_kind == "inline" else "issues"
+        path = (
+            f"/repos/{config.owner}/{config.repo}/{resource}/comments/"
+            f"{source_comment_id}/reactions/{reaction_id}"
+        )
+        try:
+            dual_client.execute(
+                endpoint_id,
+                method="DELETE",
+                path=path,
+                event=config.event,
+                visibility=config.visibility,
+                granted_scopes=config.granted_scopes,
+                credential_kind=CredentialKind.APP_BROKER,
+                now_epoch=self.clock(),
+            )
+        except Exception:
+            return
+
     def _analyze_read_only(self, config: V6PilotRunConfig) -> V6PilotRunOutcome:
         """Use read-only admission and the same immutable batch plan as the writer."""
         calls: int | Literal["unknown"] = 0
@@ -752,6 +874,15 @@ class V6PilotRunner:
                         diagnostic=diag,
                     ),
                 )
+            if trusted_cfg.github.operation_entry != "enabled":
+                return self._write_outcome(
+                    config,
+                    V6PilotRunOutcome(
+                        status="skipped",
+                        slot_key=config.slot_key,
+                        diagnostic="v6_policy_operation_entry_disabled",
+                    ),
+                )
             if (
                 config.event == GitHubEventKind.PULL_REQUEST
                 and not trusted_cfg.github.automatic_reviews
@@ -764,11 +895,13 @@ class V6PilotRunner:
                         diagnostic="v6_policy_automatic_reviews_disabled",
                     ),
                 )
-            if config.event in COMMENT_EVENTS and not trusted_cfg.github.mentions:
+            if _is_reply_operation(config) and not trusted_cfg.github.mentions:
                 return self._write_outcome(
                     config,
                     V6PilotRunOutcome(
-                        status="skipped", diagnostic="v6_policy_mentions_disabled"
+                        status="skipped",
+                        slot_key=config.slot_key,
+                        diagnostic="v6_policy_mentions_disabled",
                     ),
                 )
             if not trusted_cfg.github.writes:
@@ -1288,88 +1421,103 @@ class V6PilotRunner:
                 fresh_analysis_context_loader=fresh_context_loader,
             )
 
-            if takeover_recon is not None and takeover_recon.adopted_effects:
-                guard = NoProgressGuard(operation_id=config.operation_id)
-                current_gen_owner_cid = engine._persist_owner_marker_if_needed(
-                    request=request,
-                    guard=guard,
-                    prior_hint=None,
-                    existing_owners=takeover_recon.owner_lineage,
-                )
-                adopted_receipt: CompletionReceiptRecord | None = None
-                adopted_effect_id: str | int | None = None
-                adopted_receipt_cid: int | None = None
-                for adopted_intent, effect_id in takeover_recon.adopted_effects:
-                    op_proof = grant.to_ownership_proof(
-                        operation_id=adopted_intent.operation_id,
-                        run_id=config.run_id,
-                        run_attempt=config.run_attempt,
-                    )
-                    op_request = replace(
-                        request,
-                        operation_id=adopted_intent.operation_id,
-                        ownership_proof=op_proof,
-                        effect_kind=adopted_intent.effect_kind,
-                    )
-                    rec, _, rcpt_cid = engine._persist_completion_receipt(
-                        request=op_request,
+            reaction_id = self._best_effort_add_mention_reaction(
+                dual_client=dual_client,
+                config=config,
+            )
+            try:
+                if takeover_recon is not None and takeover_recon.adopted_effects:
+                    guard = NoProgressGuard(operation_id=config.operation_id)
+                    current_gen_owner_cid = engine._persist_owner_marker_if_needed(
+                        request=request,
                         guard=guard,
                         prior_hint=None,
-                        github_effect_id=effect_id,
-                        payload_sha256=adopted_intent.payload_sha256,
+                        existing_owners=takeover_recon.owner_lineage,
                     )
-                    if adopted_intent.operation_id == config.operation_id:
-                        adopted_receipt = rec
-                        adopted_effect_id = effect_id
-                        adopted_receipt_cid = rcpt_cid
-                if adopted_receipt is not None and adopted_effect_id is not None:
-                    recovery_outcome = RecoveryCompleted(
-                        operation_id=config.operation_id,
-                        pr_head_sha=grant.head_sha,
-                        receipt=adopted_receipt,
-                        github_effect_id=adopted_effect_id,
-                        reconciled_from_existing_effect=True,
-                        used_pr_resident_result=False,
-                        readback_gets_emitted=0,
-                        model_calls_started=0,
-                        owner_comment_id=current_gen_owner_cid,
-                        receipt_comment_id=adopted_receipt_cid,
-                    )
-                    receipt_verified_before_release = adopted_receipt_cid is not None
-
-            if recovery_outcome is None:
-                recovery_outcome = engine.recover_and_publish(request)
-                if isinstance(recovery_outcome, RecoveryCompleted):
-                    if recovery_outcome.owner_comment_id is not None:
-                        current_gen_owner_cid = recovery_outcome.owner_comment_id
-                    if recovery_outcome.detail_resolutions:
-                        current_gen_resolutions.extend(
-                            dict(item) for item in recovery_outcome.detail_resolutions
+                    adopted_receipt: CompletionReceiptRecord | None = None
+                    adopted_effect_id: str | int | None = None
+                    adopted_receipt_cid: int | None = None
+                    for adopted_intent, effect_id in takeover_recon.adopted_effects:
+                        op_proof = grant.to_ownership_proof(
+                            operation_id=adopted_intent.operation_id,
+                            run_id=config.run_id,
+                            run_attempt=config.run_attempt,
                         )
-                    if (
-                        recovery_outcome.intent_record is not None
-                        and recovery_outcome.intent_record.generation
-                        == grant.generation
-                    ):
-                        if (
-                            recovery_outcome.intent_comment_id is not None
-                            and recovery_outcome.receipt_comment_id is not None
-                        ):
-                            current_gen_resolutions.append(
-                                {
-                                    "operation_id": recovery_outcome.operation_id,
-                                    "intent_comment_id": recovery_outcome.intent_comment_id,
-                                    "resolution": "receipt_present",
-                                    "receipt_comment_id": recovery_outcome.receipt_comment_id,
-                                }
-                            )
-                            receipt_verified_before_release = True
-                        else:
-                            receipt_verified_before_release = False
-                    else:
+                        op_request = replace(
+                            request,
+                            operation_id=adopted_intent.operation_id,
+                            ownership_proof=op_proof,
+                            effect_kind=adopted_intent.effect_kind,
+                        )
+                        rec, _, rcpt_cid = engine._persist_completion_receipt(
+                            request=op_request,
+                            guard=guard,
+                            prior_hint=None,
+                            github_effect_id=effect_id,
+                            payload_sha256=adopted_intent.payload_sha256,
+                        )
+                        if adopted_intent.operation_id == config.operation_id:
+                            adopted_receipt = rec
+                            adopted_effect_id = effect_id
+                            adopted_receipt_cid = rcpt_cid
+                    if adopted_receipt is not None and adopted_effect_id is not None:
+                        recovery_outcome = RecoveryCompleted(
+                            operation_id=config.operation_id,
+                            pr_head_sha=grant.head_sha,
+                            receipt=adopted_receipt,
+                            github_effect_id=adopted_effect_id,
+                            reconciled_from_existing_effect=True,
+                            used_pr_resident_result=False,
+                            readback_gets_emitted=0,
+                            model_calls_started=0,
+                            owner_comment_id=current_gen_owner_cid,
+                            receipt_comment_id=adopted_receipt_cid,
+                        )
                         receipt_verified_before_release = (
-                            recovery_outcome.receipt_comment_id is not None
+                            adopted_receipt_cid is not None
                         )
+
+                if recovery_outcome is None:
+                    recovery_outcome = engine.recover_and_publish(request)
+                    if isinstance(recovery_outcome, RecoveryCompleted):
+                        if recovery_outcome.owner_comment_id is not None:
+                            current_gen_owner_cid = recovery_outcome.owner_comment_id
+                        if recovery_outcome.detail_resolutions:
+                            current_gen_resolutions.extend(
+                                dict(item)
+                                for item in recovery_outcome.detail_resolutions
+                            )
+                        if (
+                            recovery_outcome.intent_record is not None
+                            and recovery_outcome.intent_record.generation
+                            == grant.generation
+                        ):
+                            if (
+                                recovery_outcome.intent_comment_id is not None
+                                and recovery_outcome.receipt_comment_id is not None
+                            ):
+                                current_gen_resolutions.append(
+                                    {
+                                        "operation_id": recovery_outcome.operation_id,
+                                        "intent_comment_id": recovery_outcome.intent_comment_id,
+                                        "resolution": "receipt_present",
+                                        "receipt_comment_id": recovery_outcome.receipt_comment_id,
+                                    }
+                                )
+                                receipt_verified_before_release = True
+                            else:
+                                receipt_verified_before_release = False
+                        else:
+                            receipt_verified_before_release = (
+                                recovery_outcome.receipt_comment_id is not None
+                            )
+            finally:
+                if reaction_id is not None:
+                    self._best_effort_remove_mention_reaction(
+                        dual_client=dual_client,
+                        config=config,
+                        reaction_id=reaction_id,
+                    )
 
             if isinstance(recovery_outcome, RecoveryCompleted):
                 outcome_status = "completed"
@@ -1792,6 +1940,10 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
                 effect_path=target,
                 capabilities=(mention.operation,),
                 observed_evidence_digests=(mention.source_digest or "",),
+                source_comment_id=mention.source_id,
+                source_kind="inline"
+                if mention.operation == "inline_reply"
+                else "issue",
                 initial_result_loader=lambda: analyze_mention(
                     mention,
                     _load_trusted_configuration(options.policy_root),

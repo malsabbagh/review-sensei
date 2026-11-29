@@ -466,8 +466,13 @@ def plan_workflow() -> None:
     if plan.runner_kind not in {"hosted", "local"}:
         raise refuse("v6_unsupported_runner_kind")
     enabled = (
-        event != GitHubEventKind.PULL_REQUEST or config.github.automatic_reviews
-    ) and (event not in COMMENT_EVENTS or config.github.mentions)
+        config.github.operation_entry == "enabled"
+        and (event != GitHubEventKind.PULL_REQUEST or config.github.automatic_reviews)
+        and (
+            operation.operation not in {"issue_reply", "inline_reply"}
+            or config.github.mentions
+        )
+    )
     with Path(env["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
         print("head_sha=" + operation.head_sha, file=output)
         print("plan_sha=" + workflow_plan_digest(plan), file=output)
@@ -478,6 +483,7 @@ def plan_workflow() -> None:
         )
         print("runner_kind=" + plan.runner_kind, file=output)
         print("enabled=" + str(enabled).lower(), file=output)
+        print("artifacts=" + config.github.artifacts, file=output)
 
 
 if __name__ == "__main__":

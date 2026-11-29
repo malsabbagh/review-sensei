@@ -509,6 +509,50 @@ _MATRIX_ENTRIES: tuple[tuple[str, EndpointCredentialRule], ...] = (
         rationale="Reply to the verified review-comment root.",
     ),
     _broker_mutation(
+        "issue_comment_reaction_create",
+        "/repos/{owner}/{repo}/issues/comments/{comment_id}/reactions",
+        method="POST",
+        supported_events=frozenset({GitHubEventKind.ISSUE_COMMENT}),
+        required_permissions=("pull-requests: write",),
+        rationale=(
+            "Add an ephemeral eyes acknowledgement reaction to an authorized "
+            "PR issue comment mention."
+        ),
+    ),
+    _broker_mutation(
+        "issue_comment_reaction_delete",
+        "/repos/{owner}/{repo}/issues/comments/{comment_id}/reactions/{reaction_id}",
+        method="DELETE",
+        supported_events=frozenset({GitHubEventKind.ISSUE_COMMENT}),
+        required_permissions=("pull-requests: write",),
+        rationale=(
+            "Remove an App-authored eyes acknowledgement reaction from a PR "
+            "issue comment mention."
+        ),
+    ),
+    _broker_mutation(
+        "pull_review_comment_reaction_create",
+        "/repos/{owner}/{repo}/pulls/comments/{comment_id}/reactions",
+        method="POST",
+        supported_events=frozenset({GitHubEventKind.PULL_REQUEST_REVIEW_COMMENT}),
+        required_permissions=("pull-requests: write",),
+        rationale=(
+            "Add an ephemeral eyes acknowledgement reaction to an authorized "
+            "inline review-comment mention."
+        ),
+    ),
+    _broker_mutation(
+        "pull_review_comment_reaction_delete",
+        "/repos/{owner}/{repo}/pulls/comments/{comment_id}/reactions/{reaction_id}",
+        method="DELETE",
+        supported_events=frozenset({GitHubEventKind.PULL_REQUEST_REVIEW_COMMENT}),
+        required_permissions=("pull-requests: write",),
+        rationale=(
+            "Remove an App-authored eyes acknowledgement reaction from an "
+            "inline review-comment mention."
+        ),
+    ),
+    _broker_mutation(
         "pr_review_publish",
         "/repos/{owner}/{repo}/pulls/{pull_number}/reviews",
         required_permissions=("pull-requests: write",),
