@@ -22,6 +22,9 @@ import {
   buildHistoricalTaggedV4SetupFiles,
   buildTaggedV4SetupFiles,
   buildSetupFiles,
+  buildV6SetupFiles,
+  currentConfigFile,
+  importLegacySetupConfiguration,
   historicalV4UninstallWorkflow,
   senseiOnlyV5WorkflowTemplate,
   keywordRescanV5WorkflowTemplate,
@@ -632,12 +635,15 @@ describe("setup repository reconciliation", () => {
     current.files = Object.fromEntries(
       buildSetupFiles(TAG).map(({ path, content }) => [path, content]),
     );
+    const previous = new FakeGitHub();
+    previous.files = { ...current.files, [CONFIG_PATH]: historicalFixture("previous-generated-v5-full-config.yml") };
     const customized = new FakeGitHub();
     customized.files[SETUP_FILE_PATHS[0]] = "name: Customer ReviewSensei review\n";
     const absent = new FakeGitHub();
 
     for (const [setupState, fake, status] of [
       ["current", current, "skipped_current"],
+      ["previous full config", previous, "skipped_current"],
       ["unknown", customized, "skipped_unknown_setup"],
       ["absent", absent, "created"],
     ] as const) {
@@ -1079,6 +1085,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
       expect(await new GitHubSetupService(runtime, fake).process(initial)).toMatchObject([{ status: "created" }]);
       const tree = fake.requests.find(({ path }) => path.endsWith("/git/trees"))?.body?.tree as Array<{path: string; content: string}>;
       const workflow = tree.find(({ path }) => path === SETUP_FILE_PATHS[0])?.content;
+      expect(tree.find(({ path }) => path === CONFIG_PATH)?.content).toBe(currentConfigFile("v6"));
       expect(workflow).toContain("malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6");
       expect(workflow).toContain("# ReviewSensei v6 installation ID: " + installationId);
       expect(fake.requests.find(({ path, method }) => method === "POST" && path.endsWith("/pulls"))?.body)
@@ -1531,6 +1538,42 @@ describe("v6 onboarding for post-cutover installation events", () => {
     }
   });
 
+  it("preserves imported policies in v6 setup and recognizes exact pre-update setup branches", async () => {
+    const gaEnv = { ...env(), V6_WORKFLOW_TAG: "v6" };
+    const legacy = "github_writes: true\nmention_replies: false\n";
+    const fresh = new FakeGitHub();
+    fresh.files[LEGACY_CONFIG_PATH] = legacy;
+    expect(await new GitHubSetupService(gaEnv, fresh).process(delivery())).toMatchObject([{ status: "created" }]);
+    const tree = fresh.requests.find(r => r.path.endsWith("/git/trees"))?.body?.tree as Array<{path: string; content: string}>;
+    const config = tree.find(file => file.path === CONFIG_PATH)?.content;
+    expect(config).toContain("  writes: true\n");
+    expect(config).toContain("  mentions: false\n");
+    expect(config).not.toContain("operation_entry");
+
+    const previous = historicalFixture("previous-generated-v5-full-config.yml");
+    const oldImport = importLegacySetupConfiguration(legacy).content;
+    const currentImport = importLegacySetupConfiguration(legacy, "v6").content;
+    expect(config).toBe(currentImport);
+    // A matching interrupted branch still needs its pull request, reusing its tree.
+    for (const [baseConfig, branchConfig, status] of [
+      [null, currentConfigFile("v6"), "created"],
+      [null, previous, "created"],
+      [legacy, currentImport, "created"],
+      [legacy, oldImport, "created"],
+      [legacy, previous, "skipped_branch_conflict"],
+      [legacy, currentImport.replace("  mentions: false", "  mentions: true"), "skipped_branch_conflict"],
+      [null, previous.replace("  writes: false", "  writes: true"), "skipped_branch_conflict"],
+    ] as const) {
+      const retry = new FakeGitHub();
+      retry.files[LEGACY_CONFIG_PATH] = baseConfig;
+      retry.branchExists = true;
+      retry.branchFiles = Object.fromEntries(buildV6SetupFiles().map(file => [file.path, file.content]));
+      retry.branchFiles[CONFIG_PATH] = branchConfig;
+      expect(await new GitHubSetupService(gaEnv, retry).process(delivery())).toMatchObject([{ status }]);
+      expect(retry.requests.some(r => r.path.endsWith("/git/trees"))).toBe(false);
+    }
+  });
+
   it("defaults fresh installs and managed v5 reinstalls to official v6 when V6_WORKFLOW_TAG='v6'", async () => {
     const gaEnv: WorkerEnv = {
       ...env(),
@@ -1561,9 +1604,10 @@ describe("v6 onboarding for post-cutover installation events", () => {
     ]);
     expect(freshTreeEntries[0]?.content).toBe(expectedV6Caller);
     expect(freshTreeEntries[0]?.content).not.toContain("enrollment receipt");
+    expect(freshTreeEntries.find(file => file.path === CONFIG_PATH)?.content).toBe(currentConfigFile("v6"));
 
     // 2. Reinstall on an existing managed v5 repo with customized .reviewsensei.yml replaces only the workflow caller.
-    const customConfig = "version: 1\ngithub:\n  reviews: advisory\n";
+    const customConfig = "schema: 1\ngithub:\n  reviews: advisory\n  operation_entry: disabled\n";
     const v5Caller = buildSetupFiles("v5")[0].content;
     const v5Uninstall = buildSetupFiles("v5")[1].content;
     const upgradeGithub = new FakeGitHub();
@@ -1571,6 +1615,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
       [".github/workflows/review-sensei-review.yml"]: v5Caller,
       [".github/workflows/review-sensei-uninstall.yml"]: v5Uninstall,
       [CONFIG_PATH]: customConfig,
+      [LEGACY_CONFIG_PATH]: "auto_approve: true\nmention_replies: false\n",
     };
     const upgradeService = new GitHubSetupService(gaEnv, upgradeGithub as unknown as GitHubApi);
     const upgradeResults = await upgradeService.process(delivery());
@@ -1582,6 +1627,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
       },
     ]);
     const upgradeTree = upgradeGithub.requests.find((r) => r.method === "POST" && r.path.endsWith("/git/trees"));
+    expect(upgradeGithub.requests.some(r => r.path.includes(LEGACY_CONFIG_PATH))).toBe(false);
     const upgradeEntries = (upgradeTree?.body?.tree as Array<{ path: string; content: string }>) ?? [];
     expect(upgradeEntries).toEqual([
       {

@@ -16,6 +16,8 @@ import {
   buildHistoricalTaggedV4SetupFiles,
   buildTaggedV4SetupFiles,
   buildSetupFiles,
+  buildV6NewInstallSetupFiles,
+  buildV6SetupFiles,
   currentPreRecoveryV5WorkflowTemplate,
   historicalV4UninstallWorkflow,
   importLegacySetupConfiguration,
@@ -422,9 +424,6 @@ describe("setup-v4 public boundary", () => {
         "  egress:\n" +
         "    # Permit non-loopback provider traffic\n" +
         "    allow_data_egress: false\n" +
-        "  large_changes:\n" +
-        "    # Split a large diff into bounded review slices\n" +
-        "    orchestrate: false\n" +
         "  resources:\n" +
         "    # Provider request timeout in seconds\n" +
         "    timeout_seconds: 900\n" +
@@ -445,6 +444,34 @@ describe("setup-v4 public boundary", () => {
       "version: 0.1.1",
     );
     expect(workflow).toBe(currentPreRecoveryV5WorkflowTemplate(tag));
+  });
+
+  it("pins each starter config to the exact changes from the previous full config", () => {
+    const previous = readFileSync(
+      new URL("../../../tests/fixtures/setup-legacy/previous-generated-v5-full-config.yml", import.meta.url),
+      "utf8",
+    );
+    const v5 = previous.replace(
+      "  large_changes:\n    # Split a large diff into bounded review slices\n    orchestrate: false\n",
+      "",
+    );
+    const v6 = v5.replace(
+      "# ReviewSensei caller HTTP attempts per authenticated Actions run.\napi_request_limit: 512\n\n",
+      "",
+    ).replace(
+      "  # enabled uses the shared operation entry. disabled keeps the previous paths.\n" +
+      "  # The measured P1 profile does not fit 60 ordinary dispatches (#267).\n" +
+      "  operation_entry: enabled\n",
+      "",
+    );
+    expect(buildSetupFiles("v5")[2].content).toBe(v5);
+    expect(buildV6SetupFiles("v6")[2].content).toBe(v6);
+    expect(buildV6NewInstallSetupFiles("fixture-receipt", 12, 34)[2].content).toBe(v6);
+    expect(v5).toContain("api_request_limit: 512\n");
+    expect(v5).toContain("  operation_entry: enabled\n");
+    expect(v6).not.toMatch(/api_request_limit|operation_entry|large_changes|orchestrate/);
+    expect(v6).toContain("  # Reply to authorized @reviewsensei (or @sensei) mentions\n  mentions: true\n");
+    expect(v6).toContain("    max_provider_calls: 8\n");
   });
 });
 
@@ -480,6 +507,10 @@ describe("retired setup configuration import", () => {
       expect(imported.carried, testCase.name).toEqual(testCase.carried);
       expect(imported.notes, testCase.name).toEqual(testCase.notes);
       expect(imported.content, testCase.name).toBe(testCase.rendered);
+      expect(importLegacySetupConfiguration(testCase.content, "v6"), testCase.name).toEqual({
+        ...imported,
+        content: testCase.rendered.replace("  operation_entry: enabled\n", ""),
+      });
       expect(setupPullRequestBody(imported.carried), testCase.name).toBe(
         testCase.pull_request_body,
       );
@@ -497,7 +528,7 @@ describe("retired setup configuration import", () => {
   it("shows the default approval policy and the import without the retired file", () => {
     const plain = setupPullRequestBody();
     expect(plain).toContain("github.reviews: auto-approve");
-    expect(plain).toContain("lists every packaged default");
+    expect(plain).toContain("lists the initial review settings");
     expect(plain).not.toContain("carried these settings");
     const imported = setupPullRequestBody(["inference.backend"]);
     expect(imported).toContain(
