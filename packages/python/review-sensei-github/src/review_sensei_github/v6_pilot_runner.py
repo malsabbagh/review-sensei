@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from review_sensei.configuration import default_configuration
@@ -78,6 +79,7 @@ from .v6_recovery_ledger import (
     redact_secrets,
     verify_app_authored_record,
 )
+from .v6_review_reads import RAW_BLOB_MEDIA, ReviewJSONReader, read_git_blob
 from .v6_transport import DualCredentialGitHubClient, DualCredentialTransport
 from .v6_workflow_event import (
     WorkflowOperation,
@@ -295,6 +297,13 @@ class UrllibGitHubTransport:
         self.api_url = api_url.rstrip("/")
         self.opener = opener
         self.timeout_seconds = float(timeout_seconds)
+        self.review_reader = ReviewJSONReader()
+
+    def request_review_input(
+        self, endpoint_id: str, method: str, path: str, **kwargs: Any
+    ) -> tuple[int, Mapping[str, str], Any]:
+        """Called after the credential matrix authorizes a workflow-token read."""
+        return self.request(method, path, review_endpoint=endpoint_id, **kwargs)
 
     def request(
         self,
@@ -304,6 +313,7 @@ class UrllibGitHubTransport:
         headers: Mapping[str, str] | None = None,
         body: dict[str, Any] | None = None,
         timeout_seconds: float | None = None,
+        review_endpoint: str | None = None,
     ) -> tuple[int, Mapping[str, str], Any]:
         if not isinstance(path, str) or not path.startswith("/") or "\n" in path:
             raise ReviewInputError(
@@ -342,6 +352,24 @@ class UrllibGitHubTransport:
                     if getattr(response, "headers", None) is not None
                     else {}
                 )
+                accept_header = req_headers.get("Accept", "").lower()
+                # Compare (JSON or raw diff) is an optional fast path. On
+                # overflow the caller resolves the merge base and walks trees.
+                if (
+                    review_endpoint is not None
+                    and status == 200
+                    and review_endpoint not in ("pr_compare", "pr_diff")
+                ):
+                    length = response.headers.get("Content-Length")
+                    if (
+                        review_endpoint == "git_blob"
+                        and accept_header == RAW_BLOB_MEDIA
+                    ):
+                        sha = urlsplit(path).path.rsplit("/", 1)[-1]
+                        parsed: Any = read_git_blob(response, length, sha)
+                    else:
+                        parsed = self.review_reader.read(response, length)
+                    return status, resp_headers, parsed
                 raw = response.read(_MAX_GITHUB_BODY_BYTES + 1)
                 if len(raw) > _MAX_GITHUB_BODY_BYTES:
                     raise GitHubResponseTooLargeError(
@@ -349,14 +377,13 @@ class UrllibGitHubTransport:
                         diagnostic="v6_response_too_large",
                     )
                 text = bytes(raw).decode("utf-8", errors="strict") if raw else ""
-                accept_header = req_headers.get("Accept", "").lower()
                 content_type = str(
                     resp_headers.get("Content-Type")
                     or resp_headers.get("content-type")
                     or ""
                 ).lower()
                 if "v3.diff" in accept_header and "json" not in content_type:
-                    parsed: Any = text
+                    parsed = text
                 else:
                     parsed = json.loads(text) if text else None
                 return status, resp_headers, parsed

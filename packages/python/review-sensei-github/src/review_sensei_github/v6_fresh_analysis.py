@@ -103,6 +103,7 @@ from .v6_finding_history import (
     reconcile_prior_findings,
 )
 from .v6_recovery_ledger import canonical_json_bytes, canonical_sha256
+from .v6_review_reads import RAW_BLOB_MEDIA, GitBlob, complete_tree_entries
 from .v6_transport import DualCredentialGitHubClient, DualCredentialTransport
 
 _REAL_REVIEW_SERVICE = ReviewService
@@ -777,30 +778,13 @@ def _fetch_complete_tree(
                 "v6_diff_inventory_incomplete",
                 f"failed to fetch git tree {root_sha} (status={resp.status})",
             )
-        if bool(resp.body.get("truncated", False)):
+        if resp.body.get("truncated") is True:
             need_dir_walk = True
         else:
-            raw_tree = resp.body.get("tree")
-            if not isinstance(raw_tree, list):
-                raise V6FreshAnalysisError(
-                    "v6_diff_inventory_incomplete",
-                    f"git tree {root_sha} missing 'tree' list",
-                )
-            for item in raw_tree:
-                if not isinstance(item, Mapping):
-                    continue
-                entry_type = str(item.get("type") or "")
-                if entry_type == "tree":
-                    continue
-                path = item.get("path")
-                sha = item.get("sha")
-                mode = str(item.get("mode") or "100644")
-                if isinstance(path, str) and path and _is_40_hex(sha):
+            for path, sha, mode, kind in complete_tree_entries(resp.body):
+                if kind != "tree":
                     blobs[path] = _TreeEntry(
-                        path=path,
-                        sha=str(sha),
-                        mode=mode,
-                        entry_type=entry_type or "blob",
+                        path=path, sha=sha, mode=mode, entry_type=kind
                     )
             return blobs
     except GitHubResponseTooLargeError:
@@ -843,30 +827,13 @@ def _fetch_complete_tree(
                 "v6_diff_inventory_incomplete",
                 f"failed to fetch git tree {tree_sha} (status={resp.status})",
             )
-        raw_tree = resp.body.get("tree")
-        if not isinstance(raw_tree, list):
-            raise V6FreshAnalysisError(
-                "v6_diff_inventory_incomplete",
-                f"git tree {tree_sha} missing 'tree' list",
-            )
-        for item in raw_tree:
-            if not isinstance(item, Mapping):
-                continue
-            entry_type = str(item.get("type") or "")
-            name = item.get("path")
-            sha = item.get("sha")
-            mode = str(item.get("mode") or "100644")
-            if not isinstance(name, str) or not name or not _is_40_hex(sha):
-                continue
+        for name, sha, mode, kind in complete_tree_entries(resp.body):
             full_path = f"{prefix}/{name}" if prefix else name
-            if entry_type == "tree":
-                queue.append((full_path, str(sha)))
+            if kind == "tree":
+                queue.append((full_path, sha))
             else:
                 blobs[full_path] = _TreeEntry(
-                    path=full_path,
-                    sha=str(sha),
-                    mode=mode,
-                    entry_type=entry_type or "blob",
+                    path=full_path, sha=sha, mode=mode, entry_type=kind
                 )
     return blobs
 
@@ -915,6 +882,7 @@ def _fetch_blob_text_or_binary(
             "git_blob",
             method="GET",
             path=f"/repos/{owner}/{repo}/git/blobs/{sha}",
+            headers={"Accept": RAW_BLOB_MEDIA},
             event=event,
             visibility=visibility,
             granted_scopes=granted_scopes,
@@ -933,6 +901,8 @@ def _fetch_blob_text_or_binary(
             "v6_diff_inventory_incomplete",
             f"failed to fetch git blob {sha} (status={resp.status})",
         )
+    if isinstance(resp.body, GitBlob):
+        return resp.body.text, "binary_blob" if resp.body.text is None else None
     raw_bytes = _decode_blob_bytes(resp.body)
     if b"\x00" in raw_bytes:
         return None, "binary_blob"
@@ -1231,21 +1201,7 @@ def _build_authoritative_inventory_and_diffs(
         cmp_rec = compare_diff_records_by_path.get(path)
         cmp_entry: Mapping[str, Any] | None = compare_files_by_path.get(path)
         if base_err is not None or head_err is not None:
-            # Oversized blob: allow verified Compare patch if available, otherwise account as unsupported.
-            if cmp_rec is not None and not cmp_rec.binary and cmp_rec.hunks:
-                hunk_ids = [_compute_hunk_id(path, h) for h in cmp_rec.hunks]
-                text_diffs.append(cmp_rec.text)
-                inventory.append(
-                    {
-                        "path": path,
-                        "status": expected_status,
-                        "disposition": "text",
-                        "reason": "compare_patch_oversized_blob",
-                        "hunk_ids": hunk_ids,
-                        **({"previous_path": prev_path} if prev_path else {}),
-                    }
-                )
-                continue
+            # A Compare patch cannot prove coverage if either immutable blob is unavailable.
             err_reason = base_err or head_err or "blob_response_too_large"
             inventory.append(
                 {

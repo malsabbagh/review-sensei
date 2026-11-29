@@ -62,6 +62,7 @@ from .v6_recovery_ledger import (
     extract_v6_record_markers,
     verify_app_authored_record,
 )
+from .v6_review_reads import RAW_BLOB_MEDIA, GitBlob, complete_tree_entries
 from .v6_transport import DualCredentialGitHubClient, DualCredentialTransport
 
 _HEX_40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -585,24 +586,14 @@ def _fetch_tree_blobs(
         return None
     if resp.status != 200 or not isinstance(resp.body, Mapping):
         return None
-    if bool(resp.body.get("truncated", False)):
+    try:
+        return {
+            path: (sha, mode, kind)
+            for path, sha, mode, kind in complete_tree_entries(resp.body)
+            if kind != "tree"
+        }
+    except ReviewInputError:
         return None
-    raw_tree = resp.body.get("tree")
-    if not isinstance(raw_tree, list):
-        return None
-    blobs: dict[str, tuple[str, str, str]] = {}
-    for item in raw_tree:
-        if not isinstance(item, Mapping):
-            continue
-        entry_type = str(item.get("type") or "")
-        if entry_type == "tree":
-            continue
-        path = item.get("path")
-        sha = item.get("sha")
-        mode = str(item.get("mode") or "100644")
-        if isinstance(path, str) and path and _is_40_hex(sha):
-            blobs[path] = (str(sha), mode, entry_type or "blob")
-    return blobs
 
 
 def _fetch_blob_text(
@@ -623,6 +614,7 @@ def _fetch_blob_text(
             "git_blob",
             method="GET",
             path=f"/repos/{owner}/{repo}/git/blobs/{blob_sha}",
+            headers={"Accept": RAW_BLOB_MEDIA},
             event=event,
             visibility=visibility,
             granted_scopes=granted_scopes,
@@ -631,6 +623,8 @@ def _fetch_blob_text(
         )
     except (ReviewSenseiError, ValueError, TypeError):
         return None
+    if resp.status == 200 and isinstance(resp.body, GitBlob):
+        return resp.body.text
     if resp.status != 200 or not isinstance(resp.body, Mapping):
         return None
     content = resp.body.get("content")

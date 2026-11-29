@@ -504,8 +504,13 @@ def _default_graphql_page_extractor(
             "GraphQL pagination connection missing 'pageInfo'",
             diagnostic="v6_invalid_pagination_body",
         )
-    has_next = bool(page_info.get("hasNextPage", False))
+    has_next = page_info.get("hasNextPage")
     end_cursor = page_info.get("endCursor")
+    if type(has_next) is not bool or (has_next and not end_cursor):
+        raise ReviewInputError(
+            "GraphQL pageInfo must prove completion or identify the next page",
+            diagnostic="v6_invalid_pagination_body",
+        )
     if end_cursor is not None and not isinstance(end_cursor, str):
         raise ReviewInputError(
             "GraphQL pageInfo.endCursor must be str or None",
@@ -674,6 +679,11 @@ class StabilityVerifiedPaginator:
                 )
                 continue
 
+            if response.status != 200:
+                raise ReviewInputError(
+                    f"GitHub returned status {response.status} for a REST page",
+                    diagnostic="v6_invalid_pagination_body",
+                )
             pages_fetched += 1
             page_records = extractor(response.body)
             new_count = 0
@@ -844,6 +854,11 @@ class StabilityVerifiedPaginator:
                 is_graphql=True,
                 now_epoch=now_epoch,
             )
+            if response.status != 200:
+                raise ReviewInputError(
+                    f"GitHub returned status {response.status} for a GraphQL page",
+                    diagnostic="v6_invalid_pagination_body",
+                )
             pages_fetched += 1
             page_records, end_cursor, has_next = extractor(response)
             new_count = 0

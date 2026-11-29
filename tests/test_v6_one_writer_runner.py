@@ -3710,6 +3710,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                     200,
                     {},
                     {
+                        "truncated": False,
                         "tree": [
                             {
                                 "path": "src",
@@ -3723,7 +3724,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                                 "sha": blob_ren,
                                 "mode": "100644",
                             },
-                        ]
+                        ],
                     },
                 )
             if path == f"/repos/{OWNER}/{REPO}/git/trees/{dir_sha_base}":
@@ -3731,6 +3732,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                     200,
                     {},
                     {
+                        "truncated": False,
                         "tree": [
                             {
                                 "path": "big.py",
@@ -3738,7 +3740,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                                 "sha": blob_a_base,
                                 "mode": "100644",
                             },
-                        ]
+                        ],
                     },
                 )
             if path == f"/repos/{OWNER}/{REPO}/git/trees/{HEAD_A}":
@@ -3746,6 +3748,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                     200,
                     {},
                     {
+                        "truncated": False,
                         "tree": [
                             {
                                 "path": "src",
@@ -3765,7 +3768,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                                 "sha": blob_bin_head,
                                 "mode": "100644",
                             },
-                        ]
+                        ],
                     },
                 )
             if path == f"/repos/{OWNER}/{REPO}/git/trees/{dir_sha_head}":
@@ -3773,6 +3776,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                     200,
                     {},
                     {
+                        "truncated": False,
                         "tree": [
                             {
                                 "path": "big.py",
@@ -3780,7 +3784,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                                 "sha": blob_a_head,
                                 "mode": "100644",
                             },
-                        ]
+                        ],
                     },
                 )
             if path.startswith(f"/repos/{OWNER}/{REPO}/git/blobs/"):
