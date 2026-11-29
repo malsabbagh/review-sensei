@@ -36,6 +36,7 @@ from review_sensei_github.v6_recovery_ledger import (
 from review_sensei_github.v6_transport import DualCredentialGitHubClient
 
 from review_sensei.context import finding_lifecycle_for_comment
+from review_sensei.errors import ReviewInputError
 from review_sensei.models import ReviewComment
 from review_sensei.presentation import assign_finding_identifiers
 
@@ -169,12 +170,67 @@ class V6MaintainerLedgerRecordTests(unittest.TestCase):
                 operation_id="op-s",
                 pr_head_sha=HEAD_A,
                 paused=False,
-                dispositions=({"reason": "ghs_secret_token_value"},),
+                dispositions=(
+                    {
+                        "fingerprint": "c" * 64,
+                        "action": "accept-risk",
+                        "reason": "ghs_secret_token_value",
+                        "actor": "alice",
+                        "head_sha": HEAD_A,
+                        "recorded_at": "2026-11-29T00:00:00Z",
+                    },
+                ),
                 actor="alice",
                 updated_at="2026-11-29T00:00:00Z",
             )
 
-        # reconcile_immutable_records cleanly skips MaintainerStateRecord without breaking intents/receipts.
+        # Rejects unknown inner disposition keys and invalid head/fingerprint tokens.
+        with self.assertRaises(ReviewInputError):
+            MaintainerStateRecord(
+                record_id="ms-bad-key",
+                operation_id="op-bad",
+                pr_head_sha=HEAD_A,
+                paused=False,
+                dispositions=(
+                    {
+                        "fingerprint": "c" * 64,
+                        "action": "accept-risk",
+                        "reason": "ok",
+                        "actor": "alice",
+                        "head_sha": HEAD_A,
+                        "recorded_at": "2026-11-29T00:00:00Z",
+                        "unexpected": "nope",
+                    },
+                ),
+                actor="alice",
+                updated_at="2026-11-29T00:00:00Z",
+            )
+        with self.assertRaises(ReviewInputError):
+            MaintainerStateRecord(
+                record_id="ms-bad-cov",
+                operation_id="op-bad-cov",
+                pr_head_sha=HEAD_A,
+                accepted_coverage_heads=("not-a-sha",),
+                actor="alice",
+                updated_at="2026-11-29T00:00:00Z",
+            )
+
+        # Deduplicates accepted_coverage_heads / accepted_media_heads / reassessed_human_fingerprints.
+        dedup_rec = MaintainerStateRecord(
+            record_id="ms-dedup",
+            operation_id="op-dedup",
+            pr_head_sha=HEAD_A,
+            accepted_coverage_heads=(HEAD_A, HEAD_A),
+            accepted_media_heads=(f"{HEAD_A}:{INV_SHA_1}", f"{HEAD_A}:{INV_SHA_1}"),
+            reassessed_human_fingerprints=("d" * 64, "d" * 64),
+            actor="alice",
+            updated_at="2026-11-29T00:00:00Z",
+        )
+        self.assertEqual(dedup_rec.accepted_coverage_heads, (HEAD_A,))
+        self.assertEqual(dedup_rec.accepted_media_heads, (f"{HEAD_A}:{INV_SHA_1}",))
+        self.assertEqual(dedup_rec.reassessed_human_fingerprints, ("d" * 64,))
+
+        # reconcile_immutable_records cleanly skips MaintainerStateRecord and counts ignored_records.
         intent = WriteIntentRecord(
             record_id="intent:1",
             operation_id="op-1",
@@ -196,6 +252,7 @@ class V6MaintainerLedgerRecordTests(unittest.TestCase):
         self.assertEqual(summary.completed_operations, ("op-1",))
         self.assertEqual(summary.unreconciled_intents, ())
         self.assertEqual(summary.conflicting_records, ())
+        self.assertEqual(summary.ignored_records, 2)
 
     def test_load_v6_maintainer_state_ignores_spoofed_comments_and_folds_heads(
         self,
@@ -348,6 +405,90 @@ class V6MaintainerLedgerRecordTests(unittest.TestCase):
         self.assertEqual(len(wf_tr.calls), 2)
         self.assertEqual(app_tr.calls, [])
 
+        # Pagination loop and truncation emit distinct diagnostics.
+        loop_tr = _RecordingTransport(
+            lambda call: (
+                200,
+                {
+                    "Link": f'<https://api.github.com/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}/comments?per_page=100>; rel="next"'
+                },
+                [],
+            )
+        )
+        loop_client = DualCredentialGitHubClient(
+            workflow_token_transport=loop_tr,
+            broker_app_transport=app_tr,
+        )
+        with self.assertRaises(ReviewInputError) as loop_ctx:
+            load_v6_maintainer_state(
+                dual_client=loop_client,
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+            )
+        self.assertEqual(
+            loop_ctx.exception.diagnostic, "v6_maintainer_state_pagination_loop"
+        )
+
+        page_counter = {"n": 0}
+
+        def _always_next(_call: dict[str, Any]) -> tuple[int, Mapping[str, str], Any]:
+            page_counter["n"] += 1
+            return (
+                200,
+                {
+                    "Link": f'<https://api.github.com/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}/comments?page={page_counter["n"] + 1}>; rel="next"'
+                },
+                [],
+            )
+
+        trunc_client = DualCredentialGitHubClient(
+            workflow_token_transport=_RecordingTransport(_always_next),
+            broker_app_transport=app_tr,
+        )
+        with self.assertRaises(ReviewInputError) as trunc_ctx:
+            load_v6_maintainer_state(
+                dual_client=trunc_client,
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+            )
+        self.assertEqual(
+            trunc_ctx.exception.diagnostic, "v6_maintainer_state_pagination_truncated"
+        )
+
+    def test_load_v6_maintainer_state_skips_corrupt_historical_app_marker(self) -> None:
+        valid_rec = MaintainerStateRecord(
+            record_id="ms-valid",
+            operation_id="op-valid",
+            pr_head_sha=HEAD_A,
+            paused=True,
+            actor="alice",
+            updated_at="2026-11-29T00:05:00Z",
+        )
+        corrupt_marker = (
+            "<!-- reviewsensei:v6:record sha256="
+            + ("0" * 64)
+            + ' payload={"schema":"reviewsensei:v6:maintainer-state:v1","record_id":"bad"} -->'
+        )
+        comments = [
+            _app_comment(
+                corrupt_marker + "\n" + format_maintainer_state_comment(valid_rec),
+                comment_id=1,
+            ),
+            _app_comment(corrupt_marker, comment_id=2),
+        ]
+        state = load_v6_maintainer_state(
+            comments,
+            head_sha=HEAD_A,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertTrue(state.paused)
+
 
 class V6MaintainerCommandExecutionTests(unittest.TestCase):
     def test_status_reads_ledger_records_and_reports_remaining_batches(self) -> None:
@@ -440,6 +581,8 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         res = execute_v6_maintainer_command(
             body="@reviewsensei review status",
             actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
             head_sha=HEAD_A,
             comments=comments,
             expected_app_id=APP_ID,
@@ -464,6 +607,8 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         pause_res = execute_v6_maintainer_command(
             body="@reviewsensei review pause",
             actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
             head_sha=HEAD_A,
             comments=[],
             now_epoch=1_764_200_000.0,
@@ -477,10 +622,31 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
 
         comments = [_app_comment(pause_res.state_comment_body or "", comment_id=10)]
 
+        # Verify while paused MUST NOT trigger a review.
+        verify_while_paused = execute_v6_maintainer_command(
+            body="@reviewsensei verify",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=comments,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual(verify_while_paused.action, "verify")
+        self.assertFalse(verify_while_paused.applied)
+        self.assertTrue(verify_while_paused.paused)
+        self.assertFalse(verify_while_paused.should_trigger_review)
+        self.assertEqual(verify_while_paused.diagnostic, "v6_paused_by_maintainer")
+        self.assertIn("continue", verify_while_paused.reply_body)
+
         # Continue on head WITHOUT complete review -> paused=False, should_trigger_review=True.
         cont_incomplete = execute_v6_maintainer_command(
             body="@sensei review continue",
             actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
             head_sha=HEAD_A,
             comments=comments,
             expected_app_id=APP_ID,
@@ -503,6 +669,8 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         cont_complete = execute_v6_maintainer_command(
             body="@reviewsensei review continue",
             actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
             head_sha=HEAD_A,
             comments=comments_with_review,
             expected_app_id=APP_ID,
@@ -515,21 +683,71 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         self.assertFalse(cont_complete.paused)
         self.assertFalse(cont_complete.should_trigger_review)
 
-        # Verify triggers targeted verification review on current head.
+        # Verify when unpaused triggers targeted verification review on current head.
+        comments_unpaused = [
+            _app_comment(cont_complete.state_comment_body or "", comment_id=12),
+            _app_comment(format_v6_record_marker(complete_rec), comment_id=13),
+        ]
         verify_res = execute_v6_maintainer_command(
             body="@reviewsensei verify",
             actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
             head_sha=HEAD_A,
-            comments=comments_with_review,
+            comments=comments_unpaused,
             expected_app_id=APP_ID,
             expected_bot_login=BOT_LOGIN,
             expected_bot_user_id=BOT_USER_ID,
         )
         self.assertEqual(verify_res.action, "verify")
         self.assertTrue(verify_res.applied)
+        self.assertFalse(verify_res.paused)
         self.assertTrue(verify_res.should_trigger_review)
         self.assertTrue(verify_res.should_refresh_check)
         self.assertTrue(verify_res.should_recheck_approval)
+
+        # Stale plan / old same-head complete envelope must NOT mark an incomplete re-plan complete.
+        replanned = BatchPlanRecord(
+            record_id="plan:op-2",
+            operation_id="op-2",
+            base_sha=BASE_SHA,
+            merge_base_sha=BASE_SHA,
+            pr_head_sha=HEAD_A,
+            inventory_sha256=INV_SHA_1,
+            policy_digest="a" * 64,
+            configuration_digest="c" * 64,
+            max_provider_calls=4,
+            batches=(
+                {"batch_id": "batch-1", "primary_hunk_ids": ["h1"], "paths": ["a.py"]},
+            ),
+        )
+        stale_plan_out = BatchOutputRecord(
+            record_id="out:old",
+            operation_id="op-1",
+            batch_id="batch-1",
+            plan_sha256="f" * 64,
+            hunk_ids_reviewed=("h1",),
+            findings=(),
+            summary="Old plan output",
+            provider="openai-compatible",
+        )
+        replanned_comments = [
+            *comments_unpaused,
+            _app_comment(format_v6_record_marker(stale_plan_out), comment_id=14),
+            _app_comment(format_v6_record_marker(replanned), comment_id=15),
+        ]
+        cont_replanned = execute_v6_maintainer_command(
+            body="@reviewsensei review continue",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=replanned_comments,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertTrue(cont_replanned.should_trigger_review)
 
     def test_override_and_risk_disposition_commands_exact_head_validation(self) -> None:
         fp1 = _finding_fp("src/a.py", 10, "Issue one", blocking=True)
@@ -566,6 +784,8 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         res_override = execute_v6_maintainer_command(
             body=f"@reviewsensei override {rs1} {rs2} acceptable risk",
             actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
             head_sha=HEAD_A,
             comments=comments,
             expected_app_id=APP_ID,
@@ -580,6 +800,27 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         self.assertEqual(res_override.resolved_fingerprints, (fp1, fp2))
         self.assertIsNotNone(res_override.state_record)
 
+        # Repeating identical disposition on same head dedupes without emitting a duplicate record.
+        comments_after_override = [
+            *comments,
+            _app_comment(res_override.state_comment_body or "", comment_id=2),
+        ]
+        res_dup = execute_v6_maintainer_command(
+            body=f"@reviewsensei override {rs1} acceptable risk",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=comments_after_override,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertTrue(res_dup.applied)
+        self.assertIsNone(res_dup.state_record)
+        self.assertTrue(res_dup.should_refresh_check)
+        self.assertTrue(res_dup.should_recheck_approval)
+
         # 2. `dismiss <fp> --reason ...`, `defer <fp> --reason ...`, `accept-risk <fp> --reason ...`
         for cmd_text, expected_action in (
             (f"@sensei dismiss {fp1} --reason false positive", "dismiss"),
@@ -591,6 +832,8 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
                 res = execute_v6_maintainer_command(
                     body=cmd_text,
                     actor="alice",
+                    actor_association="OWNER",
+                    actor_user_type="User",
                     head_sha=HEAD_A,
                     comments=comments,
                     expected_app_id=APP_ID,
@@ -606,6 +849,8 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         res_missing = execute_v6_maintainer_command(
             body="@reviewsensei override RS-FFFFFF acceptable risk",
             actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
             head_sha=HEAD_A,
             comments=comments,
             expected_app_id=APP_ID,
@@ -621,6 +866,8 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         res_stale_head = execute_v6_maintainer_command(
             body=f"@reviewsensei override {rs1} acceptable risk",
             actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
             head_sha=HEAD_B,
             comments=comments,
             expected_app_id=APP_ID,
@@ -641,6 +888,8 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         res_spoof = execute_v6_maintainer_command(
             body=f"@reviewsensei dismiss {fp1} --reason spoof",
             actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
             head_sha=HEAD_A,
             comments=spoof_comments,
             expected_app_id=APP_ID,
@@ -649,6 +898,31 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         )
         self.assertFalse(res_spoof.applied)
         self.assertEqual(res_spoof.diagnostic, "v6_disposition_target_not_found")
+
+        # 6. Minimum prefix length (>= 8) & non-empty reference validation in _resolve_disposition_targets.
+        from review_sensei_github.v6_maintainer_commands import (
+            _collect_ledger_snapshot,
+            _extract_verified_records,
+            _resolve_disposition_targets,
+        )
+
+        snap = _collect_ledger_snapshot(
+            _extract_verified_records(
+                comments,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                expected_bot_user_id=BOT_USER_ID,
+            ),
+            head_sha=HEAD_A,
+        )
+        _, short_diag, _ = _resolve_disposition_targets(
+            references=(), fingerprints=(fp1[:7],), snapshot=snap
+        )
+        self.assertEqual(short_diag, "v6_disposition_target_invalid")
+        _, empty_ref_diag, _ = _resolve_disposition_targets(
+            references=("   ",), fingerprints=(), snapshot=snap
+        )
+        self.assertEqual(empty_ref_diag, "v6_disposition_target_invalid")
 
     def test_coverage_and_media_acceptance_and_auth_checks(self) -> None:
         plan = BatchPlanRecord(
@@ -668,6 +942,8 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         cov_res = execute_v6_maintainer_command(
             body="@reviewsensei accept-coverage-uncertainty --reason generated files only",
             actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
             head_sha=HEAD_A,
             comments=comments,
             expected_app_id=APP_ID,
@@ -692,9 +968,29 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         )
         self.assertFalse(cov_res.updated_state.is_coverage_accepted(HEAD_B))
 
+        # Bare head_sha token matches when inventory_sha256=None, but MUST fail when inventory_sha256 is supplied.
+        cov_bare_res = execute_v6_maintainer_command(
+            body="@reviewsensei accept-coverage-uncertainty --reason bare",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=[],
+            now_epoch=1_764_200_210.0,
+        )
+        assert cov_bare_res.updated_state is not None
+        self.assertTrue(cov_bare_res.updated_state.is_coverage_accepted(HEAD_A))
+        self.assertFalse(
+            cov_bare_res.updated_state.is_coverage_accepted(
+                HEAD_A, inventory_sha256=INV_SHA_1
+            )
+        )
+
         media_res = execute_v6_maintainer_command(
             body="@reviewsensei I reviewed the media files and I approve",
             actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
             head_sha=HEAD_A,
             comments=comments,
             expected_app_id=APP_ID,
@@ -712,7 +1008,32 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
                 HEAD_A, inventory_sha256=INV_SHA_1
             )
         )
+        self.assertFalse(
+            media_res.updated_state.is_media_accepted(HEAD_A, inventory_sha256="9" * 64)
+        )
         self.assertFalse(media_res.updated_state.is_media_accepted(HEAD_B))
+
+        # Omitting actor_association & actor_user_type fails closed (unauthorized).
+        omitted_auth = execute_v6_maintainer_command(
+            body="@reviewsensei review pause",
+            actor="alice",
+            head_sha=HEAD_A,
+            comments=[],
+        )
+        self.assertEqual(omitted_auth.action, "unauthorized")
+        self.assertFalse(omitted_auth.applied)
+        self.assertEqual(omitted_auth.diagnostic, "v6_unauthorized_maintainer_command")
+
+        # Omitting actor_association while passing actor_user_type="User" also fails closed.
+        missing_assoc = execute_v6_maintainer_command(
+            body="@reviewsensei review pause",
+            actor="alice",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=[],
+        )
+        self.assertEqual(missing_assoc.action, "unauthorized")
+        self.assertFalse(missing_assoc.applied)
 
         # Unauthorized actor and non-command comments fail cleanly.
         unauth = execute_v6_maintainer_command(
@@ -729,6 +1050,8 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         non_cmd = execute_v6_maintainer_command(
             body="@reviewsensei can you explain line 10?",
             actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
             head_sha=HEAD_A,
             comments=[],
         )

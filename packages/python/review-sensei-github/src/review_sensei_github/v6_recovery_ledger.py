@@ -96,6 +96,36 @@ _MARKER_RE = re.compile(
 )
 _SHA1_40_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA256_64_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX_16_64_RE = re.compile(r"^[0-9a-f]{16,64}$")
+_HEAD_INVENTORY_TOKEN_RE = re.compile(r"^[0-9a-f]{40}(?::[0-9a-f]{64})?$")
+_VALID_MAINTAINER_DISPOSITION_ACTIONS: frozenset[str] = frozenset(
+    {
+        "dismiss",
+        "defer",
+        "accept-risk",
+        "accept-coverage-uncertainty",
+        "approve-media",
+    }
+)
+_MAINTAINER_DISPOSITION_REQUIRED_KEYS: frozenset[str] = frozenset(
+    {"fingerprint", "action", "reason", "actor", "head_sha", "recorded_at"}
+)
+_MAINTAINER_DISPOSITION_OPTIONAL_KEYS: frozenset[str] = frozenset(
+    {
+        "finding_reference",
+        "inventory_sha256",
+        "policy_digest",
+        "target_kind",
+        "actor_role",
+        "provenance",
+    }
+)
+_MAINTAINER_DISPOSITION_ALL_KEYS: frozenset[str] = (
+    _MAINTAINER_DISPOSITION_REQUIRED_KEYS | _MAINTAINER_DISPOSITION_OPTIONAL_KEYS
+)
+_VALID_MAINTAINER_TARGET_KINDS: frozenset[str] = frozenset(
+    {"finding", "coverage_uncertainty", "media"}
+)
 _SLOT_KEY_RE = re.compile(
     r"^v6-pr:[a-z0-9.-]+:[1-9][0-9]*:[1-9][0-9]*:[1-9][0-9]*:[1-9][0-9]*$"
 )
@@ -1173,6 +1203,72 @@ class DurableHoldRecord:
             )
 
 
+def _validate_maintainer_disposition_mapping(
+    raw: Mapping[str, Any], *, index: int
+) -> Mapping[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise ReviewInputError(
+            f"dispositions[{index}] must be a mapping",
+            diagnostic="v6_invalid_ledger_field",
+        )
+    keys = {str(k) for k in raw.keys()}
+    if any(type(k) is not str for k in raw.keys()):
+        raise ReviewInputError(
+            f"dispositions[{index}] keys must be strings",
+            diagnostic="v6_invalid_ledger_field",
+        )
+    missing = _MAINTAINER_DISPOSITION_REQUIRED_KEYS - keys
+    extra = keys - _MAINTAINER_DISPOSITION_ALL_KEYS
+    if missing or extra:
+        raise ReviewInputError(
+            f"dispositions[{index}] has unexpected or missing keys",
+            diagnostic="v6_invalid_ledger_field",
+        )
+
+    fp = _require_non_empty_str(
+        raw["fingerprint"], name=f"dispositions[{index}].fingerprint"
+    )
+    if _HEX_16_64_RE.fullmatch(fp) is None:
+        raise ReviewInputError(
+            f"dispositions[{index}].fingerprint must be 16-64 lowercase hex chars",
+            diagnostic="v6_invalid_ledger_field",
+        )
+    action = _require_non_empty_str(raw["action"], name=f"dispositions[{index}].action")
+    if action not in _VALID_MAINTAINER_DISPOSITION_ACTIONS:
+        raise ReviewInputError(
+            f"dispositions[{index}].action is unsupported: {action!r}",
+            diagnostic="v6_invalid_ledger_field",
+        )
+    _require_non_empty_str(raw["reason"], name=f"dispositions[{index}].reason")
+    _require_non_empty_str(raw["actor"], name=f"dispositions[{index}].actor")
+    _require_sha1_40(raw["head_sha"], name=f"dispositions[{index}].head_sha")
+    _require_iso8601_utc(raw["recorded_at"], name=f"dispositions[{index}].recorded_at")
+
+    for opt_str_key in ("finding_reference", "actor_role", "provenance"):
+        if opt_str_key in raw and raw[opt_str_key] is not None:
+            _require_non_empty_str(
+                raw[opt_str_key], name=f"dispositions[{index}].{opt_str_key}"
+            )
+    for opt_sha256_key in ("inventory_sha256", "policy_digest"):
+        if opt_sha256_key in raw and raw[opt_sha256_key] is not None:
+            _require_sha256_64(
+                raw[opt_sha256_key], name=f"dispositions[{index}].{opt_sha256_key}"
+            )
+    if "target_kind" in raw and raw["target_kind"] is not None:
+        tk = _require_non_empty_str(
+            raw["target_kind"], name=f"dispositions[{index}].target_kind"
+        )
+        if tk not in _VALID_MAINTAINER_TARGET_KINDS:
+            raise ReviewInputError(
+                f"dispositions[{index}].target_kind is unsupported: {tk!r}",
+                diagnostic="v6_invalid_ledger_field",
+            )
+
+    normalized = _to_json_compatible(dict(raw))
+    assert_no_secrets_in_mapping(normalized, path=f"dispositions[{index}]")
+    return MappingProxyType(normalized)
+
+
 @dataclass(frozen=True)
 class MaintainerStateRecord:
     """Immutable App-authored PR-resident maintainer command state record."""
@@ -1210,22 +1306,28 @@ class MaintainerStateRecord:
                 "dispositions must be a sequence of mapping objects",
                 diagnostic="v6_invalid_ledger_field",
             )
-        frozen_dispositions: list[Mapping[str, Any]] = []
-        for idx, item in enumerate(self.dispositions):
-            if not isinstance(item, Mapping):
-                raise ReviewInputError(
-                    f"dispositions[{idx}] must be a mapping",
-                    diagnostic="v6_invalid_ledger_field",
-                )
-            normalized = _to_json_compatible(dict(item))
-            assert_no_secrets_in_mapping(normalized, path=f"dispositions[{idx}]")
-            frozen_dispositions.append(MappingProxyType(normalized))
-        object.__setattr__(self, "dispositions", tuple(frozen_dispositions))
+        frozen_dispositions = tuple(
+            _validate_maintainer_disposition_mapping(item, index=idx)
+            for idx, item in enumerate(self.dispositions)
+        )
+        object.__setattr__(self, "dispositions", frozen_dispositions)
 
-        for field_name, item_label in (
-            ("accepted_coverage_heads", "accepted_coverage_head"),
-            ("accepted_media_heads", "accepted_media_head"),
-            ("reassessed_human_fingerprints", "reassessed_human_fingerprint"),
+        for field_name, item_label, pattern in (
+            (
+                "accepted_coverage_heads",
+                "accepted_coverage_head",
+                _HEAD_INVENTORY_TOKEN_RE,
+            ),
+            (
+                "accepted_media_heads",
+                "accepted_media_head",
+                _HEAD_INVENTORY_TOKEN_RE,
+            ),
+            (
+                "reassessed_human_fingerprints",
+                "reassessed_human_fingerprint",
+                _HEX_16_64_RE,
+            ),
         ):
             raw_seq = getattr(self, field_name)
             if not isinstance(raw_seq, Sequence) or isinstance(
@@ -1235,10 +1337,19 @@ class MaintainerStateRecord:
                     f"{field_name} must be a sequence of strings",
                     diagnostic="v6_invalid_ledger_field",
                 )
-            validated = tuple(
-                _require_non_empty_str(item, name=item_label) for item in raw_seq
-            )
-            object.__setattr__(self, field_name, validated)
+            deduped: list[str] = []
+            seen: set[str] = set()
+            for item in raw_seq:
+                token = _require_non_empty_str(item, name=item_label)
+                if pattern.fullmatch(token) is None:
+                    raise ReviewInputError(
+                        f"{item_label} has invalid format: {token!r}",
+                        diagnostic="v6_invalid_ledger_field",
+                    )
+                if token not in seen:
+                    seen.add(token)
+                    deduped.append(token)
+            object.__setattr__(self, field_name, tuple(deduped))
 
         _require_non_empty_str(self.actor, name="actor")
         assert_no_secrets_in_text(self.actor, context="actor")
@@ -2214,7 +2325,7 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                         diagnostic="v6_malformed_marker",
                     )
             return MaintainerStateRecord(
-                schema=schema,
+                schema=MAINTAINER_STATE_SCHEMA,
                 record_id=_require_mapping_str(payload, "record_id"),
                 operation_id=_require_mapping_str(payload, "operation_id"),
                 pr_head_sha=_require_mapping_str(payload, "pr_head_sha"),
@@ -2483,6 +2594,7 @@ class ImmutableReconciliationSummary:
     conflicting_records: tuple[WriteIntentRecord | CompletionReceiptRecord, ...]
     unique_intents: tuple[WriteIntentRecord, ...]
     unique_receipts: tuple[CompletionReceiptRecord, ...]
+    ignored_records: int = 0
 
 
 def reconcile_immutable_records(
@@ -2495,16 +2607,18 @@ def reconcile_immutable_records(
     payload_sha256)`` and surfaces any conflicting reuse of a ``record_id`` or
     conflicting payload/effect for an ``operation_id`` in ``conflicting_records``.
     ``MaintainerStateRecord`` entries are skipped cleanly as non-intent/receipt
-    state records.
+    state records and counted in ``ignored_records``.
     """
 
     intent_by_triple: dict[tuple[str, str, str], WriteIntentRecord] = {}
     intents_by_record_id: dict[str, WriteIntentRecord] = {}
     intents_by_op: dict[str, list[WriteIntentRecord]] = {}
     conflicts: list[WriteIntentRecord | CompletionReceiptRecord] = []
+    ignored_count = 0
 
     for intent in intents:
         if isinstance(intent, MaintainerStateRecord):
+            ignored_count += 1
             continue
         if not isinstance(intent, WriteIntentRecord):
             raise TypeError("intents must contain WriteIntentRecord instances")
@@ -2533,6 +2647,7 @@ def reconcile_immutable_records(
 
     for receipt in receipts:
         if isinstance(receipt, MaintainerStateRecord):
+            ignored_count += 1
             continue
         if not isinstance(receipt, CompletionReceiptRecord):
             raise TypeError("receipts must contain CompletionReceiptRecord instances")
@@ -2622,6 +2737,7 @@ def reconcile_immutable_records(
         conflicting_records=tuple(dedup_conflicts),
         unique_intents=sorted_intents,
         unique_receipts=sorted_receipts,
+        ignored_records=ignored_count,
     )
 
 

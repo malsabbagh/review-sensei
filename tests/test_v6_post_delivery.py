@@ -1520,6 +1520,85 @@ class V6PostDeliveryTests(unittest.TestCase):
         self.assertEqual(out_media_fail.check_conclusion, "action_required")
         self.assertIsNone(out_media_fail.approval_review_id)
 
+        # 3. accepted_media with missing coverage manifest (coverage=None) stays fail-closed.
+        gh_media_nocov = _FakeGitHub()
+        c_media_nocov, _, _ = gh_media_nocov.client()
+        out_media_nocov = run_v6_post_delivery(
+            dual_client=c_media_nocov,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-media-nocov",
+                pr_head_sha=HEAD_A,
+                receipt=_receipt("op-media-nocov"),
+                github_effect_id=7304,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                published_payloads=(partial_env,),
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            maintainer_state=media_state,
+        )
+        self.assertEqual(out_media_nocov.check_conclusion, "action_required")
+        self.assertIsNone(out_media_nocov.approval_review_id)
+
+    def test_apply_maintainer_clearances_does_not_misalign_raw_fingerprints(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_post_delivery import _apply_maintainer_clearances
+
+        c1 = ReviewComment(
+            path="src/a.py",
+            line=10,
+            body="First bug",
+            blocking=True,
+            effective_blocking=True,
+            side="RIGHT",
+        )
+        c2 = ReviewComment(
+            path="src/b.py",
+            line=20,
+            body="Second bug",
+            blocking=True,
+            effective_blocking=True,
+            side="RIGHT",
+        )
+        res = ReviewResult(
+            summary="Review summary",
+            comments=(c1, c2),
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="complete",
+        )
+        # Reordered / misaligned raw_comments with c2's raw fingerprint at index 0 must NOT clear c1!
+        raw_comments = [
+            {
+                "path": "src/b.py",
+                "line": 20,
+                "body": "Second bug",
+                "fingerprint": "b" * 64,
+            }
+        ]
+        filtered = _apply_maintainer_clearances(
+            res,
+            raw_comments,
+            disposed_fps=frozenset({"b" * 64}),
+            cleared_human_fps=frozenset(),
+        )
+        self.assertTrue(filtered.comments[0].blocks_approval)
+        self.assertFalse(filtered.comments[1].blocks_approval)
+
 
 if __name__ == "__main__":
     unittest.main()

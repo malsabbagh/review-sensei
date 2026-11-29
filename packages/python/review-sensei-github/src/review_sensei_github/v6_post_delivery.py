@@ -295,6 +295,18 @@ def _comment_candidate_fingerprints(
     return fps
 
 
+def _raw_comment_identity(
+    raw_c: Mapping[str, Any],
+) -> tuple[str, int | None, str] | None:
+    path = raw_c.get("path")
+    body = raw_c.get("body")
+    if not isinstance(path, str) or not isinstance(body, str):
+        return None
+    raw_line = raw_c.get("line")
+    line = raw_line if type(raw_line) is int else None
+    return (path, line, body)
+
+
 def _apply_maintainer_clearances(
     result: ReviewResult,
     raw_comments: Sequence[Mapping[str, Any]],
@@ -307,9 +319,24 @@ def _apply_maintainer_clearances(
     if not disposed_fps and not cleared_human_fps:
         return result
 
+    aligned = len(raw_comments) == len(result.comments)
+    raw_by_identity: dict[tuple[str, int | None, str], list[Mapping[str, Any]]] = {}
+    for entry in raw_comments:
+        if isinstance(entry, Mapping):
+            key = _raw_comment_identity(entry)
+            if key is not None:
+                raw_by_identity.setdefault(key, []).append(entry)
+
     updated_comments: list[ReviewComment] = []
     for index, comment in enumerate(result.comments):
-        raw_c = raw_comments[index] if index < len(raw_comments) else None
+        comment_key = (comment.path, comment.line, comment.body)
+        raw_c: Mapping[str, Any] | None = None
+        if aligned and _raw_comment_identity(raw_comments[index]) == comment_key:
+            raw_c = raw_comments[index]
+        else:
+            matches = raw_by_identity.get(comment_key, [])
+            if len(matches) == 1:
+                raw_c = matches[0]
         candidates = _comment_candidate_fingerprints(comment, raw_c)
         if candidates & disposed_fps:
             updated_comments.append(
@@ -361,21 +388,18 @@ def _effective_coverage_flags(
         head_sha, inventory_sha256=inventory_sha256
     )
     mixed_satisfied = False
-    if media_accepted:
-        if result.coverage is None:
-            mixed_satisfied = True
-        else:
-            uncovered_files_ok = all(
-                is_human_confirmable_file(entry)
-                for entry in result.coverage.files
-                if entry.outcome != "reviewed"
-            )
-            uncovered_hunks_ok = all(
-                is_human_confirmable_hunk(entry)
-                for entry in result.coverage.hunks
-                if entry.outcome != "reviewed"
-            )
-            mixed_satisfied = uncovered_files_ok and uncovered_hunks_ok
+    if media_accepted and result.coverage is not None:
+        uncovered_files_ok = all(
+            is_human_confirmable_file(entry)
+            for entry in result.coverage.files
+            if entry.outcome != "reviewed"
+        )
+        uncovered_hunks_ok = all(
+            is_human_confirmable_hunk(entry)
+            for entry in result.coverage.hunks
+            if entry.outcome != "reviewed"
+        )
+        mixed_satisfied = uncovered_files_ok and uncovered_hunks_ok
     return cov_accepted, mixed_satisfied
 
 

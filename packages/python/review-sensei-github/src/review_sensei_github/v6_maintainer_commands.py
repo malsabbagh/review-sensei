@@ -74,14 +74,9 @@ def _parse_iso_epoch(timestamp: str) -> float:
 def _head_token_matches(
     token: str, head_sha: str, inventory_sha256: str | None
 ) -> bool:
-    if token == head_sha:
-        return True
-    prefix = f"{head_sha}:"
-    if not token.startswith(prefix):
-        return False
-    if inventory_sha256 is None:
-        return True
-    return token[len(prefix) :] == inventory_sha256
+    if inventory_sha256 is not None:
+        return token == f"{head_sha}:{inventory_sha256}"
+    return token == head_sha or token.startswith(f"{head_sha}:")
 
 
 def _token_belongs_to_head(token: str, head_sha: str) -> bool:
@@ -245,11 +240,7 @@ class V6MaintainerState:
         return any(
             d.action == "accept-coverage-uncertainty"
             and d.head_sha == head_sha
-            and (
-                inventory_sha256 is None
-                or d.inventory_sha256 is None
-                or d.inventory_sha256 == inventory_sha256
-            )
+            and (inventory_sha256 is None or d.inventory_sha256 == inventory_sha256)
             for d in self.dispositions
         )
 
@@ -266,11 +257,7 @@ class V6MaintainerState:
         return any(
             d.action == "approve-media"
             and d.head_sha == head_sha
-            and (
-                inventory_sha256 is None
-                or d.inventory_sha256 is None
-                or d.inventory_sha256 == inventory_sha256
-            )
+            and (inventory_sha256 is None or d.inventory_sha256 == inventory_sha256)
             for d in self.dispositions
         )
 
@@ -333,13 +320,14 @@ def _fetch_issue_comments(
     now_epoch: float | None,
 ) -> list[Mapping[str, Any]]:
     comments: list[Mapping[str, Any]] = []
-    path: str | None = (
-        f"/repos/{owner}/{repo}/issues/{pull_request}/comments?per_page=100"
-    )
+    path = f"/repos/{owner}/{repo}/issues/{pull_request}/comments?per_page=100"
     seen_paths: set[str] = set()
     for _ in range(_MAX_SCAN_PAGES):
-        if path is None or path in seen_paths:
-            break
+        if path in seen_paths:
+            raise ReviewInputError(
+                "pagination loop detected scanning PR issue comments",
+                diagnostic="v6_maintainer_state_pagination_loop",
+            )
         seen_paths.add(path)
         resp = dual_client.execute(
             "pr_issue_comments",
@@ -366,19 +354,24 @@ def _fetch_issue_comments(
         if resp.link_next_url is None:
             return comments
         next_url = resp.link_next_url
+        if not isinstance(next_url, str) or not next_url.strip():
+            raise ReviewInputError(
+                "invalid empty pagination link while scanning issue comments",
+                diagnostic="v6_maintainer_state_invalid_pagination_link",
+            )
         if next_url.startswith("https://"):
             idx = next_url.find("/repos/")
             if idx < 0:
                 raise ReviewInputError(
                     "invalid pagination link while scanning issue comments",
-                    diagnostic="v6_maintainer_state_load_failed",
+                    diagnostic="v6_maintainer_state_invalid_pagination_link",
                 )
             path = next_url[idx:]
         else:
             path = next_url
     raise ReviewInputError(
         "exceeded pagination limit scanning PR issue comments",
-        diagnostic="v6_maintainer_state_load_failed",
+        diagnostic="v6_maintainer_state_pagination_truncated",
     )
 
 
@@ -409,7 +402,11 @@ def _extract_verified_records(
             continue
         cid = payload.get("id")
         comment_id = cid if type(cid) is int and cid > 0 else None
-        for rec in extract_v6_record_markers(body, strict=True):
+        try:
+            markers = extract_v6_record_markers(body, strict=True)
+        except ReviewInputError:
+            markers = extract_v6_record_markers(body, strict=False)
+        for rec in markers:
             extracted.append((idx, comment_id, rec))
     return extracted
 
@@ -816,28 +813,49 @@ def _collect_ledger_snapshot(
     ]
 
     plans_on_head = [p for p in batch_plans_all if p.pr_head_sha == head_sha]
-    plan_shas_on_head = {canonical_sha256(record_to_dict(p)) for p in plans_on_head}
-    plan_ops_on_head = {p.operation_id for p in plans_on_head}
-    for rec in all_records:
-        if isinstance(rec, BatchPlanManifestRecord) and rec.pr_head_sha == head_sha:
-            plan_shas_on_head.add(rec.plan_sha256)
-            plan_ops_on_head.add(rec.operation_id)
+    latest_plan = plans_on_head[-1] if plans_on_head else None
+    latest_plan_sha = (
+        canonical_sha256(record_to_dict(latest_plan))
+        if latest_plan is not None
+        else None
+    )
 
     unresolved_on_head = [u for u in unresolved_all if u.pr_head_sha == head_sha]
-    head_op_ids = {u.operation_id for u in unresolved_on_head} | plan_ops_on_head
-
-    outputs_on_head = [
-        o
-        for o in batch_outputs_all
-        if o.plan_sha256 in plan_shas_on_head or o.operation_id in plan_ops_on_head
-    ]
-    hints_on_head = [h for h in progress_hints_all if h.operation_id in head_op_ids]
+    if latest_plan is not None:
+        latest_op_id: str | None = latest_plan.operation_id
+        outputs_on_head = [
+            o
+            for o in batch_outputs_all
+            if o.plan_sha256 == latest_plan_sha
+            and o.operation_id == latest_plan.operation_id
+        ]
+        unresolved_for_latest = [
+            u for u in unresolved_on_head if u.operation_id == latest_plan.operation_id
+        ]
+        hints_on_head = [
+            h for h in progress_hints_all if h.operation_id == latest_plan.operation_id
+        ]
+    else:
+        latest_op_id = (
+            unresolved_on_head[-1].operation_id if unresolved_on_head else None
+        )
+        outputs_on_head = []
+        unresolved_for_latest = (
+            [u for u in unresolved_on_head if u.operation_id == latest_op_id]
+            if latest_op_id is not None
+            else []
+        )
+        hints_on_head = (
+            [h for h in progress_hints_all if h.operation_id == latest_op_id]
+            if latest_op_id is not None
+            else []
+        )
 
     findings_on_head_map: dict[str, _VerifiedFinding] = {}
     findings_other_map: dict[str, _VerifiedFinding] = {}
     review_statuses: list[str] = []
     inventory_sha256: str | None = (
-        plans_on_head[-1].inventory_sha256 if plans_on_head else None
+        latest_plan.inventory_sha256 if latest_plan is not None else None
     )
 
     def _add_finding_dict(raw_f: Mapping[str, Any], *, target_head: str) -> None:
@@ -852,7 +870,9 @@ def _collect_ledger_snapshot(
             if not isinstance(entry, Mapping):
                 continue
             if "_v6_review_envelope" in entry:
-                if u.pr_head_sha == head_sha:
+                if u.pr_head_sha == head_sha and (
+                    latest_op_id is None or u.operation_id == latest_op_id
+                ):
                     rs = entry.get("review_status")
                     if isinstance(rs, str) and rs.strip():
                         review_statuses.append(rs.strip())
@@ -907,9 +927,8 @@ def _collect_ledger_snapshot(
                 if isinstance(item, Mapping):
                     _add_finding_dict(item, target_head=commit_id)
 
-    has_complete_review = "complete" in review_statuses
-    if not has_complete_review and plans_on_head:
-        latest_plan = plans_on_head[-1]
+    has_complete_review = bool(review_statuses) and review_statuses[-1] == "complete"
+    if not has_complete_review and latest_plan is not None:
         planned_ids = {
             str(b["batch_id"])
             for b in latest_plan.batches
@@ -918,7 +937,11 @@ def _collect_ledger_snapshot(
         completed_ids = {
             o.batch_id for o in outputs_on_head if o.review_status == "complete"
         }
-        if planned_ids and planned_ids.issubset(completed_ids) and unresolved_on_head:
+        if (
+            planned_ids
+            and planned_ids.issubset(completed_ids)
+            and unresolved_for_latest
+        ):
             has_complete_review = True
 
     return _LedgerHeadSnapshot(
@@ -968,7 +991,7 @@ def _format_status_reply(
             o.batch_id
             for o in snapshot.batch_outputs
             if o.plan_sha256 == latest_plan_sha
-            or o.operation_id == latest_plan.operation_id
+            and o.operation_id == latest_plan.operation_id
         }
         total_batches = len(latest_plan.batches)
         for batch in latest_plan.batches:
@@ -1070,6 +1093,13 @@ def _resolve_disposition_targets(
     seen_fps: set[str] = set()
 
     for ref in references:
+        if not isinstance(ref, str) or not ref.strip():
+            return (
+                [],
+                "v6_disposition_target_invalid",
+                "Finding reference must be a non-empty string.",
+            )
+        ref = ref.strip()
         if not fps_on_head:
             if other_fps:
                 try:
@@ -1117,7 +1147,19 @@ def _resolve_disposition_targets(
             resolved.append((fp, assigned.get(fp)))
 
     for raw_fp in fingerprints:
-        target = raw_fp.lower()
+        if not isinstance(raw_fp, str) or not raw_fp.strip():
+            return (
+                [],
+                "v6_disposition_target_invalid",
+                "Finding fingerprint must be a non-empty hexadecimal string.",
+            )
+        target = raw_fp.strip().lower()
+        if len(target) < 8:
+            return (
+                [],
+                "v6_disposition_target_invalid",
+                f"Fingerprint prefix `{raw_fp}` is too short (minimum 8 hex characters required).",
+            )
         exact_matches = [fp for fp in fps_on_head if fp == target]
         if not exact_matches:
             exact_matches = [fp for fp in fps_on_head if fp.startswith(target)]
@@ -1216,6 +1258,7 @@ def _build_next_state_record(
     }
     digest_suffix = canonical_sha256(record_seed)[:12]
     record = MaintainerStateRecord(
+        schema=MAINTAINER_STATE_SCHEMA,
         record_id=f"maintainer-state:{operation_id}:{digest_suffix}",
         operation_id=operation_id,
         pr_head_sha=head_sha,
@@ -1268,6 +1311,7 @@ def execute_v6_maintainer_command(
     reviews: Sequence[Mapping[str, Any]] = (),
     actor_association: str | None = None,
     actor_user_type: str | None = None,
+    trusted_authorized: bool = False,
     expected_app_id: int | None = None,
     expected_bot_login: str | None = None,
     expected_bot_user_id: int | None = None,
@@ -1324,28 +1368,26 @@ def execute_v6_maintainer_command(
     current_state = _fold_maintainer_state(verified_records, head_sha=head_sha)
 
     app_slug = expected_bot_login or _DEFAULT_APP_SLUG
-    if actor_association is not None or actor_user_type is not None:
-        assoc = actor_association if actor_association is not None else "OWNER"
-        if not authorized_maintainer(
+    if actor_association is not None:
+        is_authorized = authorized_maintainer(
             login=actor,
             user_type=actor_user_type or "User",
-            association=assoc,
+            association=actor_association,
             app_slug=app_slug,
-        ):
-            return V6MaintainerCommandResult(
-                action="unauthorized",
-                applied=False,
-                paused=current_state.paused,
-                reply_body=f"@{escape_markdown_text(actor)} is not authorized to run ReviewSensei maintainer commands (requires OWNER, MEMBER, or COLLABORATOR).",
-                updated_state=current_state,
-                diagnostic="v6_unauthorized_maintainer_command",
-            )
-    elif actor.casefold() == app_slug.casefold():
+        )
+    elif trusted_authorized is True:
+        is_authorized = actor.casefold() != app_slug.casefold() and (
+            actor_user_type is None or str(actor_user_type).lower() != "bot"
+        )
+    else:
+        is_authorized = False
+
+    if not is_authorized:
         return V6MaintainerCommandResult(
             action="unauthorized",
             applied=False,
             paused=current_state.paused,
-            reply_body="App accounts cannot invoke maintainer commands.",
+            reply_body=f"@{escape_markdown_text(actor)} is not authorized to run ReviewSensei maintainer commands (requires OWNER, MEMBER, or COLLABORATOR).",
             updated_state=current_state,
             diagnostic="v6_unauthorized_maintainer_command",
         )
@@ -1456,6 +1498,22 @@ def execute_v6_maintainer_command(
         )
 
     if command.action == "verify":
+        if current_state.paused:
+            return V6MaintainerCommandResult(
+                action="verify",
+                applied=False,
+                paused=True,
+                reply_body=(
+                    f"Automated ReviewSensei reviews are currently **paused** on `{head_sha[:12]}`; "
+                    "`@reviewsensei verify` cannot trigger a verification review while paused. "
+                    "Comment `@reviewsensei review continue` first."
+                ),
+                updated_state=current_state,
+                should_trigger_review=False,
+                should_refresh_check=False,
+                should_recheck_approval=False,
+                diagnostic="v6_paused_by_maintainer",
+            )
         active_disps = current_state.dispositions_for_head(head_sha)
         disp_note = (
             f" ({len(active_disps)} active head-bound disposition(s) loaded)"
@@ -1469,7 +1527,7 @@ def execute_v6_maintainer_command(
         return V6MaintainerCommandResult(
             action="verify",
             applied=True,
-            paused=current_state.paused,
+            paused=False,
             reply_body=reply,
             updated_state=current_state,
             should_trigger_review=True,
@@ -1529,6 +1587,10 @@ def execute_v6_maintainer_command(
                 diagnostic=err_diag or "v6_disposition_target_not_found",
             )
 
+        existing_for_head = current_state.dispositions_for_head(head_sha)
+        existing_triples = {
+            (d.head_sha, d.fingerprint, d.action): d for d in existing_for_head
+        }
         new_disps = tuple(
             V6MaintainerDisposition(
                 fingerprint=fp,
@@ -1540,11 +1602,34 @@ def execute_v6_maintainer_command(
                 finding_reference=ref_label,
             )
             for fp, ref_label in resolved_pairs
+            if (head_sha, fp, command.action) not in existing_triples
         )
         resolved_fps = tuple(fp for fp, _ in resolved_pairs)
         target_labels = ", ".join(
             f"`{ref_label or fp[:12]}`" for fp, ref_label in resolved_pairs
         )
+        if not new_disps:
+            already_disps = tuple(
+                existing_triples[(head_sha, fp, command.action)]
+                for fp, _ in resolved_pairs
+            )
+            reply = (
+                f"Human disposition (`{command.action}`) is already recorded for {target_labels} "
+                f"on head `{head_sha[:12]}`. Refreshing check run and approval eligibility."
+            )
+            return V6MaintainerCommandResult(
+                action=command.action,
+                applied=True,
+                paused=current_state.paused,
+                reply_body=reply,
+                state_record=None,
+                state_comment_body=None,
+                updated_state=current_state,
+                should_refresh_check=True,
+                should_recheck_approval=True,
+                resolved_fingerprints=resolved_fps,
+                dispositions=already_disps,
+            )
         reply = (
             f"Recorded human disposition (`{command.action}`) for {target_labels} "
             f"on head `{head_sha[:12]}` (human decision; not an independently verified fix). "
@@ -1627,7 +1712,7 @@ def execute_v6_maintainer_command(
         media_disp = V6MaintainerDisposition(
             fingerprint=media_fp,
             action="approve-media",
-            reason="media files reviewed and approved",
+            reason=command.reason or "media files reviewed and approved",
             actor=actor,
             head_sha=head_sha,
             recorded_at=now_iso,
