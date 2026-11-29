@@ -1013,6 +1013,7 @@ export class GitHubApi {
     runId: string,
     attempt: string,
     token: string,
+    lookup: "attempt" | "current" = "attempt",
   ): Promise<WorkflowRunAttemptInfo | null> {
     if (!/^[1-9][0-9]{0,19}$/.test(runId) || !/^[1-9][0-9]{0,9}$/.test(attempt)) {
       throw new Error("github_workflow_run_invalid");
@@ -1022,16 +1023,16 @@ export class GitHubApi {
     if (!Number.isSafeInteger(expectedRunId) || !Number.isSafeInteger(expectedAttempt)) {
       throw new Error("github_workflow_run_invalid");
     }
-    const root = repositoryPath(repository);
+    const runPath = `${repositoryPath(repository)}/actions/runs/${runId}`;
+    let readingCurrent = lookup === "current";
     let response = await this.request(
       "GET",
-      `${root}/actions/runs/${runId}/attempts/${attempt}`,
+      readingCurrent ? runPath : `${runPath}/attempts/${attempt}`,
       token,
     );
-    let usedFallback = false;
-    if (response.status === 404) {
-      usedFallback = true;
-      response = await this.request("GET", `${root}/actions/runs/${runId}`, token);
+    if (!readingCurrent && response.status === 404) {
+      readingCurrent = true;
+      response = await this.request("GET", runPath, token);
     }
     if (response.status === 404) {
       return null;
@@ -1042,7 +1043,7 @@ export class GitHubApi {
     const data = response.data;
     const rawAttempt = data.run_attempt;
     if (
-      usedFallback &&
+      readingCurrent &&
       (typeof rawAttempt !== "number" ||
         !Number.isSafeInteger(rawAttempt) ||
         rawAttempt !== expectedAttempt)

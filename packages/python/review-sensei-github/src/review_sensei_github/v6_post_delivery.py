@@ -61,6 +61,7 @@ from .v6_credential_matrix import (
 from .v6_maintainer_commands import (
     V6MaintainerState,
     _reconstruct_batch_plan_manifests,
+    read_maintainer_surface,
 )
 from .v6_recovery_engine import (
     RecoveryCompleted,
@@ -442,12 +443,12 @@ def _scan_review_threads(
     visibility: RepositoryVisibility,
     granted_scopes: Collection[str],
     now_epoch: float | None,
-) -> list[dict[str, Any]] | None:
+) -> list[Mapping[str, Any]] | None:
     """Paginate PR review threads via read-only workflow token. Returns None on failure."""
 
     after: str | None = None
     seen_cursors: set[str] = set()
-    all_nodes: list[dict[str, Any]] = []
+    all_nodes: list[Mapping[str, Any]] = []
     for _ in range(_MAX_SCAN_PAGES):
         resp = dual_client.execute(
             "graphql_review_threads",
@@ -497,7 +498,7 @@ def _scan_review_threads(
                 or type(node.get("isResolved")) is not bool
             ):
                 return None
-            all_nodes.append(dict(node))
+            all_nodes.append(node)
         has_next = page_info.get("hasNextPage")
         if type(has_next) is not bool:
             return None
@@ -1279,43 +1280,18 @@ def load_latest_v6_review_envelope(
 ) -> tuple[tuple[Mapping[str, Any], ...], str | None]:
     """Load the latest verified App-authored review envelope and ``inventory_sha256`` on ``head_sha``."""
 
-    resolved_comments: list[Mapping[str, Any]] = []
-    if comments is not None:
-        resolved_comments.extend(c for c in comments if isinstance(c, Mapping))
-    else:
-        path: str | None = (
-            f"/repos/{owner}/{repo}/issues/{pull_request}/comments?per_page=100"
+    if comments is None:
+        resolved_comments = read_maintainer_surface(
+            dual_client,
+            endpoint_id="pr_issue_comments",
+            path=f"/repos/{owner}/{repo}/issues/{pull_request}/comments?per_page=100",
+            event=event,
+            visibility=visibility,
+            granted_scopes=granted_scopes,
+            now_epoch=now_epoch,
         )
-        seen_paths: set[str] = set()
-        for _ in range(_MAX_SCAN_PAGES):
-            if path is None or path in seen_paths:
-                break
-            seen_paths.add(path)
-            resp = dual_client.execute(
-                "pr_issue_comments",
-                method="GET",
-                path=path,
-                event=event,
-                visibility=visibility,
-                granted_scopes=granted_scopes,
-                credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
-                now_epoch=now_epoch,
-            )
-            if resp.status != 200 or not isinstance(resp.body, list):
-                return (), None
-            for entry in resp.body:
-                if isinstance(entry, Mapping):
-                    resolved_comments.append(entry)
-            if resp.link_next_url is None:
-                break
-            next_url = resp.link_next_url
-            if next_url.startswith("https://"):
-                idx = next_url.find("/repos/")
-                if idx < 0:
-                    break
-                path = next_url[idx:]
-            else:
-                path = next_url
+    else:
+        resolved_comments = [c for c in comments if isinstance(c, Mapping)]
 
     all_records: list[V6LedgerRecord] = []
     result_parts: list[ResultPartRecord] = []

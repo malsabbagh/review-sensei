@@ -1282,6 +1282,24 @@ describe("GitHubApi v6 coordinator read and revocation helpers", () => {
     await expect(client.workflowRunAttempt("acme/widgets", "9002", "2", "read-tok")).resolves.toBeNull();
   });
 
+  it("requires the current run to identify the requested attempt without consulting history", async () => {
+    const client = api();
+    const request = vi.spyOn(client, "request");
+    const data = { id: 9002, run_attempt: 2, status: "in_progress", conclusion: null, head_sha: SHA };
+    const check = () => client.workflowRunAttempt("acme/widgets", "9002", "2", "read-tok", "current");
+    request.mockResolvedValueOnce({ status: 200, data });
+    await expect(check()).resolves.toMatchObject({ run_id: "9002", run_attempt: 2 });
+    for (const attempt of [3, undefined]) {
+      request.mockResolvedValueOnce({ status: 200, data: { ...data, run_attempt: attempt } });
+      await expect(check()).resolves.toBeNull();
+    }
+    request.mockResolvedValueOnce({ status: 404, data: null });
+    await expect(check()).resolves.toBeNull();
+    request.mockResolvedValueOnce({ status: 403, data: null });
+    await expect(check()).rejects.toThrow("github_workflow_run_lookup_failed");
+    expect(request.mock.calls).toEqual(Array(5).fill(["GET", "/repos/acme/widgets/actions/runs/9002", "read-tok"]));
+  });
+
   it("paginates issueCommentsSince boundedly, steps down on github_response_too_large, and flags ceiling truncation", async () => {
     const client = api();
     const request = vi.spyOn(client, "request");

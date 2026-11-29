@@ -17,6 +17,7 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from functools import partial
 from types import MappingProxyType
 from typing import Any, Protocol
 
@@ -26,6 +27,7 @@ from .errors import (
     GitHubHTTPError,
     GitHubHTTPPermissionError,
     GitHubHTTPRateLimitError,
+    GitHubResponseTooLargeError,
 )
 from .http import _header_value
 from .v6_credential_matrix import (
@@ -993,12 +995,16 @@ class DualCredentialGitHubClient:
                     endpoint_id=endpoint_id,
                 )
 
+        request = self.broker_app_transport.request
         if authorized_rule.credential_kind == CredentialKind.WORKFLOW_GITHUB_TOKEN:
-            transport = self.workflow_token_transport
-        else:
-            transport = self.broker_app_transport
+            request = self.workflow_token_transport.request
+            read_input = getattr(
+                self.workflow_token_transport, "request_review_input", None
+            )
+            if callable(read_input) and method == authorized_rule.method:
+                request = partial(read_input, endpoint_id)
 
-        status, response_headers, response_body = transport.request(
+        status, response_headers, response_body = request(
             method,
             path,
             headers=headers,
@@ -1025,6 +1031,15 @@ class DualCredentialGitHubClient:
             is_graphql=is_graphql,
             now_epoch=now_epoch,
         )
+        if (
+            status == 413
+            and method == "GET"
+            and selected_credential == CredentialKind.WORKFLOW_GITHUB_TOKEN
+            and authorized_rule.max_items_per_page is not None
+        ):
+            raise GitHubResponseTooLargeError(
+                "GitHub refused the requested read page size"
+            )
 
         copied_headers = (
             dict(response_headers.items()) if hasattr(response_headers, "items") else {}

@@ -8,12 +8,15 @@ import json
 import os
 import tempfile
 import unittest
+import urllib.parse
+from collections.abc import Mapping
 from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
 
+from review_sensei_github.errors import GitHubResponseTooLargeError
 from review_sensei_github.http import GitHubHttp
 from review_sensei_github.publication import (
     finding_instance_marker,
@@ -418,6 +421,11 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         concern_fp = finding_lifecycle_for_comment(blocking_comment).fingerprint
         rs_id = assign_finding_identifiers([concern_fp])[concern_fp]
 
+        # The verified pause and the later continue must both be read past page ten.
+        self.pr.page_size = 1
+        for i in range(10):
+            self.pr.add_comment(f"Discussion message {i}", is_app=False)
+
         # 1. Pause via issue_comment persists MaintainerStateRecord(paused=True).
         self.source_comment = {
             **self.source_comment,
@@ -590,6 +598,79 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertFalse(
             load_v6_maintainer_state(fresh_pr.comments, head_sha=HEAD_A).paused
         )
+
+    def test_unreadable_pause_state_holds_before_lease_or_analysis(self) -> None:
+        sizes = []
+        read = self.pr.handle_wf
+
+        def oversized_comments(
+            call: dict[str, Any],
+        ) -> tuple[int, Mapping[str, str], Any]:
+            url = urllib.parse.urlsplit(call["path"])
+            if url.path == f"/repos/{self.slug}/issues/{PR_NUMBER}/comments":
+                sizes.append(int(urllib.parse.parse_qs(url.query)["per_page"][0]))
+                raise GitHubResponseTooLargeError()
+            return read(call)
+
+        with patch.object(self.pr, "handle_wf", side_effect=oversized_comments):
+            code, outcome = self._invoke_cli("pull_request")
+        self.assertEqual(code, 1, outcome)
+        self.assertEqual(outcome["status"], "hold")
+        self.assertEqual(outcome["diagnostic"], "v6_response_too_large")
+        self.assertEqual(sizes, [100, 12, 5, 1])
+        self.assertEqual(outcome["model_calls_started"], 0)
+        self.assertNotIn(
+            "/github/v6/lease/acquire", [route for route, _ in self.store.calls]
+        )
+        self.assertEqual(self.pr.reviews, [])
+
+    def test_inline_command_holds_before_writes_if_reply_history_is_unreadable(
+        self,
+    ) -> None:
+        self.source_comment["body"] = "@reviewsensei review pause"
+        read = self.pr.handle_wf
+
+        def unreadable_replies(
+            call: dict[str, Any],
+        ) -> tuple[int, Mapping[str, str], Any]:
+            path = urllib.parse.urlsplit(call["path"]).path
+            if path == f"/repos/{self.slug}/pulls/{PR_NUMBER}/comments":
+                return 503, {}, []
+            return read(call)
+
+        with patch.object(self.pr, "handle_wf", side_effect=unreadable_replies):
+            code, outcome = self._invoke_cli("pull_request_review_comment")
+        self.assertEqual(code, 1, outcome)
+        self.assertEqual(outcome["diagnostic"], "v6_maintainer_state_load_failed")
+        self.assertFalse(load_v6_maintainer_state(self.pr.comments).paused)
+        self.assertEqual(self.pr.comments, [])
+        self.assertEqual(self.pr.review_comments, [])
+
+    def test_verify_holds_when_review_pagination_fails_after_a_valid_page(self) -> None:
+        self.source_comment["body"] = "@reviewsensei verify"
+        self.pr.page_size = 1
+        self.pr.add_review("First review", commit_id=HEAD_A)
+        self.pr.add_review("Second review", commit_id=HEAD_A)
+        read = self.pr.handle_wf
+
+        def fail_second_page(
+            call: dict[str, Any],
+        ) -> tuple[int, Mapping[str, str], Any]:
+            url = urllib.parse.urlsplit(call["path"])
+            if url.path.endswith("/reviews") and urllib.parse.parse_qs(url.query).get(
+                "page"
+            ) == ["2"]:
+                return 503, {}, []
+            return read(call)
+
+        with patch.object(self.pr, "handle_wf", side_effect=fail_second_page):
+            code, outcome = self._invoke_cli("issue_comment")
+        self.assertEqual(code, 1, outcome)
+        self.assertEqual(outcome["status"], "hold")
+        self.assertEqual(outcome["diagnostic"], "v6_maintainer_state_load_failed")
+        self.assertEqual(outcome["model_calls_started"], 0)
+        self.assertEqual(len(self.pr.reviews), 2)
+        self.assertEqual(self.pr.comments, [])
 
     def test_gap2_continue_and_verify_trigger_fresh_review_and_post_delivery(
         self,
@@ -846,6 +927,11 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             self.assertIn("new3", calls_seen[1])
 
     def test_gap9_reassessment_post_delivery_for_issue_and_inline_replies(self) -> None:
+        # The newest verified review envelope falls beyond the old ten-page scan.
+        self.pr.page_size = 1
+        for i in range(10):
+            self.pr.add_comment(f"Earlier discussion {i}", is_app=False)
+
         c1 = ReviewComment(
             path="src/a.py",
             line=2,

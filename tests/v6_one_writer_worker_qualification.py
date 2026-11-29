@@ -45,6 +45,7 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from review_sensei_github.v6_recovery_ledger import (
     CompletionReceiptRecord,
     DurableHoldRecord,
+    MaintainerStateRecord,
     NonSubmissionProofRecord,
     OwnerMarkerRecord,
     ResultManifestRecord,
@@ -770,6 +771,7 @@ class _SimulatedGitHubState:
     oidc_key: rsa.RSAPrivateKey
     app_key: rsa.RSAPrivateKey
     workflow_sha: str
+    private: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
     requests_log: list[tuple[str, str]] = field(default_factory=list)
     active_tokens: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -779,6 +781,7 @@ class _SimulatedGitHubState:
     runner_mint_count: int = 0
     prs: dict[int, dict[str, Any]] = field(default_factory=dict)
     run_attempts: dict[tuple[str, int], dict[str, Any]] = field(default_factory=dict)
+    private_current_run_readers: list[str] = field(default_factory=list)
     next_comment_id: int = 1000
     next_review_id: int = 5000
     crash_hook: _CrashHook | None = None
@@ -791,6 +794,13 @@ class _SimulatedGitHubState:
     reject_review_status: dict[int, tuple[int, dict[str, Any]]] = field(
         default_factory=dict
     )
+
+    def store_blob(self, raw: bytes) -> str:
+        sha = hashlib.sha1(
+            f"blob {len(raw)}\0".encode() + raw, usedforsecurity=False
+        ).hexdigest()
+        self.blobs[sha] = raw
+        return sha
 
     def ensure_pr(
         self,
@@ -820,11 +830,8 @@ class _SimulatedGitHubState:
                     base_sha,
                     False,
                 ) not in self.trees:
-                    base_blob_sha = hashlib.sha256(
-                        f"base:{base_sha}".encode("utf-8")
-                    ).hexdigest()[:40]
-                    self.blobs.setdefault(
-                        base_blob_sha, b"def pick(items, idx):\n    return items[idx]\n"
+                    base_blob_sha = self.store_blob(
+                        b"def pick(items, idx):\n    return items[idx]\n"
                     )
                     self.trees[(base_sha, True)] = {
                         "sha": base_sha,
@@ -842,11 +849,7 @@ class _SimulatedGitHubState:
                     head_sha,
                     False,
                 ) not in self.trees:
-                    head_blob_sha = hashlib.sha256(
-                        f"head:{head_sha}".encode("utf-8")
-                    ).hexdigest()[:40]
-                    self.blobs.setdefault(
-                        head_blob_sha,
+                    head_blob_sha = self.store_blob(
                         b"def pick(items, idx):\n    # validate index\n    return items[idx]\n",
                     )
                     self.trees[(head_sha, True)] = {
@@ -1153,10 +1156,32 @@ def _make_github_handler(
                 )
                 return
 
-            ok, status, _ = self._authenticate_rest(write=False)
+            ok, status, reader = self._authenticate_rest(write=False)
             if not ok:
                 self._send_json(status, {"message": "Bad credentials"})
                 return
+
+            if state.private and path.startswith(f"/repos/{REPO_FULL}/actions/runs/"):
+                with state.lock:
+                    if reader == "workflow":
+                        actions_read = True
+                    else:
+                        permissions = state.active_tokens[self._bearer_token()][
+                            "permissions"
+                        ]
+                        actions_read = permissions.get("actions") in {"read", "write"}
+                        reader = (
+                            "writer"
+                            if "write" in permissions.values()
+                            else "read-only app"
+                        )
+                    if "/attempts/" not in path:
+                        state.private_current_run_readers.append(reader)
+                if not actions_read:
+                    self._send_json(
+                        403, {"message": "Resource not accessible by integration"}
+                    )
+                    return
 
             if path == f"/repos/{REPO_FULL}":
                 self._send_json(
@@ -1166,7 +1191,7 @@ def _make_github_handler(
                         "name": REPO,
                         "full_name": REPO_FULL,
                         "fork": False,
-                        "private": False,
+                        "private": state.private,
                         "owner": {"id": 1, "login": OWNER, "type": "User"},
                     },
                 )
@@ -1391,6 +1416,13 @@ def _make_github_handler(
                 if raw is None:
                     self._send_json(404, {"message": "Not Found"})
                     return
+                if self.headers.get("Accept") == "application/vnd.github.raw+json":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
                 self._send_json(
                     200,
                     {
@@ -1432,6 +1464,15 @@ def _make_github_handler(
                             '&sort=created&direction=asc>; rel="next"'
                         )
                     }
+                if pr.get("incomplete_comment_page"):
+                    # Complete HTTP framing around JSON missing its closing bracket.
+                    raw = json.dumps(slice_items).encode()[:-1]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
                 self._send_json(200, slice_items, extra_headers=headers)
                 return
 
@@ -1645,6 +1686,8 @@ def _make_github_handler(
 
 @dataclass
 class _MockOpenAIProviderState:
+    expected_diff_line: str | None = None
+    saw_expected_diff: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
     calls: int = 0
     expected_api_key: str = PROVIDER_API_KEY
@@ -1710,6 +1753,12 @@ def _make_openai_provider_handler(
             with provider_state.lock:
                 provider_state.calls += 1
                 call_num = provider_state.calls
+                if provider_state.expected_diff_line is not None:
+                    provider_state.saw_expected_diff |= any(
+                        provider_state.expected_diff_line
+                        in str(message.get("content", ""))
+                        for message in req_json["messages"]
+                    )
             if provider_state.large_envelope_comments > 0:
                 comments_list = []
                 for idx in range(provider_state.large_envelope_comments):
@@ -1966,7 +2015,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         )
         argv = [
             str(self.cli_bin),
-            "v6-pilot-run",
+            "v6-run",
             "--repository",
             REPO_FULL,
             "--repository-id",
@@ -2618,6 +2667,103 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             sum_43_r3,
         )
 
+    def test_private_writer_requires_current_run_evidence_at_the_write_boundary(
+        self,
+    ) -> None:
+        self.gh_state.private = True
+        provider, port = self._start_mock_provider()
+        policy = self._write_trusted_policy("private-policy", port)
+        for pr, run, current in [
+            (81, 9801, "active"),
+            (82, 9802, "stale"),
+            (83, 9803, "missing"),
+        ]:
+            with self.subTest(current=current):
+                self.gh_state.ensure_pr(pr)
+                self.gh_state.set_run_attempt(
+                    str(run), 1, status="in_progress", conclusion=None
+                )
+                if current == "stale":
+                    self.gh_state.set_run_attempt(
+                        str(run), 2, status="in_progress", conclusion=None
+                    )
+                elif current == "missing":
+                    # The attempt-specific endpoint identifies its attempt by URL.
+                    # The current-run endpoint must independently name its attempt.
+                    self.gh_state.run_attempts[(str(run), 1)].pop("run_attempt")
+                self.gh_state.private_current_run_readers.clear()
+                before_calls = provider.calls
+                outcome = self.tmp_path / f"private-{pr}.json"
+                event_path = self.tmp_path / f"event-{pr}.json"
+                repo = {
+                    "full_name": REPO_FULL,
+                    "id": REPO_ID,
+                    "fork": False,
+                    "private": True,
+                }
+                event_path.write_text(
+                    json.dumps(
+                        {
+                            "action": "opened",
+                            "repository": repo,
+                            "pull_request": {
+                                "number": pr,
+                                "head": {"sha": HEAD_SHA, "repo": repo},
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                args = self._runner_argv(
+                    pr_number=pr,
+                    run_id=run,
+                    operation_id=None,
+                    outcome_path=outcome,
+                    step_summary_path=self.tmp_path / f"private-{pr}.md",
+                    analyze_fresh_pr=True,
+                    policy_root=policy,
+                )
+                result = subprocess.run(
+                    [*args, "--workflow-event-path", str(event_path)],
+                    cwd=self.tmp_path,
+                    env=self._runner_env(
+                        run_id=run,
+                        run_attempt=1,
+                        extra_env={
+                            "GITHUB_EVENT_NAME": "pull_request",
+                            "GITHUB_REPOSITORY": REPO_FULL,
+                            "GITHUB_REPOSITORY_ID": str(REPO_ID),
+                            "GITHUB_REF": f"refs/pull/{pr}/merge",
+                            "OPENAI_API_KEY": PROVIDER_API_KEY,
+                            "REVIEWSENSEI_PROVIDER": "openai-compatible",
+                            "REVIEWSENSEI_MODEL": "gpt-4o-mini",
+                        },
+                    ),
+                    capture_output=True,
+                    text=True,
+                    timeout=45,
+                )
+                report = json.loads(outcome.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    set(self.gh_state.private_current_run_readers), {"read-only app"}
+                )
+                reviews = self.gh_state.prs[pr]["reviews"]
+                if current == "active":
+                    self.assertEqual(result.returncode, 0, report)
+                    self.assertEqual(report["status"], "completed")
+                    self.assertTrue(report["lease_released"])
+                    self.assertEqual(len(reviews), 1)
+                    self.assertGreater(provider.calls, before_calls)
+                else:
+                    self.assertNotEqual(result.returncode, 0, report)
+                    self.assertFalse(report["lease_released"])
+                    self.assertEqual(reviews, [])
+                    self.assertEqual(provider.calls, before_calls)
+                    self.assertEqual(report["model_calls_started"], 0)
+                    self.assertIn(
+                        "v6_lease_unauthorized_tuple", str(report["diagnostic"])
+                    )
+
     def test_workflow_fresh_pr_analysis_and_cold_rerun_recovery(self) -> None:
         """Test 1: archive-installed CLI runs fresh PR analysis without --operation-id, crashes before receipt, and cold rerun recovers with 0 extra provider calls."""
 
@@ -2821,10 +2967,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         )
         with self.gh_state.lock:
             self.gh_state.prs[52]["head_sha"] = HEAD_SHA_B
-            head_b_blob = hashlib.sha256(
-                f"head:{HEAD_SHA_B}".encode("utf-8")
-            ).hexdigest()[:40]
-            self.gh_state.blobs[head_b_blob] = (
+            head_b_blob = self.gh_state.store_blob(
                 b"def pick(items, idx):\n    # validate index\n    return items[idx]\n"
             )
             self.gh_state.trees[(HEAD_SHA_B, True)] = {
@@ -2993,17 +3136,13 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         head_t4 = "e" * 40
         dir_base = "3" * 40
         dir_head = "4" * 40
-        blob_big_base = "5" * 40
-        blob_big_head = "6" * 40
-        blob_bin = "7" * 40
-        blob_ren = "8" * 40
         big_base_text = "\n".join(f"row_{i} = {i}" for i in range(6000))
         big_head_text = "\n".join(f"row_{i} = {i + 50000}" for i in range(6000))
         with self.gh_state.lock:
-            self.gh_state.blobs[blob_big_base] = big_base_text.encode("utf-8")
-            self.gh_state.blobs[blob_big_head] = big_head_text.encode("utf-8")
-            self.gh_state.blobs[blob_bin] = b"\x00\x01binary-data\xff"
-            self.gh_state.blobs[blob_ren] = b"renamed-unchanged\n"
+            blob_big_base = self.gh_state.store_blob(big_base_text.encode("utf-8"))
+            blob_big_head = self.gh_state.store_blob(big_head_text.encode("utf-8"))
+            blob_bin = self.gh_state.store_blob(b"\x00\x01binary-data\xff")
+            blob_ren = self.gh_state.store_blob(b"renamed-unchanged\n")
             # ?recursive=1 returns truncated: true -> recursive directory walk
             self.gh_state.trees[(merge_base_sha, True)] = {
                 "sha": merge_base_sha,
@@ -3463,15 +3602,25 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         )
 
     def test_adaptive_pagination_and_413_size_refused(self) -> None:
-        """Test 7: >512 KiB comment page triggers adaptive [100,12,5,1] step-down + 413 POST persists github_native_review_size_refused."""
+        """Complete a large comment page and large blobs before recording the refused review POST."""
 
         provider_state, provider_port = self._start_mock_provider()
         policy_dir = self._write_trusted_policy("trusted-policy-t7", provider_port)
-        self.gh_state.ensure_pr(58, head_sha=HEAD_SHA)
-        # Seed 15 unrelated noise comments where per_page=100 exceeds 512 KiB so Python scan_rest steps down 100 -> 12 -> 5.
-        for idx in range(15):
-            self.gh_state.add_app_comment(58, f"noise-comment-{idx} " + ("n" * 40000))
+        provider_state.expected_diff_line = "+# reviewed large blob tail"
+        pr = self.gh_state.ensure_pr(58, head_sha=HEAD_SHA)
+        for idx in range(52):
+            self.gh_state.add_app_comment(58, f"conversation-{idx} " + ("n" * 11800))
         with self.gh_state.lock:
+            # Only a small line change needs review, but each immutable file is
+            # individually larger than the former transport ceiling.
+            common = b"# unchanged documentation line\n" * 20_000
+            for sha in (BASE_SHA, HEAD_SHA):
+                entry = self.gh_state.trees[(sha, True)]["tree"][0]
+                tail = b"# reviewed large blob tail\n" if sha == HEAD_SHA else b""
+                entry["sha"] = self.gh_state.store_blob(
+                    self.gh_state.blobs[entry["sha"]] + common + tail
+                )
+            pr["compare_json_oversized"] = True
             self.gh_state.reject_review_status[58] = (
                 413,
                 {"message": "Review payload too large"},
@@ -3508,6 +3657,9 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         parsed = json.loads(out_p.read_text(encoding="utf-8"))
         self.assertEqual(parsed["status"], "hold")
         self.assertEqual(parsed["diagnostic"], "github_native_review_size_refused")
+        self.assertTrue(
+            provider_state.saw_expected_diff, "the changed tail did not reach review"
+        )
         proofs = [
             rec
             for c in self.gh_state.prs[58]["comments"]
@@ -3520,6 +3672,62 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self._assert_no_secret_leaks(
             self.worker_log, res.stdout, res.stderr, out_p, sum_p
         )
+
+    def test_verified_pause_skips_before_mint_on_small_and_oversized_pages(
+        self,
+    ) -> None:
+        provider, port = self._start_mock_provider()
+        policy = self._write_trusted_policy("pause-policy", port)
+        for pr_number, noise_count in ((61, 0), (62, 15), (63, 15)):
+            with self.subTest(noise_count=noise_count):
+                pr = self.gh_state.ensure_pr(pr_number)
+                pr["incomplete_comment_page"] = pr_number == 63
+                for _ in range(noise_count):
+                    self.gh_state.add_app_comment(pr_number, "n" * 40_000)
+                pause = MaintainerStateRecord(
+                    record_id="pause-record",
+                    operation_id="pause-command",
+                    pr_head_sha=HEAD_SHA,
+                    paused=True,
+                    actor="maintainer",
+                    updated_at=_iso_utc(),
+                )
+                self.gh_state.add_app_comment(pr_number, format_v6_record_marker(pause))
+                outcome = self.tmp_path / f"pause-{pr_number}.json"
+                run_id = 10_000 + pr_number
+                result = subprocess.run(
+                    self._runner_argv(
+                        pr_number=pr_number,
+                        operation_id=None,
+                        run_id=run_id,
+                        outcome_path=outcome,
+                        step_summary_path=outcome.with_suffix(".md"),
+                        analyze_fresh_pr=True,
+                        policy_root=policy,
+                    )
+                    + ["--expected-app-id", str(APP_ID)],
+                    cwd=self.tmp_path,
+                    env=self._runner_env(
+                        run_id=run_id, extra_env={"OPENAI_API_KEY": PROVIDER_API_KEY}
+                    ),
+                    capture_output=True,
+                    text=True,
+                )
+                data = json.loads(outcome.read_text())
+                if pr["incomplete_comment_page"]:
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertEqual(data["status"], "hold")
+                    self.assertEqual(
+                        data["diagnostic"], "v6_github_response_incomplete"
+                    )
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(data["status"], "skipped")
+                    self.assertEqual(data["diagnostic"], "v6_paused_by_maintainer")
+                self.assertEqual(data["model_calls_started"], 0)
+                self.assertEqual(provider.calls, 0)
+                self.assertEqual(self.gh_state.runner_mint_count, 0)
+                self.assertEqual(self.gh_state.prs[pr_number]["reviews"], [])
 
     def test_mismatched_workflow_identity_and_provenance_rejected(self) -> None:
         """Test 8: Mismatched workflow_sha / job_workflow_ref returns 403 (0 tokens) and provenance mismatches fail closed."""
