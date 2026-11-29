@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import unittest
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -22,7 +23,6 @@ from review_sensei_github.v6_credential_matrix import (
     RepositoryVisibility,
 )
 from review_sensei_github.v6_fresh_analysis import (
-    V6FreshAnalysisContext,
     V6FreshAnalysisError,
     _merge_batch_results,
     _review_result_to_unresolved_payload,
@@ -51,7 +51,11 @@ from review_sensei.models import (
     ReviewRequest,
     ReviewResult,
 )
-from review_sensei.outcomes import ResourceBudget, RunOutcome
+from review_sensei.outcomes import (
+    DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS,
+    ResourceBudget,
+    RunOutcome,
+)
 from review_sensei.providers.decision import (
     ReviewDecisionAnswer,
     ReviewDecisionProvider,
@@ -466,29 +470,7 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
                         review_status="partial",
                     )
 
-            partial_ctx = V6FreshAnalysisContext(
-                owner=ctx.owner,
-                repo=ctx.repo,
-                pull_request=ctx.pull_request,
-                pr_title=ctx.pr_title,
-                base_sha=ctx.base_sha,
-                merge_base_sha=ctx.merge_base_sha,
-                head_sha=ctx.head_sha,
-                inventory_sha256=ctx.inventory_sha256,
-                inventory=ctx.inventory,
-                non_text_changes=ctx.non_text_changes,
-                policy_digest=ctx.policy_digest,
-                configuration_digest=ctx.configuration_digest,
-                max_provider_calls=ctx.max_provider_calls,
-                planned_batches=ctx.planned_batches,
-                all_expected_hunk_ids=ctx.all_expected_hunk_ids,
-                sub_hunks_by_parent=ctx.sub_hunks_by_parent,
-                combined_diff_sha256=ctx.combined_diff_sha256,
-                provider_name=ctx.provider_name,
-                model_name=ctx.model_name,
-                service=_PartialBatchSvc(),
-                has_unsupported=ctx.has_unsupported,
-            )
+            partial_ctx = replace(ctx, service=_PartialBatchSvc())
             with self.assertRaises(V6FreshAnalysisError) as exc:
                 analyze_v6_context(partial_ctx)
             self.assertEqual(exc.exception.diagnostic, "v6_batch_incomplete_coverage")
@@ -581,6 +563,12 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
                 def __init__(self, provider: Any, **kwargs: Any) -> None:
                     del provider
                     captured_init.update(kwargs)
+
+                def run(self, *_args: Any, **_kwargs: Any) -> Any:
+                    raise AssertionError("unexpected call")
+
+                def review(self, *_args: Any, **_kwargs: Any) -> Any:
+                    raise AssertionError("unexpected call")
 
             with (
                 mock.patch.dict(
@@ -744,28 +732,58 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
         self.assertIn("Required fixes", envelope["review_body"])
         self.assertIn("Required decisions", envelope["review_body"])
 
-        # Incomplete decision triage downgrades merged review_status to partial.
-        incomplete_dp = _sample_decision_pass(
-            comments=(c1,),
-            summary="Batch 1",
-            status="incomplete",
-            action="human_review",
-        )
-        res_inc = ReviewResult(
+        # Incomplete decision triage downgrades merged review_status from complete to partial.
+        res_complete_dp = ReviewResult(
             summary="Batch 1",
             comments=(c1,),
             provider="openai-compatible",
             model="gpt-4o-mini",
-            review_status="partial",
-            decision_pass=incomplete_dp,
+            review_status="complete",
+            decision_pass=_sample_decision_pass(comments=(c1,), summary="Batch 1"),
+        )
+        res_missing_dp = ReviewResult(
+            summary="Batch 2",
+            comments=(c2,),
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="complete",
+            decision_pass=None,
         )
         merged_inc = _merge_batch_results(
-            (res_inc,),
+            (res_complete_dp, res_missing_dp),
             provider_name="openai-compatible",
             model_name="gpt-4o-mini",
             has_unsupported=False,
         )
+        self.assertIsNotNone(merged_inc.decision_pass)
+        assert merged_inc.decision_pass is not None
+        self.assertEqual(merged_inc.decision_pass["status"], "incomplete")
         self.assertEqual(merged_inc.review_status, "partial")
+
+        # Conservative coverage_mode merge never promotes fallback-full to full.
+        res_fallback = ReviewResult(
+            summary="Batch 1",
+            comments=(),
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="complete",
+            coverage_mode="fallback-full",
+        )
+        res_full = ReviewResult(
+            summary="Batch 2",
+            comments=(),
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="complete",
+            coverage_mode="full",
+        )
+        merged_fallback = _merge_batch_results(
+            (res_fallback, res_full),
+            provider_name="openai-compatible",
+            model_name="gpt-4o-mini",
+            has_unsupported=False,
+        )
+        self.assertEqual(merged_fallback.coverage_mode, "fallback-full")
 
     def test_gap10_high_signal_quality_admits_and_binds_verdict_on_finalize(
         self,
@@ -855,9 +873,8 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
             self.assertIn("review_verdict", envelope)
             verdict = envelope["review_verdict"]
             self.assertEqual(len(verdict["selected_admission"]), 2)
-            # Low-severity optional finding is advisory ('A'); high-severity finding on changed line is admitted ('B' or 'H').
-            self.assertIn(verdict["selected_admission"][0], {"B", "H"})
-            self.assertEqual(verdict["selected_admission"][1], "A")
+            # [0] is unverified high-severity blocking finding -> human adjudication ('H'); [1] is low-severity optional -> advisory ('A').
+            self.assertEqual(verdict["selected_admission"], "HA")
 
     def test_gap11_trusted_policy_root_context_learnings_symbol_context_and_proposals(
         self,
@@ -1016,42 +1033,7 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
                         ),
                     )
 
-            ctx_with_spy = V6FreshAnalysisContext(
-                owner=ctx.owner,
-                repo=ctx.repo,
-                pull_request=ctx.pull_request,
-                pr_title=ctx.pr_title,
-                base_sha=ctx.base_sha,
-                merge_base_sha=ctx.merge_base_sha,
-                head_sha=ctx.head_sha,
-                inventory_sha256=ctx.inventory_sha256,
-                inventory=ctx.inventory,
-                non_text_changes=ctx.non_text_changes,
-                policy_digest=ctx.policy_digest,
-                configuration_digest=ctx.configuration_digest,
-                max_provider_calls=ctx.max_provider_calls,
-                planned_batches=ctx.planned_batches,
-                all_expected_hunk_ids=ctx.all_expected_hunk_ids,
-                sub_hunks_by_parent=ctx.sub_hunks_by_parent,
-                combined_diff_sha256=ctx.combined_diff_sha256,
-                provider_name=ctx.provider_name,
-                model_name=ctx.model_name,
-                service=_CaptureSvc(),
-                instructions=ctx.instructions,
-                has_unsupported=ctx.has_unsupported,
-                review_deadline_seconds=ctx.review_deadline_seconds,
-                learnings=ctx.learnings,
-                propose_learnings=ctx.propose_learnings,
-                active_category_ids=ctx.active_category_ids,
-                lens_contexts=ctx.lens_contexts,
-                source_context=ctx.source_context,
-                untrusted_head_sha=ctx.untrusted_head_sha,
-                verified_mirrors=ctx.verified_mirrors,
-                review_quality=ctx.review_quality,
-                review_mode=ctx.review_mode,
-                changed_lines=ctx.changed_lines,
-                deleted_lines=ctx.deleted_lines,
-            )
+            ctx_with_spy = replace(ctx, service=_CaptureSvc())
             execute_v6_batch(
                 ctx_with_spy, ctx.planned_batches[0], remaining_provider_calls=2
             )
@@ -1188,29 +1170,7 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
                         ),
                     )
 
-            spy_ctx = V6FreshAnalysisContext(
-                owner=ctx.owner,
-                repo=ctx.repo,
-                pull_request=ctx.pull_request,
-                pr_title=ctx.pr_title,
-                base_sha=ctx.base_sha,
-                merge_base_sha=ctx.merge_base_sha,
-                head_sha=ctx.head_sha,
-                inventory_sha256=ctx.inventory_sha256,
-                inventory=ctx.inventory,
-                non_text_changes=ctx.non_text_changes,
-                policy_digest=ctx.policy_digest,
-                configuration_digest=ctx.configuration_digest,
-                max_provider_calls=ctx.max_provider_calls,
-                planned_batches=ctx.planned_batches,
-                all_expected_hunk_ids=ctx.all_expected_hunk_ids,
-                sub_hunks_by_parent=ctx.sub_hunks_by_parent,
-                combined_diff_sha256=ctx.combined_diff_sha256,
-                provider_name=ctx.provider_name,
-                model_name=ctx.model_name,
-                service=_BudgetSpyService(),
-                review_deadline_seconds=ctx.review_deadline_seconds,
-            )
+            spy_ctx = replace(ctx, service=_BudgetSpyService())
             execute_v6_batch(
                 spy_ctx, ctx.planned_batches[0], remaining_provider_calls=3
             )
@@ -1220,35 +1180,15 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
             self.assertEqual(seen_budgets[0].max_provider_calls, 3)
 
             # Default (review_deadline_seconds=None) preserves ResourceBudget default timeout_ms.
-            default_ctx = V6FreshAnalysisContext(
-                owner=ctx.owner,
-                repo=ctx.repo,
-                pull_request=ctx.pull_request,
-                pr_title=ctx.pr_title,
-                base_sha=ctx.base_sha,
-                merge_base_sha=ctx.merge_base_sha,
-                head_sha=ctx.head_sha,
-                inventory_sha256=ctx.inventory_sha256,
-                inventory=ctx.inventory,
-                non_text_changes=ctx.non_text_changes,
-                policy_digest=ctx.policy_digest,
-                configuration_digest=ctx.configuration_digest,
-                max_provider_calls=ctx.max_provider_calls,
-                planned_batches=ctx.planned_batches,
-                all_expected_hunk_ids=ctx.all_expected_hunk_ids,
-                sub_hunks_by_parent=ctx.sub_hunks_by_parent,
-                combined_diff_sha256=ctx.combined_diff_sha256,
-                provider_name=ctx.provider_name,
-                model_name=ctx.model_name,
-                service=_BudgetSpyService(),
-                review_deadline_seconds=None,
+            default_ctx = replace(
+                ctx, service=_BudgetSpyService(), review_deadline_seconds=None
             )
             execute_v6_batch(
                 default_ctx, ctx.planned_batches[0], remaining_provider_calls=2
             )
             assert seen_budgets[1] is not None
             self.assertEqual(
-                seen_budgets[1].timeout_ms, ResourceBudget.create().timeout_ms
+                seen_budgets[1].timeout_ms, DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS
             )
             self.assertEqual(seen_budgets[1].max_provider_calls, 2)
 

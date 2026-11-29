@@ -1900,7 +1900,12 @@ def _merge_batch_results(
         else "legacy"
     )
     coverage_modes = {res.coverage_mode for res in batch_results}
-    coverage_mode = next(iter(coverage_modes)) if len(coverage_modes) == 1 else "full"
+    if "fallback-full" in coverage_modes:
+        coverage_mode = "fallback-full"
+    elif "incremental" in coverage_modes:
+        coverage_mode = "incremental"
+    else:
+        coverage_mode = "full"
 
     return ReviewResult(
         summary=merged_summary,
