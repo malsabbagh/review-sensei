@@ -1,0 +1,1684 @@
+"""ReviewSensei v6 PR-resident maintainer commands, state loading, and overrides."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import time
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from types import MappingProxyType
+from typing import Any
+
+from review_sensei.context import finding_lifecycle_for_comment
+from review_sensei.disposition import (
+    AUTHORIZED_ASSOCIATIONS,
+    DISPOSITION_ACTIONS,
+    FINDING_ACTIONS,
+    authorized_maintainer,
+    parse_maintainer_command,
+    resolve_finding_reference,
+)
+from review_sensei.errors import ReviewInputError, ReviewSenseiError
+from review_sensei.models import ReviewComment
+from review_sensei.presentation import assign_finding_identifiers, escape_markdown_text
+
+from .v6_credential_matrix import (
+    WORKFLOW_READ_ONLY_SCOPES,
+    CredentialKind,
+    GitHubEventKind,
+    RepositoryVisibility,
+)
+from .v6_recovery_ledger import (
+    MAINTAINER_STATE_SCHEMA,
+    AdvisoryProgressHint,
+    BatchOutputRecord,
+    BatchPlanManifestRecord,
+    BatchPlanPartRecord,
+    BatchPlanRecord,
+    MaintainerStateRecord,
+    ResultManifestRecord,
+    ResultPartRecord,
+    UnresolvedResultRecord,
+    V6LedgerIntegrityError,
+    V6LedgerRecord,
+    canonical_sha256,
+    extract_v6_record_markers,
+    format_v6_record_marker,
+    record_to_dict,
+    redact_secrets,
+    verify_app_authored_record,
+)
+from .v6_transport import DualCredentialGitHubClient
+
+_DEFAULT_APP_SLUG = "reviewsensei[bot]"
+_MAX_SCAN_PAGES = 10
+_SHA1_40_RE = re.compile(r"^[0-9a-f]{40}$")
+_HEX_16_64_RE = re.compile(r"^[0-9a-f]{16,64}$")
+_HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
+_FINDING_DISPOSITION_ACTIONS = frozenset(FINDING_ACTIONS)
+_ALL_V6_DISPOSITION_ACTIONS = frozenset(DISPOSITION_ACTIONS | {"approve-media"})
+
+
+def _utc_iso(epoch_seconds: float | None = None) -> str:
+    ts = time.time() if epoch_seconds is None else float(epoch_seconds)
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso_epoch(timestamp: str) -> float:
+    normalized = timestamp[:-1] + "+00:00" if timestamp.endswith("Z") else timestamp
+    return datetime.fromisoformat(normalized).timestamp()
+
+
+def _head_token_matches(
+    token: str, head_sha: str, inventory_sha256: str | None
+) -> bool:
+    if token == head_sha:
+        return True
+    prefix = f"{head_sha}:"
+    if not token.startswith(prefix):
+        return False
+    if inventory_sha256 is None:
+        return True
+    return token[len(prefix) :] == inventory_sha256
+
+
+def _token_belongs_to_head(token: str, head_sha: str) -> bool:
+    return token == head_sha or token.startswith(f"{head_sha}:")
+
+
+def _head_binding_token(head_sha: str, inventory_sha256: str | None) -> str:
+    if isinstance(inventory_sha256, str) and inventory_sha256.strip():
+        return f"{head_sha}:{inventory_sha256.strip()}"
+    return head_sha
+
+
+@dataclass(frozen=True)
+class V6MaintainerDisposition:
+    """One verified App-persisted human disposition bound to an exact PR head SHA."""
+
+    fingerprint: str
+    action: str
+    reason: str
+    actor: str
+    head_sha: str
+    recorded_at: str
+    finding_reference: str | None = None
+    inventory_sha256: str | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.fingerprint, str)
+            or _HEX_16_64_RE.fullmatch(self.fingerprint) is None
+        ):
+            raise ReviewInputError(
+                "v6 disposition fingerprint is invalid",
+                diagnostic="v6_invalid_ledger_field",
+            )
+        if self.action not in _ALL_V6_DISPOSITION_ACTIONS:
+            raise ReviewInputError(
+                f"v6 disposition action is unsupported: {self.action!r}",
+                diagnostic="v6_invalid_ledger_field",
+            )
+        if not isinstance(self.reason, str) or not self.reason.strip():
+            raise ReviewInputError(
+                "v6 disposition requires a non-empty reason",
+                diagnostic="v6_invalid_ledger_field",
+            )
+        if not isinstance(self.actor, str) or not self.actor.strip():
+            raise ReviewInputError(
+                "v6 disposition actor is invalid",
+                diagnostic="v6_invalid_ledger_field",
+            )
+        if (
+            not isinstance(self.head_sha, str)
+            or _SHA1_40_RE.fullmatch(self.head_sha) is None
+        ):
+            raise ReviewInputError(
+                "v6 disposition requires an exact 40-hex head_sha",
+                diagnostic="v6_invalid_ledger_field",
+            )
+        if not isinstance(self.recorded_at, str) or not self.recorded_at.strip():
+            raise ReviewInputError(
+                "v6 disposition recorded_at is invalid",
+                diagnostic="v6_invalid_ledger_field",
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "fingerprint": self.fingerprint,
+            "action": self.action,
+            "reason": self.reason,
+            "actor": self.actor,
+            "head_sha": self.head_sha,
+            "recorded_at": self.recorded_at,
+        }
+        if self.finding_reference is not None:
+            payload["finding_reference"] = self.finding_reference
+        if self.inventory_sha256 is not None:
+            payload["inventory_sha256"] = self.inventory_sha256
+        return payload
+
+    @classmethod
+    def from_mapping(
+        cls,
+        raw: Mapping[str, Any],
+        *,
+        fallback_head_sha: str | None = None,
+        fallback_actor: str | None = None,
+        fallback_recorded_at: str | None = None,
+    ) -> V6MaintainerDisposition | None:
+        if not isinstance(raw, Mapping):
+            return None
+        fp = raw.get("fingerprint")
+        action = raw.get("action")
+        reason = raw.get("reason")
+        actor = raw.get("actor") or fallback_actor
+        head_sha = raw.get("head_sha") or fallback_head_sha
+        recorded_at = raw.get("recorded_at") or fallback_recorded_at
+        finding_ref = raw.get("finding_reference")
+        inv_sha = raw.get("inventory_sha256")
+        if (
+            not isinstance(fp, str)
+            or not isinstance(action, str)
+            or not isinstance(reason, str)
+            or not isinstance(actor, str)
+            or not isinstance(head_sha, str)
+            or not isinstance(recorded_at, str)
+        ):
+            return None
+        try:
+            return cls(
+                fingerprint=fp.lower(),
+                action=action,
+                reason=reason,
+                actor=actor,
+                head_sha=head_sha,
+                recorded_at=recorded_at,
+                finding_reference=finding_ref if isinstance(finding_ref, str) else None,
+                inventory_sha256=inv_sha if isinstance(inv_sha, str) else None,
+            )
+        except ReviewInputError:
+            return None
+
+
+@dataclass(frozen=True)
+class V6MaintainerState:
+    """Folded App-verified maintainer state for a PR (optionally filtered to one head)."""
+
+    head_sha: str | None = None
+    paused: bool = False
+    dispositions: tuple[V6MaintainerDisposition, ...] = ()
+    accepted_coverage: tuple[str, ...] = ()
+    accepted_media: tuple[str, ...] = ()
+    reassessed_human_fingerprints: tuple[str, ...] = ()
+    reassessed_human_by_head: Mapping[str, tuple[str, ...]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    latest_record: MaintainerStateRecord | None = None
+
+    def dispositions_for_head(
+        self, head_sha: str
+    ) -> tuple[V6MaintainerDisposition, ...]:
+        if not isinstance(head_sha, str) or not head_sha:
+            return ()
+        return tuple(d for d in self.dispositions if d.head_sha == head_sha)
+
+    def disposed_fingerprints_for_head(self, head_sha: str) -> frozenset[str]:
+        return frozenset(
+            d.fingerprint
+            for d in self.dispositions_for_head(head_sha)
+            if d.action in _FINDING_DISPOSITION_ACTIONS
+        )
+
+    def is_coverage_accepted(
+        self, head_sha: str, *, inventory_sha256: str | None = None
+    ) -> bool:
+        if not isinstance(head_sha, str) or not head_sha:
+            return False
+        if any(
+            _head_token_matches(token, head_sha, inventory_sha256)
+            for token in self.accepted_coverage
+        ):
+            return True
+        return any(
+            d.action == "accept-coverage-uncertainty"
+            and d.head_sha == head_sha
+            and (
+                inventory_sha256 is None
+                or d.inventory_sha256 is None
+                or d.inventory_sha256 == inventory_sha256
+            )
+            for d in self.dispositions
+        )
+
+    def is_media_accepted(
+        self, head_sha: str, *, inventory_sha256: str | None = None
+    ) -> bool:
+        if not isinstance(head_sha, str) or not head_sha:
+            return False
+        if any(
+            _head_token_matches(token, head_sha, inventory_sha256)
+            for token in self.accepted_media
+        ):
+            return True
+        return any(
+            d.action == "approve-media"
+            and d.head_sha == head_sha
+            and (
+                inventory_sha256 is None
+                or d.inventory_sha256 is None
+                or d.inventory_sha256 == inventory_sha256
+            )
+            for d in self.dispositions
+        )
+
+    def reassessed_fingerprints_for_head(self, head_sha: str) -> frozenset[str]:
+        if not isinstance(head_sha, str) or not head_sha:
+            return frozenset()
+        if self.reassessed_human_by_head:
+            return frozenset(self.reassessed_human_by_head.get(head_sha, ()))
+        if self.head_sha is not None and self.head_sha != head_sha:
+            return frozenset()
+        return frozenset(self.reassessed_human_fingerprints)
+
+
+@dataclass(frozen=True)
+class V6MaintainerCommandResult:
+    """Outcome of executing one v6 maintainer comment command."""
+
+    action: str
+    applied: bool
+    paused: bool
+    reply_body: str
+    state_record: MaintainerStateRecord | None = None
+    state_comment_body: str | None = None
+    updated_state: V6MaintainerState | None = None
+    should_trigger_review: bool = False
+    should_refresh_check: bool = False
+    should_recheck_approval: bool = False
+    resolved_fingerprints: tuple[str, ...] = ()
+    dispositions: tuple[V6MaintainerDisposition, ...] = ()
+    diagnostic: str | None = None
+
+
+def format_maintainer_state_comment(
+    record: MaintainerStateRecord,
+    *,
+    summary: str | None = None,
+) -> str:
+    """Serialize a ``MaintainerStateRecord`` marker for durable App-authored persistence."""
+
+    if not isinstance(record, MaintainerStateRecord):
+        raise ReviewInputError(
+            "format_maintainer_state_comment requires a MaintainerStateRecord",
+            diagnostic="v6_invalid_ledger_field",
+        )
+    marker = format_v6_record_marker(record)
+    if isinstance(summary, str) and summary.strip():
+        return f"{redact_secrets(summary.strip())}\n\n{marker}"
+    return marker
+
+
+def _fetch_issue_comments(
+    dual_client: DualCredentialGitHubClient,
+    *,
+    owner: str,
+    repo: str,
+    pull_request: int,
+    event: GitHubEventKind,
+    visibility: RepositoryVisibility,
+    granted_scopes: Collection[str],
+    now_epoch: float | None,
+) -> list[Mapping[str, Any]]:
+    comments: list[Mapping[str, Any]] = []
+    path: str | None = (
+        f"/repos/{owner}/{repo}/issues/{pull_request}/comments?per_page=100"
+    )
+    seen_paths: set[str] = set()
+    for _ in range(_MAX_SCAN_PAGES):
+        if path is None or path in seen_paths:
+            break
+        seen_paths.add(path)
+        resp = dual_client.execute(
+            "pr_issue_comments",
+            method="GET",
+            path=path,
+            event=event,
+            visibility=visibility,
+            granted_scopes=granted_scopes,
+            credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
+            now_epoch=now_epoch,
+        )
+        if resp.status != 200 or not isinstance(resp.body, list):
+            raise ReviewInputError(
+                "failed to fetch PR issue comments for v6 maintainer state",
+                diagnostic="v6_maintainer_state_load_failed",
+            )
+        for entry in resp.body:
+            if not isinstance(entry, Mapping):
+                raise ReviewInputError(
+                    "malformed PR issue comment entry",
+                    diagnostic="v6_maintainer_state_load_failed",
+                )
+            comments.append(entry)
+        if resp.link_next_url is None:
+            return comments
+        next_url = resp.link_next_url
+        if next_url.startswith("https://"):
+            idx = next_url.find("/repos/")
+            if idx < 0:
+                raise ReviewInputError(
+                    "invalid pagination link while scanning issue comments",
+                    diagnostic="v6_maintainer_state_load_failed",
+                )
+            path = next_url[idx:]
+        else:
+            path = next_url
+    raise ReviewInputError(
+        "exceeded pagination limit scanning PR issue comments",
+        diagnostic="v6_maintainer_state_load_failed",
+    )
+
+
+def _extract_verified_records(
+    comments: Sequence[Mapping[str, Any]],
+    *,
+    expected_app_id: int | None,
+    expected_bot_login: str | None,
+    expected_bot_user_id: int | None,
+) -> list[tuple[int, int | None, V6LedgerRecord]]:
+    """Extract all v6 ledger records strictly from verified App-authored comments."""
+
+    extracted: list[tuple[int, int | None, V6LedgerRecord]] = []
+    for idx, raw_item in enumerate(comments):
+        payload = getattr(raw_item, "payload", raw_item)
+        if not isinstance(payload, Mapping):
+            continue
+        body = payload.get("body")
+        if not isinstance(body, str) or "<!-- reviewsensei:v6:" not in body:
+            continue
+        if not verify_app_authored_record(
+            payload,
+            expected_app_id=expected_app_id,
+            expected_bot_login=expected_bot_login,
+            expected_bot_user_id=expected_bot_user_id,
+        ):
+            # Never trust markers from human or non-App comments.
+            continue
+        cid = payload.get("id")
+        comment_id = cid if type(cid) is int and cid > 0 else None
+        for rec in extract_v6_record_markers(body, strict=True):
+            extracted.append((idx, comment_id, rec))
+    return extracted
+
+
+def _fold_maintainer_state(
+    records_with_meta: Sequence[tuple[int, int | None, V6LedgerRecord]],
+    *,
+    head_sha: str | None = None,
+) -> V6MaintainerState:
+    state_entries: list[tuple[float, int, int, MaintainerStateRecord]] = []
+    for idx, comment_id, rec in records_with_meta:
+        if isinstance(rec, MaintainerStateRecord):
+            state_entries.append(
+                (
+                    _parse_iso_epoch(rec.updated_at),
+                    comment_id if comment_id is not None else 0,
+                    idx,
+                    rec,
+                )
+            )
+    if not state_entries:
+        return V6MaintainerState(head_sha=head_sha)
+
+    state_entries.sort(key=lambda item: (item[0], item[1], item[2]))
+    paused = False
+    dispositions_by_key: dict[tuple[str, str], V6MaintainerDisposition] = {}
+    accepted_coverage: list[str] = []
+    accepted_coverage_seen: set[str] = set()
+    accepted_media: list[str] = []
+    accepted_media_seen: set[str] = set()
+    reassessed_by_head: dict[str, list[str]] = {}
+    latest_record: MaintainerStateRecord | None = None
+
+    for _, _, _, rec in state_entries:
+        latest_record = rec
+        paused = rec.paused
+        for raw_disp in rec.dispositions:
+            disp = V6MaintainerDisposition.from_mapping(
+                raw_disp,
+                fallback_head_sha=rec.pr_head_sha,
+                fallback_actor=rec.actor,
+                fallback_recorded_at=rec.updated_at,
+            )
+            if disp is None:
+                continue
+            dispositions_by_key[(disp.fingerprint, disp.head_sha)] = disp
+        for token in rec.accepted_coverage_heads:
+            if token not in accepted_coverage_seen:
+                accepted_coverage_seen.add(token)
+                accepted_coverage.append(token)
+        for token in rec.accepted_media_heads:
+            if token not in accepted_media_seen:
+                accepted_media_seen.add(token)
+                accepted_media.append(token)
+        if rec.reassessed_human_fingerprints:
+            bucket = reassessed_by_head.setdefault(rec.pr_head_sha, [])
+            for fp in rec.reassessed_human_fingerprints:
+                if fp not in bucket:
+                    bucket.append(fp)
+
+    all_dispositions = tuple(dispositions_by_key.values())
+    if head_sha is not None:
+        active_dispositions = tuple(
+            d for d in all_dispositions if d.head_sha == head_sha
+        )
+        filtered_coverage = tuple(
+            token
+            for token in accepted_coverage
+            if _token_belongs_to_head(token, head_sha)
+        )
+        filtered_media = tuple(
+            token for token in accepted_media if _token_belongs_to_head(token, head_sha)
+        )
+        active_reassessed = tuple(reassessed_by_head.get(head_sha, ()))
+    else:
+        active_dispositions = all_dispositions
+        filtered_coverage = tuple(accepted_coverage)
+        filtered_media = tuple(accepted_media)
+        active_reassessed = ()
+
+    frozen_reassessed_by_head = MappingProxyType(
+        {h: tuple(fps) for h, fps in reassessed_by_head.items()}
+    )
+    return V6MaintainerState(
+        head_sha=head_sha,
+        paused=paused,
+        dispositions=active_dispositions,
+        accepted_coverage=filtered_coverage,
+        accepted_media=filtered_media,
+        reassessed_human_fingerprints=active_reassessed,
+        reassessed_human_by_head=frozen_reassessed_by_head,
+        latest_record=latest_record,
+    )
+
+
+def load_v6_maintainer_state(
+    comments: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    head_sha: str | None = None,
+    dual_client: DualCredentialGitHubClient | None = None,
+    owner: str | None = None,
+    repo: str | None = None,
+    pull_request: int | None = None,
+    event: GitHubEventKind = GitHubEventKind.ISSUE_COMMENT,
+    visibility: RepositoryVisibility = RepositoryVisibility.PUBLIC,
+    granted_scopes: Collection[str] = WORKFLOW_READ_ONLY_SCOPES,
+    expected_app_id: int | None = None,
+    expected_bot_login: str | None = None,
+    expected_bot_user_id: int | None = None,
+    now_epoch: float | None = None,
+) -> V6MaintainerState:
+    """Load and fold verified App-authored ``MaintainerStateRecord`` entries from a PR."""
+
+    if head_sha is not None and _SHA1_40_RE.fullmatch(head_sha) is None:
+        raise ReviewInputError(
+            f"head_sha must be a 40-char lowercase hex SHA, got {head_sha!r}",
+            diagnostic="v6_invalid_head_sha",
+        )
+    if comments is None:
+        if (
+            dual_client is None
+            or not isinstance(owner, str)
+            or not owner.strip()
+            or not isinstance(repo, str)
+            or not repo.strip()
+            or type(pull_request) is not int
+            or pull_request <= 0
+        ):
+            raise ReviewInputError(
+                "load_v6_maintainer_state requires comments or dual_client + PR coordinates",
+                diagnostic="v6_maintainer_state_load_failed",
+            )
+        resolved_comments: Sequence[Mapping[str, Any]] = _fetch_issue_comments(
+            dual_client,
+            owner=owner,
+            repo=repo,
+            pull_request=pull_request,
+            event=event,
+            visibility=visibility,
+            granted_scopes=granted_scopes,
+            now_epoch=now_epoch,
+        )
+    else:
+        resolved_comments = comments
+
+    records = _extract_verified_records(
+        resolved_comments,
+        expected_app_id=expected_app_id,
+        expected_bot_login=expected_bot_login,
+        expected_bot_user_id=expected_bot_user_id,
+    )
+    return _fold_maintainer_state(records, head_sha=head_sha)
+
+
+@dataclass(frozen=True)
+class _VerifiedFinding:
+    fingerprint: str
+    concern: str | None
+    path: str
+    line: int | None
+    blocking: bool
+    needs_human: bool
+    head_sha: str
+    body: str
+
+
+def _finding_from_mapping(
+    raw: Mapping[str, Any], *, head_sha: str
+) -> _VerifiedFinding | None:
+    path = raw.get("path")
+    body = raw.get("body")
+    if not isinstance(path, str) or not path.strip():
+        return None
+    if not isinstance(body, str) or not body.strip():
+        return None
+    raw_line = raw.get("line")
+    line = raw_line if type(raw_line) is int and raw_line >= 1 else None
+    raw_side = raw.get("side")
+    if isinstance(raw_side, str) and raw_side in {"LEFT", "RIGHT", "FILE"}:
+        side = raw_side
+    else:
+        side = "RIGHT" if line is not None else "FILE"
+    if side == "FILE":
+        line = None
+    elif line is None:
+        side = "FILE"
+
+    def _opt_str(key: str) -> str | None:
+        val = raw.get(key)
+        return val.strip() if isinstance(val, str) and val.strip() else None
+
+    def _opt_bool(key: str) -> bool | None:
+        val = raw.get(key)
+        return val if type(val) is bool else None
+
+    blocking_raw = _opt_bool("blocking")
+    effective_blocking = _opt_bool("effective_blocking")
+    needs_human = bool(_opt_bool("needs_human") or False)
+    try:
+        comment = ReviewComment(
+            path=path,
+            line=line,
+            body=body,
+            blocking=blocking_raw,
+            severity=_opt_str("severity"),
+            category=_opt_str("category"),
+            symbol=_opt_str("symbol"),
+            defect_kind=_opt_str("defect_kind"),
+            evidence_id=_opt_str("evidence_id"),
+            side=side,
+            effective_blocking=effective_blocking,
+            needs_human=needs_human,
+        )
+        lifecycle = finding_lifecycle_for_comment(comment)
+    except ReviewSenseiError:
+        return None
+
+    raw_fp = raw.get("fingerprint")
+    if isinstance(raw_fp, str) and _HEX_16_64_RE.fullmatch(raw_fp.lower()):
+        fingerprint = raw_fp.lower()
+    else:
+        fingerprint = lifecycle.fingerprint
+
+    raw_concern = raw.get("concern")
+    concern: str | None = (
+        raw_concern.lower()
+        if isinstance(raw_concern, str) and _HEX_16_64_RE.fullmatch(raw_concern.lower())
+        else lifecycle.concern
+    )
+    return _VerifiedFinding(
+        fingerprint=fingerprint,
+        concern=concern,
+        path=comment.path,
+        line=comment.line,
+        blocking=comment.blocks_approval,
+        needs_human=comment.needs_human,
+        head_sha=head_sha,
+        body=comment.body,
+    )
+
+
+def _reconstruct_result_manifests(
+    records: Sequence[V6LedgerRecord],
+) -> list[UnresolvedResultRecord]:
+    parts_by_op: dict[tuple[str, str, str], dict[int, ResultPartRecord]] = {}
+    manifests: list[ResultManifestRecord] = []
+    for rec in records:
+        if isinstance(rec, ResultPartRecord):
+            parts_by_op.setdefault(
+                (rec.operation_id, rec.pr_head_sha, rec.payload_sha256), {}
+            )[rec.part_index] = rec
+        elif isinstance(rec, ResultManifestRecord):
+            manifests.append(rec)
+
+    reconstructed: list[UnresolvedResultRecord] = []
+    for man in manifests:
+        part_map = parts_by_op.get(
+            (man.operation_id, man.pr_head_sha, man.payload_sha256), {}
+        )
+        part_count = len(man.part_record_ids)
+        if any(idx not in part_map for idx in range(part_count)):
+            continue
+        ordered = [part_map[idx] for idx in range(part_count)]
+        if tuple(p.record_id for p in ordered) != man.part_record_ids:
+            continue
+        findings_list: list[Mapping[str, Any]] = []
+        envelope_parts: dict[str, Any] | None = None
+        for part in ordered:
+            payload = dict(part.part_payload)
+            if "findings" in payload and isinstance(payload["findings"], list):
+                if envelope_parts is None:
+                    envelope_parts = dict(payload)
+                else:
+                    envelope_parts["findings"] = [
+                        *envelope_parts["findings"],
+                        *payload["findings"],
+                    ]
+            elif "items" in payload and isinstance(payload["items"], list):
+                for item in payload["items"]:
+                    if isinstance(item, Mapping):
+                        findings_list.append(item)
+            else:
+                findings_list.append(payload)
+        if envelope_parts is not None:
+            findings_payload: tuple[Mapping[str, Any], ...] = (envelope_parts,)
+        else:
+            findings_payload = tuple(findings_list)
+        try:
+            reconstructed.append(
+                UnresolvedResultRecord(
+                    record_id=man.record_id,
+                    operation_id=man.operation_id,
+                    pr_head_sha=man.pr_head_sha,
+                    payload_sha256=man.payload_sha256,
+                    findings_payload=findings_payload,
+                    required_evidence_digests=man.required_evidence_digests,
+                    artifact_cache_sha256=man.artifact_cache_sha256,
+                )
+            )
+        except ReviewInputError:
+            continue
+    return reconstructed
+
+
+def _reconstruct_batch_plan_manifests(
+    records: Sequence[V6LedgerRecord],
+) -> list[BatchPlanRecord]:
+    parts_by_key: dict[tuple[str, str, str], dict[int, BatchPlanPartRecord]] = {}
+    manifests: list[BatchPlanManifestRecord] = []
+    for rec in records:
+        if isinstance(rec, BatchPlanPartRecord):
+            parts_by_key.setdefault(
+                (rec.operation_id, rec.pr_head_sha, rec.plan_sha256), {}
+            )[rec.part_index] = rec
+        elif isinstance(rec, BatchPlanManifestRecord):
+            manifests.append(rec)
+
+    reconstructed: list[BatchPlanRecord] = []
+    for man in manifests:
+        part_map = parts_by_key.get(
+            (man.operation_id, man.pr_head_sha, man.plan_sha256), {}
+        )
+        if any(idx not in part_map for idx in range(man.total_parts)):
+            continue
+        ordered = [part_map[idx] for idx in range(man.total_parts)]
+        if tuple(p.record_id for p in ordered) != man.part_record_ids:
+            continue
+        batches: list[Mapping[str, Any]] = []
+        non_text: list[Mapping[str, Any]] = []
+        for part in ordered:
+            raw_batches = part.part_payload.get("batches")
+            if isinstance(raw_batches, Sequence) and not isinstance(
+                raw_batches, (str, bytes, bytearray)
+            ):
+                for b in raw_batches:
+                    if isinstance(b, Mapping):
+                        batches.append(b)
+            raw_nt = part.part_payload.get("non_text_changes")
+            if isinstance(raw_nt, Sequence) and not isinstance(
+                raw_nt, (str, bytes, bytearray)
+            ):
+                for nt in raw_nt:
+                    if isinstance(nt, Mapping):
+                        non_text.append(nt)
+        try:
+            reconstructed.append(
+                BatchPlanRecord(
+                    record_id=man.record_id,
+                    operation_id=man.operation_id,
+                    base_sha=man.base_sha,
+                    merge_base_sha=man.merge_base_sha,
+                    pr_head_sha=man.pr_head_sha,
+                    inventory_sha256=man.inventory_sha256,
+                    policy_digest=man.policy_digest,
+                    configuration_digest=man.configuration_digest,
+                    max_provider_calls=man.max_provider_calls,
+                    batches=tuple(batches),
+                    non_text_changes=tuple(non_text),
+                )
+            )
+        except ReviewInputError:
+            continue
+    return reconstructed
+
+
+@dataclass(frozen=True)
+class _LedgerHeadSnapshot:
+    head_sha: str
+    findings_on_head: tuple[_VerifiedFinding, ...]
+    findings_other_heads: tuple[_VerifiedFinding, ...]
+    has_complete_review: bool
+    inventory_sha256: str | None
+    batch_plans: tuple[BatchPlanRecord, ...]
+    batch_outputs: tuple[BatchOutputRecord, ...]
+    progress_hints: tuple[AdvisoryProgressHint, ...]
+    unresolved_records: tuple[UnresolvedResultRecord, ...]
+    review_statuses: tuple[str, ...]
+
+
+def _collect_ledger_snapshot(
+    records_with_meta: Sequence[tuple[int, int | None, V6LedgerRecord]],
+    *,
+    head_sha: str,
+    reviews: Sequence[Mapping[str, Any]] = (),
+    expected_app_id: int | None = None,
+    expected_bot_login: str | None = None,
+    expected_bot_user_id: int | None = None,
+) -> _LedgerHeadSnapshot:
+    all_records = [rec for _, _, rec in records_with_meta]
+    unresolved_all: list[UnresolvedResultRecord] = [
+        rec for rec in all_records if isinstance(rec, UnresolvedResultRecord)
+    ]
+    unresolved_all.extend(_reconstruct_result_manifests(all_records))
+
+    batch_plans_all: list[BatchPlanRecord] = [
+        rec for rec in all_records if isinstance(rec, BatchPlanRecord)
+    ]
+    batch_plans_all.extend(_reconstruct_batch_plan_manifests(all_records))
+    batch_outputs_all = [
+        rec for rec in all_records if isinstance(rec, BatchOutputRecord)
+    ]
+    progress_hints_all = [
+        rec for rec in all_records if isinstance(rec, AdvisoryProgressHint)
+    ]
+
+    plans_on_head = [p for p in batch_plans_all if p.pr_head_sha == head_sha]
+    plan_shas_on_head = {canonical_sha256(record_to_dict(p)) for p in plans_on_head}
+    plan_ops_on_head = {p.operation_id for p in plans_on_head}
+    for rec in all_records:
+        if isinstance(rec, BatchPlanManifestRecord) and rec.pr_head_sha == head_sha:
+            plan_shas_on_head.add(rec.plan_sha256)
+            plan_ops_on_head.add(rec.operation_id)
+
+    unresolved_on_head = [u for u in unresolved_all if u.pr_head_sha == head_sha]
+    head_op_ids = {u.operation_id for u in unresolved_on_head} | plan_ops_on_head
+
+    outputs_on_head = [
+        o
+        for o in batch_outputs_all
+        if o.plan_sha256 in plan_shas_on_head or o.operation_id in plan_ops_on_head
+    ]
+    hints_on_head = [h for h in progress_hints_all if h.operation_id in head_op_ids]
+
+    findings_on_head_map: dict[str, _VerifiedFinding] = {}
+    findings_other_map: dict[str, _VerifiedFinding] = {}
+    review_statuses: list[str] = []
+    inventory_sha256: str | None = (
+        plans_on_head[-1].inventory_sha256 if plans_on_head else None
+    )
+
+    def _add_finding_dict(raw_f: Mapping[str, Any], *, target_head: str) -> None:
+        parsed = _finding_from_mapping(raw_f, head_sha=target_head)
+        if parsed is None:
+            return
+        dest = findings_on_head_map if target_head == head_sha else findings_other_map
+        dest.setdefault(parsed.fingerprint, parsed)
+
+    for u in unresolved_all:
+        for entry in u.findings_payload:
+            if not isinstance(entry, Mapping):
+                continue
+            if "_v6_review_envelope" in entry:
+                if u.pr_head_sha == head_sha:
+                    rs = entry.get("review_status")
+                    if isinstance(rs, str) and rs.strip():
+                        review_statuses.append(rs.strip())
+                    if inventory_sha256 is None and isinstance(
+                        entry.get("inventory_sha256"), str
+                    ):
+                        inventory_sha256 = str(entry["inventory_sha256"])
+                raw_findings = entry.get("findings")
+                if not isinstance(raw_findings, Sequence) or isinstance(
+                    raw_findings, (str, bytes, bytearray)
+                ):
+                    raw_findings = entry.get("comments")
+                if isinstance(raw_findings, Sequence) and not isinstance(
+                    raw_findings, (str, bytes, bytearray)
+                ):
+                    for item in raw_findings:
+                        if isinstance(item, Mapping):
+                            _add_finding_dict(item, target_head=u.pr_head_sha)
+                carried = entry.get("carried_forward_findings")
+                if isinstance(carried, Sequence) and not isinstance(
+                    carried, (str, bytes, bytearray)
+                ):
+                    for item in carried:
+                        if isinstance(item, Mapping):
+                            _add_finding_dict(item, target_head=u.pr_head_sha)
+            else:
+                _add_finding_dict(entry, target_head=u.pr_head_sha)
+
+    for out in outputs_on_head:
+        for item in out.findings:
+            if isinstance(item, Mapping):
+                _add_finding_dict(item, target_head=head_sha)
+
+    for rev in reviews:
+        if not isinstance(rev, Mapping):
+            continue
+        if not verify_app_authored_record(
+            rev,
+            expected_app_id=expected_app_id,
+            expected_bot_login=expected_bot_login,
+            expected_bot_user_id=expected_bot_user_id,
+        ):
+            continue
+        commit_id = rev.get("commit_id")
+        if not isinstance(commit_id, str) or _SHA1_40_RE.fullmatch(commit_id) is None:
+            continue
+        raw_findings = rev.get("findings")
+        if isinstance(raw_findings, Sequence) and not isinstance(
+            raw_findings, (str, bytes, bytearray)
+        ):
+            for item in raw_findings:
+                if isinstance(item, Mapping):
+                    _add_finding_dict(item, target_head=commit_id)
+
+    has_complete_review = "complete" in review_statuses
+    if not has_complete_review and plans_on_head:
+        latest_plan = plans_on_head[-1]
+        planned_ids = {
+            str(b["batch_id"])
+            for b in latest_plan.batches
+            if isinstance(b, Mapping) and isinstance(b.get("batch_id"), str)
+        }
+        completed_ids = {
+            o.batch_id for o in outputs_on_head if o.review_status == "complete"
+        }
+        if planned_ids and planned_ids.issubset(completed_ids) and unresolved_on_head:
+            has_complete_review = True
+
+    return _LedgerHeadSnapshot(
+        head_sha=head_sha,
+        findings_on_head=tuple(findings_on_head_map.values()),
+        findings_other_heads=tuple(findings_other_map.values()),
+        has_complete_review=has_complete_review,
+        inventory_sha256=inventory_sha256,
+        batch_plans=tuple(plans_on_head),
+        batch_outputs=tuple(outputs_on_head),
+        progress_hints=tuple(hints_on_head),
+        unresolved_records=tuple(unresolved_on_head),
+        review_statuses=tuple(review_statuses),
+    )
+
+
+def _format_status_reply(
+    *,
+    snapshot: _LedgerHeadSnapshot,
+    state: V6MaintainerState,
+) -> str:
+    head_short = snapshot.head_sha[:12]
+    disposed_fps = state.disposed_fingerprints_for_head(snapshot.head_sha)
+    reassessed_fps = state.reassessed_fingerprints_for_head(snapshot.head_sha)
+
+    open_blocking = [
+        f
+        for f in snapshot.findings_on_head
+        if f.blocking and f.fingerprint not in disposed_fps
+    ]
+    open_human = [
+        f
+        for f in snapshot.findings_on_head
+        if f.needs_human
+        and f.fingerprint not in disposed_fps
+        and f.fingerprint not in reassessed_fps
+    ]
+
+    total_batches = 0
+    completed_batches = 0
+    remaining_batch_ids: list[str] = []
+    remaining_files: list[str] = []
+    if snapshot.batch_plans:
+        latest_plan = snapshot.batch_plans[-1]
+        latest_plan_sha = canonical_sha256(record_to_dict(latest_plan))
+        done_ids = {
+            o.batch_id
+            for o in snapshot.batch_outputs
+            if o.plan_sha256 == latest_plan_sha
+            or o.operation_id == latest_plan.operation_id
+        }
+        total_batches = len(latest_plan.batches)
+        for batch in latest_plan.batches:
+            bid = str(batch.get("batch_id", ""))
+            if bid in done_ids:
+                completed_batches += 1
+            else:
+                remaining_batch_ids.append(bid)
+                for key in ("paths", "files"):
+                    raw_paths = batch.get(key)
+                    if isinstance(raw_paths, Sequence) and not isinstance(
+                        raw_paths, (str, bytes, bytearray)
+                    ):
+                        for p in raw_paths:
+                            if isinstance(p, str) and p not in remaining_files:
+                                remaining_files.append(p)
+                if (
+                    isinstance(batch.get("path"), str)
+                    and batch["path"] not in remaining_files
+                ):
+                    remaining_files.append(batch["path"])
+        if latest_plan.non_text_changes and not state.is_media_accepted(
+            snapshot.head_sha, inventory_sha256=snapshot.inventory_sha256
+        ):
+            for nt in latest_plan.non_text_changes:
+                nt_path = nt.get("path")
+                if isinstance(nt_path, str) and nt_path not in remaining_files:
+                    remaining_files.append(nt_path)
+
+    active_disps = state.dispositions_for_head(snapshot.head_sha)
+    disp_summary = (
+        ", ".join(
+            f"{d.finding_reference or d.fingerprint[:12]} ({d.action} by @{d.actor})"
+            for d in active_disps
+        )
+        if active_disps
+        else "none"
+    )
+
+    latest_hint = snapshot.progress_hints[-1] if snapshot.progress_hints else None
+    phase_text = latest_hint.recovery_phase if latest_hint is not None else "none"
+    coverage_acc = state.is_coverage_accepted(
+        snapshot.head_sha, inventory_sha256=snapshot.inventory_sha256
+    )
+    media_acc = state.is_media_accepted(
+        snapshot.head_sha, inventory_sha256=snapshot.inventory_sha256
+    )
+
+    lines = [
+        f"### ReviewSensei v6 Status (`{head_short}`)",
+        f"- **Head SHA**: `{snapshot.head_sha}`",
+        f"- **Paused**: `{'yes' if state.paused else 'no'}`",
+        f"- **Open blocking findings**: {len(open_blocking)}",
+        f"- **Open human-decision findings**: {len(open_human)}",
+        f"- **Active dispositions**: {len(active_disps)} ({escape_markdown_text(disp_summary)})",
+        f"- **Coverage accepted**: `{'yes' if coverage_acc else 'no'}` | **Media accepted**: `{'yes' if media_acc else 'no'}`",
+    ]
+    if total_batches > 0:
+        rem_batches = total_batches - completed_batches
+        rem_files_text = (
+            ", ".join(f"`{escape_markdown_text(p)}`" for p in remaining_files[:10])
+            + (
+                f" (+{len(remaining_files) - 10} more)"
+                if len(remaining_files) > 10
+                else ""
+            )
+            if remaining_files
+            else "none"
+        )
+        lines.append(
+            f"- **Batches**: {completed_batches}/{total_batches} complete, {rem_batches} remaining"
+        )
+        lines.append(f"- **Remaining files**: {rem_files_text}")
+    else:
+        lines.append("- **Batches**: 0 planned (remaining: 0)")
+    if latest_hint is not None:
+        lines.append(
+            f"- **Recovery phase**: `{escape_markdown_text(phase_text)}` "
+            f"(stalls={latest_hint.stall_count})"
+        )
+    return "\n".join(lines)
+
+
+def _resolve_disposition_targets(
+    *,
+    references: Sequence[str],
+    fingerprints: Sequence[str],
+    snapshot: _LedgerHeadSnapshot,
+) -> tuple[list[tuple[str, str | None]], str | None, str | None]:
+    """Resolve target references/fingerprints strictly against exact-head findings."""
+
+    fps_on_head = [f.fingerprint for f in snapshot.findings_on_head]
+    assigned = assign_finding_identifiers(fps_on_head) if fps_on_head else {}
+    by_fp = {f.fingerprint: f for f in snapshot.findings_on_head}
+
+    other_fps = [f.fingerprint for f in snapshot.findings_other_heads]
+
+    resolved: list[tuple[str, str | None]] = []
+    seen_fps: set[str] = set()
+
+    for ref in references:
+        if not fps_on_head:
+            if other_fps:
+                try:
+                    resolve_finding_reference(ref, other_fps)
+                    return (
+                        [],
+                        "v6_disposition_target_earlier_head",
+                        f"Finding `{ref}` belongs to an earlier commit, not current head `{snapshot.head_sha[:12]}`. Push-bound dispositions must target findings on the current head.",
+                    )
+                except ReviewInputError:
+                    pass
+            return (
+                [],
+                "v6_disposition_target_not_found",
+                f"Cannot apply disposition for `{ref}`: no verified App-authored findings exist on head `{snapshot.head_sha[:12]}`.",
+            )
+        try:
+            fp = resolve_finding_reference(ref, fps_on_head)
+        except ReviewInputError as exc:
+            msg = str(exc)
+            if "ambiguous" in msg:
+                return (
+                    [],
+                    "v6_disposition_target_ambiguous",
+                    f"Finding reference `{ref}` is ambiguous on head `{snapshot.head_sha[:12]}`; specify a longer ID or full fingerprint.",
+                )
+            if other_fps:
+                try:
+                    resolve_finding_reference(ref, other_fps)
+                    return (
+                        [],
+                        "v6_disposition_target_earlier_head",
+                        f"Finding `{ref}` was reported on an earlier head, not `{snapshot.head_sha[:12]}`.",
+                    )
+                except ReviewInputError:
+                    pass
+            available = ", ".join(assigned.values()) if assigned else "none"
+            return (
+                [],
+                "v6_disposition_target_not_found",
+                f"Finding `{ref}` was not found among verified App-authored findings on head `{snapshot.head_sha[:12]}` (available: {available}).",
+            )
+        if fp not in seen_fps:
+            seen_fps.add(fp)
+            resolved.append((fp, assigned.get(fp)))
+
+    for raw_fp in fingerprints:
+        target = raw_fp.lower()
+        exact_matches = [fp for fp in fps_on_head if fp == target]
+        if not exact_matches:
+            exact_matches = [fp for fp in fps_on_head if fp.startswith(target)]
+        if not exact_matches:
+            exact_matches = [
+                f.fingerprint
+                for f in snapshot.findings_on_head
+                if f.concern is not None
+                and (f.concern == target or f.concern.startswith(target))
+            ]
+        if len(exact_matches) == 1:
+            fp = exact_matches[0]
+            if fp not in seen_fps:
+                seen_fps.add(fp)
+                resolved.append((fp, assigned.get(fp)))
+            continue
+        if len(exact_matches) > 1:
+            return (
+                [],
+                "v6_disposition_target_ambiguous",
+                f"Fingerprint `{raw_fp}` matched multiple findings on head `{snapshot.head_sha[:12]}`; provide the full 64-character fingerprint.",
+            )
+        # Check whether it belonged to an earlier head for a clearer error message.
+        earlier_match = any(
+            fp == target or fp.startswith(target) for fp in other_fps
+        ) or any(
+            f.concern is not None
+            and (f.concern == target or f.concern.startswith(target))
+            for f in snapshot.findings_other_heads
+        )
+        if earlier_match:
+            return (
+                [],
+                "v6_disposition_target_earlier_head",
+                f"Finding `{raw_fp}` belongs to an earlier commit, not current head `{snapshot.head_sha[:12]}`. Dispositions are bound to an exact commit SHA.",
+            )
+        available = (
+            ", ".join(f"{assigned[fp]} (`{fp[:12]}`)" for fp in by_fp)
+            if by_fp
+            else "none"
+        )
+        return (
+            [],
+            "v6_disposition_target_not_found",
+            f"Target finding `{raw_fp}` was not found among verified App-authored findings on head `{snapshot.head_sha[:12]}` (available: {available}).",
+        )
+
+    if not resolved:
+        return (
+            [],
+            "v6_disposition_target_not_found",
+            f"No target finding was specified for disposition on head `{snapshot.head_sha[:12]}`.",
+        )
+    return resolved, None, None
+
+
+def _build_next_state_record(
+    *,
+    previous_state: V6MaintainerState,
+    operation_id: str,
+    head_sha: str,
+    paused: bool,
+    extra_dispositions: Sequence[V6MaintainerDisposition] = (),
+    extra_coverage_token: str | None = None,
+    extra_media_token: str | None = None,
+    actor: str,
+    updated_at: str,
+) -> tuple[MaintainerStateRecord, V6MaintainerState]:
+    merged_dispositions: dict[tuple[str, str], V6MaintainerDisposition] = {
+        (d.fingerprint, d.head_sha): d for d in previous_state.dispositions
+    }
+    for disp in extra_dispositions:
+        merged_dispositions[(disp.fingerprint, disp.head_sha)] = disp
+
+    cov_list = list(previous_state.accepted_coverage)
+    if extra_coverage_token is not None and extra_coverage_token not in cov_list:
+        cov_list.append(extra_coverage_token)
+
+    media_list = list(previous_state.accepted_media)
+    if extra_media_token is not None and extra_media_token not in media_list:
+        media_list.append(extra_media_token)
+
+    reassessed_for_head = tuple(
+        previous_state.reassessed_fingerprints_for_head(head_sha)
+    )
+    record_seed = {
+        "operation_id": operation_id,
+        "pr_head_sha": head_sha,
+        "paused": paused,
+        "dispositions": [d.to_dict() for d in merged_dispositions.values()],
+        "accepted_coverage_heads": cov_list,
+        "accepted_media_heads": media_list,
+        "reassessed_human_fingerprints": list(reassessed_for_head),
+        "actor": actor,
+        "updated_at": updated_at,
+    }
+    digest_suffix = canonical_sha256(record_seed)[:12]
+    record = MaintainerStateRecord(
+        record_id=f"maintainer-state:{operation_id}:{digest_suffix}",
+        operation_id=operation_id,
+        pr_head_sha=head_sha,
+        paused=paused,
+        dispositions=tuple(d.to_dict() for d in merged_dispositions.values()),
+        accepted_coverage_heads=tuple(cov_list),
+        accepted_media_heads=tuple(media_list),
+        reassessed_human_fingerprints=reassessed_for_head,
+        actor=actor,
+        updated_at=updated_at,
+    )
+
+    reassessed_map = dict(previous_state.reassessed_human_by_head)
+    if reassessed_for_head:
+        reassessed_map[head_sha] = reassessed_for_head
+    updated_state = V6MaintainerState(
+        head_sha=head_sha,
+        paused=paused,
+        dispositions=tuple(
+            d for d in merged_dispositions.values() if d.head_sha == head_sha
+        ),
+        accepted_coverage=tuple(
+            t for t in cov_list if _token_belongs_to_head(t, head_sha)
+        ),
+        accepted_media=tuple(
+            t for t in media_list if _token_belongs_to_head(t, head_sha)
+        ),
+        reassessed_human_fingerprints=reassessed_for_head,
+        reassessed_human_by_head=MappingProxyType(reassessed_map),
+        latest_record=record,
+    )
+    return record, updated_state
+
+
+def execute_v6_maintainer_command(
+    *,
+    body: str,
+    actor: str,
+    head_sha: str,
+    comments: Sequence[Mapping[str, Any]] | None = None,
+    dual_client: DualCredentialGitHubClient | None = None,
+    owner: str | None = None,
+    repo: str | None = None,
+    pull_request: int | None = None,
+    event: GitHubEventKind = GitHubEventKind.ISSUE_COMMENT,
+    visibility: RepositoryVisibility = RepositoryVisibility.PUBLIC,
+    granted_scopes: Collection[str] = WORKFLOW_READ_ONLY_SCOPES,
+    operation_id: str | None = None,
+    inventory_sha256: str | None = None,
+    reviews: Sequence[Mapping[str, Any]] = (),
+    actor_association: str | None = None,
+    actor_user_type: str | None = None,
+    expected_app_id: int | None = None,
+    expected_bot_login: str | None = None,
+    expected_bot_user_id: int | None = None,
+    has_complete_review: bool | None = None,
+    now_epoch: float | None = None,
+) -> V6MaintainerCommandResult:
+    """Parse and execute a PR-resident v6 maintainer command comment."""
+
+    if _SHA1_40_RE.fullmatch(head_sha) is None:
+        raise ReviewInputError(
+            f"head_sha must be a 40-char lowercase hex SHA, got {head_sha!r}",
+            diagnostic="v6_invalid_head_sha",
+        )
+    if not isinstance(actor, str) or not actor.strip():
+        raise ReviewInputError(
+            "actor must be a non-empty string",
+            diagnostic="v6_invalid_actor",
+        )
+
+    resolved_comments: Sequence[Mapping[str, Any]]
+    if comments is None:
+        if (
+            dual_client is None
+            or not isinstance(owner, str)
+            or not owner.strip()
+            or not isinstance(repo, str)
+            or not repo.strip()
+            or type(pull_request) is not int
+            or pull_request <= 0
+        ):
+            raise ReviewInputError(
+                "execute_v6_maintainer_command requires comments or dual_client + PR coordinates",
+                diagnostic="v6_maintainer_state_load_failed",
+            )
+        resolved_comments = _fetch_issue_comments(
+            dual_client,
+            owner=owner,
+            repo=repo,
+            pull_request=pull_request,
+            event=event,
+            visibility=visibility,
+            granted_scopes=granted_scopes,
+            now_epoch=now_epoch,
+        )
+    else:
+        resolved_comments = comments
+
+    verified_records = _extract_verified_records(
+        resolved_comments,
+        expected_app_id=expected_app_id,
+        expected_bot_login=expected_bot_login,
+        expected_bot_user_id=expected_bot_user_id,
+    )
+    current_state = _fold_maintainer_state(verified_records, head_sha=head_sha)
+
+    app_slug = expected_bot_login or _DEFAULT_APP_SLUG
+    if actor_association is not None or actor_user_type is not None:
+        assoc = actor_association if actor_association is not None else "OWNER"
+        if not authorized_maintainer(
+            login=actor,
+            user_type=actor_user_type or "User",
+            association=assoc,
+            app_slug=app_slug,
+        ):
+            return V6MaintainerCommandResult(
+                action="unauthorized",
+                applied=False,
+                paused=current_state.paused,
+                reply_body=f"@{escape_markdown_text(actor)} is not authorized to run ReviewSensei maintainer commands (requires OWNER, MEMBER, or COLLABORATOR).",
+                updated_state=current_state,
+                diagnostic="v6_unauthorized_maintainer_command",
+            )
+    elif actor.casefold() == app_slug.casefold():
+        return V6MaintainerCommandResult(
+            action="unauthorized",
+            applied=False,
+            paused=current_state.paused,
+            reply_body="App accounts cannot invoke maintainer commands.",
+            updated_state=current_state,
+            diagnostic="v6_unauthorized_maintainer_command",
+        )
+
+    try:
+        command = parse_maintainer_command(body, actor=actor, head_sha=head_sha)
+    except ReviewInputError as exc:
+        return V6MaintainerCommandResult(
+            action="invalid-command",
+            applied=False,
+            paused=current_state.paused,
+            reply_body=f"Invalid maintainer command: {redact_secrets(str(exc))}",
+            updated_state=current_state,
+            diagnostic="v6_invalid_maintainer_command",
+        )
+
+    if command is None:
+        return V6MaintainerCommandResult(
+            action="not-a-command",
+            applied=False,
+            paused=current_state.paused,
+            reply_body="",
+            updated_state=current_state,
+            diagnostic="not_a_command",
+        )
+
+    snapshot = _collect_ledger_snapshot(
+        verified_records,
+        head_sha=head_sha,
+        reviews=reviews,
+        expected_app_id=expected_app_id,
+        expected_bot_login=expected_bot_login,
+        expected_bot_user_id=expected_bot_user_id,
+    )
+    effective_complete_review = (
+        has_complete_review
+        if has_complete_review is not None
+        else snapshot.has_complete_review
+    )
+    effective_inventory_sha = (
+        inventory_sha256
+        if isinstance(inventory_sha256, str) and inventory_sha256.strip()
+        else snapshot.inventory_sha256
+    )
+    effective_op_id = operation_id or f"v6:cmd:{head_sha[:12]}:{command.action}"
+    now_iso = _utc_iso(now_epoch)
+
+    if command.action == "status":
+        reply = _format_status_reply(snapshot=snapshot, state=current_state)
+        return V6MaintainerCommandResult(
+            action="status",
+            applied=False,
+            paused=current_state.paused,
+            reply_body=reply,
+            updated_state=current_state,
+        )
+
+    if command.action == "pause":
+        reply = (
+            f"Automated ReviewSensei reviews are now **paused** (head `{head_sha[:12]}`). "
+            "Comment `@reviewsensei review continue` to resume."
+        )
+        record, next_state = _build_next_state_record(
+            previous_state=current_state,
+            operation_id=effective_op_id,
+            head_sha=head_sha,
+            paused=True,
+            actor=actor,
+            updated_at=now_iso,
+        )
+        return V6MaintainerCommandResult(
+            action="pause",
+            applied=True,
+            paused=True,
+            reply_body=reply,
+            state_record=record,
+            state_comment_body=format_maintainer_state_comment(record, summary=reply),
+            updated_state=next_state,
+        )
+
+    if command.action == "continue":
+        trigger_review = not effective_complete_review
+        reply = (
+            f"Automated ReviewSensei reviews **resumed** for `{head_sha[:12]}`; "
+            + (
+                "no complete review exists for this head, so a review will be triggered."
+                if trigger_review
+                else "the current head already has a complete review."
+            )
+        )
+        record, next_state = _build_next_state_record(
+            previous_state=current_state,
+            operation_id=effective_op_id,
+            head_sha=head_sha,
+            paused=False,
+            actor=actor,
+            updated_at=now_iso,
+        )
+        return V6MaintainerCommandResult(
+            action="continue",
+            applied=True,
+            paused=False,
+            reply_body=reply,
+            state_record=record,
+            state_comment_body=format_maintainer_state_comment(record, summary=reply),
+            updated_state=next_state,
+            should_trigger_review=trigger_review,
+        )
+
+    if command.action == "verify":
+        active_disps = current_state.dispositions_for_head(head_sha)
+        disp_note = (
+            f" ({len(active_disps)} active head-bound disposition(s) loaded)"
+            if active_disps
+            else ""
+        )
+        reply = (
+            f"Targeted verification review requested for `{head_sha[:12]}`{disp_note}. "
+            "Check run and approval eligibility will be re-evaluated."
+        )
+        return V6MaintainerCommandResult(
+            action="verify",
+            applied=True,
+            paused=current_state.paused,
+            reply_body=reply,
+            updated_state=current_state,
+            should_trigger_review=True,
+            should_refresh_check=True,
+            should_recheck_approval=True,
+        )
+
+    if command.action == "reenroll":
+        trigger_review = not effective_complete_review
+        reply = (
+            f"Re-enrolled `{head_sha[:12]}` cleanly (v6 sessions have no round-count cap)"
+            + ("; triggering review." if trigger_review else ".")
+        )
+        record, next_state = _build_next_state_record(
+            previous_state=current_state,
+            operation_id=effective_op_id,
+            head_sha=head_sha,
+            paused=False,
+            actor=actor,
+            updated_at=now_iso,
+        )
+        return V6MaintainerCommandResult(
+            action="reenroll",
+            applied=True,
+            paused=False,
+            reply_body=reply,
+            state_record=record,
+            state_comment_body=format_maintainer_state_comment(record, summary=reply),
+            updated_state=next_state,
+            should_trigger_review=trigger_review,
+        )
+
+    if command.action in _FINDING_DISPOSITION_ACTIONS:
+        references = command.finding_references or (
+            (command.finding_reference,)
+            if command.finding_reference is not None
+            else ()
+        )
+        fingerprints = command.finding_fingerprints or (
+            (command.finding_fingerprint,)
+            if command.finding_fingerprint is not None and not references
+            else ()
+        )
+        resolved_pairs, err_diag, err_reply = _resolve_disposition_targets(
+            references=references,
+            fingerprints=fingerprints,
+            snapshot=snapshot,
+        )
+        if err_diag is not None or not resolved_pairs:
+            return V6MaintainerCommandResult(
+                action=command.action,
+                applied=False,
+                paused=current_state.paused,
+                reply_body=err_reply
+                or f"Could not resolve target finding on head `{head_sha[:12]}`.",
+                updated_state=current_state,
+                diagnostic=err_diag or "v6_disposition_target_not_found",
+            )
+
+        new_disps = tuple(
+            V6MaintainerDisposition(
+                fingerprint=fp,
+                action=command.action,
+                reason=command.reason or "override",
+                actor=actor,
+                head_sha=head_sha,
+                recorded_at=now_iso,
+                finding_reference=ref_label,
+            )
+            for fp, ref_label in resolved_pairs
+        )
+        resolved_fps = tuple(fp for fp, _ in resolved_pairs)
+        target_labels = ", ".join(
+            f"`{ref_label or fp[:12]}`" for fp, ref_label in resolved_pairs
+        )
+        reply = (
+            f"Recorded human disposition (`{command.action}`) for {target_labels} "
+            f"on head `{head_sha[:12]}` (human decision; not an independently verified fix). "
+            "Refreshing check run and approval eligibility."
+        )
+        record, next_state = _build_next_state_record(
+            previous_state=current_state,
+            operation_id=effective_op_id,
+            head_sha=head_sha,
+            paused=current_state.paused,
+            extra_dispositions=new_disps,
+            actor=actor,
+            updated_at=now_iso,
+        )
+        return V6MaintainerCommandResult(
+            action=command.action,
+            applied=True,
+            paused=current_state.paused,
+            reply_body=reply,
+            state_record=record,
+            state_comment_body=format_maintainer_state_comment(record, summary=reply),
+            updated_state=next_state,
+            should_refresh_check=True,
+            should_recheck_approval=True,
+            resolved_fingerprints=resolved_fps,
+            dispositions=new_disps,
+        )
+
+    if command.action == "accept-coverage-uncertainty":
+        token = _head_binding_token(head_sha, effective_inventory_sha)
+        cov_fp = hashlib.sha256(
+            f"coverage:{head_sha}:{effective_inventory_sha or ''}".encode("utf-8")
+        ).hexdigest()
+        cov_disp = V6MaintainerDisposition(
+            fingerprint=cov_fp,
+            action="accept-coverage-uncertainty",
+            reason=command.reason or "coverage uncertainty accepted",
+            actor=actor,
+            head_sha=head_sha,
+            recorded_at=now_iso,
+            inventory_sha256=effective_inventory_sha,
+        )
+        inv_note = (
+            f" (inventory `{effective_inventory_sha[:12]}`)"
+            if effective_inventory_sha
+            else ""
+        )
+        reply = (
+            f"Accepted partial coverage uncertainty for head `{head_sha[:12]}`{inv_note}. "
+            "Refreshing check run and approval eligibility."
+        )
+        record, next_state = _build_next_state_record(
+            previous_state=current_state,
+            operation_id=effective_op_id,
+            head_sha=head_sha,
+            paused=current_state.paused,
+            extra_dispositions=(cov_disp,),
+            extra_coverage_token=token,
+            actor=actor,
+            updated_at=now_iso,
+        )
+        return V6MaintainerCommandResult(
+            action="accept-coverage-uncertainty",
+            applied=True,
+            paused=current_state.paused,
+            reply_body=reply,
+            state_record=record,
+            state_comment_body=format_maintainer_state_comment(record, summary=reply),
+            updated_state=next_state,
+            should_refresh_check=True,
+            should_recheck_approval=True,
+            dispositions=(cov_disp,),
+        )
+
+    if command.action == "approve-media":
+        token = _head_binding_token(head_sha, effective_inventory_sha)
+        media_fp = hashlib.sha256(
+            f"media:{head_sha}:{effective_inventory_sha or ''}".encode("utf-8")
+        ).hexdigest()
+        media_disp = V6MaintainerDisposition(
+            fingerprint=media_fp,
+            action="approve-media",
+            reason="media files reviewed and approved",
+            actor=actor,
+            head_sha=head_sha,
+            recorded_at=now_iso,
+            inventory_sha256=effective_inventory_sha,
+        )
+        inv_note = (
+            f" (inventory `{effective_inventory_sha[:12]}`)"
+            if effective_inventory_sha
+            else ""
+        )
+        reply = (
+            f"Recorded media/binary file approval for head `{head_sha[:12]}`{inv_note}. "
+            "Refreshing check run and approval eligibility."
+        )
+        record, next_state = _build_next_state_record(
+            previous_state=current_state,
+            operation_id=effective_op_id,
+            head_sha=head_sha,
+            paused=current_state.paused,
+            extra_dispositions=(media_disp,),
+            extra_media_token=token,
+            actor=actor,
+            updated_at=now_iso,
+        )
+        return V6MaintainerCommandResult(
+            action="approve-media",
+            applied=True,
+            paused=current_state.paused,
+            reply_body=reply,
+            state_record=record,
+            state_comment_body=format_maintainer_state_comment(record, summary=reply),
+            updated_state=next_state,
+            should_refresh_check=True,
+            should_recheck_approval=True,
+            dispositions=(media_disp,),
+        )
+
+    raise ReviewInputError(
+        f"unsupported maintainer command action: {command.action!r}",
+        diagnostic="v6_invalid_maintainer_command",
+    )
+
+
+__all__ = [
+    "AUTHORIZED_ASSOCIATIONS",
+    "MAINTAINER_STATE_SCHEMA",
+    "V6MaintainerCommandResult",
+    "V6MaintainerDisposition",
+    "V6MaintainerState",
+    "V6LedgerIntegrityError",
+    "execute_v6_maintainer_command",
+    "format_maintainer_state_comment",
+    "load_v6_maintainer_state",
+]

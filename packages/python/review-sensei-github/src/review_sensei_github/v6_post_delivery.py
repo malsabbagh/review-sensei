@@ -8,12 +8,21 @@ from datetime import datetime, timezone
 from typing import Any
 
 from review_sensei.configuration import ProductConfiguration, default_configuration
+from review_sensei.context import finding_lifecycle_for_comment
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
+from review_sensei.human_file_review import (
+    is_human_confirmable_file,
+    is_human_confirmable_hunk,
+)
 from review_sensei.models import ReviewComment, ReviewResult
 
 from .approval import (
+    approval_facts_from_result,
     approval_withheld_diagnostic,
-    evaluate_auto_approval,
+    evaluate_approval_facts,
+    has_blocking_findings,
+    has_human_adjudication_findings,
+    has_uncertain_findings,
     qualification_state_for_publication,
 )
 from .checks import (
@@ -24,6 +33,7 @@ from .checks import (
     REVIEW_POLICY_MODES,
     CheckOutcome,
     check_outcome_for_result,
+    review_check_outcome,
 )
 from .errors import (
     GitHubHTTPError,
@@ -38,6 +48,7 @@ from .v6_credential_matrix import (
     GitHubEventKind,
     RepositoryVisibility,
 )
+from .v6_maintainer_commands import V6MaintainerState
 from .v6_recovery_engine import (
     RecoveryCompleted,
     RecoveryHold,
@@ -135,20 +146,20 @@ def _utc_iso(epoch_seconds: float) -> str:
     )
 
 
-def _reconstruct_review_result(
+def _reconstruct_review_envelope_details(
     published_payloads: Sequence[Mapping[str, Any]],
-) -> tuple[ReviewResult, bool]:
-    """Reconstruct ``ReviewResult`` from delivered payloads.
-
-    Returns ``(result, has_trusted_envelope)``. Without a complete
-    ``reviewsensei:v6:review_envelope:v1`` envelope, returns an incomplete
-    fail-closed ``ReviewResult`` so checks stay non-passing and auto-approval
-    is withheld.
-    """
+) -> tuple[ReviewResult, bool, list[dict[str, Any]], str | None]:
+    """Reconstruct ``ReviewResult``, raw findings metadata, and inventory digest."""
 
     if len(published_payloads) == 1 and isinstance(published_payloads[0], Mapping):
         envelope = published_payloads[0]
         if envelope.get("_v6_review_envelope") == _REVIEW_ENVELOPE_VERSION:
+            raw_inv_sha = envelope.get("inventory_sha256")
+            envelope_inv_sha = (
+                raw_inv_sha.strip()
+                if isinstance(raw_inv_sha, str) and raw_inv_sha.strip()
+                else None
+            )
             raw_comments = envelope.get("findings")
             if not isinstance(raw_comments, Sequence) or isinstance(
                 raw_comments, (str, bytes, bytearray)
@@ -209,12 +220,14 @@ def _reconstruct_review_result(
             except ReviewInputError:
                 return (
                     ReviewResult(
-                        summary="",
+                        summary="Review incomplete.",
                         comments=(),
                         provider="unknown",
                         review_status="incomplete",
                     ),
                     False,
+                    [],
+                    envelope_inv_sha,
                 )
             # When review_verdict is absent, preserve explicit admission flags
             # carried on the App-authored PR-resident envelope.
@@ -235,17 +248,135 @@ def _reconstruct_review_result(
                         replace(comment, **updates) if updates else comment
                     )
                 parsed = replace(parsed, comments=tuple(restored_comments))
-            return parsed, True
+            return parsed, True, comments_list, envelope_inv_sha
 
     return (
         ReviewResult(
-            summary="",
+            summary="Review incomplete.",
             comments=(),
             provider="unknown",
             review_status="incomplete",
         ),
         False,
+        [],
+        None,
     )
+
+
+def _reconstruct_review_result(
+    published_payloads: Sequence[Mapping[str, Any]],
+) -> tuple[ReviewResult, bool]:
+    """Reconstruct ``ReviewResult`` from delivered payloads.
+
+    Returns ``(result, has_trusted_envelope)``. Without a complete
+    ``reviewsensei:v6:review_envelope:v1`` envelope, returns an incomplete
+    fail-closed ``ReviewResult`` so checks stay non-passing and auto-approval
+    is withheld.
+    """
+
+    parsed, has_envelope, _, _ = _reconstruct_review_envelope_details(
+        published_payloads
+    )
+    return parsed, has_envelope
+
+
+def _comment_candidate_fingerprints(
+    comment: ReviewComment, raw_c: Mapping[str, Any] | None
+) -> set[str]:
+    fps: set[str] = set()
+    try:
+        fps.add(finding_lifecycle_for_comment(comment).fingerprint)
+    except ReviewSenseiError:
+        pass
+    if isinstance(raw_c, Mapping):
+        raw_fp = raw_c.get("fingerprint")
+        if isinstance(raw_fp, str) and raw_fp.strip():
+            fps.add(raw_fp.strip().lower())
+    return fps
+
+
+def _apply_maintainer_clearances(
+    result: ReviewResult,
+    raw_comments: Sequence[Mapping[str, Any]],
+    *,
+    disposed_fps: frozenset[str],
+    cleared_human_fps: frozenset[str],
+) -> ReviewResult:
+    """Filter head-bound disposed findings and reassessed human findings from result gates."""
+
+    if not disposed_fps and not cleared_human_fps:
+        return result
+
+    updated_comments: list[ReviewComment] = []
+    for index, comment in enumerate(result.comments):
+        raw_c = raw_comments[index] if index < len(raw_comments) else None
+        candidates = _comment_candidate_fingerprints(comment, raw_c)
+        if candidates & disposed_fps:
+            updated_comments.append(
+                replace(comment, effective_blocking=False, needs_human=False)
+            )
+        elif comment.needs_human and (candidates & cleared_human_fps):
+            updated_comments.append(replace(comment, needs_human=False))
+        else:
+            updated_comments.append(comment)
+
+    updated_lifecycles = result.finding_lifecycles
+    if result.finding_lifecycles and disposed_fps:
+        updated_lifecycles = tuple(
+            replace(lc, state="fixed")
+            if lc.fingerprint in disposed_fps and lc.state == "uncertain"
+            else lc
+            for lc in result.finding_lifecycles
+        )
+
+    return replace(
+        result,
+        comments=tuple(updated_comments),
+        finding_lifecycles=updated_lifecycles,
+    )
+
+
+def _effective_coverage_flags(
+    result: ReviewResult,
+    *,
+    head_sha: str,
+    maintainer_state: V6MaintainerState | None,
+    inventory_sha256: str | None,
+) -> tuple[bool, bool]:
+    """Return ``(coverage_uncertainty_accepted, mixed_coverage_satisfied)`` for exact head."""
+
+    if maintainer_state is None:
+        return False, False
+    if result.persistence_status == "capacity-exceeded":
+        return False, False
+    if result.review_status != "partial":
+        return False, False
+    if result.coverage is not None and not result.coverage.enumeration_complete:
+        return False, False
+
+    cov_accepted = maintainer_state.is_coverage_accepted(
+        head_sha, inventory_sha256=inventory_sha256
+    )
+    media_accepted = maintainer_state.is_media_accepted(
+        head_sha, inventory_sha256=inventory_sha256
+    )
+    mixed_satisfied = False
+    if media_accepted:
+        if result.coverage is None:
+            mixed_satisfied = True
+        else:
+            uncovered_files_ok = all(
+                is_human_confirmable_file(entry)
+                for entry in result.coverage.files
+                if entry.outcome != "reviewed"
+            )
+            uncovered_hunks_ok = all(
+                is_human_confirmable_hunk(entry)
+                for entry in result.coverage.hunks
+                if entry.outcome != "reviewed"
+            )
+            mixed_satisfied = uncovered_files_ok and uncovered_hunks_ok
+    return cov_accepted, mixed_satisfied
 
 
 def _scan_review_threads(
@@ -534,13 +665,48 @@ def _publish_check_run(
     recovery_outcome: RecoveryOutcome | None,
     configuration: ProductConfiguration,
     now_epoch: float | None,
+    maintainer_state: V6MaintainerState | None = None,
+    disposed_fps: frozenset[str] = frozenset(),
+    cleared_human_fps: frozenset[str] = frozenset(),
+    inventory_sha256: str | None = None,
 ) -> tuple[int | None, str | None, tuple[str, ...]]:
     policy = _review_policy(configuration)
     if outcome_status == "completed" and isinstance(
         recovery_outcome, RecoveryCompleted
     ):
-        result, _ = _reconstruct_review_result(recovery_outcome.published_payloads)
-        check_outcome = check_outcome_for_result(result, policy=policy)
+        result, _, raw_comments, envelope_inv_sha = (
+            _reconstruct_review_envelope_details(recovery_outcome.published_payloads)
+        )
+        effective_result = _apply_maintainer_clearances(
+            result,
+            raw_comments,
+            disposed_fps=disposed_fps,
+            cleared_human_fps=cleared_human_fps,
+        )
+        effective_inv_sha = inventory_sha256 or envelope_inv_sha
+        cov_accepted, mixed_satisfied = _effective_coverage_flags(
+            effective_result,
+            head_sha=head_sha,
+            maintainer_state=maintainer_state,
+            inventory_sha256=effective_inv_sha,
+        )
+        if cov_accepted:
+            check_outcome = review_check_outcome(
+                policy=policy,
+                review_status=effective_result.review_status,
+                required_fixes=has_blocking_findings(effective_result),
+                required_decisions=has_human_adjudication_findings(effective_result),
+                has_uncertain_findings=has_uncertain_findings(effective_result),
+                mixed_coverage_satisfied=mixed_satisfied,
+                coverage_uncertainty_accepted=True,
+                review_verdict=effective_result.review_verdict,
+            )
+        else:
+            check_outcome = check_outcome_for_result(
+                effective_result,
+                policy=policy,
+                mixed_coverage_satisfied=mixed_satisfied,
+            )
     elif outcome_status == "paused" and isinstance(recovery_outcome, RecoveryPaused):
         check_outcome = _paused_check_outcome(recovery_outcome, policy=policy)
     else:
@@ -665,6 +831,8 @@ def _evaluate_open_app_blocking_threads(
     granted_scopes: Collection[str],
     app_slug: str,
     now_epoch: float | None,
+    disposed_fps: frozenset[str] = frozenset(),
+    cleared_human_fps: frozenset[str] = frozenset(),
 ) -> bool | None:
     """Return True if any unresolved blocking/human/unclassified App thread exists, False if none, None if scan failed."""
 
@@ -698,12 +866,20 @@ def _evaluate_open_app_blocking_threads(
             return None
         if not is_app:
             continue
-        scope = finding_publication_scope(root.get("body"))
+        root_body = root.get("body")
+        scope = finding_publication_scope(root_body)
         if scope is None:
             return True
         if scope[:2] != (repository_id, pull_request):
             continue
-        if scope[4] or scope[5] is True:
+        fp = finding_fingerprint_from_body(root_body)
+        if scope[4]:
+            if fp is not None and fp in disposed_fps:
+                continue
+            return True
+        if scope[5] is True:
+            if fp is not None and (fp in disposed_fps or fp in cleared_human_fps):
+                continue
             return True
     return False
 
@@ -724,12 +900,30 @@ def _maybe_publish_approval(
     expected_bot_login: str | None,
     expected_bot_user_id: int | None,
     now_epoch: float | None,
+    maintainer_state: V6MaintainerState | None = None,
+    disposed_fps: frozenset[str] = frozenset(),
+    cleared_human_fps: frozenset[str] = frozenset(),
+    inventory_sha256: str | None = None,
 ) -> tuple[int | None, tuple[str, ...]]:
-    result, has_envelope = _reconstruct_review_result(
-        recovery_outcome.published_payloads
+    result, has_envelope, raw_comments, envelope_inv_sha = (
+        _reconstruct_review_envelope_details(recovery_outcome.published_payloads)
     )
     if not has_envelope:
         return None, ("review_incomplete",)
+
+    effective_result = _apply_maintainer_clearances(
+        result,
+        raw_comments,
+        disposed_fps=disposed_fps,
+        cleared_human_fps=cleared_human_fps,
+    )
+    effective_inv_sha = inventory_sha256 or envelope_inv_sha
+    cov_accepted, mixed_satisfied = _effective_coverage_flags(
+        effective_result,
+        head_sha=head_sha,
+        maintainer_state=maintainer_state,
+        inventory_sha256=effective_inv_sha,
+    )
 
     app_slug = expected_bot_login or _DEFAULT_APP_SLUG
     try:
@@ -813,20 +1007,26 @@ def _maybe_publish_approval(
             granted_scopes=granted_scopes,
             app_slug=app_slug,
             now_epoch=now_epoch,
+            disposed_fps=disposed_fps,
+            cleared_human_fps=cleared_human_fps,
         )
     except (GitHubHTTPError, ReviewSenseiError):
         has_open_threads = None
 
     qualification = qualification_state_for_publication(
-        provider=result.provider,
-        model=result.model,
+        provider=effective_result.provider,
+        model=effective_result.model,
     )
-    decision = evaluate_auto_approval(
+    facts = approval_facts_from_result(
+        effective_result,
         enabled=True,
         app_authored=app_authored,
-        result=result,
-        has_open_review_threads=has_open_threads,
         qualification=qualification,
+        has_open_review_threads=has_open_threads,
+    )
+    decision = evaluate_approval_facts(
+        facts,
+        coverage_uncertainty_accepted=(cov_accepted or mixed_satisfied),
     )
     if not decision.approved:
         return None, (approval_withheld_diagnostic(decision),)
@@ -886,6 +1086,9 @@ def run_v6_post_delivery(
     expected_bot_login: str | None = None,
     expected_bot_user_id: int | None = None,
     now_epoch: float | None = None,
+    maintainer_state: V6MaintainerState | None = None,
+    reassessed_human_fingerprints: Collection[str] = (),
+    inventory_sha256: str | None = None,
 ) -> V6PostDeliveryOutcome:
     """Execute v6 post-delivery thread resolution, check-run publishing, and auto-approval."""
 
@@ -898,6 +1101,23 @@ def run_v6_post_delivery(
     check_run_id: int | None = None
     check_conclusion: str | None = None
     approval_review_id: int | None = None
+
+    disposed_fps = (
+        maintainer_state.disposed_fingerprints_for_head(head_sha)
+        if maintainer_state is not None
+        else frozenset()
+    )
+    param_reassessed = frozenset(
+        fp.strip().lower()
+        for fp in reassessed_human_fingerprints
+        if isinstance(fp, str) and fp.strip()
+    )
+    state_reassessed = (
+        maintainer_state.reassessed_fingerprints_for_head(head_sha)
+        if maintainer_state is not None
+        else frozenset()
+    )
+    cleared_human_fps = param_reassessed | state_reassessed
 
     if (
         outcome_status == "completed"
@@ -936,6 +1156,10 @@ def run_v6_post_delivery(
             recovery_outcome=recovery_outcome,
             configuration=effective_config,
             now_epoch=now_epoch,
+            maintainer_state=maintainer_state,
+            disposed_fps=disposed_fps,
+            cleared_human_fps=cleared_human_fps,
+            inventory_sha256=inventory_sha256,
         )
         diagnostics.extend(check_diags)
 
@@ -961,6 +1185,10 @@ def run_v6_post_delivery(
             expected_bot_login=expected_bot_login,
             expected_bot_user_id=expected_bot_user_id,
             now_epoch=now_epoch,
+            maintainer_state=maintainer_state,
+            disposed_fps=disposed_fps,
+            cleared_human_fps=cleared_human_fps,
+            inventory_sha256=inventory_sha256,
         )
         diagnostics.extend(approval_diags)
 

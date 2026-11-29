@@ -43,6 +43,7 @@ BATCH_DISPATCH_SCHEMA = "reviewsensei:v6:batch-dispatch:v1"
 BATCH_ATTEMPT_SCHEMA = "reviewsensei:v6:batch-attempt:v1"
 BATCH_OUTPUT_SCHEMA = "reviewsensei:v6:batch-output:v1"
 PROGRESS_HINT_SCHEMA = "reviewsensei:v6:progress:v1"
+MAINTAINER_STATE_SCHEMA = "reviewsensei:v6:maintainer-state:v1"
 
 MAX_MARKER_ENCODED_BYTES = 65536
 _EFFECT_MARKER_RE = re.compile(
@@ -84,6 +85,7 @@ VALID_V6_RECORD_SCHEMAS: frozenset[str] = frozenset(
         BATCH_ATTEMPT_SCHEMA,
         BATCH_OUTPUT_SCHEMA,
         PROGRESS_HINT_SCHEMA,
+        MAINTAINER_STATE_SCHEMA,
     }
 )
 
@@ -1171,6 +1173,78 @@ class DurableHoldRecord:
             )
 
 
+@dataclass(frozen=True)
+class MaintainerStateRecord:
+    """Immutable App-authored PR-resident maintainer command state record."""
+
+    record_id: str
+    operation_id: str
+    pr_head_sha: str
+    paused: bool = False
+    dispositions: tuple[Mapping[str, Any], ...] = ()
+    accepted_coverage_heads: tuple[str, ...] = ()
+    accepted_media_heads: tuple[str, ...] = ()
+    reassessed_human_fingerprints: tuple[str, ...] = ()
+    actor: str = "reviewsensei[bot]"
+    updated_at: str = "1970-01-01T00:00:00Z"
+    schema: str = MAINTAINER_STATE_SCHEMA
+
+    def __post_init__(self) -> None:
+        if self.schema != MAINTAINER_STATE_SCHEMA:
+            raise ReviewInputError(
+                f"invalid MaintainerStateRecord schema: {self.schema!r}",
+                diagnostic="v6_unknown_schema",
+            )
+        _require_non_empty_str(self.record_id, name="record_id")
+        _require_non_empty_str(self.operation_id, name="operation_id")
+        _require_sha1_40(self.pr_head_sha, name="pr_head_sha")
+        if type(self.paused) is not bool:
+            raise ReviewInputError(
+                "paused must be a strict bool",
+                diagnostic="v6_invalid_ledger_field",
+            )
+        if not isinstance(self.dispositions, Sequence) or isinstance(
+            self.dispositions, (str, bytes, bytearray)
+        ):
+            raise ReviewInputError(
+                "dispositions must be a sequence of mapping objects",
+                diagnostic="v6_invalid_ledger_field",
+            )
+        frozen_dispositions: list[Mapping[str, Any]] = []
+        for idx, item in enumerate(self.dispositions):
+            if not isinstance(item, Mapping):
+                raise ReviewInputError(
+                    f"dispositions[{idx}] must be a mapping",
+                    diagnostic="v6_invalid_ledger_field",
+                )
+            normalized = _to_json_compatible(dict(item))
+            assert_no_secrets_in_mapping(normalized, path=f"dispositions[{idx}]")
+            frozen_dispositions.append(MappingProxyType(normalized))
+        object.__setattr__(self, "dispositions", tuple(frozen_dispositions))
+
+        for field_name, item_label in (
+            ("accepted_coverage_heads", "accepted_coverage_head"),
+            ("accepted_media_heads", "accepted_media_head"),
+            ("reassessed_human_fingerprints", "reassessed_human_fingerprint"),
+        ):
+            raw_seq = getattr(self, field_name)
+            if not isinstance(raw_seq, Sequence) or isinstance(
+                raw_seq, (str, bytes, bytearray)
+            ):
+                raise ReviewInputError(
+                    f"{field_name} must be a sequence of strings",
+                    diagnostic="v6_invalid_ledger_field",
+                )
+            validated = tuple(
+                _require_non_empty_str(item, name=item_label) for item in raw_seq
+            )
+            object.__setattr__(self, field_name, validated)
+
+        _require_non_empty_str(self.actor, name="actor")
+        assert_no_secrets_in_text(self.actor, context="actor")
+        _require_iso8601_utc(self.updated_at, name="updated_at")
+
+
 V6LedgerRecord: TypeAlias = (
     OwnerMarkerRecord
     | WriteIntentRecord
@@ -1187,6 +1261,7 @@ V6LedgerRecord: TypeAlias = (
     | BatchAttemptRecord
     | BatchOutputRecord
     | AdvisoryProgressHint
+    | MaintainerStateRecord
 )
 
 
@@ -1399,6 +1474,20 @@ def record_to_dict(record: V6LedgerRecord) -> dict[str, Any]:
             "stall_count": record.stall_count,
             "last_progress_digest": record.last_progress_digest,
             "transient_error_count": record.transient_error_count,
+        }
+    if isinstance(record, MaintainerStateRecord):
+        return {
+            "schema": record.schema,
+            "record_id": record.record_id,
+            "operation_id": record.operation_id,
+            "pr_head_sha": record.pr_head_sha,
+            "paused": record.paused,
+            "dispositions": _to_json_compatible(record.dispositions),
+            "accepted_coverage_heads": list(record.accepted_coverage_heads),
+            "accepted_media_heads": list(record.accepted_media_heads),
+            "reassessed_human_fingerprints": list(record.reassessed_human_fingerprints),
+            "actor": record.actor,
+            "updated_at": record.updated_at,
         }
     raise ReviewInputError(
         f"unsupported v6 ledger record type: {type(record).__name__}",
@@ -2078,6 +2167,68 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 provider_calls=provider_calls,
             )
 
+        if schema == MAINTAINER_STATE_SCHEMA:
+            expected_keys = {
+                "schema",
+                "record_id",
+                "operation_id",
+                "pr_head_sha",
+                "paused",
+                "dispositions",
+                "accepted_coverage_heads",
+                "accepted_media_heads",
+                "reassessed_human_fingerprints",
+                "actor",
+                "updated_at",
+            }
+            if set(payload.keys()) != expected_keys:
+                raise V6LedgerIntegrityError(
+                    "MaintainerStateRecord has unexpected or missing keys",
+                    diagnostic="v6_malformed_marker",
+                )
+            raw_paused = payload["paused"]
+            if type(raw_paused) is not bool:
+                raise V6LedgerIntegrityError(
+                    "field 'paused' must be a strict bool",
+                    diagnostic="v6_malformed_marker",
+                )
+            raw_dispositions = payload["dispositions"]
+            if not isinstance(raw_dispositions, (list, tuple)) or any(
+                not isinstance(item, Mapping) for item in raw_dispositions
+            ):
+                raise V6LedgerIntegrityError(
+                    "field 'dispositions' must be a list or tuple of mappings",
+                    diagnostic="v6_malformed_marker",
+                )
+            for list_field in (
+                "accepted_coverage_heads",
+                "accepted_media_heads",
+                "reassessed_human_fingerprints",
+            ):
+                raw_list = payload[list_field]
+                if not isinstance(raw_list, (list, tuple)) or any(
+                    type(item) is not str for item in raw_list
+                ):
+                    raise V6LedgerIntegrityError(
+                        f"field {list_field!r} must be a list or tuple of strings",
+                        diagnostic="v6_malformed_marker",
+                    )
+            return MaintainerStateRecord(
+                schema=schema,
+                record_id=_require_mapping_str(payload, "record_id"),
+                operation_id=_require_mapping_str(payload, "operation_id"),
+                pr_head_sha=_require_mapping_str(payload, "pr_head_sha"),
+                paused=raw_paused,
+                dispositions=tuple(raw_dispositions),
+                accepted_coverage_heads=tuple(payload["accepted_coverage_heads"]),
+                accepted_media_heads=tuple(payload["accepted_media_heads"]),
+                reassessed_human_fingerprints=tuple(
+                    payload["reassessed_human_fingerprints"]
+                ),
+                actor=_require_mapping_str(payload, "actor"),
+                updated_at=_require_mapping_str(payload, "updated_at"),
+            )
+
         # PROGRESS_HINT_SCHEMA
         forbidden = _FORBIDDEN_PROGRESS_HINT_KEYS.intersection(payload.keys())
         if forbidden:
@@ -2335,14 +2486,16 @@ class ImmutableReconciliationSummary:
 
 
 def reconcile_immutable_records(
-    intents: Iterable[WriteIntentRecord],
-    receipts: Iterable[CompletionReceiptRecord],
+    intents: Iterable[WriteIntentRecord | MaintainerStateRecord],
+    receipts: Iterable[CompletionReceiptRecord | MaintainerStateRecord],
 ) -> ImmutableReconciliationSummary:
     """Reconcile immutable write intents and receipts without destructive overwrites.
 
     Deduplicates identically matching records by ``(record_id, operation_id,
     payload_sha256)`` and surfaces any conflicting reuse of a ``record_id`` or
     conflicting payload/effect for an ``operation_id`` in ``conflicting_records``.
+    ``MaintainerStateRecord`` entries are skipped cleanly as non-intent/receipt
+    state records.
     """
 
     intent_by_triple: dict[tuple[str, str, str], WriteIntentRecord] = {}
@@ -2351,6 +2504,8 @@ def reconcile_immutable_records(
     conflicts: list[WriteIntentRecord | CompletionReceiptRecord] = []
 
     for intent in intents:
+        if isinstance(intent, MaintainerStateRecord):
+            continue
         if not isinstance(intent, WriteIntentRecord):
             raise TypeError("intents must contain WriteIntentRecord instances")
         triple = (intent.record_id, intent.operation_id, intent.payload_sha256)
@@ -2377,6 +2532,8 @@ def reconcile_immutable_records(
     receipts_by_op: dict[str, list[CompletionReceiptRecord]] = {}
 
     for receipt in receipts:
+        if isinstance(receipt, MaintainerStateRecord):
+            continue
         if not isinstance(receipt, CompletionReceiptRecord):
             raise TypeError("receipts must contain CompletionReceiptRecord instances")
         triple = (receipt.record_id, receipt.operation_id, receipt.payload_sha256)
