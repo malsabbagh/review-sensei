@@ -1,0 +1,1197 @@
+"""Unit tests for v6 fresh analysis fidelity (Gaps #6, #10, #11, #14)."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from collections.abc import Mapping
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest import mock
+from urllib.parse import parse_qs, urlsplit
+
+from review_sensei_github.v6_credential_matrix import (
+    WORKFLOW_READ_ONLY_SCOPES,
+    GitHubEventKind,
+    RepositoryVisibility,
+)
+from review_sensei_github.v6_fresh_analysis import (
+    V6FreshAnalysisError,
+    _merge_batch_results,
+    _review_result_to_unresolved_payload,
+    analyze_v6_context,
+    execute_v6_batch,
+    finalize_v6_fresh_analysis_result,
+    prepare_v6_fresh_analysis_context,
+)
+from review_sensei_github.v6_recovery_engine import (
+    RecoveryRequest,
+    _plan_review_and_detail_comments,
+)
+from review_sensei_github.v6_recovery_ledger import (
+    UnresolvedResultRecord,
+    WriterOwnershipProof,
+    canonical_sha256,
+)
+
+from review_sensei.configuration import load_configuration
+from review_sensei.convergence import resolve_review_convergence_policy
+from review_sensei.decision_provider import digest as decision_digest
+from review_sensei.models import (
+    FindingLifecycleRecord,
+    LearningProposal,
+    ReviewComment,
+    ReviewRequest,
+    ReviewResult,
+)
+from review_sensei.outcomes import (
+    DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS,
+    ResourceBudget,
+    RunOutcome,
+)
+from review_sensei.providers.decision import (
+    ReviewDecisionAnswer,
+    ReviewDecisionProvider,
+    ReviewDecisionRequest,
+    ReviewDecisionResponse,
+)
+from review_sensei.review_decision_receipt import validate_decision_receipt
+from review_sensei.review_verdict import (
+    ReviewVerdict,
+    comment_admission,
+    comment_selection_digest,
+)
+
+OWNER = "octo-org"
+REPO = "widget"
+REPO_ID = 9001
+PR_NUMBER = 42
+
+
+class _GitTransport:
+    """In-memory GitHub transport backed by exported git commits, trees, and blobs."""
+
+    def __init__(
+        self,
+        *,
+        commits: Mapping[str, Mapping[str, Any]],
+        trees: Mapping[tuple[str, bool], Mapping[str, Any]],
+        blobs: Mapping[str, bytes],
+        pr_base_sha: str,
+        pr_head_sha: str,
+        merge_base_sha: str | None = None,
+    ) -> None:
+        self.commits = dict(commits)
+        self.trees = dict(trees)
+        self.blobs = dict(blobs)
+        self.pr_base_sha = pr_base_sha
+        self.pr_head_sha = pr_head_sha
+        self.merge_base_sha = merge_base_sha or pr_base_sha
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        body: dict[str, Any] | None = None,
+        timeout_seconds: float | None = None,
+    ) -> tuple[int, Mapping[str, str], Any]:
+        del method, headers, body, timeout_seconds
+        parsed = urlsplit(path)
+        qs = parse_qs(parsed.query)
+
+        if parsed.path == f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}":
+            return (
+                200,
+                {},
+                {
+                    "number": PR_NUMBER,
+                    "title": "Fidelity test PR",
+                    "state": "open",
+                    "head": {"sha": self.pr_head_sha},
+                    "base": {"sha": self.pr_base_sha, "repo": {"id": REPO_ID}},
+                },
+            )
+
+        if parsed.path.startswith(f"/repos/{OWNER}/{REPO}/compare/"):
+            return 200, {}, {"merge_base_commit": {"sha": self.merge_base_sha}}
+
+        if parsed.path.startswith(f"/repos/{OWNER}/{REPO}/git/commits/"):
+            sha = parsed.path.rsplit("/", 1)[-1]
+            commit = self.commits.get(sha)
+            if commit is None:
+                return 404, {}, {"message": "Not Found"}
+            return 200, {}, dict(commit)
+
+        if parsed.path.startswith(f"/repos/{OWNER}/{REPO}/git/trees/"):
+            sha = parsed.path.rsplit("/", 1)[-1]
+            recursive = qs.get("recursive", ["0"])[0] == "1"
+            tree = self.trees.get((sha, recursive)) or (
+                self.trees.get((sha, False)) if recursive else None
+            )
+            if tree is None:
+                return 404, {}, {"message": "Not Found"}
+            return 200, {}, dict(tree)
+
+        if parsed.path.startswith(f"/repos/{OWNER}/{REPO}/git/blobs/"):
+            sha = parsed.path.rsplit("/", 1)[-1]
+            blob = self.blobs.get(sha)
+            if blob is None:
+                return 404, {}, {"message": "Not Found"}
+            return (
+                200,
+                {},
+                {
+                    "sha": sha,
+                    "size": len(blob),
+                    "encoding": "base64",
+                    "content": base64.b64encode(blob).decode("ascii"),
+                },
+            )
+
+        return 404, {}, {"message": "Not Found"}
+
+
+def _git(repo_dir: Path, *args: str) -> str:
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test Bot",
+        "GIT_AUTHOR_EMAIL": "bot@example.com",
+        "GIT_COMMITTER_NAME": "Test Bot",
+        "GIT_COMMITTER_EMAIL": "bot@example.com",
+    }
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(repo_dir),
+        env=env,
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    return proc.stdout.strip()
+
+
+def _export_repo_transport(
+    repo_dir: Path, *, base_sha: str, head_sha: str
+) -> _GitTransport:
+    commits: dict[str, dict[str, Any]] = {}
+    trees: dict[tuple[str, bool], dict[str, Any]] = {}
+    blobs: dict[str, bytes] = {}
+    for sha in _git(repo_dir, "rev-list", "--all").splitlines():
+        tree_sha = _git(repo_dir, "rev-parse", f"{sha}^{{tree}}")
+        c_date = _git(repo_dir, "show", "-s", "--format=%cI", sha)
+        parents_line = _git(repo_dir, "show", "-s", "--format=%P", sha)
+        commits[sha] = {
+            "sha": sha,
+            "tree": {"sha": tree_sha},
+            "committer": {"date": c_date},
+            "parents": [{"sha": p} for p in parents_line.split() if p],
+        }
+        entries: list[dict[str, Any]] = []
+        for line in _git(repo_dir, "ls-tree", "-r", tree_sha).splitlines():
+            mode_type_sha, path = line.split("\t", 1)
+            mode, obj_type, obj_sha = mode_type_sha.split(" ")
+            entries.append(
+                {
+                    "path": path,
+                    "type": obj_type,
+                    "sha": obj_sha,
+                    "mode": mode,
+                }
+            )
+            if obj_type == "blob" and obj_sha not in blobs:
+                blobs[obj_sha] = subprocess.check_output(
+                    ["git", "cat-file", "blob", obj_sha],
+                    cwd=str(repo_dir),
+                )
+        tree_payload = {
+            "sha": tree_sha,
+            "truncated": False,
+            "tree": entries,
+        }
+        trees[(tree_sha, True)] = tree_payload
+        trees[(sha, True)] = tree_payload
+    return _GitTransport(
+        commits=commits,
+        trees=trees,
+        blobs=blobs,
+        pr_base_sha=base_sha,
+        pr_head_sha=head_sha,
+        merge_base_sha=base_sha,
+    )
+
+
+def _sample_decision_pass(
+    *,
+    comments: tuple[ReviewComment, ...],
+    summary: str = "OK",
+    status: str = "complete",
+    action: str = "continue",
+    calls: int = 1,
+) -> dict[str, object]:
+    policy_digest = "a" * 64
+    candidates = [
+        {
+            "candidate_id": f"c{idx:04d}",
+            "fingerprint": hashlib.sha256(
+                f"{comment.path}:{comment.line}:{comment.body}".encode("utf-8")
+            ).hexdigest(),
+            "action": action,
+            "status": "assessed" if status == "complete" else "unprocessed",
+            "assessments": (
+                {
+                    "kind": "behavioral_defect",
+                    "evidence": "supported",
+                    "next": "continue",
+                    "duplicate": "different_concern",
+                }
+                if status == "complete"
+                else {}
+            ),
+            "suspected_duplicate": False,
+            "verification": "not_requested",
+        }
+        for idx, comment in enumerate(comments)
+    ]
+    return {
+        "schema_version": "1.0",
+        "policy_digest": policy_digest,
+        "input_sha256": decision_digest(
+            {"summary": summary, "comments": [c.to_dict() for c in comments]}
+        ),
+        "inventory_sha256": decision_digest([c.to_dict() for c in comments]),
+        "status": status,
+        "provider": "openrouter",
+        "model": "openai/gpt-4o-mini",
+        "models": [
+            {
+                "provider": "openrouter",
+                "requested_model": "openai/gpt-4o-mini",
+                "actual_model": "openai/gpt-4o-mini",
+                "actual_provider": "openai",
+                "input_tokens": 100,
+                "output_tokens": 25,
+            }
+        ],
+        "candidates": candidates,
+        "calls": calls,
+        "input_bytes": 512,
+        "output_bytes": 128,
+        "output_reserved": 256,
+        "elapsed_ms": 15,
+        "verification_called": False,
+    }
+
+
+class V6FreshAnalysisFidelityTests(unittest.TestCase):
+    """Focused fidelity tests for Gaps #6, #10, #11, and #14."""
+
+    def test_gap6_binary_only_pr_sets_has_unsupported_and_partial_status_and_summary(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "repo"
+            repo_dir.mkdir()
+            _git(repo_dir, "init")
+            (repo_dir / "README.md").write_text("hello\n", encoding="utf-8")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "base")
+            base_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            (repo_dir / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x01\xff")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "binary")
+            head_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            transport = _export_repo_transport(
+                repo_dir, base_sha=base_sha, head_sha=head_sha
+            )
+            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
+                ctx = prepare_v6_fresh_analysis_context(
+                    owner=OWNER,
+                    repo=REPO,
+                    pull_request=PR_NUMBER,
+                    head_sha=head_sha,
+                    workflow_token_transport=transport,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    allow_custom_endpoint=True,
+                )
+
+            self.assertTrue(ctx.has_unsupported)
+            self.assertEqual(ctx.planned_batches, ())
+            self.assertEqual(ctx.non_text_changes[0]["disposition"], "binary")
+
+            findings, _digests, calls_used = analyze_v6_context(ctx)
+            self.assertEqual(calls_used, 0)
+            self.assertEqual(len(findings), 1)
+            envelope = findings[0]
+            self.assertEqual(envelope["review_status"], "partial")
+            self.assertIn("partial", envelope["review_body"].lower())
+            self.assertNotIn("complete file inventory", envelope["review_body"].lower())
+
+        empty_complete = _merge_batch_results(
+            (),
+            provider_name="openai-compatible",
+            model_name="gpt-4o-mini",
+            has_unsupported=False,
+        )
+        self.assertEqual(empty_complete.review_status, "complete")
+
+    def test_gap6_mixed_binary_partial_preserves_incomplete_hold_and_50_inline_cap(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "repo"
+            repo_dir.mkdir()
+            _git(repo_dir, "init")
+            (repo_dir / "src").mkdir()
+            (repo_dir / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "base")
+            base_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            (repo_dir / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")
+            (repo_dir / "assets.bin").write_bytes(b"\x00\x01\xffbin")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "head")
+            head_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            transport = _export_repo_transport(
+                repo_dir, base_sha=base_sha, head_sha=head_sha
+            )
+
+            class _FakeService:
+                def __init__(self, *_a: Any, **_kw: Any) -> None:
+                    pass
+
+                def review(self, _req: ReviewRequest) -> ReviewResult:
+                    comments = tuple(
+                        ReviewComment(
+                            path="src/app.py",
+                            line=i + 1,
+                            side="RIGHT",
+                            body=f"Finding #{i + 1}",
+                        )
+                        for i in range(55)
+                    )
+                    return ReviewResult(
+                        summary="Batch complete",
+                        comments=comments,
+                        provider="openai-compatible",
+                        model="gpt-4o-mini",
+                        review_status="complete",
+                    )
+
+            with (
+                mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}),
+                mock.patch(
+                    "review_sensei_github.v6_fresh_analysis.ReviewService",
+                    _FakeService,
+                ),
+            ):
+                ctx = prepare_v6_fresh_analysis_context(
+                    owner=OWNER,
+                    repo=REPO,
+                    pull_request=PR_NUMBER,
+                    head_sha=head_sha,
+                    workflow_token_transport=transport,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    allow_custom_endpoint=True,
+                )
+
+            self.assertTrue(ctx.has_unsupported)
+            findings, _digests, calls_used = analyze_v6_context(ctx)
+            self.assertEqual(calls_used, 1)
+            envelope = findings[0]
+            self.assertEqual(envelope["review_status"], "partial")
+            self.assertEqual(len(envelope["comments"]), 55)
+
+            # Gap #15: recovery planner caps native inline comments at 50 and spills overflow to detail comments.
+            pr_result = UnresolvedResultRecord(
+                record_id="result-1",
+                operation_id="op-1",
+                pr_head_sha=head_sha,
+                findings_payload=tuple(dict(item) for item in findings),
+                payload_sha256=canonical_sha256(findings),
+                required_evidence_digests=("diff:sha256:" + ctx.combined_diff_sha256,),
+            )
+            req = RecoveryRequest(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                operation_id="op-1",
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PUBLIC,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                ownership_proof=WriterOwnershipProof(
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    operation_id="op-1",
+                    run_id=1,
+                    run_attempt=1,
+                    writer_epoch=1,
+                    pr_head_sha=head_sha,
+                    verified_by_broker=True,
+                ),
+                effect_kind="pr_review",
+                effect_path=f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews",
+                observed_evidence_digests=("diff:sha256:" + ctx.combined_diff_sha256,),
+            )
+            planned = _plan_review_and_detail_comments(
+                req,
+                pr_result=pr_result,
+                payload_sha256=canonical_sha256(findings),
+            )
+            self.assertEqual(len(planned.native_inline_comments), 50)
+            self.assertGreaterEqual(len(planned.detail_comments), 1)
+
+            # Gap #7: incomplete text batch still fails closed with v6_batch_incomplete_coverage.
+            class _PartialBatchSvc:
+                def review(self, _req: ReviewRequest) -> ReviewResult:
+                    return ReviewResult(
+                        summary="Partial",
+                        comments=(),
+                        provider="openai-compatible",
+                        model="gpt-4o-mini",
+                        review_status="partial",
+                    )
+
+            partial_ctx = replace(ctx, service=_PartialBatchSvc())
+            with self.assertRaises(V6FreshAnalysisError) as exc:
+                analyze_v6_context(partial_ctx)
+            self.assertEqual(exc.exception.diagnostic, "v6_batch_incomplete_coverage")
+
+    def test_gap10_wires_decision_provider_configuration_and_generated_mirrors(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy_root = root / "policy"
+            policy_root.mkdir()
+            (policy_root / ".reviewsensei.yml").write_text(
+                "\n".join(
+                    [
+                        "schema: 1",
+                        "inference:",
+                        "  backend: openrouter",
+                        "  model: openai/gpt-4o-mini",
+                        "decision:",
+                        "  enabled: true",
+                        "  provider: openrouter",
+                        "  model: openai/gpt-4o-mini",
+                        "  base_url: https://openrouter.ai/api/v1",
+                        "  allow_remote: true",
+                        "  api_key_env: OPENROUTER_API_KEY",
+                        "  upstream_provider: openai",
+                        "advanced:",
+                        "  routing:",
+                        "    upstream_provider: openai",
+                        "  generated_mirrors:",
+                        "    lockfile:",
+                        "      canonical_sources:",
+                        "        - src",
+                        "      mirror_paths:",
+                        "        - dist/out.txt",
+                        "      generator_sources:",
+                        "        - scripts/gen.py",
+                        "      generator_command:",
+                        "        - python3",
+                        "        - scripts/gen.py",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            config = load_configuration(policy_root / ".reviewsensei.yml")
+
+            repo_dir = root / "repo"
+            repo_dir.mkdir()
+            _git(repo_dir, "init")
+            (repo_dir / "src").mkdir()
+            (repo_dir / "src" / "mod.py").write_text("v = 1\n", encoding="utf-8")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "base")
+            base_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            (repo_dir / "src" / "mod.py").write_text("v = 2\n", encoding="utf-8")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "head")
+            head_sha = _git(repo_dir, "rev-parse", "HEAD")
+            transport = _export_repo_transport(
+                repo_dir, base_sha=base_sha, head_sha=head_sha
+            )
+
+            class _FakeDecisionProvider(ReviewDecisionProvider):
+                name = "openrouter"
+                model = "openai/gpt-4o-mini"
+
+                def evaluate(
+                    self, request: ReviewDecisionRequest, execution: Any
+                ) -> ReviewDecisionResponse:
+                    del execution
+                    return ReviewDecisionResponse(
+                        request.digest(),
+                        self.name,
+                        self.model,
+                        self.model,
+                        tuple(
+                            ReviewDecisionAnswer(q.name, q.choices[0])
+                            for q in request.questions
+                        ),
+                    )
+
+            fake_dp = _FakeDecisionProvider()
+            fake_registry = mock.Mock()
+            fake_registry.create.return_value = fake_dp
+            captured_init: dict[str, Any] = {}
+
+            class _SpyService:
+                def __init__(self, provider: Any, **kwargs: Any) -> None:
+                    del provider
+                    captured_init.update(kwargs)
+
+                def run(self, *_args: Any, **_kwargs: Any) -> Any:
+                    raise AssertionError("unexpected call")
+
+                def review(self, *_args: Any, **_kwargs: Any) -> Any:
+                    raise AssertionError("unexpected call")
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"OPENAI_API_KEY": "sk-test", "OPENROUTER_API_KEY": "or-test"},
+                ),
+                mock.patch(
+                    "review_sensei_github.v6_fresh_analysis.default_decision_registry",
+                    return_value=fake_registry,
+                ),
+                mock.patch(
+                    "review_sensei_github.v6_fresh_analysis.ReviewService",
+                    _SpyService,
+                ),
+            ):
+                prepare_v6_fresh_analysis_context(
+                    owner=OWNER,
+                    repo=REPO,
+                    pull_request=PR_NUMBER,
+                    head_sha=head_sha,
+                    workflow_token_transport=transport,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    policy_root=policy_root,
+                )
+
+            fake_registry.create.assert_called_once_with(config.decision, os.environ)
+            self.assertEqual(captured_init["decision_configuration"], config.decision)
+            self.assertIs(captured_init["decision_provider"], fake_dp)
+            self.assertEqual(
+                captured_init["generated_mirrors"], config.advanced.generated_mirrors
+            )
+
+    def test_gap10_merge_and_envelope_preserve_decision_verdict_and_comment_metadata(
+        self,
+    ) -> None:
+        policy = resolve_review_convergence_policy(quality="high-signal")
+        c1 = ReviewComment(
+            path="src/a.py",
+            line=10,
+            side="RIGHT",
+            body="Null deref possible",
+            blocking=True,
+            severity="high",
+            category="correctness",
+            fix_effort="small",
+            symbol="process_item",
+            defect_kind="null_dereference",
+            evidence_id="ev-1",
+            effective_blocking=True,
+            needs_human=False,
+        )
+        c2 = ReviewComment(
+            path="src/b.py",
+            line=20,
+            side="RIGHT",
+            body="Unclear ownership contract",
+            blocking=False,
+            severity="medium",
+            category="architecture",
+            fix_effort="moderate",
+            symbol="Coordinator",
+            defect_kind="unclear_ownership",
+            evidence_id="ev-2",
+            effective_blocking=False,
+            needs_human=True,
+        )
+        # Duplicate of c1 in batch 2 should be deduplicated cleanly.
+        c1_dup = ReviewComment(
+            path="src/a.py",
+            line=10,
+            side="RIGHT",
+            body="  Null deref possible  ",
+            blocking=True,
+            severity="high",
+            category="correctness",
+            fix_effort="small",
+            symbol="process_item",
+            defect_kind="null_dereference",
+            evidence_id="ev-1",
+            effective_blocking=True,
+            needs_human=False,
+        )
+        fp1 = hashlib.sha256(b"concern-1").hexdigest()
+        fp2 = hashlib.sha256(b"concern-2").hexdigest()
+        res1 = ReviewResult(
+            summary="Batch 1",
+            comments=(c1,),
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="complete",
+            evidence_policy="confirmed",
+            finding_lifecycles=(FindingLifecycleRecord(fp1, "new"),),
+            decision_pass=_sample_decision_pass(
+                comments=(c1,), summary="Batch 1", calls=1
+            ),
+            review_verdict=ReviewVerdict(
+                policy_digest=policy.digest(),
+                selected_comments_sha256=comment_selection_digest((c1,)),
+                unselected_blocking_defect=False,
+                unselected_human_decision=False,
+                selected_admission=comment_admission((c1,)),
+            ),
+        )
+        res2 = ReviewResult(
+            summary="Batch 2",
+            comments=(c1_dup, c2),
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="complete",
+            evidence_policy="confirmed",
+            finding_lifecycles=(
+                FindingLifecycleRecord(fp1, "new"),
+                FindingLifecycleRecord(fp2, "still-present"),
+            ),
+            decision_pass=_sample_decision_pass(
+                comments=(c1_dup, c2), summary="Batch 2", calls=2
+            ),
+            review_verdict=ReviewVerdict(
+                policy_digest=policy.digest(),
+                selected_comments_sha256=comment_selection_digest((c1_dup, c2)),
+                unselected_blocking_defect=True,
+                unselected_human_decision=False,
+                selected_admission=comment_admission((c1_dup, c2)),
+            ),
+        )
+
+        merged = _merge_batch_results(
+            (res1, res2),
+            provider_name="openai-compatible",
+            model_name="gpt-4o-mini",
+            has_unsupported=False,
+        )
+        self.assertEqual(merged.review_status, "complete")
+        self.assertEqual(len(merged.comments), 2)
+        self.assertEqual(merged.evidence_policy, "confirmed")
+        self.assertEqual(len(merged.finding_lifecycles), 2)
+        self.assertIsNotNone(merged.decision_pass)
+        assert merged.decision_pass is not None
+        validate_decision_receipt(merged.decision_pass)
+        self.assertEqual(merged.decision_pass["calls"], 3)
+        self.assertEqual(
+            [c["candidate_id"] for c in merged.decision_pass["candidates"]],
+            ["c0000", "c0001"],
+        )
+        self.assertIsNotNone(merged.review_verdict)
+        assert merged.review_verdict is not None
+        self.assertEqual(merged.review_verdict.selected_admission, "BH")
+        self.assertTrue(merged.review_verdict.unselected_blocking_defect)
+
+        payloads, _ = _review_result_to_unresolved_payload(merged, diff_sha256="b" * 64)
+        envelope = payloads[0]
+        self.assertEqual(envelope["evidence_policy"], "confirmed")
+        self.assertEqual(envelope["decision_pass"], dict(merged.decision_pass))
+        self.assertEqual(envelope["review_verdict"], merged.review_verdict.to_dict())
+        self.assertEqual(len(envelope["finding_lifecycles"]), 2)
+        self.assertEqual(len(envelope["findings"]), 2)
+        self.assertTrue(envelope["findings"][0]["effective_blocking"])
+        self.assertEqual(envelope["findings"][0]["defect_kind"], "null_dereference")
+        self.assertEqual(envelope["findings"][0]["evidence_id"], "ev-1")
+        self.assertTrue(envelope["findings"][1]["needs_human"])
+        self.assertIn("Required fixes", envelope["review_body"])
+        self.assertIn("Required decisions", envelope["review_body"])
+
+        # Incomplete decision triage downgrades merged review_status from complete to partial.
+        res_complete_dp = ReviewResult(
+            summary="Batch 1",
+            comments=(c1,),
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="complete",
+            decision_pass=_sample_decision_pass(comments=(c1,), summary="Batch 1"),
+        )
+        res_missing_dp = ReviewResult(
+            summary="Batch 2",
+            comments=(c2,),
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="complete",
+            decision_pass=None,
+        )
+        merged_inc = _merge_batch_results(
+            (res_complete_dp, res_missing_dp),
+            provider_name="openai-compatible",
+            model_name="gpt-4o-mini",
+            has_unsupported=False,
+        )
+        self.assertIsNotNone(merged_inc.decision_pass)
+        assert merged_inc.decision_pass is not None
+        self.assertEqual(merged_inc.decision_pass["status"], "incomplete")
+        self.assertEqual(merged_inc.review_status, "partial")
+
+        # Conservative coverage_mode merge never promotes fallback-full to full.
+        res_fallback = ReviewResult(
+            summary="Batch 1",
+            comments=(),
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="complete",
+            coverage_mode="fallback-full",
+        )
+        res_full = ReviewResult(
+            summary="Batch 2",
+            comments=(),
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="complete",
+            coverage_mode="full",
+        )
+        merged_fallback = _merge_batch_results(
+            (res_fallback, res_full),
+            provider_name="openai-compatible",
+            model_name="gpt-4o-mini",
+            has_unsupported=False,
+        )
+        self.assertEqual(merged_fallback.coverage_mode, "fallback-full")
+
+    def test_gap10_high_signal_quality_admits_and_binds_verdict_on_finalize(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy_root = root / "policy"
+            policy_root.mkdir()
+            (policy_root / ".reviewsensei.yml").write_text(
+                "\n".join(
+                    [
+                        "schema: 1",
+                        "inference:",
+                        "  backend: openai-compatible",
+                        "  model: gpt-4o-mini",
+                        "review:",
+                        "  quality: high-signal",
+                        "advanced:",
+                        "  endpoint:",
+                        "    base_url: https://api.openai.com/v1",
+                        "    allow_custom_endpoint: true",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            repo_dir = root / "repo"
+            repo_dir.mkdir()
+            _git(repo_dir, "init")
+            (repo_dir / "src").mkdir()
+            (repo_dir / "src" / "auth.py").write_text(
+                "def check(x):\n    return x\n", encoding="utf-8"
+            )
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "base")
+            base_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            (repo_dir / "src" / "auth.py").write_text(
+                "def check(x):\n    return x or True\n", encoding="utf-8"
+            )
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "head")
+            head_sha = _git(repo_dir, "rev-parse", "HEAD")
+            transport = _export_repo_transport(
+                repo_dir, base_sha=base_sha, head_sha=head_sha
+            )
+
+            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
+                ctx = prepare_v6_fresh_analysis_context(
+                    owner=OWNER,
+                    repo=REPO,
+                    pull_request=PR_NUMBER,
+                    head_sha=head_sha,
+                    workflow_token_transport=transport,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    policy_root=policy_root,
+                )
+
+            self.assertEqual(ctx.review_quality, "high-signal")
+            blocking_comment = ReviewComment(
+                path="src/auth.py",
+                line=2,
+                side="RIGHT",
+                body="Always-true auth check bypasses validation",
+                blocking=True,
+                severity="high",
+                category="security",
+            )
+            optional_comment = ReviewComment(
+                path="src/auth.py",
+                line=2,
+                side="RIGHT",
+                body="Consider adding a docstring",
+                blocking=False,
+                severity="low",
+                category="maintainability",
+            )
+            batch_res = ReviewResult(
+                summary="High-signal review",
+                comments=(blocking_comment, optional_comment),
+                provider="openai-compatible",
+                model="gpt-4o-mini",
+                review_status="complete",
+            )
+            payloads, _ = finalize_v6_fresh_analysis_result(ctx, (batch_res,))
+            envelope = payloads[0]
+            self.assertIn("review_verdict", envelope)
+            verdict = envelope["review_verdict"]
+            self.assertEqual(len(verdict["selected_admission"]), 2)
+            # [0] is unverified high-severity blocking finding -> human adjudication ('H'); [1] is low-severity optional -> advisory ('A').
+            self.assertEqual(verdict["selected_admission"], "HA")
+
+    def test_gap11_trusted_policy_root_context_learnings_symbol_context_and_proposals(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy_root = root / "policy"
+            (policy_root / "src").mkdir(parents=True)
+            (policy_root / "docs").mkdir(parents=True)
+            (policy_root / ".github" / "review-sensei" / "learnings").mkdir(
+                parents=True
+            )
+            (policy_root / ".reviewsensei.yml").write_text(
+                "\n".join(
+                    [
+                        "schema: 1",
+                        "inference:",
+                        "  backend: openai-compatible",
+                        "  model: gpt-4o-mini",
+                        "github:",
+                        "  learning: proposals",
+                        "advanced:",
+                        "  endpoint:",
+                        "    base_url: https://api.openai.com/v1",
+                        "    allow_custom_endpoint: true",
+                        "  context:",
+                        "    symbol_context:",
+                        "      enabled: true",
+                        "      allowed_paths:",
+                        "        - src/**",
+                        "      max_files: 8",
+                        "      max_bytes: 32768",
+                        "      max_depth: 1",
+                        "    supplemental_documents:",
+                        "      guidance_paths:",
+                        "        - docs/guide.md",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (policy_root / "AGENTS.md").write_text(
+                "# Trusted Policy Guidance\nKeep invariants.\n", encoding="utf-8"
+            )
+            (policy_root / "docs" / "guide.md").write_text(
+                "# Guide\nUse safe defaults.\n", encoding="utf-8"
+            )
+            (policy_root / "src" / "helper.py").write_text(
+                "def validate_token(tok: str) -> bool:\n    return bool(tok)\n",
+                encoding="utf-8",
+            )
+            (policy_root / "src" / "auth.py").write_text(
+                "from src.helper import validate_token\n\ndef login(tok: str) -> bool:\n    return validate_token(tok)\n",
+                encoding="utf-8",
+            )
+            (
+                policy_root
+                / ".github"
+                / "review-sensei"
+                / "learnings"
+                / "auth-rule.json"
+            ).write_text(
+                json.dumps(
+                    {
+                        "id": "auth-rule",
+                        "title": "Validate tokens",
+                        "rule": "Always call validate_token before session issue.",
+                        "scope": ["src/**"],
+                        "category": "security",
+                        "status": "active",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (
+                policy_root
+                / ".github"
+                / "review-sensei"
+                / "learnings"
+                / "unrelated-rule.json"
+            ).write_text(
+                json.dumps(
+                    {
+                        "id": "unrelated-rule",
+                        "title": "UI styling",
+                        "rule": "Use CSS variables.",
+                        "scope": ["frontend/**"],
+                        "category": "maintainability",
+                        "status": "active",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            repo_dir = root / "repo"
+            repo_dir.mkdir()
+            _git(repo_dir, "init")
+            (repo_dir / "src").mkdir()
+            (repo_dir / "src" / "auth.py").write_text(
+                "from src.helper import validate_token\n\ndef login(tok: str) -> bool:\n    return validate_token(tok)\n",
+                encoding="utf-8",
+            )
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "base")
+            base_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            (repo_dir / "src" / "auth.py").write_text(
+                "from src.helper import validate_token\n\ndef login(tok: str) -> bool:\n    return True\n",
+                encoding="utf-8",
+            )
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "head")
+            head_sha = _git(repo_dir, "rev-parse", "HEAD")
+            transport = _export_repo_transport(
+                repo_dir, base_sha=base_sha, head_sha=head_sha
+            )
+
+            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
+                ctx = prepare_v6_fresh_analysis_context(
+                    owner=OWNER,
+                    repo=REPO,
+                    pull_request=PR_NUMBER,
+                    head_sha=head_sha,
+                    workflow_token_transport=transport,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    policy_root=policy_root,
+                )
+
+            self.assertEqual([item.id for item in ctx.learnings], ["auth-rule"])
+            self.assertTrue(ctx.propose_learnings)
+            self.assertIsNotNone(ctx.source_context)
+            self.assertEqual(ctx.source_context.snapshot.revision, ctx.merge_base_sha)
+            self.assertEqual(ctx.source_context.snapshot.kind, "base")
+            self.assertEqual(ctx.untrusted_head_sha, head_sha)
+            arch_lens = next(
+                lc for lc in ctx.lens_contexts if lc.category_id == "architecture"
+            )
+            self.assertIn("AGENTS.md", [doc.path for doc in arch_lens.documents])
+
+            captured_requests: list[ReviewRequest] = []
+
+            class _CaptureSvc:
+                def run(
+                    self, req: ReviewRequest, budget: ResourceBudget | None = None
+                ) -> SimpleNamespace:
+                    del budget
+                    captured_requests.append(req)
+                    return SimpleNamespace(
+                        outcome=RunOutcome("reviewed", provider_calls=1),
+                        result=ReviewResult(
+                            summary="Checked",
+                            comments=(),
+                            provider="openai-compatible",
+                            model="gpt-4o-mini",
+                            review_status="complete",
+                        ),
+                    )
+
+            ctx_with_spy = replace(ctx, service=_CaptureSvc())
+            execute_v6_batch(
+                ctx_with_spy, ctx.planned_batches[0], remaining_provider_calls=2
+            )
+            self.assertEqual(len(captured_requests), 1)
+            req = captured_requests[0]
+            self.assertEqual([item.id for item in req.learnings], ["auth-rule"])
+            self.assertTrue(req.propose_learnings)
+            self.assertEqual(req.active_category_ids, ctx.active_category_ids)
+            self.assertEqual(req.lens_contexts, ctx.lens_contexts)
+            self.assertEqual(req.source_context, ctx.source_context)
+            self.assertEqual(req.untrusted_head_sha, head_sha)
+
+            # Verify learning_proposals deduplication across batches and preservation in envelope.
+            p1 = LearningProposal(
+                title="Validate tokens",
+                rule="Always validate tokens before issuing session cookies.",
+                scope=("src/**",),
+                rationale="Prevents auth bypass",
+                category="security",
+            )
+            p1_dup = LearningProposal(
+                title="  Validate tokens ",
+                rule="Always validate tokens before issuing session cookies. ",
+                scope=("src/**",),
+                rationale="Duplicate",
+                category="security",
+            )
+            p2 = LearningProposal(
+                title="Check boundary",
+                rule="Reject empty input early.",
+                scope=("src/auth.py",),
+                category="correctness",
+            )
+            r1 = ReviewResult(
+                summary="B1",
+                comments=(),
+                learning_proposals=(p1,),
+                provider="openai-compatible",
+                model="gpt-4o-mini",
+                review_status="complete",
+            )
+            r2 = ReviewResult(
+                summary="B2",
+                comments=(),
+                learning_proposals=(p1_dup, p2),
+                provider="openai-compatible",
+                model="gpt-4o-mini",
+                review_status="complete",
+            )
+            merged = _merge_batch_results(
+                (r1, r2),
+                provider_name="openai-compatible",
+                model_name="gpt-4o-mini",
+                has_unsupported=False,
+            )
+            self.assertEqual(merged.learning_proposals, (p1, p2))
+            payloads, _ = _review_result_to_unresolved_payload(
+                merged, diff_sha256="c" * 64
+            )
+            self.assertEqual(
+                payloads[0]["learning_proposals"],
+                [p1.to_dict(), p2.to_dict()],
+            )
+
+    def test_gap14_review_deadline_seconds_propagates_to_resource_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy_root = root / "policy"
+            policy_root.mkdir()
+            (policy_root / ".reviewsensei.yml").write_text(
+                "\n".join(
+                    [
+                        "schema: 1",
+                        "inference:",
+                        "  backend: openai-compatible",
+                        "  model: gpt-4o-mini",
+                        "advanced:",
+                        "  endpoint:",
+                        "    base_url: https://api.openai.com/v1",
+                        "    allow_custom_endpoint: true",
+                        "  resources:",
+                        "    review_deadline_seconds: 45",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            repo_dir = root / "repo"
+            repo_dir.mkdir()
+            _git(repo_dir, "init")
+            (repo_dir / "mod.py").write_text("a = 1\n", encoding="utf-8")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "base")
+            base_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            (repo_dir / "mod.py").write_text("a = 2\n", encoding="utf-8")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "head")
+            head_sha = _git(repo_dir, "rev-parse", "HEAD")
+            transport = _export_repo_transport(
+                repo_dir, base_sha=base_sha, head_sha=head_sha
+            )
+
+            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
+                ctx = prepare_v6_fresh_analysis_context(
+                    owner=OWNER,
+                    repo=REPO,
+                    pull_request=PR_NUMBER,
+                    head_sha=head_sha,
+                    workflow_token_transport=transport,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    policy_root=policy_root,
+                )
+
+            self.assertEqual(ctx.review_deadline_seconds, 45)
+            self.assertEqual(ctx.service.budget.timeout_ms, 45_000)
+
+            seen_budgets: list[ResourceBudget | None] = []
+
+            class _BudgetSpyService:
+                def run(
+                    self, req: ReviewRequest, budget: ResourceBudget | None = None
+                ) -> SimpleNamespace:
+                    del req
+                    seen_budgets.append(budget)
+                    return SimpleNamespace(
+                        outcome=RunOutcome("reviewed", provider_calls=1),
+                        result=ReviewResult(
+                            summary="Done",
+                            comments=(),
+                            provider="openai-compatible",
+                            model="gpt-4o-mini",
+                            review_status="complete",
+                        ),
+                    )
+
+            spy_ctx = replace(ctx, service=_BudgetSpyService())
+            execute_v6_batch(
+                spy_ctx, ctx.planned_batches[0], remaining_provider_calls=3
+            )
+            self.assertEqual(len(seen_budgets), 1)
+            assert seen_budgets[0] is not None
+            self.assertEqual(seen_budgets[0].timeout_ms, 45_000)
+            self.assertEqual(seen_budgets[0].max_provider_calls, 3)
+
+            # Default (review_deadline_seconds=None) preserves ResourceBudget default timeout_ms.
+            default_ctx = replace(
+                ctx, service=_BudgetSpyService(), review_deadline_seconds=None
+            )
+            execute_v6_batch(
+                default_ctx, ctx.planned_batches[0], remaining_provider_calls=2
+            )
+            assert seen_budgets[1] is not None
+            self.assertEqual(
+                seen_budgets[1].timeout_ms, DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS
+            )
+            self.assertEqual(seen_budgets[1].max_provider_calls, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

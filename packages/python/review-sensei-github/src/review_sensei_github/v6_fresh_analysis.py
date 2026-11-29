@@ -7,6 +7,7 @@ import difflib
 import hashlib
 import heapq
 import os
+import subprocess
 import time
 from collections import deque
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -22,14 +23,34 @@ from review_sensei.configuration import (
     default_configuration,
     load_configuration,
 )
-from review_sensei.convergence import resolve_review_convergence_policy
+from review_sensei.context import (
+    ContextSnapshot,
+    RepositoryContextStore,
+    SymbolAwareContextPolicy,
+    build_review_context_selection,
+)
+from review_sensei.convergence import (
+    admit_review_result,
+    resolve_review_convergence_policy,
+)
+from review_sensei.decision_provider import digest as decision_digest
 from review_sensei.diff import DiffFileRecord, DiffHunk, analyze_diff
+from review_sensei.document_context import SupplementalDocumentPolicy
 from review_sensei.errors import ReviewInputError
 from review_sensei.evidence import EvidenceSnapshot
+from review_sensei.generated_mirrors import (
+    VerifiedMirrorAttestation,
+    verify_generated_mirrors,
+)
 from review_sensei.hosted import HostedPlan, plan_hosted_execution
 from review_sensei.hunk_subdivision import subdivide_hunk
+from review_sensei.learnings import load_repository_learnings
 from review_sensei.models import (
+    FindingLifecycleRecord,
+    LearningEntry,
+    LearningProposal,
     ReviewComment,
+    ReviewLensContext,
     ReviewRequest,
     ReviewResult,
     ReviewTransaction,
@@ -43,12 +64,19 @@ from review_sensei.providers.base import (
     ProviderResponse,
     ReviewProvider,
 )
+from review_sensei.providers.decision import default_decision_registry
 from review_sensei.providers.openai_compatible import (
     validate_openai_compatible_endpoint,
 )
 from review_sensei.providers.openrouter import OpenRouterRoutingPolicy
 from review_sensei.providers.registry import ProviderSettings, default_registry
 from review_sensei.providers.routing import bind_stage_providers
+from review_sensei.review_verdict import (
+    ReviewVerdict,
+    bind_review_verdict,
+    comment_admission,
+    comment_selection_digest,
+)
 from review_sensei.service import (
     DEFAULT_STAGES,
     ReviewService,
@@ -226,6 +254,18 @@ class V6FreshAnalysisContext:
     service: Any
     instructions: str | None = None
     has_unsupported: bool = False
+    review_deadline_seconds: int | None = None
+    learnings: tuple[LearningEntry, ...] = ()
+    propose_learnings: bool = False
+    active_category_ids: tuple[str, ...] | None = None
+    lens_contexts: tuple[ReviewLensContext, ...] = ()
+    source_context: Any | None = None
+    untrusted_head_sha: str | None = None
+    verified_mirrors: tuple[VerifiedMirrorAttestation, ...] = ()
+    review_quality: str = "current"
+    review_mode: str = "merge-focused"
+    changed_lines: Mapping[str, frozenset[int]] | None = None
+    deleted_lines: Mapping[str, frozenset[int]] | None = None
 
 
 def filtered_hosted_environ(
@@ -304,10 +344,14 @@ def compute_trusted_policy_and_config_digests(
         configuration.advanced.resources.max_provider_calls
         or DEFAULT_TOTAL_WORK_MAX_PROVIDER_CALLS
     )
-    resource_budget = ResourceBudget.create(
-        limits=DEFAULT_REVIEW_LIMITS,
-        max_provider_calls=max_calls,
-    )
+    deadline_seconds = configuration.advanced.resources.review_deadline_seconds
+    budget_kwargs: dict[str, Any] = {
+        "limits": DEFAULT_REVIEW_LIMITS,
+        "max_provider_calls": max_calls,
+    }
+    if deadline_seconds is not None:
+        budget_kwargs["timeout_ms"] = deadline_seconds * 1000
+    resource_budget = ResourceBudget.create(**budget_kwargs)
     work_policy_digest = review_work_policy_digest(
         configuration.advanced.review_work,
         resource_budget,
@@ -326,7 +370,7 @@ def compute_trusted_policy_and_config_digests(
         "max_output_tokens": None,
         "allow_custom_endpoint": effective_allow_custom,
         "openrouter_policy": (
-            {"schema_version": 1, "upstream_provider": effective_upstream}
+            OpenRouterRoutingPolicy(effective_upstream).identity_fields()
             if effective_provider == "openrouter" and effective_upstream is not None
             else None
         ),
@@ -1329,6 +1373,13 @@ def _measure_prompt_bytes(
     instructions: str | None,
     diff_text: str,
     max_prompt_bytes: int,
+    learnings: tuple[LearningEntry, ...] = (),
+    propose_learnings: bool = False,
+    active_category_ids: tuple[str, ...] | None = None,
+    lens_contexts: tuple[ReviewLensContext, ...] = (),
+    source_context: Any | None = None,
+    untrusted_head_sha: str | None = None,
+    verified_mirrors: tuple[VerifiedMirrorAttestation, ...] = (),
 ) -> int:
     """Measure full rendered model prompt UTF-8 byte size via ``ReviewService._format_prompt``."""
 
@@ -1348,14 +1399,28 @@ def _measure_prompt_bytes(
         head_sha=head_sha,
         model=model_name,
         instructions=instructions,
+        learnings=learnings,
+        propose_learnings=propose_learnings,
+        active_category_ids=active_category_ids,
+        lens_contexts=lens_contexts,
+        source_context=source_context,
+        untrusted_head_sha=untrusted_head_sha,
+        verified_mirrors=verified_mirrors,
     )
     analysis = analyze_diff(diff_text, limits=req.limits) if diff_text else None
     max_rendered = 0
     for stage in formatter_service.stages:
+        stage_categories = (
+            tuple(cat for cat in stage.categories if cat.id in active_category_ids)
+            if active_category_ids is not None
+            else stage.categories
+        )
+        if not stage_categories:
+            continue
         rendered = formatter_service._format_prompt(
             stage,
             req,
-            active_categories=stage.categories,
+            active_categories=stage_categories,
             max_prompt_bytes=max_prompt_bytes,
             analysis=analysis,
         )
@@ -1624,6 +1689,101 @@ def _pack_units_into_planned_batches(
     return tuple(planned)
 
 
+def _merge_decision_passes(
+    batch_results: Sequence[ReviewResult],
+    *,
+    kept_candidates: Sequence[Mapping[str, Any]],
+    merged_comments: Sequence[ReviewComment],
+    merged_summary: str,
+) -> dict[str, object] | None:
+    """Merge per-batch ``decision_pass`` triage receipts into one valid receipt."""
+
+    decision_passes = [
+        res.decision_pass for res in batch_results if res.decision_pass is not None
+    ]
+    if not decision_passes:
+        return None
+    if (
+        len(batch_results) == 1
+        and len(decision_passes) == 1
+        and len(merged_comments) == len(batch_results[0].comments)
+    ):
+        return dict(decision_passes[0])
+
+    first = decision_passes[0]
+    models: list[dict[str, object]] = []
+    seen_models: set[str] = set()
+    for dp in decision_passes:
+        raw_models = dp.get("models")
+        if isinstance(raw_models, list):
+            for item in raw_models:
+                if not isinstance(item, Mapping):
+                    continue
+                marker = repr(sorted(item.items()))
+                if marker not in seen_models and len(models) < 8:
+                    seen_models.add(marker)
+                    models.append(dict(item))
+
+    candidates: list[dict[str, object]] = []
+    if kept_candidates:
+        for idx, cand in enumerate(kept_candidates[:250]):
+            copied = dict(cand)
+            copied["candidate_id"] = f"c{idx:04d}"
+            candidates.append(copied)
+    else:
+        for dp in decision_passes:
+            raw_cands = dp.get("candidates")
+            if not isinstance(raw_cands, list):
+                continue
+            for cand in raw_cands:
+                if isinstance(cand, Mapping) and len(candidates) < 250:
+                    copied = dict(cand)
+                    copied["candidate_id"] = f"c{len(candidates):04d}"
+                    candidates.append(copied)
+
+    def _sum_bounded(field: str) -> int:
+        total = 0
+        for dp in decision_passes:
+            raw_value = dp.get(field)
+            if isinstance(raw_value, int) and not isinstance(raw_value, bool):
+                total += raw_value
+        return max(0, min(1_000_000_000, total))
+
+    all_dp_complete = (
+        len(decision_passes) == len(batch_results)
+        and all(dp.get("status") == "complete" for dp in decision_passes)
+        and all(
+            c.get("status") == "assessed"
+            and c.get("action") in {"continue", "optional_suggestion"}
+            for c in candidates
+        )
+    )
+    return {
+        "schema_version": "1.0",
+        "policy_digest": first["policy_digest"],
+        "input_sha256": decision_digest(
+            {
+                "summary": merged_summary,
+                "comments": [c.to_dict() for c in merged_comments],
+            }
+        ),
+        "inventory_sha256": decision_digest([c.to_dict() for c in merged_comments]),
+        "status": "complete" if all_dp_complete else "incomplete",
+        "provider": first["provider"],
+        "model": first["model"],
+        "models": models,
+        "candidates": candidates,
+        "calls": _sum_bounded("calls"),
+        "input_bytes": _sum_bounded("input_bytes"),
+        "output_bytes": _sum_bounded("output_bytes"),
+        "output_reserved": _sum_bounded("output_reserved"),
+        "elapsed_ms": _sum_bounded("elapsed_ms"),
+        "verification_called": any(
+            bool(dp.get("verification_called")) for dp in decision_passes
+        ),
+    }
+
+
 def _merge_batch_results(
     batch_results: Sequence[ReviewResult],
     *,
@@ -1631,11 +1791,16 @@ def _merge_batch_results(
     model_name: str | None,
     has_unsupported: bool,
 ) -> ReviewResult:
-    """Deterministically deduplicate comments and merge summaries across batches."""
+    """Deterministically deduplicate findings, proposals, and decision/verdict state across batches."""
 
     if not batch_results:
+        summary = (
+            "No reviewable text diff changes; partial review coverage due to binary or unsupported files."
+            if has_unsupported
+            else "No reviewable text diff changes; complete file inventory recorded."
+        )
         return ReviewResult(
-            summary="No reviewable text diff changes; complete file inventory recorded.",
+            summary=summary,
             comments=(),
             provider=provider_name,
             model=model_name,
@@ -1644,6 +1809,11 @@ def _merge_batch_results(
 
     seen_keys: set[tuple[str, int | None, str, str]] = set()
     merged_comments: list[ReviewComment] = []
+    kept_decision_candidates: list[Mapping[str, Any]] = []
+    seen_proposals: set[tuple[str, str, tuple[str, ...]]] = set()
+    merged_proposals: list[LearningProposal] = []
+    seen_lifecycles: set[str] = set()
+    merged_lifecycles: list[FindingLifecycleRecord] = []
     summaries: list[str] = []
     all_complete = not has_unsupported
 
@@ -1653,11 +1823,31 @@ def _merge_batch_results(
         trimmed_summary = res.summary.strip()
         if trimmed_summary:
             summaries.append(trimmed_summary)
-        for comment in res.comments:
+        dp_candidates: list[object] | None = None
+        if isinstance(res.decision_pass, Mapping):
+            raw_dp_candidates = res.decision_pass.get("candidates")
+            if isinstance(raw_dp_candidates, list) and len(raw_dp_candidates) == len(
+                res.comments
+            ):
+                dp_candidates = raw_dp_candidates
+        for idx, comment in enumerate(res.comments):
             key = (comment.path, comment.line, comment.side, comment.body.strip())
             if key not in seen_keys:
                 seen_keys.add(key)
                 merged_comments.append(comment)
+                if dp_candidates is not None:
+                    cand = dp_candidates[idx]
+                    if isinstance(cand, Mapping):
+                        kept_decision_candidates.append(cand)
+        for proposal in res.learning_proposals:
+            prop_key = (proposal.title.strip(), proposal.rule.strip(), proposal.scope)
+            if prop_key not in seen_proposals:
+                seen_proposals.add(prop_key)
+                merged_proposals.append(proposal)
+        for lifecycle in res.finding_lifecycles:
+            if lifecycle.fingerprint not in seen_lifecycles:
+                seen_lifecycles.add(lifecycle.fingerprint)
+                merged_lifecycles.append(lifecycle)
 
     merged_summary = (
         summaries[0]
@@ -1666,12 +1856,69 @@ def _merge_batch_results(
         if summaries
         else "Review completed."
     )
+    merged_comments_tuple = tuple(merged_comments)
+    merged_decision_pass = _merge_decision_passes(
+        batch_results,
+        kept_candidates=kept_decision_candidates,
+        merged_comments=merged_comments_tuple,
+        merged_summary=merged_summary,
+    )
+    if (
+        merged_decision_pass is not None
+        and merged_decision_pass.get("status") == "incomplete"
+    ):
+        all_complete = False
+
+    verdicts = [
+        res.review_verdict for res in batch_results if res.review_verdict is not None
+    ]
+    merged_verdict: ReviewVerdict | None = None
+    if (
+        len(verdicts) == len(batch_results)
+        and verdicts
+        and len({v.policy_digest for v in verdicts}) == 1
+        and all(
+            type(c.effective_blocking) is bool and type(c.needs_human) is bool
+            for c in merged_comments_tuple
+        )
+    ):
+        merged_verdict = ReviewVerdict(
+            policy_digest=verdicts[0].policy_digest,
+            selected_comments_sha256=comment_selection_digest(merged_comments_tuple),
+            unselected_blocking_defect=any(
+                v.unselected_blocking_defect for v in verdicts
+            ),
+            unselected_human_decision=any(
+                v.unselected_human_decision for v in verdicts
+            ),
+            selected_admission=comment_admission(merged_comments_tuple),
+        )
+
+    evidence_policy = (
+        "confirmed"
+        if all(res.evidence_policy == "confirmed" for res in batch_results)
+        else "legacy"
+    )
+    coverage_modes = {res.coverage_mode for res in batch_results}
+    if "fallback-full" in coverage_modes:
+        coverage_mode = "fallback-full"
+    elif "incremental" in coverage_modes:
+        coverage_mode = "incremental"
+    else:
+        coverage_mode = "full"
+
     return ReviewResult(
         summary=merged_summary,
-        comments=tuple(merged_comments),
+        comments=merged_comments_tuple,
         provider=provider_name,
         model=model_name,
+        learning_proposals=tuple(merged_proposals),
         review_status="complete" if all_complete else "partial",
+        evidence_policy=evidence_policy,
+        coverage_mode=coverage_mode,
+        finding_lifecycles=tuple(merged_lifecycles),
+        review_verdict=merged_verdict,
+        decision_pass=merged_decision_pass,
     )
 
 
@@ -1717,7 +1964,14 @@ def _review_result_to_unresolved_payload(
                     "body": comment.body,
                 }
             )
-    findings = [comment.to_dict() for comment in result.comments]
+    findings: list[dict[str, Any]] = []
+    for comment in result.comments:
+        finding = dict(comment.to_dict())
+        if comment.effective_blocking is not None:
+            finding["effective_blocking"] = comment.effective_blocking
+        if comment.needs_human:
+            finding["needs_human"] = True
+        findings.append(finding)
     envelope: dict[str, Any] = {
         "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
         "review_body": review_body,
@@ -1730,6 +1984,22 @@ def _review_result_to_unresolved_payload(
         "review_status": result.review_status,
         "content_digest": result.content_digest(),
     }
+    if result.evidence_policy != "legacy":
+        envelope["evidence_policy"] = result.evidence_policy
+    if result.coverage_mode != "full":
+        envelope["coverage_mode"] = result.coverage_mode
+    if result.finding_lifecycles:
+        envelope["finding_lifecycles"] = [
+            item.to_dict() for item in result.finding_lifecycles
+        ]
+    if result.learning_proposals:
+        envelope["learning_proposals"] = [
+            proposal.to_dict() for proposal in result.learning_proposals
+        ]
+    if result.review_verdict is not None:
+        envelope["review_verdict"] = result.review_verdict.to_dict()
+    if result.decision_pass is not None:
+        envelope["decision_pass"] = dict(result.decision_pass)
     digests: list[str] = [f"diff:sha256:{diff_sha256}"]
     if binding_metadata is not None:
         for key in (
@@ -1965,21 +2235,32 @@ def prepare_v6_fresh_analysis_context(
         settings=settings,
         stages=DEFAULT_STAGES,
     )
+    max_provider_calls = (
+        configuration.advanced.resources.max_provider_calls
+        or DEFAULT_TOTAL_WORK_MAX_PROVIDER_CALLS
+    )
+    review_deadline_seconds = configuration.advanced.resources.review_deadline_seconds
+    budget_kwargs: dict[str, Any] = {
+        "limits": DEFAULT_REVIEW_LIMITS,
+        "max_provider_calls": max_provider_calls,
+    }
+    if review_deadline_seconds is not None:
+        budget_kwargs["timeout_ms"] = review_deadline_seconds * 1000
+    resource_budget = ResourceBudget.create(**budget_kwargs)
+
     service = ReviewService(
         review_provider,
         stages=DEFAULT_STAGES,
         stage_providers=stage_providers,
         work_budgets=configuration.advanced.review_work,
+        budget=resource_budget,
+        decision_configuration=configuration.decision,
+        decision_provider=default_decision_registry().create(
+            configuration.decision, os.environ
+        ),
+        generated_mirrors=configuration.advanced.generated_mirrors,
     )
 
-    max_provider_calls = (
-        configuration.advanced.resources.max_provider_calls
-        or DEFAULT_TOTAL_WORK_MAX_PROVIDER_CALLS
-    )
-    resource_budget = ResourceBudget.create(
-        limits=DEFAULT_REVIEW_LIMITS,
-        max_provider_calls=max_provider_calls,
-    )
     effective_work_budget: EffectiveWorkBudget = (
         configuration.advanced.review_work.effective(
             limits=DEFAULT_REVIEW_LIMITS,
@@ -2004,6 +2285,136 @@ def prepare_v6_fresh_analysis_context(
         timeout_seconds=settings.timeout_seconds,
     )
 
+    mode_arg = "advisory" if configuration.github.reviews == "advisory" else None
+    convergence_policy = resolve_review_convergence_policy(
+        mode=mode_arg,
+        quality=configuration.review.quality,
+    )
+
+    combined_diff_text = "".join(text_diffs)
+    combined_analysis = None
+    changed_lines_map: dict[str, frozenset[int]] = {}
+    deleted_lines_map: dict[str, frozenset[int]] = {}
+    if combined_diff_text.strip():
+        for file_diff_text in text_diffs:
+            file_analysis = analyze_diff(
+                file_diff_text,
+                limits=DEFAULT_REVIEW_LIMITS,
+                allow_incomplete=True,
+                max_bytes=max(
+                    DEFAULT_REVIEW_LIMITS.max_diff_bytes,
+                    len(file_diff_text.encode("utf-8")),
+                ),
+                max_lines=max(
+                    DEFAULT_REVIEW_LIMITS.max_diff_lines,
+                    file_diff_text.count("\n") + 1,
+                ),
+            )
+            for p, lines in file_analysis.changed_lines.items():
+                changed_lines_map[p] = changed_lines_map.get(p, frozenset()) | lines
+            for p, lines in file_analysis.deleted_lines.items():
+                deleted_lines_map[p] = deleted_lines_map.get(p, frozenset()) | lines
+        combined_analysis = analyze_diff(
+            combined_diff_text,
+            limits=DEFAULT_REVIEW_LIMITS,
+            allow_incomplete=True,
+        )
+
+    changed_paths = tuple(
+        dict.fromkeys(
+            [
+                *(
+                    combined_analysis.changed_paths
+                    if combined_analysis is not None
+                    else ()
+                ),
+                *(
+                    str(entry["path"])
+                    for entry in file_inventory
+                    if isinstance(entry.get("path"), str) and entry.get("path")
+                ),
+            ]
+        )
+    )
+
+    learnings: tuple[LearningEntry, ...] = ()
+    if policy_root is not None:
+        learning_store = load_repository_learnings(policy_root)
+        learnings = learning_store.for_paths(changed_paths)
+
+    context_store = (
+        RepositoryContextStore(policy_root) if policy_root is not None else None
+    )
+    symbol_cfg = configuration.advanced.context.symbol_context
+    source_policy = SymbolAwareContextPolicy(enabled=False)
+    context_snapshot: ContextSnapshot | None = None
+    untrusted_head_sha: str | None = None
+    if symbol_cfg.enabled:
+        allowed_paths = symbol_cfg.allowed_paths or ("**",)
+        source_policy = SymbolAwareContextPolicy(
+            enabled=True,
+            allowed_paths=allowed_paths,
+            max_files=symbol_cfg.max_files,
+            max_bytes=symbol_cfg.max_bytes,
+            max_depth=symbol_cfg.max_depth,
+        )
+        context_snapshot = ContextSnapshot(merge_base_sha, kind="base")
+        untrusted_head_sha = head_sha
+    document_policy = SupplementalDocumentPolicy.from_configuration(configuration)
+
+    default_categories = tuple(
+        {cat.id: cat for stage in DEFAULT_STAGES for cat in stage.categories}.values()
+    )
+    service_categories = getattr(service, "review_categories", None)
+    review_categories = (
+        service_categories
+        if isinstance(service_categories, Sequence) and service_categories
+        else default_categories
+    )
+    context_selection = build_review_context_selection(
+        review_categories,
+        changed_paths=changed_paths,
+        learnings=learnings,
+        context_store=context_store,
+        source_context_policy=source_policy,
+        snapshot=context_snapshot,
+        changed_lines=changed_lines_map,
+        diff_analysis=combined_analysis,
+        document_policy=document_policy,
+    )
+
+    verified_mirrors: tuple[VerifiedMirrorAttestation, ...] = ()
+    if policy_root is not None and configuration.advanced.generated_mirrors:
+        try:
+            top = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(policy_root),
+                    "-c",
+                    "core.hooksPath=",
+                    "rev-parse",
+                    "--show-toplevel",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            top = None
+        if top is not None and top.returncode == 0 and top.stdout.strip():
+            verified_mirrors = verify_generated_mirrors(
+                Path(top.stdout.strip()),
+                rules=configuration.advanced.generated_mirrors,
+                base_sha=merge_base_sha,
+                head_sha=head_sha,
+                policy_commit=merge_base_sha,
+                changed_paths=changed_paths,
+            )
+
+    propose_learnings = configuration.github.learning != "disabled"
+
     def _measure_fn(candidate_diff: str) -> int:
         return _measure_prompt_bytes(
             service,
@@ -2017,6 +2428,13 @@ def prepare_v6_fresh_analysis_context(
             instructions=instructions,
             diff_text=candidate_diff,
             max_prompt_bytes=prompt_ceiling_bytes,
+            learnings=learnings,
+            propose_learnings=propose_learnings,
+            active_category_ids=context_selection.active_category_ids,
+            lens_contexts=context_selection.lens_contexts,
+            source_context=context_selection.source_context,
+            untrusted_head_sha=untrusted_head_sha,
+            verified_mirrors=verified_mirrors,
         )
 
     snapshot = EvidenceSnapshot(
@@ -2058,10 +2476,11 @@ def prepare_v6_fresh_analysis_context(
     )
     all_expected_hunk_ids = tuple(u.hunk_id for u in review_units)
     combined_diff_sha256 = hashlib.sha256(
-        "".join(text_diffs).encode("utf-8")
+        combined_diff_text.encode("utf-8")
     ).hexdigest()
     has_unsupported = any(
-        entry.get("disposition") == "unsupported" for entry in inventory_tuple
+        entry.get("disposition") in {"unsupported", "binary"}
+        for entry in inventory_tuple
     )
 
     return V6FreshAnalysisContext(
@@ -2087,6 +2506,18 @@ def prepare_v6_fresh_analysis_context(
         service=service,
         instructions=instructions,
         has_unsupported=has_unsupported,
+        review_deadline_seconds=review_deadline_seconds,
+        learnings=learnings,
+        propose_learnings=propose_learnings,
+        active_category_ids=context_selection.active_category_ids,
+        lens_contexts=context_selection.lens_contexts,
+        source_context=context_selection.source_context,
+        untrusted_head_sha=untrusted_head_sha,
+        verified_mirrors=verified_mirrors,
+        review_quality=convergence_policy.quality,
+        review_mode=convergence_policy.mode,
+        changed_lines=changed_lines_map,
+        deleted_lines=deleted_lines_map,
     )
 
 
@@ -2113,12 +2544,22 @@ def execute_v6_batch(
         head_sha=context.head_sha,
         model=context.model_name,
         instructions=context.instructions,
+        learnings=context.learnings,
+        propose_learnings=context.propose_learnings,
+        active_category_ids=context.active_category_ids,
+        lens_contexts=context.lens_contexts,
+        source_context=context.source_context,
+        untrusted_head_sha=context.untrusted_head_sha,
+        verified_mirrors=context.verified_mirrors,
     )
     if hasattr(context.service, "run") and callable(context.service.run):
-        budget = ResourceBudget.create(
-            limits=DEFAULT_REVIEW_LIMITS,
-            max_provider_calls=remaining_provider_calls,
-        )
+        budget_kwargs: dict[str, Any] = {
+            "limits": DEFAULT_REVIEW_LIMITS,
+            "max_provider_calls": remaining_provider_calls,
+        }
+        if context.review_deadline_seconds is not None:
+            budget_kwargs["timeout_ms"] = context.review_deadline_seconds * 1000
+        budget = ResourceBudget.create(**budget_kwargs)
         run = context.service.run(req, budget=budget)
         raw_calls = getattr(getattr(run, "outcome", None), "provider_calls", None)
         calls_made: int | None = (
@@ -2183,6 +2624,27 @@ def finalize_v6_fresh_analysis_result(
         model_name=context.model_name,
         has_unsupported=context.has_unsupported,
     )
+    if context.review_quality == "high-signal":
+        mode_arg = "advisory" if context.review_mode == "advisory" else None
+        convergence_policy = resolve_review_convergence_policy(
+            mode=mode_arg,
+            quality=context.review_quality,
+        )
+        changed_paths = tuple(
+            dict.fromkeys(
+                str(entry["path"])
+                for entry in context.inventory
+                if isinstance(entry.get("path"), str) and entry.get("path")
+            )
+        )
+        merged_result = admit_review_result(
+            merged_result,
+            convergence_policy,
+            changed_paths=changed_paths,
+            changed_lines=context.changed_lines,
+            deleted_lines=context.deleted_lines,
+        )
+        merged_result = bind_review_verdict(merged_result, policy=convergence_policy)
     return _review_result_to_unresolved_payload(
         merged_result,
         diff_sha256=context.combined_diff_sha256,
