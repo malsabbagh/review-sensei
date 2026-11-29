@@ -82,6 +82,8 @@ The stateless broker still requires a **strictly enumerated, narrow set of `O(1)
 | **4. Active-Writer / Run-Liveness Fence (`GET /repos/{o}/{r}/actions/runs/{run_id}` + exact target ownership check)** | Independently verifies the requesting OIDC workflow run is still the sole active writer at the write boundary before applying a mutation. | `O(1)` per write boundary |
 | **5. Targeted Effect Verification on Ambiguous/Lost Write (by exact review/comment/check-run ID or bounded target lookup)** | Independently confirms whether a broker-dispatched mutation landed when the HTTP response was lost, without trusting unverified caller state. | Narrow, bounded to the disputed effect |
 
+For the active-writer fence, the runner requests `verify_active_run` on the authenticated lease status call. The coordinator reads the current run with its repository-scoped, read-only App credential and confirms that the OIDC run, attempt and called workflow own the active slot. The runner requires this confirmation before writing. Deploy the compatible Worker before promoting the runner that requires it.
+
 > [!CAUTION]
 > **Hard invariant:** Never fall back to the App installation token for ordinary PR scans or pagination when a `GITHUB_TOKEN` read fails. Report any denied read (`403` permission error) explicitly and fail closed.
 
