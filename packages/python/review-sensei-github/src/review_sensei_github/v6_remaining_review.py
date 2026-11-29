@@ -25,7 +25,6 @@ from .v6_recovery_ledger import (
     BatchPlanPartRecord,
     BatchPlanRecord,
     CompletionReceiptRecord,
-    V6LedgerIntegrityError,
     V6LedgerRecord,
     WriteIntentRecord,
     _record_from_mapping,
@@ -254,12 +253,9 @@ def _extract_app_records_from_comments(
             ):
                 continue
             try:
-                parsed_records.extend(extract_v6_record_markers(stripped, strict=True))
-            except ReviewInputError as exc:
-                raise V6LedgerIntegrityError(
-                    f"malformed App-authored v6 ledger marker: {exc}",
-                    diagnostic="corrupted_app_ledger_marker",
-                ) from exc
+                parsed_records.extend(extract_v6_record_markers(stripped, strict=False))
+            except ReviewInputError:
+                continue
         for rec in parsed_records:
             if isinstance(rec, BatchPlanRecord):
                 plans.append(rec)
@@ -371,6 +367,15 @@ def inspect_retained_batch_coverage(
     """Scan verified App-authored ledger records across prior operations on ``pr_head_sha``."""
 
     if comment_records is not None:
+        if (
+            expected_app_id is None
+            and not expected_bot_login
+            and expected_bot_user_id is None
+        ):
+            raise ReviewInputError(
+                "expected App identity is required when scanning comment_records",
+                diagnostic="v6_remaining_unverified_identity",
+            )
         (
             c_plans,
             c_parts,

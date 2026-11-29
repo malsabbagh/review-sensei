@@ -1537,3 +1537,100 @@ class V6RemainingReviewTests(unittest.TestCase):
         assert isinstance(outcome, RecoveryHold)
         self.assertEqual(outcome.blocker, "v6_remaining_requires_retained_coverage")
         self.assertEqual(outcome.model_calls_started, 0)
+
+    def test_inspect_retained_coverage_requires_app_trust_anchor_for_comments(
+        self,
+    ) -> None:
+        (
+            policy_digest,
+            config_digest,
+            inv_sha,
+            _batches,
+            _hunk_ids,
+            _inventory,
+            _combined_diff,
+        ) = _build_three_batch_fixture()
+        with self.assertRaises(ReviewInputError) as exc_ctx:
+            inspect_retained_batch_coverage(
+                pr_head_sha=HEAD_A,
+                policy_digest=policy_digest,
+                configuration_digest=config_digest,
+                inventory_sha256=inv_sha,
+                comment_records=(),
+            )
+        self.assertEqual(
+            exc_ctx.exception.diagnostic, "v6_remaining_unverified_identity"
+        )
+
+    def test_corrupt_historical_app_marker_does_not_wedge_retained_coverage(
+        self,
+    ) -> None:
+        (
+            policy_digest,
+            config_digest,
+            inv_sha,
+            batches,
+            _hunk_ids,
+            _inventory,
+            _combined_diff,
+        ) = _build_three_batch_fixture()
+        op1 = f"v6:{REPO_ID}:{PR_NUMBER}:pull_request:61"
+        plan1, plan1_sha, in_dig = _make_batch_plan(
+            operation_id=op1,
+            head_sha=HEAD_A,
+            inv_sha=inv_sha,
+            policy_digest=policy_digest,
+            config_digest=config_digest,
+            batches=batches,
+            max_provider_calls=1,
+        )
+        out0 = BatchOutputRecord(
+            record_id=f"batch-output:{op1}:{HEAD_A[:12]}:{in_dig}:batch-000:1",
+            operation_id=op1,
+            batch_id="batch-000",
+            plan_sha256=plan1_sha,
+            hunk_ids_reviewed=batches[0].primary_hunk_ids,
+            findings=(),
+            summary="Valid batch 0",
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="complete",
+            attempt=1,
+            provider_calls=1,
+        )
+        corrupt_app_comment = PaginatedRecord.from_payload(
+            8101,
+            {
+                "id": 8101,
+                "performed_via_github_app": {"id": APP_ID},
+                "user": {"login": BOT_LOGIN, "id": BOT_USER_ID, "type": "Bot"},
+                "body": (
+                    '<!-- reviewsensei:v6:record sha256=bad payload={"broken":true -->\n'
+                    f"{format_v6_record_marker(plan1)}"
+                ),
+            },
+        )
+        valid_output_comment = PaginatedRecord.from_payload(
+            8102,
+            {
+                "id": 8102,
+                "performed_via_github_app": {"id": APP_ID},
+                "user": {"login": BOT_LOGIN, "id": BOT_USER_ID, "type": "Bot"},
+                "body": format_v6_record_marker(out0),
+            },
+        )
+        summary = inspect_retained_batch_coverage(
+            pr_head_sha=HEAD_A,
+            policy_digest=policy_digest,
+            configuration_digest=config_digest,
+            inventory_sha256=inv_sha,
+            comment_records=(corrupt_app_comment, valid_output_comment),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertTrue(summary.has_retained_coverage)
+        self.assertEqual(summary.source_operation_id, op1)
+        self.assertEqual(summary.completed_batch_ids, ("batch-000",))
+        self.assertEqual(summary.remaining_batch_ids, ("batch-001", "batch-002"))
+        self.assertFalse(summary.already_complete)
