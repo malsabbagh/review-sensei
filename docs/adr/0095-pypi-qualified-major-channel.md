@@ -158,3 +158,14 @@ finalizer. Missing execution evidence remains an explicit qualification hold.
 Observe the next authorized release with npm pending, retain Python admission
 receipts and all CLI/downstream results, and finish npm through its independent
 recovery process. Do not infer complete npm or Pages availability from v5.
+
+## v6 workflow-source qualification
+
+The v6 callable installs both Python projects from the called workflow SHA.
+Its channel qualification follows that installation contract. The owner-signed
+annotated tag selects a reviewed main commit, and the four installed lanes
+build and exercise the wheel pair from that exact source. Package manifests
+bind local wheel versions and the hosted-to-engine dependency. A registry
+release has independent signed tags and publisher provenance. The existing
+published-wheel policy continues to govern v5. The candidate and promoted
+object receipts serve separate stages of a leased v6 move.

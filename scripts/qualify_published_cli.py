@@ -302,17 +302,42 @@ def main():
         mode, operation_script = qualification_mode(args, suites)
     except ValueError as error:
         parser.error(str(error))
-    root = args.output.resolve()
-    if root.exists():
+    if args.output.exists():
         parser.error("output must be a new directory to prevent stale receipts")
+    return qualify_installed(
+        args.output,
+        args.version,
+        args.github_version,
+        suites=suites,
+        mode=mode,
+        operation_script=operation_script,
+        expected_wheel_sha256=args.expected_wheel_sha256,
+        expected_github_wheel_sha256=args.expected_github_wheel_sha256,
+    )
+
+
+def qualify_installed(
+    output,
+    version=None,
+    github_version=None,
+    *,
+    suites=SUITES,
+    mode="current-lifecycle",
+    operation_script="operations.py",
+    expected_wheel_sha256=None,
+    expected_github_wheel_sha256=None,
+    workflow_source=None,
+):
+    """Exercise either wheel pair through the same clean consumer and suite inventory."""
+    root = output.resolve()
     root.mkdir(parents=True)
     home = root / "isolated-home"
     home.mkdir()
     env = clean_environment(home)
     scripts = Path(__file__).resolve().parents[1] / "tests/published_cli"
     report = {
-        "requested_version": args.version,
-        "requested_github_version": args.github_version,
+        "requested_version": version,
+        "requested_github_version": github_version,
         "source": "exact PyPI wheels",
         "mode": mode,
         "operation_fixture": None,
@@ -323,17 +348,29 @@ def main():
         "excluded_suites": [name for name in SUITES if name not in suites],
         "gaps": [
             "No live providers or GitHub writes; loopback and fixture providers only",
-            "Native/npm packaging is outside this PyPI lane",
+            "Native/npm packaging is outside this installed-wheel lane",
             "Nine large total-work packing cases excluded from the default bounded lane",
             "Supplemental release-source reply/regression suites are outside this portable lane",
             "Windows cancellation and Linux/macOS architectures other than the runner are not proven",
         ],
     }
+    if workflow_source is not None:
+        report.update(
+            source="wheels built from the called workflow commit",
+            source_sha=workflow_source.sha,
+        )
     exit_code = 1
     try:
-        child = "operation_child.py" if args.historical_baseline else "run_child.py"
+        if workflow_source is not None:
+            version, github_version = workflow_source.versions(env)
+            report.update(
+                requested_version=version, requested_github_version=github_version
+            )
+        child = (
+            "operation_child.py" if mode == "historical-regression" else "run_child.py"
+        )
         fixtures = (operation_script, child)
-        if not args.historical_baseline:
+        if mode != "historical-regression":
             fixtures += ("run_fixture.py", "entry_child.py")
         for name in fixtures:
             if not (scripts / name).is_file():
@@ -358,23 +395,28 @@ def main():
         )
         wheels = root / "wheels"
         wheels.mkdir()
-        for project, version, key in (
-            (ENGINE, args.version, "propagation_attempts"),
-            (HOSTED, args.github_version, "github_propagation_attempts"),
-        ):
-            ok, report[key] = propagation_download(
-                download_command(python, version, wheels, project), root, env
-            )
-            if not ok:
-                raise RuntimeError(
-                    "exact PyPI " + project + " wheel unavailable after bounded "
-                    "propagation attempts"
+        if workflow_source is not None:
+            workflow_source.build_wheels(python, wheels, env)
+        else:
+            for project, project_version, key in (
+                (ENGINE, version, "propagation_attempts"),
+                (HOSTED, github_version, "github_propagation_attempts"),
+            ):
+                ok, report[key] = propagation_download(
+                    download_command(python, project_version, wheels, project),
+                    root,
+                    env,
                 )
+                if not ok:
+                    raise RuntimeError(
+                        "exact PyPI " + project + " wheel unavailable after bounded "
+                        "propagation attempts"
+                    )
         wheel_files = list(wheels.glob("*.whl"))
         if len(wheel_files) != 2:
             raise RuntimeError("expected exactly the two requested wheels")
-        wheel = wheel_for(wheel_files, ENGINE, args.version)
-        github_wheel = wheel_for(wheel_files, HOSTED, args.github_version)
+        wheel = wheel_for(wheel_files, ENGINE, version)
+        github_wheel = wheel_for(wheel_files, HOSTED, github_version)
         report["wheel"] = {
             "name": wheel.name,
             "sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
@@ -383,12 +425,12 @@ def main():
             "name": github_wheel.name,
             "sha256": hashlib.sha256(github_wheel.read_bytes()).hexdigest(),
         }
-        require_wheel_digest(report["wheel"]["sha256"], args.expected_wheel_sha256)
+        require_wheel_digest(report["wheel"]["sha256"], expected_wheel_sha256)
         require_wheel_digest(
-            report["github_wheel"]["sha256"], args.expected_github_wheel_sha256
+            report["github_wheel"]["sha256"], expected_github_wheel_sha256
         )
-        report["expected_wheel_sha256"] = args.expected_wheel_sha256
-        report["expected_github_wheel_sha256"] = args.expected_github_wheel_sha256
+        report["expected_wheel_sha256"] = expected_wheel_sha256
+        report["expected_github_wheel_sha256"] = expected_github_wheel_sha256
         command = [
             str(python),
             "-I",
@@ -418,16 +460,27 @@ def main():
             [str(python), "-I", "-c", inspect], cwd=root, env=env, text=True, timeout=15
         )
         report["installed"] = json.loads(identity)
-        require_installed_distribution(report["installed"], args.version, environment)
+        require_installed_distribution(report["installed"], version, environment)
         inspect = "import importlib.metadata,json,review_sensei_github;print(json.dumps({'version':importlib.metadata.version('review-sensei-github'),'origin':review_sensei_github.__file__,'requires':importlib.metadata.requires('review-sensei-github')}))"
         identity = subprocess.check_output(
             [str(python), "-I", "-c", inspect], cwd=root, env=env, text=True, timeout=15
         )
         report["installed_github"] = json.loads(identity)
         require_installed_distribution(
-            report["installed_github"], args.github_version, environment
+            report["installed_github"], github_version, environment
         )
-        require_hosted_pin(report["installed_github"].get("requires"), args.version)
+        require_hosted_pin(report["installed_github"].get("requires"), version)
+        if workflow_source is not None:
+            report["v6_entry"] = workflow_source.smoke(
+                python, root, env, wheel, github_wheel
+            )
+            if report["v6_entry"].get("installed_wheel_sha256") != {
+                ENGINE: report["wheel"]["sha256"],
+                HOSTED: report["github_wheel"]["sha256"],
+            }:
+                raise ValueError(
+                    "installed v6 wheel digests differ from the source build"
+                )
         for name in suites:
             destination = root / name
             command = [
@@ -437,12 +490,12 @@ def main():
                     / (operation_script if name == "operations" else name + ".py")
                 ),
                 "--expected-version",
-                args.version,
+                version,
                 "--report",
                 str(destination),
             ]
             if name in HOSTED_SUITES:
-                command += ["--expected-github-version", args.github_version]
+                command += ["--expected-github-version", github_version]
             try:
                 proc = subprocess.run(
                     command, cwd=root, env=env, capture_output=True, timeout=300
@@ -461,8 +514,8 @@ def main():
                     name,
                     code,
                     destination / "results.json",
-                    args.version,
-                    args.github_version,
+                    version,
+                    github_version,
                 )
             )
         receipt_errors = [
