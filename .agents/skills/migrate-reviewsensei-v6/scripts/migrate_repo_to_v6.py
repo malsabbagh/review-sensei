@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+"""Scan and migrate third-party GitHub repositories from ReviewSensei v5 to v6."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import re
+import subprocess
+import sys
+import tempfile
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+WORKFLOW_PATH = ".github/workflows/review-sensei-review.yml"
+CONFIG_PATH = ".reviewsensei.yml"
+UNINSTALL_PATH = ".github/workflows/review-sensei-uninstall.yml"
+V6_REUSABLE_REF = "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6"
+SELF_REPOSITORY = "malsabbagh/review-sensei"
+DEFAULT_BRANCH = "chore/migrate-reviewsensei-v6"
+RESOURCE_CALLER = (
+    Path(__file__).resolve().parent.parent / "resources" / "review-sensei-review-v6.yml"
+)
+
+_USES_RE = re.compile(r"^\s*uses:\s*([^\s#]+)")
+_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+@dataclass(frozen=True)
+class RepoTarget:
+    """Target repository slug and default branch."""
+
+    slug: str
+    default_branch: str
+
+
+@dataclass(frozen=True)
+class RepoInspection:
+    """Result of inspecting or migrating a single repository."""
+
+    repo: str
+    default_branch: str
+    status: str
+    current_uses: list[str]
+    has_config: bool
+    has_uninstall: bool
+    custom_overrides: list[str]
+    pr_url: str | None = None
+    note: str | None = None
+
+
+def _run(
+    args: list[str], *, cwd: Path | None = None, check: bool = True
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        args,
+        cwd=str(cwd) if cwd is not None else None,
+        check=check,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _gh_api_content(slug: str, rel_path: str, ref: str) -> str | None:
+    proc = _run(
+        [
+            "gh",
+            "api",
+            f"repos/{slug}/contents/{rel_path}?ref={ref}",
+            "--jq",
+            ".content",
+        ],
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    return base64.b64decode(proc.stdout.strip()).decode("utf-8", errors="replace")
+
+
+def _gh_branch_exists(slug: str, branch: str) -> bool:
+    proc = _run(
+        ["gh", "api", f"repos/{slug}/git/ref/heads/{branch}"],
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def _open_pr_url(slug: str, branch: str) -> str | None:
+    proc = _run(
+        [
+            "gh",
+            "pr",
+            "list",
+            "--repo",
+            slug,
+            "--head",
+            branch,
+            "--state",
+            "open",
+            "--json",
+            "url",
+            "--jq",
+            ".[0].url // empty",
+        ],
+        check=False,
+    )
+    url = proc.stdout.strip()
+    return url or None
+
+
+def _discover_owner_repos(owner: str, *, include_self: bool) -> list[RepoTarget]:
+    proc = _run(
+        [
+            "gh",
+            "repo",
+            "list",
+            owner,
+            "--limit",
+            "100",
+            "--json",
+            "nameWithOwner,defaultBranchRef,isArchived,isFork",
+        ]
+    )
+    rows = json.loads(proc.stdout)
+    targets: list[RepoTarget] = []
+    for row in rows:
+        if row.get("isArchived") or row.get("isFork"):
+            continue
+        slug = row.get("nameWithOwner", "")
+        if not include_self and slug == SELF_REPOSITORY:
+            continue
+        branch = ((row.get("defaultBranchRef") or {}).get("name") or "").strip()
+        if slug and branch:
+            targets.append(RepoTarget(slug=slug, default_branch=branch))
+    return targets
+
+
+def _resolve_explicit_repo(slug: str) -> RepoTarget:
+    if not _REPO_SLUG_RE.fullmatch(slug):
+        raise ValueError(f"invalid repository slug: {slug!r}")
+    proc = _run(
+        [
+            "gh",
+            "repo",
+            "view",
+            slug,
+            "--json",
+            "nameWithOwner,defaultBranchRef",
+        ]
+    )
+    data = json.loads(proc.stdout)
+    branch = ((data.get("defaultBranchRef") or {}).get("name") or "").strip()
+    if not branch:
+        raise RuntimeError(f"could not resolve default branch for {slug}")
+    return RepoTarget(slug=data["nameWithOwner"], default_branch=branch)
+
+
+def _detect_custom_overrides(workflow_text: str) -> list[str]:
+    overrides: list[str] = []
+    if "ENABLE_UBICLOUD_HOSTED" in workflow_text or "ubicloud" in workflow_text.lower():
+        overrides.append("ENABLE_UBICLOUD_HOSTED / ubicloud runner selection")
+    if "hosted_runner:" in workflow_text:
+        overrides.append("hosted_runner input")
+    return overrides
+
+
+def inspect_repo(target: RepoTarget, *, branch: str) -> RepoInspection:
+    """Inspect a repository's current ReviewSensei setup on its default branch."""
+
+    workflow = _gh_api_content(target.slug, WORKFLOW_PATH, target.default_branch)
+    has_config = (
+        _gh_api_content(target.slug, CONFIG_PATH, target.default_branch) is not None
+    )
+    has_uninstall = (
+        _gh_api_content(target.slug, UNINSTALL_PATH, target.default_branch) is not None
+    )
+
+    if workflow is None:
+        return RepoInspection(
+            repo=target.slug,
+            default_branch=target.default_branch,
+            status="no_workflow",
+            current_uses=[],
+            has_config=has_config,
+            has_uninstall=has_uninstall,
+            custom_overrides=[],
+        )
+
+    uses_lines = [
+        match.group(1)
+        for line in workflow.splitlines()
+        if (match := _USES_RE.match(line)) is not None
+        and "review-sensei" in match.group(1)
+    ]
+    overrides = _detect_custom_overrides(workflow)
+
+    if V6_REUSABLE_REF in uses_lines:
+        return RepoInspection(
+            repo=target.slug,
+            default_branch=target.default_branch,
+            status="already_v6",
+            current_uses=uses_lines,
+            has_config=has_config,
+            has_uninstall=has_uninstall,
+            custom_overrides=overrides,
+        )
+
+    existing_pr = _open_pr_url(target.slug, branch)
+    if existing_pr is not None:
+        return RepoInspection(
+            repo=target.slug,
+            default_branch=target.default_branch,
+            status="open_pr_exists",
+            current_uses=uses_lines,
+            has_config=has_config,
+            has_uninstall=has_uninstall,
+            custom_overrides=overrides,
+            pr_url=existing_pr,
+        )
+
+    return RepoInspection(
+        repo=target.slug,
+        default_branch=target.default_branch,
+        status="ready_to_migrate",
+        current_uses=uses_lines,
+        has_config=has_config,
+        has_uninstall=has_uninstall,
+        custom_overrides=overrides,
+    )
+
+
+def _pr_body(info: RepoInspection) -> str:
+    previous = ", ".join(f"`{u}`" for u in info.current_uses) or "v5 caller"
+    lines = [
+        "## Summary",
+        f"- Migrate `.github/workflows/review-sensei-review.yml` from {previous} to official `{V6_REUSABLE_REF}`.",
+        "- Preserve `.reviewsensei.yml`, `.github/workflows/review-sensei-uninstall.yml`, repository secrets, and variables untouched.",
+        "- Reviews now run through ReviewSensei's v6 single-writer coordinator.",
+    ]
+    if info.custom_overrides:
+        override_list = ", ".join(info.custom_overrides)
+        lines.append(
+            f"- Note: removed legacy workflow override(s) ({override_list}); "
+            "v6 runs hosted jobs on standard `ubuntu-latest` (or self-hosted `ollama` runners in local mode)."
+        )
+    return "\n".join(lines)
+
+
+def _clone_repo(slug: str, default_branch: str, dest: Path) -> None:
+    ssh_url = f"git@github.com:{slug}.git"
+    https_url = f"https://github.com/{slug}.git"
+    for url in (ssh_url, https_url):
+        proc = _run(
+            ["git", "clone", "--depth=1", "--branch", default_branch, url, str(dest)],
+            check=False,
+        )
+        if proc.returncode == 0:
+            return
+    raise RuntimeError(f"failed to clone {slug} over SSH or HTTPS")
+
+
+def apply_migration(
+    info: RepoInspection, *, branch: str, caller_text: str
+) -> RepoInspection:
+    """Create a branch with the canonical v6 workflow and open a pull request."""
+
+    if _gh_branch_exists(info.repo, branch):
+        return RepoInspection(
+            repo=info.repo,
+            default_branch=info.default_branch,
+            status="branch_exists_without_pr",
+            current_uses=info.current_uses,
+            has_config=info.has_config,
+            has_uninstall=info.has_uninstall,
+            custom_overrides=info.custom_overrides,
+            note=f"remote branch {branch!r} already exists without an open PR",
+        )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        repo_dir = Path(tmpdir) / "repo"
+        _clone_repo(info.repo, info.default_branch, repo_dir)
+        _run(["git", "checkout", "-b", branch], cwd=repo_dir)
+        wf_file = repo_dir / WORKFLOW_PATH
+        wf_file.parent.mkdir(parents=True, exist_ok=True)
+        wf_file.write_text(caller_text, encoding="utf-8")
+        diff_proc = _run(["git", "status", "--porcelain"], cwd=repo_dir)
+        if not diff_proc.stdout.strip():
+            return RepoInspection(
+                repo=info.repo,
+                default_branch=info.default_branch,
+                status="already_v6",
+                current_uses=info.current_uses,
+                has_config=info.has_config,
+                has_uninstall=info.has_uninstall,
+                custom_overrides=info.custom_overrides,
+            )
+        _run(["git", "add", WORKFLOW_PATH], cwd=repo_dir)
+        _run(
+            ["git", "commit", "-m", "ci: migrate ReviewSensei workflow to v6"],
+            cwd=repo_dir,
+        )
+        _run(["git", "push", "-u", "origin", branch], cwd=repo_dir)
+        pr_proc = _run(
+            [
+                "gh",
+                "pr",
+                "create",
+                "--repo",
+                info.repo,
+                "--base",
+                info.default_branch,
+                "--head",
+                branch,
+                "--title",
+                "ci: migrate ReviewSensei workflow to v6",
+                "--body",
+                _pr_body(info),
+            ],
+            cwd=repo_dir,
+        )
+        pr_url = pr_proc.stdout.strip().splitlines()[-1].strip()
+        return RepoInspection(
+            repo=info.repo,
+            default_branch=info.default_branch,
+            status="pr_created",
+            current_uses=info.current_uses,
+            has_config=info.has_config,
+            has_uninstall=info.has_uninstall,
+            custom_overrides=info.custom_overrides,
+            pr_url=pr_url,
+        )
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Inspect or migrate third-party GitHub repos to ReviewSensei v6."
+    )
+    parser.add_argument(
+        "--scan-owner",
+        help="GitHub user or organization to scan (non-archived, non-fork repos).",
+    )
+    parser.add_argument(
+        "--repo",
+        action="append",
+        default=[],
+        help="Explicit owner/repo slug to inspect or migrate (repeatable).",
+    )
+    parser.add_argument(
+        "--branch",
+        default=DEFAULT_BRANCH,
+        help=f"Branch name to create for migration PRs (default: {DEFAULT_BRANCH}).",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Inspect only; do not clone, push, or open pull requests (default).",
+    )
+    mode.add_argument(
+        "--apply",
+        action="store_true",
+        help="Clone each ready repo, push the migration branch, and open a PR.",
+    )
+    parser.add_argument(
+        "--include-self",
+        action="store_true",
+        help=f"Include {SELF_REPOSITORY} when running --scan-owner.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit results as JSON.",
+    )
+    args = parser.parse_args(argv)
+    if not args.scan_owner and not args.repo:
+        parser.error("provide at least one of --scan-owner or --repo")
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    if not RESOURCE_CALLER.is_file():
+        print(f"missing v6 caller template: {RESOURCE_CALLER}", file=sys.stderr)
+        return 1
+    caller_text = RESOURCE_CALLER.read_text(encoding="utf-8")
+
+    targets_by_slug: dict[str, RepoTarget] = {}
+    if args.scan_owner:
+        for target in _discover_owner_repos(
+            args.scan_owner, include_self=args.include_self
+        ):
+            targets_by_slug[target.slug] = target
+    for slug in args.repo:
+        target = _resolve_explicit_repo(slug)
+        targets_by_slug[target.slug] = target
+
+    results: list[RepoInspection] = []
+    for target in targets_by_slug.values():
+        info = inspect_repo(target, branch=args.branch)
+        if args.apply and info.status == "ready_to_migrate":
+            info = apply_migration(info, branch=args.branch, caller_text=caller_text)
+        results.append(info)
+
+    if args.json:
+        print(json.dumps([asdict(r) for r in results], indent=2))
+        return 0
+
+    for item in results:
+        if not args.scan_owner or item.status != "no_workflow":
+            extras: list[str] = [f"branch={item.default_branch}"]
+            if item.current_uses:
+                extras.append(f"uses={','.join(item.current_uses)}")
+            if item.custom_overrides:
+                extras.append(f"overrides={';'.join(item.custom_overrides)}")
+            if item.pr_url:
+                extras.append(f"pr={item.pr_url}")
+            if item.note:
+                extras.append(f"note={item.note}")
+            print(f"[{item.status}] {item.repo} ({', '.join(extras)})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
