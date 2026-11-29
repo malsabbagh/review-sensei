@@ -4362,6 +4362,66 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             self.assertEqual(coord_calls, ["status"])
             coord_calls.clear()
 
+            # Non-reply operation on PULL_REQUEST_REVIEW_COMMENT is NOT skipped
+            # when mentions=false and does NOT emit an eyes reaction.
+            pr_review_on_rc = _SimulatedPRSurface(head_sha=HEAD_A)
+            now = 1_764_200_000.0
+            coord_store = _SimulatedCoordinatorStore(
+                clock=lambda: now, pr=pr_review_on_rc
+            )
+            coord_client = V6CoordinatorClient(
+                base_url="https://coordinator.example",
+                oidc_token_provider=lambda: "oidc.jwt.nonreply",
+                opener=coord_store.opener,
+                clock=lambda: now,
+            )
+            app_transport_nonreply = _ScriptedTransport(pr_review_on_rc.handle_app)
+            nonreply_runner = V6PilotRunner(
+                coordinator=coord_client,
+                workflow_token_transport=_ScriptedTransport(pr_review_on_rc.handle_wf),
+                app_transport_factory=lambda _grant: app_transport_nonreply,
+                clock=lambda: now,
+            )
+            out_nonreply = nonreply_runner.run(
+                V6PilotRunConfig(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    head_sha=HEAD_A,
+                    operation_id="pr_review_publish",
+                    event=GitHubEventKind.PULL_REQUEST_REVIEW_COMMENT,
+                    effect_kind="pr_review_publish",
+                    effect_endpoint_id="pr_review_publish",
+                    workflow_operation=None,
+                    run_id=5002,
+                    run_attempt=1,
+                    workflow_sha=WORKFLOW_SHA,
+                    expected_app_id=APP_ID,
+                    expected_bot_login=BOT_LOGIN,
+                    expected_bot_user_id=BOT_USER_ID,
+                    policy_root=pdir,
+                    initial_result_loader=lambda: (
+                        _make_unresolved(
+                            operation_id="pr_review_publish"
+                        ).findings_payload,
+                        (),
+                    ),
+                )
+            )
+            self.assertNotEqual(out_nonreply.status, "skipped")
+            self.assertNotEqual(out_nonreply.diagnostic, "v6_policy_mentions_disabled")
+            self.assertEqual(out_nonreply.diagnostic, "v6_unsupported_event")
+            self.assertTrue(coord_store.calls)
+            self.assertEqual(pr_review_on_rc.reaction_log, [])
+            self.assertEqual(pr_review_on_rc.reactions, [])
+            self.assertFalse(
+                any(
+                    "/reactions" in call["path"]
+                    for call in app_transport_nonreply.calls
+                )
+            )
+
             # CLI returns exit code 0 when outcome is skipped.
             with (
                 mock.patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_test_token"}),

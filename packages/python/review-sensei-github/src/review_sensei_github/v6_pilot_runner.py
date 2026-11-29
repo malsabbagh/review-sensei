@@ -433,8 +433,6 @@ def _is_reply_operation(config: V6PilotRunConfig) -> bool:
         return True
     if config.effect_endpoint_id in {"issue_reply", "inline_reply"}:
         return True
-    if config.event == GitHubEventKind.PULL_REQUEST_REVIEW_COMMENT:
-        return True
     return _MENTION_EFFECT_RE.fullmatch(config.operation_id) is not None
 
 
