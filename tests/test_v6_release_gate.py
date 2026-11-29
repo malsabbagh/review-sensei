@@ -1087,8 +1087,14 @@ class V6ReleaseGateTests(unittest.TestCase):
         self.assertEqual(summary.conflicting_records, ())
 
     def test_lost_native_review_with_app_attributed_intent(self) -> None:
+        verified_reviews = (
+            "unattributed list and readback",
+            "attributed list and unattributed readback",
+            "unattributed list and attributed readback",
+            "unrelated review alongside submitted review",
+        )
         for case in (
-            "matching review",
+            *verified_reviews,
             "missing intent attribution",
             "different bot",
             "different App",
@@ -1098,7 +1104,6 @@ class V6ReleaseGateTests(unittest.TestCase):
             "duplicate with App attribution",
             "conflicting attributed bot alongside submitted review",
             "conflicting App alongside submitted review",
-            "unrelated review alongside submitted review",
             "different readback id",
             "different readback author",
             "conflicting attributed readback",
@@ -1118,7 +1123,8 @@ class V6ReleaseGateTests(unittest.TestCase):
                     status, headers, response = default()
                     if call["method"] == "POST" and call["path"] == path:
                         review = pr.reviews[-1]
-                        review.pop("performed_via_github_app")
+                        if case != "attributed list and unattributed readback":
+                            review.pop("performed_via_github_app")
                         review["state"] = "COMMENTED"
                         if case == "different bot":
                             review["user"] = {**review["user"], "id": BOT_USER_ID + 1}
@@ -1172,7 +1178,15 @@ class V6ReleaseGateTests(unittest.TestCase):
                         if "reviewsensei:v6:intent:v1" in response.get("body", ""):
                             response.pop("performed_via_github_app")
                     if call["method"] == "GET" and call["path"].startswith(path + "/"):
-                        if case == "different readback id":
+                        if case == "attributed list and unattributed readback":
+                            response = dict(response)
+                            response.pop("performed_via_github_app")
+                        elif case == "unattributed list and attributed readback":
+                            response = {
+                                **response,
+                                "performed_via_github_app": {"id": APP_ID},
+                            }
+                        elif case == "different readback id":
                             response["id"] += 1
                         elif case == "conflicting attributed readback":
                             response["performed_via_github_app"] = {"id": APP_ID}
@@ -1207,10 +1221,7 @@ class V6ReleaseGateTests(unittest.TestCase):
                     for r in pr.collect_ledger_records()
                     if isinstance(r, CompletionReceiptRecord)
                 ]
-                if case in (
-                    "matching review",
-                    "unrelated review alongside submitted review",
-                ):
+                if case in verified_reviews:
                     self.assertIsInstance(outcome, RecoveryCompleted)
                     self.assertEqual(outcome.model_calls_started, 0)
                     self.assertEqual(

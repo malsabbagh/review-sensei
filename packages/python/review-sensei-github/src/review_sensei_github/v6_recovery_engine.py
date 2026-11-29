@@ -1273,6 +1273,33 @@ def _native_review_writer(
     return _NativeReviewWriter(expected_app_id, uid, login)
 
 
+def _classify_submitted_review(
+    payload: Mapping[str, Any],
+    *,
+    operation_id: str,
+    payload_sha256: str,
+    expected_head_sha: str | None,
+) -> tuple[bool, bool]:
+    """Check a bound bot's submitted review against the exact durable intent."""
+    body = payload.get("body")
+    if not isinstance(body, str):
+        return False, False
+    markers = _EFFECT_OP_RE.findall(body)
+    if not any(op == operation_id for op, _ in markers):
+        return False, False
+    matched = (
+        type(payload.get("id")) is int
+        and payload["id"] > 0
+        and expected_head_sha is not None
+        and payload.get("commit_id") == expected_head_sha
+        and payload.get("state")
+        in ("COMMENTED", "APPROVED", "CHANGES_REQUESTED", "DISMISSED")
+        and markers == [(operation_id, payload_sha256)]
+        and body.rstrip().endswith(_effect_tag(operation_id, payload_sha256))
+    )
+    return matched, not matched
+
+
 def _classify_effect(
     payload: Mapping[str, Any],
     *,
@@ -1286,18 +1313,27 @@ def _classify_effect(
     require_submitted_review: bool = False,
 ) -> tuple[bool, bool]:
     """Return (matched, contradictory) for a listed effect or its direct readback."""
-    app = payload.get("performed_via_github_app")
-    attributed = app is not None
     if review_writer is not None:
         if review_writer.app_id != expected_app_id:
             return False, False
+        app = payload.get("performed_via_github_app")
         user = payload.get("user")
-        if not isinstance(user, Mapping) or not verify_app_authored_record(
+        bound_bot = isinstance(user, Mapping) and verify_app_authored_record(
             payload,
-            expected_app_id=review_writer.app_id if attributed else None,
+            expected_app_id=review_writer.app_id if app is not None else None,
             expected_bot_login=review_writer.login,
             expected_bot_user_id=review_writer.user_id,
+        )
+        if bound_bot and (
+            app is None or require_submitted_review or payload.get("state") == "PENDING"
         ):
+            return _classify_submitted_review(
+                payload,
+                operation_id=operation_id,
+                payload_sha256=payload_sha256,
+                expected_head_sha=expected_head_sha,
+            )
+        if not bound_bot:
             # Only the bound App or immutable bot ID can contradict its own
             # operation. Other reviews on the PR do not speak for this writer.
             app_id = app.get("id") if isinstance(app, Mapping) else None
@@ -1311,26 +1347,6 @@ def _classify_effect(
                 and isinstance(body, str)
                 and any(op == operation_id for op, _ in _EFFECT_OP_RE.findall(body))
             )
-    if review_writer is not None and (
-        require_submitted_review or not attributed or payload.get("state") == "PENDING"
-    ):
-        body = payload.get("body")
-        if not isinstance(body, str):
-            return False, False
-        markers = _EFFECT_OP_RE.findall(body)
-        if not any(op == operation_id for op, _ in markers):
-            return False, False
-        matched = (
-            type(payload.get("id")) is int
-            and payload["id"] > 0
-            and expected_head_sha is not None
-            and payload.get("commit_id") == expected_head_sha
-            and payload.get("state")
-            in ("COMMENTED", "APPROVED", "CHANGES_REQUESTED", "DISMISSED")
-            and markers == [(operation_id, payload_sha256)]
-            and body.rstrip().endswith(_effect_tag(operation_id, payload_sha256))
-        )
-        return matched, not matched
     if _has_contradictory_effect_marker(
         payload,
         operation_id=operation_id,
