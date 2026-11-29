@@ -624,6 +624,28 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         )
         self.assertEqual(self.pr.reviews, [])
 
+    def test_inline_command_holds_before_writes_if_reply_history_is_unreadable(
+        self,
+    ) -> None:
+        self.source_comment["body"] = "@reviewsensei review pause"
+        read = self.pr.handle_wf
+
+        def unreadable_replies(
+            call: dict[str, Any],
+        ) -> tuple[int, Mapping[str, str], Any]:
+            path = urllib.parse.urlsplit(call["path"]).path
+            if path == f"/repos/{self.slug}/pulls/{PR_NUMBER}/comments":
+                return 503, {}, []
+            return read(call)
+
+        with patch.object(self.pr, "handle_wf", side_effect=unreadable_replies):
+            code, outcome = self._invoke_cli("pull_request_review_comment")
+        self.assertEqual(code, 1, outcome)
+        self.assertEqual(outcome["diagnostic"], "v6_maintainer_state_load_failed")
+        self.assertFalse(load_v6_maintainer_state(self.pr.comments).paused)
+        self.assertEqual(self.pr.comments, [])
+        self.assertEqual(self.pr.review_comments, [])
+
     def test_verify_holds_when_review_pagination_fails_after_a_valid_page(self) -> None:
         self.source_comment["body"] = "@reviewsensei verify"
         self.pr.page_size = 1

@@ -908,14 +908,6 @@ class V6PilotRunner:
                 if isinstance(rec, OwnerMarkerRecord):
                     existing_owners.append(rec)
 
-        guard = NoProgressGuard(operation_id=config.operation_id)
-        current_gen_owner_cid = engine._persist_owner_marker_if_needed(
-            request=request,
-            guard=guard,
-            prior_hint=None,
-            existing_owners=tuple(existing_owners),
-        )
-
         cmd_result = execute_v6_maintainer_command(
             body=cmd_body,
             actor=cmd_actor,
@@ -937,7 +929,16 @@ class V6PilotRunner:
             cmd_result.state_record is not None
             and cmd_result.state_record.record_id in existing_record_ids
         )
-        issue_reply_already_posted = any(
+        inline_command = config.event == GitHubEventKind.PULL_REQUEST_REVIEW_COMMENT
+        reply_comments = issue_comments
+        if inline_command and cmd_result.reply_body and op.root_id is not None:
+            reply_comments = self._paginate_workflow_get(
+                dual_client,
+                endpoint_id="pr_review_comments",
+                initial_path=f"/repos/{config.owner}/{config.repo}/pulls/{config.pull_request}/comments?per_page=100",
+                config=config,
+            )
+        reply_already_posted = any(
             verify_app_authored_record(
                 c,
                 expected_app_id=expected_app_id,
@@ -946,13 +947,21 @@ class V6PilotRunner:
             )
             and isinstance(c.get("body"), str)
             and reply_marker in c["body"]
-            for c in issue_comments
+            for c in reply_comments
         )
         issue_comments_path = (
             f"/repos/{config.owner}/{config.repo}/issues/{config.pull_request}/comments"
         )
 
-        if config.event == GitHubEventKind.PULL_REQUEST_REVIEW_COMMENT:
+        guard = NoProgressGuard(operation_id=config.operation_id)
+        current_gen_owner_cid = engine._persist_owner_marker_if_needed(
+            request=request,
+            guard=guard,
+            prior_hint=None,
+            existing_owners=tuple(existing_owners),
+        )
+
+        if inline_command:
             if cmd_result.state_record is not None and not state_already_persisted:
                 dual_client.execute(
                     "write_intent_comment",
@@ -967,44 +976,30 @@ class V6PilotRunner:
                     },
                     now_epoch=self.clock(),
                 )
-            if cmd_result.reply_body and op.root_id is not None:
-                inline_comments = self._paginate_workflow_get(
-                    dual_client,
-                    endpoint_id="pr_review_comments",
-                    initial_path=f"/repos/{config.owner}/{config.repo}/pulls/{config.pull_request}/comments?per_page=100",
-                    config=config,
+            if (
+                cmd_result.reply_body
+                and op.root_id is not None
+                and not reply_already_posted
+            ):
+                dual_client.execute(
+                    "inline_reply",
+                    method="POST",
+                    path=(
+                        f"/repos/{config.owner}/{config.repo}/pulls/"
+                        f"{config.pull_request}/comments/{op.root_id}/replies"
+                    ),
+                    event=config.event,
+                    visibility=config.visibility,
+                    granted_scopes=config.granted_scopes,
+                    credential_kind=CredentialKind.APP_BROKER,
+                    body={"body": f"{cmd_result.reply_body}\n\n{reply_marker}"},
+                    now_epoch=self.clock(),
                 )
-                inline_reply_posted = any(
-                    verify_app_authored_record(
-                        c,
-                        expected_app_id=expected_app_id,
-                        expected_bot_login=config.expected_bot_login,
-                        expected_bot_user_id=config.expected_bot_user_id,
-                    )
-                    and isinstance(c.get("body"), str)
-                    and reply_marker in c["body"]
-                    for c in inline_comments
-                )
-                if not inline_reply_posted:
-                    dual_client.execute(
-                        "inline_reply",
-                        method="POST",
-                        path=(
-                            f"/repos/{config.owner}/{config.repo}/pulls/"
-                            f"{config.pull_request}/comments/{op.root_id}/replies"
-                        ),
-                        event=config.event,
-                        visibility=config.visibility,
-                        granted_scopes=config.granted_scopes,
-                        credential_kind=CredentialKind.APP_BROKER,
-                        body={"body": f"{cmd_result.reply_body}\n\n{reply_marker}"},
-                        now_epoch=self.clock(),
-                    )
         else:
             if (
                 cmd_result.state_comment_body is not None
                 and not state_already_persisted
-                and not issue_reply_already_posted
+                and not reply_already_posted
             ):
                 dual_client.execute(
                     "issue_reply",
@@ -1017,7 +1012,7 @@ class V6PilotRunner:
                     body={"body": f"{cmd_result.state_comment_body}\n\n{reply_marker}"},
                     now_epoch=self.clock(),
                 )
-            elif cmd_result.reply_body and not issue_reply_already_posted:
+            elif cmd_result.reply_body and not reply_already_posted:
                 dual_client.execute(
                     "issue_reply",
                     method="POST",
