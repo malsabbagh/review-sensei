@@ -129,6 +129,10 @@ def _setup_marker_version(content: str) -> int | None:
 
 
 LEGACY_SHA256 = {
+    # The previous full root config is equivalent to today's v5 defaults.
+    CONFIG_PATH: frozenset(
+        {"51475979c1354e5f6c5b0c4aad6350345d63d12023ed2f8b364ed6b4ee689bc6"}
+    ),
     WORKFLOW_PATH: frozenset(
         {
             # Released setup-v2 Python output.
@@ -162,7 +166,7 @@ LEGACY_SHA256 = {
 
 
 def _looks_like_legacy_setup(path: str, content: str) -> bool:
-    """Recognize only byte-exact generated files from the released v2 catalog."""
+    """Recognize previously generated files by their exact digest and path."""
 
     expected = LEGACY_SHA256.get(path)
     if expected is None:
@@ -176,14 +180,16 @@ def _looks_like_current_setup(
     *,
     public_workflow_tag: str = DEFAULT_PUBLIC_WORKFLOW_TAG,
 ) -> bool:
-    """Recognize only the exact current tag-following setup-v5 artifact."""
+    """Recognize the current v5 setup and its equivalent earlier root config."""
 
     expected = {
         WORKFLOW_PATH: _tagged_workflow(public_workflow_tag),
         UNINSTALL_WORKFLOW_PATH: _current_uninstall_workflow(),
         CONFIG_PATH: _current_config_file(),
     }
-    return expected.get(path) == content
+    return expected.get(path) == content or (
+        path == CONFIG_PATH and _looks_like_legacy_setup(path, content)
+    )
 
 
 def _historical_v3_workflow(
@@ -1807,14 +1813,7 @@ def _released_minimal_v5_config_file() -> str:
 
 
 def _current_config_file() -> str:
-    """Return the current setup-v5 configuration with every packaged default.
-
-    The installed file lists each setting the operator can change. Values match
-    the packaged defaults for the local-ollama backend. The byte equivalence
-    with the Worker builder is pinned by
-    test_current_config_matches_ts_builder_bytes, so a change here must change
-    both implementations rather than only this rendering.
-    """
+    """Render the same starter configuration as the Worker's v5 setup."""
 
     return (
         "# ReviewSensei setup version: 5\n"
@@ -1867,9 +1866,6 @@ def _current_config_file() -> str:
         "  egress:\n"
         "    # Permit non-loopback provider traffic\n"
         "    allow_data_egress: false\n"
-        "  large_changes:\n"
-        "    # Split a large diff into bounded review slices\n"
-        "    orchestrate: false\n"
         "  resources:\n"
         "    # Provider request timeout in seconds\n"
         "    timeout_seconds: 900\n"
@@ -2033,10 +2029,7 @@ def _setup_pull_request_body(imported_settings: Sequence[str] = ()) -> str:
             "settings imported from your retired configuration"
         )
     else:
-        generated_summary = (
-            "The generated file lists every packaged default so you can change "
-            "any setting"
-        )
+        generated_summary = "The generated file lists the initial review settings"
     body = (
         "This pull request adds or updates the ReviewSensei review workflow "
         "(setup version 5): a thin caller that follows the operator-managed "

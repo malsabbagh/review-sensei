@@ -29,7 +29,6 @@ import {
   importLegacySetupConfiguration,
   setupPullRequestBody,
   setupV6PullRequestBody,
-  type LegacySetupImport,
   buildCurrentV3SetupFiles,
   buildHistoricalV3SetupFiles,
   buildHistoricalProviderParityV4SetupFiles,
@@ -220,6 +219,8 @@ function setupMarkerVersion(content: string): number | null {
 }
 
 const LEGACY_SHA256: Readonly<Record<string, readonly string[]>> = {
+  // The previous full root config is equivalent to today's v5 defaults.
+  [CONFIG_PATH]: ["51475979c1354e5f6c5b0c4aad6350345d63d12023ed2f8b364ed6b4ee689bc6"],
   ".github/workflows/review-sensei-review.yml": [
     // Released setup-v2 Worker output.
     "f32527ebe4476eeadc7fc607d2529190a42a4c39820c9c35e3ae3497c1dc15b2",
@@ -258,15 +259,16 @@ async function looksLikeLegacySetup(path: string, content: string): Promise<bool
   return expected.includes(actual);
 }
 
-function looksLikeCurrentSetup(
+async function looksLikeCurrentSetup(
   path: string,
   content: string,
   publicWorkflowTag: string,
-): boolean {
+): Promise<boolean> {
   const canonical = buildSetupFiles(publicWorkflowTag).find(
     (file) => file.path === path,
   );
-  return canonical?.content === content;
+  return canonical?.content === content ||
+    (path === CONFIG_PATH && await looksLikeLegacySetup(path, content));
 }
 
 function looksLikeManagedV3Setup(path: string, content: string): boolean {
@@ -449,7 +451,7 @@ async function classifySetupFiles(
         return "unknown";
       }
       if (marker === SETUP_VERSION) {
-        if (looksLikeCurrentSetup(path, content, publicWorkflowTag)) {
+        if (await looksLikeCurrentSetup(path, content, publicWorkflowTag)) {
           hasCurrent = true;
         } else if (looksLikeManagedV5Setup(path, content)) {
           hasManaged = true;
@@ -967,8 +969,10 @@ export class GitHubSetupService {
       if (setupState === "unknown") return { repository, status: "skipped_unknown_setup" };
     }
 
-    const importedConfiguration = replaceCaller ? null :
-      await this.importLegacyConfiguration(repository, installationToken, baseSha ?? baseBranch);
+    const legacyConfig = replaceCaller ? null :
+      await this.readLegacyConfiguration(repository, installationToken, baseSha ?? baseBranch);
+    const importedConfiguration = legacyConfig === null ? null :
+      importLegacySetupConfiguration(legacyConfig, v6Caller === undefined ? "v5" : "v6");
     const repositoryFiles = importedConfiguration === null ? setupFiles : setupFiles.map((file) =>
       file.path === CONFIG_PATH ? { ...file, content: importedConfiguration.content } : file);
     const v6Files = v6Caller === undefined ? undefined : repositoryFiles;
@@ -986,6 +990,7 @@ export class GitHubSetupService {
       baseSha,
       publicWorkflowTag,
       v6Files,
+      legacyConfig,
     ))) {
       return { repository, status: "skipped_branch_conflict" };
     }
@@ -1004,6 +1009,7 @@ export class GitHubSetupService {
         baseSha,
         publicWorkflowTag,
         v6Files,
+        legacyConfig,
       ))) {
         return { repository, status: "skipped_branch_conflict" };
       }
@@ -1100,11 +1106,11 @@ export class GitHubSetupService {
     return files;
   }
 
-  private async importLegacyConfiguration(
+  private async readLegacyConfiguration(
     repository: string,
     token: string,
     baseBranch: string,
-  ): Promise<LegacySetupImport | null> {
+  ): Promise<string | null> {
     const encodedPath = LEGACY_CONFIG_PATH.split("/")
       .map((segment) => encodeURIComponent(segment))
       .join("/");
@@ -1120,7 +1126,7 @@ export class GitHubSetupService {
     if (await isManagedLegacyConfiguration(content)) {
       return null;
     }
-    return importLegacySetupConfiguration(content);
+    return content;
   }
 
   private async defaultRepository(
@@ -1194,6 +1200,7 @@ export class GitHubSetupService {
     baseSha: string,
     publicWorkflowTag: string,
     v6Files?: readonly { path: string; content: string }[],
+    legacyConfig: string | null = null,
   ): Promise<boolean> {
     const response = await this.request(
       "GET",
@@ -1252,7 +1259,17 @@ export class GitHubSetupService {
     if (!generatedOnly) return false;
     if (v6Files !== undefined) {
       const files = await this.readSetupFiles(repository, token, branch, allowedPaths);
-      return v6Files.every(file => files[file.path] === file.content);
+      for (const file of v6Files) {
+        const actual = files[file.path];
+        if (actual === file.content) continue;
+        if (file.path !== CONFIG_PATH || typeof actual !== "string") return false;
+        // A retry may find the exact config generated before the Worker update.
+        const previousMatches = legacyConfig === null
+          ? await looksLikeLegacySetup(CONFIG_PATH, actual)
+          : actual === importLegacySetupConfiguration(legacyConfig, "v5").content;
+        if (!previousMatches) return false;
+      }
+      return true;
     }
     return (await this.inspectRepositorySetup(repository, token, branch, publicWorkflowTag)) === "current";
   }

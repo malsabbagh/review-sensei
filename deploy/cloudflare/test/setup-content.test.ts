@@ -16,6 +16,8 @@ import {
   buildHistoricalTaggedV4SetupFiles,
   buildTaggedV4SetupFiles,
   buildSetupFiles,
+  buildV6NewInstallSetupFiles,
+  buildV6SetupFiles,
   currentPreRecoveryV5WorkflowTemplate,
   historicalV4UninstallWorkflow,
   importLegacySetupConfiguration,
@@ -422,9 +424,6 @@ describe("setup-v4 public boundary", () => {
         "  egress:\n" +
         "    # Permit non-loopback provider traffic\n" +
         "    allow_data_egress: false\n" +
-        "  large_changes:\n" +
-        "    # Split a large diff into bounded review slices\n" +
-        "    orchestrate: false\n" +
         "  resources:\n" +
         "    # Provider request timeout in seconds\n" +
         "    timeout_seconds: 900\n" +
@@ -445,6 +444,14 @@ describe("setup-v4 public boundary", () => {
       "version: 0.1.1",
     );
     expect(workflow).toBe(currentPreRecoveryV5WorkflowTemplate(tag));
+  });
+
+  it("uses the same starter config for ordinary and enrolled v6 installs", () => {
+    const config = buildV6SetupFiles()[2].content;
+    expect(buildV6NewInstallSetupFiles("fixture-receipt", 12, 34)[2].content).toBe(config);
+    expect(config).not.toMatch(/api_request_limit|caller HTTP attempts|operation_entry|P1 profile|large_changes|orchestrate/);
+    expect(config).toContain("  # Reply to authorized @reviewsensei (or @sensei) mentions\n  mentions: true\n");
+    expect(config).toContain("    max_provider_calls: 8\n");
   });
 });
 
@@ -480,6 +487,10 @@ describe("retired setup configuration import", () => {
       expect(imported.carried, testCase.name).toEqual(testCase.carried);
       expect(imported.notes, testCase.name).toEqual(testCase.notes);
       expect(imported.content, testCase.name).toBe(testCase.rendered);
+      expect(importLegacySetupConfiguration(testCase.content, "v6"), testCase.name).toEqual({
+        ...imported,
+        content: testCase.rendered.replace("  operation_entry: enabled\n", ""),
+      });
       expect(setupPullRequestBody(imported.carried), testCase.name).toBe(
         testCase.pull_request_body,
       );
@@ -497,7 +508,7 @@ describe("retired setup configuration import", () => {
   it("shows the default approval policy and the import without the retired file", () => {
     const plain = setupPullRequestBody();
     expect(plain).toContain("github.reviews: auto-approve");
-    expect(plain).toContain("lists every packaged default");
+    expect(plain).toContain("lists the initial review settings");
     expect(plain).not.toContain("carried these settings");
     const imported = setupPullRequestBody(["inference.backend"]);
     expect(imported).toContain(
