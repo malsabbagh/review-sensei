@@ -570,6 +570,7 @@ _MATRIX_ENTRIES: tuple[tuple[str, EndpointCredentialRule], ...] = (
     _broker_mutation(
         "review_thread_mutation",
         "/graphql",
+        supported_events=ALL_EVENTS,
         required_permissions=("pull-requests: write",),
         rationale=(
             "Resolve, unresolve, or reply to PR review threads via the App broker."
@@ -578,6 +579,7 @@ _MATRIX_ENTRIES: tuple[tuple[str, EndpointCredentialRule], ...] = (
     _broker_mutation(
         "check_run_write",
         "/repos/{owner}/{repo}/check-runs",
+        supported_events=ALL_EVENTS,
         required_permissions=("checks: write",),
         rationale=(
             "Create or update ReviewSensei check runs (including "

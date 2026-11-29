@@ -182,6 +182,7 @@ class RecoveryCompleted:
     detail_comment_ids: tuple[int, ...] = ()
     detail_resolutions: tuple[Mapping[str, Any], ...] = ()
     operation_model_calls_total: int | None = None
+    published_payloads: tuple[Mapping[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         if type(self.model_calls_started) is not int or self.model_calls_started < 0:
@@ -6851,6 +6852,19 @@ class V6RecoveryEngine:
                     for r in summary.matched_receipts
                     if r.operation_id == request.operation_id
                 )
+                completed_payloads: tuple[Mapping[str, Any], ...] = ()
+                existing_res = self._validate_pr_resident_result(
+                    request=request,
+                    unresolved_results=unresolved_results,
+                    result_parts=collected.result_parts,
+                    result_manifests=collected.result_manifests,
+                    comment_ids_by_record_id=comment_ids_by_record_id,
+                )
+                if (
+                    isinstance(existing_res, UnresolvedResultRecord)
+                    and existing_res.payload_sha256 == matched.payload_sha256
+                ):
+                    completed_payloads = existing_res.findings_payload
                 return RecoveryCompleted(
                     operation_id=request.operation_id,
                     pr_head_sha=request.ownership_proof.pr_head_sha,
@@ -6864,6 +6878,7 @@ class V6RecoveryEngine:
                     receipt_comment_id=comment_ids_by_record_id.get(matched.record_id),
                     detail_comment_ids=existing_detail_cids,
                     operation_model_calls_total=op_calls_total,
+                    published_payloads=completed_payloads,
                 )
 
             if re.fullmatch(
@@ -6973,6 +6988,20 @@ class V6RecoveryEngine:
                                 f"receipt_verification:{request.operation_id}:{existing_intent.payload_sha256}",
                             ),
                         )
+                    adopted_payloads: tuple[Mapping[str, Any], ...] = ()
+                    existing_res = self._validate_pr_resident_result(
+                        request=request,
+                        unresolved_results=unresolved_results,
+                        result_parts=collected.result_parts,
+                        result_manifests=collected.result_manifests,
+                        comment_ids_by_record_id=comment_ids_by_record_id,
+                    )
+                    if (
+                        isinstance(existing_res, UnresolvedResultRecord)
+                        and existing_res.payload_sha256
+                        == existing_intent.payload_sha256
+                    ):
+                        adopted_payloads = existing_res.findings_payload
                     return RecoveryCompleted(
                         operation_id=request.operation_id,
                         pr_head_sha=request.ownership_proof.pr_head_sha,
@@ -6988,6 +7017,7 @@ class V6RecoveryEngine:
                         intent_record=current_intent,
                         detail_comment_ids=existing_detail_cids,
                         operation_model_calls_total=op_calls_total,
+                        published_payloads=adopted_payloads,
                     )
 
             # Effect not yet landed: recover from PR-resident result or execute restartable batch analysis.
@@ -7609,6 +7639,7 @@ class V6RecoveryEngine:
                     if op_calls_unknown
                     else (op_calls_total or 0) + model_calls_started
                 ),
+                published_payloads=pr_result.findings_payload,
             )
         except V6LedgerIntegrityError as integrity_err:
             if integrity_err.diagnostic != "corrupted_app_ledger_marker":

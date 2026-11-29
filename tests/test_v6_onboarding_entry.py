@@ -521,7 +521,7 @@ class InstalledWorkflowTests(unittest.TestCase):
                 for r in runs
             }
 
-        self.assertNotIn(expected, identities(self.pr.check_runs))
+        self.assertIn(expected, identities(self.pr.check_runs))
         good = {
             "name": context,
             "app": {"id": APP_ID},

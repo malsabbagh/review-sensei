@@ -687,9 +687,16 @@ class _SimulatedCoordinatorStore:
 class _SimulatedPRSurface:
     """In-memory PR ledger and native GitHub surfaces for Phase 4 runner tests."""
 
-    def __init__(self, *, head_sha: str = HEAD_A) -> None:
+    def __init__(
+        self,
+        *,
+        head_sha: str = HEAD_A,
+        enable_v6_post_delivery_graphql: bool = False,
+    ) -> None:
         self.head_sha = head_sha
+        self.enable_v6_post_delivery_graphql = enable_v6_post_delivery_graphql
         self.pr_state = "open"
+        self.pr_user: dict[str, Any] = _human_meta()["user"]
         self.comments: list[dict[str, Any]] = []
         self.reviews: list[dict[str, Any]] = []
         self.review_comments: list[dict[str, Any]] = []
@@ -723,11 +730,18 @@ class _SimulatedPRSurface:
         commit_id: str,
         is_app: bool = True,
         review_id: int | None = None,
+        state: str = "COMMENTED",
     ) -> dict[str, Any]:
         rid = review_id if review_id is not None else self._next_id
         self._next_id = max(self._next_id, rid + 1)
         meta = _app_meta() if is_app else _human_meta()
-        item = {"id": rid, "body": body, "commit_id": commit_id, **meta}
+        item = {
+            "id": rid,
+            "body": body,
+            "commit_id": commit_id,
+            "state": state,
+            **meta,
+        }
         self.reviews.append(item)
         return item
 
@@ -747,6 +761,17 @@ class _SimulatedPRSurface:
                 )
             return 200, headers, chunk
 
+        if parsed.path == f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}":
+            return (
+                200,
+                {"X-RateLimit-Remaining": "999"},
+                {
+                    "state": self.pr_state,
+                    "head": {"sha": self.head_sha},
+                    "base": {"repo": {"id": REPO_ID}},
+                    "user": dict(self.pr_user),
+                },
+            )
         if parsed.path == f"/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}/comments":
             return _slice(self.comments)
         if parsed.path == f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews":
@@ -758,6 +783,30 @@ class _SimulatedPRSurface:
             matching = [dict(cr) for cr in self.check_runs if cr.get("head_sha") == ref]
             return 200, {"X-RateLimit-Remaining": "999"}, {"check_runs": matching}
         if call["method"] == "POST" and parsed.path == "/graphql":
+            gql_body = call.get("body") or {}
+            if (
+                self.enable_v6_post_delivery_graphql
+                and gql_body.get("operationName") == "V6PostDeliveryThreads"
+            ):
+                return (
+                    200,
+                    {"X-RateLimit-Remaining": "999"},
+                    {
+                        "data": {
+                            "repository": {
+                                "pullRequest": {
+                                    "reviewThreads": {
+                                        "nodes": [dict(t) for t in self.review_threads],
+                                        "pageInfo": {
+                                            "hasNextPage": False,
+                                            "endCursor": None,
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                    },
+                )
             return (
                 200,
                 {"X-RateLimit-Remaining": "999"},
@@ -811,10 +860,51 @@ class _SimulatedPRSurface:
             method == "POST"
             and parsed.path == f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews"
         ):
+            event_name = str(body.get("event", "COMMENT")).upper()
+            rev_state = "APPROVED" if event_name == "APPROVE" else "COMMENTED"
             created_rev = self.add_review(
-                str(body["body"]), commit_id=str(body.get("commit_id", self.head_sha))
+                str(body["body"]),
+                commit_id=str(body.get("commit_id", self.head_sha)),
+                state=rev_state,
             )
             return 201, {"X-RateLimit-Remaining": "4996"}, dict(created_rev)
+        if method == "POST" and parsed.path == f"/repos/{OWNER}/{REPO}/check-runs":
+            cr_id = self._next_id
+            self._next_id += 1
+            check_run = {
+                "id": cr_id,
+                "name": body.get("name"),
+                "head_sha": body.get("head_sha"),
+                "external_id": body.get("external_id"),
+                "status": body.get("status"),
+                "conclusion": body.get("conclusion"),
+                "output": dict(body.get("output") or {}),
+                "app": {"id": APP_ID, "slug": "reviewsensei"},
+            }
+            self.check_runs.append(check_run)
+            return 201, {"X-RateLimit-Remaining": "4996"}, dict(check_run)
+        if method == "POST" and parsed.path == "/graphql":
+            if body.get("operationName") == "ResolveReviewThread":
+                tid = (body.get("variables") or {}).get("input", {}).get("threadId")
+                for t in self.review_threads:
+                    if t.get("id") == tid:
+                        t["isResolved"] = True
+                        return (
+                            200,
+                            {"X-RateLimit-Remaining": "4996"},
+                            {
+                                "data": {
+                                    "resolveReviewThread": {
+                                        "thread": {"id": tid, "isResolved": True}
+                                    }
+                                }
+                            },
+                        )
+                return (
+                    200,
+                    {"X-RateLimit-Remaining": "4996"},
+                    {"errors": [{"message": "Thread not found"}]},
+                )
         if method == "GET" and parsed.path.startswith(
             f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews/"
         ):
@@ -4740,6 +4830,177 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 allow_custom_endpoint=True,
             )
         self.assertEqual(mb_exc.exception.diagnostic, "v6_merge_base_unavailable")
+
+    def test_v6_post_delivery_runner_integration_and_cli_paused_exit_zero(self) -> None:
+        from unittest import mock
+
+        from review_sensei_github.v6_pilot_runner import V6PilotRunOutcome
+        from review_sensei_github.v6_recovery_engine import RecoveryPaused
+        from review_sensei_github.v6_recovery_ledger import AdvisoryProgressHint
+
+        now = 1_764_200_000.0
+        pr = _SimulatedPRSurface(head_sha=HEAD_A, enable_v6_post_delivery_graphql=True)
+        coord_store = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr)
+        coord_client = V6CoordinatorClient(
+            base_url="https://coordinator.invalid",
+            oidc_token_provider=lambda: "oidc-jwt-token",
+            opener=coord_store.opener,
+            clock=lambda: now,
+        )
+        runner = V6PilotRunner(
+            coordinator=coord_client,
+            workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+            app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
+            clock=lambda: now,
+            sleeper=lambda _s: None,
+            broker_fence_verifier=lambda _p: {
+                "repository_id": REPO_ID,
+                "pull_request": PR_NUMBER,
+                "pr_head_sha": HEAD_A,
+                "pr_state": "open",
+                "active_writer_epoch": coord_store.lease_epoch,
+                "active_run_id": 5002,
+                "active_run_attempt": 1,
+                "run_status": "in_progress",
+                "verified_by_broker": True,
+            },
+        )
+        envelope = (
+            {
+                "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
+                "review_body": "Everything looks clean.",
+                "event": "COMMENT",
+                "comments": [],
+                "findings": [],
+                "provider": "openai-compatible",
+                "model": "gpt-4o-mini",
+                "review_status": "complete",
+                "content_digest": "e" * 64,
+            },
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            policy_dir = Path(tmpdir)
+            (policy_dir / ".reviewsensei.yml").write_text(
+                "schema: 1\ngithub:\n  writes: true\n  reviews: auto-approve\n",
+                encoding="utf-8",
+            )
+            outcome = runner.run(
+                V6PilotRunConfig(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    head_sha=HEAD_A,
+                    operation_id="op-wave2a-e2e",
+                    capabilities=("review_publish", "check_publish", "thread_resolve"),
+                    run_id=5002,
+                    run_attempt=1,
+                    workflow_sha=WORKFLOW_SHA,
+                    expected_app_id=APP_ID,
+                    expected_bot_login=BOT_LOGIN,
+                    expected_bot_user_id=BOT_USER_ID,
+                    policy_root=policy_dir,
+                    initial_result_loader=lambda: (envelope, ()),
+                )
+            )
+        self.assertEqual(outcome.status, "completed")
+        self.assertTrue(outcome.lease_released)
+        self.assertIsNotNone(outcome.check_run_id)
+        self.assertEqual(outcome.check_conclusion, "success")
+        self.assertIsNotNone(outcome.approval_review_id)
+        self.assertEqual(len(pr.check_runs), 1)
+        self.assertEqual(pr.check_runs[0]["conclusion"], "success")
+        self.assertEqual([r["state"] for r in pr.reviews], ["COMMENTED", "APPROVED"])
+        serialized = outcome.to_dict()
+        self.assertEqual(serialized["check_conclusion"], "success")
+        self.assertEqual(serialized["approval_review_id"], outcome.approval_review_id)
+
+        # CLI exit code: 0 on paused, 1 on hold; capabilities dynamically include check_publish + thread_resolve.
+        captured_configs: list[V6PilotRunConfig] = []
+        paused_outcome = V6PilotRunOutcome(
+            status="paused",
+            coordinator_state="IDLE",
+            diagnostic="rate_limit_wait_exceeds_in_job_cap",
+            recovery_outcome=RecoveryPaused(
+                operation_id="op-paused-cli",
+                resume_after_epoch=now + 3600,
+                checkpoint_state=AdvisoryProgressHint(
+                    operation_id="op-paused-cli",
+                    recovery_phase="batch_inference",
+                    cursor_hint=None,
+                    verified_prefix_count=0,
+                    verified_prefix_digest="a" * 64,
+                    last_verified_id=None,
+                    stall_count=0,
+                    last_progress_digest="a" * 64,
+                    transient_error_count=0,
+                ),
+                reason="rate_limit_wait_exceeds_in_job_cap",
+            ),
+        )
+        hold_outcome = V6PilotRunOutcome(
+            status="hold",
+            coordinator_state="HOLD",
+            diagnostic="v6_lease_hold",
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            policy_dir = Path(tmpdir)
+            (policy_dir / ".reviewsensei.yml").write_text(
+                "schema: 1\ngithub:\n  writes: true\n", encoding="utf-8"
+            )
+            with (
+                mock.patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_test_token"}),
+                mock.patch(
+                    "review_sensei_github.v6_pilot_runner.run_v6_pilot",
+                    side_effect=lambda cfg, **_kw: (
+                        captured_configs.append(cfg),
+                        paused_outcome,
+                    )[1],
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc_paused = run_v6_pilot_cli(
+                    [
+                        "--repository",
+                        f"{OWNER}/{REPO}",
+                        "--repository-id",
+                        str(REPO_ID),
+                        "--pull-request",
+                        str(PR_NUMBER),
+                        "--head-sha",
+                        HEAD_A,
+                        "--policy-root",
+                        str(policy_dir),
+                    ]
+                )
+            with (
+                mock.patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_test_token"}),
+                mock.patch(
+                    "review_sensei_github.v6_pilot_runner.run_v6_pilot",
+                    return_value=hold_outcome,
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc_hold = run_v6_pilot_cli(
+                    [
+                        "--repository",
+                        f"{OWNER}/{REPO}",
+                        "--repository-id",
+                        str(REPO_ID),
+                        "--pull-request",
+                        str(PR_NUMBER),
+                        "--head-sha",
+                        HEAD_A,
+                        "--policy-root",
+                        str(policy_dir),
+                    ]
+                )
+        self.assertEqual(rc_paused, 0)
+        self.assertEqual(rc_hold, 1)
+        self.assertEqual(
+            captured_configs[0].capabilities,
+            ("review_publish", "check_publish", "thread_resolve"),
+        )
 
 
 if __name__ == "__main__":

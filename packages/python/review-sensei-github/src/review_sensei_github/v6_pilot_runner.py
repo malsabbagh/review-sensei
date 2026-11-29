@@ -46,6 +46,7 @@ from .v6_fresh_analysis import (
     verify_live_pr_head,
 )
 from .v6_pagination import NoProgressGuard
+from .v6_post_delivery import run_v6_post_delivery
 from .v6_recovery_engine import (
     DEFAULT_CLOCK_MARGIN_MS,
     DEFAULT_MUTATION_SANITY_MAX_WRITES,
@@ -497,6 +498,10 @@ class V6PilotRunOutcome:
     lease_released: bool = False
     model_calls_started: int | Literal["unknown"] = 0
     operation_model_calls_total: int | Literal["unknown"] | None = None
+    check_run_id: int | None = None
+    check_conclusion: str | None = None
+    approval_review_id: int | None = None
+    resolved_thread_ids: tuple[str, ...] = ()
     _details: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
@@ -549,6 +554,14 @@ class V6PilotRunOutcome:
         elif isinstance(self.recovery_outcome, RecoveryPaused):
             payload["resume_after_epoch"] = self.recovery_outcome.resume_after_epoch
             payload["rerun_command"] = self.recovery_outcome.rerun_command
+        if self.check_run_id is not None:
+            payload["check_run_id"] = self.check_run_id
+        if self.check_conclusion is not None:
+            payload["check_conclusion"] = self.check_conclusion
+        if self.approval_review_id is not None:
+            payload["approval_review_id"] = self.approval_review_id
+        if self.resolved_thread_ids:
+            payload["resolved_thread_ids"] = list(self.resolved_thread_ids)
         return payload
 
 
@@ -1268,6 +1281,12 @@ class V6PilotRunner:
         current_gen_owner_cid: int | None = None
         current_gen_resolutions: list[dict[str, Any]] = []
         receipt_verified_before_release = False
+        post_check_run_id: int | None = None
+        post_check_conclusion: str | None = None
+        post_approval_review_id: int | None = None
+        post_resolved_thread_ids: tuple[str, ...] = ()
+        post_delivery_client: DualCredentialGitHubClient | None = None
+        effective_configuration = default_configuration()
         try:
             app_transport = self.app_transport_factory(grant)
             dual_client = DualCredentialGitHubClient(
@@ -1275,6 +1294,7 @@ class V6PilotRunner:
                 broker_app_transport=app_transport,
                 is_ghec=self.is_ghec,
             )
+            post_delivery_client = dual_client
             fence_verifier = (
                 self.broker_fence_verifier
                 if self.broker_fence_verifier is not None
@@ -1306,12 +1326,15 @@ class V6PilotRunner:
             resolved_policy_digest = config.policy_digest
             resolved_config_digest = config.configuration_digest
             hosted_env = filtered_hosted_environ()
+            if config.policy_root is not None:
+                effective_configuration = _load_trusted_configuration(
+                    config.policy_root
+                )
             if (
                 resolved_policy_digest is None or resolved_config_digest is None
             ) and config.policy_root is not None:
-                trusted_cfg = _load_trusted_configuration(config.policy_root)
                 computed_pol, computed_cfg = compute_trusted_policy_and_config_digests(
-                    trusted_cfg,
+                    effective_configuration,
                     provider_name=config.provider,
                     model_name=config.model,
                     base_url=config.provider_base_url,
@@ -1322,7 +1345,7 @@ class V6PilotRunner:
                 resolved_config_digest = resolved_config_digest or computed_cfg
             elif resolved_policy_digest is None and resolved_config_digest is None:
                 computed_pol, computed_cfg = compute_trusted_policy_and_config_digests(
-                    default_configuration(),
+                    effective_configuration,
                     provider_name=config.provider,
                     model_name=config.model,
                     base_url=config.provider_base_url,
@@ -1461,6 +1484,16 @@ class V6PilotRunner:
                             adopted_effect_id = effect_id
                             adopted_receipt_cid = rcpt_cid
                     if adopted_receipt is not None and adopted_effect_id is not None:
+                        adopted_payloads = next(
+                            (
+                                ur.findings_payload
+                                for ur in takeover_recon.pending_unresolved_results
+                                if ur.operation_id == config.operation_id
+                                and ur.pr_head_sha == grant.head_sha
+                                and ur.payload_sha256 == adopted_receipt.payload_sha256
+                            ),
+                            (),
+                        )
                         recovery_outcome = RecoveryCompleted(
                             operation_id=config.operation_id,
                             pr_head_sha=grant.head_sha,
@@ -1472,6 +1505,7 @@ class V6PilotRunner:
                             model_calls_started=0,
                             owner_comment_id=current_gen_owner_cid,
                             receipt_comment_id=adopted_receipt_cid,
+                            published_payloads=adopted_payloads,
                         )
                         receipt_verified_before_release = (
                             adopted_receipt_cid is not None
@@ -1545,6 +1579,35 @@ class V6PilotRunner:
             outcome_status = "hold"
             receipt_verified_before_release = False
         finally:
+            if post_delivery_client is not None:
+                try:
+                    post_outcome = run_v6_post_delivery(
+                        dual_client=post_delivery_client,
+                        owner=config.owner,
+                        repo=config.repo,
+                        repository_id=config.repository_id,
+                        pull_request=config.pull_request,
+                        head_sha=config.head_sha,
+                        event=config.event,
+                        visibility=config.visibility,
+                        granted_scopes=config.granted_scopes,
+                        capabilities=config.capabilities,
+                        outcome_status=outcome_status,
+                        recovery_outcome=recovery_outcome,
+                        configuration=effective_configuration,
+                        effect_kind=config.effect_kind,
+                        effect_endpoint_id=config.effect_endpoint_id,
+                        expected_app_id=effective_expected_app_id or grant.app_id,
+                        expected_bot_login=config.expected_bot_login,
+                        expected_bot_user_id=config.expected_bot_user_id,
+                        now_epoch=self.clock(),
+                    )
+                    post_check_run_id = post_outcome.check_run_id
+                    post_check_conclusion = post_outcome.check_conclusion
+                    post_approval_review_id = post_outcome.approval_review_id
+                    post_resolved_thread_ids = post_outcome.resolved_thread_ids
+                except Exception:
+                    pass
             try:
                 rel = self.coordinator.release(
                     slot_key=grant.slot_key,
@@ -1696,6 +1759,10 @@ class V6PilotRunner:
                 lease_released=lease_released,
                 model_calls_started=model_calls_started,
                 operation_model_calls_total=operation_model_calls_total,
+                check_run_id=post_check_run_id,
+                check_conclusion=post_check_conclusion,
+                approval_review_id=post_approval_review_id,
+                resolved_thread_ids=post_resolved_thread_ids,
             ),
         )
 
@@ -1894,6 +1961,24 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
         token=gh_token,
         api_url=options.github_api_url,
     )
+    writes_enabled = True
+    if options.policy_root is not None:
+        try:
+            writes_enabled = _load_trusted_configuration(
+                options.policy_root
+            ).github.writes
+        except ReviewInputError:
+            writes_enabled = False
+
+    cli_capabilities: tuple[str, ...] = ("review_publish",)
+    if writes_enabled:
+        if options.effect_kind == "inline_reply":
+            cli_capabilities = ("inline_reply", "thread_resolve")
+        elif options.effect_kind == "issue_reply":
+            cli_capabilities = ("issue_reply",)
+        else:
+            cli_capabilities = ("review_publish", "check_publish", "thread_resolve")
+
     config = V6PilotRunConfig(
         owner=owner,
         repo=repo,
@@ -1903,6 +1988,7 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
         operation_id=operation_id,
         event=GitHubEventKind(options.event),
         visibility=RepositoryVisibility(options.visibility),
+        capabilities=cli_capabilities,
         run_id=run_id,
         run_attempt=run_attempt,
         workflow_sha=workflow_sha,
@@ -1933,12 +2019,17 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
                 else f"/repos/{options.repository}/pulls/{options.pull_request}/comments/{operation.root_id}/replies"
             )
             mention = operation
+            mention_capabilities: tuple[str, ...] = (
+                ("inline_reply", "thread_resolve")
+                if mention.operation == "inline_reply" and writes_enabled
+                else (mention.operation,)
+            )
             config = replace(
                 config,
                 effect_kind=mention.operation,
                 effect_endpoint_id=mention.operation,
                 effect_path=target,
-                capabilities=(mention.operation,),
+                capabilities=mention_capabilities,
                 observed_evidence_digests=(mention.source_digest or "",),
                 source_comment_id=mention.source_id,
                 source_kind="inline"
