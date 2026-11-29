@@ -70,6 +70,10 @@ EXPECTED_MUTATION_ENDPOINTS = frozenset(
         "pr_approval_publish",
         "inline_reply",
         "issue_reply",
+        "issue_comment_reaction_create",
+        "issue_comment_reaction_delete",
+        "pull_review_comment_reaction_create",
+        "pull_review_comment_reaction_delete",
     }
 )
 
@@ -352,6 +356,40 @@ class V6CredentialMatrixTests(unittest.TestCase):
                     resolved.exists(),
                     f"broken relative link {target!r} in {doc_path}",
                 )
+
+    def test_mention_reaction_endpoints_require_app_broker_and_match_comment_events(
+        self,
+    ) -> None:
+        expected = {
+            "issue_comment_reaction_create": (
+                "POST",
+                "/repos/{owner}/{repo}/issues/comments/{comment_id}/reactions",
+                frozenset({GitHubEventKind.ISSUE_COMMENT}),
+            ),
+            "issue_comment_reaction_delete": (
+                "DELETE",
+                "/repos/{owner}/{repo}/issues/comments/{comment_id}/reactions/{reaction_id}",
+                frozenset({GitHubEventKind.ISSUE_COMMENT}),
+            ),
+            "pull_review_comment_reaction_create": (
+                "POST",
+                "/repos/{owner}/{repo}/pulls/comments/{comment_id}/reactions",
+                frozenset({GitHubEventKind.PULL_REQUEST_REVIEW_COMMENT}),
+            ),
+            "pull_review_comment_reaction_delete": (
+                "DELETE",
+                "/repos/{owner}/{repo}/pulls/comments/{comment_id}/reactions/{reaction_id}",
+                frozenset({GitHubEventKind.PULL_REQUEST_REVIEW_COMMENT}),
+            ),
+        }
+        for endpoint_id, (method, surface, events) in expected.items():
+            rule = get_v6_endpoint_rule(endpoint_id)
+            self.assertEqual(rule.method, method)
+            self.assertEqual(rule.surface, surface)
+            self.assertEqual(rule.operation_kind, OperationKind.MUTATION)
+            self.assertEqual(rule.credential_kind, CredentialKind.APP_BROKER)
+            self.assertEqual(rule.required_permissions, ("pull-requests: write",))
+            self.assertEqual(rule.supported_events, events)
 
 
 if __name__ == "__main__":

@@ -583,11 +583,185 @@ class InstalledWorkflowTests(unittest.TestCase):
 
     def test_top_level_mention_and_replay(self):
         self.check_mention("issue_comment")
+        self.assertEqual(self.pr.reactions, [])
+        self.assertEqual(
+            [(m, r, c) for m, r, c, _ in self.pr.reaction_log[:2]],
+            [("POST", "issues", 18), ("DELETE", "issues", 18)],
+        )
 
     def test_inline_reply_to_root_reconciles_lost_response_and_replay(self):
         self.lose_reply = True
         self.check_mention("pull_request_review_comment")
         self.assertTrue(self.writes[0].endswith("/comments/17/replies"))
+        self.assertEqual(self.pr.reactions, [])
+        self.assertEqual(
+            [(m, r, c) for m, r, c, _ in self.pr.reaction_log[:2]],
+            [("POST", "pulls", 18), ("DELETE", "pulls", 18)],
+        )
+
+    def test_mention_reaction_failures_never_block_or_hold_reply(self):
+        for failure_mode in ("post_403", "post_500", "post_bad_body", "delete_500"):
+            with self.subTest(failure_mode=failure_mode):
+                self._reset_pr_surface()
+                self.provider.complete.reset_mock()
+                original_app = self.app
+
+                def failing_app(call, _mode=failure_mode, _orig=original_app):
+                    path = call["path"]
+                    method = call["method"]
+                    if path.endswith("/reactions") and method == "POST":
+                        if _mode == "post_403":
+                            return 403, {}, {"message": "Resource not accessible"}
+                        if _mode == "post_500":
+                            return 500, {}, {"message": "Internal Server Error"}
+                        if _mode == "post_bad_body":
+                            return 201, {}, {"id": "not-an-int"}
+                    if (
+                        "/reactions/" in path
+                        and method == "DELETE"
+                        and _mode == "delete_500"
+                    ):
+                        return 500, {}, {"message": "Internal Server Error"}
+                    return _orig(call)
+
+                with patch.object(self, "app", side_effect=failing_app):
+                    result = self.invoke("issue_comment")
+                self.assertEqual(result["status"], "completed", result)
+                self.assertEqual(result["coordinator_state"], "IDLE")
+                self.assertTrue(result["lease_released"])
+                self.assertEqual(len(self.writes), 1)
+
+    def test_plan_workflow_enforces_operation_entry_mentions_rescan_and_artifacts(self):
+        config_path = self.tmp / ".reviewsensei.yml"
+        output_path = self.tmp / "output"
+
+        # 1. Default artifacts=none and enabled=true for reply.
+        output_path.unlink(missing_ok=True)
+        out = self.invoke("issue_comment", plan=True)
+        self.assertIn("enabled=true\n", out)
+        self.assertIn("artifacts=none\n", out)
+
+        # 2. artifacts=diagnostics emitted cleanly.
+        config_path.write_text(
+            "schema: 1\ngithub:\n  writes: true\n  artifacts: diagnostics\n",
+            encoding="utf-8",
+        )
+        output_path.unlink(missing_ok=True)
+        out = self.invoke("issue_comment", plan=True)
+        self.assertIn("enabled=true\n", out)
+        self.assertIn("artifacts=diagnostics\n", out)
+
+        # 3. mentions=false disables reply events, but NOT explicit @sensei rescan.
+        config_path.write_text(
+            "schema: 1\ngithub:\n  writes: true\n  mentions: false\n",
+            encoding="utf-8",
+        )
+        for kind in ("issue_comment", "pull_request_review_comment"):
+            output_path.unlink(missing_ok=True)
+            out = self.invoke(kind, plan=True)
+            self.assertIn("enabled=false\n", out)
+
+        with patch.dict(self.source, {"body": "@sensei rescan"}):
+            output_path.unlink(missing_ok=True)
+            out = self.invoke("issue_comment", plan=True)
+            self.assertIn("enabled=true\n", out)
+
+        # 4. operation_entry=disabled sets enabled=false across all event routes.
+        config_path.write_text(
+            "schema: 1\ngithub:\n  operation_entry: disabled\n  writes: true\n  mentions: true\n  automatic_reviews: true\n",
+            encoding="utf-8",
+        )
+        for kind in (
+            "pull_request",
+            "workflow_dispatch",
+            "issue_comment",
+            "pull_request_review_comment",
+        ):
+            output_path.unlink(missing_ok=True)
+            out = self.invoke(kind, plan=True)
+            self.assertIn("enabled=false\n", out)
+        with patch.dict(self.source, {"body": "@sensei rescan"}):
+            output_path.unlink(missing_ok=True)
+            out = self.invoke("issue_comment", plan=True)
+            self.assertIn("enabled=false\n", out)
+
+    def test_runner_allows_explicit_rescan_when_mentions_false_and_skips_operation_entry_disabled(
+        self,
+    ):
+        config_path = self.tmp / ".reviewsensei.yml"
+        batch = V6PlannedBatch(
+            "batch-000",
+            "@@ -1 +1 @@\n-old\n+new",
+            "b" * 64,
+            32,
+            ("file.py",),
+            ("h0",),
+            ("h0",),
+        )
+        service = SimpleNamespace(
+            review=Mock(
+                return_value=ReviewResult(
+                    summary="Rescan check",
+                    comments=(),
+                    provider="fixture",
+                    model="fixture",
+                    review_status="complete",
+                )
+            )
+        )
+        context = V6FreshAnalysisContext(
+            owner=OWNER,
+            repo=REPO,
+            pull_request=PR_NUMBER,
+            pr_title="Change",
+            base_sha="b" * 40,
+            merge_base_sha="b" * 40,
+            head_sha=HEAD_A,
+            inventory_sha256="c" * 64,
+            inventory=(
+                {
+                    "path": "file.py",
+                    "status": "modified",
+                    "disposition": "text",
+                    "hunk_ids": ["h0"],
+                },
+            ),
+            non_text_changes=(),
+            policy_digest="d" * 64,
+            configuration_digest="e" * 64,
+            max_provider_calls=2,
+            planned_batches=(batch,),
+            all_expected_hunk_ids=("h0",),
+            sub_hunks_by_parent={},
+            combined_diff_sha256="f" * 64,
+            provider_name="fixture",
+            model_name="fixture",
+            service=service,
+        )
+        config_path.write_text(
+            "schema: 1\ngithub:\n  writes: true\n  mentions: false\n",
+            encoding="utf-8",
+        )
+        with (
+            patch(
+                "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
+                return_value=context,
+            ),
+            patch.dict(self.source, {"body": "@sensei rescan"}),
+        ):
+            rescan = self.invoke("issue_comment")
+        self.assertEqual(rescan["status"], "completed", rescan)
+        self.assertEqual(len(self.pr.reviews), 1)
+        self.assertEqual(self.pr.reaction_log, [])
+
+        config_path.write_text(
+            "schema: 1\ngithub:\n  operation_entry: disabled\n  writes: true\n",
+            encoding="utf-8",
+        )
+        with patch.dict(self.source, {"body": "@sensei rescan"}):
+            skipped = self.invoke("issue_comment")
+        self.assertEqual(skipped["status"], "skipped")
+        self.assertEqual(skipped["diagnostic"], "v6_policy_operation_entry_disabled")
 
     def test_edited_landed_inline_reply_is_held_without_resend(self):
         self.lose_reply = self.alter_reply = True
