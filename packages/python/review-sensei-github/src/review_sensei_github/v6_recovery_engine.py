@@ -79,7 +79,6 @@ from .v6_recovery_ledger import (
     WriteIntentRecord,
     WriterOwnershipProof,
     _record_from_mapping,
-    _reject_json_constant,
     _to_json_compatible,
     canonical_json_dumps,
     canonical_sha256,
@@ -90,6 +89,12 @@ from .v6_recovery_ledger import (
     redact_secrets,
     validate_owner_lineage,
     verify_app_authored_record,
+)
+from .v6_remaining_review import (
+    V6RetainedCoverageSummary,
+    compute_plan_content_sha256,
+    reconstruct_split_batch_plan,
+    require_retained_coverage,
 )
 from .v6_transport import (
     DEFAULT_MAX_IN_JOB_SLEEP_SECONDS,
@@ -379,6 +384,7 @@ class RecoveryRequest:
     max_native_review_body_bytes: int = DEFAULT_MAX_NATIVE_REVIEW_BODY_BYTES
     max_native_review_inline_comments: int = DEFAULT_MAX_NATIVE_REVIEW_INLINE_COMMENTS
     fresh_analysis_context_loader: Callable[[], V6FreshAnalysisContext] | None = None
+    review_remaining: bool = False
 
 
 @dataclass(frozen=True)
@@ -1526,116 +1532,7 @@ def _split_batch_plan_into_parts(
     return plan_sha256, tuple(parts), manifest_rec
 
 
-def _reconstruct_split_batch_plan(
-    *,
-    manifest_rec: BatchPlanManifestRecord,
-    plan_parts: Sequence[BatchPlanPartRecord],
-) -> BatchPlanRecord:
-    """Verify all referenced ``BatchPlanPartRecord``s and reconstruct ``BatchPlanRecord``."""
-
-    expected_rids = set(manifest_rec.part_record_ids)
-    parts_by_record_id: dict[str, BatchPlanPartRecord] = {}
-    for part in plan_parts:
-        if part.operation_id != manifest_rec.operation_id:
-            continue
-        if (
-            part.pr_head_sha == manifest_rec.pr_head_sha
-            and part.record_id not in expected_rids
-        ):
-            raise ReviewInputError(
-                f"unexpected extra batch plan part {part.record_id!r} for operation {manifest_rec.operation_id!r}",
-                diagnostic="corrupted_pr_batch_plan",
-            )
-        if part.record_id not in expected_rids:
-            continue
-        existing = parts_by_record_id.get(part.record_id)
-        if existing is not None and existing != part:
-            raise ReviewInputError(
-                f"conflicting batch plan part {part.record_id!r}",
-                diagnostic="corrupted_pr_batch_plan",
-            )
-        parts_by_record_id[part.record_id] = part
-
-    chunks: list[str] = []
-    for idx, (expected_rid, expected_sha) in enumerate(
-        zip(manifest_rec.part_record_ids, manifest_rec.part_sha256s)
-    ):
-        part_rec = parts_by_record_id.get(expected_rid)
-        if part_rec is None:
-            raise ReviewInputError(
-                f"missing batch plan part {expected_rid!r} referenced by manifest",
-                diagnostic="incomplete_partitioned_batch_plan_missing_part",
-            )
-        if (
-            part_rec.pr_head_sha != manifest_rec.pr_head_sha
-            or part_rec.plan_sha256 != manifest_rec.plan_sha256
-            or part_rec.part_index != idx
-            or part_rec.total_parts != manifest_rec.total_parts
-            or part_rec.part_sha256 != expected_sha
-        ):
-            raise ReviewInputError(
-                f"batch plan part {expected_rid!r} metadata or digest mismatch",
-                diagnostic="corrupted_pr_batch_plan",
-            )
-        part_payload_plain = _to_json_compatible(part_rec.part_payload)
-        if canonical_sha256(part_payload_plain) != expected_sha:
-            raise ReviewInputError(
-                f"batch plan part {expected_rid!r} payload SHA-256 mismatch",
-                diagnostic="corrupted_pr_batch_plan_digest",
-            )
-        chunk = part_rec.part_payload.get("chunk")
-        if type(chunk) is not str or set(part_rec.part_payload.keys()) != {"chunk"}:
-            raise ReviewInputError(
-                f"batch plan part {expected_rid!r} has invalid chunk payload",
-                diagnostic="corrupted_pr_batch_plan",
-            )
-        chunks.append(chunk)
-
-    reassembled_json = "".join(chunks)
-    try:
-        parsed = json.loads(reassembled_json, parse_constant=_reject_json_constant)
-    except ValueError as error:
-        raise ReviewInputError(
-            f"reassembled batch plan JSON is malformed: {error}",
-            diagnostic="corrupted_pr_batch_plan",
-        ) from error
-    if not isinstance(parsed, Mapping):
-        raise ReviewInputError(
-            "reassembled batch plan must decode to a JSON object",
-            diagnostic="corrupted_pr_batch_plan",
-        )
-    if canonical_sha256(parsed) != manifest_rec.plan_sha256:
-        raise ReviewInputError(
-            "reassembled batch plan SHA-256 mismatch",
-            diagnostic="corrupted_pr_batch_plan_digest",
-        )
-    reconstructed = _record_from_mapping(parsed)
-    if not isinstance(reconstructed, BatchPlanRecord):
-        raise ReviewInputError(
-            "reassembled batch plan decoded to unexpected record type",
-            diagnostic="corrupted_pr_batch_plan",
-        )
-    if canonical_sha256(record_to_dict(reconstructed)) != manifest_rec.plan_sha256:
-        raise ReviewInputError(
-            "reconstructed BatchPlanRecord SHA-256 mismatch",
-            diagnostic="corrupted_pr_batch_plan_digest",
-        )
-    if (
-        reconstructed.operation_id != manifest_rec.operation_id
-        or reconstructed.base_sha != manifest_rec.base_sha
-        or reconstructed.merge_base_sha != manifest_rec.merge_base_sha
-        or reconstructed.pr_head_sha != manifest_rec.pr_head_sha
-        or reconstructed.inventory_sha256 != manifest_rec.inventory_sha256
-        or reconstructed.policy_digest != manifest_rec.policy_digest
-        or reconstructed.configuration_digest != manifest_rec.configuration_digest
-        or reconstructed.max_provider_calls != manifest_rec.max_provider_calls
-        or len(reconstructed.batches) != manifest_rec.batch_count
-    ):
-        raise ReviewInputError(
-            "reconstructed BatchPlanRecord does not match manifest bindings",
-            diagnostic="corrupted_pr_batch_plan",
-        )
-    return reconstructed
+_reconstruct_split_batch_plan = reconstruct_split_batch_plan
 
 
 @dataclass(frozen=True)
@@ -5031,6 +4928,87 @@ class V6RecoveryEngine:
                 ),
             )
 
+        retained_coverage: V6RetainedCoverageSummary | None = None
+        if scoped_request.review_remaining:
+            if not context.planned_batches:
+                return (
+                    scoped_request,
+                    None,
+                    calls_started_this_run,
+                    owners,
+                    owner_cid,
+                    unresolved_results,
+                    result_parts,
+                    result_manifests,
+                    comment_ids_by_record_id,
+                    self._finalize_hold(
+                        request=scoped_request,
+                        guard=guard,
+                        prior_hint=prior_hint,
+                        blocker="v6_remaining_requires_retained_coverage",
+                        missing_evidence=("retained_batch_coverage",),
+                        model_calls_started=0,
+                        operation_model_calls_total=(
+                            None if op_calls_unknown else known_op_calls
+                        ),
+                        operation_model_calls_unknown=op_calls_unknown,
+                    ),
+                )
+            expected_plan_content_sha = compute_plan_content_sha256(
+                base_sha=context.base_sha,
+                merge_base_sha=context.merge_base_sha,
+                pr_head_sha=context.head_sha,
+                inventory_sha256=context.inventory_sha256,
+                policy_digest=context.policy_digest,
+                configuration_digest=context.configuration_digest,
+                batches=[b.to_plan_dict() for b in context.planned_batches],
+                non_text_changes=context.non_text_changes,
+            )
+            try:
+                retained_coverage = require_retained_coverage(
+                    pr_head_sha=context.head_sha,
+                    policy_digest=context.policy_digest,
+                    configuration_digest=context.configuration_digest,
+                    inventory_sha256=context.inventory_sha256,
+                    plan_sha256=expected_plan_content_sha,
+                    base_sha=context.base_sha,
+                    merge_base_sha=context.merge_base_sha,
+                    planned_batches=context.planned_batches,
+                    non_text_changes=context.non_text_changes,
+                    batch_plans=collected.batch_plans,
+                    batch_plan_parts=collected.batch_plan_parts,
+                    batch_plan_manifests=collected.batch_plan_manifests,
+                    batch_outputs=collected.batch_outputs,
+                    completion_receipts=collected.receipts,
+                    intents=collected.intents,
+                )
+            except ReviewInputError as exc:
+                return (
+                    scoped_request,
+                    None,
+                    calls_started_this_run,
+                    owners,
+                    owner_cid,
+                    unresolved_results,
+                    result_parts,
+                    result_manifests,
+                    comment_ids_by_record_id,
+                    self._finalize_hold(
+                        request=scoped_request,
+                        guard=guard,
+                        prior_hint=prior_hint,
+                        blocker=(
+                            exc.diagnostic or "v6_remaining_requires_retained_coverage"
+                        ),
+                        missing_evidence=("retained_batch_coverage",),
+                        model_calls_started=0,
+                        operation_model_calls_total=(
+                            None if op_calls_unknown else known_op_calls
+                        ),
+                        operation_model_calls_unknown=op_calls_unknown,
+                    ),
+                )
+
         if owner_cid is None:
             owner_cid = self._persist_owner_marker_if_needed(
                 request=scoped_request,
@@ -5164,6 +5142,19 @@ class V6RecoveryEngine:
                             ),
                         )
                     outputs_by_id[out_rec.batch_id] = out_rec
+            if retained_coverage is not None:
+                for batch_id, out_payload in retained_coverage.adopted_outputs_by_batch:
+                    if batch_id in outputs_by_id:
+                        continue
+                    adopted_rec = _record_from_mapping(dict(out_payload))
+                    if (
+                        isinstance(adopted_rec, BatchOutputRecord)
+                        and adopted_rec.batch_id in planned_by_id
+                        and adopted_rec.review_status == "complete"
+                        and set(adopted_rec.hunk_ids_reviewed)
+                        == set(planned_by_id[adopted_rec.batch_id].primary_hunk_ids)
+                    ):
+                        outputs_by_id[batch_id] = adopted_rec
 
             known_op_calls, op_calls_unknown, used_provider_calls = (
                 _summarize_operation_provider_calls(
@@ -5272,15 +5263,16 @@ class V6RecoveryEngine:
                         try:
                             _, exp_bsha, exp_count_s = loaded_summary.split(":", 2)
                             exp_count = int(exp_count_s)
+                            source_op_id = existing_out.operation_id
                             bpart_prefix = (
-                                f"batch-part:{scoped_request.operation_id}:"
+                                f"batch-part:{source_op_id}:"
                                 f"{context.head_sha[:12]}:{input_digest}:{b.batch_id}:"
                             )
                             bparts = sorted(
                                 (
                                     p
                                     for p in result_parts
-                                    if p.operation_id == scoped_request.operation_id
+                                    if p.operation_id == source_op_id
                                     and p.pr_head_sha == context.head_sha
                                     and p.payload_sha256 == exp_bsha
                                     and p.record_id.startswith(bpart_prefix)
@@ -5397,6 +5389,27 @@ class V6RecoveryEngine:
                     continue
 
                 if used_provider_calls >= plan_rec.max_provider_calls:
+                    if scoped_request.review_remaining:
+                        now_ep = self.now_fn()
+                        checkpoint_hint, reused = self._persist_pause_checkpoint(
+                            request=scoped_request,
+                            guard=guard,
+                            prior_durable_hint=prior_hint,
+                            resume_after_epoch=now_ep,
+                            reason="review_provider_call_budget_exhausted",
+                            now_epoch=now_ep,
+                        )
+                        raise _ThrottlePausedSignal(
+                            RecoveryPaused(
+                                operation_id=scoped_request.operation_id,
+                                resume_after_epoch=now_ep,
+                                checkpoint_state=checkpoint_hint,
+                                reason="review_provider_call_budget_exhausted",
+                                rerun_command=MAINTAINER_RERUN_COMMAND,
+                                reused_prior_durable_state=reused,
+                                model_calls_started=calls_started_this_run,
+                            )
+                        )
                     return (
                         scoped_request,
                         None,
@@ -5576,6 +5589,30 @@ class V6RecoveryEngine:
                         )
 
                     attempt_blocker = _normalize_hold_blocker(safe_diag)
+                    if (
+                        scoped_request.review_remaining
+                        and attempt_blocker == "review_provider_call_budget_exhausted"
+                    ):
+                        now_ep = self.now_fn()
+                        checkpoint_hint, reused = self._persist_pause_checkpoint(
+                            request=scoped_request,
+                            guard=guard,
+                            prior_durable_hint=prior_hint,
+                            resume_after_epoch=now_ep,
+                            reason=attempt_blocker,
+                            now_epoch=now_ep,
+                        )
+                        raise _ThrottlePausedSignal(
+                            RecoveryPaused(
+                                operation_id=scoped_request.operation_id,
+                                resume_after_epoch=now_ep,
+                                checkpoint_state=checkpoint_hint,
+                                reason=attempt_blocker,
+                                rerun_command=MAINTAINER_RERUN_COMMAND,
+                                reused_prior_durable_state=reused,
+                                model_calls_started=run_calls,
+                            )
+                        )
                     return (
                         scoped_request,
                         None,
@@ -7089,6 +7126,23 @@ class V6RecoveryEngine:
                         for m in result_manifests
                     )
                 )
+                if (
+                    existing_intent is None
+                    and request.operation_id not in summary.completed_operations
+                    and request.review_remaining
+                    and isinstance(validated, RecoveryHold)
+                    and validated.blocker == "missing_pr_unresolved_result"
+                ):
+                    return self._finalize_hold(
+                        request=request,
+                        guard=guard,
+                        prior_hint=prior_hint,
+                        blocker="v6_remaining_requires_retained_coverage",
+                        missing_evidence=("retained_batch_coverage",),
+                        model_calls_started=0,
+                        operation_model_calls_total=op_calls_total,
+                        operation_model_calls_unknown=op_calls_unknown,
+                    )
                 if (
                     existing_intent is None
                     and request.operation_id not in summary.completed_operations

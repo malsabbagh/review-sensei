@@ -1,0 +1,1636 @@
+"""Unit tests for v6 bounded ``review_remaining`` and retained batch coverage."""
+
+from __future__ import annotations
+
+import unittest
+from dataclasses import replace
+from typing import Any
+
+from review_sensei_github.v6_credential_matrix import (
+    WORKFLOW_READ_ONLY_SCOPES,
+    GitHubEventKind,
+    RepositoryVisibility,
+)
+from review_sensei_github.v6_fresh_analysis import (
+    V6FreshAnalysisContext,
+    V6PlannedBatch,
+    compute_trusted_policy_and_config_digests,
+)
+from review_sensei_github.v6_pagination import PaginatedRecord
+from review_sensei_github.v6_recovery_engine import (
+    MutationSanityBound,
+    RecoveryCompleted,
+    RecoveryHold,
+    RecoveryPaused,
+    RecoveryRequest,
+    V6RecoveryEngine,
+    _evidence_binding_for_request,
+    _partition_storage_id,
+    _split_batch_plan_into_parts,
+)
+from review_sensei_github.v6_recovery_ledger import (
+    BatchDispatchRecord,
+    BatchOutputRecord,
+    BatchPlanRecord,
+    CompletionReceiptRecord,
+    OwnerMarkerRecord,
+    ResultPartRecord,
+    WriterOwnershipProof,
+    _to_json_compatible,
+    canonical_sha256,
+    format_v6_record_marker,
+    record_to_dict,
+)
+from review_sensei_github.v6_remaining_review import (
+    V6RetainedCoverageSummary,
+    compute_plan_content_sha256,
+    inspect_retained_batch_coverage,
+    require_retained_coverage,
+)
+from review_sensei_github.v6_transport import DualCredentialGitHubClient
+
+from review_sensei.bounded_evidence import evidence_manifest, partition_evidence
+from review_sensei.configuration import default_configuration
+from review_sensei.errors import ReviewInputError
+from review_sensei.models import ReviewComment, ReviewResult
+from tests.test_v6_one_writer_runner import (
+    APP_ID,
+    BOT_LOGIN,
+    BOT_USER_ID,
+    HEAD_A,
+    OWNER,
+    PR_NUMBER,
+    REPO,
+    REPO_ID,
+    _make_owner_record,
+    _ScriptedTransport,
+    _SimulatedPRSurface,
+)
+
+BASE_SHA = "1" * 40
+HEAD_B = "b" * 40
+SLOT_REM = f"v6-pr:github.com:{APP_ID}:9901:{REPO_ID}:{PR_NUMBER}"
+
+
+def _fence_verifier(proof: WriterOwnershipProof) -> dict[str, Any]:
+    return {
+        "repository_id": proof.repository_id,
+        "pull_request": proof.pull_request,
+        "pr_head_sha": proof.pr_head_sha,
+        "pr_state": "open",
+        "active_writer_epoch": proof.writer_epoch,
+        "active_run_id": proof.run_id,
+        "active_run_attempt": proof.run_attempt,
+        "run_status": "in_progress",
+        "verified_by_broker": True,
+    }
+
+
+def _build_three_batch_fixture() -> tuple[
+    str,
+    str,
+    str,
+    tuple[V6PlannedBatch, ...],
+    tuple[str, ...],
+    tuple[dict[str, Any], ...],
+    str,
+]:
+    config = default_configuration()
+    policy_digest, config_digest = compute_trusted_policy_and_config_digests(
+        config, provider_name="openai-compatible", model_name="gpt-4o-mini"
+    )
+    batches: list[V6PlannedBatch] = []
+    hunk_ids: list[str] = []
+    inventory: list[dict[str, Any]] = []
+    combined_diff = ""
+    for idx, name in enumerate(("src/a.py", "src/b.py", "src/c.py")):
+        diff_text = (
+            f"diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n"
+            f"@@ -1 +1 @@\n-v = {idx}\n+v = {idx + 1}\n"
+        )
+        combined_diff += diff_text
+        hunk_id = canonical_sha256({"path": name, "idx": idx})[:16]
+        hunk_ids.append(hunk_id)
+        batches.append(
+            V6PlannedBatch(
+                batch_id=f"batch-{idx:03d}",
+                diff_text=diff_text,
+                diff_sha256=canonical_sha256(diff_text),
+                prompt_bytes=512,
+                paths=(name,),
+                primary_hunk_ids=(hunk_id,),
+                parent_hunk_ids=(hunk_id,),
+            )
+        )
+        inventory.append(
+            {
+                "path": name,
+                "status": "modified",
+                "disposition": "text",
+                "hunk_ids": [hunk_id],
+            }
+        )
+    inv_sha = canonical_sha256(["src/a.py", "src/b.py", "src/c.py"])
+    return (
+        policy_digest,
+        config_digest,
+        inv_sha,
+        tuple(batches),
+        tuple(hunk_ids),
+        tuple(inventory),
+        combined_diff,
+    )
+
+
+def _make_batch_plan(
+    *,
+    operation_id: str,
+    head_sha: str,
+    inv_sha: str,
+    policy_digest: str,
+    config_digest: str,
+    batches: tuple[V6PlannedBatch, ...],
+    max_provider_calls: int = 1,
+) -> tuple[BatchPlanRecord, str, str]:
+    input_digest = canonical_sha256(
+        {
+            "base_sha": BASE_SHA,
+            "merge_base_sha": BASE_SHA,
+            "head_sha": head_sha,
+            "inventory_sha256": inv_sha,
+            "policy_digest": policy_digest,
+            "configuration_digest": config_digest,
+        }
+    )[:12]
+    plan_rec = BatchPlanRecord(
+        record_id=f"batch-plan:{operation_id}:{head_sha[:12]}:{input_digest}",
+        operation_id=operation_id,
+        base_sha=BASE_SHA,
+        merge_base_sha=BASE_SHA,
+        pr_head_sha=head_sha,
+        inventory_sha256=inv_sha,
+        policy_digest=policy_digest,
+        configuration_digest=config_digest,
+        max_provider_calls=max_provider_calls,
+        batches=tuple(b.to_plan_dict() for b in batches),
+        non_text_changes=(),
+    )
+    return plan_rec, canonical_sha256(record_to_dict(plan_rec)), input_digest
+
+
+def _make_recovery_request(
+    *,
+    operation_id: str,
+    event: GitHubEventKind,
+    head_sha: str = HEAD_A,
+    review_remaining: bool = False,
+    context_loader: Any = None,
+    generation: int = 1,
+    owner_marker: OwnerMarkerRecord | None = None,
+) -> RecoveryRequest:
+    return RecoveryRequest(
+        owner=OWNER,
+        repo=REPO,
+        repository_id=REPO_ID,
+        pull_request=PR_NUMBER,
+        operation_id=operation_id,
+        ownership_proof=WriterOwnershipProof(
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            operation_id=operation_id,
+            run_id=900 + generation,
+            run_attempt=1,
+            writer_epoch=generation,
+            pr_head_sha=head_sha,
+            verified_by_broker=True,
+        ),
+        event=event,
+        visibility=RepositoryVisibility.PUBLIC,
+        granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+        expected_app_id=APP_ID,
+        expected_bot_login=BOT_LOGIN,
+        expected_bot_user_id=BOT_USER_ID,
+        slot_key=SLOT_REM,
+        generation=generation,
+        owner_marker=owner_marker,
+        fresh_analysis_context_loader=context_loader,
+        review_remaining=review_remaining,
+    )
+
+
+class V6RemainingReviewTests(unittest.TestCase):
+    def test_inspect_and_require_retained_coverage_unit_contracts(self) -> None:
+        (
+            policy_digest,
+            config_digest,
+            inv_sha,
+            batches,
+            _hunk_ids,
+            _inventory,
+            _combined_diff,
+        ) = _build_three_batch_fixture()
+
+        empty = inspect_retained_batch_coverage(
+            pr_head_sha=HEAD_A,
+            policy_digest=policy_digest,
+            configuration_digest=config_digest,
+            inventory_sha256=inv_sha,
+        )
+        self.assertIsInstance(empty, V6RetainedCoverageSummary)
+        self.assertFalse(empty.has_retained_coverage)
+        self.assertIsNone(empty.source_operation_id)
+        self.assertEqual(empty.completed_batch_ids, ())
+        self.assertEqual(empty.remaining_batch_ids, ())
+        self.assertEqual(empty.adopted_outputs_by_batch, ())
+        self.assertFalse(empty.already_complete)
+        with self.assertRaises(ReviewInputError) as empty_ctx:
+            require_retained_coverage(
+                pr_head_sha=HEAD_A,
+                policy_digest=policy_digest,
+                configuration_digest=config_digest,
+                inventory_sha256=inv_sha,
+            )
+        self.assertEqual(
+            empty_ctx.exception.diagnostic, "v6_remaining_requires_retained_coverage"
+        )
+
+        # Split BatchPlanManifestRecord + BatchPlanPartRecord + 1 of 3 BatchOutputRecords.
+        op1 = f"v6:{REPO_ID}:{PR_NUMBER}:pull_request:101"
+        plan1, plan1_sha, in_dig = _make_batch_plan(
+            operation_id=op1,
+            head_sha=HEAD_A,
+            inv_sha=inv_sha,
+            policy_digest=policy_digest,
+            config_digest=config_digest,
+            batches=batches,
+            max_provider_calls=1,
+        )
+        split_sha, split_parts, split_manifest = _split_batch_plan_into_parts(
+            plan1, input_digest=in_dig
+        )
+        self.assertEqual(split_sha, plan1_sha)
+        out0 = BatchOutputRecord(
+            record_id=f"batch-output:{op1}:{HEAD_A[:12]}:{in_dig}:batch-000:1",
+            operation_id=op1,
+            batch_id="batch-000",
+            plan_sha256=plan1_sha,
+            hunk_ids_reviewed=batches[0].primary_hunk_ids,
+            findings=(
+                {
+                    "path": "src/a.py",
+                    "line": 1,
+                    "side": "RIGHT",
+                    "body": "Batch 0 finding",
+                    "severity": "medium",
+                },
+            ),
+            summary="Batch 0 summary",
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="complete",
+            attempt=1,
+            provider_calls=1,
+        )
+        content_sha = compute_plan_content_sha256(
+            base_sha=BASE_SHA,
+            merge_base_sha=BASE_SHA,
+            pr_head_sha=HEAD_A,
+            inventory_sha256=inv_sha,
+            policy_digest=policy_digest,
+            configuration_digest=config_digest,
+            batches=tuple(b.to_plan_dict() for b in batches),
+            non_text_changes=(),
+        )
+
+        partial_summary = require_retained_coverage(
+            pr_head_sha=HEAD_A,
+            policy_digest=policy_digest,
+            configuration_digest=config_digest,
+            inventory_sha256=inv_sha,
+            plan_sha256=content_sha,
+            batch_plan_parts=split_parts,
+            batch_plan_manifests=(split_manifest,),
+            batch_outputs=(out0,),
+        )
+        self.assertTrue(partial_summary.has_retained_coverage)
+        self.assertEqual(partial_summary.source_operation_id, op1)
+        self.assertEqual(partial_summary.completed_batch_ids, ("batch-000",))
+        self.assertEqual(
+            partial_summary.remaining_batch_ids, ("batch-001", "batch-002")
+        )
+        self.assertEqual(len(partial_summary.adopted_outputs_by_batch), 1)
+        self.assertEqual(partial_summary.adopted_outputs_by_batch[0][0], "batch-000")
+        self.assertFalse(partial_summary.already_complete)
+
+        # Adding CompletionReceiptRecord for op1 marks coverage already_complete and fails closed.
+        receipt = CompletionReceiptRecord(
+            record_id=f"receipt:{op1}:1",
+            operation_id=op1,
+            writer_epoch=1,
+            github_effect_id=777,
+            payload_sha256="a" * 64,
+            completed_at="2026-11-28T00:00:00Z",
+        )
+        done_summary = inspect_retained_batch_coverage(
+            pr_head_sha=HEAD_A,
+            policy_digest=policy_digest,
+            configuration_digest=config_digest,
+            inventory_sha256=inv_sha,
+            plan_sha256=content_sha,
+            batch_plans=(plan1,),
+            batch_outputs=(out0,),
+            completion_receipts=(receipt,),
+        )
+        self.assertTrue(done_summary.already_complete)
+        with self.assertRaises(ReviewInputError) as done_ctx:
+            require_retained_coverage(
+                pr_head_sha=HEAD_A,
+                policy_digest=policy_digest,
+                configuration_digest=config_digest,
+                inventory_sha256=inv_sha,
+                plan_sha256=content_sha,
+                batch_plans=(plan1,),
+                batch_outputs=(out0,),
+                completion_receipts=(receipt,),
+            )
+        self.assertEqual(
+            done_ctx.exception.diagnostic, "v6_remaining_requires_retained_coverage"
+        )
+
+    def test_review_remaining_without_retained_coverage_fails_closed_zero_calls(
+        self,
+    ) -> None:
+        (
+            policy_digest,
+            config_digest,
+            inv_sha,
+            batches,
+            hunk_ids,
+            inventory,
+            combined_diff,
+        ) = _build_three_batch_fixture()
+        calls_made: list[str] = []
+
+        class _Svc:
+            def review(self, req: Any) -> ReviewResult:
+                calls_made.append(req.diff)
+                return ReviewResult(
+                    summary="unexpected",
+                    comments=(),
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    review_status="complete",
+                )
+
+        pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        owner1 = _make_owner_record(
+            slot_key=SLOT_REM,
+            generation=1,
+            lease_epoch=1,
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:dispatch:901",
+            pr_head_sha=HEAD_A,
+        )
+        engine = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                broker_app_transport=_ScriptedTransport(pr.handle_app),
+            ),
+            now_fn=lambda: 1_700_000_000.0,
+            sleeper=lambda _s: None,
+            broker_fence_verifier=_fence_verifier,
+            mutation_bound=MutationSanityBound(max_writes=32),
+        )
+        ctx = V6FreshAnalysisContext(
+            owner=OWNER,
+            repo=REPO,
+            pull_request=PR_NUMBER,
+            pr_title="Three-batch PR",
+            base_sha=BASE_SHA,
+            merge_base_sha=BASE_SHA,
+            head_sha=HEAD_A,
+            inventory_sha256=inv_sha,
+            inventory=inventory,
+            non_text_changes=(),
+            policy_digest=policy_digest,
+            configuration_digest=config_digest,
+            max_provider_calls=2,
+            planned_batches=batches,
+            all_expected_hunk_ids=hunk_ids,
+            sub_hunks_by_parent={},
+            combined_diff_sha256=canonical_sha256(combined_diff),
+            provider_name="openai-compatible",
+            model_name="gpt-4o-mini",
+            service=_Svc(),
+        )
+        outcome = engine.recover_and_publish(
+            _make_recovery_request(
+                operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:dispatch:901",
+                event=GitHubEventKind.WORKFLOW_DISPATCH,
+                review_remaining=True,
+                context_loader=lambda: ctx,
+                generation=1,
+                owner_marker=owner1,
+            )
+        )
+        self.assertIsInstance(outcome, RecoveryHold)
+        assert isinstance(outcome, RecoveryHold)
+        self.assertEqual(outcome.blocker, "v6_remaining_requires_retained_coverage")
+        self.assertTrue(outcome.zero_model_calls_started)
+        self.assertEqual(outcome.model_calls_started, 0)
+        self.assertEqual(calls_made, [])
+        self.assertEqual(pr.comments, [])
+        self.assertEqual(pr.reviews, [])
+
+    def test_review_remaining_adopts_batch1_executes_only_2_and_3_and_publishes(
+        self,
+    ) -> None:
+        (
+            policy_digest,
+            config_digest,
+            inv_sha,
+            batches,
+            hunk_ids,
+            inventory,
+            combined_diff,
+        ) = _build_three_batch_fixture()
+        for op_kind, op_id in (
+            ("dispatch", f"v6:{REPO_ID}:{PR_NUMBER}:dispatch:902"),
+            ("remaining", f"v6:{REPO_ID}:{PR_NUMBER}:remaining:802"),
+        ):
+            with self.subTest(op_kind=op_kind):
+                pr = _SimulatedPRSurface(head_sha=HEAD_A)
+                op_pr = f"v6:{REPO_ID}:{PR_NUMBER}:pull_request:100"
+                owner_pr = _make_owner_record(
+                    slot_key=SLOT_REM,
+                    generation=1,
+                    lease_epoch=1,
+                    operation_id=op_pr,
+                    pr_head_sha=HEAD_A,
+                )
+                plan_pr, plan_pr_sha, in_dig = _make_batch_plan(
+                    operation_id=op_pr,
+                    head_sha=HEAD_A,
+                    inv_sha=inv_sha,
+                    policy_digest=policy_digest,
+                    config_digest=config_digest,
+                    batches=batches,
+                    max_provider_calls=1,
+                )
+                pr.add_comment(format_v6_record_marker(owner_pr), is_app=True)
+                pr.add_comment(format_v6_record_marker(plan_pr), is_app=True)
+                pr.add_comment(
+                    format_v6_record_marker(
+                        BatchDispatchRecord(
+                            record_id=f"batch-dispatch:{op_pr}:{HEAD_A[:12]}:{in_dig}:batch-000:1",
+                            operation_id=op_pr,
+                            batch_id="batch-000",
+                            attempt=1,
+                            plan_sha256=plan_pr_sha,
+                            prompt_sha256=canonical_sha256(batches[0].to_plan_dict()),
+                            generation=1,
+                        )
+                    ),
+                    is_app=True,
+                )
+                pr.add_comment(
+                    format_v6_record_marker(
+                        BatchOutputRecord(
+                            record_id=f"batch-output:{op_pr}:{HEAD_A[:12]}:{in_dig}:batch-000:1",
+                            operation_id=op_pr,
+                            batch_id="batch-000",
+                            plan_sha256=plan_pr_sha,
+                            hunk_ids_reviewed=batches[0].primary_hunk_ids,
+                            findings=(
+                                {
+                                    "path": "src/a.py",
+                                    "line": 1,
+                                    "side": "RIGHT",
+                                    "body": "Adopted batch 0 finding",
+                                    "severity": "medium",
+                                },
+                            ),
+                            summary="Adopted batch 0 summary",
+                            provider="openai-compatible",
+                            model="gpt-4o-mini",
+                            review_status="complete",
+                            attempt=1,
+                            provider_calls=1,
+                        )
+                    ),
+                    is_app=True,
+                )
+
+                calls_made: list[str] = []
+
+                class _Svc:
+                    def review(self, req: Any) -> ReviewResult:
+                        calls_made.append(req.diff)
+                        if "src/b.py" in req.diff:
+                            return ReviewResult(
+                                summary="Executed batch 1 summary",
+                                comments=(
+                                    ReviewComment(
+                                        path="src/b.py",
+                                        line=1,
+                                        side="RIGHT",
+                                        body="Executed batch 1 finding",
+                                        severity="high",
+                                    ),
+                                ),
+                                provider="openai-compatible",
+                                model="gpt-4o-mini",
+                                review_status="complete",
+                            )
+                        return ReviewResult(
+                            summary="Executed batch 2 summary",
+                            comments=(
+                                ReviewComment(
+                                    path="src/c.py",
+                                    line=1,
+                                    side="RIGHT",
+                                    body="Executed batch 2 finding",
+                                    severity="low",
+                                ),
+                            ),
+                            provider="openai-compatible",
+                            model="gpt-4o-mini",
+                            review_status="complete",
+                        )
+
+                ctx = V6FreshAnalysisContext(
+                    owner=OWNER,
+                    repo=REPO,
+                    pull_request=PR_NUMBER,
+                    pr_title="Three-batch PR",
+                    base_sha=BASE_SHA,
+                    merge_base_sha=BASE_SHA,
+                    head_sha=HEAD_A,
+                    inventory_sha256=inv_sha,
+                    inventory=inventory,
+                    non_text_changes=(),
+                    policy_digest=policy_digest,
+                    configuration_digest=config_digest,
+                    max_provider_calls=2,
+                    planned_batches=batches,
+                    all_expected_hunk_ids=hunk_ids,
+                    sub_hunks_by_parent={},
+                    combined_diff_sha256=canonical_sha256(combined_diff),
+                    provider_name="openai-compatible",
+                    model_name="gpt-4o-mini",
+                    service=_Svc(),
+                )
+                owner_rem = _make_owner_record(
+                    slot_key=SLOT_REM,
+                    generation=2,
+                    lease_epoch=2,
+                    operation_id=op_id,
+                    pr_head_sha=HEAD_A,
+                )
+                engine = V6RecoveryEngine(
+                    DualCredentialGitHubClient(
+                        workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                        broker_app_transport=_ScriptedTransport(pr.handle_app),
+                    ),
+                    now_fn=lambda: 1_700_000_000.0,
+                    sleeper=lambda _s: None,
+                    broker_fence_verifier=_fence_verifier,
+                    mutation_bound=MutationSanityBound(max_writes=32),
+                )
+                event = (
+                    GitHubEventKind.WORKFLOW_DISPATCH
+                    if op_kind == "dispatch"
+                    else GitHubEventKind.ISSUE_COMMENT
+                )
+                outcome = engine.recover_and_publish(
+                    _make_recovery_request(
+                        operation_id=op_id,
+                        event=event,
+                        review_remaining=True,
+                        context_loader=lambda: ctx,
+                        generation=2,
+                        owner_marker=owner_rem,
+                    )
+                )
+                self.assertIsInstance(outcome, RecoveryCompleted)
+                assert isinstance(outcome, RecoveryCompleted)
+                self.assertEqual(outcome.model_calls_started, 2)
+                self.assertEqual(len(calls_made), 2)
+                self.assertTrue(all("src/a.py" not in d for d in calls_made))
+                self.assertIn("src/b.py", calls_made[0])
+                self.assertIn("src/c.py", calls_made[1])
+                self.assertEqual(len(pr.reviews), 1)
+                published = pr.reviews[0]
+                self.assertIn("Adopted batch 0 summary", published["body"])
+                self.assertIn("Executed batch 1 summary", published["body"])
+                self.assertIn("Executed batch 2 summary", published["body"])
+                published_paths = {
+                    c["path"]
+                    for p in outcome.published_payloads
+                    for c in p.get("comments", ())
+                }
+                self.assertEqual(published_paths, {"src/a.py", "src/b.py", "src/c.py"})
+
+    def test_consecutive_bounded_review_remaining_runs_monotonic_progress_and_publish(
+        self,
+    ) -> None:
+        (
+            policy_digest,
+            config_digest,
+            inv_sha,
+            batches,
+            hunk_ids,
+            inventory,
+            combined_diff,
+        ) = _build_three_batch_fixture()
+        pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        calls_made: list[str] = []
+
+        class _Svc:
+            def review(self, req: Any) -> ReviewResult:
+                calls_made.append(req.diff)
+                if "src/a.py" in req.diff:
+                    return ReviewResult(
+                        summary="Run 1 batch 0",
+                        comments=(
+                            ReviewComment(
+                                path="src/a.py",
+                                line=1,
+                                side="RIGHT",
+                                body="Finding A",
+                                severity="medium",
+                            ),
+                        ),
+                        provider="openai-compatible",
+                        model="gpt-4o-mini",
+                        review_status="complete",
+                    )
+                if "src/b.py" in req.diff:
+                    return ReviewResult(
+                        summary="Run 2 batch 1",
+                        comments=(
+                            ReviewComment(
+                                path="src/b.py",
+                                line=1,
+                                side="RIGHT",
+                                body="Finding B",
+                                severity="medium",
+                            ),
+                        ),
+                        provider="openai-compatible",
+                        model="gpt-4o-mini",
+                        review_status="complete",
+                    )
+                return ReviewResult(
+                    summary="Run 3 batch 2",
+                    comments=(
+                        ReviewComment(
+                            path="src/c.py",
+                            line=1,
+                            side="RIGHT",
+                            body="Finding C",
+                            severity="medium",
+                        ),
+                    ),
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    review_status="complete",
+                )
+
+        def _make_ctx(max_calls: int) -> V6FreshAnalysisContext:
+            return V6FreshAnalysisContext(
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                pr_title="Three-batch bounded PR",
+                base_sha=BASE_SHA,
+                merge_base_sha=BASE_SHA,
+                head_sha=HEAD_A,
+                inventory_sha256=inv_sha,
+                inventory=inventory,
+                non_text_changes=(),
+                policy_digest=policy_digest,
+                configuration_digest=config_digest,
+                max_provider_calls=max_calls,
+                planned_batches=batches,
+                all_expected_hunk_ids=hunk_ids,
+                sub_hunks_by_parent={},
+                combined_diff_sha256=canonical_sha256(combined_diff),
+                provider_name="openai-compatible",
+                model_name="gpt-4o-mini",
+                service=_Svc(),
+            )
+
+        engine = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                broker_app_transport=_ScriptedTransport(pr.handle_app),
+            ),
+            now_fn=lambda: 1_700_000_000.0,
+            sleeper=lambda _s: None,
+            broker_fence_verifier=_fence_verifier,
+            mutation_bound=MutationSanityBound(max_writes=64),
+        )
+
+        # Run 1 (pull_request, budget=1): executes batch-000, stops at batch-001 budget.
+        op1 = f"v6:{REPO_ID}:{PR_NUMBER}:pull_request:1"
+        owner1 = _make_owner_record(
+            slot_key=SLOT_REM,
+            generation=1,
+            lease_epoch=1,
+            operation_id=op1,
+            pr_head_sha=HEAD_A,
+        )
+        out1 = engine.recover_and_publish(
+            _make_recovery_request(
+                operation_id=op1,
+                event=GitHubEventKind.PULL_REQUEST,
+                review_remaining=False,
+                context_loader=lambda: _make_ctx(1),
+                generation=1,
+                owner_marker=owner1,
+            )
+        )
+        self.assertIsInstance(out1, RecoveryHold)
+        assert isinstance(out1, RecoveryHold)
+        self.assertEqual(out1.blocker, "review_provider_call_budget_exhausted")
+        self.assertEqual(out1.model_calls_started, 1)
+        self.assertEqual(len(calls_made), 1)
+        self.assertIn("src/a.py", calls_made[0])
+
+        # Run 2 (workflow_dispatch, review_remaining=True, budget=1): adopts batch-000, executes batch-001, pauses before batch-002.
+        op2 = f"v6:{REPO_ID}:{PR_NUMBER}:dispatch:2"
+        owner2 = _make_owner_record(
+            slot_key=SLOT_REM,
+            generation=2,
+            lease_epoch=2,
+            operation_id=op2,
+            pr_head_sha=HEAD_A,
+        )
+        out2 = engine.recover_and_publish(
+            _make_recovery_request(
+                operation_id=op2,
+                event=GitHubEventKind.WORKFLOW_DISPATCH,
+                review_remaining=True,
+                context_loader=lambda: _make_ctx(1),
+                generation=2,
+                owner_marker=owner2,
+            )
+        )
+        self.assertIsInstance(out2, RecoveryPaused)
+        assert isinstance(out2, RecoveryPaused)
+        self.assertEqual(out2.reason, "review_provider_call_budget_exhausted")
+        self.assertEqual(out2.model_calls_started, 1)
+        self.assertEqual(len(calls_made), 2)
+        self.assertIn("src/b.py", calls_made[1])
+        self.assertEqual(pr.reviews, [])
+
+        # Run 3 (@sensei review remaining, review_remaining=True, budget=1): adopts batch-000 & batch-001, executes batch-002, publishes!
+        op3 = f"v6:{REPO_ID}:{PR_NUMBER}:remaining:3"
+        owner3 = _make_owner_record(
+            slot_key=SLOT_REM,
+            generation=3,
+            lease_epoch=3,
+            operation_id=op3,
+            pr_head_sha=HEAD_A,
+        )
+        out3 = engine.recover_and_publish(
+            _make_recovery_request(
+                operation_id=op3,
+                event=GitHubEventKind.ISSUE_COMMENT,
+                review_remaining=True,
+                context_loader=lambda: _make_ctx(1),
+                generation=3,
+                owner_marker=owner3,
+            )
+        )
+        self.assertIsInstance(out3, RecoveryCompleted)
+        assert isinstance(out3, RecoveryCompleted)
+        self.assertEqual(out3.model_calls_started, 1)
+        self.assertEqual(len(calls_made), 3)
+        self.assertIn("src/c.py", calls_made[2])
+        self.assertEqual(len(pr.reviews), 1)
+        self.assertEqual(
+            {c["path"] for p in out3.published_payloads for c in p.get("comments", ())},
+            {"src/a.py", "src/b.py", "src/c.py"},
+        )
+
+        # Run 4 (post-completion review_remaining=True): already_complete -> fails closed with 0 calls!
+        op4 = f"v6:{REPO_ID}:{PR_NUMBER}:remaining:4"
+        owner4 = _make_owner_record(
+            slot_key=SLOT_REM,
+            generation=4,
+            lease_epoch=4,
+            operation_id=op4,
+            pr_head_sha=HEAD_A,
+        )
+        out4 = engine.recover_and_publish(
+            _make_recovery_request(
+                operation_id=op4,
+                event=GitHubEventKind.ISSUE_COMMENT,
+                review_remaining=True,
+                context_loader=lambda: _make_ctx(1),
+                generation=4,
+                owner_marker=owner4,
+            )
+        )
+        self.assertIsInstance(out4, RecoveryHold)
+        assert isinstance(out4, RecoveryHold)
+        self.assertEqual(out4.blocker, "v6_remaining_requires_retained_coverage")
+        self.assertEqual(out4.model_calls_started, 0)
+        self.assertEqual(len(calls_made), 3)
+
+    def test_policy_config_head_mismatch_refuses_adoption_fail_closed(self) -> None:
+        (
+            policy_digest,
+            config_digest,
+            inv_sha,
+            batches,
+            hunk_ids,
+            inventory,
+            combined_diff,
+        ) = _build_three_batch_fixture()
+        op1 = f"v6:{REPO_ID}:{PR_NUMBER}:pull_request:11"
+        plan1, plan1_sha, in_dig = _make_batch_plan(
+            operation_id=op1,
+            head_sha=HEAD_A,
+            inv_sha=inv_sha,
+            policy_digest=policy_digest,
+            config_digest=config_digest,
+            batches=batches,
+            max_provider_calls=1,
+        )
+        out0 = BatchOutputRecord(
+            record_id=f"batch-output:{op1}:{HEAD_A[:12]}:{in_dig}:batch-000:1",
+            operation_id=op1,
+            batch_id="batch-000",
+            plan_sha256=plan1_sha,
+            hunk_ids_reviewed=batches[0].primary_hunk_ids,
+            findings=(),
+            summary="Batch 0",
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="complete",
+            attempt=1,
+            provider_calls=1,
+        )
+        owner1 = _make_owner_record(
+            slot_key=SLOT_REM,
+            generation=1,
+            lease_epoch=1,
+            operation_id=op1,
+            pr_head_sha=HEAD_A,
+        )
+
+        mismatch_cases = [
+            ("head_sha", HEAD_B, policy_digest, config_digest, inv_sha),
+            ("policy_digest", HEAD_A, "f" * 64, config_digest, inv_sha),
+            ("configuration_digest", HEAD_A, policy_digest, "e" * 64, inv_sha),
+            ("inventory_sha256", HEAD_A, policy_digest, config_digest, "d" * 64),
+        ]
+        for label, req_head, req_policy, req_cfg, req_inv in mismatch_cases:
+            with self.subTest(mismatch=label):
+                pr = _SimulatedPRSurface(head_sha=req_head)
+                pr.add_comment(format_v6_record_marker(owner1), is_app=True)
+                pr.add_comment(format_v6_record_marker(plan1), is_app=True)
+                pr.add_comment(format_v6_record_marker(out0), is_app=True)
+
+                calls_made: list[str] = []
+
+                class _Svc:
+                    def review(self, req: Any) -> ReviewResult:
+                        calls_made.append(req.diff)
+                        return ReviewResult(
+                            summary="unexpected",
+                            comments=(),
+                            provider="openai-compatible",
+                            model="gpt-4o-mini",
+                            review_status="complete",
+                        )
+
+                ctx = V6FreshAnalysisContext(
+                    owner=OWNER,
+                    repo=REPO,
+                    pull_request=PR_NUMBER,
+                    pr_title="Mismatch PR",
+                    base_sha=BASE_SHA,
+                    merge_base_sha=BASE_SHA,
+                    head_sha=req_head,
+                    inventory_sha256=req_inv,
+                    inventory=inventory,
+                    non_text_changes=(),
+                    policy_digest=req_policy,
+                    configuration_digest=req_cfg,
+                    max_provider_calls=2,
+                    planned_batches=batches,
+                    all_expected_hunk_ids=hunk_ids,
+                    sub_hunks_by_parent={},
+                    combined_diff_sha256=canonical_sha256(combined_diff),
+                    provider_name="openai-compatible",
+                    model_name="gpt-4o-mini",
+                    service=_Svc(),
+                )
+                op2 = f"v6:{REPO_ID}:{PR_NUMBER}:dispatch:12"
+                owner2 = _make_owner_record(
+                    slot_key=SLOT_REM,
+                    generation=2,
+                    lease_epoch=2,
+                    operation_id=op2,
+                    pr_head_sha=req_head,
+                )
+                engine = V6RecoveryEngine(
+                    DualCredentialGitHubClient(
+                        workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                        broker_app_transport=_ScriptedTransport(pr.handle_app),
+                    ),
+                    now_fn=lambda: 1_700_000_000.0,
+                    sleeper=lambda _s: None,
+                    broker_fence_verifier=_fence_verifier,
+                    mutation_bound=MutationSanityBound(max_writes=32),
+                )
+                outcome = engine.recover_and_publish(
+                    _make_recovery_request(
+                        operation_id=op2,
+                        event=GitHubEventKind.WORKFLOW_DISPATCH,
+                        head_sha=req_head,
+                        review_remaining=True,
+                        context_loader=lambda: ctx,
+                        generation=2,
+                        owner_marker=owner2,
+                    )
+                )
+                self.assertIsInstance(outcome, RecoveryHold)
+                assert isinstance(outcome, RecoveryHold)
+                self.assertEqual(
+                    outcome.blocker, "v6_remaining_requires_retained_coverage"
+                )
+                self.assertEqual(outcome.model_calls_started, 0)
+                self.assertEqual(calls_made, [])
+
+    def test_spoofed_human_batch_output_record_is_ignored(self) -> None:
+        (
+            policy_digest,
+            config_digest,
+            inv_sha,
+            batches,
+            hunk_ids,
+            inventory,
+            combined_diff,
+        ) = _build_three_batch_fixture()
+        op1 = f"v6:{REPO_ID}:{PR_NUMBER}:pull_request:21"
+        plan1, plan1_sha, in_dig = _make_batch_plan(
+            operation_id=op1,
+            head_sha=HEAD_A,
+            inv_sha=inv_sha,
+            policy_digest=policy_digest,
+            config_digest=config_digest,
+            batches=batches,
+            max_provider_calls=1,
+        )
+        real_out0 = BatchOutputRecord(
+            record_id=f"batch-output:{op1}:{HEAD_A[:12]}:{in_dig}:batch-000:1",
+            operation_id=op1,
+            batch_id="batch-000",
+            plan_sha256=plan1_sha,
+            hunk_ids_reviewed=batches[0].primary_hunk_ids,
+            findings=(),
+            summary="Real batch 0",
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="complete",
+            attempt=1,
+            provider_calls=1,
+        )
+        spoofed_out1 = BatchOutputRecord(
+            record_id=f"batch-output:{op1}:{HEAD_A[:12]}:{in_dig}:batch-001:1",
+            operation_id=op1,
+            batch_id="batch-001",
+            plan_sha256=plan1_sha,
+            hunk_ids_reviewed=batches[1].primary_hunk_ids,
+            findings=(),
+            summary="Spoofed batch 1",
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="complete",
+            attempt=1,
+            provider_calls=1,
+        )
+
+        # 1. Direct inspection over comments ignores human-authored plan & output markers.
+        spoof_comment = PaginatedRecord.from_payload(
+            9001,
+            {
+                "id": 9001,
+                "user": {"login": "attacker", "id": 99999, "type": "User"},
+                "body": (
+                    f"{format_v6_record_marker(plan1)}\n"
+                    f"{format_v6_record_marker(spoofed_out1)}"
+                ),
+            },
+        )
+        direct_summary = inspect_retained_batch_coverage(
+            pr_head_sha=HEAD_A,
+            policy_digest=policy_digest,
+            configuration_digest=config_digest,
+            inventory_sha256=inv_sha,
+            comment_records=(spoof_comment,),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertFalse(direct_summary.has_retained_coverage)
+        self.assertEqual(direct_summary.completed_batch_ids, ())
+
+        # 2. Engine with real App plan + real batch-000 + spoofed human batch-001 still executes batch-001 & batch-002!
+        pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        owner1 = _make_owner_record(
+            slot_key=SLOT_REM,
+            generation=1,
+            lease_epoch=1,
+            operation_id=op1,
+            pr_head_sha=HEAD_A,
+        )
+        pr.add_comment(format_v6_record_marker(owner1), is_app=True)
+        pr.add_comment(format_v6_record_marker(plan1), is_app=True)
+        pr.add_comment(format_v6_record_marker(real_out0), is_app=True)
+        pr.add_comment(format_v6_record_marker(spoofed_out1), is_app=False)
+
+        calls_made: list[str] = []
+
+        class _Svc:
+            def review(self, req: Any) -> ReviewResult:
+                calls_made.append(req.diff)
+                return ReviewResult(
+                    summary=f"Real executed {len(calls_made)}",
+                    comments=(),
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    review_status="complete",
+                )
+
+        ctx = V6FreshAnalysisContext(
+            owner=OWNER,
+            repo=REPO,
+            pull_request=PR_NUMBER,
+            pr_title="Spoof ignore PR",
+            base_sha=BASE_SHA,
+            merge_base_sha=BASE_SHA,
+            head_sha=HEAD_A,
+            inventory_sha256=inv_sha,
+            inventory=inventory,
+            non_text_changes=(),
+            policy_digest=policy_digest,
+            configuration_digest=config_digest,
+            max_provider_calls=2,
+            planned_batches=batches,
+            all_expected_hunk_ids=hunk_ids,
+            sub_hunks_by_parent={},
+            combined_diff_sha256=canonical_sha256(combined_diff),
+            provider_name="openai-compatible",
+            model_name="gpt-4o-mini",
+            service=_Svc(),
+        )
+        op2 = f"v6:{REPO_ID}:{PR_NUMBER}:remaining:22"
+        owner2 = _make_owner_record(
+            slot_key=SLOT_REM,
+            generation=2,
+            lease_epoch=2,
+            operation_id=op2,
+            pr_head_sha=HEAD_A,
+        )
+        engine = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                broker_app_transport=_ScriptedTransport(pr.handle_app),
+            ),
+            now_fn=lambda: 1_700_000_000.0,
+            sleeper=lambda _s: None,
+            broker_fence_verifier=_fence_verifier,
+            mutation_bound=MutationSanityBound(max_writes=32),
+        )
+        outcome = engine.recover_and_publish(
+            _make_recovery_request(
+                operation_id=op2,
+                event=GitHubEventKind.ISSUE_COMMENT,
+                review_remaining=True,
+                context_loader=lambda: ctx,
+                generation=2,
+                owner_marker=owner2,
+            )
+        )
+        self.assertIsInstance(outcome, RecoveryCompleted)
+        assert isinstance(outcome, RecoveryCompleted)
+        self.assertEqual(outcome.model_calls_started, 2)
+        self.assertEqual(len(calls_made), 2)
+        self.assertIn("src/b.py", calls_made[0])
+        self.assertIn("src/c.py", calls_made[1])
+        self.assertNotIn("Spoofed batch 1", pr.reviews[0]["body"])
+
+    def test_rate_limit_pause_during_review_remaining_preserves_progress_and_completes_on_rerun(
+        self,
+    ) -> None:
+        (
+            policy_digest,
+            config_digest,
+            inv_sha,
+            batches,
+            hunk_ids,
+            inventory,
+            combined_diff,
+        ) = _build_three_batch_fixture()
+        pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        op1 = f"v6:{REPO_ID}:{PR_NUMBER}:pull_request:31"
+        owner1 = _make_owner_record(
+            slot_key=SLOT_REM,
+            generation=1,
+            lease_epoch=1,
+            operation_id=op1,
+            pr_head_sha=HEAD_A,
+        )
+        plan1, plan1_sha, in_dig = _make_batch_plan(
+            operation_id=op1,
+            head_sha=HEAD_A,
+            inv_sha=inv_sha,
+            policy_digest=policy_digest,
+            config_digest=config_digest,
+            batches=batches,
+            max_provider_calls=1,
+        )
+        pr.add_comment(format_v6_record_marker(owner1), is_app=True)
+        pr.add_comment(format_v6_record_marker(plan1), is_app=True)
+        pr.add_comment(
+            format_v6_record_marker(
+                BatchOutputRecord(
+                    record_id=f"batch-output:{op1}:{HEAD_A[:12]}:{in_dig}:batch-000:1",
+                    operation_id=op1,
+                    batch_id="batch-000",
+                    plan_sha256=plan1_sha,
+                    hunk_ids_reviewed=batches[0].primary_hunk_ids,
+                    findings=(),
+                    summary="Prior batch 0",
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    review_status="complete",
+                    attempt=1,
+                    provider_calls=1,
+                )
+            ),
+            is_app=True,
+        )
+
+        calls_made: list[str] = []
+
+        class _Svc:
+            def review(self, req: Any) -> ReviewResult:
+                calls_made.append(req.diff)
+                if "src/b.py" in req.diff:
+                    return ReviewResult(
+                        summary="Paused run batch 1",
+                        comments=(),
+                        provider="openai-compatible",
+                        model="gpt-4o-mini",
+                        review_status="complete",
+                    )
+                return ReviewResult(
+                    summary="Final run batch 2",
+                    comments=(),
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    review_status="complete",
+                )
+
+        ctx = V6FreshAnalysisContext(
+            owner=OWNER,
+            repo=REPO,
+            pull_request=PR_NUMBER,
+            pr_title="Rate limit pause PR",
+            base_sha=BASE_SHA,
+            merge_base_sha=BASE_SHA,
+            head_sha=HEAD_A,
+            inventory_sha256=inv_sha,
+            inventory=inventory,
+            non_text_changes=(),
+            policy_digest=policy_digest,
+            configuration_digest=config_digest,
+            max_provider_calls=2,
+            planned_batches=batches,
+            all_expected_hunk_ids=hunk_ids,
+            sub_hunks_by_parent={},
+            combined_diff_sha256=canonical_sha256(combined_diff),
+            provider_name="openai-compatible",
+            model_name="gpt-4o-mini",
+            service=_Svc(),
+        )
+
+        def _throttle_on_b2_dispatch(call: dict[str, Any]) -> tuple[int, Any, Any]:
+            if call["method"] == "POST" and "/issues/" in call["path"]:
+                body_text = str((call.get("body") or {}).get("body") or "")
+                if "batch-002" in body_text and "batch-dispatch" in body_text:
+                    return (
+                        429,
+                        {"Retry-After": "3600"},
+                        {"message": "rate limit on batch-002 dispatch"},
+                    )
+            return pr.handle_app(call)
+
+        op2 = f"v6:{REPO_ID}:{PR_NUMBER}:dispatch:32"
+        owner2 = _make_owner_record(
+            slot_key=SLOT_REM,
+            generation=2,
+            lease_epoch=2,
+            operation_id=op2,
+            pr_head_sha=HEAD_A,
+        )
+        eng_paused = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                broker_app_transport=_ScriptedTransport(_throttle_on_b2_dispatch),
+            ),
+            now_fn=lambda: 1_700_000_000.0,
+            sleeper=lambda _s: None,
+            broker_fence_verifier=_fence_verifier,
+            mutation_bound=MutationSanityBound(max_writes=32),
+        )
+        res_paused = eng_paused.recover_and_publish(
+            _make_recovery_request(
+                operation_id=op2,
+                event=GitHubEventKind.WORKFLOW_DISPATCH,
+                review_remaining=True,
+                context_loader=lambda: ctx,
+                generation=2,
+                owner_marker=owner2,
+            )
+        )
+        self.assertIsInstance(res_paused, RecoveryPaused)
+        assert isinstance(res_paused, RecoveryPaused)
+        self.assertEqual(res_paused.model_calls_started, 1)
+        self.assertEqual(len(calls_made), 1)
+        self.assertIn("src/b.py", calls_made[0])
+
+        # Subsequent review_remaining adopts batch-000 (op1) AND batch-001 (op2), executes ONLY batch-002!
+        op3 = f"v6:{REPO_ID}:{PR_NUMBER}:remaining:33"
+        owner3 = _make_owner_record(
+            slot_key=SLOT_REM,
+            generation=3,
+            lease_epoch=3,
+            operation_id=op3,
+            pr_head_sha=HEAD_A,
+        )
+        eng_resume = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                broker_app_transport=_ScriptedTransport(pr.handle_app),
+            ),
+            now_fn=lambda: 1_700_004_000.0,
+            sleeper=lambda _s: None,
+            broker_fence_verifier=_fence_verifier,
+            mutation_bound=MutationSanityBound(max_writes=32),
+        )
+        res_done = eng_resume.recover_and_publish(
+            _make_recovery_request(
+                operation_id=op3,
+                event=GitHubEventKind.ISSUE_COMMENT,
+                review_remaining=True,
+                context_loader=lambda: ctx,
+                generation=3,
+                owner_marker=owner3,
+            )
+        )
+        self.assertIsInstance(res_done, RecoveryCompleted)
+        assert isinstance(res_done, RecoveryCompleted)
+        self.assertEqual(res_done.model_calls_started, 1)
+        self.assertEqual(len(calls_made), 2)
+        self.assertIn("src/c.py", calls_made[1])
+        self.assertIn("Prior batch 0", pr.reviews[0]["body"])
+        self.assertIn("Paused run batch 1", pr.reviews[0]["body"])
+        self.assertIn("Final run batch 2", pr.reviews[0]["body"])
+
+    def test_adopted_partitioned_batch_output_and_split_plan_reconstructs_from_source_op(
+        self,
+    ) -> None:
+        (
+            policy_digest,
+            config_digest,
+            inv_sha,
+            batches,
+            hunk_ids,
+            inventory,
+            combined_diff,
+        ) = _build_three_batch_fixture()
+        pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        op1 = f"v6:{REPO_ID}:{PR_NUMBER}:pull_request:41"
+        owner1 = _make_owner_record(
+            slot_key=SLOT_REM,
+            generation=1,
+            lease_epoch=1,
+            operation_id=op1,
+            pr_head_sha=HEAD_A,
+        )
+        plan1, plan1_sha, in_dig = _make_batch_plan(
+            operation_id=op1,
+            head_sha=HEAD_A,
+            inv_sha=inv_sha,
+            policy_digest=policy_digest,
+            config_digest=config_digest,
+            batches=batches,
+            max_provider_calls=1,
+        )
+        _, split_parts, split_manifest = _split_batch_plan_into_parts(
+            plan1, input_digest=in_dig
+        )
+        pr.add_comment(format_v6_record_marker(owner1), is_app=True)
+        for part_rec in split_parts:
+            pr.add_comment(format_v6_record_marker(part_rec), is_app=True)
+        pr.add_comment(format_v6_record_marker(split_manifest), is_app=True)
+
+        req_for_binding = replace(
+            _make_recovery_request(
+                operation_id=op1,
+                event=GitHubEventKind.PULL_REQUEST,
+                generation=1,
+                owner_marker=owner1,
+            ),
+            base_sha=BASE_SHA,
+            merge_base_sha=BASE_SHA,
+            inventory_sha256=inv_sha,
+            policy_digest=policy_digest,
+            configuration_digest=config_digest,
+        )
+        b_binding = _evidence_binding_for_request(req_for_binding, pr_head_sha=HEAD_A)
+        b0_findings = [
+            {
+                "path": "src/a.py",
+                "line": 1,
+                "side": "RIGHT",
+                "body": "Partitioned batch 0 finding",
+                "severity": "medium",
+            }
+        ]
+        b0_env = {
+            "summary": "Partitioned batch 0 summary",
+            "findings": _to_json_compatible(b0_findings),
+        }
+        b0_sha = canonical_sha256(b0_env)
+        raw_bparts = partition_evidence(
+            b0_env, binding=b_binding, item_count=len(b0_findings)
+        )
+        b_storage_ids = tuple(
+            _partition_storage_id(
+                idx_p,
+                f"batch-part:{op1}:{HEAD_A[:12]}:{in_dig}:batch-000:{idx_p:03d}",
+            )
+            for idx_p in range(len(raw_bparts))
+        )
+        b_manifest = evidence_manifest(
+            b0_env,
+            binding=b_binding,
+            item_count=len(b0_findings),
+            parts=raw_bparts,
+            storage_ids=b_storage_ids,
+        )
+        for idx_p, part_d in enumerate(raw_bparts):
+            payload_copy = dict(part_d)
+            if idx_p == 0:
+                payload_copy["_batch_manifest"] = b_manifest
+            pr.add_comment(
+                format_v6_record_marker(
+                    ResultPartRecord(
+                        record_id=f"batch-part:{op1}:{HEAD_A[:12]}:{in_dig}:batch-000:{idx_p:03d}",
+                        operation_id=op1,
+                        pr_head_sha=HEAD_A,
+                        payload_sha256=b0_sha,
+                        part_index=idx_p,
+                        part_count=len(raw_bparts),
+                        part_sha256=canonical_sha256(payload_copy),
+                        part_payload=payload_copy,
+                    )
+                ),
+                is_app=True,
+            )
+        pr.add_comment(
+            format_v6_record_marker(
+                BatchOutputRecord(
+                    record_id=f"batch-output:{op1}:{HEAD_A[:12]}:{in_dig}:batch-000:1",
+                    operation_id=op1,
+                    batch_id="batch-000",
+                    plan_sha256=plan1_sha,
+                    hunk_ids_reviewed=batches[0].primary_hunk_ids,
+                    findings=(),
+                    summary=f"__partitioned__:{b0_sha}:{len(raw_bparts)}",
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    review_status="complete",
+                    attempt=1,
+                    provider_calls=1,
+                )
+            ),
+            is_app=True,
+        )
+
+        calls_made: list[str] = []
+
+        class _Svc:
+            def review(self, req: Any) -> ReviewResult:
+                calls_made.append(req.diff)
+                return ReviewResult(
+                    summary=f"Executed {len(calls_made)}",
+                    comments=(),
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    review_status="complete",
+                )
+
+        ctx = V6FreshAnalysisContext(
+            owner=OWNER,
+            repo=REPO,
+            pull_request=PR_NUMBER,
+            pr_title="Partitioned adoption PR",
+            base_sha=BASE_SHA,
+            merge_base_sha=BASE_SHA,
+            head_sha=HEAD_A,
+            inventory_sha256=inv_sha,
+            inventory=inventory,
+            non_text_changes=(),
+            policy_digest=policy_digest,
+            configuration_digest=config_digest,
+            max_provider_calls=2,
+            planned_batches=batches,
+            all_expected_hunk_ids=hunk_ids,
+            sub_hunks_by_parent={},
+            combined_diff_sha256=canonical_sha256(combined_diff),
+            provider_name="openai-compatible",
+            model_name="gpt-4o-mini",
+            service=_Svc(),
+        )
+        op2 = f"v6:{REPO_ID}:{PR_NUMBER}:dispatch:42"
+        owner2 = _make_owner_record(
+            slot_key=SLOT_REM,
+            generation=2,
+            lease_epoch=2,
+            operation_id=op2,
+            pr_head_sha=HEAD_A,
+        )
+        engine = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                broker_app_transport=_ScriptedTransport(pr.handle_app),
+            ),
+            now_fn=lambda: 1_700_000_000.0,
+            sleeper=lambda _s: None,
+            broker_fence_verifier=_fence_verifier,
+            mutation_bound=MutationSanityBound(max_writes=32),
+        )
+        outcome = engine.recover_and_publish(
+            _make_recovery_request(
+                operation_id=op2,
+                event=GitHubEventKind.WORKFLOW_DISPATCH,
+                review_remaining=True,
+                context_loader=lambda: ctx,
+                generation=2,
+                owner_marker=owner2,
+            )
+        )
+        self.assertIsInstance(outcome, RecoveryCompleted)
+        assert isinstance(outcome, RecoveryCompleted)
+        self.assertEqual(outcome.model_calls_started, 2)
+        self.assertEqual(len(calls_made), 2)
+        self.assertIn("Partitioned batch 0 summary", pr.reviews[0]["body"])
+        self.assertEqual(
+            {
+                c["path"]
+                for p in outcome.published_payloads
+                for c in p.get("comments", ())
+            },
+            {"src/a.py"},
+        )
+
+    def test_review_remaining_without_context_loader_fails_closed(self) -> None:
+        pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        engine = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                broker_app_transport=_ScriptedTransport(pr.handle_app),
+            ),
+            now_fn=lambda: 1_700_000_000.0,
+            sleeper=lambda _s: None,
+            broker_fence_verifier=_fence_verifier,
+            mutation_bound=MutationSanityBound(max_writes=32),
+        )
+        op1 = f"v6:{REPO_ID}:{PR_NUMBER}:dispatch:51"
+        owner1 = _make_owner_record(
+            slot_key=SLOT_REM,
+            generation=1,
+            lease_epoch=1,
+            operation_id=op1,
+            pr_head_sha=HEAD_A,
+        )
+        outcome = engine.recover_and_publish(
+            _make_recovery_request(
+                operation_id=op1,
+                event=GitHubEventKind.WORKFLOW_DISPATCH,
+                review_remaining=True,
+                context_loader=None,
+                generation=1,
+                owner_marker=owner1,
+            )
+        )
+        self.assertIsInstance(outcome, RecoveryHold)
+        assert isinstance(outcome, RecoveryHold)
+        self.assertEqual(outcome.blocker, "v6_remaining_requires_retained_coverage")
+        self.assertEqual(outcome.model_calls_started, 0)
+
+    def test_inspect_retained_coverage_requires_app_trust_anchor_for_comments(
+        self,
+    ) -> None:
+        (
+            policy_digest,
+            config_digest,
+            inv_sha,
+            _batches,
+            _hunk_ids,
+            _inventory,
+            _combined_diff,
+        ) = _build_three_batch_fixture()
+        with self.assertRaises(ReviewInputError) as exc_ctx:
+            inspect_retained_batch_coverage(
+                pr_head_sha=HEAD_A,
+                policy_digest=policy_digest,
+                configuration_digest=config_digest,
+                inventory_sha256=inv_sha,
+                comment_records=(),
+            )
+        self.assertEqual(
+            exc_ctx.exception.diagnostic, "v6_remaining_unverified_identity"
+        )
+
+    def test_corrupt_historical_app_marker_does_not_wedge_retained_coverage(
+        self,
+    ) -> None:
+        (
+            policy_digest,
+            config_digest,
+            inv_sha,
+            batches,
+            _hunk_ids,
+            _inventory,
+            _combined_diff,
+        ) = _build_three_batch_fixture()
+        op1 = f"v6:{REPO_ID}:{PR_NUMBER}:pull_request:61"
+        plan1, plan1_sha, in_dig = _make_batch_plan(
+            operation_id=op1,
+            head_sha=HEAD_A,
+            inv_sha=inv_sha,
+            policy_digest=policy_digest,
+            config_digest=config_digest,
+            batches=batches,
+            max_provider_calls=1,
+        )
+        out0 = BatchOutputRecord(
+            record_id=f"batch-output:{op1}:{HEAD_A[:12]}:{in_dig}:batch-000:1",
+            operation_id=op1,
+            batch_id="batch-000",
+            plan_sha256=plan1_sha,
+            hunk_ids_reviewed=batches[0].primary_hunk_ids,
+            findings=(),
+            summary="Valid batch 0",
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="complete",
+            attempt=1,
+            provider_calls=1,
+        )
+        corrupt_app_comment = PaginatedRecord.from_payload(
+            8101,
+            {
+                "id": 8101,
+                "performed_via_github_app": {"id": APP_ID},
+                "user": {"login": BOT_LOGIN, "id": BOT_USER_ID, "type": "Bot"},
+                "body": (
+                    '<!-- reviewsensei:v6:record sha256=bad payload={"broken":true -->\n'
+                    f"{format_v6_record_marker(plan1)}"
+                ),
+            },
+        )
+        valid_output_comment = PaginatedRecord.from_payload(
+            8102,
+            {
+                "id": 8102,
+                "performed_via_github_app": {"id": APP_ID},
+                "user": {"login": BOT_LOGIN, "id": BOT_USER_ID, "type": "Bot"},
+                "body": format_v6_record_marker(out0),
+            },
+        )
+        summary = inspect_retained_batch_coverage(
+            pr_head_sha=HEAD_A,
+            policy_digest=policy_digest,
+            configuration_digest=config_digest,
+            inventory_sha256=inv_sha,
+            comment_records=(corrupt_app_comment, valid_output_comment),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertTrue(summary.has_retained_coverage)
+        self.assertEqual(summary.source_operation_id, op1)
+        self.assertEqual(summary.completed_batch_ids, ("batch-000",))
+        self.assertEqual(summary.remaining_batch_ids, ("batch-001", "batch-002"))
+        self.assertFalse(summary.already_complete)
