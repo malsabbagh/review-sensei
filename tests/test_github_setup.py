@@ -736,7 +736,7 @@ class SetupPullRequestServiceTests(unittest.TestCase):
             r for r in transport.requests if r[0] == "create_pull_request"
         )
         body = pull_request[6]
-        self.assertIn("lists every packaged default", body)
+        self.assertIn("lists the initial review settings", body)
         self.assertNotIn("carried these settings", body)
 
     def test_current_setup_does_not_create_another_pr(self):
@@ -774,6 +774,18 @@ class SetupPullRequestServiceTests(unittest.TestCase):
         )
         written = {file.path: file.content for file in branch_request[6]}
         self.assertEqual(written[CONFIG_PATH], _current_config_file())
+
+    def test_previous_full_root_config_stays_current(self):
+        plan = SetupPlanBuilder().build("owner/repo")
+        files = {file.path: file.content for file in plan.files}
+        files[CONFIG_PATH] = self.historical_fixture(
+            "previous-generated-v5-full-config.yml"
+        )
+        transport = FileTransport(files=files)
+        results = SetupPullRequestService(transport).ensure_setup_pull_requests(
+            delivery(), installation_token="ghs_opaque"
+        )
+        self.assertEqual(results[0].status, "skipped_current")
 
     def test_stale_v3_setup_with_unexpected_public_workflow_sha_is_migrated(self):
         plan = SetupPlanBuilder(

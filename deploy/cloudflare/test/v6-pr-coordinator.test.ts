@@ -584,6 +584,35 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     assertZeroPlaintextSecrets(store, auditEvents, [], [wrongHead, nonPilot, badWf, forkPr]);
   });
 
+  it("attests only the current in-progress run that holds the active slot", async () => {
+    const { env, engine, provider, store, slotKey42 } = createHarness();
+    const status = { oidc_token: "oidc-run-1", pull_request: 42, slot_key: slotKey42 };
+    const verify = { ...status, verify_active_run: true };
+    const acquire = await engine.handleAcquire(env, {
+      oidc_token: status.oidc_token, pull_request: 42, head_sha: HEAD_SHA_1, capabilities: ["review_publish"],
+    });
+    expect(acquire.status).toBe(200);
+    const slot = await store.getSlot(slotKey42);
+    const lookup = vi.spyOn(provider, "workflowRunAttempt");
+    expect((await engine.handleStatus(env, status)).body).not.toHaveProperty("active_run_status");
+    expect(lookup).not.toHaveBeenCalled();
+    expect((await engine.handleStatus(env, verify)).body).toMatchObject({
+      state: "ACTIVE", owner_run_id: "10001", owner_run_attempt: 1, active_run_status: "in_progress",
+    });
+    expect(lookup).toHaveBeenCalledWith(PILOT_REPO, "10001", "1", "ghs_internal_readonly_never_disclosed", "current");
+    expect(provider.readOnlyTokenScopes.at(-1)).toBe("actions");
+    expect(provider.mintedPermissionsHistory).toEqual([{ contents: "read", pull_requests: "write" }]);
+    expect((await engine.handleStatus(env, { ...verify, oidc_token: "oidc-run-2" })).status).toBe(403);
+    const active = { run_id: "10001", run_attempt: 1, status: "in_progress", conclusion: null, head_sha: HEAD_SHA_1 };
+    for (const invalid of [null, { ...active, run_attempt: 2 }, { ...active, status: "completed", conclusion: "success" }]) {
+      provider.runAttempts.set("10001:1", invalid);
+      const denied = await engine.handleStatus(env, verify);
+      expect(denied.status).toBe(403);
+      expect(denied.body).not.toHaveProperty("active_run_status");
+    }
+    expect(await store.getSlot(slotKey42)).toEqual(slot);
+  });
+
   it("reuses active escrowed token for same owner (1 mint) and blocks contenders + separates PRs", async () => {
     const { env, engine, provider, store, auditEvents, slotKey42 } = createHarness();
 

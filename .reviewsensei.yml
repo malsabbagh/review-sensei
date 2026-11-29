@@ -18,7 +18,7 @@ github:
   writes: true
   # auto-approve (request changes or approve), blocking, or advisory
   reviews: auto-approve
-  # Reply to authorized @sensei mentions
+  # Reply to authorized @reviewsensei (or @sensei) mentions
   mentions: true
   # disabled, proposals, or pull-requests
   learning: disabled
