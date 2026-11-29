@@ -21,7 +21,7 @@ import difflib
 import re
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
 
@@ -292,8 +292,12 @@ class PriorFindingHistory:
     prior_head_sha: str | None = None
     prior_findings: tuple[PriorFinding, ...] = ()
     incremental_changed_paths: tuple[str, ...] = ()
-    incremental_changed_lines: Mapping[str, frozenset[int]] = MappingProxyType({})
-    incremental_deleted_lines: Mapping[str, frozenset[int]] = MappingProxyType({})
+    incremental_changed_lines: Mapping[str, frozenset[int]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    incremental_deleted_lines: Mapping[str, frozenset[int]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
     incremental_removed_paths: tuple[str, ...] = ()
     source: str = "none"
 
