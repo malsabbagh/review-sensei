@@ -447,16 +447,22 @@ class SimulatedGitHubPR:
             method == "POST"
             and parsed.path == f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews"
         ):
+            states = {
+                "COMMENT": "COMMENTED",
+                "APPROVE": "APPROVED",
+                "REQUEST_CHANGES": "CHANGES_REQUESTED",
+            }
+            event = body.get("event")
+            if "event" in body and event not in states:
+                return 422, self._app_headers(), {"message": "Invalid review event"}
             review_id = self._next_review_id
             self._next_review_id += 1
             review: dict[str, Any] = {
                 "id": review_id,
                 "body": str(body["body"]),
                 "commit_id": body.get("commit_id"),
-                "event": body.get("event"),
-                "state": {"COMMENT": "COMMENTED", "APPROVE": "APPROVED"}.get(
-                    body.get("event"), "PENDING"
-                ),
+                "event": event,
+                "state": states[event] if "event" in body else "PENDING",
                 **_app_meta(),
             }
             self.reviews.append(review)
@@ -1092,6 +1098,14 @@ class V6ReleaseGateTests(unittest.TestCase):
     def test_lost_native_review_with_app_attributed_intent(self) -> None:
         # GitHub accepted one attributed COMMENT; vary only the API surfaces used
         # to reconcile its lost response. The intent is a separate issue comment.
+        unresolved = _make_unresolved_record()
+        operation = unresolved.operation_id
+        digest = unresolved.payload_sha256
+        marker = f"<!-- reviewsensei:v6:effect op={operation} sha256={digest} -->"
+        different_digest = canonical_sha256({"fixture": "different review payload"})
+        self.assertNotEqual(digest, different_digest)
+        other_digest_marker = marker.replace(digest, different_digest)
+        other_operation_marker = marker.replace(f"op={operation} ", f"op={operation}0 ")
         # Scenario, expected outcome, intent App, listed App, targeted App.
         cases = [
             ("attributed list and readback", "receipt", APP_ID, APP_ID, APP_ID),
@@ -1138,6 +1152,7 @@ class V6ReleaseGateTests(unittest.TestCase):
             "conflicting attributed bot alongside submitted review",
             "conflicting App alongside submitted review",
             "different marker",
+            "incomplete marker",
             "missing commit",
         ):
             for listed_app in (APP_ID, None):
@@ -1157,11 +1172,9 @@ class V6ReleaseGateTests(unittest.TestCase):
                 case=case, intent=intent_app, listed=listed_app, targeted=targeted_app
             ):
                 pr = SimulatedGitHubPR()
-                pr.add_comment(
-                    format_v6_record_marker(_make_unresolved_record()), is_app=True
-                )
+                pr.add_comment(format_v6_record_marker(unresolved), is_app=True)
                 path = f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews"
-                listed_app_ids = []
+                listed_pages = []
                 readback_app_ids = []
 
                 def list_reviews(call, default):
@@ -1186,8 +1199,14 @@ class V6ReleaseGateTests(unittest.TestCase):
                             "dismissed review": "DISMISSED",
                         }[case]
                     elif case == "different marker":
+                        self.assertTrue(review["body"].endswith(marker))
+                        review["body"] = (
+                            review["body"].removesuffix(marker) + other_digest_marker
+                        )
+                    elif case == "incomplete marker":
+                        self.assertTrue(review["body"].endswith(marker))
                         review["body"] = review["body"].replace(
-                            "sha256=", "sha256=" + "0" * 64
+                            marker, marker.replace(digest, digest[:-1])
                         )
                     elif case == "missing commit":
                         del review["commit_id"]
@@ -1207,28 +1226,22 @@ class V6ReleaseGateTests(unittest.TestCase):
                         if case == "conflicting App alongside submitted review":
                             other["performed_via_github_app"] = {"id": APP_ID + 1}
                         elif case == "other operation alongside submitted review":
-                            other["body"] = review["body"].replace(
-                                "op=op-1 ", "op=op-10 "
-                            )
-                            self.assertNotEqual(other["body"], review["body"])
+                            other["body"] = f"Separate draft\n{other_operation_marker}"
+                            other["state"] = "PENDING"
+                            del other["commit_id"]
                         else:
                             other["user"] = {**review["user"], "id": BOT_USER_ID + 1}
                         if case == "unrelated review alongside submitted review":
                             other["body"] = "A separate review on this pull request."
                         rows.append(other)
-                    listed_app_ids.append(
-                        (review.get("performed_via_github_app") or {}).get("id")
-                    )
+                    listed_pages.append(rows)
                     return status, headers, rows
 
                 def publish(call, default):
                     status, headers, response = default()
                     if call["method"] == "POST" and call["path"] == path:
-                        self.assertEqual(
-                            response["performed_via_github_app"],
-                            _app_meta()["performed_via_github_app"],
-                        )
-                        self.assertEqual(response["state"], "COMMENTED")
+                        # The runner receives no POST response. Listing and
+                        # targeted readback are its only evidence of the effect.
                         raise TimeoutError("response unavailable after submission")
                     if (
                         call["method"] == "POST"
@@ -1303,7 +1316,27 @@ class V6ReleaseGateTests(unittest.TestCase):
                 self.assertEqual(pr.reviews[0]["user"], _app_meta()["user"])
                 self.assertEqual(pr.reviews[0]["state"], "COMMENTED")
                 self.assertEqual(pr.reviews[0]["commit_id"], HEAD_SHA)
-                self.assertEqual(set(listed_app_ids), {listed_app})
+                self.assertTrue(listed_pages)
+                for listed in listed_pages:
+                    first = listed[0]
+                    self.assertEqual(
+                        (first.get("performed_via_github_app") or {}).get("id"),
+                        listed_app,
+                    )
+                    if case == "different bot":
+                        self.assertEqual(first["user"]["id"], BOT_USER_ID + 1)
+                    elif case == "dismissed review":
+                        self.assertEqual(first["state"], "DISMISSED")
+                    elif case == "different marker":
+                        self.assertTrue(first["body"].endswith(other_digest_marker))
+                        self.assertNotIn(marker, first["body"])
+                    elif case == "other operation alongside submitted review":
+                        submitted, draft = listed
+                        self.assertTrue(submitted["body"].endswith(marker))
+                        self.assertTrue(draft["body"].endswith(other_operation_marker))
+                        self.assertNotEqual(submitted["id"], draft["id"])
+                        self.assertEqual(draft["state"], "PENDING")
+                        self.assertNotIn("commit_id", draft)
                 direct_paths = [
                     c["path"]
                     for c in app.calls

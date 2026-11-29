@@ -2051,7 +2051,11 @@ class V6OneWriterRunnerTests(unittest.TestCase):
 
     def test_key_two_gate_adopted_missing_receipt_and_clean_release(self) -> None:
         """The Key Test: Gen 1 lands review 5001, dies before receipt; replacement adopts + attaches receipt ONCE."""
+        for attributed in (True, False):
+            with self.subTest(review_attributed=attributed):
+                self._assert_cold_review_recovery(attributed=attributed)
 
+    def _assert_cold_review_recovery(self, *, attributed: bool) -> None:
         now = 1_764_200_000.0
         pr = _SimulatedPRSurface(head_sha=HEAD_A)
         coord_store = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr)
@@ -2104,7 +2108,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             commit_id=HEAD_A,
             review_id=5001,
         )
-        submitted.pop("performed_via_github_app")
+        if not attributed:
+            submitted.pop("performed_via_github_app")
 
         # Worker revokes old token (204) -> slot moves to RECONCILING (token_cleared=True), NEVER IDLE!
         drain_res = coord_client.drain(
@@ -2193,7 +2198,10 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         self.assertEqual(len(receipts), 1)
         self.assertEqual(receipts[0].github_effect_id, 5001)
         self.assertEqual(intent_1_c["performed_via_github_app"]["id"], APP_ID)
-        self.assertNotIn("performed_via_github_app", submitted)
+        self.assertEqual(
+            (submitted.get("performed_via_github_app") or {}).get("id"),
+            APP_ID if attributed else None,
+        )
         self.assertEqual(receipts[0].payload_sha256, intent_1.payload_sha256)
 
         # Verify Gen 2 coordinator transitions: complete-reconcile (adopted_missing_receipt) -> acquire -> release -> complete-reconcile (clean_receipts)!
