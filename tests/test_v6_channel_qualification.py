@@ -280,18 +280,25 @@ class V6ChannelTests(unittest.TestCase):
         )["jobs"]
         steps = jobs["qualify"]["steps"]
         checkout = next(
-            s for s in steps if s.get("with", {}).get("path") == "v6-source"
+            s
+            for s in steps
+            if "v6-source" in s.get("run", "") and "major_tag_checkout.sh" in s["run"]
         )
         source = next(s for s in steps if "qualify_v6_source.py" in s.get("run", ""))
         pypi = next(s for s in steps if "qualify_published_cli.py" in s.get("run", ""))
         self.assertEqual(source["if"], checkout["if"])
         self.assertEqual(source["if"], "needs.gate.outputs.channel == 'v6'")
         self.assertEqual(pypi["if"], "needs.gate.outputs.channel != 'v6'")
-        self.assertEqual(checkout["with"]["ref"], source["env"]["SOURCE_SHA"])
+        self.assertLess(steps.index(checkout), steps.index(source))
+        self.assertEqual(checkout["env"]["SOURCE_SHA"], source["env"]["SOURCE_SHA"])
         self.assertEqual(
-            checkout["with"]["ref"], "${{ needs.gate.outputs.source_sha }}"
+            checkout["env"]["SOURCE_SHA"], "${{ needs.gate.outputs.source_sha }}"
         )
-        self.assertIs(checkout["with"]["persist-credentials"], False)
+        self.assertIn('"$SOURCE_SHA" "$RUNNER_TEMP/v6-source"', checkout["run"])
+        self.assertIn(
+            '--checkout "$RUNNER_TEMP/v6-source" --source-sha "$SOURCE_SHA"',
+            source["run"],
+        )
         self.assertEqual(
             jobs["qualify"]["strategy"]["matrix"],
             {"os": ["ubuntu-latest", "macos-latest"], "python": ["3.11", "3.14"]},
@@ -324,6 +331,67 @@ class V6ChannelTests(unittest.TestCase):
 
 
 class SourceWheelTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "Major-channel lanes run on Linux and macOS")
+    def test_local_checkout_selects_only_exact_commits_in_protected_main(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            checkout = root / "validator"
+            checkout.mkdir()
+
+            def git(*args, cwd=checkout):
+                return subprocess.check_output(
+                    [
+                        "git",
+                        "-c",
+                        "user.name=Fixture",
+                        "-c",
+                        "user.email=fixture@example.invalid",
+                        "-c",
+                        "commit.gpgsign=false",
+                        *args,
+                    ],
+                    cwd=cwd,
+                    text=True,
+                ).strip()
+
+            def select(*args):
+                return subprocess.run(
+                    ["bash", ROOT / "scripts/major_tag_checkout.sh", *args],
+                    cwd=checkout,
+                    capture_output=True,
+                    text=True,
+                )
+
+            git("init", "--quiet", "-b", "main")
+            git("commit", "--quiet", "--allow-empty", "-m", "reviewed validator")
+            validator = git("rev-parse", "HEAD")
+            git("commit", "--quiet", "--allow-empty", "-m", "reviewed workflow")
+            source = git("rev-parse", "HEAD")
+            git("update-ref", "refs/remotes/origin/main", source)
+            git("switch", "--quiet", "-c", "unreviewed")
+            git("commit", "--quiet", "--allow-empty", "-m", "outside reviewed main")
+            off_main = git("rev-parse", "HEAD")
+
+            for invalid in (
+                off_main,
+                "refs/heads/main",
+                source[:12],
+                git("rev-parse", "HEAD^{tree}"),
+            ):
+                with self.subTest(invalid=invalid):
+                    self.assertNotEqual(select(invalid).returncode, 0)
+                    self.assertNotEqual(
+                        select(invalid, root / "unselected").returncode, 0
+                    )
+                    self.assertFalse((root / "unselected").exists())
+                    self.assertEqual(git("rev-parse", "HEAD"), off_main)
+
+            self.assertEqual(select(validator).returncode, 0)
+            worktree = root / "source"
+            self.assertEqual(select(source, worktree).returncode, 0)
+            self.assertEqual(git("rev-parse", "HEAD"), validator)
+            self.assertEqual(git("rev-parse", "HEAD", cwd=worktree), source)
+
     def test_smoke_rejects_a_failed_process_or_another_commits_receipt(self):
         work = Path("fixture")
         source = WorkflowSource(work, SOURCE)

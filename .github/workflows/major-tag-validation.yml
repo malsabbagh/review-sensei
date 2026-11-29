@@ -24,6 +24,8 @@ on:
 
 permissions:
   contents: read
+# A dispatch on main otherwise grants cache-write access independently of GITHUB_TOKEN.
+cache-mode: none
 
 concurrency:
   group: major-channel-validation-${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.channel) || github.ref }}
@@ -88,30 +90,33 @@ jobs:
         os: [ubuntu-latest, macos-latest]
         python: ["3.11", "3.14"]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Fetch protected main history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.gate.outputs.validator_sha }}
+          ref: refs/heads/main
+          fetch-depth: 0
           persist-credentials: false
+      - name: Select the gate's frozen validator from main history
+        env:
+          VALIDATOR_SHA: ${{ needs.gate.outputs.validator_sha }}
+        run: bash scripts/major_tag_checkout.sh "$VALIDATOR_SHA"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
       - name: Test installer contracts
         run: python -m unittest discover -s tests/published_cli -p test_bootstrap.py
-      - name: Check out the selected v6 workflow commit
+      - name: Select the signed v6 source from main history
         if: needs.gate.outputs.channel == 'v6'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: malsabbagh/review-sensei
-          ref: ${{ needs.gate.outputs.source_sha }}
-          path: v6-source
-          persist-credentials: false
+        env:
+          SOURCE_SHA: ${{ needs.gate.outputs.source_sha }}
+        run: bash scripts/major_tag_checkout.sh "$SOURCE_SHA" "$RUNNER_TEMP/v6-source"
       - name: Build and qualify both called-source wheels through the installed v6 entry
         if: needs.gate.outputs.channel == 'v6'
         env:
           SOURCE_SHA: ${{ needs.gate.outputs.source_sha }}
         run: >-
           python scripts/qualify_v6_source.py
-          --checkout v6-source --source-sha "$SOURCE_SHA"
+          --checkout "$RUNNER_TEMP/v6-source" --source-sha "$SOURCE_SHA"
           --output "$RUNNER_TEMP/major-installed-cli"
       - name: Qualify the attested exact released wheel through the installed CLI
         if: needs.gate.outputs.channel != 'v6'
@@ -153,10 +158,16 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Fetch protected main history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.gate.outputs.validator_sha }}
+          ref: refs/heads/main
+          fetch-depth: 0
           persist-credentials: false
+      - name: Select the gate's frozen validator from main history
+        env:
+          VALIDATOR_SHA: ${{ needs.gate.outputs.validator_sha }}
+        run: bash scripts/major_tag_checkout.sh "$VALIDATOR_SHA"
       - name: Require retained gate receipt ID
         env:
           GATE_RECEIPT_ARTIFACT_ID: ${{ needs.gate.outputs.receipt_artifact_id }}

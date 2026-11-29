@@ -5,6 +5,7 @@ on:
     paths:
       - ".github/workflows/major-tag-validation*.yml"
       - "scripts/major_tag*.py"
+      - "scripts/major_tag_checkout.sh"
       - "scripts/pypi_channel_publication.py"
       - "scripts/dispatch_major_tag_validation.py"
       - "scripts/qualify_v5_candidate.py"
@@ -26,6 +27,7 @@ on:
     paths:
       - ".github/workflows/major-tag-validation*.yml"
       - "scripts/major_tag*.py"
+      - "scripts/major_tag_checkout.sh"
       - "scripts/pypi_channel_publication.py"
       - "scripts/dispatch_major_tag_validation.py"
       - "scripts/qualify_v5_candidate.py"

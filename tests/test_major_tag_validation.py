@@ -792,7 +792,30 @@ class SurfaceTests(unittest.TestCase):
             "${{ steps.gate.outputs.github_wheel_sha256 }}",
         )
         self.assertIn('--github-version "$PUBLISHED_GITHUB_VERSION"', text)
-        self.assertIn("ref: ${{ needs.gate.outputs.validator_sha }}", text)
+        self.assertEqual(data["cache-mode"], "none")
+        for job in data["jobs"].values():
+            self.assertEqual(job.get("cache-mode", data["cache-mode"]), "none")
+        for job_name in ("qualify", "current"):
+            steps = data["jobs"][job_name]["steps"]
+            checkouts = [
+                s for s in steps if s.get("uses", "").startswith("actions/checkout@")
+            ]
+            self.assertEqual(checkouts, [steps[0]])
+            self.assertEqual(
+                checkouts[0]["with"],
+                {
+                    "ref": "refs/heads/main",
+                    "fetch-depth": 0,
+                    "persist-credentials": False,
+                },
+            )
+            self.assertEqual(
+                steps[1]["env"],
+                {"VALIDATOR_SHA": "${{ needs.gate.outputs.validator_sha }}"},
+            )
+            self.assertEqual(
+                steps[1]["run"], 'bash scripts/major_tag_checkout.sh "$VALIDATOR_SHA"'
+            )
         self.assertIn('test "$CLI_RESULT" = success', text)
         self.assertIn("if: always()", text)
         self.assertEqual(surface.check_workflow_text(text), [])

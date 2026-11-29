@@ -30,8 +30,13 @@ install both projects from its `job.workflow_sha` checkout. The runner must
 build its wheel pair from the called commit, record its source and both wheel
 digests, and invoke the installed `review-sensei-github v6-run`.
 
-Each Linux/macOS, Python 3.11/3.14 lane checks out the admitted commit without
-persisting credentials and builds both wheels from its Git archive. It checks
+Each Linux/macOS, Python 3.11/3.14 lane fetches protected `main` without
+persisting credentials. It requires the frozen validator and admitted source
+to be exact commit objects in that history before selecting either locally.
+The source has its own worktree. The lane builds both wheels from its Git archive.
+GitHub Actions cache access is disabled for the entire promotion validator,
+including default-branch dispatches. The final job runs the frozen validator on
+a separate runner and reads the gate receipt. Each installed lane checks
 the exact manifest versions, hosted dependency pin, installed import origins
 and dependency consistency. A synthetic PR served over loopback runs the
 installed planner and console command through the disabled automatic-review
