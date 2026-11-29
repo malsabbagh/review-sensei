@@ -446,12 +446,32 @@ describe("setup-v4 public boundary", () => {
     expect(workflow).toBe(currentPreRecoveryV5WorkflowTemplate(tag));
   });
 
-  it("uses the same starter config for ordinary and enrolled v6 installs", () => {
-    const config = buildV6SetupFiles()[2].content;
-    expect(buildV6NewInstallSetupFiles("fixture-receipt", 12, 34)[2].content).toBe(config);
-    expect(config).not.toMatch(/api_request_limit|caller HTTP attempts|operation_entry|P1 profile|large_changes|orchestrate/);
-    expect(config).toContain("  # Reply to authorized @reviewsensei (or @sensei) mentions\n  mentions: true\n");
-    expect(config).toContain("    max_provider_calls: 8\n");
+  it("pins each starter config to the exact changes from the previous full config", () => {
+    const previous = readFileSync(
+      new URL("../../../tests/fixtures/setup-legacy/previous-generated-v5-full-config.yml", import.meta.url),
+      "utf8",
+    );
+    const v5 = previous.replace(
+      "  large_changes:\n    # Split a large diff into bounded review slices\n    orchestrate: false\n",
+      "",
+    );
+    const v6 = v5.replace(
+      "# ReviewSensei caller HTTP attempts per authenticated Actions run.\napi_request_limit: 512\n\n",
+      "",
+    ).replace(
+      "  # enabled uses the shared operation entry. disabled keeps the previous paths.\n" +
+      "  # The measured P1 profile does not fit 60 ordinary dispatches (#267).\n" +
+      "  operation_entry: enabled\n",
+      "",
+    );
+    expect(buildSetupFiles("v5")[2].content).toBe(v5);
+    expect(buildV6SetupFiles("v6")[2].content).toBe(v6);
+    expect(buildV6NewInstallSetupFiles("fixture-receipt", 12, 34)[2].content).toBe(v6);
+    expect(v5).toContain("api_request_limit: 512\n");
+    expect(v5).toContain("  operation_entry: enabled\n");
+    expect(v6).not.toMatch(/api_request_limit|operation_entry|large_changes|orchestrate/);
+    expect(v6).toContain("  # Reply to authorized @reviewsensei (or @sensei) mentions\n  mentions: true\n");
+    expect(v6).toContain("    max_provider_calls: 8\n");
   });
 });
 

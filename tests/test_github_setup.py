@@ -778,7 +778,9 @@ class SetupPullRequestServiceTests(unittest.TestCase):
     def test_previous_full_root_config_stays_current(self):
         plan = SetupPlanBuilder().build("owner/repo")
         files = {file.path: file.content for file in plan.files}
-        files[CONFIG_PATH] = self.historical_fixture("v5-full-config.yml")
+        files[CONFIG_PATH] = self.historical_fixture(
+            "previous-generated-v5-full-config.yml"
+        )
         transport = FileTransport(files=files)
         results = SetupPullRequestService(transport).ensure_setup_pull_requests(
             delivery(), installation_token="ghs_opaque"

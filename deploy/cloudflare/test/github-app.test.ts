@@ -636,7 +636,7 @@ describe("setup repository reconciliation", () => {
       buildSetupFiles(TAG).map(({ path, content }) => [path, content]),
     );
     const previous = new FakeGitHub();
-    previous.files = { ...current.files, [CONFIG_PATH]: historicalFixture("v5-full-config.yml") };
+    previous.files = { ...current.files, [CONFIG_PATH]: historicalFixture("previous-generated-v5-full-config.yml") };
     const customized = new FakeGitHub();
     customized.files[SETUP_FILE_PATHS[0]] = "name: Customer ReviewSensei review\n";
     const absent = new FakeGitHub();
@@ -1550,12 +1550,18 @@ describe("v6 onboarding for post-cutover installation events", () => {
     expect(config).toContain("  mentions: false\n");
     expect(config).not.toContain("operation_entry");
 
-    const previous = historicalFixture("v5-full-config.yml");
+    const previous = historicalFixture("previous-generated-v5-full-config.yml");
     const oldImport = importLegacySetupConfiguration(legacy).content;
+    const currentImport = importLegacySetupConfiguration(legacy, "v6").content;
+    expect(config).toBe(currentImport);
+    // A matching interrupted branch still needs its pull request, reusing its tree.
     for (const [baseConfig, branchConfig, status] of [
+      [null, currentConfigFile("v6"), "created"],
       [null, previous, "created"],
+      [legacy, currentImport, "created"],
       [legacy, oldImport, "created"],
       [legacy, previous, "skipped_branch_conflict"],
+      [legacy, currentImport.replace("  mentions: false", "  mentions: true"), "skipped_branch_conflict"],
       [null, previous.replace("  writes: false", "  writes: true"), "skipped_branch_conflict"],
     ] as const) {
       const retry = new FakeGitHub();
@@ -1609,6 +1615,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
       [".github/workflows/review-sensei-review.yml"]: v5Caller,
       [".github/workflows/review-sensei-uninstall.yml"]: v5Uninstall,
       [CONFIG_PATH]: customConfig,
+      [LEGACY_CONFIG_PATH]: "auto_approve: true\nmention_replies: false\n",
     };
     const upgradeService = new GitHubSetupService(gaEnv, upgradeGithub as unknown as GitHubApi);
     const upgradeResults = await upgradeService.process(delivery());
@@ -1620,6 +1627,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
       },
     ]);
     const upgradeTree = upgradeGithub.requests.find((r) => r.method === "POST" && r.path.endsWith("/git/trees"));
+    expect(upgradeGithub.requests.some(r => r.path.includes(LEGACY_CONFIG_PATH))).toBe(false);
     const upgradeEntries = (upgradeTree?.body?.tree as Array<{ path: string; content: string }>) ?? [];
     expect(upgradeEntries).toEqual([
       {

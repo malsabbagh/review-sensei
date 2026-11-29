@@ -10,7 +10,7 @@ import {
   type V6Onboarding,
 } from "./v6-onboarding";
 import type { WorkerEnv } from "./env";
-import type { SetupInstallSelection } from "./signed-mac";
+import { sha256Hex, type SetupInstallSelection } from "./signed-mac";
 import {
   GitHubApi,
   type GitHubApiResponse,
@@ -218,9 +218,10 @@ function setupMarkerVersion(content: string): number | null {
   return Number.isSafeInteger(version) ? version : null;
 }
 
+// Both channels previously wrote this exact root config on fresh installs.
+const PREVIOUS_FULL_CONFIG_SHA256 = "51475979c1354e5f6c5b0c4aad6350345d63d12023ed2f8b364ed6b4ee689bc6";
+
 const LEGACY_SHA256: Readonly<Record<string, readonly string[]>> = {
-  // The previous full root config is equivalent to today's v5 defaults.
-  [CONFIG_PATH]: ["51475979c1354e5f6c5b0c4aad6350345d63d12023ed2f8b364ed6b4ee689bc6"],
   ".github/workflows/review-sensei-review.yml": [
     // Released setup-v2 Worker output.
     "f32527ebe4476eeadc7fc607d2529190a42a4c39820c9c35e3ae3497c1dc15b2",
@@ -252,11 +253,7 @@ async function looksLikeLegacySetup(path: string, content: string): Promise<bool
   if (expected === undefined) {
     return false;
   }
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(content));
-  const actual = Array.from(new Uint8Array(digest), (byte) =>
-    byte.toString(16).padStart(2, "0"),
-  ).join("");
-  return expected.includes(actual);
+  return expected.includes(await sha256Hex(content));
 }
 
 async function looksLikeCurrentSetup(
@@ -268,7 +265,7 @@ async function looksLikeCurrentSetup(
     (file) => file.path === path,
   );
   return canonical?.content === content ||
-    (path === CONFIG_PATH && await looksLikeLegacySetup(path, content));
+    (path === CONFIG_PATH && await sha256Hex(content) === PREVIOUS_FULL_CONFIG_SHA256);
 }
 
 function looksLikeManagedV3Setup(path: string, content: string): boolean {
@@ -969,6 +966,7 @@ export class GitHubSetupService {
       if (setupState === "unknown") return { repository, status: "skipped_unknown_setup" };
     }
 
+    // Caller-only upgrades already have an operator-owned root configuration.
     const legacyConfig = replaceCaller ? null :
       await this.readLegacyConfiguration(repository, installationToken, baseSha ?? baseBranch);
     const importedConfiguration = legacyConfig === null ? null :
@@ -1263,9 +1261,10 @@ export class GitHubSetupService {
         const actual = files[file.path];
         if (actual === file.content) continue;
         if (file.path !== CONFIG_PATH || typeof actual !== "string") return false;
-        // A retry may find the exact config generated before the Worker update.
+        // Current bytes matched above. Before this update both channels used
+        // the v5 renderer for retired imports and the same full starter config.
         const previousMatches = legacyConfig === null
-          ? await looksLikeLegacySetup(CONFIG_PATH, actual)
+          ? await sha256Hex(actual) === PREVIOUS_FULL_CONFIG_SHA256
           : actual === importLegacySetupConfiguration(legacyConfig, "v5").content;
         if (!previousMatches) return false;
       }

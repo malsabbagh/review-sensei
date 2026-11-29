@@ -128,11 +128,12 @@ def _setup_marker_version(content: str) -> int | None:
         return None
 
 
+# Both channels previously wrote this exact root config on fresh installs.
+PREVIOUS_FULL_CONFIG_SHA256 = (
+    "51475979c1354e5f6c5b0c4aad6350345d63d12023ed2f8b364ed6b4ee689bc6"
+)
+
 LEGACY_SHA256 = {
-    # The previous full root config is equivalent to today's v5 defaults.
-    CONFIG_PATH: frozenset(
-        {"51475979c1354e5f6c5b0c4aad6350345d63d12023ed2f8b364ed6b4ee689bc6"}
-    ),
     WORKFLOW_PATH: frozenset(
         {
             # Released setup-v2 Python output.
@@ -188,7 +189,9 @@ def _looks_like_current_setup(
         CONFIG_PATH: _current_config_file(),
     }
     return expected.get(path) == content or (
-        path == CONFIG_PATH and _looks_like_legacy_setup(path, content)
+        path == CONFIG_PATH
+        and hashlib.sha256(content.encode("utf-8")).hexdigest()
+        == PREVIOUS_FULL_CONFIG_SHA256
     )
 
 
