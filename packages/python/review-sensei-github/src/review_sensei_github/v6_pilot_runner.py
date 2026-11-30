@@ -25,6 +25,7 @@ from review_sensei.hosted import plan_hosted_execution
 from .errors import GitHubHTTPTransientError, GitHubResponseTooLargeError
 from .http import _header_value
 from .v6_coordinator_client import (
+    COORDINATOR_STATES,
     DEFAULT_COORDINATOR_BASE_URL,
     V6CoordinatorClient,
     V6CoordinatorError,
@@ -1648,21 +1649,6 @@ class V6PilotRunner:
                 ),
             )
 
-        if current_state in {"RESERVED", "MINTING"}:
-            diag = slot_status.last_reason_code or "v6_lease_reserved"
-            self._emit_hold_summary(config, slot_key=slot_key, blocker=diag)
-            return self._write_outcome(
-                config,
-                V6PilotRunOutcome(
-                    status="hold",
-                    slot_key=slot_key,
-                    coordinator_state=current_state,
-                    generation=current_generation,
-                    lease_epoch=current_epoch,
-                    diagnostic=diag,
-                ),
-            )
-
         if current_state in {"ACTIVE", "DRAINING"} or (
             current_state == "RECONCILING" and not token_cleared
         ):
@@ -1945,7 +1931,9 @@ class V6PilotRunner:
                     ),
                 )
 
-        if current_state != "IDLE":
+        # Only authenticated acquire can distinguish an in-flight reservation
+        # from a pre-mint crash or a mint that needs credential reconciliation.
+        if current_state not in {"IDLE", "RESERVED", "MINTING"}:
             diag = f"v6_unexpected_coordinator_state:{current_state}"
             self._emit_hold_summary(config, slot_key=slot_key, blocker=diag)
             return self._write_outcome(
@@ -2034,6 +2022,9 @@ class V6PilotRunner:
             )
         except V6CoordinatorError as exc:
             diag = exc.diagnostic or "v6_lease_acquire_refused"
+            reported_state = exc.slot_state.get("state") if exc.slot_state else None
+            if isinstance(reported_state, str) and reported_state in COORDINATOR_STATES:
+                current_state = reported_state
             self._emit_hold_summary(
                 config, slot_key=slot_key, blocker=diag, missing_evidence=(str(exc),)
             )

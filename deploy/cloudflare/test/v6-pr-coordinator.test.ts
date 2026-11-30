@@ -740,8 +740,16 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     );
   });
 
-  it("blocks simultaneous contender in RESERVED and fences delayed stale mint continuation", async () => {
-    const { env, engine, provider, store, auditEvents, slotKey42 } = createHarness();
+  it("excludes contenders during live reservation and mint, and fences a delayed mint", async () => {
+    const { env, engine, clock, provider, store, auditEvents, slotKey42 } = createHarness();
+
+    let finishPreflight!: () => void;
+    provider.prReadHook = () => {
+      provider.prReadHook = undefined;
+      return new Promise((resolve) => {
+        finishPreflight = resolve;
+      });
+    };
 
     let resolveSlowMint!: (val: {
       token: string;
@@ -763,8 +771,22 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
       capabilities: ["review_publish"],
     });
 
-    // Wait until mint is in flight
+    // Even a same-attempt retry past the stale threshold cannot replace a live reservation.
+    await vi.waitFor(() => expect(provider.calls.prReads).toBe(1));
+    clock.now += V6_RESERVED_STALE_MS;
+    const retry = await engine.handleAcquire(env, {
+      oidc_token: "oidc-run-1",
+      pull_request: 42,
+      head_sha: HEAD_SHA_1,
+      capabilities: ["review_publish"],
+    });
+    expect(retry.status).toBe(409);
+    expect(retry.body.slot_state).toBe("RESERVED");
+    expect(retry.body).not.toHaveProperty("token");
+    expect(provider.calls.mints).toBe(0);
+    finishPreflight();
     await vi.waitFor(() => expect(provider.calls.mints).toBe(1));
+    clock.now += V6_MINTING_STALE_MS;
 
     // Simultaneous contender B is refused immediately
     const contenderB = await engine.handleAcquire(env, {
@@ -775,6 +797,9 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     });
     expect(contenderB.status).toBe(409);
     expect(contenderB.body.diagnostic).toMatchObject({ code: "v6_lease_reserved" });
+    expect(contenderB.body.slot_state).toBe("MINTING");
+    expect(contenderB.body).not.toHaveProperty("token");
+    expect(provider.calls.mints).toBe(1);
 
     // Simulate timeout/reconcile fencing the slot while contender A's mint was delayed
     const current = await store.getSlot(slotKey42);
@@ -840,7 +865,7 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     expect(blocked.body.diagnostic).toMatchObject({ code: "v6_lease_reserved" });
     expect(provider.calls.mints).toBe(0);
 
-    // With non-mint proof (run 10001:1 completed), fresh engine clears RESERVED -> IDLE and acquires
+    // A terminal predecessor never held a token for this generation.
     provider.runAttempts.set("10001:1", {
       run_id: "10001",
       run_attempt: 1,
@@ -848,14 +873,31 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
       conclusion: "cancelled",
       head_sha: HEAD_SHA_1,
     });
-    const resumed = await fresh1.handleAcquire(env, {
+    const takeover = {
       oidc_token: "oidc-run-2",
       pull_request: 42,
       head_sha: HEAD_SHA_1,
       capabilities: ["review_publish"],
-    });
+    };
+    // Two eligible claimants finish preflight on opposite sides of the slot transition.
+    let resumePreflight!: () => void;
+    provider.prReadHook = () => {
+      provider.prReadHook = undefined;
+      return new Promise((resolve) => {
+        resumePreflight = resolve;
+      });
+    };
+    const delayed = fresh1.handleAcquire(env, { ...takeover, oidc_token: "oidc-run-1-att2" });
+    await vi.waitFor(() => expect(resumePreflight).toBeDefined());
+    const resumed = await fresh1.handleAcquire(env, takeover);
+    resumePreflight();
+    const fenced = await delayed;
+    expect(fenced.status).toBe(409);
+    expect(fenced.body).not.toHaveProperty("token");
+    expect(provider.calls.mints).toBe(1);
     expect(resumed.status).toBe(200);
-    expect(resumed.body.generation).toBe(2);
+    expect(resumed.body).toMatchObject({ generation: 1, lease_epoch: 2 });
+    expect(resumed.body.reservation_id).not.toBe("res-crashed");
     const activeToken = resumed.body.token as string;
 
     // 2. Response lost after escrow (ACTIVE persisted): fresh engine returns exact same token to owner, denies second owner
@@ -883,17 +925,17 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     await fresh2.handleRelease(env, {
       oidc_token: "oidc-run-2",
       slot_key: slotKey42,
-      generation: 2,
-      lease_epoch: 2,
+      generation: resumed.body.generation,
+      lease_epoch: resumed.body.lease_epoch,
       reservation_id: resumed.body.reservation_id,
     });
     await fresh2.handleCompleteReconcile(env, {
       oidc_token: "oidc-run-2",
       slot_key: slotKey42,
-      generation: 2,
+      generation: resumed.body.generation,
       reconciliation_outcome: "clean_receipts",
       reconciliation_evidence: {
-        old_generation: 2,
+        old_generation: resumed.body.generation,
         intent_resolutions: [],
       },
     });
@@ -915,10 +957,10 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     const after3h = await makeEngine().handleCompleteReconcile(env, {
       oidc_token: "oidc-run-2",
       slot_key: slotKey42,
-      generation: 3,
+      generation: 2,
       reconciliation_outcome: "clean_receipts",
       reconciliation_evidence: {
-        old_generation: 3,
+        old_generation: 2,
         intent_resolutions: [],
       },
     });
@@ -2185,7 +2227,8 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
       capabilities: ["review_publish"],
     });
     expect(sameRunRecovered.status).toBe(200);
-    expect(sameRunRecovered.body.generation).toBe(3);
+    expect(sameRunRecovered.body).toMatchObject({ generation: 2, lease_epoch: 3 });
+    expect(sameRunRecovered.body.reservation_id).not.toBe("res-same-run-crashed");
 
     // Drain aborts with 409 if slot mutates during workflowRunAttempt check
     provider.runAttempts.set("10001:1", {
