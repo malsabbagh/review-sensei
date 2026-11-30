@@ -19,6 +19,7 @@ from review_sensei_github.v6_credential_matrix import (
     GitHubEventKind,
     RepositoryVisibility,
 )
+from review_sensei_github.v6_fresh_analysis import V6_FINDING_CLASSIFICATION
 from review_sensei_github.v6_maintainer_commands import (
     V6MaintainerDisposition,
     V6MaintainerState,
@@ -127,7 +128,11 @@ def _review_envelope(
         "review_body": "Review summary.",
         "event": "COMMENT",
         "comments": [],
-        "findings": findings or [],
+        "finding_classification": V6_FINDING_CLASSIFICATION,
+        "findings": [
+            {"blocking": None, "effective_blocking": None, "needs_human": False, **row}
+            for row in findings or []
+        ],
         "provider": "openai-compatible",
         "model": "gpt-4o-mini",
         "review_status": review_status,
@@ -300,6 +305,13 @@ class V6PostDeliveryTests(unittest.TestCase):
             used_pr_resident_result=False,
             published_payloads=(_review_envelope(review_status="complete"),),
         )
+        legacy_envelope = dict(clean_completed.published_payloads[0])
+        del legacy_envelope["finding_classification"]
+        replay_without_classification = replace(
+            clean_completed,
+            reconciled_from_existing_effect=True,
+            published_payloads=(legacy_envelope,),
+        )
         blocking_completed = RecoveryCompleted(
             operation_id="op-block",
             pr_head_sha=HEAD_A,
@@ -373,6 +385,13 @@ class V6PostDeliveryTests(unittest.TestCase):
                 "completed",
                 clean_completed,
                 "success",
+            ),
+            (
+                "unclassified_receipt_replay",
+                _config_with_reviews("blocking"),
+                "completed",
+                replay_without_classification,
+                "action_required",
             ),
             (
                 "blocking_fail",
@@ -449,6 +468,9 @@ class V6PostDeliveryTests(unittest.TestCase):
                     expected_bot_user_id=BOT_USER_ID,
                 )
                 self.assertEqual(out.check_conclusion, expected_conclusion)
+                if label == "unclassified_receipt_replay":
+                    self.assertIn("v6_batch_findings_unverified", out.diagnostics)
+                    self.assertIsNone(out.approval_review_id)
                 self.assertIsNotNone(out.check_run_id)
                 self.assertEqual(len(gh.check_runs), 1)
                 cr = gh.check_runs[0]

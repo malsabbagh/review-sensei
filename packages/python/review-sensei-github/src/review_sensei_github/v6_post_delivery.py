@@ -60,6 +60,7 @@ from .v6_credential_matrix import (
     GitHubEventKind,
     RepositoryVisibility,
 )
+from .v6_fresh_analysis import require_saved_review_classification
 from .v6_maintainer_commands import (
     V6MaintainerState,
     latest_v6_batch_plan,
@@ -2279,6 +2280,8 @@ def load_latest_v6_review_envelope(
                 # A result with its own complete binding can still qualify.
                 current_binding.verify(latest_result, None)
         current_binding.verify(latest_result, latest_plan)
+    # A receipt can attest publication without attesting the batch inputs.
+    require_saved_review_classification(latest_payloads)
     raw_inv = latest_payloads[0].get("inventory_sha256")
     if isinstance(raw_inv, str) and raw_inv.strip():
         latest_inv_sha = raw_inv.strip()
@@ -2453,9 +2456,18 @@ def run_v6_post_delivery(
             diagnostics.append(approval_evidence_diagnostic)
             if (
                 effective_review_outcome.reconciled_from_existing_effect
-                or approval_evidence_diagnostic == "v6_review_binding_changed"
+                or approval_evidence_diagnostic
+                in {"v6_review_binding_changed", "v6_batch_findings_unverified"}
             ):
                 effective_review_payloads = ()
+
+    if effective_review_payloads and allow_check_and_approval:
+        try:
+            require_saved_review_classification(effective_review_payloads)
+        except ReviewInputError:
+            approval_evidence_diagnostic = "v6_batch_findings_unverified"
+            diagnostics.append(approval_evidence_diagnostic)
+            effective_review_payloads = ()
 
     if _has_capability(capabilities, "check_publish") and allow_check_and_approval:
         check_run_id, check_conclusion, check_diags = _publish_check_run(

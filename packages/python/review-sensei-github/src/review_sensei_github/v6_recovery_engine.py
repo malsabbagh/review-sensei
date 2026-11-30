@@ -51,6 +51,9 @@ from .v6_fresh_analysis import (
     compute_trusted_policy_and_config_digests,
     execute_v6_batch,
     finalize_v6_fresh_analysis_result,
+    require_saved_review_classification,
+    restore_v6_finding,
+    serialize_v6_finding,
     verify_expected_hunks_reviewed,
 )
 from .v6_pagination import (
@@ -3568,6 +3571,7 @@ class V6RecoveryEngine:
     ) -> RecoveryHold:
         if (
             request.emit_durable_hold_on_pr
+            and blocker != "v6_batch_findings_unverified"
             and not (
                 analysis_checkpoint is not None
                 and analysis_checkpoint.confirmed_analysis_stop
@@ -3964,6 +3968,21 @@ class V6RecoveryEngine:
                     operation_id=request.operation_id,
                     blocker="missing_required_pr_evidence",
                     missing_evidence=missing,
+                    zero_model_calls_started=True,
+                )
+        # Batch assembly always records the file inventory. Standalone COMMENT
+        # payloads can be delivered independently of any check or approval.
+        if request.fresh_analysis_context_loader is not None or any(
+            "file_inventory" in payload or "finding_classification" in payload
+            for payload in result.findings_payload
+        ):
+            try:
+                require_saved_review_classification(result.findings_payload)
+            except ReviewInputError:
+                return RecoveryHold(
+                    operation_id=request.operation_id,
+                    blocker="v6_batch_findings_unverified",
+                    missing_evidence=(result.record_id,),
                     zero_model_calls_started=True,
                 )
         return result
@@ -5573,7 +5592,20 @@ class V6RecoveryEngine:
             "corrupted_pr_unresolved_result_digest",
             "incomplete_partitioned_result_missing_manifest",
             "missing_required_pr_evidence",
+            "v6_batch_findings_unverified",
         }:
+            if (
+                existing_validated.blocker == "v6_batch_findings_unverified"
+                and owner_cid is None
+            ):
+                # Record this generation's owner so a later full rescan can reconcile it.
+                owner_cid = self._persist_owner_marker_if_needed(
+                    request=scoped_request,
+                    guard=guard,
+                    prior_hint=prior_hint,
+                    existing_owners=owners,
+                    comment_ids_by_record_id=comment_ids_by_record_id,
+                )
             return (
                 scoped_request,
                 None,
@@ -6028,7 +6060,7 @@ class V6RecoveryEngine:
                 else max(1, scoped_request.ownership_proof.writer_epoch)
             )
 
-            from review_sensei.models import ReviewComment, ReviewResult
+            from review_sensei.models import ReviewResult
 
             for b in context.planned_batches:
                 if b.batch_id in incomplete_batches:
@@ -6142,19 +6174,8 @@ class V6RecoveryEngine:
                             )
 
                     try:
-                        # Older outputs omitted the proposal and admission fields.
-                        # A recorded null distinguishes an unset flag from lost evidence.
-                        classification = {
-                            "blocking",
-                            "effective_blocking",
-                            "needs_human",
-                        }
-                        if any(not classification.issubset(c) for c in loaded_findings):
-                            raise ReviewInputError(
-                                "missing batch finding classification"
-                            )
                         reconstructed_comments = tuple(
-                            ReviewComment(**c) for c in loaded_findings
+                            restore_v6_finding(c) for c in loaded_findings
                         )
                     except (ReviewInputError, TypeError):
                         return (
@@ -6168,9 +6189,7 @@ class V6RecoveryEngine:
                             result_manifests,
                             comment_ids_by_record_id,
                             self._finalize_hold(
-                                request=replace(
-                                    scoped_request, emit_durable_hold_on_pr=False
-                                ),
+                                request=scoped_request,
                                 guard=guard,
                                 prior_hint=prior_hint,
                                 blocker="v6_batch_findings_unverified",
@@ -6591,15 +6610,7 @@ class V6RecoveryEngine:
                 batch_results_by_id[b.batch_id] = batch_res
 
                 serialized_findings = tuple(
-                    {
-                        **c.to_dict(),
-                        "line": c.line,
-                        "side": c.side,
-                        "blocking": c.blocking,
-                        "effective_blocking": c.effective_blocking,
-                        "needs_human": c.needs_human,
-                    }
-                    for c in batch_res.comments
+                    serialize_v6_finding(c) for c in batch_res.comments
                 )
                 output_rec = BatchOutputRecord(
                     record_id=(
@@ -8123,6 +8134,18 @@ class V6RecoveryEngine:
                         comment_ids_by_record_id=comment_ids_by_record_id,
                     )
             if isinstance(validated, RecoveryHold):
+                if (
+                    validated.blocker == "v6_batch_findings_unverified"
+                    and effective_request.has_active_write_lease
+                    and owner_cid is None
+                ):
+                    self._persist_owner_marker_if_needed(
+                        request=effective_request,
+                        guard=guard,
+                        prior_hint=prior_hint,
+                        existing_owners=owners,
+                        comment_ids_by_record_id=comment_ids_by_record_id,
+                    )
                 return self._finalize_hold(
                     request=effective_request,
                     guard=guard,

@@ -35,6 +35,7 @@ from review_sensei_github.v6_credential_matrix import (
     RepositoryVisibility,
 )
 from review_sensei_github.v6_fresh_analysis import (
+    V6_FINDING_CLASSIFICATION,
     _format_compare_file_diff,
     run_v6_fresh_pr_analysis,
 )
@@ -5260,6 +5261,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 "event": "COMMENT",
                 "comments": [],
                 "findings": [],
+                "finding_classification": V6_FINDING_CLASSIFICATION,
                 "provider": "openai-compatible",
                 "model": "gpt-4o-mini",
                 "review_status": "complete",

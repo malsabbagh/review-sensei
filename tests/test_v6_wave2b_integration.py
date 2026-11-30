@@ -10,7 +10,7 @@ import tempfile
 import unittest
 import urllib.parse
 from collections.abc import Mapping
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -365,6 +365,7 @@ class _Wave2BHarness(unittest.TestCase):
         legacy_inline: bool = False,
         inventory_sha256: str | None = None,
         include_binding: bool = True,
+        legacy_batch_result: bool = False,
     ) -> list[str]:
         result = ReviewResult(
             summary="Review complete",
@@ -392,6 +393,8 @@ class _Wave2BHarness(unittest.TestCase):
             ),
         )
         env = dict(payloads[0])
+        if legacy_batch_result:
+            env.pop("finding_classification")
         if inventory_sha256 is not None:
             env["inventory_sha256"] = inventory_sha256
         final_payloads = (env,)
@@ -605,6 +608,55 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertEqual(
             [r["state"] for r in self.pr.reviews], ["COMMENTED", "APPROVED"]
         )
+
+    def test_verify_requires_original_classification_on_receipted_reviews(self) -> None:
+        comment = ReviewComment(
+            path="src/a.py",
+            line=2,
+            body="Fixture note",
+            severity="low",
+            effective_blocking=False,
+        )
+        plan = self._initial_review_plan()
+        output = BatchOutputRecord(
+            record_id="output:op-initial-review",
+            operation_id=plan.operation_id,
+            batch_id=plan.batches[0]["batch_id"],
+            plan_sha256=canonical_sha256(record_to_dict(plan)),
+            hunk_ids_reviewed=("h0",),
+            summary="Reviewed",
+            provider="fixture",
+            findings=(comment.to_dict(),),
+        )
+        for record in (plan, output):
+            self.pr.add_comment(format_v6_record_marker(record))
+        self._seed_review_envelope_and_thread(
+            comments=(comment,), legacy_batch_result=True
+        )
+        initial = list(self.pr.comments)
+        (saved,) = extract_v6_record_markers(initial[2]["body"])
+        self.assertIsInstance(saved, UnresolvedResultRecord)
+        native_id = self.pr.reviews[0]["id"]
+        for source_id, partitioned in ((491, False), (492, True)):
+            with (
+                self.subTest(partitioned=partitioned),
+                patch.object(self.pr, "comments", list(initial)),
+            ):
+                if partitioned:
+                    self.pr.comments.pop(2)
+                    self._append_partitioned_result(saved)
+                evidence = [c.copy() for c in self.pr.comments]
+                rc, held = self._verify(source_id)
+                self.assertEqual(rc, 0, held)
+                self.assertEqual(
+                    held["diagnostic"], "v6_batch_findings_unverified", held
+                )
+                self.assertEqual(held["model_calls_started"], 0)
+                self.assertNotEqual(held["check_conclusion"], "success")
+                self.assertNotIn("approval_review_id", held)
+                self.assertEqual([r["id"] for r in self.pr.reviews], [native_id])
+                for c in evidence:
+                    self.assertIn(c, self.pr.comments)
 
     def test_verify_holds_when_latest_partition_is_unreceipted_or_incomplete(
         self,
@@ -1479,7 +1531,11 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         )
         self.assertIn(":command:420:verify", self.pr.reviews[0]["body"])
 
-    def _interrupt_after_batch_output(self) -> None:
+    def _interrupt_after_record(
+        self,
+        record_type: type[BatchOutputRecord]
+        | type[UnresolvedResultRecord] = BatchOutputRecord,
+    ) -> None:
         class InterruptedAfterOutput(BaseException):
             pass
 
@@ -1489,8 +1545,7 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             response = original(call)
             body = (call.get("body") or {}).get("body", "")
             if call["method"] == "POST" and any(
-                isinstance(rec, BatchOutputRecord)
-                for rec in extract_v6_record_markers(body)
+                isinstance(rec, record_type) for rec in extract_v6_record_markers(body)
             ):
                 raise InterruptedAfterOutput()
             return response
@@ -1501,6 +1556,87 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         ):
             self._invoke_cli("pull_request")
         self.assertFalse(self.pr.reviews)
+
+    def test_resume_requires_original_classification_on_assembled_review(self) -> None:
+        context = self._fresh_context()
+        comment = ReviewComment(
+            path="src/a.py",
+            line=2,
+            body="Fixture blocker",
+            severity="low",
+            blocking=True,
+        )
+        context.service.review.return_value = replace(
+            context.service.review.return_value, comments=(comment,)
+        )
+        with patch(
+            "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
+            return_value=context,
+        ):
+            self._interrupt_after_record(UnresolvedResultRecord)
+            marker, result = next(
+                (c, r)
+                for c in self.pr.comments
+                for r in extract_v6_record_markers(c["body"])
+                if isinstance(r, UnresolvedResultRecord)
+            )
+            envelope = dict(result.findings_payload[0])
+            row = dict(envelope["findings"][0])
+            for missing in (
+                "finding_classification",
+                "blocking",
+                "effective_blocking",
+                "needs_human",
+            ):
+                if missing == "finding_classification":
+                    payloads = ({k: v for k, v in envelope.items() if k != missing},)
+                else:
+                    payloads = (
+                        {
+                            **envelope,
+                            "findings": [
+                                {k: v for k, v in row.items() if k != missing}
+                            ],
+                        },
+                    )
+                saved = replace(
+                    result,
+                    findings_payload=payloads,
+                    payload_sha256=canonical_sha256(payloads),
+                )
+                # A delivery-only recovery must also hold a previously assembled batch.
+                loader = (
+                    patch(
+                        "review_sensei_github.v6_pilot_runner._build_fresh_analysis_context_loader",
+                        return_value=None,
+                    )
+                    if missing == "needs_human"
+                    else nullcontext()
+                )
+                with (
+                    self.subTest(missing=missing),
+                    patch.dict(marker, body=format_v6_record_marker(saved)),
+                    loader,
+                ):
+                    rc, held = self._invoke_cli("pull_request")
+                    self.assertEqual(rc, 1, held)
+                    self.assertEqual(
+                        held["diagnostic"], "v6_batch_findings_unverified", held
+                    )
+                    self.assertEqual(held["missing_evidence"], [result.record_id])
+                    self.assertEqual(held["model_calls_started"], 0)
+                    self.assertEqual(held["operation_model_calls_total"], 1)
+                    self.assertNotEqual(held["check_conclusion"], "success")
+                    self.assertEqual(self.pr.reviews, [])
+            rc, resumed = self._invoke_cli("pull_request")
+        self.assertEqual(rc, 0, resumed)
+        self.assertEqual(
+            (resumed["model_calls_started"], resumed["check_conclusion"]),
+            (0, "failure"),
+        )
+        self.assertEqual(context.service.review.call_count, 1)
+        self.assertEqual([r["state"] for r in self.pr.reviews], ["COMMENTED"])
+        self.assertNotIn("approval_review_id", resumed)
 
     def test_verify_restores_completed_sibling_blocker_before_publication(self) -> None:
         context = replace(self._fresh_context(), repository_id=REPO_ID)
@@ -1544,7 +1680,7 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
             return_value=context,
         ):
-            self._interrupt_after_batch_output()
+            self._interrupt_after_record()
             self.assertEqual(context.service.review.call_count, 1)
             self.source_comment.update(id=421, body="@reviewsensei verify")
             with patch.object(
@@ -1587,7 +1723,7 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
             return_value=context,
         ):
-            self._interrupt_after_batch_output()
+            self._interrupt_after_record()
             ((comment, output),) = [
                 (comment, record)
                 for comment in self.pr.comments
@@ -1638,7 +1774,7 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
             return_value=context,
         ):
-            self._interrupt_after_batch_output()
+            self._interrupt_after_record()
             self.assertEqual(context.service.review.call_count, 1)
             self.source_comment.update(id=425, body="@reviewsensei rescan")
             rc, out = self._invoke_cli(kind)

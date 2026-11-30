@@ -1961,6 +1961,55 @@ def _load_trusted_configuration(policy_root: Path | None) -> ProductConfiguratio
     return default_configuration(root=policy_root)
 
 
+V6_FINDING_CLASSIFICATION = "validated-inputs-v1"
+
+
+def serialize_v6_finding(comment: ReviewComment) -> dict[str, object]:
+    """Retain the original proposal and admission, including explicit nulls."""
+    return {
+        **comment.to_dict(),
+        "line": comment.line,
+        "side": comment.side,
+        "blocking": comment.blocking,
+        "effective_blocking": comment.effective_blocking,
+        "needs_human": comment.needs_human,
+    }
+
+
+def restore_v6_finding(finding: Mapping[str, Any]) -> ReviewComment:
+    if not {"blocking", "effective_blocking", "needs_human"}.issubset(finding):
+        raise ReviewInputError("Missing recorded finding classification")
+    return ReviewComment(**finding)
+
+
+def require_saved_review_classification(payloads: Sequence[Mapping[str, Any]]) -> None:
+    """Require the assembly-time classification proof before reusing a batch verdict."""
+    if len(payloads) != 1 or not isinstance(payloads[0], Mapping):
+        return
+    envelope = payloads[0]
+    if (
+        envelope.get("_v6_review_envelope") != "reviewsensei:v6:review_envelope:v1"
+        or envelope.get("review_status") != "complete"
+    ):
+        return
+    findings = envelope.get("findings")
+    if (
+        envelope.get("finding_classification") == V6_FINDING_CLASSIFICATION
+        and isinstance(findings, list)
+        and all(isinstance(row, Mapping) for row in findings)
+    ):
+        try:
+            for row in findings:
+                restore_v6_finding(row)
+            return
+        except (ReviewInputError, TypeError):
+            pass
+    raise ReviewInputError(
+        "The saved review does not establish its original finding classification.",
+        diagnostic="v6_batch_findings_unverified",
+    )
+
+
 def _review_result_to_unresolved_payload(
     result: ReviewResult,
     *,
@@ -2003,20 +2052,16 @@ def _review_result_to_unresolved_payload(
                     "body": body,
                 }
             )
-    findings: list[dict[str, Any]] = []
-    for comment in result.comments:
-        finding = dict(comment.to_dict())
-        if comment.effective_blocking is not None:
-            finding["effective_blocking"] = comment.effective_blocking
-        if comment.needs_human:
-            finding["needs_human"] = True
-        findings.append(finding)
     envelope: dict[str, Any] = {
         "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
         "review_body": review_body,
         "event": "COMMENT",
         "comments": inline_comments,
-        "findings": findings,
+        # Only fresh or classification-verified batch inputs reach assembly.
+        # The App-authored result digest binds this assertion even for empty
+        # selections, where the final findings cannot describe their inputs.
+        "finding_classification": V6_FINDING_CLASSIFICATION,
+        "findings": [serialize_v6_finding(c) for c in result.comments],
         "file_inventory": [dict(entry) for entry in file_inventory],
         "provider": result.provider,
         "model": result.model,

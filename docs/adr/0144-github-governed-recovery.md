@@ -29,6 +29,13 @@ null records an unset blocking flag. Restoring an older output with findings
 that lack classification evidence holds publication and retains the call
 charge. An empty findings list needs no per-finding classification.
 
+The assembly writer records `finding_classification: validated-inputs-v1`
+inside the digested review envelope, alongside the three fields for each
+selected finding. This records the validation of inputs before selection can
+discard a finding. Restoring a complete batch review or issuing a new verdict
+from a published review requires that evidence. Historical reviews and
+receipts retain their original digests.
+
 A paid batch attempt can establish incomplete coverage without leaving a
 publication in doubt. The runner records a bounded reason from the review
 service and reuses a validated coverage receipt only within its original

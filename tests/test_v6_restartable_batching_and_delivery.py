@@ -1606,8 +1606,17 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertIn("src/b.py", calls[0])
         self.assertEqual(len(pr.reviews), 1)
-        expected_findings = [c.to_dict() for c in huge_comments]
-        expected_findings[2].update(effective_blocking=False, needs_human=True)
+        expected_findings = [
+            {
+                **c.to_dict(),
+                "line": c.line,
+                "side": c.side,
+                "blocking": c.blocking,
+                "effective_blocking": c.effective_blocking,
+                "needs_human": c.needs_human,
+            }
+            for c in huge_comments
+        ]
         self.assertEqual(
             [
                 dict(f)
