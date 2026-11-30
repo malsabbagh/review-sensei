@@ -478,6 +478,7 @@ def load_v6_maintainer_state(
     comments: Sequence[Mapping[str, Any]] | None = None,
     *,
     head_sha: str | None = None,
+    include_head_history: bool = False,
     dual_client: DualCredentialGitHubClient | None = None,
     owner: str | None = None,
     repo: str | None = None,
@@ -490,7 +491,10 @@ def load_v6_maintainer_state(
     expected_bot_user_id: int | None = None,
     now_epoch: float | None = None,
 ) -> V6MaintainerState:
-    """Load and fold verified App-authored ``MaintainerStateRecord`` entries from a PR."""
+    """Fold verified maintainer records and their finding targets.
+
+    Request the scoped head's history when preparing its first reassessment.
+    """
 
     if head_sha is not None and _SHA1_40_RE.fullmatch(head_sha) is None:
         raise ReviewInputError(
@@ -538,6 +542,8 @@ def load_v6_maintainer_state(
     heads.update(state.reassessed_human_by_head)
     if head_sha is not None:
         heads.intersection_update({head_sha})
+        if include_head_history:
+            heads.add(head_sha)
     if not heads:
         return state
     # A checkpoint has no head field. Route it through its App-authored plan before
@@ -750,7 +756,8 @@ def _ordered_results(
 
 def _batch_plans_newest_first(
     records: Sequence[V6LedgerRecord], head_sha: str
-) -> Iterator[BatchPlanRecord]:
+) -> Iterator[BatchPlanRecord | None]:
+    """Raise for an unreadable latest plan. Yield None for an excluded older plan."""
     parts_by_op: dict[str, list[BatchPlanPartRecord]] = {}
     for part in records:
         if isinstance(part, BatchPlanPartRecord) and part.pr_head_sha == head_sha:
@@ -772,6 +779,7 @@ def _batch_plans_newest_first(
             except ReviewInputError:
                 if latest:
                     raise
+                yield None
             else:
                 yield plan
         latest = False
@@ -793,19 +801,26 @@ class _LedgerHeadSnapshot:
     has_complete_review: bool
     inventory_sha256: str | None
     batch_plans: tuple[BatchPlanRecord, ...]
-    batch_outputs: tuple[BatchOutputRecord, ...]
+    completed_batch_ids: frozenset[str]
     progress_hints: tuple[AdvisoryProgressHint, ...]
     unresolved_records: tuple[UnresolvedResultRecord, ...]
     review_statuses: tuple[str, ...]
     excluded_manifests: int
+    excluded_plan_manifests: int
 
     @property
     def manifest_warning(self) -> str:
-        count = self.excluded_manifests
-        if not count:
+        exclusions = [
+            f"{count} saved {kind} manifest{'s' if count != 1 else ''}"
+            for kind, count in (
+                ("result", self.excluded_manifests),
+                ("batch plan", self.excluded_plan_manifests),
+            )
+            if count
+        ]
+        if not exclusions:
             return ""
-        noun = "manifest" if count == 1 else "manifests"
-        return f"Excluded {count} saved result {noun} on this head because the saved parts could not be verified."
+        return f"Excluded {' and '.join(exclusions)} on this head because the saved parts could not be verified."
 
 
 def _collect_ledger_snapshot(
@@ -833,7 +848,8 @@ def _collect_ledger_snapshot(
         rec for rec in all_records if isinstance(rec, AdvisoryProgressHint)
     ]
 
-    plans = list(_batch_plans_newest_first(all_records, head_sha))
+    plan_history = list(_batch_plans_newest_first(all_records, head_sha))
+    plans = [p for p in plan_history if p is not None]
     latest_plan = plans[0] if plans else None
     # Checkpoints have no head field. Bind each to its own verified plan,
     # including superseded operations that never wrote a final result.
@@ -914,17 +930,17 @@ def _collect_ledger_snapshot(
 
     latest_result = unresolved_for_latest[-1] if unresolved_for_latest else None
     current_checkpoints: dict[str, BatchOutputRecord] = {}
-    if latest_result is None:
-        for out in outputs_on_head:
-            previous = current_checkpoints.get(out.batch_id)
-            if previous is None or out.attempt >= previous.attempt:
-                current_checkpoints[out.batch_id] = out
+    for out in outputs_on_head:
+        previous = current_checkpoints.get(out.batch_id)
+        if previous is None or out.attempt >= previous.attempt:
+            current_checkpoints[out.batch_id] = out
     for out in checkpoint_history:
         for item in out.findings:
             _add_finding_dict(
                 item,
                 target_head=head_sha,
-                current=current_checkpoints.get(out.batch_id) is out,
+                current=latest_result is None
+                and current_checkpoints.get(out.batch_id) is out,
             )
 
     for u in unresolved_all:
@@ -991,22 +1007,19 @@ def _collect_ledger_snapshot(
                         item, target_head=commit_id, current=current_review
                     )
 
+    completed_ids = frozenset(
+        out.batch_id
+        for out in current_checkpoints.values()
+        if out.review_status == "complete"
+    )
     has_complete_review = bool(review_statuses) and review_statuses[-1] == "complete"
-    if not has_complete_review and latest_plan is not None:
+    if not review_statuses and latest_plan is not None and latest_result is not None:
         planned_ids = {
             str(b["batch_id"])
             for b in latest_plan.batches
             if isinstance(b, Mapping) and isinstance(b.get("batch_id"), str)
         }
-        completed_ids = {
-            o.batch_id for o in outputs_on_head if o.review_status == "complete"
-        }
-        if (
-            planned_ids
-            and planned_ids.issubset(completed_ids)
-            and unresolved_for_latest
-        ):
-            has_complete_review = True
+        has_complete_review = bool(planned_ids) and planned_ids.issubset(completed_ids)
 
     return _LedgerHeadSnapshot(
         head_sha=head_sha,
@@ -1016,11 +1029,12 @@ def _collect_ledger_snapshot(
         has_complete_review=has_complete_review,
         inventory_sha256=inventory_sha256,
         batch_plans=(latest_plan,) if latest_plan is not None else (),
-        batch_outputs=tuple(outputs_on_head),
+        completed_batch_ids=completed_ids,
         progress_hints=tuple(hints_on_head),
         unresolved_records=tuple(unresolved_on_head),
         review_statuses=tuple(review_statuses),
         excluded_manifests=excluded_manifests,
+        excluded_plan_manifests=plan_history.count(None),
     )
 
 
@@ -1057,17 +1071,10 @@ def _format_status_reply(
     remaining_files: list[str] = []
     if snapshot.batch_plans:
         latest_plan = snapshot.batch_plans[-1]
-        latest_plan_sha = canonical_sha256(record_to_dict(latest_plan))
-        done_ids = {
-            o.batch_id
-            for o in snapshot.batch_outputs
-            if o.plan_sha256 == latest_plan_sha
-            and o.operation_id == latest_plan.operation_id
-        }
         total_batches = len(latest_plan.batches)
         for batch in latest_plan.batches:
             bid = str(batch.get("batch_id", ""))
-            if bid in done_ids:
+            if bid in snapshot.completed_batch_ids:
                 completed_batches += 1
             else:
                 remaining_batch_ids.append(bid)

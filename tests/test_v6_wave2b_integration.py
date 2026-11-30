@@ -1508,6 +1508,16 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertFalse(self.pr.review_threads[0]["isResolved"])
         self.assertEqual(outcome["check_conclusion"], "success")
         self.assertNotIn("approval_review_id", outcome)
+        self.assertEqual(
+            outcome["post_delivery_diagnostics"].count(
+                "thread_resolution_instance_unverified"
+            ),
+            1,
+        )
+        self.assertIn(
+            "could not be matched to the individually assessed finding",
+            (self.tmp / "summary").read_text(),
+        )
 
     def test_current_disposition_keeps_historical_marker_without_its_receipt_open(
         self,
@@ -2138,6 +2148,68 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             self.assertIsNotNone(out_rem["approval_review_id"])
             self.assertEqual(len(calls_seen), 2)
             self.assertIn("new3", calls_seen[1])
+
+    def test_first_reassessment_uses_the_same_checkpoint_history_as_readback(
+        self,
+    ) -> None:
+        current = ReviewComment(
+            "src/a.py", 2, "Confirm the input length.", needs_human=True
+        )
+        earlier = ReviewComment(
+            "src/b.py", 2, "Confirm the displayed units.", needs_human=True
+        )
+        instance = finding_instance_fingerprint(current)
+        plan = self._initial_review_plan()
+        previous = replace(plan, operation_id="prior-review", record_id="prior-plan")
+        batch = previous.batches[0]
+        checkpoint = BatchOutputRecord(
+            record_id="prior-checkpoint",
+            operation_id=previous.operation_id,
+            batch_id=batch["batch_id"],
+            plan_sha256=canonical_sha256(record_to_dict(previous)),
+            hunk_ids_reviewed=tuple(batch["primary_hunk_ids"]),
+            findings=({**earlier.to_dict(), "fingerprint": instance},),
+            summary="Earlier finding",
+            provider="fixture",
+        )
+        for r in (previous, checkpoint, plan):
+            self.pr.add_comment(format_v6_record_marker(r), is_app=True)
+        self._seed_review_envelope_and_thread(
+            comments=(current,), inventory_sha256=plan.inventory_sha256
+        )
+        explanation = "Added an explicit MAX_SIZE check on the input length."
+        self.source_comment.update(id=727, body=f"@sensei {explanation}")
+        self.provider.complete.return_value = ProviderResponse(
+            text=json.dumps(
+                {
+                    "reply_body": "Reviewed the input length.",
+                    "assessments": [
+                        {
+                            "fingerprint": instance,
+                            "disposition": "addressed",
+                            "rationale": "The added MAX_SIZE comparison checks the input length.",
+                            "reply_excerpt": explanation,
+                            "diff_excerpt": "+    if len(data) > MAX_SIZE: raise ValueError('too big')",
+                        }
+                    ],
+                }
+            ),
+            provider="fixture",
+        )
+        rc, first = self._invoke_cli("issue_comment")
+        self.assertEqual(rc, 0, first)
+        self.assertEqual(first["status"], "completed")
+        state = load_v6_maintainer_state(
+            self.pr.comments, head_sha=HEAD_A, expected_app_id=APP_ID
+        )
+        self.assertEqual(state.reassessed_fingerprints_for_head(HEAD_A), {instance})
+        rc, readback = self._verify(728)
+        self.assertEqual(rc, 0, readback)
+        for outcome in (first, readback):
+            self.assertEqual(outcome["check_conclusion"], "action_required")
+            self.assertNotIn("approval_review_id", outcome)
+            self.assertFalse(outcome.get("resolved_thread_ids"))
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
 
     def test_gap9_reassessment_post_delivery_for_issue_and_inline_replies(self) -> None:
         # The newest verified review envelope falls beyond the old ten-page scan.

@@ -267,7 +267,9 @@ def assign_finding_identifiers(
                 )
             for group in collisions:
                 for fingerprint in group:
-                    identifiers[fingerprint] = fingerprint
+                    identifiers[fingerprint] = finding_identifier(
+                        fingerprint, hex_digits=len(fingerprint)
+                    )
             return identifiers
 
 

@@ -755,6 +755,7 @@ class V6PilotRunner:
             codes = ", ".join(f"`{code}`" for code in outcome.post_delivery_diagnostics)
             guidance = {
                 "v6_finding_alias_unmatched": "A saved finding alias could not be matched to a retained finding by path, line, side and body.",
+                "thread_resolution_instance_unverified": "A human-clearance thread on this head could not be matched to the individually assessed finding.",
                 "approval_blocking_thread_open": "Review the unresolved blocking App thread and its recorded finding.",
                 "approval_human_thread_open": "An unresolved App thread needs a human decision.",
                 "approval_thread_classification_unverified": "The original classification of an open App thread could not be verified.",
@@ -2414,6 +2415,7 @@ class V6PilotRunner:
                                 repo=config.repo,
                                 pull_request=config.pull_request,
                                 head_sha=config.head_sha,
+                                include_head_history=True,
                                 event=config.event,
                                 visibility=config.visibility,
                                 granted_scopes=config.granted_scopes,

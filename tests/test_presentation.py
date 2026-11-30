@@ -94,7 +94,11 @@ class FindingIdentifierTests(unittest.TestCase):
             assign_finding_identifiers(digests)
         self.assertEqual(
             assign_finding_identifiers(digests, full_fingerprint_on_collision=True),
-            {left: left, right: right, FINGERPRINT: "RS-012345"},
+            {
+                left: f"RS-{left.upper()}",
+                right: f"RS-{right.upper()}",
+                FINGERPRINT: "RS-012345",
+            },
         )
 
 

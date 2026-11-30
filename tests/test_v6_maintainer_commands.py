@@ -15,6 +15,7 @@ from review_sensei_github.v6_credential_matrix import (
 from review_sensei_github.v6_maintainer_commands import (
     execute_v6_maintainer_command,
     format_maintainer_state_comment,
+    latest_v6_batch_plan,
     load_v6_maintainer_state,
 )
 from review_sensei_github.v6_recovery_engine import _split_batch_plan_into_parts
@@ -117,6 +118,21 @@ def _unresolved_record(
         payload_sha256=canonical_sha256(payload),
         findings_payload=tuple(payload),
         required_evidence_digests=(),
+    )
+
+
+def _one_batch_plan(op_id: str) -> BatchPlanRecord:
+    return BatchPlanRecord(
+        record_id=f"plan:{op_id}",
+        operation_id=op_id,
+        base_sha=BASE_SHA,
+        merge_base_sha=BASE_SHA,
+        pr_head_sha=HEAD_A,
+        inventory_sha256=INV_SHA_1,
+        policy_digest="a" * 64,
+        configuration_digest="b" * 64,
+        max_provider_calls=1,
+        batches=({"batch_id": "batch-1", "primary_hunk_ids": ["h1"]},),
     )
 
 
@@ -658,6 +674,132 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
                 "saved result manifest", run(command, comments, head).reply_body
             )
 
+    def test_operator_sees_excluded_older_batch_plans_and_newest_damage_still_holds(
+        self,
+    ) -> None:
+        old = _one_batch_plan("earlier")
+        latest = _one_batch_plan("current")
+        _, parts, manifest = _split_batch_plan_into_parts(old, input_digest="fixture")
+        row = ReviewComment("units.txt", 2, "Include the units.", blocking=True)
+        saved = _unresolved_record(op_id=latest.operation_id, findings=[row.to_dict()])
+        other = _one_batch_plan("unrelated")
+        _, _, foreign = _split_batch_plan_into_parts(
+            replace(other, pr_head_sha=HEAD_B), input_digest="fixture"
+        )
+        ordinary = [
+            _app_comment(format_v6_record_marker(r), comment_id=i)
+            for i, r in enumerate((foreign, latest, saved), 3)
+        ]
+        warning = "Excluded 1 saved batch plan manifest on this head because the saved parts could not be verified."
+
+        def run(body, earlier):
+            return execute_v6_maintainer_command(
+                body=body,
+                actor="owner",
+                actor_association="OWNER",
+                head_sha=HEAD_A,
+                expected_app_id=APP_ID,
+                comments=[*earlier, *ordinary],
+            )
+
+        status = "@reviewsensei review status"
+        broken = [_app_comment(format_v6_record_marker(manifest), comment_id=2)]
+        reply = run(status, broken).reply_body
+        self.assertEqual(reply.count(warning), 1)
+        self.assertIn("Open blocking findings**: 1", reply)
+        missing = run(
+            "@reviewsensei dismiss " + "e" * 64 + " --reason Reviewed", broken
+        )
+        self.assertEqual(missing.diagnostic, "v6_disposition_target_not_found")
+        self.assertIn(warning, missing.reply_body)
+        self.assertIsNone(missing.state_record)
+        for detail in (
+            old.operation_id,
+            manifest.record_id,
+            manifest.part_record_ids[0],
+        ):
+            self.assertNotIn(detail, reply)
+        restored = [
+            _app_comment(format_v6_record_marker(p), comment_id=i)
+            for i, p in enumerate(parts, 1)
+        ]
+        self.assertNotIn("Excluded", run(status, [*restored, *broken]).reply_body)
+        self.assertNotIn(
+            "Excluded", run(status, [_human_comment(broken[0]["body"])]).reply_body
+        )
+        self.assertEqual(latest_v6_batch_plan([manifest, latest], HEAD_A), latest)
+        with self.assertRaises(ReviewInputError) as caught:
+            latest_v6_batch_plan([latest, manifest], HEAD_A)
+        self.assertEqual(
+            caught.exception.diagnostic,
+            "incomplete_partitioned_batch_plan_missing_part",
+        )
+
+    def test_continue_follows_the_latest_final_status_and_legacy_batch_attempt(
+        self,
+    ) -> None:
+        plan = _one_batch_plan("current")
+        complete = BatchOutputRecord(
+            record_id="first",
+            operation_id=plan.operation_id,
+            batch_id="batch-1",
+            plan_sha256=canonical_sha256(record_to_dict(plan)),
+            hunk_ids_reviewed=("h1",),
+            findings=(),
+            summary="Finished batch",
+            provider="fixture",
+        )
+        retry = replace(complete, record_id="retry", attempt=2, review_status="partial")
+        final = _unresolved_record(op_id=plan.operation_id)
+        row = ReviewComment("units.txt", 2, "Include the units.").to_dict()
+        legacy = replace(
+            final, findings_payload=(row,), payload_sha256=canonical_sha256([row])
+        )
+        for result, outputs, should_continue, done in (
+            (final, (retry,), False, 0),
+            (
+                _unresolved_record(op_id=plan.operation_id, review_status="partial"),
+                (complete,),
+                True,
+                1,
+            ),
+            (
+                _unresolved_record(op_id=plan.operation_id, review_status="incomplete"),
+                (complete,),
+                True,
+                1,
+            ),
+            (legacy, (complete,), False, 1),
+            (legacy, (complete, retry), True, 0),
+            (legacy, (retry, complete), True, 0),
+        ):
+            with self.subTest(
+                payload=result.payload_sha256, outputs=[o.attempt for o in outputs]
+            ):
+                records = (plan, *outputs, result)
+
+                def run(body: str):
+                    return execute_v6_maintainer_command(
+                        body=body,
+                        actor="owner",
+                        actor_association="OWNER",
+                        head_sha=HEAD_A,
+                        expected_app_id=APP_ID,
+                        comments=[
+                            _app_comment(format_v6_record_marker(r), comment_id=i)
+                            for i, r in enumerate(records, 1)
+                        ],
+                    )
+
+                self.assertEqual(
+                    run("@reviewsensei review continue").should_trigger_review,
+                    should_continue,
+                )
+                self.assertIn(
+                    f"{done}/1 complete, {1 - done} remaining",
+                    run("@reviewsensei review status").reply_body,
+                )
+
     def test_status_reads_ledger_records_and_reports_remaining_batches(self) -> None:
         fp_block = _finding_fp("src/a.py", 10, "Null deref", blocking=True)
         fp_human = _finding_fp("src/b.py", 20, "Check edge case", blocking=False)
@@ -1132,18 +1274,7 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
                 },
             ),
         )
-        plan = BatchPlanRecord(
-            record_id="old-plan",
-            operation_id="op-old",
-            base_sha=BASE_SHA,
-            merge_base_sha=BASE_SHA,
-            pr_head_sha=HEAD_A,
-            inventory_sha256=INV_SHA_1,
-            policy_digest="a" * 64,
-            configuration_digest="b" * 64,
-            max_provider_calls=1,
-            batches=({"batch_id": "batch-1", "primary_hunk_ids": ["h1"]},),
-        )
+        plan = _one_batch_plan("op-old")
         output = BatchOutputRecord(
             record_id="old-checkpoint",
             operation_id=plan.operation_id,
@@ -1341,6 +1472,48 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
             ).reply_body
             self.assertIn(f"Open blocking findings**: {int(blocking)}", status)
             self.assertIn(f"Open human-decision findings**: {int(human)}", status)
+
+    def test_full_and_short_display_ids_work_in_the_same_command(self) -> None:
+        first, second = (
+            ReviewComment("units.txt", i, f"Include unit {i}.", blocking=True)
+            for i in (1, 2)
+        )
+        first_fp, second_fp = map(finding_instance_fingerprint, (first, second))
+        alias = first_fp[:16] + ("0" if first_fp[16] != "0" else "1") * 48
+        saved = _unresolved_record(
+            findings=[first.to_dict(), {**second.to_dict(), "fingerprint": alias}]
+        )
+        comments = [_app_comment(format_v6_record_marker(saved), comment_id=1)]
+
+        def run(body: str):
+            return execute_v6_maintainer_command(
+                body=body,
+                actor="owner",
+                actor_association="OWNER",
+                head_sha=HEAD_A,
+                comments=comments,
+                expected_app_id=APP_ID,
+            )
+
+        full_id = f"RS-{first_fp.upper()}"
+        short_id = f"RS-{second_fp[:6].upper()}"
+        status = run("@reviewsensei review status").reply_body
+        self.assertIn(f"`{full_id}` units.txt:1", status)
+        self.assertIn(f"`{short_id}` units.txt:2", status)
+        ambiguous = run(f"@reviewsensei override {short_id} RS-{first_fp[:16]}")
+        self.assertEqual(ambiguous.diagnostic, "v6_disposition_target_ambiguous")
+        self.assertIsNone(ambiguous.state_record)
+        self.assertEqual(
+            run(f"@reviewsensei override {first_fp}").resolved_fingerprints,
+            (first_fp,),
+        )
+        together = run(f"@reviewsensei override {full_id} {short_id}")
+        self.assertEqual(together.resolved_fingerprints, (first_fp, second_fp))
+        assert together.state_comment_body is not None
+        comments.append(_app_comment(together.state_comment_body, comment_id=2))
+        self.assertIn(
+            "Open blocking findings**: 0", run("@reviewsensei review status").reply_body
+        )
 
     def test_legacy_prefix_collision_and_same_prose_on_opposite_sides(self) -> None:
         left, right = (

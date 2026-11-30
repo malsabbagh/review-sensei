@@ -702,9 +702,8 @@ def _resolve_threads(
             else:
                 target_fingerprints.update(digests)
 
-    if target_root_id is None and not (
-        target_fingerprints or command_instances or reply_instances
-    ):
+    targeted_instances = command_instances | reply_instances
+    if target_root_id is None and not (target_fingerprints or targeted_instances):
         return (), ()
 
     diagnostics: list[str] = []
@@ -767,16 +766,28 @@ def _resolve_threads(
         }
         instance = _thread_instance(node, root_body, targets)
         current_head = scope is not None and scope[2] == head_sha
-        instance_targeted = current_head and (
-            instance in command_instances or instance in reply_instances
-        )
+        instance_targeted = current_head and instance in targeted_instances
         if requires_human_clearance:
-            if (
-                current_head
-                and instance in authorized_human_clearances
-                and (instance_targeted or candidate_fps & target_fingerprints)
+            if not current_head:
+                continue
+            if instance in authorized_human_clearances and (
+                instance_targeted or candidate_fps & target_fingerprints
             ):
                 candidate_ids.append(thread_id)
+            elif (
+                instance is None
+                and "thread_resolution_instance_unverified" not in diagnostics
+            ):
+                requested = (
+                    authorized_human_clearances
+                    if candidate_fps & target_fingerprints
+                    else authorized_human_clearances & targeted_instances
+                )
+                if any(
+                    requested.intersection(targets.by_digest.get(fp, ()))
+                    for fp in candidate_fps
+                ):
+                    diagnostics.append("thread_resolution_instance_unverified")
             continue
         if instance_targeted:
             candidate_ids.append(thread_id)
