@@ -7,7 +7,12 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from review_sensei_github.errors import GitHubHTTPError, GitHubResponseTooLargeError
+from review_sensei_github.errors import (
+    GitHubHTTPError,
+    GitHubHTTPPermissionError,
+    GitHubHTTPTransientError,
+    GitHubResponseTooLargeError,
+)
 from review_sensei_github.v6_coordinator_client import build_v6_slot_key
 from review_sensei_github.v6_credential_matrix import (
     WORKFLOW_READ_ONLY_SCOPES,
@@ -97,6 +102,7 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
         )
         findings = (
             ReviewComment("src/a.py", 3, "Explain the added value."),
+            ReviewComment("src/a.py", 3, "Document its units.", blocking=True),
             ReviewComment("src/a.py", 1, "Explain the removed value.", side="LEFT"),
             ReviewComment(
                 "src/other.py",
@@ -147,10 +153,10 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
             },
         ]
         payload = (envelope,)
-        for restored, native_diff, expected in (
-            (False, diff, [("src/a.py", 3, "RIGHT"), ("src/a.py", 1, "LEFT")]),
-            (True, diff, [("src/a.py", 3, "RIGHT"), ("src/a.py", 1, "LEFT")]),
-            (True, "", []),
+        for restored, native_diff in (
+            (False, diff),
+            (True, diff),
+            (True, ""),
         ):
             with self.subTest(restored=restored, diff_available=bool(native_diff)):
                 pr = _SimulatedPRSurface()
@@ -198,8 +204,18 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
                 ]
                 self.assertEqual(native["commit_id"], HEAD_A)
                 self.assertEqual(
-                    [(c["path"], c["line"], c["side"]) for c in native["comments"]],
-                    expected,
+                    [
+                        (
+                            c["path"],
+                            c["line"],
+                            c["side"],
+                            c["body"].partition("\n\n<!-- reviewsensei:")[0],
+                        )
+                        for c in native["comments"]
+                    ],
+                    [(f.path, f.line, f.side, f.body) for f in findings[:3]]
+                    if native_diff
+                    else [],
                 )
                 self.assertIn(envelope["review_body"], native["body"])
                 self.assertIn(
@@ -338,6 +354,33 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
                     self.assertEqual(
                         plan.native_lead_body.count("effective_blocking=true"), 2
                     )
+
+    def test_writer_trims_only_the_last_rendered_finding(self):
+        first = ReviewComment("src/a.py", 5, "Earlier value.  ", blocking=True)
+        last = replace(first, body="Final value.  ")
+        rows, _ = _review_result_to_unresolved_payload(
+            ReviewResult("Summary.", (first, last), provider="fixture"),
+            diff_sha256="e" * 64,
+        )
+        _, request, _, _ = self.fixture(_SimulatedPRSurface())
+        rendered = rows[0]["review_body"]
+        for changed_earlier in (False, True):
+            with self.subTest(changed_earlier=changed_earlier):
+                body = (
+                    rendered.replace(first.body, first.body.rstrip())
+                    if changed_earlier
+                    else rendered
+                )
+                saved = _make_unresolved(findings=({**rows[0], "review_body": body},))
+                plan = _plan_review_and_detail_comments(
+                    request, pr_result=saved, payload_sha256=saved.payload_sha256
+                )
+                self.assertEqual(plan.native_lead_body.count("Final value."), 1)
+                if changed_earlier:
+                    self.assertEqual(plan.native_lead_body.count("Earlier value."), 2)
+                    self.assertIn("blocking=true", plan.native_lead_body)
+                else:
+                    self.assertEqual(plan.native_lead_body, rendered)
 
     def test_unique_restored_match_keeps_candidate_and_saved_classification(self):
         finding = ReviewComment(
@@ -602,3 +645,67 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
                 self.assertEqual(
                     extract_v6_record_markers(proof_write["body"]["body"]), (record,)
                 )
+
+    def test_failed_proof_write_preserves_the_definitive_review_rejection(self):
+        slot = build_v6_slot_key(
+            host="github.com",
+            app_id=APP_ID,
+            installation_id=INSTALLATION_ID,
+            base_repo_id=REPO_ID,
+            pr_number=PR_NUMBER,
+        )
+        for raised in (False, True):
+            for proof_error in (
+                GitHubHTTPTransientError("fixture detail"),
+                GitHubHTTPError("fixture detail", http_status=404),
+                GitHubHTTPPermissionError("fixture detail"),
+            ):
+                with self.subTest(
+                    raised=raised, proof_error=type(proof_error).__name__
+                ):
+                    pr = _SimulatedPRSurface()
+                    saved = _make_unresolved()
+                    pr.add_comment(format_v6_record_marker(saved))
+                    attempts = []
+
+                    def handler(call):
+                        if call["method"] == "POST":
+                            if call["path"].endswith("/reviews"):
+                                attempts.append("review")
+                                if raised:
+                                    raise GitHubHTTPError(
+                                        "Review rejected", http_status=422
+                                    )
+                                return 422, {}, {"message": "Review rejected"}
+                            if any(
+                                isinstance(record, NonSubmissionProofRecord)
+                                for record in extract_v6_record_markers(
+                                    call["body"]["body"]
+                                )
+                            ):
+                                attempts.append("proof")
+                                raise proof_error
+                        return pr.handle_app(call)
+
+                    engine, request, _, _ = self.fixture(pr, handler)
+                    summary = []
+                    outcome = engine.recover_and_publish(
+                        replace(
+                            request,
+                            generation=1,
+                            slot_key=slot,
+                            step_summary_sink=summary.append,
+                        )
+                    )
+                    self.assertIsInstance(outcome, RecoveryHold)
+                    self.assertEqual(outcome.blocker, "definitive_github_rejection_422")
+                    self.assertIsNone(outcome.non_submission_proof_comment_id)
+                    self.assertEqual(
+                        outcome.missing_evidence,
+                        (f"non_submission_proof:op-1:{saved.payload_sha256}",),
+                    )
+                    self.assertEqual(attempts, ["review", "proof"])
+                    self.assertEqual(len(summary), 1)
+                    self.assertNotIn("fixture detail", summary[0])
+                    if isinstance(proof_error, GitHubHTTPPermissionError):
+                        self.assertIn("permission", summary[0])

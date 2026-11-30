@@ -3925,6 +3925,7 @@ class V6RecoveryEngine:
         status: int,
         blocker: str,
     ) -> RecoveryHold:
+        proof_note = ""
         try:
             proof_id = self._persist_non_submission_proof(
                 request=request,
@@ -3935,9 +3936,24 @@ class V6RecoveryEngine:
                 http_status=status,
                 diagnostic=blocker,
             )
-        except _AmbiguousWriteOutcomeError:
-            # A failed proof readback cannot change the definitive review response.
+        except GitHubHTTPRateLimitError:
+            raise
+        except (
+            _AmbiguousWriteOutcomeError,
+            GitHubHTTPError,
+            GitHubResponseTooLargeError,
+            TimeoutError,
+            ConnectionError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+        ) as exc:
+            # The proof comment is a separate write. Its failure cannot change
+            # the known native response or authorize another attempt.
             proof_id = None
+            if isinstance(exc, GitHubHTTPPermissionError):
+                proof_note = (
+                    "\nGitHub denied permission to record the non-submission proof.\n"
+                )
         missing = (
             (f"non_submission_proof:{request.operation_id}:{payload_sha256}",)
             if proof_id is None
@@ -3953,7 +3969,8 @@ class V6RecoveryEngine:
                 repository=f"{request.owner}/{request.repo}",
                 pull_request=request.pull_request,
                 pr_head_sha=request.ownership_proof.pr_head_sha,
-            ),
+            )
+            + proof_note,
             sink=request.step_summary_sink,
         )
         return RecoveryHold(

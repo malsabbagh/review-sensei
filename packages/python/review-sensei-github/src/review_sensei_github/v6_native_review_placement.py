@@ -75,7 +75,11 @@ def _unanchored_summary(
                 (finding, row)
             )
 
-    rendered_rows = Counter(_RENDERED_SECTION_BREAK.split(review_body.rstrip("\n")))
+    rendered_sections = _RENDERED_SECTION_BREAK.split(review_body.rstrip("\n"))
+    # The writer strips the assembled summary, so only its final section can
+    # lose trailing whitespace from the finding body. Consume it at most once.
+    final_section: str | None = rendered_sections.pop()
+    rendered_rows = Counter(rendered_sections)
     sections = [review_body]
     for idx, comment in comments:
         path, line, side = comment.get("path"), comment.get("line"), comment.get("side")
@@ -110,9 +114,13 @@ def _unanchored_summary(
             source_index, same_classification = matched
             finding, row = sources.pop(source_index)
             rendered = render_markdown_finding(finding)
-            if same_classification and rendered_rows[rendered]:
-                rendered_rows[rendered] -= 1
-                continue
+            if same_classification:
+                if rendered_rows[rendered]:
+                    rendered_rows[rendered] -= 1
+                    continue
+                if final_section == rendered or final_section == rendered.rstrip():
+                    final_section = None
+                    continue
             comment = {**row, **comment}
             body = finding.body
         # Bare/older results may carry prose or classification only in the
