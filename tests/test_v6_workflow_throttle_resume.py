@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 from review_sensei_github.v6_fresh_analysis import (
     V6FreshAnalysisContext,
     V6PlannedBatch,
 )
 from review_sensei_github.v6_pilot_runner import V6PilotRunner
-from review_sensei_github.v6_recovery_engine import V6RecoveryEngine
+from review_sensei_github.v6_recovery_engine import (
+    V6RecoveryEngine,
+    _split_batch_plan_into_parts,
+)
 from review_sensei_github.v6_recovery_ledger import (
     AdvisoryProgressHint,
     BatchDispatchRecord,
@@ -19,6 +25,7 @@ from review_sensei_github.v6_recovery_ledger import (
     BatchPlanRecord,
     GitHubThrottleCheckpoint,
     OwnerMarkerRecord,
+    ResultPartRecord,
     WriteIntentRecord,
     extract_v6_record_markers,
     format_v6_record_marker,
@@ -27,10 +34,18 @@ from review_sensei_github.v6_throttle_resume import (
     ThrottleLedger,
     workflow_wait_seconds,
 )
+from review_sensei_github.v6_workflow_event import workflow_reader
 
 from review_sensei.errors import ReviewInputError
-from review_sensei.models import ReviewResult
-from tests.test_v6_one_writer_runner import APP_ID, HEAD_A, OWNER, PR_NUMBER, REPO
+from review_sensei.models import ReviewComment, ReviewResult
+from tests.test_v6_one_writer_runner import (
+    APP_ID,
+    HEAD_A,
+    OWNER,
+    PR_NUMBER,
+    REPO,
+    _FakeUrllibResponse,
+)
 from tests.test_v6_wave2b_integration import BASE_SHA, _Wave2BHarness
 
 
@@ -199,6 +214,80 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
             (self.store.generation, len(self.calls), self.pr.reviews), (1, 1, [])
         )
 
+    def test_stale_base_at_wake_blocks_second_writer(self):
+        self._reserve_after_first_output()
+        self.at_wake = lambda: self.pull["base"].update(sha=BASE_SHA[:12] + "d" * 28)
+        rc, outcome = self._invoke_cli("pull_request")
+        self.assertEqual(
+            (rc, outcome["diagnostic"]), (1, "v6_pr_base_mismatch"), outcome
+        )
+        self.assertEqual(
+            (self.store.generation, len(self.calls), self.pr.reviews), (1, 1, [])
+        )
+        self.assertEqual(
+            [r.claimed for r in self._records(GitHubThrottleCheckpoint)], [False]
+        )
+
+    def _throttle_wake_pr_read(self, status, limited_read):
+        self._reserve_after_first_output()
+        reads = []
+
+        def open_pr(request, *, timeout):
+            self.assertEqual(request.get_method(), "GET")
+            self.assertEqual(
+                request.full_url,
+                f"https://api.github.com/repos/{self.slug}/pulls/{PR_NUMBER}",
+            )
+            reads.append(self.now)
+            self.assertLessEqual(
+                len(reads), limited_read, "retried before the new deadline"
+            )
+            if len(reads) < limited_read:
+                return _FakeUrllibResponse(200, self.pull)
+            headers = {"Retry-After": "700"}
+            if status == 403:
+                headers.update(
+                    {
+                        "X-RateLimit-Remaining": "0",
+                        "X-RateLimit-Reset": str(int(self.now + 900)),
+                    }
+                )
+            raise HTTPError(
+                request.full_url,
+                status,
+                "rate limited",
+                headers,
+                io.BytesIO(b'{"message":"rate limit exceeded"}'),
+            )
+
+        with patch("review_sensei_github.v6_workflow_event.build_opener") as build:
+            build.return_value.open.side_effect = open_pr
+            reader = workflow_reader("https://api.github.com", self.slug)
+
+            def wake():
+                self.http.request.side_effect = reader.request
+
+            self.at_wake = wake
+            rc, outcome = self._invoke_cli("pull_request")
+        self.assertEqual((rc, outcome["status"]), (0, "paused"), outcome)
+        self.assertEqual(
+            outcome["resume_after_epoch"], self.now + (900 if status == 403 else 700)
+        )
+        self.assertEqual(reads, [self.start + 600] * limited_read)
+        self.assertEqual(
+            (self.waits, self.store.generation, len(self.calls), self.pr.reviews),
+            ([600], 1, 1, []),
+        )
+        self.assertEqual(
+            [r.claimed for r in self._records(GitHubThrottleCheckpoint)], [False]
+        )
+
+    def test_429_on_wake_pr_read_preserves_retry_after(self):
+        self._throttle_wake_pr_read(429, 1)
+
+    def test_403_on_pre_acquire_pr_read_preserves_later_reset(self):
+        self._throttle_wake_pr_read(403, 2)
+
     def test_clock_rollback_at_resume_entry_returns_pause_without_io(self):
         self._reserve_after_first_output()
         run = V6PilotRunner.run
@@ -264,7 +353,7 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
         )
         self.assertEqual((len(self.calls), self.pr.reviews), (1, []))
 
-    def _resume_with_prior_batch(self, *, drop_plan=False):
+    def _resume_with_prior_batch(self, *, drop_plan=False, before_checkpoint=None):
         # A normal review can reuse paid work from an earlier operation on this head.
         class InterruptedAfterOutput(BaseException):
             pass
@@ -287,6 +376,8 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
                 self._invoke_cli("workflow_dispatch")
         (plan,) = self._records(BatchPlanRecord)
         self.assertEqual(len(self.calls), 1)
+        if before_checkpoint is not None:
+            before_checkpoint()
         read = self.pr.handle_wf
 
         def pause_next_operation(call):
@@ -335,6 +426,132 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
         self.assertEqual(self.waits, [600])
         self.assertEqual(
             (rc, outcome["diagnostic"]), (1, "v6_throttle_progress_unverified"), outcome
+        )
+        self.assertEqual((len(self.calls), self.pr.reviews), (1, []))
+
+    def _partition_first_batch(self):
+        def review(prompt, **kwargs):
+            result = self._review(prompt, **kwargs)
+            if len(self.calls) == 1:
+                return replace(
+                    result,
+                    comments=tuple(
+                        ReviewComment(
+                            path="src/1.py",
+                            line=1,
+                            body=hashlib.shake_256(bytes([i])).hexdigest(4200),
+                        )
+                        for i in range(9)
+                    ),
+                )
+            return result
+
+        self.context.service.review.side_effect = review
+
+    def _remove_prior_output_part(self):
+        parts = self._records(ResultPartRecord)
+        self.assertGreaterEqual(len(parts), 2)
+        self.pr.comments[:] = [
+            c
+            for c in self.pr.comments
+            if parts[-1] not in extract_v6_record_markers(c["body"])
+        ]
+
+    def test_complete_prior_multipart_output_resumes_once(self):
+        self._partition_first_batch()
+        rc, outcome = self._resume_with_prior_batch()
+        self.assertGreaterEqual(
+            len(
+                [
+                    p
+                    for p in self._records(ResultPartRecord)
+                    if p.record_id.startswith("batch-part:")
+                ]
+            ),
+            2,
+        )
+        self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
+        self.assertEqual(
+            [diff for diff, _ in self.calls],
+            [b.diff_text for b in self.context.planned_batches],
+        )
+        self.assertEqual(
+            [r.claimed for r in self._records(GitHubThrottleCheckpoint)], [False, True]
+        )
+
+    def test_prior_part_lost_during_wait_blocks_successor_before_claim(self):
+        self._partition_first_batch()
+        self.at_wake = self._remove_prior_output_part
+        rc, outcome = self._resume_with_prior_batch()
+        self.assertEqual(
+            (rc, outcome["diagnostic"]), (1, "v6_throttle_progress_unverified"), outcome
+        )
+        self.assertEqual(self.store.generation, 2)
+        self.assertEqual(
+            [r.claimed for r in self._records(GitHubThrottleCheckpoint)], [False]
+        )
+        self.assertEqual((self.waits, len(self.calls), self.pr.reviews), ([600], 1, []))
+
+    def test_incomplete_prior_output_already_in_snapshot_cannot_consume_claim(self):
+        self._partition_first_batch()
+        rc, outcome = self._resume_with_prior_batch(
+            before_checkpoint=self._remove_prior_output_part
+        )
+        self.assertEqual(
+            (rc, outcome["diagnostic"]), (1, "v6_throttle_progress_unverified"), outcome
+        )
+        self.assertEqual(
+            [r.claimed for r in self._records(GitHubThrottleCheckpoint)], [False]
+        )
+        self.assertEqual((self.waits, len(self.calls), self.pr.reviews), ([600], 1, []))
+
+    def test_inconsistent_prior_part_count_in_snapshot_cannot_consume_claim(self):
+        self._partition_first_batch()
+
+        def inconsistent_count():
+            part = self._records(ResultPartRecord)[-1]
+            comment = next(
+                c
+                for c in self.pr.comments
+                if part in extract_v6_record_markers(c["body"])
+            )
+            comment["body"] = format_v6_record_marker(
+                replace(part, part_count=part.part_count + 1)
+            )
+
+        rc, outcome = self._resume_with_prior_batch(
+            before_checkpoint=inconsistent_count
+        )
+        self.assertEqual(
+            (rc, outcome["diagnostic"]), (1, "v6_throttle_progress_unverified"), outcome
+        )
+        self.assertEqual(
+            [r.claimed for r in self._records(GitHubThrottleCheckpoint)], [False]
+        )
+        self.assertEqual((len(self.calls), self.pr.reviews), (1, []))
+
+    def test_incomplete_split_plan_in_snapshot_cannot_consume_claim(self):
+        def incomplete_plan():
+            (plan,) = self._records(BatchPlanRecord)
+            _, parts, manifest = _split_batch_plan_into_parts(
+                plan, input_digest=plan.record_id.rsplit(":", 1)[-1]
+            )
+            self.assertEqual(
+                manifest.part_record_ids, tuple(p.record_id for p in parts)
+            )
+            comment = next(
+                c
+                for c in self.pr.comments
+                if plan in extract_v6_record_markers(c["body"])
+            )
+            comment["body"] = format_v6_record_marker(manifest)
+
+        rc, outcome = self._resume_with_prior_batch(before_checkpoint=incomplete_plan)
+        self.assertEqual(
+            (rc, outcome["diagnostic"]), (1, "v6_throttle_progress_unverified"), outcome
+        )
+        self.assertEqual(
+            [r.claimed for r in self._records(GitHubThrottleCheckpoint)], [False]
         )
         self.assertEqual((len(self.calls), self.pr.reviews), (1, []))
 
@@ -442,6 +659,93 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
         self.assertEqual(completed["operation_model_calls_total"], 2)
         self.assertEqual(len(self._records(GitHubThrottleCheckpoint)), 2)
         self.assertEqual(self.store.generation, 2)
+
+    def test_drained_predecessor_checks_pending_deadline_before_successor(self):
+        ticket, _ = self._saved_checkpoint()
+        self.now = ticket.eligible_at - 1
+        for state in ("ACTIVE", "DRAINING", "RECONCILING"):
+            with self.subTest(state=state):
+                self.store.state, self.store.token_cleared = state, False
+                self.store.calls.clear()
+                before = len(self.pr.comments)
+                with patch.object(self, "_sleep") as wait:
+                    rc, outcome = self._invoke_cli("pull_request")
+                self.assertEqual(
+                    (rc, outcome["status"], outcome["resume_after_epoch"]),
+                    (0, "paused", ticket.eligible_at),
+                    outcome,
+                )
+                wait.assert_called_once_with(1)
+                self.assertEqual(
+                    [route.rsplit("/", 1)[-1] for route, _ in self.store.calls],
+                    ["status", "drain"],
+                )
+                self.assertTrue(self.store.token_cleared)
+                self.assertEqual(
+                    (len(self.pr.comments), len(self.calls), self.pr.reviews),
+                    (before, 1, []),
+                )
+        self.now = ticket.eligible_at
+        rc, outcome = self._invoke_cli("pull_request")
+        self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
+        self.assertEqual([t for _, t in self.calls], [self.start, ticket.eligible_at])
+        self.assertEqual(
+            self._records(GitHubThrottleCheckpoint),
+            [ticket, replace(ticket, claimed=True)],
+        )
+
+    def test_drained_predecessor_coalesces_an_already_claimed_wake(self):
+        self._reserve_after_first_output()
+        self.assertEqual(self._invoke_cli("pull_request")[0], 0)
+        self.store.state, self.store.token_cleared = "DRAINING", False
+        self.store.calls.clear()
+        before = (
+            len(self.pr.comments),
+            len(self.pr.reviews),
+            len(self.calls),
+            self.store.generation,
+        )
+        rc, replay = self._invoke_cli("pull_request")
+        self.assertEqual(
+            (rc, replay["diagnostic"]),
+            (0, "v6_throttle_resume_already_claimed"),
+            replay,
+        )
+        self.assertEqual(
+            [route.rsplit("/", 1)[-1] for route, _ in self.store.calls],
+            ["status", "drain"],
+        )
+        self.assertTrue(self.store.token_cleared)
+        self.assertEqual(
+            (
+                len(self.pr.comments),
+                len(self.pr.reviews),
+                len(self.calls),
+                self.store.generation,
+            ),
+            before,
+        )
+
+    def test_active_predecessor_must_finish_before_checkpoint_admission(self):
+        self._saved_checkpoint()
+        self.store.state = "ACTIVE"
+        self.store.token_cleared = self.store.predecessor_terminal = False
+        self.store.calls.clear()
+        rc, outcome = self._invoke_cli("pull_request")
+        self.assertEqual(
+            (rc, outcome["diagnostic"]),
+            (1, "v6_lease_predecessor_not_terminal"),
+            outcome,
+        )
+        self.assertEqual(
+            [route.rsplit("/", 1)[-1] for route, _ in self.store.calls],
+            ["status", "drain"],
+        )
+        self.assertFalse(self.store.token_cleared)
+        self.assertEqual(
+            [r.claimed for r in self._records(GitHubThrottleCheckpoint)], [False]
+        )
+        self.assertEqual((self.waits, len(self.calls), self.pr.reviews), ([], 1, []))
 
     def test_two_wakes_share_one_claim_and_successor_writer(self):
         self._reserve_after_first_output()

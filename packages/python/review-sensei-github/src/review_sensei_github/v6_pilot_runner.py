@@ -1571,6 +1571,10 @@ class V6PilotRunner:
             assert config.workflow_operation is not None
             try:
                 config.workflow_operation.verify()
+            except GitHubHTTPRateLimitError as exc:
+                return self._write_admission_pause(
+                    config, self._pause_resumed_review(resume, exc)
+                )
             except ReviewSenseiError as exc:
                 return self._write_outcome(
                     config,
@@ -1730,6 +1734,66 @@ class V6PilotRunner:
             and slot_status.owner_head_sha != config.head_sha
         )
 
+        if current_state in {"ACTIVE", "DRAINING"} or (
+            current_state == "RECONCILING" and not token_cleared
+        ):
+            try:
+                drain_res = self.coordinator.drain(
+                    slot_key=slot_key,
+                    expected_generation=current_generation,
+                    expected_lease_epoch=current_epoch,
+                    predecessor_anchor_comment_id=anchor_comment_id,
+                )
+            except V6CoordinatorError as exc:
+                diag = exc.diagnostic or "v6_lease_draining"
+                self._emit_hold_summary(
+                    config,
+                    slot_key=slot_key,
+                    blocker=diag,
+                    missing_evidence=(str(exc),),
+                )
+                return self._write_outcome(
+                    config,
+                    V6PilotRunOutcome(
+                        status="hold",
+                        slot_key=slot_key,
+                        coordinator_state=current_state,
+                        generation=current_generation,
+                        lease_epoch=current_epoch,
+                        diagnostic=diag,
+                    ),
+                )
+            current_state = drain_res.state
+            current_generation = drain_res.generation
+            current_epoch = drain_res.lease_epoch
+            token_cleared = drain_res.token_cleared
+            if current_state == "HOLD" or not token_cleared:
+                diag = (
+                    "v6_lease_hold"
+                    if current_state == "HOLD"
+                    else "v6_lease_revocation_uncertain"
+                )
+                self._emit_hold_summary(
+                    config,
+                    slot_key=slot_key,
+                    blocker=diag,
+                    missing_evidence=(
+                        f"revocation_status:{drain_res.revocation_status}",
+                    ),
+                )
+                return self._write_outcome(
+                    config,
+                    V6PilotRunOutcome(
+                        status="hold",
+                        slot_key=slot_key,
+                        coordinator_state=current_state,
+                        generation=current_generation,
+                        lease_epoch=current_epoch,
+                        diagnostic=diag,
+                    ),
+                )
+
+        # Admission uses the safely drained generation before reconciliation or acquisition.
         throttle_ledger: ThrottleLedger | None = None
         admission_comments: list[Mapping[str, Any]] | None = None
         if (
@@ -1854,65 +1918,6 @@ class V6PilotRunner:
                     diagnostic=diag,
                 ),
             )
-
-        if current_state in {"ACTIVE", "DRAINING"} or (
-            current_state == "RECONCILING" and not token_cleared
-        ):
-            try:
-                drain_res = self.coordinator.drain(
-                    slot_key=slot_key,
-                    expected_generation=current_generation,
-                    expected_lease_epoch=current_epoch,
-                    predecessor_anchor_comment_id=anchor_comment_id,
-                )
-            except V6CoordinatorError as exc:
-                diag = exc.diagnostic or "v6_lease_draining"
-                self._emit_hold_summary(
-                    config,
-                    slot_key=slot_key,
-                    blocker=diag,
-                    missing_evidence=(str(exc),),
-                )
-                return self._write_outcome(
-                    config,
-                    V6PilotRunOutcome(
-                        status="hold",
-                        slot_key=slot_key,
-                        coordinator_state=current_state,
-                        generation=current_generation,
-                        lease_epoch=current_epoch,
-                        diagnostic=diag,
-                    ),
-                )
-            current_state = drain_res.state
-            current_generation = drain_res.generation
-            current_epoch = drain_res.lease_epoch
-            token_cleared = drain_res.token_cleared
-            if current_state == "HOLD" or not token_cleared:
-                diag = (
-                    "v6_lease_hold"
-                    if current_state == "HOLD"
-                    else "v6_lease_revocation_uncertain"
-                )
-                self._emit_hold_summary(
-                    config,
-                    slot_key=slot_key,
-                    blocker=diag,
-                    missing_evidence=(
-                        f"revocation_status:{drain_res.revocation_status}",
-                    ),
-                )
-                return self._write_outcome(
-                    config,
-                    V6PilotRunOutcome(
-                        status="hold",
-                        slot_key=slot_key,
-                        coordinator_state=current_state,
-                        generation=current_generation,
-                        lease_epoch=current_epoch,
-                        diagnostic=diag,
-                    ),
-                )
 
         if current_state == "RECONCILING" or inspect_held_predecessor:
             try:
@@ -2225,6 +2230,10 @@ class V6PilotRunner:
             try:
                 config.workflow_operation.verify()
             except ReviewSenseiError as exc:
+                if resume is not None and isinstance(exc, GitHubHTTPRateLimitError):
+                    return self._write_admission_pause(
+                        config, self._pause_resumed_review(resume, exc)
+                    )
                 reason = getattr(exc, "diagnostic", None) or "v6_event_binding_invalid"
                 self._emit_hold_summary(config, slot_key=slot_key, blocker=reason)
                 return self._write_outcome(
@@ -2499,19 +2508,12 @@ class V6PilotRunner:
                     endpoint_id="pr_issue_comments",
                     initial_path=f"/repos/{config.owner}/{config.repo}/issues/{config.pull_request}/comments?per_page=100",
                 )
-                live = ThrottleLedger.from_comments(
-                    config.operation_id,
-                    config.head_sha,
-                    grant.app_id,
+                engine.verify_throttle_claim(
+                    replace(request, base_sha=current_binding.base_sha),
+                    resume,
                     live_comments,
-                    include_prior_batches=not request.full_rescan,
+                    app_id=grant.app_id,
                 )
-                live.verify(resume)
-                if live.claimed is not None or self.clock() < resume.eligible_at:
-                    raise ReviewInputError(
-                        "throttle resume is no longer eligible",
-                        diagnostic="v6_throttle_checkpoint_superseded",
-                    )
                 engine.post_throttle_record(
                     request,
                     replace(resume, claimed=True),

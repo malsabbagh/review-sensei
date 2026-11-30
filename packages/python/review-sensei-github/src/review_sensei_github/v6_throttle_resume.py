@@ -20,6 +20,8 @@ from .v6_recovery_ledger import (
     CompletionReceiptRecord,
     GitHubThrottleCheckpoint,
     OwnerMarkerRecord,
+    ResultPartRecord,
+    V6LedgerRecord,
     WriteIntentRecord,
     canonical_sha256,
     extract_v6_record_markers,
@@ -87,8 +89,8 @@ class ThrottleLedger:
             ledger.observe(comment)
         return ledger
 
-    def observe(self, comment: Mapping[str, Any]) -> None:
-        """Retain digests of authenticated records, never their findings payloads."""
+    def observe(self, comment: Mapping[str, Any]) -> tuple[V6LedgerRecord, ...]:
+        """Return authenticated records to this scan and retain only their digests."""
         body, cid = comment.get("body"), comment.get("id")
         if (
             type(cid) is not int
@@ -102,9 +104,10 @@ class ThrottleLedger:
                 comment, expected_app_id=self.expected_app_id
             )
         ):
-            return
+            return ()
         digests: list[tuple[str, str]] = []
-        for record in extract_v6_record_markers(body, strict=True):
+        records = extract_v6_record_markers(body, strict=True)
+        for record in records:
             if isinstance(record, OwnerMarkerRecord):
                 self.owners.append(record)
             if isinstance(record, GitHubThrottleCheckpoint):
@@ -128,8 +131,13 @@ class ThrottleLedger:
                 if op != self.operation_id and not op.startswith(
                     self.operation_id + ":"
                 ):
-                    if not self.include_prior_batches or not isinstance(
-                        record, _PRIOR_BATCH_RECORDS
+                    if not self.include_prior_batches or not (
+                        isinstance(record, _PRIOR_BATCH_RECORDS)
+                        or (
+                            isinstance(record, ResultPartRecord)
+                            and record.pr_head_sha == self.head_sha
+                            and record.record_id.startswith(f"batch-part:{op}:")
+                        )
                     ):
                         continue
                     if (
@@ -142,6 +150,7 @@ class ThrottleLedger:
                 digests.append((op, canonical_sha256(record_to_dict(record))))
         if digests:
             self.evidence[cid] = digests
+        return records
 
     def observe_write(self, comment: Any) -> None:
         # An incomplete readback cannot establish which records must survive a restart.

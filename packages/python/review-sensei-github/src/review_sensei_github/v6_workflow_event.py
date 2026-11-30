@@ -10,6 +10,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, TypeGuard
+from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from review_sensei.configuration import ProductConfiguration
@@ -27,10 +28,10 @@ from .conversation import (
     authorized_human_comment,
     has_standalone_sensei_mention,
 )
-from .errors import GitHubConversationError, GitHubHTTPError
+from .errors import GitHubConversationError, GitHubHTTPError, GitHubHTTPPermissionError
 from .http import GitHubHttp
 from .trigger import issue_comment_requests_remaining, resolve_issue_comment
-from .v6_credential_matrix import GitHubEventKind
+from .v6_credential_matrix import CredentialKind, GitHubEventKind
 from .v6_fresh_analysis import (
     V6FreshAnalysisError,
     _load_trusted_configuration,
@@ -44,6 +45,7 @@ from .v6_reply_reassessment import (
     load_v6_reassessment_context,
     reassess_v6_human_reply,
 )
+from .v6_transport import classify_github_response
 
 COMMENT_EVENTS = {
     GitHubEventKind.ISSUE_COMMENT,
@@ -84,7 +86,27 @@ def workflow_reader(api_url: str, repository: str) -> GitHubHttp:
     def read(req: Request, *, timeout: float, **kwargs: Any):
         if req.get_method() != "GET" or not req.full_url.startswith(prefix):
             raise refuse("v6_untrusted_context_request")
-        return opener.open(req, timeout=timeout)
+        try:
+            return opener.open(req, timeout=timeout)
+        except HTTPError as exc:
+            if exc.code not in (403, 429) or not re.fullmatch(
+                r"pulls/[1-9][0-9]*", req.full_url[len(prefix) :]
+            ):
+                raise
+            # Classify the PR response before the generic reader discards its headers.
+            with exc:
+                error_body = GitHubHttp._read_bounded_error_body(exc)
+            try:
+                classify_github_response(
+                    exc.code,
+                    exc.headers,
+                    error_body,
+                    credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
+                    endpoint_id="pr_metadata",
+                )
+            except GitHubHTTPPermissionError:
+                pass
+            raise refuse("v6_pr_metadata_invalid") from exc
 
     return GitHubHttp(api_url=api_url, opener=read)
 

@@ -1828,6 +1828,66 @@ def _partition_storage_id(idx: int, part_record_id: str) -> str:
     return f"part_{idx:03d}_{digest}"
 
 
+def _read_partitioned_batch_output(
+    output: BatchOutputRecord,
+    parts: Sequence[ResultPartRecord],
+    request: RecoveryRequest,
+    input_digest: str,
+) -> Mapping[str, Any]:
+    """Verify the authenticated batch parts against their plan, manifest and output."""
+    _, expected_sha, count = output.summary.split(":", 2)
+    expected_count = int(count)
+    head = request.ownership_proof.pr_head_sha
+    prefix = f"batch-part:{output.operation_id}:{head[:12]}:{input_digest}:{output.batch_id}:"
+    ordered = sorted(
+        (
+            part
+            for part in parts
+            if part.operation_id == output.operation_id
+            and part.pr_head_sha == head
+            and part.payload_sha256 == expected_sha
+            and part.record_id.startswith(prefix)
+        ),
+        key=lambda part: part.part_index,
+    )
+    if not ordered or len(ordered) != expected_count:
+        raise ReviewInputError("missing batch output part(s)")
+    binding = _evidence_binding_for_request(request, pr_head_sha=head)
+    documents: dict[str, AuthenticatedPart] = {}
+    for index, part in enumerate(ordered):
+        if (
+            part.part_index != index
+            or part.part_count != expected_count
+            or part.record_id != f"{prefix}{index:03d}"
+            or canonical_sha256(part.part_payload) != part.part_sha256
+        ):
+            raise ReviewInputError("corrupted batch output part")
+        chunk = dict(part.part_payload)
+        chunk.pop("_batch_manifest", None)
+        documents[_partition_storage_id(index, part.record_id)] = AuthenticatedPart(
+            document=_to_json_compatible(chunk), producer=str(binding["producer"])
+        )
+    manifest = ordered[0].part_payload.get("_batch_manifest")
+    if (
+        not isinstance(manifest, Mapping)
+        or not isinstance(manifest.get("parts"), list)
+        or len(manifest["parts"]) != expected_count
+    ):
+        raise ReviewInputError("missing or incomplete batch output manifest")
+    restored = read_partitioned_evidence(
+        manifest,
+        reader=documents.__getitem__,
+        expected_binding=binding,
+        budget=EvidenceReadBudget(),
+    )
+    if (
+        not isinstance(restored, Mapping)
+        or canonical_sha256(dict(restored)) != expected_sha
+    ):
+        raise ReviewInputError("batch output digest mismatch")
+    return restored
+
+
 def _reconstruct_partitioned_result(
     *,
     request: RecoveryRequest,
@@ -2970,6 +3030,93 @@ class V6RecoveryEngine:
             active_run_attempt=active_attempt,
             run_status=run_status,
         )
+
+    def verify_throttle_claim(
+        self,
+        request: RecoveryRequest,
+        ticket: GitHubThrottleCheckpoint,
+        comments: Sequence[Mapping[str, Any]],
+        *,
+        app_id: int,
+    ) -> None:
+        """Verify the checkpoint and its multipart dependencies in the same lease read."""
+        head = request.ownership_proof.pr_head_sha
+        live = ThrottleLedger(
+            request.operation_id, head, app_id, not request.full_rescan
+        )
+        plans: list[BatchPlanRecord | BatchPlanManifestRecord] = []
+        plan_parts: list[BatchPlanPartRecord] = []
+        output_parts: list[ResultPartRecord] = []
+        outputs: dict[str, list[BatchOutputRecord]] = {}
+        settled: set[str] = set()
+        for comment in comments:
+            for record in live.observe(comment):
+                if comment["id"] > ticket.through_comment_id:
+                    continue
+                if isinstance(record, (BatchPlanRecord, BatchPlanManifestRecord)):
+                    if (
+                        record.pr_head_sha == head
+                        and record.base_sha == request.base_sha
+                        and record.policy_digest == request.policy_digest
+                        and record.configuration_digest == request.configuration_digest
+                        and (
+                            record.operation_id == request.operation_id
+                            or not request.full_rescan
+                        )
+                    ):
+                        plans.append(record)
+                elif isinstance(record, BatchPlanPartRecord):
+                    plan_parts.append(record)
+                elif isinstance(record, ResultPartRecord):
+                    output_parts.append(record)
+                elif isinstance(record, BatchOutputRecord):
+                    if not record.findings and record.summary.startswith(
+                        "__partitioned__:"
+                    ):
+                        outputs.setdefault(record.operation_id, []).append(record)
+                elif isinstance(record, (WriteIntentRecord, CompletionReceiptRecord)):
+                    settled.add(record.operation_id)
+        live.verify(ticket)
+        try:
+            for candidate in plans:
+                if (
+                    candidate.operation_id != request.operation_id
+                    and candidate.operation_id in settled
+                    and not request.review_remaining
+                ):
+                    continue
+                plan = (
+                    reconstruct_split_batch_plan(
+                        manifest_rec=candidate, plan_parts=plan_parts
+                    )
+                    if isinstance(candidate, BatchPlanManifestRecord)
+                    else candidate
+                )
+                if plan.operation_id not in outputs:
+                    continue
+                plan_sha = canonical_sha256(record_to_dict(plan))
+                scoped = replace(
+                    request,
+                    merge_base_sha=plan.merge_base_sha,
+                    inventory_sha256=plan.inventory_sha256,
+                )
+                input_digest = _request_input_digest(scoped, pr_head_sha=head)
+                for output in outputs[plan.operation_id]:
+                    if output.plan_sha256 != plan_sha:
+                        raise ReviewInputError("batch output does not match its plan")
+                    _read_partitioned_batch_output(
+                        output, output_parts, scoped, input_digest
+                    )
+        except (ReviewInputError, ValueError, KeyError, IndexError) as exc:
+            raise ReviewInputError(
+                "checkpointed multipart batch evidence is incomplete or inconsistent",
+                diagnostic="v6_throttle_progress_unverified",
+            ) from exc
+        if live.claimed is not None or self.now_fn() < ticket.eligible_at:
+            raise ReviewInputError(
+                "throttle resume is no longer eligible",
+                diagnostic="v6_throttle_checkpoint_superseded",
+            )
 
     def post_throttle_record(
         self,
@@ -6190,70 +6337,9 @@ class V6RecoveryEngine:
                         "__partitioned__:"
                     ):
                         try:
-                            _, exp_bsha, exp_count_s = loaded_summary.split(":", 2)
-                            exp_count = int(exp_count_s)
-                            source_op_id = existing_out.operation_id
-                            bpart_prefix = (
-                                f"batch-part:{source_op_id}:"
-                                f"{context.head_sha[:12]}:{input_digest}:{b.batch_id}:"
+                            restored = _read_partitioned_batch_output(
+                                existing_out, result_parts, scoped_request, input_digest
                             )
-                            bparts = sorted(
-                                (
-                                    p
-                                    for p in result_parts
-                                    if p.operation_id == source_op_id
-                                    and p.pr_head_sha == context.head_sha
-                                    and p.payload_sha256 == exp_bsha
-                                    and p.record_id.startswith(bpart_prefix)
-                                ),
-                                key=lambda p: p.part_index,
-                            )
-                            if len(bparts) != exp_count or [
-                                p.part_index for p in bparts
-                            ] != list(range(exp_count)):
-                                raise ReviewInputError("missing batch output part(s)")
-                            b_binding = _evidence_binding_for_request(
-                                scoped_request, pr_head_sha=context.head_sha
-                            )
-                            # Reassemble raw partitioned JSON parts directly via AuthenticatedPart.
-                            part_map: dict[str, AuthenticatedPart] = {}
-                            for idx_p, part_rec_b in enumerate(bparts):
-                                if (
-                                    canonical_sha256(part_rec_b.part_payload)
-                                    != part_rec_b.part_sha256
-                                ):
-                                    raise ReviewInputError(
-                                        "corrupted batch output part"
-                                    )
-                                chunk_doc = dict(part_rec_b.part_payload)
-                                chunk_doc.pop("_batch_manifest", None)
-                                sid = _partition_storage_id(idx_p, part_rec_b.record_id)
-                                part_map[sid] = AuthenticatedPart(
-                                    document=_to_json_compatible(chunk_doc),
-                                    producer=str(b_binding["producer"]),
-                                )
-                            b_manifest = bparts[0].part_payload.get("_batch_manifest")
-                            if not isinstance(b_manifest, Mapping):
-                                raise ReviewInputError("missing batch output manifest")
-
-                            def _read_bpart(sid: str) -> AuthenticatedPart:
-                                if sid not in part_map:
-                                    raise ReviewInputError(
-                                        f"missing batch output part {sid!r}"
-                                    )
-                                return part_map[sid]
-
-                            restored = read_partitioned_evidence(
-                                b_manifest,
-                                reader=_read_bpart,
-                                expected_binding=b_binding,
-                                budget=EvidenceReadBudget(),
-                            )
-                            if (
-                                not isinstance(restored, Mapping)
-                                or canonical_sha256(dict(restored)) != exp_bsha
-                            ):
-                                raise ReviewInputError("batch output digest mismatch")
                             loaded_summary = str(restored.get("summary") or "")
                             raw_restored_findings = restored.get("findings")
                             if not isinstance(
