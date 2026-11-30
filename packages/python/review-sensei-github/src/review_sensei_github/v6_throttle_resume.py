@@ -43,10 +43,20 @@ _PRIOR_BATCH_RECORDS = (
 
 
 def within_workflow_window(checkpoint: GitHubThrottleCheckpoint) -> bool:
+    """Bound the required wait. An eligible checkpoint can also be recovered later."""
     return (
         checkpoint.eligible_at - checkpoint.paused_at
         <= MAX_WORKFLOW_RESUME_WAIT_SECONDS
     )
+
+
+def workflow_wait_seconds(
+    checkpoint: GitHubThrottleCheckpoint, now: float
+) -> float | None:
+    if not within_workflow_window(checkpoint):
+        return None
+    delay = max(0.0, checkpoint.eligible_at - now)
+    return delay if delay <= MAX_WORKFLOW_RESUME_WAIT_SECONDS else None
 
 
 @dataclass
@@ -216,6 +226,8 @@ class ThrottleLedger:
             and now >= ticket.eligible_at
         )
         if self.claimed is not None:
+            # A later Actions attempt uses normal admission and reconciliation.
+            # It never takes or renews the previous attempt's checkpoint claim.
             return "review" if manual_rerun else "claimed"
         if generation != ticket.generation:
             if manual_rerun:
@@ -224,6 +236,6 @@ class ThrottleLedger:
                 "another writer superseded the throttle checkpoint",
                 diagnostic="v6_throttle_checkpoint_superseded",
             )
-        if manual_rerun and not within_workflow_window(ticket):
-            return "review"
-        return "pending" if expected is None else "resume"
+        if not within_workflow_window(ticket):
+            return "review" if manual_rerun else "pending"
+        return "pending" if expected is None or now < ticket.eligible_at else "resume"

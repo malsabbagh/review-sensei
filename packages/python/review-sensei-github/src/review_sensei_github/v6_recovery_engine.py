@@ -2601,7 +2601,7 @@ class V6RecoveryEngine:
     def _execute_with_throttle(
         self,
         *,
-        request: RecoveryRequest,
+        request: RecoveryRequest | None,
         guard: NoProgressGuard,
         prior_durable_hint: AdvisoryProgressHint | None,
         call_fn: Callable[[float], DualCredentialResponse],
@@ -2636,34 +2636,48 @@ class V6RecoveryEngine:
                     attempt=attempt,
                     now_epoch=now_epoch,
                 )
+                reason = decision.reason
                 if decision.action == "sleep":
                     self.sleeper(decision.wait_seconds)
                     self.remaining_job_seconds = max(
                         0.0, self.remaining_job_seconds - decision.wait_seconds
                     )
-                    attempt += 1
-                    continue
+                    if (
+                        request is not None
+                        or self.now_fn() >= decision.resume_after_epoch
+                    ):
+                        attempt += 1
+                        continue
+                    reason = "v6_throttle_wait_pending"
 
-                checkpoint_hint, reused = self._persist_pause_checkpoint(
-                    request=request,
-                    guard=guard,
-                    prior_durable_hint=prior_durable_hint,
-                    resume_after_epoch=decision.resume_after_epoch,
-                    reason=decision.reason,
-                    now_epoch=now_epoch,
-                )
+                if request is None:
+                    # Admission has a read-only workflow token and no writer lease.
+                    checkpoint_hint, reused = guard.to_advisory_hint(), False
+                else:
+                    checkpoint_hint, reused = self._persist_pause_checkpoint(
+                        request=request,
+                        guard=guard,
+                        prior_durable_hint=prior_durable_hint,
+                        resume_after_epoch=decision.resume_after_epoch,
+                        reason=reason,
+                        now_epoch=now_epoch,
+                    )
                 raise _ThrottlePausedSignal(
                     RecoveryPaused(
-                        operation_id=request.operation_id,
+                        operation_id=request.operation_id
+                        if request is not None
+                        else guard.operation_id,
                         resume_after_epoch=decision.resume_after_epoch,
                         rerun_command=decision.rerun_command
                         or MAINTAINER_RERUN_COMMAND,
                         checkpoint_state=checkpoint_hint,
-                        reason=decision.reason,
+                        reason=reason,
                         reused_prior_durable_state=reused,
                         model_calls_started=0,
                         throttled_credential=rate_err.credential_kind,
-                        can_checkpoint_with_app=(
+                        can_checkpoint_with_app=request is not None
+                        and request.has_active_write_lease
+                        and (
                             rate_err.credential_kind
                             == CredentialKind.WORKFLOW_GITHUB_TOKEN.value
                             or (
@@ -3031,7 +3045,7 @@ class V6RecoveryEngine:
     def _throttled_page_executor(
         self,
         *,
-        request: RecoveryRequest,
+        request: RecoveryRequest | None,
         guard: NoProgressGuard,
         prior_hint: AdvisoryProgressHint | None,
     ) -> Callable[..., DualCredentialResponse]:
@@ -3047,6 +3061,37 @@ class V6RecoveryEngine:
             )
 
         return _exec
+
+    def read_throttle_admission_comments(
+        self,
+        *,
+        operation_id: str,
+        path: str,
+        event: GitHubEventKind,
+        visibility: RepositoryVisibility,
+        granted_scopes: Collection[str],
+        allow_short_waits: bool,
+    ) -> list[Mapping[str, Any]]:
+        """Read the PR ledger before acquiring a writer, retrying only the affected page."""
+        guard = NoProgressGuard(operation_id=operation_id)
+        result = self.paginator.scan_rest(
+            endpoint_id="pr_issue_comments",
+            path=path,
+            event=event,
+            visibility=visibility,
+            granted_scopes=granted_scopes,
+            progress_guard=guard,
+            phase_name="throttle_admission",
+            now_epoch=self.now_fn(),
+            execute_fn=(
+                self._throttled_page_executor(
+                    request=None, guard=guard, prior_hint=None
+                )
+                if allow_short_waits
+                else None
+            ),
+        )
+        return [record.payload for record in result.records]
 
     def _scan_pr_surfaces(
         self,

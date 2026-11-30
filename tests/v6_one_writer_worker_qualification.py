@@ -2828,8 +2828,23 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             )
         )
         send = self.gh_server.RequestHandlerClass._send_json
+        admission_throttled = False
 
         def set_reset(handler, status, payload, *, extra_headers=None):
+            nonlocal admission_throttled
+            if (
+                not admission_throttled
+                and handler.command == "GET"
+                and handler.path.split("?", 1)[0].endswith(f"/issues/{pr}/comments")
+                and self.gh_state.runner_mint_count == 0
+            ):
+                admission_throttled = True
+                return send(
+                    handler,
+                    429,
+                    {"message": "secondary rate limit"},
+                    extra_headers={"Retry-After": "5"},
+                )
             if (
                 status == 201
                 and isinstance(payload, dict)
@@ -2852,7 +2867,10 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             offset = 0.0
             def sleep(seconds):
                 global offset
-                assert offset == 0 and 300 < seconds <= 600, seconds
+                if offset == 0:
+                    assert seconds == 5, seconds
+                else:
+                    assert offset == 5 and 300 < seconds <= 600, seconds
                 offset += seconds
             sys.argv = sys.argv[1:]
             with patch("review_sensei_github.v6_pilot_runner.run_v6_pilot",
@@ -2897,6 +2915,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             timeout=90,
         )
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertTrue(admission_throttled)
         data = json.loads(outcome.read_text())
         self.assertTrue(data.get("workflow_resume_attempted"), data)
         self.assertEqual(

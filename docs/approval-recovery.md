@@ -27,7 +27,9 @@ identifies the commit and the earliest retry time. The running review can wait u
 one hour and resume once with a fresh writer lease. A second comment records the
 claim. If the workflow is cancelled, the wait exceeds that limit, or GitHub prevents
 the App from saving the checkpoint, rerun the original workflow after the reported
-time. The runner rechecks the PR and its saved work before publishing.
+time. A short throttle while reading the PR ledger retries the affected page.
+A long throttle before the writer lease reports the earliest time for a maintainer
+rerun. The runner rechecks the PR and its saved work before publishing.
 
 With a completed v6 review, `@reviewsensei verify` checks its delivery receipt,
 base commit, trusted policy and configuration before applying the current head's

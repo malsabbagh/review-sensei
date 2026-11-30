@@ -95,9 +95,9 @@ from .v6_recovery_ledger import (
 )
 from .v6_review_reads import RAW_BLOB_MEDIA, ReviewJSONReader, read_git_blob
 from .v6_throttle_resume import (
-    MAX_WORKFLOW_RESUME_WAIT_SECONDS,
     ThrottleLedger,
     within_workflow_window,
+    workflow_wait_seconds,
 )
 from .v6_transport import (
     DualCredentialGitHubClient,
@@ -1511,6 +1511,36 @@ class V6PilotRunner:
             operation_model_calls_unknown=True,
         )
 
+    def _write_admission_pause(
+        self, config: V6PilotRunConfig, paused: RecoveryPaused
+    ) -> V6PilotRunOutcome:
+        return self._write_outcome(
+            config,
+            V6PilotRunOutcome(
+                status="paused",
+                diagnostic=paused.reason,
+                recovery_outcome=paused,
+                operation_model_calls_total="unknown",
+            ),
+        )
+
+    def _checkpoint_pause(
+        self, config: V6PilotRunConfig, checkpoint: GitHubThrottleCheckpoint
+    ) -> V6PilotRunOutcome:
+        scheduled = within_workflow_window(checkpoint)
+        return self._write_admission_pause(
+            config,
+            RecoveryPaused(
+                operation_id=checkpoint.operation_id,
+                resume_after_epoch=checkpoint.eligible_at,
+                checkpoint_state=checkpoint.progress,
+                reason="v6_throttle_resume_pending"
+                if scheduled
+                else "v6_throttle_resume_requires_rerun",
+                workflow_checkpoint=checkpoint if scheduled else None,
+            ),
+        )
+
     def run(
         self,
         config: V6PilotRunConfig,
@@ -1525,8 +1555,19 @@ class V6PilotRunner:
             and config.workflow_operation.base_sha is not None
         )
         if resume is not None:
-            if not workflow_review or self.clock() < resume.eligible_at:
-                raise ReviewInputError("GitHub throttle resume is not eligible")
+            if (
+                not workflow_review
+                or resume.operation_id != config.operation_id
+                or resume.pr_head_sha != config.head_sha
+            ):
+                return self._write_outcome(
+                    config,
+                    V6PilotRunOutcome(
+                        status="hold", diagnostic="v6_throttle_checkpoint_superseded"
+                    ),
+                )
+            if workflow_wait_seconds(resume, self.clock()) != 0:
+                return self._checkpoint_pause(config, resume)
             assert config.workflow_operation is not None
             try:
                 config.workflow_operation.verify()
@@ -1701,11 +1742,13 @@ class V6PilotRunner:
             )
         ):
             try:
-                admission_comments = self._paginate_workflow_get(
-                    read_only_client,
-                    config=config,
-                    endpoint_id="pr_issue_comments",
-                    initial_path=f"/repos/{config.owner}/{config.repo}/issues/{config.pull_request}/comments?per_page=100",
+                admission_comments = read_only_engine.read_throttle_admission_comments(
+                    operation_id=config.operation_id,
+                    path=f"/repos/{config.owner}/{config.repo}/issues/{config.pull_request}/comments?per_page=100",
+                    event=config.event,
+                    visibility=config.visibility,
+                    granted_scopes=config.granted_scopes,
+                    allow_short_waits=resume is None,
                 )
                 throttle_ledger = ThrottleLedger.from_comments(
                     config.operation_id,
@@ -1734,32 +1777,13 @@ class V6PilotRunner:
                 if route == "pending":
                     ticket = throttle_ledger.checkpoint
                     assert ticket is not None
-                    return self._write_outcome(
-                        config,
-                        V6PilotRunOutcome(
-                            status="paused",
-                            diagnostic="v6_throttle_resume_pending",
-                            operation_model_calls_total="unknown",
-                            recovery_outcome=RecoveryPaused(
-                                operation_id=ticket.operation_id,
-                                resume_after_epoch=ticket.eligible_at,
-                                checkpoint_state=ticket.progress,
-                                reason="v6_throttle_resume_pending",
-                                workflow_checkpoint=ticket,
-                            ),
-                        ),
-                    )
+                    return self._checkpoint_pause(config, ticket)
+            except _ThrottlePausedSignal as paused:
+                return self._write_admission_pause(config, paused.outcome)
             except ReviewSenseiError as exc:
                 if resume is not None and isinstance(exc, GitHubHTTPRateLimitError):
-                    paused_review = self._pause_resumed_review(resume, exc)
-                    return self._write_outcome(
-                        config,
-                        V6PilotRunOutcome(
-                            status="paused",
-                            diagnostic=paused_review.reason,
-                            recovery_outcome=paused_review,
-                            operation_model_calls_total="unknown",
-                        ),
+                    return self._write_admission_pause(
+                        config, self._pause_resumed_review(resume, exc)
                     )
                 return self._write_outcome(
                     config,
@@ -3094,8 +3118,8 @@ def run_v6_pilot(
     paused = outcome.recovery_outcome
     if isinstance(paused, RecoveryPaused) and paused.workflow_checkpoint is not None:
         ticket = paused.workflow_checkpoint
-        wait = max(0.0, ticket.eligible_at - clock())
-        if within_workflow_window(ticket) and wait <= MAX_WORKFLOW_RESUME_WAIT_SECONDS:
+        wait = workflow_wait_seconds(ticket, clock())
+        if wait is not None:
             if wait:
                 sleeper(wait)
             if clock() >= ticket.eligible_at:

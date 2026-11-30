@@ -230,8 +230,8 @@ class _Wave2BHarness(unittest.TestCase):
             encoding="utf-8",
         )
 
-    def _sleep(self, seconds: float) -> None:
-        self.now += seconds
+    def _sleep(self, _seconds: float) -> None:
+        """Keep the base fixture clock fixed. Timed workflow tests override this hook."""
 
     def _http_get(
         self, method: str, path: str, *, token: str

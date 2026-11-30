@@ -10,7 +10,10 @@ from review_sensei_github.v6_fresh_analysis import (
     V6FreshAnalysisContext,
     V6PlannedBatch,
 )
+from review_sensei_github.v6_pilot_runner import V6PilotRunner
+from review_sensei_github.v6_recovery_engine import V6RecoveryEngine
 from review_sensei_github.v6_recovery_ledger import (
+    AdvisoryProgressHint,
     BatchDispatchRecord,
     BatchOutputRecord,
     BatchPlanRecord,
@@ -20,9 +23,14 @@ from review_sensei_github.v6_recovery_ledger import (
     extract_v6_record_markers,
     format_v6_record_marker,
 )
+from review_sensei_github.v6_throttle_resume import (
+    ThrottleLedger,
+    workflow_wait_seconds,
+)
 
+from review_sensei.errors import ReviewInputError
 from review_sensei.models import ReviewResult
-from tests.test_v6_one_writer_runner import HEAD_A, OWNER, PR_NUMBER, REPO
+from tests.test_v6_one_writer_runner import APP_ID, HEAD_A, OWNER, PR_NUMBER, REPO
 from tests.test_v6_wave2b_integration import BASE_SHA, _Wave2BHarness
 
 
@@ -135,7 +143,15 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
 
     def test_app_reserve_resumes_only_unfinished_batch_and_coalesces_redelivery(self):
         self._reserve_after_first_output()
-        rc, outcome = self._invoke_cli("pull_request")
+        recover = V6RecoveryEngine.recover_and_publish
+        required_checkpoints = []
+
+        def observe_request(engine, request, **kwargs):
+            required_checkpoints.append(request.required_throttle_checkpoint)
+            return recover(engine, request, **kwargs)
+
+        with patch.object(V6RecoveryEngine, "recover_and_publish", observe_request):
+            rc, outcome = self._invoke_cli("pull_request")
         self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
         self.assertEqual(self.waits, [600])
         self.assertEqual([t for _, t in self.calls], [self.start, self.start + 600])
@@ -149,6 +165,8 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
         )
         waiting, claim = self._records(GitHubThrottleCheckpoint)
         self.assertEqual(claim, replace(waiting, claimed=True))
+        self.assertEqual(required_checkpoints, [None, waiting])
+        self.assertTrue(outcome["workflow_resume_attempted"])
         self.assertEqual(waiting.pr_head_sha, HEAD_A)
         self.assertEqual(outcome["operation_model_calls_total"], 2)
         self.assertEqual(outcome["model_calls_started"], 2)
@@ -180,6 +198,51 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
         self.assertEqual(
             (self.store.generation, len(self.calls), self.pr.reviews), (1, 1, [])
         )
+
+    def test_clock_rollback_at_resume_entry_returns_pause_without_io(self):
+        self._reserve_after_first_output()
+        run = V6PilotRunner.run
+
+        def roll_back(runner, config, *, resume=None):
+            if resume is None:
+                return run(runner, config)
+            self.now = resume.eligible_at - 1
+            before = len(self.store.calls), self.http.request.call_count
+            outcome = run(runner, config, resume=resume)
+            self.assertEqual(
+                (len(self.store.calls), self.http.request.call_count), before
+            )
+            return outcome
+
+        with patch.object(V6PilotRunner, "run", roll_back):
+            rc, outcome = self._invoke_cli("pull_request")
+        self.assertEqual(
+            (rc, outcome["status"], outcome["diagnostic"]),
+            (0, "paused", "v6_throttle_resume_pending"),
+            outcome,
+        )
+        self.assertEqual(outcome["resume_after_epoch"], self.start + 600)
+        self.assertEqual(
+            (self.waits, len(self.calls), self.store.generation), ([600], 1, 1)
+        )
+        self.assertEqual(len(self._records(GitHubThrottleCheckpoint)), 1)
+
+    def test_trusted_policy_disabling_writes_at_wake_skips_before_claim(self):
+        self._reserve_after_first_output()
+        self.at_wake = lambda: (self.tmp / ".reviewsensei.yml").write_text(
+            "schema: 1\ngithub:\n  writes: false\n  automatic_reviews: true\n",
+            encoding="utf-8",
+        )
+        rc, outcome = self._invoke_cli("pull_request")
+        self.assertEqual(
+            (rc, outcome["status"], outcome["diagnostic"]),
+            (0, "skipped", "v6_policy_writes_disabled"),
+            outcome,
+        )
+        self.assertEqual(
+            (self.store.generation, len(self.calls), self.pr.reviews), (1, 1, [])
+        )
+        self.assertEqual(len(self._records(GitHubThrottleCheckpoint)), 1)
 
     def test_missing_checkpointed_output_blocks_inference_and_publication(self):
         self._reserve_after_first_output()
@@ -256,6 +319,16 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
             [b.diff_text for b in self.context.planned_batches],
         )
         self.assertEqual(outcome["model_calls_started"], 1)
+        ticket, _ = self._records(GitHubThrottleCheckpoint)
+        for comments in (self.pr.comments, reversed(self.pr.comments)):
+            ledger = ThrottleLedger.from_comments(
+                ticket.operation_id,
+                HEAD_A,
+                APP_ID,
+                comments,
+                include_prior_batches=True,
+            )
+            ledger.verify(ticket)
 
     def test_missing_prior_operations_same_head_plan_blocks_resume(self):
         rc, outcome = self._resume_with_prior_batch(drop_plan=True)
@@ -291,6 +364,59 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
         self.assertEqual(self.waits, [610])
         self.assertEqual(len(self._records(GitHubThrottleCheckpoint)), 2)
         self.assertEqual(len(self.calls), 2)
+
+    def test_fresh_admission_retries_only_the_limited_page_at_its_deadline(self):
+        read = self.pr.handle_wf
+        pages = []
+        path = f"/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}/comments"
+
+        def limited(call):
+            if self.store.generation or not call["path"].startswith(path + "?"):
+                return read(call)
+            page = 2 if "page=2&" in call["path"] else 1
+            pages.append((page, self.now))
+            if page == 1:
+                return (
+                    200,
+                    {
+                        "Link": f'<https://api.github.com{path}?page=2&per_page=100&sort=created&direction=asc>; rel="next"'
+                    },
+                    [{"id": 1, "body": "fixture"}],
+                )
+            if len(pages) == 2:
+                return 429, {"Retry-After": "5"}, {"message": "secondary rate limit"}
+            self.assertGreaterEqual(self.now, self.start + 5)
+            return 200, {}, []
+
+        def idle_sleep(seconds):
+            self.assertEqual(
+                (self.store.state, self.store.generation, self.calls), ("IDLE", 0, [])
+            )
+            self.waits.append(seconds)
+            self.now += seconds
+
+        with (
+            patch.object(self.pr, "handle_wf", side_effect=limited),
+            patch.object(self, "_sleep", idle_sleep),
+        ):
+            rc, outcome = self._invoke_cli("pull_request")
+        self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
+        self.assertEqual(pages, [(1, self.start), (2, self.start), (2, self.start + 5)])
+        self.assertEqual((self.waits, self.store.generation), ([5], 1))
+        self.assertEqual(self._records(GitHubThrottleCheckpoint), [])
+
+    def test_long_throttle_at_fresh_admission_reports_reset_without_writer(self):
+        with patch.object(
+            self.pr, "handle_wf", return_value=(429, {"Retry-After": "610"}, {})
+        ) as read:
+            rc, outcome = self._invoke_cli("pull_request")
+        self.assertEqual((rc, outcome["status"]), (0, "paused"), outcome)
+        self.assertEqual(outcome["resume_after_epoch"], self.start + 610)
+        self.assertEqual(
+            (read.call_count, self.store.generation, self.waits, self.calls),
+            (1, 0, [], []),
+        )
+        self.assertEqual(self.pr.comments, [])
 
     def test_provider_budget_pause_never_schedules(self):
         self.context = replace(self.context, max_provider_calls=1)
@@ -337,6 +463,72 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
             [review["state"] for review in self.pr.reviews], ["COMMENTED", "APPROVED"]
         )
         self.assertEqual(len(self.calls), 2)
+
+    def _saved_checkpoint(self):
+        self._reserve_after_first_output()
+        with patch.object(self, "_sleep", return_value=None):
+            rc, outcome = self._invoke_cli("pull_request")
+        self.assertEqual((rc, outcome["status"]), (0, "paused"), outcome)
+        (ticket,) = self._records(GitHubThrottleCheckpoint)
+        self.assertIsInstance(ticket.progress, AdvisoryProgressHint)
+        ledger = ThrottleLedger.from_comments(
+            ticket.operation_id,
+            HEAD_A,
+            APP_ID,
+            self.pr.comments,
+            include_prior_batches=True,
+        )
+        return ticket, ledger
+
+    def test_duplicate_comment_metadata_coalesces_and_conflicting_schedules_hold(self):
+        ticket, ledger = self._saved_checkpoint()
+        comment = next(
+            c
+            for c in self.pr.comments
+            if ticket in extract_v6_record_markers(c["body"])
+        )
+        duplicate = dict(
+            comment, id=comment["id"] + 100, created_at="2026-11-30T00:00:00Z"
+        )
+        ledger.observe(duplicate)
+        ledger.verify(ticket)
+        different = replace(ticket, eligible_at=ticket.eligible_at + 1)
+        with self.assertRaises(ReviewInputError) as caught:
+            ledger.observe(dict(duplicate, body=format_v6_record_marker(different)))
+        self.assertEqual(caught.exception.diagnostic, "v6_throttle_checkpoint_conflict")
+
+    def test_checkpoint_digest_generation_and_manual_rerun_invariants(self):
+        ticket, ledger = self._saved_checkpoint()
+        wrong_digest = replace(ticket, evidence_sha256="0" * 64)
+        with self.assertRaises(ReviewInputError) as caught:
+            replace(ledger, checkpoint=wrong_digest).verify(wrong_digest)
+        self.assertEqual(caught.exception.diagnostic, "v6_throttle_progress_unverified")
+        with self.assertRaises(ReviewInputError) as caught:
+            ledger.verify(replace(ticket, claimed=True))
+        self.assertEqual(
+            caught.exception.diagnostic, "v6_throttle_checkpoint_unverified"
+        )
+
+        successor = dict(
+            generation=ticket.generation + 1,
+            run_id=ticket.run_id,
+            now=ticket.eligible_at,
+        )
+        with self.assertRaises(ReviewInputError) as caught:
+            ledger.route(None, run_attempt=ticket.run_attempt, **successor)
+        self.assertEqual(
+            caught.exception.diagnostic, "v6_throttle_checkpoint_superseded"
+        )
+        claim = replace(ticket, claimed=True)
+        claimed = replace(ledger, claimed=claim)
+        self.assertEqual(
+            claimed.route(None, run_attempt=ticket.run_attempt, **successor), "claimed"
+        )
+        self.assertEqual(
+            claimed.route(None, run_attempt=ticket.run_attempt + 1, **successor),
+            "review",
+        )
+        self.assertEqual(claimed.claimed, claim)
 
     def test_uncertain_native_intent_blocks_resume_publication(self):
         self._reserve_after_first_output()
@@ -469,6 +661,7 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
                 return (
                     403,
                     {
+                        "Retry-After": "330",
                         "X-RateLimit-Remaining": "0",
                         "X-RateLimit-Reset": str(int(self.start) + 7200),
                     },
@@ -481,6 +674,16 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
         self.assertEqual((rc, outcome["status"]), (0, "paused"), outcome)
         (ticket,) = self._records(GitHubThrottleCheckpoint)
         self.assertEqual(ticket.eligible_at, self.start + 7200)
+        self.now += 7200
+        rc, replay = self._invoke_cli("pull_request")
+        self.assertEqual(
+            (rc, replay["status"], replay["diagnostic"]),
+            (0, "paused", "v6_throttle_resume_requires_rerun"),
+            replay,
+        )
+        self.assertNotIn("workflow_resume_attempted", replay)
+        self.assertIsNone(workflow_wait_seconds(ticket, self.now))
+        self.assertEqual(self.store.generation, 1)
         self.assertEqual((self.waits, self.calls, self.pr.reviews), ([], [], []))
 
     def test_hard_app_throttle_cannot_authorize_a_checkpoint(self):
