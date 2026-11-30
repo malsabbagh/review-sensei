@@ -21,6 +21,17 @@ ReviewSensei v6 replaces fixed recovery read and page-count ceilings with GitHub
 6. **REST and GraphQL HTTP 200 throttling separated from 403 permission errors.** Quota tracking separates `GITHUB_TOKEN` and the App installation token. REST `403`/`429` rate-limit headers and GraphQL HTTP `200` `RATE_LIMITED` responses are classified as throttling, whereas `403` responses without rate-limit indicators fail closed immediately as permission errors without retry or App fallback.
 7. **Maintainer-rerun resume in v6.0 and `v5` pinned until release gate.** Short rate-limit waits honor `Retry-After`/reset within the job cap; long waits persist durable PR state, publish a `paused-rate-limited` check status with `resume_after`, and exit cleanly for a maintainer rerun (`@reviewsensei verify` or Actions rerun), keeping the broker 100% stateless. `PUBLIC_WORKFLOW_TAG` remains pinned to `v5` until all v6 release gates pass.
 
+### Incomplete analysis on a PR head
+
+A paid batch attempt can establish incomplete coverage without leaving a
+publication in doubt. The runner records a bounded reason from the review
+service and reuses a validated coverage receipt only within its original
+resource tracker. It withholds publication until every planned batch is covered.
+The next head gets independent analysis after normal writer reconciliation.
+Legacy partial markers recorded call counts without the response accounting
+needed to classify a stop. An existing durable writer hold therefore still
+requires reconciliation even after a push.
+
 ## Consequences
 
 The Python runner decodes REST and GraphQL records incrementally, checks the

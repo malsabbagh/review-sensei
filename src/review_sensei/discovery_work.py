@@ -381,8 +381,8 @@ def discover(
     failed = False
     actual_failure = False
     clean_limit_stop = False
+    analysis_accounted = True
     comment_stage = False
-    scope_wave_used = not allow_expansion
     context_diagnostics: list[dict[str, object]] = []
     overflow_details: list[PromptOverflowDetail] = []
     refusal_reasons: dict[str, int] = {}
@@ -617,13 +617,17 @@ def discover(
         bundle = EvidenceBundle(
             snapshot, tuple(evidence), analysis.enumeration_complete
         )
+        max_chunks = work.max_chunks
+        remaining_chunks = tracker.remaining_discovery_chunks
+        if remaining_chunks is not None:
+            max_chunks = min(max_chunks, remaining_chunks[stage.name])
         plan = plan_work(
             "discovery",
             bundle,
             requirements,
             budgets=budgets,
             render=render,
-            max_batches=min(work.max_chunks, window_batch_limit),
+            max_batches=min(max_chunks, window_batch_limit),
             correction=_PROVIDER_OUTPUT_CORRECTION,
             authority_digest=evidence_digest(
                 {
@@ -740,6 +744,8 @@ def discover(
         if coverage_decision.skip_provider:
             stage_summary[stage.name] = "skipped"
             continue
+        if remaining_chunks is not None:
+            remaining_chunks[stage.name] -= len(plan.batches)
         execution = execute_plan(
             plan,
             provider=stage_provider,
@@ -767,6 +773,10 @@ def discover(
                 exc, (ReviewFormatError, json.JSONDecodeError)
             ),
         )
+        analysis_accounted &= (
+            execution.attempt_accounting_complete
+            and execution.response_bytes_reserved == 0
+        )
         scopes = tuple(
             dict.fromkeys(
                 scope
@@ -776,10 +786,10 @@ def discover(
         )
         bridge_pending = []
         if scopes:
-            if scope_wave_used:
+            if not allow_expansion or tracker.discovery_expansion_used:
                 bridge_pending = list(scopes)
             else:
-                scope_wave_used = True
+                tracker.discovery_expansion_used = True
                 whole_records = {
                     record.canonical_path: EvidenceRecord.from_diff_record(
                         record, snapshot
@@ -865,12 +875,20 @@ def discover(
                         == value
                     ),
                 )
+                analysis_accounted &= (
+                    bridge.attempt_accounting_complete
+                    and bridge.response_bytes_reserved == 0
+                )
+                for _, reason in bridge.pending:
+                    refusal_reasons[reason] = refusal_reasons.get(reason, 0) + 1
                 failed_bridge_ids = set(bridge.pending_ids)
                 bridge_pending.extend(
                     scope
                     for scope in scopes
                     if "bridge:" + evidence_digest(scope.to_dict()) in failed_bridge_ids
                 )
+            if bridge_pending:
+                refusal_reasons["scope-expansion-pending"] = len(bridge_pending)
             for scope in bridge_pending:
                 actual_failure = True
                 failed = True
@@ -1186,6 +1204,8 @@ def discover(
         pull_request_number=request.pull_request_number,
         diagnostic=run_diagnostic,
         context_admission=context_admission,
+        pending_reasons=tuple(sorted(refusal_reasons)),
+        analysis_accounted=analysis_accounted and coverage.enumeration_complete,
         bounded_stop=(
             status == "partial"
             and clean_limit_stop

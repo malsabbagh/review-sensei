@@ -108,6 +108,7 @@ class WorkflowOperation:
     command_actor_user_type: str | None = None
     command_kind: str | None = None
     base_sha: str | None = None
+    full_rescan: bool = False
 
 
 def resolve_workflow_event(
@@ -265,6 +266,8 @@ def resolve_workflow_event(
             verify_review,
             review_remaining=review_remaining,
             base_sha=base,
+            full_rescan=event is GitHubEventKind.WORKFLOW_DISPATCH
+            and not review_remaining,
         )
     comment = _object(payload.get("comment"))
     author = _object(comment.get("user"))
@@ -366,6 +369,7 @@ def resolve_workflow_event(
                 source_id,
                 review_remaining=is_remaining,
                 base_sha=base,
+                full_rescan=not is_remaining,
             )
         if route == "command":
             is_command = True

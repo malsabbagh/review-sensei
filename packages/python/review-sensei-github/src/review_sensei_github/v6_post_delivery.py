@@ -90,6 +90,7 @@ from .v6_recovery_ledger import (
     _to_json_compatible,
     canonical_sha256,
     extract_v6_record_markers,
+    format_v6_record_comment,
     format_v6_record_marker,
     redact_secrets,
     verify_app_authored_record,
@@ -1754,7 +1755,7 @@ def _publish_eligible_approval(
             visibility=visibility,
             granted_scopes=granted_scopes,
             credential_kind=CredentialKind.APP_BROKER,
-            body={"body": format_v6_record_marker(record)},
+            body={"body": format_v6_record_comment(record)},
             now_epoch=now_epoch,
             allow_checkpoint_reserve_override=isinstance(
                 record, (CompletionReceiptRecord, NonSubmissionProofRecord)

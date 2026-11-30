@@ -988,6 +988,15 @@ class BatchAttemptRecord:
     diagnostic: str
     schema: str = BATCH_ATTEMPT_SCHEMA
 
+    @property
+    def confirmed_analysis_stop(self) -> bool:
+        kind, _, reason = self.diagnostic.partition(":")
+        return (
+            self.status == "partial"
+            and kind == "v6_batch_partial"
+            and reason in PARTIAL_BATCH_REASONS
+        )
+
     def __post_init__(self) -> None:
         if self.schema != BATCH_ATTEMPT_SCHEMA:
             raise ReviewInputError(
@@ -2418,6 +2427,87 @@ def format_v6_record_marker(record: V6LedgerRecord) -> str:
             diagnostic="v6_marker_too_large",
         )
     return marker
+
+
+PARTIAL_BATCH_REASONS = {
+    "invalid_provider_output": "The provider response could not be validated.",
+    "provider_failed": "The provider request failed.",
+    "provider_identity_changed": "The configured provider changed during the request.",
+    "deadline_exceeded": "The review deadline expired.",
+    "planning-deadline-exceeded": "The review deadline expired during planning.",
+    "mandatory-context-and-evidence-oversized": "Required context and diff exceeded the prompt limit.",
+    "required-evidence-oversized": "Required diff evidence exceeded the batch limit.",
+    "required-evidence-missing": "Required diff evidence was unavailable.",
+    "host-context-output-oversized": "Required context exceeded the output limit.",
+    "host-context-diagnostics-oversized": "Required context diagnostics exceeded the size limit.",
+    "scope-expansion-pending": "Additional review context was required.",
+    "prompt_budget": "The prompt budget was exhausted.",
+    "output_budget": "The output budget was exhausted.",
+    "transport_retry_exhausted": "The transport retry budget was exhausted.",
+    "provider-call-budget": "The batch reached its allocation of provider calls.",
+    "discovery-chunk-limit": "The batch reached its discovery chunk limit.",
+    "provider_call_limit": "The provider call budget was exhausted.",
+    "no-progress": "The remaining review made no verified progress.",
+}
+
+
+def _count_label(count: int, singular: str, plural: str) -> str:
+    return f"{count} {singular if count == 1 else plural}"
+
+
+def format_v6_record_comment(record: V6LedgerRecord) -> str:
+    """Render a checkpoint for GitHub readers and keep its verified marker intact."""
+    marker = format_v6_record_marker(record)
+    if isinstance(record, WriteIntentRecord):
+        # Installed readers bind a writer to this exact standalone intent body.
+        return marker
+    if isinstance(record, BatchPlanRecord):
+        batches = _count_label(len(record.batches), "batch", "batches")
+        hunks = _count_label(
+            sum(len(batch["primary_hunk_ids"]) for batch in record.batches),
+            "diff hunk",
+            "diff hunks",
+        )
+        caption = f"ReviewSensei planned {batches} covering {hunks}."
+    elif isinstance(record, BatchOutputRecord):
+        hunks = _count_label(len(record.hunk_ids_reviewed), "diff hunk", "diff hunks")
+        caption = f"ReviewSensei saved a batch result covering {hunks}."
+    elif isinstance(record, BatchAttemptRecord):
+        calls = _count_label(record.provider_calls, "provider call", "provider calls")
+        caption = (
+            f"ReviewSensei recorded {calls} for this batch. Its review is incomplete."
+        )
+        reason = PARTIAL_BATCH_REASONS.get(record.diagnostic.partition(":")[2])
+        if reason:
+            caption += f" {reason}"
+    else:
+        caption = {
+            BATCH_DISPATCH_SCHEMA: "ReviewSensei is starting a batch of changes.",
+            BATCH_PLAN_PART_SCHEMA: "ReviewSensei saved part of the batch plan.",
+            BATCH_PLAN_MANIFEST_SCHEMA: "ReviewSensei saved the complete batch plan.",
+            OWNER_SCHEMA: "ReviewSensei recorded which workflow run owns this review.",
+            HOLD_SCHEMA: "ReviewSensei put this review on hold. Open the review workflow for details.",
+            UNRESOLVED_RESULT_SCHEMA: "ReviewSensei saved the review result for publication.",
+            RESULT_PART_SCHEMA: "ReviewSensei saved part of the review result.",
+            RESULT_MANIFEST_SCHEMA: "ReviewSensei recorded the parts of the saved review result.",
+            RECEIPT_SCHEMA: "ReviewSensei confirmed a GitHub write and saved its receipt.",
+            NON_SUBMISSION_SCHEMA: "ReviewSensei verified that a planned GitHub write was never submitted.",
+            PROGRESS_HINT_SCHEMA: "ReviewSensei saved a progress checkpoint.",
+            MAINTAINER_STATE_SCHEMA: "ReviewSensei recorded a maintainer command.",
+        }[record.schema]
+    body = f"{marker}\n\n{caption}"
+    if len(body.encode("utf-8")) > MAX_MARKER_ENCODED_BYTES:
+        if not isinstance(
+            record, (BatchPlanRecord, BatchOutputRecord, UnresolvedResultRecord)
+        ):
+            # The original record fits. An optional caption cannot displace an
+            # unsplittable receipt or invalidate a historical maximum-size state.
+            return marker
+        raise V6LedgerIntegrityError(
+            "v6 checkpoint comment exceeds the maximum encoded size",
+            diagnostic="v6_marker_too_large",
+        )
+    return body
 
 
 def _reject_json_constant(constant: str) -> Any:
