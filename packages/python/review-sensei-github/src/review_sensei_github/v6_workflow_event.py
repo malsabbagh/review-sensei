@@ -50,6 +50,11 @@ COMMENT_EVENTS = {
     GitHubEventKind.PULL_REQUEST_REVIEW_COMMENT,
 }
 _SHA = re.compile("[0-9a-f]{40}")
+_APP_ATTRIBUTED = "v6_mention_skipped_app_attributed"
+_APP_ATTRIBUTED_MESSAGE = (
+    f"{_APP_ATTRIBUTED}. GitHub attributes this comment to an App. "
+    "An authorized maintainer must post the mention or command directly on the pull request."
+)
 
 
 def refuse(reason: str) -> ReviewInputError:
@@ -316,7 +321,14 @@ def resolve_workflow_event(
         except (GitHubConversationError, GitHubHTTPError) as exc:
             raise refuse("v6_mention_binding_invalid") from exc
         if not isinstance(result, PreparedConversation):
+            if result.status == "skipped_app_attributed":
+                raise ReviewInputError(
+                    _APP_ATTRIBUTED_MESSAGE, diagnostic=_APP_ATTRIBUTED
+                )
             raise refuse("v6_mention_" + result.status)
+        # A direct-looking REST response cannot clear App attribution in the event.
+        if comment.get("performed_via_github_app") is not None:
+            raise refuse("v6_mention_skipped_unauthorized")
         return result
 
     def verify_source() -> None:
@@ -677,5 +689,14 @@ def plan_workflow() -> None:
         print("artifacts=" + config.github.artifacts, file=output)
 
 
+def main() -> None:
+    try:
+        plan_workflow()
+    except ReviewInputError as exc:
+        if exc.diagnostic != _APP_ATTRIBUTED:
+            raise
+        raise SystemExit(f"::error::{_APP_ATTRIBUTED_MESSAGE}") from None
+
+
 if __name__ == "__main__":
-    plan_workflow()
+    main()
