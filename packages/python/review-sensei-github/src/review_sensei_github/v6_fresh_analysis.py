@@ -1962,6 +1962,10 @@ def _load_trusted_configuration(policy_root: Path | None) -> ProductConfiguratio
 
 
 V6_FINDING_CLASSIFICATION = "validated-inputs-v1"
+V6_REVIEW_ENVELOPE_VERSION = "reviewsensei:v6:review_envelope:v1"
+_REVIEW_ENVELOPE_HINT_KEYS = frozenset(
+    {"_v6_review_envelope", "review_body", "comments", "event"}
+)
 
 
 def serialize_v6_finding(comment: ReviewComment) -> dict[str, object]:
@@ -1982,12 +1986,33 @@ def restore_v6_finding(finding: Mapping[str, Any]) -> ReviewComment:
     return ReviewComment(**finding)
 
 
+def v6_review_envelope_from_payloads(
+    payloads: Sequence[Mapping[str, Any]],
+) -> Mapping[str, Any] | None:
+    """Distinguish standalone payloads from a single supported review envelope."""
+    if not all(isinstance(item, Mapping) for item in payloads):
+        raise ReviewInputError(
+            "malformed v6 review payload", diagnostic="v6_invalid_review_envelope"
+        )
+    if not any(_REVIEW_ENVELOPE_HINT_KEYS.intersection(item) for item in payloads):
+        return None
+    if len(payloads) != 1:
+        raise ReviewInputError(
+            "review envelope findings_payload must contain exactly one envelope mapping",
+            diagnostic="v6_invalid_review_envelope",
+        )
+    envelope = payloads[0]
+    if envelope.get("_v6_review_envelope") != V6_REVIEW_ENVELOPE_VERSION:
+        raise ReviewInputError(
+            "malformed v6 review envelope", diagnostic="v6_invalid_review_envelope"
+        )
+    return envelope
+
+
 def require_saved_review_classification(payloads: Sequence[Mapping[str, Any]]) -> None:
     """Require the assembly-time classification proof before reusing a batch verdict."""
-    if len(payloads) != 1 or not isinstance(payloads[0], Mapping):
-        return
-    envelope = payloads[0]
-    if envelope.get("_v6_review_envelope") != "reviewsensei:v6:review_envelope:v1":
+    envelope = v6_review_envelope_from_payloads(payloads)
+    if envelope is None:
         return
     # Accepted coverage can qualify a partial review for the same verdict.
     if envelope.get("review_status") in ("complete", "partial"):
@@ -2067,7 +2092,7 @@ def _review_result_to_unresolved_payload(
                 }
             )
     envelope: dict[str, Any] = {
-        "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
+        "_v6_review_envelope": V6_REVIEW_ENVELOPE_VERSION,
         "review_body": review_body,
         "event": "COMMENT",
         "comments": inline_comments,

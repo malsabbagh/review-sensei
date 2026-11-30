@@ -915,6 +915,35 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             ["COMMENTED", "COMMENTED", "APPROVED"],
         )
 
+    def test_verify_holds_a_newer_multi_envelope_review(self) -> None:
+        self._seed_review_envelope_and_thread(comments=())
+        (earlier,) = extract_v6_record_markers(self.pr.comments[0]["body"])
+        payloads = (earlier.findings_payload[0], earlier.findings_payload[0])
+        newer = replace(
+            earlier,
+            record_id="result:later",
+            operation_id="later",
+            findings_payload=payloads,
+            payload_sha256=canonical_sha256(payloads),
+        )
+        for source_id, partitioned in ((615, False), (616, True)):
+            with (
+                self.subTest(partitioned=partitioned),
+                patch.object(self.pr, "comments", list(self.pr.comments)),
+            ):
+                if partitioned:
+                    self._append_partitioned_result(newer)
+                else:
+                    self.pr.add_comment(format_v6_record_marker(newer))
+                _, held = self._verify(source_id)
+                self.assertEqual(
+                    held["diagnostic"], "approval_review_result_unverified", held
+                )
+                self.assertNotEqual(held["check_conclusion"], "success")
+                self.assertNotIn("approval_review_id", held)
+                self.assertEqual(held["model_calls_started"], 0)
+                self.assertEqual([r["state"] for r in self.pr.reviews], ["COMMENTED"])
+
     def test_verify_holds_when_latest_partition_is_unreceipted_or_incomplete(
         self,
     ) -> None:
@@ -1876,7 +1905,7 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
                         "review_sensei_github.v6_pilot_runner._build_fresh_analysis_context_loader",
                         return_value=None,
                     )
-                    if missing == "needs_human"
+                    if missing in {"finding_classification", "needs_human"}
                     else nullcontext()
                 )
                 with (
@@ -1890,6 +1919,13 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
                         held["diagnostic"], "v6_batch_findings_unverified", held
                     )
                     self.assertEqual(held["missing_evidence"], [result.record_id])
+                    self.assertIn(
+                        "v6_batch_findings_unverified",
+                        (self.tmp / "summary").read_text(),
+                    )
+                    check_summary = self.pr.check_runs[-1]["output"]["summary"]
+                    self.assertIn("v6_batch_findings_unverified", check_summary)
+                    self.assertIn(result.record_id, check_summary)
                     self.assertEqual(held["model_calls_started"], 0)
                     self.assertEqual(held["operation_model_calls_total"], 1)
                     self.assertNotEqual(held["check_conclusion"], "success")

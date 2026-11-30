@@ -64,9 +64,11 @@ from .v6_credential_matrix import (
     RepositoryVisibility,
 )
 from .v6_fresh_analysis import (
+    V6_REVIEW_ENVELOPE_VERSION,
     require_classified_review_findings,
     require_saved_review_classification,
     v6_inline_comment_body,
+    v6_review_envelope_from_payloads,
 )
 from .v6_maintainer_commands import (
     V6MaintainerState,
@@ -105,7 +107,6 @@ from .v6_recovery_ledger import (
 )
 from .v6_transport import DualCredentialGitHubClient
 
-_REVIEW_ENVELOPE_VERSION = "reviewsensei:v6:review_envelope:v1"
 _MENTION_REPLY_SCHEMA = "reviewsensei:v6:mention-reply:v1"
 _DEFAULT_APP_SLUG = "reviewsensei[bot]"
 _MAX_SCAN_PAGES = 10
@@ -257,7 +258,7 @@ def _reconstruct_review_envelope_details(
 
     if len(published_payloads) == 1 and isinstance(published_payloads[0], Mapping):
         envelope = published_payloads[0]
-        if envelope.get("_v6_review_envelope") == _REVIEW_ENVELOPE_VERSION:
+        if envelope.get("_v6_review_envelope") == V6_REVIEW_ENVELOPE_VERSION:
             raw_inv_sha = envelope.get("inventory_sha256")
             envelope_inv_sha = (
                 raw_inv_sha.strip()
@@ -595,6 +596,14 @@ def _scan_review_threads(
     return None
 
 
+def _normalized_fingerprints(values: Collection[object]) -> frozenset[str]:
+    return frozenset(
+        value.strip().lower()
+        for value in values
+        if isinstance(value, str) and value.strip()
+    )
+
+
 def _resolve_threads(
     *,
     dual_client: DualCredentialGitHubClient,
@@ -619,7 +628,9 @@ def _resolve_threads(
     target_root_id: int | None = None
     # Command targets carry a whole-finding clearance only when backed by
     # the authorized disposition for this head.
-    target_fingerprints = set(extra_resolved_fingerprints) & disposed_fps
+    target_fingerprints = set(
+        _normalized_fingerprints(extra_resolved_fingerprints) & disposed_fps
+    )
     reply_targets: set[str] = set()
     diagnostics: list[str] = []
 
@@ -627,7 +638,7 @@ def _resolve_threads(
         item = published_payloads[0]
         raw_fps = item.get("resolved_finding_fingerprints")
         fps = (
-            {fp for fp in raw_fps if isinstance(fp, str) and fp}
+            _normalized_fingerprints(raw_fps)
             if isinstance(raw_fps, (list, tuple))
             else set()
         )
@@ -645,7 +656,7 @@ def _resolve_threads(
                     target_root_id = item["root_id"]
         elif (
             fps
-            and item.get("_v6_review_envelope") == _REVIEW_ENVELOPE_VERSION
+            and item.get("_v6_review_envelope") == V6_REVIEW_ENVELOPE_VERSION
             and item.get("review_status") == "complete"
         ):
             try:
@@ -2227,7 +2238,7 @@ def load_latest_v6_review_envelope(
     first_result_position: dict[tuple[str, str], int] = {}
     latest_plan_position = -1
     manifests: list[tuple[int, ResultManifestRecord]] = []
-    review_records: list[tuple[int, UnresolvedResultRecord]] = []
+    candidates: list[tuple[int, UnresolvedResultRecord]] = []
     last_unverified_result = -1
 
     for comment in resolved_comments:
@@ -2292,22 +2303,7 @@ def load_latest_v6_review_envelope(
                     isinstance(rec, UnresolvedResultRecord)
                     and rec.pr_head_sha == head_sha
                 ):
-                    if (
-                        len(rec.findings_payload) == 1
-                        and isinstance(rec.findings_payload[0], Mapping)
-                        and "_v6_review_envelope" in rec.findings_payload[0]
-                    ):
-                        if (
-                            rec.findings_payload[0]["_v6_review_envelope"]
-                            == _REVIEW_ENVELOPE_VERSION
-                            and canonical_sha256(
-                                _to_json_compatible(rec.findings_payload)
-                            )
-                            == rec.payload_sha256
-                        ):
-                            review_records.append((idx, rec))
-                        else:
-                            last_unverified_result = idx
+                    candidates.append((idx, rec))
 
     repository = f"{owner}/{repo}"
     for idx, manifest in manifests:
@@ -2323,18 +2319,22 @@ def load_latest_v6_review_envelope(
         )
         if restored is None:
             last_unverified_result = max(last_unverified_result, idx)
-        elif (
-            len(restored.findings_payload) == 1
-            and isinstance(restored.findings_payload[0], Mapping)
-            and "_v6_review_envelope" in restored.findings_payload[0]
-        ):
-            if (
-                restored.findings_payload[0]["_v6_review_envelope"]
-                == _REVIEW_ENVELOPE_VERSION
-            ):
-                review_records.append((idx, restored))
-            else:
-                last_unverified_result = max(last_unverified_result, idx)
+        else:
+            candidates.append((idx, restored))
+
+    review_records: list[tuple[int, UnresolvedResultRecord]] = []
+    for idx, candidate in candidates:
+        payloads = candidate.findings_payload
+        try:
+            if v6_review_envelope_from_payloads(payloads) is None:
+                continue
+        except ReviewInputError:
+            last_unverified_result = max(last_unverified_result, idx)
+            continue
+        if canonical_sha256(_to_json_compatible(payloads)) != candidate.payload_sha256:
+            last_unverified_result = max(last_unverified_result, idx)
+        else:
+            review_records.append((idx, candidate))
 
     latest_plan = latest_v6_batch_plan(all_records, head_sha)
     latest_inv_sha = latest_plan.inventory_sha256 if latest_plan is not None else None
@@ -2455,11 +2455,7 @@ def run_v6_post_delivery(
         if maintainer_state is not None
         else frozenset()
     )
-    param_reassessed = frozenset(
-        fp.strip().lower()
-        for fp in reassessed_human_fingerprints
-        if isinstance(fp, str) and fp.strip()
-    )
+    param_reassessed = _normalized_fingerprints(reassessed_human_fingerprints)
     state_reassessed = (
         maintainer_state.reassessed_fingerprints_for_head(head_sha)
         if maintainer_state is not None
@@ -2502,14 +2498,16 @@ def run_v6_post_delivery(
         fetch_reviews=read_reviews,
     )
 
-    thread_payloads: Sequence[Mapping[str, Any]] = (
-        recovery_outcome.published_payloads
-        if isinstance(recovery_outcome, RecoveryCompleted)
-        and recovery_outcome.pr_head_sha == head_sha
-        else ()
+    effective_review_outcome = (
+        recovery_outcome if isinstance(recovery_outcome, RecoveryCompleted) else None
+    )
+    head_mismatch = (
+        effective_review_outcome is not None
+        and effective_review_outcome.pr_head_sha != head_sha
     )
     if (
         outcome_status == "completed"
+        and not head_mismatch
         and (
             isinstance(recovery_outcome, RecoveryCompleted)
             or bool(extra_resolved_fingerprints)
@@ -2528,7 +2526,9 @@ def run_v6_post_delivery(
             granted_scopes=granted_scopes,
             effect_kind=effect_kind,
             effect_endpoint_id=effect_endpoint_id,
-            published_payloads=thread_payloads,
+            published_payloads=effective_review_outcome.published_payloads
+            if effective_review_outcome is not None
+            else (),
             app_slug=app_slug,
             now_epoch=now_epoch,
             disposed_fps=disposed_fps,
@@ -2541,9 +2541,6 @@ def run_v6_post_delivery(
         not _is_reply_effect(effect_kind, effect_endpoint_id)
         or review_published_payloads is not None
     )
-    effective_review_outcome: RecoveryCompleted | None = (
-        recovery_outcome if isinstance(recovery_outcome, RecoveryCompleted) else None
-    )
     effective_review_payloads: Sequence[Mapping[str, Any]] | None = (
         review_published_payloads
         if review_published_payloads is not None
@@ -2555,7 +2552,11 @@ def run_v6_post_delivery(
     )
 
     approval_evidence_diagnostic = None
-    if (
+    if head_mismatch:
+        effective_review_payloads = ()
+        approval_evidence_diagnostic = "approval_pr_head_mismatch"
+        diagnostics.append(approval_evidence_diagnostic)
+    elif (
         outcome_status == "completed"
         and allow_check_and_approval
         and review_published_payloads is None
@@ -2567,7 +2568,6 @@ def run_v6_post_delivery(
             )
             or (current_binding is not None and _auto_approve_enabled(effective_config))
         )
-        and effective_review_outcome.pr_head_sha == head_sha
     ):
         try:
             confirmed_payloads, confirmed_inventory = load_latest_v6_review_envelope(
@@ -2603,7 +2603,11 @@ def run_v6_post_delivery(
             if (
                 effective_review_outcome.reconciled_from_existing_effect
                 or approval_evidence_diagnostic
-                in {"v6_review_binding_changed", "v6_batch_findings_unverified"}
+                in {
+                    "approval_review_result_unverified",
+                    "v6_review_binding_changed",
+                    "v6_batch_findings_unverified",
+                }
             ):
                 effective_review_payloads = ()
 

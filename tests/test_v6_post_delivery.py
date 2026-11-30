@@ -920,7 +920,9 @@ class V6PostDeliveryTests(unittest.TestCase):
         gh_fp.add_receipted_thread(blocker, thread_id="THREAD-FP-1", root_id=50)
         c_fp, _, _ = gh_fp.client()
 
-        def publish_reconciliation(review):
+        def publish_reconciliation(
+            review, *, result_head=HEAD_A, supplied_payloads=None
+        ):
             return run_v6_post_delivery(
                 approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
                 dual_client=c_fp,
@@ -934,9 +936,10 @@ class V6PostDeliveryTests(unittest.TestCase):
                 granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
                 capabilities=("review_publish", "check_publish", "thread_resolve"),
                 outcome_status="completed",
+                review_published_payloads=supplied_payloads,
                 recovery_outcome=RecoveryCompleted(
                     operation_id="op-fp",
-                    pr_head_sha=HEAD_A,
+                    pr_head_sha=result_head,
                     receipt=_receipt("op-fp"),
                     github_effect_id=7020,
                     reconciled_from_existing_effect=False,
@@ -950,7 +953,7 @@ class V6PostDeliveryTests(unittest.TestCase):
             )
 
         qualified = _review_envelope(
-            review_status="complete", resolved_fingerprints=[fp_target]
+            review_status="complete", resolved_fingerprints=[f" {fp_target.upper()} "]
         )
         old = dict(qualified)
         old.pop("finding_classification")
@@ -960,12 +963,106 @@ class V6PostDeliveryTests(unittest.TestCase):
         self.assertFalse(gh_fp.threads[0]["isResolved"])
         self.assertIsNone(held.approval_review_id)
 
+        for supplied in (None, (qualified,)):
+            with self.subTest(separate_payloads=supplied is not None):
+                stale = publish_reconciliation(
+                    qualified, result_head="c" * 40, supplied_payloads=supplied
+                )
+                self.assertEqual(stale.resolved_thread_ids, ())
+                self.assertFalse(gh_fp.threads[0]["isResolved"])
+                # The stale result must also withhold a verdict on an otherwise clear PR.
+                with mock.patch.object(gh_fp, "threads", []):
+                    stale = publish_reconciliation(
+                        qualified, result_head="c" * 40, supplied_payloads=supplied
+                    )
+                self.assertIn("approval_pr_head_mismatch", stale.diagnostics)
+                self.assertEqual(stale.check_conclusion, "action_required")
+                self.assertIsNone(stale.approval_review_id)
+                self.assertEqual([r["state"] for r in gh_fp.reviews], ["COMMENTED"])
+
         out_fp = publish_reconciliation(qualified)
         self.assertEqual(out_fp.resolved_thread_ids, ("THREAD-FP-1",))
         self.assertTrue(gh_fp.threads[0]["isResolved"])
         self.assertEqual(out_fp.check_conclusion, "success")
         self.assertIsNotNone(out_fp.approval_review_id)
         self.assertEqual([r["state"] for r in gh_fp.reviews], ["COMMENTED", "APPROVED"])
+
+    def test_normalized_resolution_targets_require_matching_clearance(self) -> None:
+        human = ReviewComment(
+            path="src/a.py",
+            line=2,
+            body="Review the fixture note.",
+            blocking=False,
+            needs_human=True,
+        )
+        fp = finding_lifecycle_for_comment(human).fingerprint
+        target = f"  {fp.upper()}  "
+        disposition = V6MaintainerDisposition(
+            fingerprint=fp,
+            action="accept-risk",
+            reason="Fixture decision",
+            actor="maintainer",
+            head_sha=HEAD_A,
+            recorded_at="2026-01-01T00:00:00Z",
+        )
+        for source in ("command", "reply"):
+            for cleared in (False, True):
+                with self.subTest(source=source, cleared=cleared):
+                    gh = _FakeGitHub()
+                    gh.add_receipted_thread(human, thread_id="HUMAN", root_id=17)
+                    client, _, _ = gh.client()
+                    state = V6MaintainerState(
+                        head_sha=HEAD_A,
+                        dispositions=(disposition,)
+                        if cleared and source == "command"
+                        else (),
+                        reassessed_human_fingerprints=(fp,)
+                        if cleared and source == "reply"
+                        else (),
+                    )
+                    outcome = run_v6_post_delivery(
+                        dual_client=client,
+                        owner=OWNER,
+                        repo=REPO,
+                        repository_id=REPO_ID,
+                        pull_request=PR_NUMBER,
+                        head_sha=HEAD_A,
+                        event=GitHubEventKind.ISSUE_COMMENT,
+                        visibility=RepositoryVisibility.PUBLIC,
+                        granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                        capabilities=("thread_resolve",),
+                        outcome_status="completed",
+                        recovery_outcome=RecoveryCompleted(
+                            operation_id="op-reply",
+                            pr_head_sha=HEAD_A,
+                            receipt=_receipt("op-reply"),
+                            github_effect_id=800,
+                            reconciled_from_existing_effect=False,
+                            used_pr_resident_result=False,
+                            published_payloads=(
+                                {
+                                    "schema": "reviewsensei:v6:mention-reply:v1",
+                                    "kind": "issue_reply",
+                                    "resolved_finding_fingerprints": [target],
+                                },
+                            ),
+                        )
+                        if source == "reply"
+                        else None,
+                        effect_kind="issue_reply",
+                        effect_endpoint_id="issue_reply",
+                        expected_app_id=APP_ID,
+                        expected_bot_login=BOT_LOGIN,
+                        expected_bot_user_id=BOT_USER_ID,
+                        maintainer_state=state,
+                        extra_resolved_fingerprints=(target,)
+                        if source == "command"
+                        else (),
+                    )
+                    self.assertEqual(
+                        outcome.resolved_thread_ids, ("HUMAN",) if cleared else ()
+                    )
+                    self.assertEqual(gh.threads[0]["isResolved"], cleared)
 
     def test_analyze_mention_includes_resolve_without_static_open_note(self) -> None:
         prepared = SimpleNamespace(

@@ -54,6 +54,7 @@ from .v6_fresh_analysis import (
     require_saved_review_classification,
     restore_v6_finding,
     serialize_v6_finding,
+    v6_review_envelope_from_payloads,
     verify_expected_hunks_reviewed,
 )
 from .v6_pagination import (
@@ -1658,12 +1659,6 @@ def _match_native_effects_for_intent(
     return tuple(matched_ids), contradictory
 
 
-_REVIEW_ENVELOPE_VERSION = "reviewsensei:v6:review_envelope:v1"
-_REVIEW_ENVELOPE_HINT_KEYS = frozenset(
-    {"_v6_review_envelope", "review_body", "comments", "event"}
-)
-
-
 def _effective_binding_inputs(
     request: RecoveryRequest, *, pr_head_sha: str
 ) -> tuple[str, str, str, str, str]:
@@ -2163,20 +2158,10 @@ def _extract_review_components(
     pr_result: UnresolvedResultRecord,
 ) -> tuple[str, list[dict[str, Any]]]:
     findings = pr_result.findings_payload
-    has_envelope_hints = any(
-        bool(_REVIEW_ENVELOPE_HINT_KEYS.intersection(entry.keys()))
-        for entry in findings
-    )
-    if has_envelope_hints:
-        if len(findings) != 1:
-            raise ReviewInputError(
-                "review envelope findings_payload must contain exactly one envelope mapping",
-                diagnostic="v6_invalid_review_envelope",
-            )
-        envelope = findings[0]
+    envelope = v6_review_envelope_from_payloads(findings)
+    if envelope is not None:
         if (
-            envelope.get("_v6_review_envelope") != _REVIEW_ENVELOPE_VERSION
-            or not isinstance(envelope.get("review_body"), str)
+            not isinstance(envelope.get("review_body"), str)
             or not isinstance(envelope.get("comments"), Sequence)
             or isinstance(envelope.get("comments"), (str, bytes, bytearray))
         ):
