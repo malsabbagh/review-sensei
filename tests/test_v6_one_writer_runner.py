@@ -735,6 +735,10 @@ class _SimulatedPRSurface:
         self.enable_v6_post_delivery_graphql = enable_v6_post_delivery_graphql
         self.pr_state = "open"
         self.base_sha = "b" * 40
+        self.native_review_diff = (
+            "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n"
+            "@@ -1,2 +1,3 @@\n keep\n-old\n+first\n+second\n"
+        )
         self.pr_user: dict[str, Any] = _human_meta()["user"]
         self.comments: list[dict[str, Any]] = []
         self.reviews: list[dict[str, Any]] = []
@@ -813,6 +817,13 @@ class _SimulatedPRSurface:
             )
         if parsed.path == f"/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}/comments":
             return _slice(self.comments)
+        if (
+            parsed.path
+            == f"/repos/{OWNER}/{REPO}/compare/{self.base_sha}...{self.head_sha}"
+            and (call.get("headers") or {}).get("Accept")
+            == "application/vnd.github.v3.diff"
+        ):
+            return 200, {}, self.native_review_diff
         if parsed.path == f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews":
             return _slice(self.reviews)
         if parsed.path == f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/comments":
@@ -2717,6 +2728,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         pr.add_comment(format_v6_record_marker(unresolved), is_app=True)
 
         reject_next_review = True
+        summary: list[str] = []
 
         def app_422_first_time(
             call: dict[str, Any],
@@ -2759,6 +2771,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 workflow_sha=WORKFLOW_SHA,
                 expected_app_id=APP_ID,
                 expected_bot_login=BOT_LOGIN,
+                step_summary_sink=summary.append,
             )
         )
         self.assertEqual(first_run.status, "hold")
@@ -2775,6 +2788,20 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         self.assertEqual(proofs[0].schema, NON_SUBMISSION_SCHEMA)
         self.assertEqual(proofs[0].proof_kind, "definitive_github_rejection")
         self.assertEqual(proofs[0].http_status, 422)
+        proof_id = next(
+            c["id"]
+            for c in pr.comments
+            if proofs[0] in extract_v6_record_markers(c["body"])
+        )
+        self.assertEqual(
+            first_run.to_dict()["non_submission_proof_comment_id"], proof_id
+        )
+        self.assertEqual(first_run.to_dict()["missing_evidence"], [])
+        self.assertIn(
+            f"non_submission_proof_comment_id: {proof_id}", "\n".join(summary)
+        )
+        self.assertNotIn("missing_evidence:", "\n".join(summary))
+        self.assertEqual(pr.reviews, [])
 
         # Successor takes over from RECONCILING -> Gate 2 (proved_not_submitted) -> IDLE -> acquires Gen 2 -> publishes ONCE -> Gate 1 + Gate 2 -> IDLE!
         second_run = runner.run(
