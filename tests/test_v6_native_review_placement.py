@@ -355,6 +355,61 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
                         plan.native_lead_body.count("effective_blocking=true"), 2
                     )
 
+    def test_restored_classifications_survive_partially_labelled_legacy_candidates(
+        self,
+    ):
+        required = ReviewComment(
+            "src/a.py", 5, "Record the value.", blocking=True, severity="high"
+        )
+        optional = replace(required, blocking=False, severity="low")
+        rows, _ = _review_result_to_unresolved_payload(
+            ReviewResult("Summary.", (required,), provider="fixture"),
+            diff_sha256="d" * 64,
+        )
+        plain = rows[0]["comments"][0]
+        classified = {**plain, "blocking": True}
+        _, request, _, _ = self.fixture(_SimulatedPRSurface())
+        cases = (
+            ((required, optional), [plain, classified]),
+            ((required, optional), [classified, plain]),
+            ((required, optional), [plain]),
+            (
+                (required, replace(required, severity="low"), optional),
+                [classified, {**plain, "severity": "low"}, classified],
+            ),
+        )
+        for sources, candidates in cases:
+            complete = "\n\n".join(render_markdown_finding(f) for f in sources)
+            for body in ("Summary.", complete):
+                with self.subTest(candidates=candidates, complete=body == complete):
+                    envelope = {
+                        **rows[0],
+                        "findings": [f.to_dict() for f in sources],
+                        "comments": candidates,
+                        "review_body": body,
+                    }
+                    saved = _make_unresolved(findings=(envelope,))
+                    plan = _plan_review_and_detail_comments(
+                        request, pr_result=saved, payload_sha256=saved.payload_sha256
+                    )
+                    self.assertEqual(
+                        plan.native_lead_body.count(required.body), len(sources)
+                    )
+                    if body == complete:
+                        self.assertEqual(plan.native_lead_body, complete)
+                    elif len(candidates) == 1:
+                        # A plain comment cannot distinguish these saved classifications.
+                        for source in sources:
+                            self.assertIn(
+                                render_markdown_finding(source), plan.native_lead_body
+                            )
+                    else:
+                        for source in sources:
+                            self.assertIn(
+                                f'blocking={str(source.blocking).lower()}, severity="{source.severity}"',
+                                plan.native_lead_body,
+                            )
+
     def test_writer_trims_only_the_last_rendered_finding(self):
         first = ReviewComment("src/a.py", 5, "Earlier value.  ", blocking=True)
         last = replace(first, body="Final value.  ")
