@@ -84,7 +84,8 @@ Explicit rescan source admission is documented in ADR 0112 in the [ADR index](ad
 
 ## Publication and recovery
 
-The v6 PR coordinator keeps owner generations contiguous across definitive token refusals. The idle slot retains the preceding owner's lease epoch and PR head. A retry gets a fresh reservation fence and validates any predecessor comment against the issued owner. An uncertain mint enters reconciliation until credential clearance is proved. [ADR 0145](adr/0145-v6-one-writer-per-pr-coordinator.md)
+On a definitive mint refusal, v6 retains the last issued owner's fence. Retry the unissued generation with a fresh fence. Uncertain mints require reconciliation and credential clearance.
+The PR coordinator gives each reservation a new ID and lease epoch. It checks any predecessor comment against the issued owner's stored lease epoch and PR head. [ADR 0145](adr/0145-v6-one-writer-per-pr-coordinator.md)
 
 Writers default to at most 64 findings; readers accept 250. Only trusted `github.publication_inventory: complete` enables larger emission after reader-first rollout. Preserve every identity/explanation within body/item/path/future-assessment bounds; refuse overflow without truncation. Exact replay verifies prose. Retain bound result bytes in owned PR comments before GitHub-ledger publication_pending/review/check writes despite routing/diagnostics. Never retain diffs/prompts/credentials or write when writes-disabled. Recovery binds exact trusted transaction/admission/acceptance. One budget covers reads/writes; unconfirmed writes need complete owned readback. Missing/conflicting parts refuse. Unbound gains no checkpoint authority. See ADR 0093.
 
@@ -589,7 +590,8 @@ The current API attempt and original publishing attempt are separate receipt
 identities. Validation code comes from the recorded protected default-branch
 commit; the signed release source supplies the frozen workflow and manifest data.
 
-Release operations, PyPI registration, signed-tag ownership, verification, rollback/yank, and compromised-release response are documented in docs/releasing.md. The workflow cannot reserve the PyPI project or decide whether a maintainer should publish; those are explicit external operations.
+Release operations, PyPI registration, signed-tag ownership, verification, rollback/yank, and compromised-release response are documented in docs/releasing.md.
+The workflow cannot reserve the PyPI project or decide whether a maintainer should publish; those are explicit external operations.
 
 Release Marshal keeps authored changelog notes when supplied and otherwise
 generates escaped commit-title notes from the exact first-parent range since the
