@@ -98,7 +98,7 @@
       "routes": [
         "/github/v6/lease/acquire"
       ],
-      "guard": "Pre-mint validation aborted prior to dispatching GitHub access_tokens request."
+      "guard": "The caller owns the reservation and pre-mint validation aborted before dispatch. Retain the predecessor fence for a retry with a fresh lease epoch. A failed replacement preflight preserves the interrupted RESERVED row."
     },
     "MINTING->ACTIVE": {
       "routes": [
@@ -122,7 +122,7 @@
       "routes": [
         "/github/v6/lease/acquire"
       ],
-      "guard": "Confirmed deterministic 4xx pre-issuance rejection from GitHub access_tokens with zero token minted."
+      "guard": "Confirmed deterministic 4xx pre-issuance rejection from GitHub access_tokens with zero token minted. Retain the predecessor fence and any verified owner anchor for a retry in this generation. An interrupted later-generation replacement uses its verified predecessor comment's epoch and head. Without proof the retry refuses continuity."
     },
     "ACTIVE->DRAINING": {
       "routes": [
@@ -229,8 +229,29 @@
       "token_cleared": "boolean",
       "clock_margin_ms": "integer>=0",
       "encrypted_escrow": "object|null",
+      "unissued_predecessor": "object{lease_epoch:integer>=0,head_sha:sha1_hex40|null}|null",
       "last_reason_code": "diagnostic_code|null",
       "updated_at_ms": "integer>=0"
+    },
+    "sqlite_row_schema": {
+      "description": "Refusal-fence column in newly written private SQLite rows, with JSON decoded. Migration treats a missing legacy column as SQL NULL. The owner comment ID and digest are separate slot columns.",
+      "type": "object",
+      "properties": {
+        "unissued_predecessor": {
+          "description": "An IDLE slot uses this fence when reservation_epoch equals the slot lease_epoch and the predecessor lease_epoch is smaller. The first generation has predecessor epoch zero and a null head.",
+          "type": ["object", "null"],
+          "properties": {
+            "reservation_epoch": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+            "lease_epoch": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+            "head_sha": { "type": ["string", "null"], "pattern": "^[0-9a-f]{40}$", "maxLength": 40 }
+          },
+          "required": ["reservation_epoch", "lease_epoch", "head_sha"],
+          "additionalProperties": false,
+          "if": { "properties": { "lease_epoch": { "const": 0 } } },
+          "then": { "properties": { "head_sha": { "type": "null" } } }
+        }
+      },
+      "required": ["unissued_predecessor"]
     },
     "keep_fields": [
       "slot_key",
@@ -250,6 +271,7 @@
       "token_cleared",
       "clock_margin_ms",
       "encrypted_escrow",
+      "unissued_predecessor",
       "last_reason_code",
       "updated_at_ms"
     ],

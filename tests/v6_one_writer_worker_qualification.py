@@ -796,6 +796,8 @@ class _SimulatedGitHubState:
     minted_tokens_history: list[str] = field(default_factory=list)
     runner_write_tokens: list[str] = field(default_factory=list)
     runner_mint_count: int = 0
+    runner_mint_attempt_count: int = 0
+    refuse_writer_mint: bool = False
     prs: dict[int, dict[str, Any]] = field(default_factory=dict)
     run_attempts: dict[tuple[str, int], dict[str, Any]] = field(default_factory=dict)
     private_current_run_readers: list[str] = field(default_factory=list)
@@ -1602,6 +1604,12 @@ def _make_github_handler(
                 body = self._read_json_body()
                 perms = dict(body.get("permissions") or {})
                 perms.setdefault("metadata", "read")
+                if "write" in perms.values():
+                    with state.lock:
+                        state.runner_mint_attempt_count += 1
+                if state.refuse_writer_mint and "write" in perms.values():
+                    self._send_json(422, {"message": "Fixture mint refused"})
+                    return
                 tok = f"ghs_v6_accept_{secrets.token_hex(16)}"
                 expires_at = _iso_utc(
                     datetime.now(tz=timezone.utc) + timedelta(hours=1)
@@ -2361,6 +2369,40 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                 slot,
             )
             self.assertEqual(self.gh_state.runner_mint_count, 1)
+            self.gh_state.refuse_writer_mint = True
+            refused = review(71, 714, HEAD_SHA_B)
+            self.gh_state.refuse_writer_mint = False
+            self.assertEqual(refused.returncode, 1, refused.stderr + refused.stdout)
+            self.assertEqual(self.gh_state.runner_mint_attempt_count, 2)
+            self.assertEqual(
+                json.loads(refused.stdout)["diagnostic"], "v6_lease_unauthorized_tuple"
+            )
+            # Read the replacement's fence before the next acquire can recover
+            # it from the owner comment. The interrupted run never owned head B.
+            db_path = slot_databases[slot["slot_key"]]
+            with closing(
+                sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
+            ) as db:
+                row = db.execute(
+                    "SELECT generation, lease_epoch, owner_comment_id, "
+                    "owner_record_sha256, unissued_predecessor FROM v6_pr_slot "
+                    "WHERE slot_key = ? AND state = 'IDLE'",
+                    (slot["slot_key"],),
+                ).fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(
+                row[:4], (2, 3, slot["owner_comment_id"], slot["owner_record_sha256"])
+            )
+            self.assertIsInstance(row[4], str)
+            self.assertEqual(
+                json.loads(row[4]),
+                {
+                    "reservation_epoch": 3,
+                    "lease_epoch": predecessor.lease_epoch,
+                    "head_sha": predecessor.pr_head_sha,
+                },
+            )
+            self.assertEqual(self.gh_state.runner_mint_count, 1)
             resumed = review(71, 711, HEAD_SHA_B, attempt=2)
             self.assertEqual(resumed.returncode, 0, resumed.stderr + resumed.stdout)
             self.assertTrue(json.loads(resumed.stdout)["lease_released"])
@@ -2375,7 +2417,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                 if isinstance(record, OwnerMarkerRecord)
             ]
             self.assertEqual(
-                [(rec.generation, rec.lease_epoch) for rec in owners], [(1, 1), (2, 3)]
+                [(rec.generation, rec.lease_epoch) for rec in owners], [(1, 1), (2, 4)]
             )
             self.assertEqual(owners[-1].generation, slot["generation"])
             self.assertNotEqual(owners[-1].reservation_id, slot["reservation_id"])
@@ -3629,6 +3671,94 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             head_sha=head,
         )
         return report
+
+    def test_writer_mint_refusal_preserves_previous_owner_on_new_head(self) -> None:
+        slot_key = build_v6_slot_key(
+            host="github.com",
+            app_id=APP_ID,
+            installation_id=INSTALLATION_ID,
+            base_repo_id=REPO_ID,
+            pr_number=61,
+        )
+        db_path = self.tmp_path / "mint-refusal.sqlite"
+        self.worker_url = self._start_bridge({slot_key: db_path})
+        provider, port = self._start_mock_provider()
+        policy = self._write_trusted_policy("mint-refusal", port)
+        pr = self.gh_state.ensure_pr(61)
+        first = self._push_review(61, HEAD_SHA, 6101, policy)
+        self.assertEqual(first["status"], "completed", first["diagnostic"])
+        self.assertTrue(first["lease_released"])
+        first_calls = provider.calls
+        first_comments = len(pr["comments"])
+        issued = self._assert_coordinator_slot_state(
+            pr_number=61, run_id=6101, expected_state="IDLE"
+        )
+        self.assertIsNotNone(issued["owner_comment_id"])
+        self.assertIsNotNone(issued["owner_record_sha256"])
+
+        third_head = "e" * 40
+        self.gh_state.refuse_writer_mint = True
+        for attempt_idx, (head, run, epoch) in enumerate(
+            ((HEAD_SHA_B, 6102, 2), (third_head, 6103, 3)), start=1
+        ):
+            with self.gh_state.lock:
+                self.gh_state.commits[head] = [pr["head_sha"]]
+                self.gh_state.trees[(head, True)] = {
+                    **self.gh_state.trees[(pr["head_sha"], True)],
+                    "sha": head,
+                }
+                pr["head_sha"] = head
+            refused = self._push_review(61, head, run, policy)
+            self.assertEqual(refused["diagnostic"], "v6_lease_unauthorized_tuple")
+            # A later acquisition can reconstruct a missing fence from the owner
+            # comment. Check the stored value as soon as each refusal returns.
+            with closing(
+                sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
+            ) as db:
+                row = db.execute(
+                    "SELECT unissued_predecessor FROM v6_pr_slot WHERE slot_key = ?",
+                    (slot_key,),
+                ).fetchone()
+            self.assertIsNotNone(row, f"missing slot after refusal at epoch {epoch}")
+            self.assertIsInstance(row[0], str, f"missing fence at epoch {epoch}")
+            self.assertEqual(
+                json.loads(row[0]),
+                {"reservation_epoch": epoch, "lease_epoch": 1, "head_sha": HEAD_SHA},
+            )
+            self.assertEqual(self.gh_state.runner_mint_attempt_count, 1 + attempt_idx)
+            self.assertEqual(self.gh_state.runner_mint_count, 1)
+            self.assertEqual(provider.calls, first_calls)
+            self.assertEqual(len(pr["comments"]), first_comments)
+            self.assertEqual(len(pr["reviews"]), 1)
+            slot = self._assert_coordinator_slot_state(
+                pr_number=61, run_id=run, expected_state="IDLE"
+            )
+            self.assertEqual((slot["generation"], slot["lease_epoch"]), (2, epoch))
+            self.assertIsNone(slot["reservation_id"])
+            self.assertEqual(slot["owner_comment_id"], issued["owner_comment_id"])
+            self.assertEqual(slot["owner_record_sha256"], issued["owner_record_sha256"])
+
+        self.gh_state.refuse_writer_mint = False
+        # Restart the Worker bridge before retrying to prove SQLite fence retention.
+        self._stop_bridge_proc(self.bridge_proc)
+        self.worker_url = self._start_bridge({slot_key: db_path})
+        retry = self._push_review(61, third_head, 6104, policy)
+        self.assertEqual(retry["status"], "completed", retry["diagnostic"])
+        self.assertTrue(retry["lease_released"])
+        owners = [
+            record
+            for comment in pr["comments"]
+            for record in extract_v6_record_markers(comment["body"], strict=True)
+            if isinstance(record, OwnerMarkerRecord)
+        ]
+        self.assertEqual(
+            [(r.generation, r.lease_epoch, r.pr_head_sha) for r in owners],
+            [(1, 1, HEAD_SHA), (2, 4, third_head)],
+        )
+        self.assertEqual(self.gh_state.runner_mint_count, 2)
+        self.assertEqual(
+            [r["commit_id"] for r in pr["reviews"]], [HEAD_SHA, third_head]
+        )
 
     def test_push_reviews_whole_new_head_after_partial_analysis_hold(self) -> None:
         provider, port = self._start_mock_provider()

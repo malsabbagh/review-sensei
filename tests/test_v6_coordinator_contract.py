@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from urllib.error import HTTPError
 
+from jsonschema import Draft202012Validator
 from review_sensei_github.v6_recovery_ledger import (
     INTENT_SCHEMA,
     PROGRESS_HINT_SCHEMA,
@@ -217,6 +218,28 @@ class V6CoordinatorContractTests(unittest.TestCase):
         )
         self.assertIn("complete-reconcile", rules["HOLD->RECONCILING"]["guard"])
 
+    def test_unissued_predecessor_storage_shape(self) -> None:
+        schema = self.contract["coordinator_storage"]["sqlite_row_schema"]
+        Draft202012Validator.check_schema(schema)
+        validator = Draft202012Validator(schema)
+        first = {"reservation_epoch": 1, "lease_epoch": 0, "head_sha": None}
+        prior = {"reservation_epoch": 3, "lease_epoch": 1, "head_sha": "a" * 40}
+        self.assertFalse(validator.is_valid({}))
+        for value in (None, first, prior):
+            validator.validate({"unissued_predecessor": value})
+        for value in (
+            {"lease_epoch": 1, "head_sha": "a" * 40},
+            {"reservation_epoch": 3, "lease_epoch": 1},
+            {"reservation_epoch": 3, "head_sha": None},
+            {**prior, "reservation_epoch": 0},
+            {**prior, "lease_epoch": -1},
+            {**prior, "head_sha": "unknown"},
+            {**first, "head_sha": prior["head_sha"]},
+            {**prior, "owner_comment_id": 42},
+        ):
+            with self.subTest(value=value):
+                self.assertFalse(validator.is_valid({"unissued_predecessor": value}))
+
     def test_keep_vs_never_keep_disjointness_and_secret_bans(self) -> None:
         coord = self.contract["coordinator_storage"]
         coord_keep = set(coord["keep_fields"])
@@ -229,6 +252,10 @@ class V6CoordinatorContractTests(unittest.TestCase):
         self.assertIn("acquired_at_ms", coord_keep)
         self.assertEqual(coord["slot_state_fields"]["token_cleared"], "boolean")
         self.assertEqual(coord["slot_state_fields"]["acquired_at_ms"], "integer|null")
+        self.assertEqual(
+            coord["slot_state_fields"]["unissued_predecessor"],
+            "object{lease_epoch:integer>=0,head_sha:sha1_hex40|null}|null",
+        )
         for banned in (
             "github_app_private_key",
             "reviewsensei_signing_key",
