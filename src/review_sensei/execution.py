@@ -255,6 +255,11 @@ def execute_call(
         )
     original = request
     output_accounting = output_accounting or OutputAccounting()
+    # On continuation a dispatch without a known outcome retains its full cap.
+    output_accounting.uncertain()
+    tracker.response_bytes_reserved = max(
+        tracker.response_bytes_reserved, output_accounting.unknown_response_bytes
+    )
     corrected = False
 
     def require_binding() -> None:
@@ -284,7 +289,7 @@ def execute_call(
             budgets.batch_output_bytes,
             budgets.max_total_output_bytes
             - tracker.response_bytes
-            - output_accounting.unknown_response_bytes,
+            - tracker.response_bytes_reserved,
         )
         # Reserve the bounded response before dispatch. Do not send a request
         # whose valid response could exceed the remaining aggregate allowance.
@@ -301,6 +306,7 @@ def execute_call(
         tracker.record_prompt_attempt(request.prompt)
         tracker.record_provider_call()
         output_accounting.inflight_response_bytes = output_limit
+        tracker.response_bytes_reserved += output_limit
         if before_dispatch is not None:
             before_dispatch(
                 evidence_digest(
@@ -366,10 +372,11 @@ def execute_call(
             return CallResult(diagnostic="invalid_provider_output")
         tracker.record_response(response.text)
         output_accounting.inflight_response_bytes = 0
+        tracker.response_bytes_reserved -= output_limit
         if after_accounting is not None and not defer_response_accounting:
             after_accounting()
         if (
-            tracker.response_bytes + output_accounting.unknown_response_bytes
+            tracker.response_bytes + tracker.response_bytes_reserved
             > budgets.max_total_output_bytes
         ):
             return CallResult(diagnostic="output_budget")
@@ -575,15 +582,16 @@ def execute_plan(
                 "work continuation requires the original authority, snapshot, and resource budget"
             )
         cached = {item.batch.batch_id: item for item in prior.completed}
+        # A durable receipt snapshots the aggregate liability at dispatch. The
+        # same live tracker may already include that charge or later losses.
+        tracker.response_bytes_reserved = max(
+            tracker.response_bytes_reserved, prior.response_bytes_reserved
+        )
     completed: list[CompletedBatch[T]] = []
     pending = list(plan.unprocessed)
     attempted_ids = list(prior.attempted_ids) if prior is not None else []
     accounting = OutputAccounting(
-        unknown_response_bytes=(
-            prior.unknown_response_bytes + prior.inflight_response_bytes
-        )
-        if prior is not None
-        else 0,
+        unknown_response_bytes=tracker.response_bytes_reserved
     )
     last_saved: tuple[WorkExecution[T], tuple[int, ...]] | None = None
     admission_pending = checkpoint is not None and not checkpoint_loaded

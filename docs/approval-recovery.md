@@ -73,11 +73,31 @@ marker-only comments. An intent used to bind a native GitHub writer retains its
 standalone marker format. A receipt that already fills the comment size limit
 also keeps its original marker when it cannot be split.
 
-When discovery returns partial coverage, the runner can continue inside the
-same dispatch if the service proves which work is still unattempted. It keeps
-the same request, deadline, call and byte counters, and retains existing
-findings. A confirmed incomplete batch can still leave room to review other
-planned batches. The check stays unsuccessful while any batch is incomplete.
+When unified discovery returns an accounted partial result, the batch attempt
+saves its validated findings, reviewed and pending hunks, resource counters and
+a reason code. `unknown` means the runner could account for the response but
+received no recognized cause. The hunk indexes refer to that batch's exact
+diff, including any planned sub-hunks. A shared file can have hunks in several
+batches.
+
+The runner dispatches independent batches before returning to unfinished hunks.
+It uses the existing call, chunk, byte and time allowances. Transient errors
+receive bounded backoff when time and a response allowance remain. A lost
+response keeps its byte reservation across stages. If validated output exceeds
+the summary limit, the runner can request a shorter summary with a lower token ceiling.
+A retry that makes no verified progress saves the checkpoint
+for a maintainer's `@reviewsensei review remaining` request. Publication and
+approval require complete required coverage.
+
+The App saves checkpoint parts before writing the v1 batch attempt that identifies
+them. A runner rolled back to an older reader can read the incomplete attempt and
+its call charge. Hunk-aware plans include a format identifier so an older runner
+holds before spending a remaining-work grant. An existing whole-batch plan keeps
+its original recovery behavior when the runner is upgraded.
+
+A new remaining-work window replenishes the number of chunks each stage may run.
+It preserves the batch's verified hunks, any shorter-summary requirement and
+whether its single context expansion has already run.
 
 An accounted analysis stop applies to its snapshot. A push creates a new review
 with a fresh inventory and budget. A repeated command on the same incomplete
@@ -85,8 +105,8 @@ snapshot reports its checkpoint. An authorized full rescan or full manual
 dispatch reviews the entire snapshot again. A repeat of that same request
 uses its own checkpoints. A maintainer can explicitly request a new
 remaining-work window for a verified retained plan. It reuses completed
-batches and funds only the unfinished ones. Each batch follows its most recent
-verified outcome. A failed full rescan of a previously completed batch keeps
+batches and funds only the missing coverage inside unfinished ones. Each batch
+follows its most recent verified outcome. A failed full rescan of a previously completed batch keeps
 that batch incomplete until a later review completes it. A missing remaining-work plan or a
 spent call budget also leaves the next push eligible for a full review. Ambiguous writes,
 unknown accounting and an existing coordinator `HOLD` follow writer recovery.

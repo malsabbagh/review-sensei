@@ -238,6 +238,7 @@ def discover(
     provider: ReviewProvider,
     recovery: WorkRecoveryStore | None = None,
     allow_expansion: bool = True,
+    compact_summary: bool = False,
     prior_partial: ReviewResult | None = None,
 ) -> ReviewRun:
     configured = {category.id for category in service.review_categories}
@@ -370,7 +371,7 @@ def discover(
     summaries: list[str] = []
     comments: list[ReviewComment] = []
     proposals: list[LearningProposal] = []
-    if (prior_reviewed_files or prior_reviewed_hunks) and prior_partial is not None:
+    if prior_partial is not None:
         base_summary = prior_partial.summary.split("\n\nContext admission digest:")[0]
         base_summary = base_summary.split("\n\nRequired work pending:")[0].strip()
         if base_summary:
@@ -415,7 +416,7 @@ def discover(
     )
     window_batch_limit = max(
         1,
-        tracker.budget.max_provider_calls // max(1, active_stage_count),
+        tracker.discovery_call_limit // max(1, active_stage_count),
     )
     skipped_applicable_stage = False
     for stage in service.stages:
@@ -451,6 +452,13 @@ def discover(
             output_tokens=provider_output_tokens(stage_provider),
         )
         suffix = "\n" + CONTEXT_REQUEST_INSTRUCTION
+        if compact_summary:
+            # Reserve the correction and the shorter output contract during
+            # prompt admission. A truncated or malformed response earns no credit.
+            suffix += "\nKeep the summary within 512 UTF-8 bytes. Include every required finding."
+            budgets = replace(
+                budgets, max_output_tokens=min(budgets.max_output_tokens or 2048, 2048)
+            )
         correction_bytes = len(("\n\n" + _PROVIDER_OUTPUT_CORRECTION).encode("utf-8"))
         frame_bytes = len(suffix.encode("utf-8")) + correction_bytes
         admissions: dict[str, PromptContextAdmission] = {}
@@ -551,7 +559,10 @@ def discover(
                 render=render,
                 correction=_PROVIDER_OUTPUT_CORRECTION,
             )
-            if probe.batches or not record.hunks:
+            has_reviewed_hunks = any(
+                h.index in prior_reviewed_hunks for h in record.hunks
+            )
+            if (probe.batches and not has_reviewed_hunks) or not record.hunks:
                 evidence.append(whole)
                 requirements.append(requirement)
             else:

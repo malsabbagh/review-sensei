@@ -77,7 +77,6 @@ from review_sensei.providers.routing import bind_stage_providers
 from review_sensei.remaining_progress import (
     coverage_units,
     matches_remaining_coverage,
-    validate_execution_receipt,
 )
 from review_sensei.review_verdict import (
     ReviewVerdict,
@@ -98,6 +97,13 @@ from review_sensei.validation import (
 
 from .errors import GitHubHTTPError, GitHubResponseTooLargeError
 from .publication import finding_instance_marker, finding_marker
+from .v6_batch_progress import (
+    BatchProgress,
+    BatchProgressError,
+    BatchWindow,
+    matches_discovery_receipt,
+    run_batch_pass,
+)
 from .v6_credential_matrix import (
     CredentialKind,
     GitHubEventKind,
@@ -168,6 +174,8 @@ class V6FreshAnalysisError(ReviewInputError):
 
 class V6PartialBatchError(V6FreshAnalysisError):
     """A returned analysis result still has unfinished work."""
+
+    progress: BatchProgress | None = None
 
 
 def _is_40_hex(value: Any) -> bool:
@@ -247,11 +255,13 @@ class V6PlannedBatch:
     paths: tuple[str, ...]
     primary_hunk_ids: tuple[str, ...]
     parent_hunk_ids: tuple[str, ...]
+    hunk_checkpoints: bool = False
 
     def to_plan_dict(self) -> dict[str, Any]:
         """Compact JSON-compatible representation stored inside ``BatchPlanRecord``."""
 
         return {
+            **({"checkpoint_format": "hunks-v1"} if self.hunk_checkpoints else {}),
             "batch_id": self.batch_id,
             "primary_hunk_ids": list(self.primary_hunk_ids),
             "parent_hunk_ids": list(self.parent_hunk_ids),
@@ -306,6 +316,14 @@ class V6FreshAnalysisContext:
     incremental_changed_lines: Mapping[str, frozenset[int]] | None = None
     incremental_deleted_lines: Mapping[str, frozenset[int]] | None = None
     incremental_removed_paths: tuple[str, ...] = ()
+
+    @property
+    def budgeted_discovery(self) -> bool:
+        return (
+            isinstance(self.service, _REAL_REVIEW_SERVICE)
+            and self.service.work_budgets.mode == "unified"
+            and not self.service.decision_configuration.enabled
+        )
 
 
 def filtered_hosted_environ(
@@ -2724,21 +2742,6 @@ def prepare_v6_fresh_analysis_context(
     )
 
 
-def _matches_discovery_receipt(
-    result: ReviewResult, tracker: ResourceBudgetTracker
-) -> bool:
-    try:
-        validate_execution_receipt(result)
-    except ReviewInputError:
-        return False
-    receipt = result.bounded_work_receipt
-    assert receipt is not None
-    return (
-        receipt["execution_identity"] == tracker.execution_identity
-        and receipt["provider_calls"] == tracker.provider_calls
-    )
-
-
 def _run_budgeted_discovery(
     service: ReviewService, request: ReviewRequest, budget: ResourceBudget
 ) -> ReviewRun:
@@ -2767,7 +2770,7 @@ def _run_budgeted_discovery(
             verified = (
                 verified
                 and run.analysis_accounted
-                and _matches_discovery_receipt(result, tracker)
+                and matches_discovery_receipt(result, tracker)
             )
         if prior is not None and result is not None:
             terminal_no_progress = (
@@ -2810,6 +2813,7 @@ def execute_v6_batch(
     batch: V6PlannedBatch,
     *,
     remaining_provider_calls: int,
+    window: BatchWindow | None = None,
 ) -> tuple[ReviewResult, int]:
     """Execute one planned batch against the configured ``ReviewService`` within budget."""
 
@@ -2855,12 +2859,29 @@ def execute_v6_batch(
         if context.review_deadline_seconds is not None:
             budget_kwargs["timeout_ms"] = context.review_deadline_seconds * 1000
         budget = ResourceBudget.create(**budget_kwargs)
-        budgeted_discovery = (
-            isinstance(context.service, _REAL_REVIEW_SERVICE)
-            and context.service.work_budgets.mode == "unified"
-            and not context.service.decision_configuration.enabled
-        )
-        if budgeted_discovery:
+        budgeted_discovery = context.budgeted_discovery
+        if budgeted_discovery and batch.hunk_checkpoints and window is not None:
+            try:
+                run, calls, cause, progress = run_batch_pass(
+                    context.service, req, budget, window
+                )
+            except BatchProgressError as exc:
+                raise V6FreshAnalysisError(
+                    "v6_batch_continuation_unverified", provider_calls=exc.calls
+                ) from exc
+            if run.result is not None and run.result.review_status == "partial":
+                prefix = (
+                    "v6_batch_partial"
+                    if progress is not None
+                    else "v6_batch_unverified"
+                )
+                error = V6PartialBatchError(f"{prefix}:{cause}", provider_calls=calls)
+                error.progress = progress
+                raise error
+            # The tracker includes the prior checkpoint's charge. The dispatch
+            # record owns exactly the new increment.
+            run = replace(run, outcome=replace(run.outcome, provider_calls=calls))
+        elif budgeted_discovery:
             run = _run_budgeted_discovery(context.service, req, budget)
         else:
             run = context.service.run(req, budget=budget)

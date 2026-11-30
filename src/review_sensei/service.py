@@ -1177,6 +1177,7 @@ class ReviewService:
         attach_change_coverage: bool = True,
         work_recovery: WorkRecoveryStore | None = None,
         allow_work_expansion: bool = True,
+        compact_summary: bool = False,
         prior_partial: ReviewResult | None = None,
         expected_policy_digest: str | None = None,
         expected_configuration_digest: str | None = None,
@@ -1396,6 +1397,7 @@ class ReviewService:
                 recovery=work_recovery,
                 allow_expansion=allow_work_expansion,
                 prior_partial=prior_partial,
+                compact_summary=compact_summary,
             )
             return self._bind_continuation_scope(run, continuation_scope_digest)
 

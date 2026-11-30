@@ -915,6 +915,8 @@ class ResourceBudgetTracker:
     # original per-stage planner allowances forward independently of dispatches.
     remaining_discovery_chunks: dict[str, int] | None = None
     discovery_expansion_used: bool = field(default=False, init=False)
+    # Unresolved response allowances share the same lifetime as observed bytes.
+    response_bytes_reserved: int = field(default=0, init=False)
 
     def __post_init__(self) -> None:
         self.started = self.monotonic()
@@ -927,6 +929,11 @@ class ResourceBudgetTracker:
         # time down would grant a request more than the original allowance.
         elapsed = max(0.0, self.monotonic() - self.started)
         return max(0.0, self.budget.timeout_ms / 1000 - elapsed)
+
+    @property
+    def discovery_call_limit(self) -> int:
+        """Number of calls admitted to this discovery allocation, including prior charges."""
+        return self.budget.max_provider_calls
 
     def admit_call(self, prompt: str) -> str | None:
         """Return a diagnostic token when a provider call cannot start."""

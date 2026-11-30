@@ -41,6 +41,7 @@ BATCH_PLAN_PART_SCHEMA = "reviewsensei:v6:batch-plan-part:v1"
 BATCH_PLAN_MANIFEST_SCHEMA = "reviewsensei:v6:batch-plan-manifest:v1"
 BATCH_DISPATCH_SCHEMA = "reviewsensei:v6:batch-dispatch:v1"
 BATCH_ATTEMPT_SCHEMA = "reviewsensei:v6:batch-attempt:v1"
+BATCH_CHECKPOINT_ID_PREFIX = "batch-checkpoint:"
 BATCH_OUTPUT_SCHEMA = "reviewsensei:v6:batch-output:v1"
 PROGRESS_HINT_SCHEMA = "reviewsensei:v6:progress:v1"
 MAINTAINER_STATE_SCHEMA = "reviewsensei:v6:maintainer-state:v1"
@@ -989,12 +990,19 @@ class BatchAttemptRecord:
     schema: str = BATCH_ATTEMPT_SCHEMA
 
     @property
+    def has_checkpoint(self) -> bool:
+        return self.record_id.startswith(BATCH_CHECKPOINT_ID_PREFIX)
+
+    @property
     def confirmed_analysis_stop(self) -> bool:
         kind, _, reason = self.diagnostic.partition(":")
         return (
-            self.status == "partial"
-            and kind == "v6_batch_partial"
+            kind == "v6_batch_partial"
             and reason in PARTIAL_BATCH_REASONS
+            and (
+                (self.status == "incomplete" and self.has_checkpoint)
+                or (self.status == "partial" and reason != "unknown")
+            )
         )
 
     def __post_init__(self) -> None:
@@ -1016,6 +1024,16 @@ class BatchAttemptRecord:
             )
         _require_strict_int(self.provider_calls, name="provider_calls", minimum=0)
         _require_non_empty_str(self.diagnostic, name="diagnostic")
+        if self.has_checkpoint:
+            _require_sha256_64(
+                self.record_id.removeprefix(BATCH_CHECKPOINT_ID_PREFIX),
+                name="batch checkpoint digest",
+            )
+            if self.status != "incomplete" or not self.confirmed_analysis_stop:
+                raise ReviewInputError(
+                    "invalid batch checkpoint attempt",
+                    diagnostic="v6_invalid_ledger_field",
+                )
         if len(self.diagnostic) > 256:
             raise ReviewInputError(
                 "diagnostic exceeds maximum length (256)",
@@ -2210,7 +2228,7 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 "provider_calls",
                 "diagnostic",
             }
-            if set(payload.keys()) != expected_keys:
+            if set(payload) != expected_keys:
                 raise V6LedgerIntegrityError(
                     "BatchAttemptRecord has unexpected or missing keys",
                     diagnostic="v6_malformed_marker",
@@ -2448,6 +2466,7 @@ PARTIAL_BATCH_REASONS = {
     "discovery-chunk-limit": "The batch reached its discovery chunk limit.",
     "provider_call_limit": "The provider call budget was exhausted.",
     "no-progress": "The remaining review made no verified progress.",
+    "unknown": "The cause of the incomplete review is unknown.",
 }
 
 
@@ -2480,6 +2499,8 @@ def format_v6_record_comment(record: V6LedgerRecord) -> str:
         reason = PARTIAL_BATCH_REASONS.get(record.diagnostic.partition(":")[2])
         if reason:
             caption += f" {reason}"
+        if record.has_checkpoint:
+            caption += " Verified coverage is saved. A maintainer can resume unfinished work with `@reviewsensei review remaining`."
     else:
         caption = {
             BATCH_DISPATCH_SCHEMA: "ReviewSensei is starting a batch of changes.",

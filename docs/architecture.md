@@ -10,6 +10,10 @@ status and the inventory digest when checking a maintainer's coverage decision.
 The Python runner reads paginated evidence with the workflow credential and
 reconstructs large diffs from immutable Git objects. The Cloudflare broker
 applies its own request and response limits to its authority checks and writes.
+Retain hunk coverage (ADR 0144).
+Accounted partial batches save that coverage and their findings in the PR ledger.
+Restart verifies both the plan and the core request before charging
+the remaining hunks to an authorized window.
 See [ADR 0144](adr/0144-github-governed-recovery.md) and [data handling](data-handling.md#storage-and-logging).
 
 ## Quarantined review lineage
