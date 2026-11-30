@@ -702,11 +702,21 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
           { predecessor_anchor_comment_id: owner.id }),
       });
       expect(refused.status).toBe(403);
+      expect(await store.getSlot(slotKey42)).toMatchObject({
+        state: "IDLE", generation: 2, lease_epoch: 2, reservation_id: null,
+        unissued_predecessor: { lease_epoch: 1, head_sha: HEAD_SHA_1 },
+      });
       if (anchor === "legacy cached") {
         // A pre-migration IDLE row with a definite refusal and a pinned owner.
         await store.putSlot({ ...(await store.getSlot(slotKey42))!, unissued_predecessor: null });
       }
       if (anchor === "supplied before refusal" || anchor === "legacy cached") {
+        const idle = await store.getSlot(slotKey42);
+        const other = await makeEngine().handleAcquire(env, { ...next, predecessor_anchor_comment_id: owner.id + 1 });
+        expect(other.status).toBe(409);
+        expect(other.body.diagnostic).toMatchObject({ code: "v6_lease_slot_continuity_unproved" });
+        expect(await store.getSlot(slotKey42)).toEqual(idle);
+        expect(provider.calls.mints).toBe(2);
         provider.comments.delete(owner.id);
         const unavailable = await makeEngine().handleAcquire(env, next);
         expect(unavailable.body.diagnostic).toMatchObject({ code: "v6_lease_slot_continuity_unproved" });
@@ -722,6 +732,45 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
       });
     },
   );
+
+  it("keeps an inherited reconciliation anchor out of the next writer's fence", async () => {
+    const { env, engine, makeEngine, provider, slotKey42 } = createHarness();
+    const request = {
+      oidc_token: "oidc-run-1", pull_request: 42, head_sha: HEAD_SHA_1,
+      capabilities: ["review_publish"],
+    };
+    for (const generation of [1, 2]) {
+      const grant = await engine.handleAcquire(env, request);
+      expect(grant.body).toMatchObject({ state: "ACTIVE", generation, lease_epoch: generation });
+      const id = 9000 + generation;
+      const owner = await buildLedgerComment(new V6EscrowCrypto(SIGNING_KEY), {
+        schema: "reviewsensei:v6:owner:v1", record_id: `owner-${generation}`, operation_id: `op-${generation}`,
+        slot_key: slotKey42, generation, lease_epoch: generation, reservation_id: grant.body.reservation_id,
+        run_id: "10001", run_attempt: 1, pr_head_sha: HEAD_SHA_1, workflow_sha: WORKFLOW_SHA,
+        acquired_at: "2026-11-27T00:00:00Z", expires_at: "2026-11-27T01:00:00Z",
+        coordinator_attestation_mac: grant.body.coordinator_attestation_mac,
+      });
+      provider.comments.set(id, { ...owner, id });
+      const release = await engine.handleRelease(env, {
+        oidc_token: request.oidc_token, slot_key: slotKey42, generation, lease_epoch: generation,
+        reservation_id: grant.body.reservation_id,
+      });
+      expect(release.status).toBe(200);
+      const reconciled = await engine.handleCompleteReconcile(env, {
+        oidc_token: request.oidc_token, slot_key: slotKey42, generation, reconciliation_outcome: "clean_receipts",
+        reconciliation_evidence: {
+          old_generation: generation, intent_resolutions: [],
+          ...(generation === 1 && { old_owner_comment_id: id }),
+        },
+      });
+      expect(reconciled.status).toBe(200);
+    }
+    provider.mintQueue.push(async () => { throw new Error("github_capability_issue_failed_422"); });
+    const refused = await engine.handleAcquire(env, request);
+    expect(refused.status).toBe(403);
+    const retry = await makeEngine().handleAcquire(env, { ...request, predecessor_anchor_comment_id: 9002 });
+    expect(retry.body).toMatchObject({ state: "ACTIVE", generation: 3, lease_epoch: 4 });
+  });
 
   it("reserves one read-only analysis for the active run on a different live head without granting a writer", async () => {
     const { env, engine, provider, store, slotKey42 } = createHarness();
@@ -2101,9 +2150,15 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
       expect(old?.unissued_predecessor).toBeFalsy();
       await migrated.putSlot(refused);
       const reopened = new DurableObjectSqlV6CoordinatorStore(sql);
+      const persisted = db.prepare("SELECT unissued_predecessor FROM v6_pr_slot WHERE slot_key = ?").get(slotKey42)!;
+      expect(JSON.parse(String(persisted.unissued_predecessor))).toEqual({
+        reservation_epoch: 1, lease_epoch: 0, head_sha: null,
+      });
       expect((await reopened.getSlot(slotKey42))?.unissued_predecessor).toEqual({ lease_epoch: 0, head_sha: null });
       // An older Worker could have advanced this row without knowing the new column.
-      db.exec("UPDATE v6_pr_slot SET generation = 2, lease_epoch = 2");
+      db.exec("UPDATE v6_pr_slot SET state = 'RESERVED', generation = 2, lease_epoch = 2, reservation_id = 'res-2'");
+      expect((await reopened.getSlot(slotKey42))?.unissued_predecessor).toBeFalsy();
+      db.exec("UPDATE v6_pr_slot SET state = 'IDLE', reservation_id = NULL");
       expect((await reopened.getSlot(slotKey42))?.unissued_predecessor).toBeFalsy();
       db.exec("UPDATE v6_pr_slot SET lease_epoch = 1");
       await expect(reopened.getSlot(slotKey42)).rejects.toThrow("v6_lease_escrow_lost");

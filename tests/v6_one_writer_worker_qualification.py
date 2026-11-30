@@ -3323,24 +3323,38 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self.assertTrue(first["lease_released"])
         first_calls = provider.calls
         first_comments = len(pr["comments"])
+        issued = self._assert_coordinator_slot_state(
+            pr_number=61, run_id=6101, expected_state="IDLE"
+        )
+        self.assertIsNotNone(issued["owner_comment_id"])
+        self.assertIsNotNone(issued["owner_record_sha256"])
 
-        with self.gh_state.lock:
-            pr["head_sha"] = HEAD_SHA_B
-            self.gh_state.commits[HEAD_SHA_B] = [HEAD_SHA]
-            self.gh_state.trees[(HEAD_SHA_B, True)] = {
-                **self.gh_state.trees[(HEAD_SHA, True)],
-                "sha": HEAD_SHA_B,
-            }
-            self.gh_state.refuse_writer_mint = True
-        refused = self._push_review(61, HEAD_SHA_B, 6102, policy)
-        self.assertEqual(refused["diagnostic"], "v6_lease_unauthorized_tuple")
-        self.assertEqual(self.gh_state.runner_mint_count, 1)
-        self.assertEqual(provider.calls, first_calls)
-        self.assertEqual(len(pr["comments"]), first_comments)
-        self.assertEqual(len(pr["reviews"]), 1)
+        third_head = "e" * 40
+        self.gh_state.refuse_writer_mint = True
+        for head, run, epoch in ((HEAD_SHA_B, 6102, 2), (third_head, 6103, 3)):
+            with self.gh_state.lock:
+                self.gh_state.commits[head] = [pr["head_sha"]]
+                self.gh_state.trees[(head, True)] = {
+                    **self.gh_state.trees[(pr["head_sha"], True)],
+                    "sha": head,
+                }
+                pr["head_sha"] = head
+            refused = self._push_review(61, head, run, policy)
+            self.assertEqual(refused["diagnostic"], "v6_lease_unauthorized_tuple")
+            self.assertEqual(self.gh_state.runner_mint_count, 1)
+            self.assertEqual(provider.calls, first_calls)
+            self.assertEqual(len(pr["comments"]), first_comments)
+            self.assertEqual(len(pr["reviews"]), 1)
+            slot = self._assert_coordinator_slot_state(
+                pr_number=61, run_id=run, expected_state="IDLE"
+            )
+            self.assertEqual((slot["generation"], slot["lease_epoch"]), (2, epoch))
+            self.assertIsNone(slot["reservation_id"])
+            self.assertEqual(slot["owner_comment_id"], issued["owner_comment_id"])
+            self.assertEqual(slot["owner_record_sha256"], issued["owner_record_sha256"])
 
         self.gh_state.refuse_writer_mint = False
-        retry = self._push_review(61, HEAD_SHA_B, 6103, policy)
+        retry = self._push_review(61, third_head, 6104, policy)
         self.assertEqual(retry["status"], "completed", retry["diagnostic"])
         self.assertTrue(retry["lease_released"])
         owners = [
@@ -3351,11 +3365,11 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         ]
         self.assertEqual(
             [(r.generation, r.lease_epoch, r.pr_head_sha) for r in owners],
-            [(1, 1, HEAD_SHA), (2, 3, HEAD_SHA_B)],
+            [(1, 1, HEAD_SHA), (2, 4, third_head)],
         )
         self.assertEqual(self.gh_state.runner_mint_count, 2)
         self.assertEqual(
-            [r["commit_id"] for r in pr["reviews"]], [HEAD_SHA, HEAD_SHA_B]
+            [r["commit_id"] for r in pr["reviews"]], [HEAD_SHA, third_head]
         )
 
     def test_push_reviews_whole_new_head_after_partial_analysis_hold(self) -> None:

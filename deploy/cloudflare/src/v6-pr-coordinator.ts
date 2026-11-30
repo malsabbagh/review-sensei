@@ -126,6 +126,12 @@ interface OwnerFence {
   head_sha: string | null;
 }
 
+interface VerifiedOwnerComment {
+  id: number;
+  generation: number;
+  sha256: string;
+}
+
 export interface SlotRecord {
   slot_key: string;
   state: CoordinatorState;
@@ -3936,7 +3942,7 @@ export class V6PrCoordinatorEngine {
     anchorCommentId: number | undefined,
     reqHeadSha: string | undefined,
   ): Promise<
-    | { kind: "verified"; oldOwnerSha256: string | null }
+    | { kind: "verified"; owner: VerifiedOwnerComment | null }
     | { kind: "incomplete"; cursor: ReconcileScanCursor; retryAfterMs?: number }
   > {
     if (
@@ -3947,7 +3953,7 @@ export class V6PrCoordinatorEngine {
       throw new Error("v6_lease_reconciliation_evidence_invalid");
     }
 
-    let oldOwnerSha256: string | null = null;
+    let owner: VerifiedOwnerComment | null = null;
     let verifiedOwnerAcquiredAtMs: number | null = null;
     if (evidence.old_owner_comment_id !== null) {
       if (
@@ -3969,7 +3975,11 @@ export class V6PrCoordinatorEngine {
           lease_epoch: slot.lease_epoch,
           owner_head_sha: slot.owner_head_sha ?? reqHeadSha,
         });
-        oldOwnerSha256 = verifiedOldOwner.parsed.sha256;
+        owner = {
+          id: evidence.old_owner_comment_id,
+          generation: slot.generation,
+          sha256: verifiedOldOwner.parsed.sha256,
+        };
         verifiedOwnerAcquiredAtMs = parsePositiveTimestampMs(
           verifiedOldOwner.parsed.payload.acquired_at,
         );
@@ -4001,7 +4011,11 @@ export class V6PrCoordinatorEngine {
             owner_head_sha: slot.owner_head_sha ?? reqHeadSha,
           });
         }
-        oldOwnerSha256 = verifiedPriorOwner.parsed.sha256;
+        owner = {
+          id: slot.owner_comment_id,
+          generation: priorGen,
+          sha256: verifiedPriorOwner.parsed.sha256,
+        };
         verifiedOwnerAcquiredAtMs = parsePositiveTimestampMs(
           verifiedPriorOwner.parsed.payload.acquired_at,
         );
@@ -4154,7 +4168,7 @@ export class V6PrCoordinatorEngine {
         page_size: pageSize,
         next_page: nextPage,
         matched_intents: matchedIntents,
-        old_owner_sha256: oldOwnerSha256,
+        old_owner_sha256: owner?.sha256 ?? null,
       };
       const cursorMac = await edge.crypto.signReconcileCursor(cursorFields);
       return {
@@ -4257,7 +4271,7 @@ export class V6PrCoordinatorEngine {
       }
     }
 
-    return { kind: "verified", oldOwnerSha256 };
+    return { kind: "verified", owner };
   }
 
   async handleCompleteReconcile(
@@ -4604,7 +4618,7 @@ export class V6PrCoordinatorEngine {
     }
 
     // Gate 2 (Write Reconciliation): independently verify old_owner + 100% of old_generation intents.
-    let oldOwnerSha256: string | null = null;
+    let settledOwner: VerifiedOwnerComment | null = null;
     let incompleteResult:
       | { cursor: ReconcileScanCursor; retryAfterMs?: number }
       | null = null;
@@ -4625,13 +4639,17 @@ export class V6PrCoordinatorEngine {
           retryAfterMs: verifiedEvidence.retryAfterMs,
         };
       } else {
-        oldOwnerSha256 = verifiedEvidence.oldOwnerSha256;
+        // An inherited owner can date the reconciliation scan. Cache its ID and
+        // digest for the next acquisition only if it identifies the settled writer.
+        if (verifiedEvidence.owner?.generation === slotToVerify.generation) {
+          settledOwner = verifiedEvidence.owner;
+        }
         if (
           reqHeadSha !== undefined &&
           slotToVerify.owner_head_sha !== null &&
           reqHeadSha !== slotToVerify.owner_head_sha &&
           verifiedAnchor === null &&
-          oldOwnerSha256 === null
+          verifiedEvidence.owner === null
         ) {
           throw new Error("v6_lease_slot_continuity_unproved");
         }
@@ -4734,10 +4752,8 @@ export class V6PrCoordinatorEngine {
         ...latest,
         state: "IDLE",
         reservation_id: null,
-        owner_comment_id:
-          anchorCommentId ?? parsedEvidence!.old_owner_comment_id ?? latest.owner_comment_id,
-        owner_record_sha256:
-          verifiedAnchor?.sha256 ?? oldOwnerSha256 ?? latest.owner_record_sha256,
+        owner_comment_id: anchorCommentId ?? settledOwner?.id ?? null,
+        owner_record_sha256: verifiedAnchor?.sha256 ?? settledOwner?.sha256 ?? null,
         acquired_at_ms: null,
         token_expires_at_ms: null,
         token_cleared: false,
