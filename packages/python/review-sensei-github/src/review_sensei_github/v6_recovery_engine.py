@@ -32,6 +32,7 @@ from review_sensei.bounded_evidence import (
 from review_sensei.configuration import default_configuration
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
 
+from . import v6_maintainer_commands
 from .errors import (
     GitHubHTTPError,
     GitHubHTTPPermissionError,
@@ -864,6 +865,10 @@ class _AmbiguousWriteOutcomeError(RuntimeError):
     """Internal signal that a mutation response was lost, 5xx, or unverified."""
 
 
+class _UnconfirmedLedgerRecord(ReviewInputError):
+    """An intended publication record has no authenticated PR evidence."""
+
+
 class _AmbiguousReceiptOutcomeError(RuntimeError):
     """Internal signal that a receipt write outcome could not be confirmed."""
 
@@ -1055,6 +1060,49 @@ def verify_writer_ownership(
         )
 
 
+def _confirmed_immutable_comment(
+    comments: Iterable[Mapping[str, Any]],
+    record: V6LedgerRecord,
+    *,
+    expected_app_id: int | None,
+    expected_bot_login: str | None,
+    expected_bot_user_id: int | None,
+) -> Mapping[str, Any] | None:
+    """Find the unique authenticated comment for the exact immutable record in a complete PR scan."""
+    record_id = getattr(record, "record_id", None)
+    if record_id is None:
+        return None
+    marker = format_v6_record_marker(record)
+    found = None
+    for comment in comments:
+        body = comment.get("body")
+        if not isinstance(body, str) or not verify_app_authored_record(
+            comment,
+            expected_app_id=expected_app_id,
+            expected_bot_login=expected_bot_login,
+            expected_bot_user_id=expected_bot_user_id,
+        ):
+            continue
+        try:
+            records = extract_v6_record_markers(body, strict=True)
+        except ReviewInputError:
+            return None
+        for candidate in records:
+            if getattr(candidate, "record_id", None) != record_id:
+                continue
+            cid = comment.get("id")
+            if (
+                found is not None
+                or candidate != record
+                or marker not in body.splitlines()
+                or type(cid) is not int
+                or cid <= 0
+            ):
+                return None
+            found = comment
+    return found
+
+
 def _exact_ledger_marker_at(
     comments: Sequence[PaginatedRecord],
     *,
@@ -1062,34 +1110,90 @@ def _exact_ledger_marker_at(
     record: V6LedgerRecord,
     comment_id: int,
 ) -> bool:
-    marker = format_v6_record_marker(record)
-    for item in comments:
-        comment = item.payload
-        if (
-            not isinstance(comment, Mapping)
-            or type(comment.get("id")) is not int
-            or comment["id"] != comment_id
-        ):
-            continue
-        body = comment.get("body")
-        if (
-            isinstance(body, str)
-            and marker in body.splitlines()
-            and verify_app_authored_record(
-                comment,
-                expected_app_id=request.expected_app_id,
-                expected_bot_login=request.expected_bot_login,
-                expected_bot_user_id=request.expected_bot_user_id,
-            )
-        ):
-            return True
-    return False
+    found = _confirmed_immutable_comment(
+        (item.payload for item in comments),
+        record,
+        expected_app_id=request.expected_app_id,
+        expected_bot_login=request.expected_bot_login,
+        expected_bot_user_id=request.expected_bot_user_id,
+    )
+    return found is not None and found["id"] == comment_id
+
+
+def confirm_publication_record(
+    client: DualCredentialGitHubClient,
+    *,
+    post: Callable[[], DualCredentialResponse],
+    record: WriteIntentRecord
+    | OwnerMarkerRecord
+    | NonSubmissionProofRecord
+    | CompletionReceiptRecord,
+    comment_path: str,
+    event: GitHubEventKind,
+    visibility: RepositoryVisibility,
+    granted_scopes: Collection[str],
+    now_epoch: float | None,
+    expected_app_id: int | None,
+    expected_bot_login: str | None,
+    expected_bot_user_id: int | None,
+) -> Mapping[str, Any]:
+    """Submit once and require the intended authenticated ledger record before proceeding."""
+    try:
+        response = post()
+        verify_write_response_readback(
+            response,
+            expected_marker=record,
+            expected_app_id=expected_app_id,
+            expected_bot_login=expected_bot_login,
+            expected_bot_user_id=expected_bot_user_id,
+        )
+        return response.body
+    except (_AmbiguousWriteOutcomeError, GitHubHTTPTransientError, OSError):
+        pass
+
+    # A fresh complete PR read can confirm a write even if its response had no authorship.
+    # The cached admission snapshot predates this submission.
+    try:
+        comments = v6_maintainer_commands.read_maintainer_surface(
+            client,
+            endpoint_id="pr_issue_comments",
+            path=comment_path,
+            event=event,
+            visibility=visibility,
+            granted_scopes=granted_scopes,
+            now_epoch=now_epoch,
+        )
+    except (ReviewSenseiError, OSError) as exc:
+        raise _UnconfirmedLedgerRecord(
+            f"PR readback unavailable for {record.record_id}",
+            diagnostic="v6_ledger_write_unconfirmed",
+        ) from exc
+    confirmed = _confirmed_immutable_comment(
+        comments,
+        record,
+        expected_app_id=expected_app_id,
+        expected_bot_login=expected_bot_login,
+        expected_bot_user_id=expected_bot_user_id,
+    )
+    if confirmed is None:
+        raise _UnconfirmedLedgerRecord(
+            f"expected one authenticated PR record for {record.record_id}",
+            diagnostic="v6_ledger_write_unconfirmed",
+        )
+    if client.throttle_ledger is not None:
+        client.throttle_ledger.confirm_writes(
+            confirmed, submitted={(format_v6_record_marker(record), None)}
+        )
+    return confirmed
 
 
 def verify_write_response_readback(
     response: DualCredentialResponse,
     *,
     expected_marker: V6LedgerRecord | None = None,
+    expected_app_id: int | None = None,
+    expected_bot_login: str | None = None,
+    expected_bot_user_id: int | None = None,
     expected_operation_id: str | None = None,
     expected_payload_sha256: str | None = None,
 ) -> str | int:
@@ -1118,6 +1222,15 @@ def verify_write_response_readback(
 
     resp_body_text = body.get("body")
     if expected_marker is not None:
+        if type(effect_id) is not int or not verify_app_authored_record(
+            body,
+            expected_app_id=expected_app_id,
+            expected_bot_login=expected_bot_login,
+            expected_bot_user_id=expected_bot_user_id,
+        ):
+            raise _AmbiguousWriteOutcomeError(
+                "ledger write response has no authenticated comment ID"
+            )
         if not isinstance(resp_body_text, str):
             raise _AmbiguousWriteOutcomeError(
                 "mutation response missing body text for marker verification"
@@ -1128,9 +1241,9 @@ def verify_write_response_readback(
                 "mutation response body does not match written v6 marker byte-for-byte"
             )
         parsed_markers = extract_v6_record_markers(resp_body_text, strict=True)
-        if expected_marker not in parsed_markers:
+        if parsed_markers != (expected_marker,):
             raise _AmbiguousWriteOutcomeError(
-                "parsed marker from mutation response did not match expected record"
+                "mutation response did not contain the single submitted ledger record"
             )
     elif expected_operation_id is not None and isinstance(resp_body_text, str):
         if expected_operation_id not in resp_body_text or (
@@ -3072,7 +3185,12 @@ class V6RecoveryEngine:
         """Verify the checkpoint and its multipart dependencies in the same lease read."""
         head = request.ownership_proof.pr_head_sha
         live = ThrottleLedger(
-            request.operation_id, head, app_id, not request.full_rescan
+            request.operation_id,
+            head,
+            app_id,
+            not request.full_rescan,
+            expected_bot_login=request.expected_bot_login,
+            expected_bot_user_id=request.expected_bot_user_id,
         )
         plans: list[BatchPlanRecord | BatchPlanManifestRecord] = []
         plan_parts: list[BatchPlanPartRecord] = []
@@ -3252,19 +3370,18 @@ class V6RecoveryEngine:
                 allow_checkpoint_reserve_override=True,
                 now_epoch=self.now_fn(),
             )
-            cid = verify_write_response_readback(resp, expected_marker=record)
+            verify_write_response_readback(
+                resp,
+                expected_marker=record,
+                expected_app_id=request.expected_app_id,
+                expected_bot_login=request.expected_bot_login,
+                expected_bot_user_id=request.expected_bot_user_id,
+            )
         except (_AmbiguousWriteOutcomeError, OSError) as exc:
             raise ReviewInputError(
                 "unconfirmed throttle checkpoint write",
                 diagnostic="v6_throttle_checkpoint_unverified",
             ) from exc
-        if type(cid) is not int or not verify_app_authored_record(
-            resp.body, expected_app_id=request.expected_app_id
-        ):
-            raise ReviewInputError(
-                "unverified throttle checkpoint write",
-                diagnostic="v6_throttle_checkpoint_unverified",
-            )
 
     def _throttled_page_executor(
         self,
@@ -3823,11 +3940,8 @@ class V6RecoveryEngine:
                 and str(existing.github_effect_id) == str(receipt.github_effect_id)
             ):
                 cid = collected.comment_ids_by_record_id.get(existing.record_id)
-                if self.throttle_ledger is None or (
-                    cid is not None
-                    and _exact_ledger_marker_at(
-                        rescan.records, request=request, record=receipt, comment_id=cid
-                    )
+                if cid is not None and _exact_ledger_marker_at(
+                    rescan.records, request=request, record=receipt, comment_id=cid
                 ):
                     return existing, cid
         return None
@@ -3908,7 +4022,13 @@ class V6RecoveryEngine:
                     now_epoch=ts,
                 ),
             )
-            eff_id = verify_write_response_readback(resp, expected_marker=receipt)
+            eff_id = verify_write_response_readback(
+                resp,
+                expected_marker=receipt,
+                expected_app_id=request.expected_app_id,
+                expected_bot_login=request.expected_bot_login,
+                expected_bot_user_id=request.expected_bot_user_id,
+            )
             receipt_cid = eff_id if type(eff_id) is int and eff_id > 0 else None
             return receipt, 0, receipt_cid
         except (
@@ -4003,7 +4123,13 @@ class V6RecoveryEngine:
                         now_epoch=ts,
                     ),
                 )
-                verify_write_response_readback(hold_resp, expected_marker=hold_record)
+                verify_write_response_readback(
+                    hold_resp,
+                    expected_marker=hold_record,
+                    expected_app_id=request.expected_app_id,
+                    expected_bot_login=request.expected_bot_login,
+                    expected_bot_user_id=request.expected_bot_user_id,
+                )
             except _ThrottlePausedSignal:
                 if request.required_throttle_checkpoint is not None:
                     raise
@@ -4112,36 +4238,60 @@ class V6RecoveryEngine:
                 if comment_ids_by_record_id is not None:
                     return comment_ids_by_record_id.get(existing.record_id)
                 return None
-        owner_path = (
-            f"/repos/{request.owner}/{request.repo}/issues/"
-            f"{request.pull_request}/comments"
+        comment = self._post_publication_record(
+            request, guard, prior_hint, owner_marker, "owner_marker"
         )
-        self.mutation_bound.consume("write_intent_comment", "owner_marker")
-        resp = self._execute_with_throttle(
-            request=request,
-            guard=guard,
-            prior_durable_hint=prior_hint,
-            pre_attempt_hook=self._make_write_pre_attempt_hook(
+        return int(comment["id"])
+
+    def _post_publication_record(
+        self,
+        request: RecoveryRequest,
+        guard: NoProgressGuard,
+        prior_hint: AdvisoryProgressHint | None,
+        record: WriteIntentRecord | OwnerMarkerRecord | NonSubmissionProofRecord,
+        effect_kind_label: str,
+    ) -> Mapping[str, Any]:
+        path = f"/repos/{request.owner}/{request.repo}/issues/{request.pull_request}/comments"
+        endpoint = "write_intent_comment"
+        self.mutation_bound.consume(endpoint, effect_kind_label)
+        return confirm_publication_record(
+            self.client,
+            post=lambda: self._execute_with_throttle(
                 request=request,
                 guard=guard,
                 prior_durable_hint=prior_hint,
-                endpoint_id="write_intent_comment",
-                target_path=owner_path,
+                pre_attempt_hook=self._make_write_pre_attempt_hook(
+                    request=request,
+                    guard=guard,
+                    prior_durable_hint=prior_hint,
+                    endpoint_id=endpoint,
+                    target_path=path,
+                ),
+                call_fn=lambda ts: self.client.execute(
+                    endpoint,
+                    method="POST",
+                    path=path,
+                    event=request.event,
+                    visibility=request.visibility,
+                    granted_scopes=request.granted_scopes,
+                    credential_kind=CredentialKind.APP_BROKER,
+                    body={"body": format_v6_record_comment(record)},
+                    now_epoch=ts,
+                    allow_checkpoint_reserve_override=isinstance(
+                        record, NonSubmissionProofRecord
+                    ),
+                ),
             ),
-            call_fn=lambda ts: self.client.execute(
-                "write_intent_comment",
-                method="POST",
-                path=owner_path,
-                event=request.event,
-                visibility=request.visibility,
-                granted_scopes=request.granted_scopes,
-                credential_kind=CredentialKind.APP_BROKER,
-                body={"body": format_v6_record_comment(owner_marker)},
-                now_epoch=ts,
-            ),
+            record=record,
+            comment_path=path,
+            event=request.event,
+            visibility=request.visibility,
+            granted_scopes=request.granted_scopes,
+            now_epoch=self.now_fn(),
+            expected_app_id=request.expected_app_id,
+            expected_bot_login=request.expected_bot_login,
+            expected_bot_user_id=request.expected_bot_user_id,
         )
-        eff_id = verify_write_response_readback(resp, expected_marker=owner_marker)
-        return eff_id if type(eff_id) is int and eff_id > 0 else None
 
     def _persist_non_submission_proof(
         self,
@@ -4178,37 +4328,10 @@ class V6RecoveryEngine:
             http_status=http_status,
             diagnostic=diagnostic,
         )
-        proof_path = (
-            f"/repos/{request.owner}/{request.repo}/issues/"
-            f"{request.pull_request}/comments"
+        comment = self._post_publication_record(
+            request, guard, prior_hint, proof_record, "non_submission_proof"
         )
-        self.mutation_bound.consume("write_intent_comment", "non_submission_proof")
-        resp = self._execute_with_throttle(
-            request=request,
-            guard=guard,
-            prior_durable_hint=prior_hint,
-            pre_attempt_hook=self._make_write_pre_attempt_hook(
-                request=request,
-                guard=guard,
-                prior_durable_hint=prior_hint,
-                endpoint_id="write_intent_comment",
-                target_path=proof_path,
-            ),
-            call_fn=lambda ts: self.client.execute(
-                "write_intent_comment",
-                method="POST",
-                path=proof_path,
-                event=request.event,
-                visibility=request.visibility,
-                granted_scopes=request.granted_scopes,
-                credential_kind=CredentialKind.APP_BROKER,
-                body={"body": format_v6_record_comment(proof_record)},
-                allow_checkpoint_reserve_override=True,
-                now_epoch=ts,
-            ),
-        )
-        eff_id = verify_write_response_readback(resp, expected_marker=proof_record)
-        return eff_id if type(eff_id) is int and eff_id > 0 else None
+        return int(comment["id"])
 
     def _validate_pr_resident_result(
         self,
@@ -4392,7 +4515,13 @@ class V6RecoveryEngine:
                     now_epoch=ts,
                 ),
             )
-            eff_id = verify_write_response_readback(resp, expected_marker=record)
+            eff_id = verify_write_response_readback(
+                resp,
+                expected_marker=record,
+                expected_app_id=request.expected_app_id,
+                expected_bot_login=request.expected_bot_login,
+                expected_bot_user_id=request.expected_bot_user_id,
+            )
             if type(eff_id) is int and eff_id > 0:
                 return eff_id
             raise _AmbiguousWriteOutcomeError(
@@ -7588,6 +7717,19 @@ class V6RecoveryEngine:
                         ),
                     )
 
+            if cur_intent is not None and (
+                cur_intent_cid is None
+                or not _exact_ledger_marker_at(
+                    comment_records,
+                    request=request,
+                    record=cur_intent,
+                    comment_id=cur_intent_cid,
+                )
+            ):
+                raise _UnconfirmedLedgerRecord(
+                    f"unconfirmed intent {cur_intent.record_id}",
+                    diagnostic="v6_ledger_write_unconfirmed",
+                )
             if cur_intent is None:
                 if owner_cid is None:
                     owner_cid = self._persist_owner_marker_if_needed(
@@ -7611,42 +7753,11 @@ class V6RecoveryEngine:
                     generation=request.generation,
                     target_location=detail.effect_path,
                 )
-                self.mutation_bound.consume("write_intent_comment", "write_intent")
-                intent_marker_body = format_v6_record_marker(cur_intent)
-                intent_path = detail.effect_path
-
-                def _post_detail_intent(ts: float) -> DualCredentialResponse:
-                    return self.client.execute(
-                        "write_intent_comment",
-                        method="POST",
-                        path=intent_path,
-                        event=request.event,
-                        visibility=request.visibility,
-                        granted_scopes=request.granted_scopes,
-                        credential_kind=CredentialKind.APP_BROKER,
-                        body={"body": intent_marker_body},
-                        now_epoch=ts,
-                    )
-
-                intent_resp = self._execute_with_throttle(
-                    request=request,
-                    guard=guard,
-                    prior_durable_hint=prior_hint,
-                    pre_attempt_hook=self._make_write_pre_attempt_hook(
-                        request=request,
-                        guard=guard,
-                        prior_durable_hint=prior_hint,
-                        endpoint_id="write_intent_comment",
-                        target_path=intent_path,
-                    ),
-                    call_fn=_post_detail_intent,
+                confirmed = self._post_publication_record(
+                    request, guard, prior_hint, cur_intent, "write_intent"
                 )
-                c_id = verify_write_response_readback(
-                    intent_resp, expected_marker=cur_intent
-                )
-                if type(c_id) is int and c_id > 0:
-                    cur_intent_cid = c_id
-                    comment_ids_by_record_id[cur_intent.record_id] = c_id
+                cur_intent_cid = int(confirmed["id"])
+                comment_ids_by_record_id[cur_intent.record_id] = cur_intent_cid
 
             if request.pre_publish_head_verifier is not None:
                 try:
@@ -7908,6 +8019,8 @@ class V6RecoveryEngine:
                     self.throttle_ledger.expected_app_id,
                     (item.payload for item in comment_records),
                     include_prior_batches=not request.full_rescan,
+                    expected_bot_login=request.expected_bot_login,
+                    expected_bot_user_id=request.expected_bot_user_id,
                 )
                 required = request.required_throttle_checkpoint
                 if required is not None:
@@ -8530,6 +8643,20 @@ class V6RecoveryEngine:
                 pr_result=pr_result,
                 payload_sha256=payload_sha256,
             )
+            if current_intent is not None and (
+                intent_cid is None
+                or not _exact_ledger_marker_at(
+                    comment_records,
+                    request=request,
+                    record=current_intent,
+                    comment_id=intent_cid,
+                )
+            ):
+                raise _UnconfirmedLedgerRecord(
+                    f"unconfirmed intent {current_intent.record_id}",
+                    diagnostic="v6_ledger_write_unconfirmed",
+                )
+
             (
                 detail_links,
                 detail_cids,
@@ -8614,46 +8741,17 @@ class V6RecoveryEngine:
                     generation=request.generation,
                     target_location=effect_path,
                 )
-                intent_comment_path = (
-                    f"/repos/{request.owner}/{request.repo}/issues/"
-                    f"{request.pull_request}/comments"
+                confirmed = self._post_publication_record(
+                    request, guard, prior_hint, current_intent, "write_intent"
                 )
-                self.mutation_bound.consume("write_intent_comment", "write_intent")
-                intent_resp = self._execute_with_throttle(
-                    request=request,
-                    guard=guard,
-                    prior_durable_hint=prior_hint,
-                    pre_attempt_hook=self._make_write_pre_attempt_hook(
-                        request=request,
-                        guard=guard,
-                        prior_durable_hint=prior_hint,
-                        endpoint_id="write_intent_comment",
-                        target_path=intent_comment_path,
-                    ),
-                    call_fn=lambda ts: self.client.execute(
-                        "write_intent_comment",
-                        method="POST",
-                        path=intent_comment_path,
-                        event=request.event,
-                        visibility=request.visibility,
-                        granted_scopes=request.granted_scopes,
-                        credential_kind=CredentialKind.APP_BROKER,
-                        body={"body": format_v6_record_marker(current_intent)},
-                        now_epoch=ts,
-                    ),
-                )
-                created_intent_id = verify_write_response_readback(
-                    intent_resp, expected_marker=current_intent
-                )
+                intent_cid = int(confirmed["id"])
                 review_writer = _native_review_writer(
                     current_intent,
-                    intent_resp.body,
+                    confirmed,
                     expected_app_id=request.expected_app_id,
                     expected_bot_login=request.expected_bot_login,
                     expected_bot_user_id=request.expected_bot_user_id,
                 )
-                if type(created_intent_id) is int and created_intent_id > 0:
-                    intent_cid = created_intent_id
 
             # Verify live PR head and exclusive writer ownership again immediately before external write.
             if request.pre_publish_head_verifier is not None:
@@ -8906,6 +9004,19 @@ class V6RecoveryEngine:
                     else (op_calls_total or 0) + model_calls_started
                 ),
                 published_payloads=pr_result.findings_payload,
+            )
+        except _UnconfirmedLedgerRecord as exc:
+            return self._finalize_hold(
+                request=replace(request, emit_durable_hold_on_pr=False),
+                guard=guard,
+                prior_hint=prior_hint,
+                blocker="v6_ledger_write_unconfirmed",
+                missing_evidence=(str(exc),),
+                model_calls_started=model_calls_started,
+                operation_model_calls_total=None
+                if op_calls_unknown
+                else (op_calls_total or 0) + model_calls_started,
+                operation_model_calls_unknown=op_calls_unknown,
             )
         except V6LedgerIntegrityError as integrity_err:
             if integrity_err.diagnostic != "corrupted_app_ledger_marker":

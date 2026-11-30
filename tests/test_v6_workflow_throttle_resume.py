@@ -8,6 +8,7 @@ from dataclasses import asdict, replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 
 from review_sensei_github.v6_fresh_analysis import (
     V6FreshAnalysisContext,
@@ -44,6 +45,8 @@ from review_sensei.errors import ReviewInputError
 from review_sensei.models import ReviewComment, ReviewResult
 from tests.test_v6_one_writer_runner import (
     APP_ID,
+    BOT_LOGIN,
+    BOT_USER_ID,
     HEAD_A,
     OWNER,
     PR_NUMBER,
@@ -569,7 +572,9 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
         self.assertEqual(
             (self.store.generation, len(self.calls), self.pr.reviews), (1, 1, [])
         )
-        self.assertEqual(len(self._records(GitHubThrottleCheckpoint)), 1)
+        self.assertEqual(
+            [r.claimed for r in self._records(GitHubThrottleCheckpoint)], [False]
+        )
 
     def test_missing_checkpointed_output_blocks_inference_and_publication(self):
         self._reserve_after_first_output()
@@ -666,6 +671,9 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
             (rc, outcome["diagnostic"]), (1, "v6_throttle_progress_unverified"), outcome
         )
         self.assertEqual((len(self.calls), self.pr.reviews), (1, []))
+        self.assertEqual(
+            [r.claimed for r in self._records(GitHubThrottleCheckpoint)], [False]
+        )
 
     def _partition_first_batch(self):
         def review(prompt, **kwargs):
@@ -957,7 +965,7 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
         def limited(call):
             if self.store.generation or not call["path"].startswith(path + "?"):
                 return read(call)
-            page = 2 if "page=2&" in call["path"] else 1
+            page = int(parse_qs(urlsplit(call["path"]).query).get("page", ["1"])[0])
             pages.append((page, self.now))
             if page == 1:
                 return (
@@ -1418,6 +1426,48 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
         ledger.confirm_writes(dict(original, body=hint))
         self.assertTrue(ledger.writes_verified)
 
+    def test_checkpoint_without_configured_bot_id_cannot_start_timer(self):
+        self._reserve_after_first_output()
+        run, send = V6PilotRunner.run, self.pr.handle_app
+
+        def with_bot_identity(runner, config, **kwargs):
+            return run(
+                runner,
+                replace(
+                    config,
+                    expected_bot_login=BOT_LOGIN,
+                    expected_bot_user_id=BOT_USER_ID,
+                ),
+                **kwargs,
+            )
+
+        def incomplete_author(call):
+            status, headers, body = send(call)
+            if isinstance(body, dict) and any(
+                isinstance(record, GitHubThrottleCheckpoint)
+                for record in extract_v6_record_markers(body.get("body", ""))
+            ):
+                return (
+                    status,
+                    headers,
+                    {**body, "user": {"login": BOT_LOGIN, "type": "Bot"}},
+                )
+            return status, headers, body
+
+        with (
+            patch.object(V6PilotRunner, "run", with_bot_identity),
+            patch.object(self.pr, "handle_app", side_effect=incomplete_author),
+        ):
+            rc, out = self._invoke_cli("pull_request")
+        self.assertEqual(
+            (rc, out["status"], out["diagnostic"], self.waits),
+            (0, "paused", "v6_throttle_checkpoint_unverified", []),
+            out,
+        )
+        self.assertEqual(
+            [r.claimed for r in self._records(GitHubThrottleCheckpoint)], [False]
+        )
+
     def test_throttled_checkpoint_post_leaves_resume_unscheduled(self):
         self._reserve_after_first_output()
         send = self.pr.handle_app
@@ -1598,6 +1648,164 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
         self.assertEqual(outcome["coordinator_state"], "RECONCILING")
         self.assertEqual((self.waits, len(self.calls), self.pr.reviews), ([600], 1, []))
         self.assertEqual(len(self._records(GitHubThrottleCheckpoint)), 1)
+
+    def _publish_with_incomplete_intent_response(self, effect_kind, readback):
+        app, workflow = self.pr.handle_app, self.pr.handle_wf
+        trace = []
+        intent_cid = None
+
+        def write(call):
+            nonlocal intent_cid
+            status, headers, body = app(call)
+            if call["method"] != "POST":
+                return status, headers, body
+            if call["path"].endswith("/reviews"):
+                trace.append((call["body"].get("event"), None))
+            elif (
+                (call.get("body") or {})
+                .get("body", "")
+                .startswith("## ReviewSensei Detail")
+            ):
+                trace.append(("detail", None))
+            for record in extract_v6_record_markers(
+                (call.get("body") or {}).get("body", "")
+            ):
+                if (
+                    not isinstance(record, WriteIntentRecord)
+                    or record.effect_kind != effect_kind
+                ):
+                    continue
+                intent_cid = body["id"]
+                trace.append(("intent", intent_cid))
+                if readback == "missing":
+                    self.pr.comments[:] = [
+                        c for c in self.pr.comments if c["id"] != intent_cid
+                    ]
+                elif readback == "unattributed":
+                    stored = next(c for c in self.pr.comments if c["id"] == intent_cid)
+                    stored.pop("performed_via_github_app")
+                elif readback == "conflicting":
+                    stored = next(c for c in self.pr.comments if c["id"] == intent_cid)
+                    other = format_v6_record_marker(
+                        replace(record, target_digest="e" * 64)
+                    )
+                    stored["body"] += "\n" + other
+                    return status, headers, dict(stored)
+                elif readback == "different":
+                    stored = next(c for c in self.pr.comments if c["id"] == intent_cid)
+                    stored["body"] = format_v6_record_marker(
+                        replace(record, target_digest="f" * 64)
+                    )
+                return status, headers, {"id": intent_cid, "body": body["body"]}
+            return status, headers, body
+
+        def read(call):
+            result = workflow(call)
+            if intent_cid is not None and "/comments?" in call["path"]:
+                trace.append(("read", intent_cid))
+                if readback == "unavailable":
+                    return 503, {}, {"message": "PR comments temporarily unavailable"}
+            return result
+
+        with (
+            patch.object(self.pr, "handle_app", side_effect=write),
+            patch.object(self.pr, "handle_wf", side_effect=read),
+        ):
+            rc, out = self._invoke_cli("pull_request")
+        self.assertIsNotNone(intent_cid, out)
+        self.assertEqual(
+            (out["model_calls_started"], out["operation_model_calls_total"]),
+            (2, 2),
+            out,
+        )
+        self.assertEqual(trace.count(("intent", intent_cid)), 1)
+        effect = {
+            "pr_review_publish": "COMMENT",
+            "pr_approval_publish": "APPROVE",
+            "issue_comment": "detail",
+        }[effect_kind]
+        if readback == "exact":
+            self.assertEqual(
+                (rc, out["status"], self.store.state), (0, "completed", "IDLE"), out
+            )
+            self.assertEqual(trace.count((effect, None)), 1, trace)
+            self.assertLess(
+                trace.index(("read", intent_cid)), trace.index((effect, None)), trace
+            )
+            self.assertEqual(
+                [r["state"] for r in self.pr.reviews], ["COMMENTED", "APPROVED"]
+            )
+        else:
+            self.assertEqual(
+                (rc, out["status"], self.store.state), (1, "hold", "RECONCILING"), out
+            )
+            self.assertNotIn((effect, None), trace)
+            self.assertEqual(
+                [r["state"] for r in self.pr.reviews],
+                ["COMMENTED"] if effect == "APPROVE" else [],
+            )
+        self.assertTrue(self.store.token_cleared)
+        self.assertEqual(
+            [r.github_effect_id for r in self._records(CompletionReceiptRecord)],
+            [r["id"] for r in self.pr.reviews],
+        )
+
+    def test_review_requires_authenticated_intent_before_publication(self):
+        self._publish_with_incomplete_intent_response("pr_review_publish", "missing")
+
+    def test_detail_requires_authenticated_intent_before_publication(self):
+        def review(prompt, **kwargs):
+            result = self._review(prompt, **kwargs)
+            if len(self.calls) == 1:
+                return replace(
+                    result,
+                    comments=(
+                        ReviewComment(
+                            path="src/1.py", line=1, body="Check the new return value."
+                        ),
+                    ),
+                )
+            return result
+
+        self.context.service.review.side_effect = review
+        recover = V6RecoveryEngine.recover_and_publish
+
+        def require_detail(engine, request, **kwargs):
+            return recover(
+                engine, replace(request, max_native_review_inline_comments=0), **kwargs
+            )
+
+        with patch.object(V6RecoveryEngine, "recover_and_publish", require_detail):
+            self._publish_with_incomplete_intent_response("issue_comment", "missing")
+
+    def test_review_can_confirm_exact_intent_before_publication(self):
+        self._publish_with_incomplete_intent_response("pr_review_publish", "exact")
+
+    def test_verdict_requires_authenticated_intent_before_publication(self):
+        self._publish_with_incomplete_intent_response("pr_approval_publish", "missing")
+
+    def test_verdict_can_confirm_exact_intent_before_publication(self):
+        self._publish_with_incomplete_intent_response("pr_approval_publish", "exact")
+
+    def test_different_record_at_intent_comment_id_cannot_authorize_verdict(self):
+        self._publish_with_incomplete_intent_response(
+            "pr_approval_publish", "different"
+        )
+
+    def test_conflicting_authenticated_intent_records_cannot_authorize_review(self):
+        self._publish_with_incomplete_intent_response(
+            "pr_review_publish", "conflicting"
+        )
+
+    def test_absent_authorship_on_response_and_readback_keeps_review_unsubmitted(self):
+        self._publish_with_incomplete_intent_response(
+            "pr_review_publish", "unattributed"
+        )
+
+    def test_unavailable_intent_readback_keeps_verdict_unsubmitted(self):
+        self._publish_with_incomplete_intent_response(
+            "pr_approval_publish", "unavailable"
+        )
 
     def _wake_with_limited_write(self, target, expected_reviews):
         self._reserve_after_first_output()

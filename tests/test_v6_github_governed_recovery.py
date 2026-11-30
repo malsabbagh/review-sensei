@@ -705,7 +705,7 @@ class RecoveryEngineTests(unittest.TestCase):
                 (
                     201,
                     {"X-RateLimit-Remaining": "4999"},
-                    {"id": 201, "body": call["body"]["body"]},
+                    {"id": 201, "body": call["body"]["body"], **_app_meta()},
                 )
                 if call["method"] == "POST" and "/issues/12/comments" in call["path"]
                 else (
@@ -817,7 +817,7 @@ class RecoveryEngineTests(unittest.TestCase):
                 return (
                     201,
                     {"X-RateLimit-Remaining": "4997"},
-                    {"id": 301, "body": call["body"]["body"]},
+                    {"id": 301, "body": call["body"]["body"], **_app_meta()},
                 )
             raise AssertionError(call)
 
@@ -893,7 +893,7 @@ class RecoveryEngineTests(unittest.TestCase):
                 return (
                     201,
                     {"X-RateLimit-Remaining": "4998"},
-                    {"id": 302, "body": call["body"]["body"]},
+                    {"id": 302, "body": call["body"]["body"], **_app_meta()},
                 )
             raise AssertionError(f"unexpected call on restart: {call}")
 
@@ -1018,7 +1018,7 @@ class RecoveryEngineTests(unittest.TestCase):
             lambda call: (
                 201,
                 {"X-RateLimit-Remaining": "4999"},
-                {"id": 1, "body": call["body"]["body"]},
+                {"id": 1, "body": call["body"]["body"], **_app_meta()},
             )
         )
         engine = V6RecoveryEngine(
@@ -1086,7 +1086,7 @@ class RecoveryEngineTests(unittest.TestCase):
                     lambda c: (
                         201,
                         {"X-RateLimit-Remaining": "4999"},
-                        {"id": 5, "body": c["body"]["body"]},
+                        {"id": 5, "body": c["body"]["body"], **_app_meta()},
                     )
                 ),
             ),
@@ -1508,7 +1508,7 @@ class RecoveryEngineTests(unittest.TestCase):
             return (
                 201,
                 {"X-RateLimit-Remaining": "4999"},
-                {"id": 201, "body": call["body"]["body"]},
+                {"id": 201, "body": call["body"]["body"], **_app_meta()},
             )
 
         app_t_a1 = ScriptedTransport(app_a1)
@@ -1588,7 +1588,7 @@ class RecoveryEngineTests(unittest.TestCase):
             return (
                 201,
                 {"X-RateLimit-Remaining": "4999"},
-                {"id": 202, "body": call["body"]["body"]},
+                {"id": 202, "body": call["body"]["body"], **_app_meta()},
             )
 
         eng_a3 = V6RecoveryEngine(
@@ -1779,7 +1779,7 @@ class RecoveryEngineTests(unittest.TestCase):
             lambda c: (
                 201 if c["method"] == "POST" and "/comments" in c["path"] else 200,
                 {"X-RateLimit-Remaining": "4999"},
-                {"id": 501, "body": c["body"]["body"]},
+                {"id": 501, "body": c["body"]["body"], **_app_meta()},
             )
         )
         req = RecoveryRequest(

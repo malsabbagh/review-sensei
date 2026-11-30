@@ -75,7 +75,7 @@ from .v6_recovery_engine import (
     _definitive_rejection_diagnostic,
     _effect_tag,
     _ThrottlePausedSignal,
-    verify_write_response_readback,
+    confirm_publication_record,
 )
 from .v6_recovery_ledger import (
     BatchPlanManifestRecord,
@@ -1757,34 +1757,42 @@ def _publish_eligible_approval(
         writer.before_write(endpoint, comment_path)
         if isinstance(record, WriteIntentRecord):
             writer.unresolved_intent = True
-        response = dual_client.execute(
-            endpoint,
-            method="POST",
-            path=comment_path,
+        confirmed = confirm_publication_record(
+            dual_client,
+            post=lambda: dual_client.execute(
+                endpoint,
+                method="POST",
+                path=comment_path,
+                event=event,
+                visibility=visibility,
+                granted_scopes=granted_scopes,
+                credential_kind=CredentialKind.APP_BROKER,
+                body={"body": format_v6_record_comment(record)},
+                now_epoch=now_epoch,
+                allow_checkpoint_reserve_override=isinstance(
+                    record, (CompletionReceiptRecord, NonSubmissionProofRecord)
+                ),
+            ),
+            record=record,
+            comment_path=comment_path,
             event=event,
             visibility=visibility,
             granted_scopes=granted_scopes,
-            credential_kind=CredentialKind.APP_BROKER,
-            body={"body": format_v6_record_comment(record)},
             now_epoch=now_epoch,
-            allow_checkpoint_reserve_override=isinstance(
-                record, (CompletionReceiptRecord, NonSubmissionProofRecord)
-            ),
+            expected_app_id=expected_app_id,
+            expected_bot_login=expected_bot_login,
+            expected_bot_user_id=expected_bot_user_id,
         )
-        cid = verify_write_response_readback(response, expected_marker=record)
-        if type(cid) is not int:
-            raise _AmbiguousWriteOutcomeError("missing numeric ledger comment ID")
         if (
             isinstance(record, WriteIntentRecord)
-            and isinstance(response.body, Mapping)
             and expected_app_id is not None
-            and response.body.get("performed_via_github_app") is not None
+            and confirmed.get("performed_via_github_app") is not None
             and _owned_native_review(
-                response.body, expected_app_id, expected_bot_login, expected_bot_user_id
+                confirmed, expected_app_id, expected_bot_login, expected_bot_user_id
             )
         ):
-            bound_bot_id = response.body["user"]["id"]
-        return cid
+            bound_bot_id = confirmed["user"]["id"]
+        return int(confirmed["id"])
 
     def receipt_id(review: Any) -> int | None:
         if (

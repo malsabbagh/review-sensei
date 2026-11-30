@@ -1837,6 +1837,8 @@ class V6PilotRunner:
                     config.head_sha,
                     effective_expected_app_id,
                     admission_comments,
+                    expected_bot_login=config.expected_bot_login,
+                    expected_bot_user_id=config.expected_bot_user_id,
                     include_prior_batches=operation is not None
                     and not operation.full_rescan,
                 )

@@ -76,6 +76,9 @@ class ThrottleLedger:
     # Exact submitted marker and, for a PATCH, the required physical comment ID.
     pending_writes: set[tuple[str, int | None]] = field(default_factory=set)
 
+    expected_bot_login: str | None = None
+    expected_bot_user_id: int | None = None
+
     @property
     def writes_verified(self) -> bool:
         return not self.pending_writes
@@ -89,8 +92,17 @@ class ThrottleLedger:
         comments: Iterable[Mapping[str, Any]],
         *,
         include_prior_batches: bool,
+        expected_bot_login: str | None = None,
+        expected_bot_user_id: int | None = None,
     ) -> ThrottleLedger:
-        ledger = cls(operation_id, head_sha, app_id, include_prior_batches)
+        ledger = cls(
+            operation_id,
+            head_sha,
+            app_id,
+            include_prior_batches,
+            expected_bot_login=expected_bot_login,
+            expected_bot_user_id=expected_bot_user_id,
+        )
         for comment in comments:
             ledger.observe(comment)
         return ledger
@@ -107,7 +119,10 @@ class ThrottleLedger:
                 and THROTTLE_MARKER_PREFIX not in body
             )
             or not verify_app_authored_record(
-                comment, expected_app_id=self.expected_app_id
+                comment,
+                expected_app_id=self.expected_app_id,
+                expected_bot_login=self.expected_bot_login,
+                expected_bot_user_id=self.expected_bot_user_id,
             )
         ):
             return ()
@@ -183,7 +198,13 @@ class ThrottleLedger:
         present = {
             key for key in candidates if key[0] in lines and key[1] in (None, cid)
         }
-        if present and self.observe(comment):
+        if not present:
+            return
+        records = self.observe(comment)
+        if not records:
+            return
+        record_ids = [r.record_id for r in records if hasattr(r, "record_id")]
+        if len(record_ids) == len(set(record_ids)):
             self.pending_writes.difference_update(present)
 
     def digest_through(self, comment_id: int) -> str:
