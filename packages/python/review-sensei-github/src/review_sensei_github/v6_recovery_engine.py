@@ -46,12 +46,17 @@ from .v6_credential_matrix import (
     authorize_v6_endpoint_credential,
 )
 from .v6_fresh_analysis import (
+    V6_FINDING_CLASSIFICATION,
     V6FreshAnalysisContext,
     V6FreshAnalysisError,
     V6PartialBatchError,
     compute_trusted_policy_and_config_digests,
     execute_v6_batch,
     finalize_v6_fresh_analysis_result,
+    require_saved_review_classification,
+    restore_v6_finding,
+    serialize_v6_finding,
+    v6_review_envelope_from_payloads,
     verify_expected_hunks_reviewed,
 )
 from .v6_pagination import (
@@ -1656,12 +1661,6 @@ def _match_native_effects_for_intent(
     return tuple(matched_ids), contradictory
 
 
-_REVIEW_ENVELOPE_VERSION = "reviewsensei:v6:review_envelope:v1"
-_REVIEW_ENVELOPE_HINT_KEYS = frozenset(
-    {"_v6_review_envelope", "review_body", "comments", "event"}
-)
-
-
 def _effective_binding_inputs(
     request: RecoveryRequest, *, pr_head_sha: str
 ) -> tuple[str, str, str, str, str]:
@@ -2148,20 +2147,10 @@ def _extract_review_components(
     pr_result: UnresolvedResultRecord,
 ) -> tuple[str, list[dict[str, Any]]]:
     findings = pr_result.findings_payload
-    has_envelope_hints = any(
-        bool(_REVIEW_ENVELOPE_HINT_KEYS.intersection(entry.keys()))
-        for entry in findings
-    )
-    if has_envelope_hints:
-        if len(findings) != 1:
-            raise ReviewInputError(
-                "review envelope findings_payload must contain exactly one envelope mapping",
-                diagnostic="v6_invalid_review_envelope",
-            )
-        envelope = findings[0]
+    envelope = v6_review_envelope_from_payloads(findings)
+    if envelope is not None:
         if (
-            envelope.get("_v6_review_envelope") != _REVIEW_ENVELOPE_VERSION
-            or not isinstance(envelope.get("review_body"), str)
+            not isinstance(envelope.get("review_body"), str)
             or not isinstance(envelope.get("comments"), Sequence)
             or isinstance(envelope.get("comments"), (str, bytes, bytearray))
         ):
@@ -3538,6 +3527,7 @@ class V6RecoveryEngine:
     ) -> RecoveryHold:
         if (
             request.emit_durable_hold_on_pr
+            and blocker != "v6_batch_findings_unverified"
             and not (
                 analysis_checkpoint is not None
                 and analysis_checkpoint.confirmed_analysis_stop
@@ -3934,6 +3924,22 @@ class V6RecoveryEngine:
                     operation_id=request.operation_id,
                     blocker="missing_required_pr_evidence",
                     missing_evidence=missing,
+                    zero_model_calls_started=True,
+                )
+        # Batch assembly records the inventory and a versioned classification.
+        # Legacy COMMENT deliveries can carry unrelated extension metadata.
+        if request.fresh_analysis_context_loader is not None or any(
+            "file_inventory" in payload
+            or payload.get("finding_classification") == V6_FINDING_CLASSIFICATION
+            for payload in result.findings_payload
+        ):
+            try:
+                require_saved_review_classification(result.findings_payload)
+            except ReviewInputError:
+                return RecoveryHold(
+                    operation_id=request.operation_id,
+                    blocker="v6_batch_findings_unverified",
+                    missing_evidence=(result.record_id,),
                     zero_model_calls_started=True,
                 )
         return result
@@ -5543,7 +5549,20 @@ class V6RecoveryEngine:
             "corrupted_pr_unresolved_result_digest",
             "incomplete_partitioned_result_missing_manifest",
             "missing_required_pr_evidence",
+            "v6_batch_findings_unverified",
         }:
+            if (
+                existing_validated.blocker == "v6_batch_findings_unverified"
+                and owner_cid is None
+            ):
+                # Record this generation's owner so a later full rescan can reconcile it.
+                owner_cid = self._persist_owner_marker_if_needed(
+                    request=scoped_request,
+                    guard=guard,
+                    prior_hint=prior_hint,
+                    existing_owners=owners,
+                    comment_ids_by_record_id=comment_ids_by_record_id,
+                )
             return (
                 scoped_request,
                 None,
@@ -5998,7 +6017,7 @@ class V6RecoveryEngine:
                 else max(1, scoped_request.ownership_proof.writer_epoch)
             )
 
-            from review_sensei.models import ReviewComment, ReviewResult
+            from review_sensei.models import ReviewResult
 
             for b in context.planned_batches:
                 if b.batch_id in incomplete_batches:
@@ -6077,17 +6096,13 @@ class V6RecoveryEngine:
                                 raise ReviewInputError("batch output digest mismatch")
                             loaded_summary = str(restored.get("summary") or "")
                             raw_restored_findings = restored.get("findings")
-                            if not isinstance(
-                                raw_restored_findings, Sequence
-                            ) or isinstance(
-                                raw_restored_findings, (str, bytes, bytearray)
+                            if not isinstance(raw_restored_findings, list) or not all(
+                                isinstance(f, Mapping) for f in raw_restored_findings
                             ):
                                 raise ReviewInputError(
                                     "invalid restored batch findings"
                                 )
-                            loaded_findings = tuple(
-                                dict(f) for f in raw_restored_findings
-                            )
+                            loaded_findings = raw_restored_findings
                         except (ReviewInputError, ValueError, KeyError, IndexError):
                             return (
                                 scoped_request,
@@ -6115,20 +6130,32 @@ class V6RecoveryEngine:
                                 ),
                             )
 
-                    reconstructed_comments = tuple(
-                        ReviewComment(
-                            path=str(c["path"]),
-                            line=(None if c.get("line") is None else int(c["line"])),
-                            body=str(c["body"]),
-                            side=str(c.get("side") or "RIGHT"),
-                            severity=(
-                                str(c["severity"])
-                                if isinstance(c.get("severity"), str)
-                                else None
+                    try:
+                        reconstructed_comments = tuple(
+                            restore_v6_finding(c) for c in loaded_findings
+                        )
+                    except (ReviewInputError, TypeError):
+                        return (
+                            scoped_request,
+                            None,
+                            calls_started_this_run,
+                            owners,
+                            owner_cid,
+                            unresolved_results,
+                            result_parts,
+                            result_manifests,
+                            comment_ids_by_record_id,
+                            self._finalize_hold(
+                                request=scoped_request,
+                                guard=guard,
+                                prior_hint=prior_hint,
+                                blocker="v6_batch_findings_unverified",
+                                missing_evidence=(existing_out.record_id,),
+                                model_calls_started=calls_started_this_run,
+                                operation_model_calls_total=known_op_calls,
+                                operation_model_calls_unknown=op_calls_unknown,
                             ),
                         )
-                        for c in loaded_findings
-                    )
                     batch_results_by_id[b.batch_id] = ReviewResult(
                         summary=loaded_summary,
                         comments=reconstructed_comments,
@@ -6540,18 +6567,7 @@ class V6RecoveryEngine:
                 batch_results_by_id[b.batch_id] = batch_res
 
                 serialized_findings = tuple(
-                    {
-                        "path": c.path,
-                        "line": c.line,
-                        "side": c.side,
-                        "body": c.body,
-                        **(
-                            {"severity": c.severity}
-                            if getattr(c, "severity", None) is not None
-                            else {}
-                        ),
-                    }
-                    for c in batch_res.comments
+                    serialize_v6_finding(c) for c in batch_res.comments
                 )
                 output_rec = BatchOutputRecord(
                     record_id=(
@@ -8075,6 +8091,18 @@ class V6RecoveryEngine:
                         comment_ids_by_record_id=comment_ids_by_record_id,
                     )
             if isinstance(validated, RecoveryHold):
+                if (
+                    validated.blocker == "v6_batch_findings_unverified"
+                    and effective_request.has_active_write_lease
+                    and owner_cid is None
+                ):
+                    self._persist_owner_marker_if_needed(
+                        request=effective_request,
+                        guard=guard,
+                        prior_hint=prior_hint,
+                        existing_owners=owners,
+                        comment_ids_by_record_id=comment_ids_by_record_id,
+                    )
                 return self._finalize_hold(
                     request=effective_request,
                     guard=guard,

@@ -35,6 +35,7 @@ from review_sensei_github.v6_credential_matrix import (
     RepositoryVisibility,
 )
 from review_sensei_github.v6_fresh_analysis import (
+    V6_FINDING_CLASSIFICATION,
     _format_compare_file_diff,
     run_v6_fresh_pr_analysis,
 )
@@ -3914,6 +3915,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
                 "review_body": "Real formatted summary",
                 "event": "COMMENT",
+                "finding_classification": "external-note",
                 "comments": [
                     {"path": "src/a.py", "line": 3, "side": "RIGHT", "body": "Fix"}
                 ],
@@ -3961,6 +3963,9 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         self.assertEqual(outcome.status, "completed")
         self.assertIn("Real formatted summary", pr.reviews[-1]["body"])
+        self.assertEqual([review["state"] for review in pr.reviews], ["COMMENTED"])
+        self.assertIn("v6_batch_findings_unverified", outcome.post_delivery_diagnostics)
+        self.assertIsNone(outcome.approval_review_id)
 
         # 2. Anchored envelope with non-Mapping comments fails closed.
         bad_envelope = (
@@ -5335,6 +5340,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 "event": "COMMENT",
                 "comments": [],
                 "findings": [],
+                "finding_classification": V6_FINDING_CLASSIFICATION,
                 "provider": "openai-compatible",
                 "model": "gpt-4o-mini",
                 "review_status": "complete",

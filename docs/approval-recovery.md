@@ -93,6 +93,30 @@ unknown accounting and an existing coordinator `HOLD` follow writer recovery.
 A legacy partial marker records call counts but cannot prove that a response
 was accounted for. A maintainer pause continues until a maintainer resumes the PR.
 
+Completed batches retain each finding’s proposed and effective blocking flags
+and whether it needs a human decision. If an older checkpoint omitted these
+fields or a retained value is invalid, verification reports
+`v6_batch_findings_unverified` with the affected batch output ID and withholds
+publication. A separately authorized full rescan can review that snapshot again.
+
+The same diagnostic can identify an assembled review by its result or manifest
+ID. A saved review can support a new check or approval when its authenticated
+payload records that the writer assembled it from classified inputs. This also
+applies to an empty selection. Verification preserves an earlier review and its
+publication receipt when that evidence is missing.
+
+For a partial review, accepting coverage uncertainty or confirming eligible
+media satisfies only the coverage requirement. The runner still checks the
+saved finding classifications before issuing a passing check or native approval.
+
+An open inline from an earlier review can still hold native approval after the
+current check passes. The runner matches its original review, commit, line, side
+and published text to a receipted, classified finding. A historical advisory
+marker without that evidence produces `approval_thread_classification_unverified`
+and keeps the thread open. An authorized finding disposition for the current
+head can clear the matching thread. A human reassessment clears only the
+identified human decision.
+
 ## Continue a published partial text review
 
 The following operation requires core 0.8.12 / hosted 0.3.13 or a compatible later
