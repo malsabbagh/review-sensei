@@ -1582,6 +1582,7 @@ def _split_and_group_diff_units(
                         ),
                     )
                 )
+            # Only a complete partition can stand in for its parent during verification.
             if not unadmitted:
                 sub_hunks_by_parent[parent_hunk_id] = tuple(part_ids)
         if gaps:
@@ -2583,8 +2584,8 @@ def prepare_v6_fresh_analysis_context(
         combined_diff_text.encode("utf-8")
     ).hexdigest()
     has_unsupported = any(
-        entry.get("disposition") in {"unsupported", "binary"}
-        for entry in non_text_changes
+        entry.get("disposition") in {"partial_text", "unsupported", "binary"}
+        for entry in inventory_tuple
     )
 
     return V6FreshAnalysisContext(

@@ -47,6 +47,7 @@ from review_sensei_github.v6_recovery_engine import (
     RecoveryRequest,
     StaleWriterOwnershipError,
     V6RecoveryEngine,
+    _render_native_review_with_detail_links,
 )
 from review_sensei_github.v6_recovery_ledger import (
     AdvisoryProgressHint,
@@ -64,6 +65,8 @@ from review_sensei_github.v6_transport import (
     DualCredentialGitHubClient,
     classify_github_response,
 )
+
+from review_sensei.errors import ReviewInputError
 
 ROOT = Path(__file__).resolve().parents[1]
 OWNER = "octo"
@@ -504,6 +507,34 @@ def _build_client(
 
 class V6ReleaseGateTests(unittest.TestCase):
     """Qualification tests proving all 8 mandatory ReviewSensei v6 release gates."""
+
+    def test_native_review_byte_budget_includes_final_detail_links_and_tag(
+        self,
+    ) -> None:
+        request = _make_request()
+        detail_url = (
+            f"https://github.com/{OWNER}/{REPO}/pull/{PR_NUMBER}#issuecomment-123"
+        )
+
+        def render(budget: int) -> str:
+            review = _render_native_review_with_detail_links(
+                request=replace(request, max_native_review_body_bytes=budget),
+                lead_body="Résumé de la revue.\n" * 32,
+                inline_comments=(),
+                payload_sha256="f" * 64,
+                detail_links=((0, detail_url),),
+            )
+            return review["body"]
+
+        body = render(request.max_native_review_body_bytes)
+        self.assertIn(f"[Detail comment 1/1]({detail_url})", body)
+        self.assertIn(f"reviewsensei:v6:effect op={request.operation_id}", body)
+        byte_count = len(body.encode("utf-8"))
+        self.assertGreater(byte_count, len(body))
+        self.assertEqual(render(byte_count), body)
+        with self.assertRaises(ReviewInputError) as err:
+            render(byte_count - 1)
+        self.assertEqual(err.exception.diagnostic, "v6_native_review_too_large")
 
     def test_gate_1_cold_recovery_past_75_and_512_requests_without_app_bulk_reads(
         self,

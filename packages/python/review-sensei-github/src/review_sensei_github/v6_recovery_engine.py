@@ -2267,6 +2267,13 @@ def _render_native_review_with_detail_links(
         joined = f"{joined}\n\n{effect_tag}" if joined else effect_tag
     if request.effect_endpoint_id in {"issue_reply", "inline_reply"}:
         return {"body": joined}
+    if len(joined.encode("utf-8")) > min(
+        request.max_native_review_body_bytes, DEFAULT_MAX_NATIVE_REVIEW_BODY_BYTES
+    ):
+        raise ReviewInputError(
+            "bounded native COMMENT review body exceeded max_native_review_body_bytes",
+            diagnostic="v6_native_review_too_large",
+        )
     return {
         "commit_id": request.ownership_proof.pr_head_sha,
         "event": "COMMENT",
@@ -2321,7 +2328,7 @@ def _plan_review_and_detail_comments(
         return _PlannedDelivery((), body, (), payload_sha256)
     max_review_bytes = max(
         512,
-        min(request.max_native_review_body_bytes, MAX_MARKER_ENCODED_BYTES),
+        min(request.max_native_review_body_bytes, DEFAULT_MAX_NATIVE_REVIEW_BODY_BYTES),
     )
     max_inline = max(0, request.max_native_review_inline_comments)
     raw_review_body, raw_comments = _extract_review_components(
@@ -2471,21 +2478,13 @@ def _plan_review_and_detail_comments(
         )
         for d in detail_records
     ]
-    worst_payload = _render_native_review_with_detail_links(
+    _render_native_review_with_detail_links(
         request=request,
         lead_body=lead_body,
         inline_comments=inline_kept,
         payload_sha256=payload_sha256,
         detail_links=worst_links,
     )
-    if (
-        len(str(worst_payload["body"]).encode("utf-8"))
-        > request.max_native_review_body_bytes
-    ):
-        raise ReviewInputError(
-            "bounded native COMMENT review body exceeded max_native_review_body_bytes",
-            diagnostic="v6_native_review_too_large",
-        )
     if len(inline_kept) > request.max_native_review_inline_comments:
         raise ReviewInputError(
             "bounded native COMMENT review exceeded max_native_review_inline_comments",

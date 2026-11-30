@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+from dataclasses import replace
 from typing import Any
 from unittest.mock import patch
 
 from review_sensei_github.review_guidance import unsupported_hunk_guidance
 from review_sensei_github.v6_credential_matrix import WORKFLOW_READ_ONLY_SCOPES
-from review_sensei_github.v6_fresh_analysis import prepare_v6_fresh_analysis_context
+from review_sensei_github.v6_fresh_analysis import (
+    V6FreshAnalysisError,
+    prepare_v6_fresh_analysis_context,
+    verify_expected_hunks_reviewed,
+)
 from review_sensei_github.v6_recovery_ledger import (
     BatchOutputRecord,
     BatchPlanRecord,
@@ -125,6 +130,26 @@ class V6UnsupportedHunkTests(_Wave2BHarness):
             set(pending["hunk_ids"]).isdisjoint(context.all_expected_hunk_ids)
         )
         self.assertTrue(context.has_unsupported)
+        (gap,) = entry["unsupported_hunks"]
+        parent = gap["parent_hunk_id"]
+        admitted = context.all_expected_hunk_ids
+        self.assertNotIn(parent, context.sub_hunks_by_parent)
+        self.assertTrue(all(hid.startswith(parent + "#s") for hid in admitted))
+        verify_expected_hunks_reviewed(context, admitted)
+        # A parent receipt cannot replace a missing fragment, and the admitted
+        # subset cannot certify the entire parent when it is requested.
+        for expected, receipts in (
+            (admitted, (parent, *admitted[1:])),
+            ((parent,), admitted),
+        ):
+            with (
+                self.subTest(expected=expected),
+                self.assertRaises(V6FreshAnalysisError) as err,
+            ):
+                verify_expected_hunks_reviewed(
+                    replace(context, all_expected_hunk_ids=expected), receipts
+                )
+            self.assertEqual(err.exception.diagnostic, "v6_batch_incomplete_coverage")
 
     def test_recovery_and_status_show_per_file_counts_from_the_saved_inventory(
         self,
@@ -192,7 +217,7 @@ class V6UnsupportedHunkTests(_Wave2BHarness):
         for body in (self.pr.reviews[0]["body"], self.pr.comments[-1]["body"]):
             self.assertIn("The PR batch plan records all 13 unsupported ranges.", body)
             self.assertEqual(body.count("`@@ -"), 10)
-            for path, shown in (("a.py", 6), ("b.py", 4), ("c.py", 0)):
+            for path, shown in (("a.py", 6), ("b.py", 3), ("c.py", 1)):
                 heading = (
                     f"<code>&quot;{path}&quot;</code> ({shown} of {counts[path]} shown)"
                 )
@@ -209,13 +234,19 @@ class V6UnsupportedHunkTests(_Wave2BHarness):
         inventory = [
             {"path": f"@file-{i}.py", "unsupported_hunks": [gap]} for i in range(12)
         ]
+        inventory[-1]["unsupported_hunks"] = [
+            gap,
+            {**gap, "new_start": 2},
+            {**gap, "new_start": 3},
+        ]
         preview = unsupported_hunk_guidance(inventory)
         self.assertEqual(preview.count("<code>"), 10)
         self.assertEqual(preview.count("`@@ -"), 10)
         self.assertIn("&#64;file-0.py", preview)
         self.assertNotIn("@file-", preview)
         self.assertIn("Showing 10 of 12 affected files.", preview)
-        self.assertIn("The PR batch plan records all 12 unsupported ranges.", preview)
+        self.assertIn("Unlisted files account for 4 of the 14 ranges.", preview)
+        self.assertIn("The PR batch plan records all 14 unsupported ranges.", preview)
 
     def test_reviews_both_normal_hunks_and_withholds_approval_for_the_oversized_line(
         self,
