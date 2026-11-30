@@ -1291,10 +1291,11 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
             opener=coord.opener,
             clock=lambda: now,
         )
+        app_writes = _ScriptedTransport(pr.handle_app)
         runner = V6PilotRunner(
             coordinator=coord_client,
             workflow_token_transport=_ScriptedTransport(pr.handle_wf),
-            app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
+            app_transport_factory=lambda _g: app_writes,
             clock=lambda: now,
             sleeper=lambda _s: None,
             broker_fence_verifier=lambda _p: {
@@ -1328,6 +1329,15 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
         self.assertEqual(outcome1.status, "completed")
         self.assertTrue(outcome1.lease_released)
         self.assertEqual(len(pr.reviews), 1)
+        (submitted_inline,) = [
+            call["body"]["comments"]
+            for call in app_writes.calls
+            if call["method"] == "POST"
+            and call["path"] == f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews"
+        ]
+        self.assertEqual(
+            submitted_inline, many_comments[:DEFAULT_MAX_NATIVE_REVIEW_INLINE_COMMENTS]
+        )
         self.assertLessEqual(
             len(pr.reviews[0]["body"].encode("utf-8")),
             DEFAULT_MAX_NATIVE_REVIEW_BODY_BYTES,

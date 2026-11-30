@@ -3827,11 +3827,9 @@ class V6RecoveryEngine:
             )
         except (GitHubResponseTooLargeError, UnicodeDecodeError, json.JSONDecodeError):
             return unavailable("comparison response unreadable or too large")
-        if (
-            diff.status != 200
-            or not isinstance(diff.body, str)
-            or not diff.body.strip()
-        ):
+        if diff.status != 200:
+            return unavailable(f"comparison returned HTTP {diff.status}")
+        if not isinstance(diff.body, str) or not diff.body.strip():
             return unavailable("missing comparison diff")
         try:
             analysis = analyze_diff(diff.body)

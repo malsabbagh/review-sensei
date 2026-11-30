@@ -30,7 +30,7 @@ from review_sensei_github.v6_recovery_ledger import (
 from review_sensei_github.v6_transport import DualCredentialGitHubClient
 
 from review_sensei.models import ReviewComment, ReviewResult
-from review_sensei.presentation import render_markdown_finding
+from review_sensei.presentation import render_markdown_finding, render_review_markdown
 from tests.test_v6_one_writer_runner import (
     APP_ID,
     HEAD_A,
@@ -275,6 +275,66 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
         self.assertIn('blocking=false, severity="low"', plan.native_lead_body)
         self.assertEqual(plan.native_lead_body.count("Record the value."), 3)
 
+    def test_restored_summary_counts_complete_findings_with_internal_bold_paragraphs(
+        self,
+    ):
+        opening = "Check the recorded value."
+        saved_note = ReviewComment(
+            "src/a_file.py",
+            5,
+            f"{opening}\n\n**Details**\n\nThe first value is missing.",
+            blocking=True,
+        )
+        other = replace(
+            saved_note,
+            body=f"{opening}\n\n**Details**\n\nThe second value is stale.",
+            blocking=False,
+            effective_blocking=True,
+        )
+        short = replace(other, body=opening)
+        optional = replace(
+            saved_note, line=6, body="**Note** This is optional.", blocking=False
+        )
+        all_findings = (saved_note, short, other, optional)
+        rows, _ = _review_result_to_unresolved_payload(
+            ReviewResult("Summary.", all_findings, provider="fixture"),
+            diff_sha256="e" * 64,
+            publication_scope=(REPO_ID, PR_NUMBER, HEAD_A, HEAD_B),
+        )
+        _, request, _, _ = self.fixture(_SimulatedPRSurface())
+        for represented in (all_findings, (saved_note, optional)):
+            with self.subTest(complete=represented == all_findings):
+                original_body = render_review_markdown(
+                    ReviewResult("Summary.", represented, provider="fixture")
+                ).strip()
+                original_body += "\n\n### Notes\n\nAdditional saved review text."
+                saved = _make_unresolved(
+                    findings=({**rows[0], "review_body": original_body},)
+                )
+                plan = _plan_review_and_detail_comments(
+                    request,
+                    pr_result=saved,
+                    payload_sha256=saved.payload_sha256,
+                )
+                self.assertEqual(plan.native_inline_comments, ())
+                self.assertEqual(
+                    plan.native_lead_body.count("The first value is missing."), 1
+                )
+                self.assertEqual(
+                    plan.native_lead_body.count("The second value is stale."), 1
+                )
+                self.assertEqual(plan.native_lead_body.count(opening), 3)
+                if represented == all_findings:
+                    self.assertEqual(plan.native_lead_body, original_body)
+                else:
+                    # The shorter finding and the distinct second tail were
+                    # both missing. Each keeps its own recorded classification.
+                    self.assertTrue(plan.native_lead_body.startswith(original_body))
+                    self.assertEqual(plan.native_lead_body.count("blocking=false"), 2)
+                    self.assertEqual(
+                        plan.native_lead_body.count("effective_blocking=true"), 2
+                    )
+
     def test_unique_restored_match_keeps_candidate_and_saved_classification(self):
         finding = ReviewComment(
             "src/a.py", 5, "Keep the note.", blocking=True, severity="high"
@@ -295,19 +355,25 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
         self.assertIn('severity="medium"', plan.native_lead_body)
 
     def test_unreadable_comparison_emits_only_a_bounded_diagnostic(self):
-        for reply in (
-            "ordinary response text",
-            {"detail": "fixture detail"},
-            GitHubResponseTooLargeError("fixture detail"),
+        for status, reply, reason in (
+            (200, "ordinary response text", "invalid comparison diff"),
+            (200, {"detail": "fixture detail"}, "missing comparison diff"),
+            (200, "", "missing comparison diff"),
+            (500, {"detail": "fixture detail"}, "comparison returned HTTP 500"),
+            (
+                200,
+                GitHubResponseTooLargeError("fixture detail"),
+                "unreadable or too large",
+            ),
         ):
-            with self.subTest(reply=type(reply).__name__):
+            with self.subTest(status=status, reply=type(reply).__name__):
                 pr = _SimulatedPRSurface()
 
                 def read(call):
                     if "/compare/" in call["path"]:
                         if isinstance(reply, Exception):
                             raise reply
-                        return 200, {}, reply
+                        return status, {}, reply
                     return pr.handle_wf(call)
 
                 engine, request, _, _ = self.fixture(pr, read_handler=read)
@@ -320,8 +386,36 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
                 self.assertEqual(files, {})
                 self.assertEqual(len(summary), 1)
                 self.assertIn("Native review diff unavailable", summary[0])
+                self.assertIn(reason, summary[0])
                 self.assertNotIn("fixture detail", summary[0])
                 self.assertNotIn("ordinary response text", summary[0])
+
+    def test_proven_bare_findings_route_by_utf8_body_size(self):
+        engine, request, _, _ = self.fixture(_SimulatedPRSurface())
+        at_limit = "é" * 8192
+        above_limit = at_limit + "!"
+        saved = _make_unresolved(
+            findings=(
+                {"path": "src/a.py", "line": 2, "side": "RIGHT", "body": at_limit},
+                {"path": "src/a.py", "line": 3, "side": "RIGHT", "body": above_limit},
+            )
+        )
+        plan = _plan_review_and_detail_comments(
+            request,
+            pr_result=saved,
+            payload_sha256=saved.payload_sha256,
+            load_diff_files=lambda: engine._read_native_review_files(
+                request, NoProgressGuard(operation_id=request.operation_id), None
+            ),
+        )
+        self.assertEqual(
+            [dict(c) for c in plan.native_inline_comments],
+            [dict(saved.findings_payload[0])],
+        )
+        self.assertIn(
+            above_limit,
+            "\n".join(detail.content_markdown for detail in plan.detail_comments),
+        )
 
     def test_moved_head_cannot_supply_anchor_evidence(self):
         pr = _SimulatedPRSurface(head_sha=HEAD_B)

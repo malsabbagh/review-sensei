@@ -21,6 +21,15 @@ from .publication import _FINDING_MARKER_V2_RE, finding_instance_marker
 
 _CLASSIFICATION_FIELDS = ("blocking", "effective_blocking", "needs_human", "severity")
 
+# The renderer escapes heading and label syntax in prose, but preserves bold
+# paragraphs. Only a full bold location followed by the writer's classification
+# paragraph starts a finding. Section headings can also separate saved content.
+_RENDERED_SECTION_BREAK = re.compile(
+    r"\n\n(?=### [^\n]+(?:\n\n|\Z)|"
+    r"\*\*[^\n]+\*\*\n\n\[(?:required fix|required decision|optional)\]"
+    r"(?: \[[^\n]*\])?\n\n)"
+)
+
 
 def _matches_retained_body(body: str, finding: ReviewComment) -> bool:
     if body == finding.body:
@@ -57,17 +66,16 @@ def _unanchored_summary(
             if not isinstance(row, Mapping):
                 continue
             try:
-                finding = ReviewComment(**{"line": None, **row})
+                fields = dict(row)
+                fields.setdefault("line", None)
+                finding = ReviewComment(**fields)
             except (ReviewInputError, TypeError):
                 continue
             retained.setdefault((finding.path, finding.line, finding.side), []).append(
                 (finding, row)
             )
 
-    # The writer escapes Markdown in finding prose. These paragraph starts
-    # delimit its own location headers and section headings, even for findings
-    # whose prose spans multiple paragraphs.
-    rendered_rows = Counter(re.split(r"\n\n(?=\*\*|### )", review_body.rstrip("\n")))
+    rendered_rows = Counter(_RENDERED_SECTION_BREAK.split(review_body.rstrip("\n")))
     sections = [review_body]
     for idx, comment in comments:
         path, line, side = comment.get("path"), comment.get("line"), comment.get("side")
