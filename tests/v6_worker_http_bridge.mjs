@@ -174,7 +174,7 @@ class SqliteDurableObjectNamespace {
     const key = typeof id?.name === "string" ? id.name : String(id);
     let entry = this.instances.get(key);
     if (!entry) {
-      const db = new DatabaseSync(":memory:");
+      const db = new DatabaseSync(config.slotDatabases?.[key] ?? ":memory:");
       let mutex = Promise.resolve();
       const ctx = {
         id: { toString: () => key, name: key },

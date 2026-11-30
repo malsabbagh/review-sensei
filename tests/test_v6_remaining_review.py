@@ -507,6 +507,9 @@ class V6RemainingReviewTests(unittest.TestCase):
                                     "side": "RIGHT",
                                     "body": "Adopted batch 0 finding",
                                     "severity": "medium",
+                                    "blocking": True,
+                                    "effective_blocking": None,
+                                    "needs_human": False,
                                 },
                             ),
                             summary="Adopted batch 0 summary",
@@ -1363,6 +1366,9 @@ class V6RemainingReviewTests(unittest.TestCase):
                 "side": "RIGHT",
                 "body": "Partitioned batch 0 finding",
                 "severity": "medium",
+                "blocking": True,
+                "effective_blocking": None,
+                "needs_human": False,
             }
         ]
         b0_env = {

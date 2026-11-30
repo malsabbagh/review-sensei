@@ -23,6 +23,21 @@ ReviewSensei v6 replaces fixed recovery read and page-count ceilings with GitHub
 
 ### Incomplete analysis on a PR head
 
+Inline and multipart completed-batch outputs persist each validated finding
+with its `blocking`, `effective_blocking` and `needs_human` fields. An explicit
+null records an unset blocking flag. Restoring an older output with findings
+that lack classification evidence holds publication and retains the call
+charge. An empty findings list needs no per-finding classification.
+
+The assembly writer records `finding_classification: validated-inputs-v1`
+inside the digested review envelope, alongside the three fields for each
+selected finding. This records the validation of inputs before selection can
+discard a finding. Complete and partial batch reviews require that evidence
+for verdict reuse, including after a maintainer accepts a coverage limit. A
+bare inline thread also requires classification from its original receipted
+review before it can contribute to a later approval decision. Historical
+reviews and receipts retain their original digests.
+
 A paid batch attempt can establish incomplete coverage without leaving a
 publication in doubt. The runner records a bounded reason from the review
 service and reuses a validated coverage receipt only within its original
@@ -58,6 +73,14 @@ blob leaves coverage incomplete. Streaming applies to workflow-token bulk
 reads. The App broker's authority checks and write responses retain their
 existing response bounds. GitHub can still refuse a page, throttle a read or
 reject a write.
+When a text hunk exceeds the review limits, the planner preserves every
+admitted range in the file. The plan's `non_text_changes` records each
+affected path with the unsupported primary IDs. Its `unsupported_hunks`
+entries identify the parent hunk, the fragment, both sides of its unified
+diff range, and the subdivision stop reason. The file inventory binds these
+entries into its digest. Only admitted primary IDs can appear in batch
+outputs. The final review remains partial even when every batch completes.
+
 The installed runner qualification covers the review of changed text past
 512 KiB, a late pause record, an incomplete page and a refused review POST.
 

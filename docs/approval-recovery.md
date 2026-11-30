@@ -113,6 +113,30 @@ unknown accounting and an existing coordinator `HOLD` follow writer recovery.
 A legacy partial marker records call counts but cannot prove that a response
 was accounted for. A maintainer pause continues until a maintainer resumes the PR.
 
+Completed batches retain each finding’s proposed and effective blocking flags
+and whether it needs a human decision. If an older checkpoint omitted these
+fields or a retained value is invalid, verification reports
+`v6_batch_findings_unverified` with the affected batch output ID and withholds
+publication. A separately authorized full rescan can review that snapshot again.
+
+The same diagnostic can identify an assembled review by its result or manifest
+ID. A saved review can support a new check or approval when its authenticated
+payload records that the writer assembled it from classified inputs. This also
+applies to an empty selection. Verification preserves an earlier review and its
+publication receipt when that evidence is missing.
+
+For a partial review, accepting coverage uncertainty or confirming eligible
+media satisfies only the coverage requirement. The runner still checks the
+saved finding classifications before issuing a passing check or native approval.
+
+An open inline from an earlier review can still hold native approval after the
+current check passes. The runner matches its original review, commit, line, side
+and published text to a receipted, classified finding. A historical advisory
+marker without that evidence produces `approval_thread_classification_unverified`
+and keeps the thread open. An authorized finding disposition for the current
+head can clear the matching thread. A human reassessment clears only the
+identified human decision.
+
 ## Continue a published partial text review
 
 The following operation requires core 0.8.12 / hosted 0.3.13 or a compatible later
@@ -355,6 +379,18 @@ without checking its actual outcome. Missing evidence requires repair, not
 clearing a flag or relabeling partial analysis complete.
 
 ## Explicitly accept an assessed coverage uncertainty
+
+A v6 review can finish all planned batches and still require human assessment
+of an oversized text line. The native review and `@reviewsensei review status`
+group the old/new diff ranges by file. The preview shows up to ten ranges
+across up to ten files and gives a shown/total count for each listed file.
+Each listed file gets at least one location. If other files are omitted, the
+preview also reports how many unsupported ranges belong to those files.
+The saved review inventory lists every unsupported range, including when no
+text fit in a batch. A PR with planned batches also records those ranges in its
+batch plan. A maintainer can inspect the identified ranges and assess the
+coverage risk, or the author can rework the change so a new review can cover it.
+A media acknowledgement applies only to media.
 
 The installed caller must route this command to the command handler. An older
 caller can send it to discussion even when the activated reusable workflow
