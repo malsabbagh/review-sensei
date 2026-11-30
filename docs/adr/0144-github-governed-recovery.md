@@ -19,7 +19,11 @@ ReviewSensei v6 replaces fixed recovery read and page-count ceilings with GitHub
 4. **Persistent cross-restart no-progress loop guard.** Measurable progress requires verifying a new distinct `(stable_record_id, content_sha256)` record, reconciling an immutable intent to a receipt, or advancing to a later recovery phase. `stall_count`, `last_progress_digest`, and `transient_error_count` persist on the PR so restarts cannot reset the loop guard.
 5. **PR-resident unresolved results with zero fallback model calls.** The pull request is the sole durable ledger for unresolved findings, pending obligations, overflow companion prose reviews, and immutable intents/receipts. Actions Artifacts are strictly optional cache copies; if an artifact is missing or expired, recovery hydrates from the PR, and if required PR evidence itself is missing, recovery holds and identifies the exact missing evidence without ever starting a fresh model call as a fallback.
 6. **REST and GraphQL HTTP 200 throttling separated from 403 permission errors.** Quota tracking separates `GITHUB_TOKEN` and the App installation token. REST `403`/`429` rate-limit headers and GraphQL HTTP `200` `RATE_LIMITED` responses are classified as throttling, whereas `403` responses without rate-limit indicators fail closed immediately as permission errors without retry or App fallback.
-7. **Maintainer-rerun resume in v6.0 and `v5` pinned until release gate.** Short rate-limit waits honor `Retry-After`/reset within the job cap; long waits persist durable PR state, publish a `paused-rate-limited` check status with `resume_after`, and exit cleanly for a maintainer rerun (`@reviewsensei verify` or Actions rerun), keeping the broker 100% stateless. `PUBLIC_WORKFLOW_TAG` remains pinned to `v5` until all v6 release gates pass.
+7. **Bounded workflow resume for a checkpointed GitHub throttle.** Short waits use the existing in-job backoff. For a long wait during a bound review, the writer saves an App-authored PR comment with the exact operation, full head, input binding, owner generation, progress hint, digest of the verified ledger prefix and earliest eligible time. A depleted primary bucket and a `Retry-After` both constrain that time. [GitHub rate-limit guidance](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#exceeding-the-rate-limit)
+
+   The existing serialized workflow releases its installation token and can wait up to one hour on its runner. It attempts one continuation. A fresh lease reconciles prior writes and claims the PR checkpoint before any new review work. Redelivery reads the same checkpoint and claim. Every continuation rechecks the event, PR head and base, trusted policy, inputs and PR-resident evidence. For a review that can reuse paid batches, the checkpoint also covers the batch records for earlier plans on that head. A missing result, ambiguous native write or superseding writer keeps the review held. Checkpoints use a separate HTML marker prefix so a prior runner can still read its original review records.
+
+   A hard limit on the App can prevent saving the checkpoint. That pause, a delay beyond the wait limit, or another throttle on the continuation returns to maintainer recovery after the reported time. Provider budgets retain their existing recovery rules. This route uses the callable workflow's existing permissions and PR records.
 
 ### Incomplete analysis on a PR head
 
@@ -57,7 +61,7 @@ The installed runner qualification covers the review of changed text past
 
 ## Validation and rollout
 
-Rollout keeps `v5` pinned on `caller-requests-v2` and proceeds in gated phases:
+Rollout keeps `PUBLIC_WORKFLOW_TAG` pinned to `v5` on `caller-requests-v2` until the v6 release gates pass and proceeds in gated phases:
 
 1. **Phase 0 (Credential & Permission Matrix):** Codify and exhaustively test `V6_ENDPOINT_CREDENTIAL_MATRIX`, `BROKER_APP_READ_ALLOWLIST`, and `authorize_v6_endpoint_credential` across all endpoints, workflow events (`pull_request`, `issue_comment`, `workflow_dispatch`), and repository visibilities (`public`, `private`, `fork_pull_request`).
 2. **Phase 1 (Dual-Credential Transport & Classifiers):** Track independent quotas and verify REST `403`/`429` plus GraphQL HTTP `200` `RATE_LIMITED` throttling separate from `403` permission failures.

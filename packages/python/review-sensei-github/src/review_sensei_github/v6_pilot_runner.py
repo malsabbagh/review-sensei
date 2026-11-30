@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import http.client
 import json
+import math
 import os
 import re
 import sys
@@ -22,7 +23,11 @@ from review_sensei.configuration import default_configuration
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
 from review_sensei.hosted import plan_hosted_execution
 
-from .errors import GitHubHTTPTransientError, GitHubResponseTooLargeError
+from .errors import (
+    GitHubHTTPRateLimitError,
+    GitHubHTTPTransientError,
+    GitHubResponseTooLargeError,
+)
 from .http import _header_value
 from .v6_coordinator_client import (
     DEFAULT_COORDINATOR_BASE_URL,
@@ -74,19 +79,31 @@ from .v6_recovery_engine import (
     StaleWriterOwnershipError,
     TakeoverReconciliationResult,
     V6RecoveryEngine,
+    _ThrottlePausedSignal,
     render_v6_hold_summary,
     write_v6_step_summary,
 )
 from .v6_recovery_ledger import (
     CompletionReceiptRecord,
+    GitHubThrottleCheckpoint,
     OwnerMarkerRecord,
     WriterOwnershipProof,
+    canonical_sha256,
     extract_v6_record_markers,
     redact_secrets,
     verify_app_authored_record,
 )
 from .v6_review_reads import RAW_BLOB_MEDIA, ReviewJSONReader, read_git_blob
-from .v6_transport import DualCredentialGitHubClient, DualCredentialTransport
+from .v6_throttle_resume import (
+    MAX_WORKFLOW_RESUME_WAIT_SECONDS,
+    ThrottleLedger,
+    within_workflow_window,
+)
+from .v6_transport import (
+    DualCredentialGitHubClient,
+    DualCredentialTransport,
+    evaluate_throttle_wait,
+)
 from .v6_workflow_event import (
     WorkflowOperation,
     analyze_mention,
@@ -629,6 +646,7 @@ class V6PilotRunOutcome:
     resolved_thread_ids: tuple[str, ...] = ()
     post_delivery_diagnostics: tuple[str, ...] = ()
     analyzed_head_sha: str | None = None
+    workflow_resume_attempted: bool = False
     _details: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
@@ -681,6 +699,8 @@ class V6PilotRunOutcome:
         elif isinstance(self.recovery_outcome, RecoveryPaused):
             payload["resume_after_epoch"] = self.recovery_outcome.resume_after_epoch
             payload["rerun_command"] = self.recovery_outcome.rerun_command
+        if self.workflow_resume_attempted:
+            payload["workflow_resume_attempted"] = True
         if self.check_run_id is not None:
             payload["check_run_id"] = self.check_run_id
         if self.check_conclusion is not None:
@@ -694,6 +714,14 @@ class V6PilotRunOutcome:
         if self.analyzed_head_sha is not None:
             payload["analyzed_head_sha"] = self.analyzed_head_sha
         return payload
+
+    def write(self, path: Path | None) -> None:
+        if path is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                json.dumps(self.to_dict(), indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
 
 
 class V6PilotRunner:
@@ -771,12 +799,7 @@ class V6PilotRunner:
                 f"{codes}\n\n{details}\n",
                 sink=config.step_summary_sink,
             )
-        if config.outcome_path is not None:
-            config.outcome_path.parent.mkdir(parents=True, exist_ok=True)
-            config.outcome_path.write_text(
-                json.dumps(outcome.to_dict(), indent=2, sort_keys=True) + "\n",
-                encoding="utf-8",
-            )
+        outcome.write(config.outcome_path)
         return outcome
 
     def _default_fence_verifier(
@@ -785,6 +808,7 @@ class V6PilotRunner:
         config: V6PilotRunConfig,
         grant: V6LeaseGrant,
         client: DualCredentialGitHubClient,
+        checkpoint: bool = False,
     ) -> Callable[[WriterOwnershipProof], Mapping[str, Any]]:
         def _verify(proof: WriterOwnershipProof) -> Mapping[str, Any]:
             pr_resp = client.execute(
@@ -795,6 +819,7 @@ class V6PilotRunner:
                 visibility=config.visibility,
                 granted_scopes=config.granted_scopes,
                 credential_kind=CredentialKind.APP_BROKER,
+                allow_checkpoint_reserve_override=checkpoint,
                 now_epoch=self.clock(),
             )
             slot_status = self.coordinator.status(
@@ -1466,9 +1491,54 @@ class V6PilotRunner:
             )
         return self._write_outcome(config, outcome)
 
-    def run(self, config: V6PilotRunConfig) -> V6PilotRunOutcome:
+    def _pause_resumed_review(
+        self, checkpoint: GitHubThrottleCheckpoint, error: GitHubHTTPRateLimitError
+    ) -> RecoveryPaused:
+        # The workflow already woke once. Report GitHub's next eligible time
+        # without retrying the throttled credential to collect diagnostics.
+        decision = evaluate_throttle_wait(
+            error,
+            max_in_job_sleep_seconds=0,
+            remaining_job_seconds=0,
+            now_epoch=self.clock(),
+        )
+        return RecoveryPaused(
+            operation_id=checkpoint.operation_id,
+            resume_after_epoch=decision.resume_after_epoch,
+            checkpoint_state=checkpoint.progress,
+            reason=decision.reason,
+            throttled_credential=error.credential_kind,
+            operation_model_calls_unknown=True,
+        )
+
+    def run(
+        self,
+        config: V6PilotRunConfig,
+        *,
+        resume: GitHubThrottleCheckpoint | None = None,
+    ) -> V6PilotRunOutcome:
         """Execute one full v6 coordinator + PR-governed recovery lifecycle."""
 
+        workflow_review = (
+            config.workflow_operation is not None
+            and config.workflow_operation.operation == "review"
+            and config.workflow_operation.base_sha is not None
+        )
+        if resume is not None:
+            if not workflow_review or self.clock() < resume.eligible_at:
+                raise ReviewInputError("GitHub throttle resume is not eligible")
+            assert config.workflow_operation is not None
+            try:
+                config.workflow_operation.verify()
+            except ReviewSenseiError as exc:
+                return self._write_outcome(
+                    config,
+                    V6PilotRunOutcome(
+                        status="hold",
+                        diagnostic=getattr(exc, "diagnostic", None)
+                        or "v6_event_binding_invalid",
+                    ),
+                )
         if config.policy_root is not None:
             try:
                 trusted_cfg = _load_trusted_configuration(config.policy_root)
@@ -1519,7 +1589,11 @@ class V6PilotRunner:
                     ),
                 )
             if not trusted_cfg.github.writes:
-                if config.analyze_fresh_pr and not _is_command_operation(config):
+                if (
+                    config.analyze_fresh_pr
+                    and not _is_command_operation(config)
+                    and resume is None
+                ):
                     return self._analyze_read_only(config)
                 return self._write_outcome(
                     config,
@@ -1576,8 +1650,11 @@ class V6PilotRunner:
         anchor_comment_id = slot_status.owner_comment_id
         takeover_recon: TakeoverReconciliationResult | None = None
 
-        def read_maintainer_state() -> V6MaintainerState:
+        def read_maintainer_state(
+            comments: Sequence[Mapping[str, Any]] | None = None,
+        ) -> V6MaintainerState:
             return load_v6_maintainer_state(
+                comments=comments,
                 dual_client=read_only_client,
                 owner=config.owner,
                 repo=config.repo,
@@ -1596,6 +1673,7 @@ class V6PilotRunner:
         fresh_pull_request_review = (
             config.event == GitHubEventKind.PULL_REQUEST
             and config.analyze_fresh_pr
+            and resume is None
             and operation is not None
             and operation.operation == "review"
             and operation.head_sha == config.head_sha
@@ -1610,6 +1688,96 @@ class V6PilotRunner:
             and slot_status.owner_head_sha is not None
             and slot_status.owner_head_sha != config.head_sha
         )
+
+        throttle_ledger: ThrottleLedger | None = None
+        admission_comments: list[Mapping[str, Any]] | None = None
+        if (
+            workflow_review
+            and effective_expected_app_id is not None
+            and (
+                current_state == "IDLE"
+                or (current_state == "RECONCILING" and token_cleared)
+                or inspect_held_predecessor
+            )
+        ):
+            try:
+                admission_comments = self._paginate_workflow_get(
+                    read_only_client,
+                    config=config,
+                    endpoint_id="pr_issue_comments",
+                    initial_path=f"/repos/{config.owner}/{config.repo}/issues/{config.pull_request}/comments?per_page=100",
+                )
+                throttle_ledger = ThrottleLedger.from_comments(
+                    config.operation_id,
+                    config.head_sha,
+                    effective_expected_app_id,
+                    admission_comments,
+                    include_prior_batches=operation is not None
+                    and not operation.full_rescan,
+                )
+                route = throttle_ledger.route(
+                    resume,
+                    generation=current_generation,
+                    run_id=config.run_id,
+                    run_attempt=config.run_attempt,
+                    now=self.clock(),
+                )
+                if route == "claimed":
+                    return self._write_outcome(
+                        config,
+                        V6PilotRunOutcome(
+                            status="skipped",
+                            diagnostic="v6_throttle_resume_already_claimed",
+                            operation_model_calls_total="unknown",
+                        ),
+                    )
+                if route == "pending":
+                    ticket = throttle_ledger.checkpoint
+                    assert ticket is not None
+                    return self._write_outcome(
+                        config,
+                        V6PilotRunOutcome(
+                            status="paused",
+                            diagnostic="v6_throttle_resume_pending",
+                            operation_model_calls_total="unknown",
+                            recovery_outcome=RecoveryPaused(
+                                operation_id=ticket.operation_id,
+                                resume_after_epoch=ticket.eligible_at,
+                                checkpoint_state=ticket.progress,
+                                reason="v6_throttle_resume_pending",
+                                workflow_checkpoint=ticket,
+                            ),
+                        ),
+                    )
+            except ReviewSenseiError as exc:
+                if resume is not None and isinstance(exc, GitHubHTTPRateLimitError):
+                    paused_review = self._pause_resumed_review(resume, exc)
+                    return self._write_outcome(
+                        config,
+                        V6PilotRunOutcome(
+                            status="paused",
+                            diagnostic=paused_review.reason,
+                            recovery_outcome=paused_review,
+                            operation_model_calls_total="unknown",
+                        ),
+                    )
+                return self._write_outcome(
+                    config,
+                    V6PilotRunOutcome(
+                        status="hold",
+                        diagnostic=getattr(exc, "diagnostic", None)
+                        or "v6_throttle_checkpoint_unverified",
+                    ),
+                )
+        elif resume is not None:
+            return self._write_outcome(
+                config,
+                V6PilotRunOutcome(
+                    status="hold",
+                    diagnostic="v6_throttle_resume_writer_unavailable",
+                ),
+            )
+
         if current_state == "HOLD" and not inspect_held_predecessor:
             diag = slot_status.last_reason_code or "v6_lease_hold"
             hold_op_total: int | Literal["unknown"] = "unknown"
@@ -1723,30 +1891,45 @@ class V6PilotRunner:
                 )
 
         if current_state == "RECONCILING" or inspect_held_predecessor:
-            takeover_recon = read_only_engine.reconcile_takeover_read_only(
-                owner=config.owner,
-                repo=config.repo,
-                repository_id=config.repository_id,
-                pull_request=config.pull_request,
-                slot_key=slot_key,
-                event=config.event,
-                visibility=config.visibility,
-                granted_scopes=config.granted_scopes,
-                old_generation=current_generation,
-                old_lease_epoch=current_epoch,
-                expected_app_id=effective_expected_app_id,
-                expected_bot_login=config.expected_bot_login,
-                expected_bot_user_id=config.expected_bot_user_id,
-                mac_verifier=config.mac_verifier,
-                affirmative_non_submission_ops=(
-                    (config.operation_id,) if config.affirmative_non_submission else ()
-                ),
-                graphql_query=config.graphql_query,
-                step_summary_sink=config.step_summary_sink,
-                operation_id=config.operation_id,
-                current_head_sha=config.head_sha,
-                fresh_pull_request_review=fresh_pull_request_review,
-            )
+            try:
+                takeover_recon = read_only_engine.reconcile_takeover_read_only(
+                    owner=config.owner,
+                    repo=config.repo,
+                    repository_id=config.repository_id,
+                    pull_request=config.pull_request,
+                    slot_key=slot_key,
+                    event=config.event,
+                    visibility=config.visibility,
+                    granted_scopes=config.granted_scopes,
+                    old_generation=current_generation,
+                    old_lease_epoch=current_epoch,
+                    expected_app_id=effective_expected_app_id,
+                    expected_bot_login=config.expected_bot_login,
+                    expected_bot_user_id=config.expected_bot_user_id,
+                    mac_verifier=config.mac_verifier,
+                    affirmative_non_submission_ops=(
+                        (config.operation_id,)
+                        if config.affirmative_non_submission
+                        else ()
+                    ),
+                    graphql_query=config.graphql_query,
+                    step_summary_sink=config.step_summary_sink,
+                    operation_id=config.operation_id,
+                    current_head_sha=config.head_sha,
+                    fresh_pull_request_review=fresh_pull_request_review,
+                )
+            except _ThrottlePausedSignal as paused:
+                return self._write_outcome(
+                    config,
+                    V6PilotRunOutcome(
+                        status="paused",
+                        diagnostic=paused.outcome.reason,
+                        recovery_outcome=paused.outcome,
+                        operation_model_calls_total="unknown",
+                        slot_key=slot_key,
+                        coordinator_state=current_state,
+                    ),
+                )
             if takeover_recon.old_owner_comment_id is not None:
                 anchor_comment_id = takeover_recon.old_owner_comment_id
             elif takeover_recon.anchor_comment_id is not None:
@@ -1972,9 +2155,11 @@ class V6PilotRunner:
             )
 
         pre_loaded_maintainer_state: V6MaintainerState | None = None
-        if config.event == GitHubEventKind.PULL_REQUEST:
+        if config.event == GitHubEventKind.PULL_REQUEST or resume is not None:
             try:
-                pre_loaded_maintainer_state = read_maintainer_state()
+                pre_loaded_maintainer_state = read_maintainer_state(
+                    admission_comments if takeover_recon is None else None
+                )
             except ReviewSenseiError as exc:
                 diag = (
                     getattr(exc, "diagnostic", None)
@@ -2093,6 +2278,7 @@ class V6PilotRunner:
             )
             engine = V6RecoveryEngine(
                 dual_client,
+                throttle_ledger=throttle_ledger,
                 sleeper=self.sleeper,
                 now_fn=self.clock,
                 broker_fence_verifier=fence_verifier,
@@ -2237,6 +2423,7 @@ class V6PilotRunner:
                 policy_digest=resolved_policy_digest,
                 configuration_digest=resolved_config_digest,
                 fresh_analysis_context_loader=fresh_context_loader,
+                required_throttle_checkpoint=resume,
                 review_remaining=(
                     config.review_remaining
                     or (
@@ -2249,6 +2436,63 @@ class V6PilotRunner:
                     and config.workflow_operation.full_rescan
                 ),
             )
+
+            checkpoint_fence = (
+                self.broker_fence_verifier
+                or self._default_fence_verifier(
+                    config=config,
+                    grant=grant,
+                    client=dual_client,
+                    checkpoint=True,
+                )
+            )
+            binding_sha = canonical_sha256(
+                [
+                    config.repository_id,
+                    config.pull_request,
+                    config.operation_id,
+                    config.head_sha,
+                    config.workflow_sha,
+                    current_binding.base_sha,
+                    resolved_policy_digest,
+                    resolved_config_digest,
+                ]
+            )
+            if resume is not None:
+                if (
+                    grant.generation != resume.generation + 1
+                    or binding_sha != resume.binding_sha256
+                ):
+                    raise ReviewInputError(
+                        "throttle resume inputs or writer changed",
+                        diagnostic="v6_throttle_checkpoint_superseded",
+                    )
+                # Re-read under the exclusive successor lease, including the path
+                # that adopts a reconciled native effect without entering analysis.
+                live_comments = self._paginate_workflow_get(
+                    dual_client,
+                    config=config,
+                    endpoint_id="pr_issue_comments",
+                    initial_path=f"/repos/{config.owner}/{config.repo}/issues/{config.pull_request}/comments?per_page=100",
+                )
+                live = ThrottleLedger.from_comments(
+                    config.operation_id,
+                    config.head_sha,
+                    grant.app_id,
+                    live_comments,
+                    include_prior_batches=not request.full_rescan,
+                )
+                live.verify(resume)
+                if live.claimed is not None or self.clock() < resume.eligible_at:
+                    raise ReviewInputError(
+                        "throttle resume is no longer eligible",
+                        diagnostic="v6_throttle_checkpoint_superseded",
+                    )
+                engine.post_throttle_record(
+                    request,
+                    replace(resume, claimed=True),
+                    fence_verifier=checkpoint_fence,
+                )
 
             def verify_approval_write(endpoint: str, path: str) -> None:
                 engine.mutation_bound.consume(endpoint, "pr_approval_publish")
@@ -2352,7 +2596,14 @@ class V6PilotRunner:
                 )
                 try:
                     if recovery_outcome is None:
-                        recovery_outcome = engine.recover_and_publish(request)
+                        recovery_outcome = engine.recover_and_publish(
+                            request,
+                            progress_guard=NoProgressGuard.from_advisory_hint(
+                                resume.progress
+                            )
+                            if resume is not None
+                            else None,
+                        )
                         if isinstance(recovery_outcome, RecoveryCompleted):
                             if recovery_outcome.owner_comment_id is not None:
                                 current_gen_owner_cid = (
@@ -2493,24 +2744,87 @@ class V6PilotRunner:
                 elif isinstance(recovery_outcome, RecoveryPaused):
                     outcome_status = "paused"
                     diag_code = recovery_outcome.reason
+                    if (
+                        recovery_outcome.throttled_credential is not None
+                        and throttle_ledger is not None
+                    ):
+                        skip_post_delivery = (
+                            recovery_outcome.throttled_credential
+                            == CredentialKind.APP_BROKER.value
+                        )
+                        if (
+                            recovery_outcome.can_checkpoint_with_app
+                            and throttle_ledger.writes_verified
+                            and throttle_ledger.checkpoint is None
+                        ):
+                            try:
+                                if owner_marker not in throttle_ledger.owners:
+                                    engine.post_throttle_record(
+                                        request,
+                                        owner_marker,
+                                        fence_verifier=checkpoint_fence,
+                                    )
+                                through = max(throttle_ledger.evidence, default=0)
+                                ticket = GitHubThrottleCheckpoint(
+                                    operation_id=config.operation_id,
+                                    pr_head_sha=config.head_sha,
+                                    binding_sha256=binding_sha,
+                                    generation=grant.generation,
+                                    run_id=config.run_id,
+                                    run_attempt=config.run_attempt,
+                                    paused_at=math.ceil(self.clock()),
+                                    eligible_at=math.ceil(
+                                        recovery_outcome.resume_after_epoch
+                                    ),
+                                    through_comment_id=through,
+                                    evidence_sha256=throttle_ledger.digest_through(
+                                        through
+                                    ),
+                                    progress=recovery_outcome.checkpoint_state,
+                                )
+                                engine.post_throttle_record(
+                                    request, ticket, fence_verifier=checkpoint_fence
+                                )
+                                recovery_outcome = replace(
+                                    recovery_outcome, workflow_checkpoint=ticket
+                                )
+                            except (
+                                ReviewSenseiError,
+                                V6CoordinatorError,
+                                OSError,
+                            ) as exc:
+                                # Do not rescan with the limited credential or replay a lost POST.
+                                skip_post_delivery = True
+                                diag_code = (
+                                    getattr(exc, "diagnostic", None)
+                                    or "v6_throttle_checkpoint_unverified"
+                                )
                 else:
                     outcome_status = "hold"
                     diag_code = recovery_outcome.blocker
         except (ReviewSenseiError, V6CoordinatorError) as exc:
-            diag_code = getattr(exc, "diagnostic", None) or "v6_runner_failed_closed"
-            self._emit_hold_summary(
-                config,
-                slot_key=grant.slot_key,
-                blocker=str(diag_code),
-                missing_evidence=(redact_secrets(str(exc)),),
-            )
-            recovery_outcome = RecoveryHold(
-                operation_id=config.operation_id,
-                blocker=str(diag_code),
-                missing_evidence=(redact_secrets(str(exc)),),
-                zero_model_calls_started=True,
-            )
-            outcome_status = "hold"
+            if resume is not None and isinstance(exc, GitHubHTTPRateLimitError):
+                recovery_outcome = self._pause_resumed_review(resume, exc)
+                outcome_status = "paused"
+                diag_code = recovery_outcome.reason
+                skip_post_delivery = True
+            else:
+                diag_code = (
+                    getattr(exc, "diagnostic", None) or "v6_runner_failed_closed"
+                )
+                self._emit_hold_summary(
+                    config,
+                    slot_key=grant.slot_key,
+                    blocker=str(diag_code),
+                    missing_evidence=(redact_secrets(str(exc)),),
+                )
+                recovery_outcome = RecoveryHold(
+                    operation_id=config.operation_id,
+                    blocker=str(diag_code),
+                    missing_evidence=(redact_secrets(str(exc)),),
+                    zero_model_calls_started=True,
+                )
+                outcome_status = "hold"
             receipt_verified_before_release = False
         finally:
             if post_delivery_client is not None and not skip_post_delivery:
@@ -2569,6 +2883,18 @@ class V6PilotRunner:
                 )
                 final_state = rel.state
                 if (
+                    isinstance(recovery_outcome, RecoveryPaused)
+                    and recovery_outcome.workflow_checkpoint is not None
+                    and (
+                        not rel.token_cleared
+                        or rel.state not in {"RECONCILING", "IDLE"}
+                    )
+                ):
+                    recovery_outcome = replace(
+                        recovery_outcome, workflow_checkpoint=None
+                    )
+                    diag_code = "v6_throttle_release_unconfirmed"
+                if (
                     outcome_status == "completed"
                     and receipt_verified_before_release
                     and rel.state == "RECONCILING"
@@ -2604,6 +2930,14 @@ class V6PilotRunner:
                         diag_code = diag_code or "v6_lease_revocation_uncertain"
             except (V6CoordinatorError, ReviewSenseiError, OSError, ValueError) as exc:
                 lease_released = False
+                if (
+                    isinstance(recovery_outcome, RecoveryPaused)
+                    and recovery_outcome.workflow_checkpoint is not None
+                ):
+                    recovery_outcome = replace(
+                        recovery_outcome, workflow_checkpoint=None
+                    )
+                    diag_code = "v6_throttle_release_unconfirmed"
                 if diag_code is None:
                     diag_code = getattr(exc, "diagnostic", None)
 
@@ -2683,6 +3017,9 @@ class V6PilotRunner:
                     takeover_recon.operation_model_calls_unknown,
                     fallback=model_calls_started,
                 )
+            elif recovery_outcome.throttled_credential is not None:
+                # A diagnostic scan with the just-throttled token is also a retry.
+                operation_model_calls_total = "unknown"
             else:
                 try:
                     ro_total, ro_unknown = (
@@ -2753,7 +3090,37 @@ def run_v6_pilot(
         is_ghec=is_ghec,
         github_api_url=github_api_url,
     )
-    return runner.run(config)
+    outcome = runner.run(config)
+    paused = outcome.recovery_outcome
+    if isinstance(paused, RecoveryPaused) and paused.workflow_checkpoint is not None:
+        ticket = paused.workflow_checkpoint
+        wait = max(0.0, ticket.eligible_at - clock())
+        if within_workflow_window(ticket) and wait <= MAX_WORKFLOW_RESUME_WAIT_SECONDS:
+            if wait:
+                sleeper(wait)
+            if clock() >= ticket.eligible_at:
+                resumed = runner.run(config, resume=ticket)
+                before, after = outcome.model_calls_started, resumed.model_calls_started
+                calls: int | Literal["unknown"] = (
+                    before + after
+                    if isinstance(before, int) and isinstance(after, int)
+                    else "unknown"
+                )
+                operation_total = resumed.operation_model_calls_total
+                if isinstance(operation_total, int) and isinstance(
+                    outcome.operation_model_calls_total, int
+                ):
+                    operation_total = max(
+                        operation_total, outcome.operation_model_calls_total
+                    )
+                outcome = replace(
+                    resumed,
+                    workflow_resume_attempted=True,
+                    model_calls_started=calls,
+                    operation_model_calls_total=operation_total,
+                )
+                outcome.write(config.outcome_path)
+    return outcome
 
 
 def run_v6_pilot_cli(argv: Sequence[str]) -> int:

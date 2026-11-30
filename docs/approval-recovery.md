@@ -22,6 +22,13 @@ its byte limit. Never reset a session or discard decisions to get past that limi
 
 ## Choose the operation from the retained evidence
 
+On a v6 workflow version with timed GitHub throttle recovery, a checkpoint comment
+identifies the commit and the earliest retry time. The running review can wait up to
+one hour and resume once with a fresh writer lease. A second comment records the
+claim. If the workflow is cancelled, the wait exceeds that limit, or GitHub prevents
+the App from saving the checkpoint, rerun the original workflow after the reported
+time. The runner rechecks the PR and its saved work before publishing.
+
 With a completed v6 review, `@reviewsensei verify` checks its delivery receipt,
 base commit, trusted policy and configuration before applying the current head's
 maintainer decisions. A changed base, policy or configuration starts fresh

@@ -737,6 +737,10 @@ def evaluate_throttle_wait(
 
     if error.retry_after_seconds is not None and error.retry_after_seconds > 0:
         wait_seconds = float(error.retry_after_seconds)
+        if error.reset_epoch is not None and (
+            error.remaining == 0 or error.rate_limit_kind == "primary"
+        ):
+            wait_seconds = max(wait_seconds, error.reset_epoch - now)
     elif error.reset_epoch is not None and float(error.reset_epoch) > now:
         wait_seconds = float(error.reset_epoch) - now
     else:

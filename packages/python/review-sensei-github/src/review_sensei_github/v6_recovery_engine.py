@@ -71,6 +71,7 @@ from .v6_recovery_ledger import (
     BatchPlanRecord,
     CompletionReceiptRecord,
     DurableHoldRecord,
+    GitHubThrottleCheckpoint,
     NonSubmissionProofRecord,
     OwnerMarkerRecord,
     ResultManifestRecord,
@@ -99,6 +100,7 @@ from .v6_remaining_review import (
     reconstruct_split_batch_plan,
     require_retained_coverage,
 )
+from .v6_throttle_resume import ThrottleLedger, within_workflow_window
 from .v6_transport import (
     DEFAULT_MAX_IN_JOB_SLEEP_SECONDS,
     MAINTAINER_RERUN_COMMAND,
@@ -227,7 +229,7 @@ class RecoveryCompleted:
 
 @dataclass(frozen=True)
 class RecoveryPaused:
-    """Clean v6.0 pause outcome on long rate-limit wait awaiting maintainer rerun."""
+    """Paused recovery with optional PR evidence authorizing a workflow resume."""
 
     operation_id: str
     resume_after_epoch: float
@@ -238,6 +240,9 @@ class RecoveryPaused:
     model_calls_started: int = 0
     operation_model_calls_total: int | None = None
     operation_model_calls_unknown: bool = False
+    throttled_credential: str | None = None
+    can_checkpoint_with_app: bool = False
+    workflow_checkpoint: GitHubThrottleCheckpoint | None = None
 
     def __post_init__(self) -> None:
         if type(self.model_calls_started) is not int or self.model_calls_started < 0:
@@ -391,6 +396,7 @@ class RecoveryRequest:
     fresh_analysis_context_loader: Callable[[], V6FreshAnalysisContext] | None = None
     review_remaining: bool = False
     full_rescan: bool = False
+    required_throttle_checkpoint: GitHubThrottleCheckpoint | None = None
 
 
 @dataclass(frozen=True)
@@ -2574,6 +2580,7 @@ class V6RecoveryEngine:
         now_fn: Callable[[], float] = time.time,
         broker_fence_verifier: Callable[[WriterOwnershipProof], Mapping[str, Any]]
         | None = None,
+        throttle_ledger: ThrottleLedger | None = None,
     ) -> None:
         if not isinstance(client, DualCredentialGitHubClient):
             raise TypeError("client must be a DualCredentialGitHubClient")
@@ -2589,6 +2596,7 @@ class V6RecoveryEngine:
         self.remaining_job_seconds = float(remaining_job_seconds)
         self.now_fn = now_fn
         self.broker_fence_verifier = broker_fence_verifier
+        self.throttle_ledger = throttle_ledger
 
     def _execute_with_throttle(
         self,
@@ -2602,17 +2610,25 @@ class V6RecoveryEngine:
     ) -> DualCredentialResponse:
         attempt = 1
         while True:
-            if pre_attempt_hook is not None:
-                pre_attempt_hook()
-            now_epoch = self.now_fn()
             try:
-                return call_fn(now_epoch)
+                if pre_attempt_hook is not None:
+                    pre_attempt_hook()
+                response = call_fn(self.now_fn())
+                if (
+                    self.throttle_ledger is not None
+                    and response.endpoint_id
+                    in {"write_intent_comment", "completion_receipt_comment"}
+                    and response.status in {200, 201}
+                ):
+                    self.throttle_ledger.observe_write(response.body)
+                return response
             except GitHubHTTPPermissionError:
                 # Never retry 403 permission errors or fall back to App token.
                 raise
             except GitHubHTTPRateLimitError as rate_err:
                 if not allow_throttle_pause:
                     raise
+                now_epoch = self.now_fn()
                 decision = evaluate_throttle_wait(
                     rate_err,
                     max_in_job_sleep_seconds=self.max_in_job_sleep_seconds,
@@ -2646,6 +2662,17 @@ class V6RecoveryEngine:
                         reason=decision.reason,
                         reused_prior_durable_state=reused,
                         model_calls_started=0,
+                        throttled_credential=rate_err.credential_kind,
+                        can_checkpoint_with_app=(
+                            rate_err.credential_kind
+                            == CredentialKind.WORKFLOW_GITHUB_TOKEN.value
+                            or (
+                                rate_err.credential_kind
+                                == CredentialKind.APP_BROKER.value
+                                and rate_err.http_status is None
+                                and (rate_err.remaining or 0) > 0
+                            )
+                        ),
                     )
                 ) from rate_err
 
@@ -2771,6 +2798,8 @@ class V6RecoveryEngine:
         prior_durable_hint: AdvisoryProgressHint | None,
         target_path: str | None = None,
         allow_throttle_pause: bool = True,
+        fence_verifier: Callable[[WriterOwnershipProof], Mapping[str, Any]]
+        | None = None,
     ) -> None:
         if not request.has_active_write_lease:
             raise StaleWriterOwnershipError(
@@ -2789,8 +2818,9 @@ class V6RecoveryEngine:
         self._verify_credential_not_expired(request)
 
         proof = request.ownership_proof
-        if self.broker_fence_verifier is not None:
-            fence = self.broker_fence_verifier(proof)
+        verifier = fence_verifier or self.broker_fence_verifier
+        if verifier is not None:
+            fence = verifier(proof)
             if not isinstance(fence, Mapping):
                 raise StaleWriterOwnershipError(
                     "broker fence verifier returned invalid payload",
@@ -2926,6 +2956,77 @@ class V6RecoveryEngine:
             active_run_attempt=active_attempt,
             run_status=run_status,
         )
+
+    def post_throttle_record(
+        self,
+        request: RecoveryRequest,
+        record: OwnerMarkerRecord | GitHubThrottleCheckpoint,
+        *,
+        fence_verifier: Callable[[WriterOwnershipProof], Mapping[str, Any]],
+    ) -> None:
+        """One fenced checkpoint write. An uncertain response cannot start a timer."""
+        path = f"/repos/{request.owner}/{request.repo}/issues/{request.pull_request}/comments"
+        quota = self.client.quota_for(CredentialKind.APP_BROKER, "core")
+        if quota.remaining == 0:
+            raise ReviewInputError(
+                "no App quota for checkpoint fence",
+                diagnostic="v6_throttle_checkpoint_unavailable",
+            )
+        self._verify_write_boundary(
+            request=request,
+            guard=NoProgressGuard(operation_id=request.operation_id),
+            prior_durable_hint=None,
+            target_path=path,
+            allow_throttle_pause=False,
+            fence_verifier=fence_verifier,
+        )
+        self.mutation_bound.consume(
+            "write_intent_comment", "github_throttle_checkpoint"
+        )
+        if quota.remaining == 0:
+            raise ReviewInputError(
+                "no App quota for checkpoint write",
+                diagnostic="v6_throttle_checkpoint_unavailable",
+            )
+        body = format_v6_record_marker(record)
+        if isinstance(record, GitHubThrottleCheckpoint):
+            caption = (
+                "ReviewSensei claimed the scheduled GitHub throttle resume."
+                if record.claimed
+                else f"GitHub throttled this review. The workflow can resume once after "
+                f"epoch {record.eligible_at} on commit `{record.pr_head_sha}`."
+            )
+            if not within_workflow_window(record):
+                caption = f"GitHub throttled this review beyond the workflow wait limit. Rerun the workflow after epoch {record.eligible_at}."
+            body = caption + "\n\n" + body
+        try:
+            resp = self.client.execute(
+                "write_intent_comment",
+                method="POST",
+                path=path,
+                event=request.event,
+                visibility=request.visibility,
+                granted_scopes=request.granted_scopes,
+                credential_kind=CredentialKind.APP_BROKER,
+                body={"body": body},
+                allow_checkpoint_reserve_override=True,
+                now_epoch=self.now_fn(),
+            )
+            cid = verify_write_response_readback(resp, expected_marker=record)
+        except (_AmbiguousWriteOutcomeError, OSError) as exc:
+            raise ReviewInputError(
+                "unconfirmed throttle checkpoint write",
+                diagnostic="v6_throttle_checkpoint_unverified",
+            ) from exc
+        if type(cid) is not int or not verify_app_authored_record(
+            resp.body, expected_app_id=request.expected_app_id
+        ):
+            raise ReviewInputError(
+                "unverified throttle checkpoint write",
+                diagnostic="v6_throttle_checkpoint_unverified",
+            )
+        if self.throttle_ledger is not None:
+            self.throttle_ledger.observe(resp.body)
 
     def _throttled_page_executor(
         self,
@@ -4050,6 +4151,9 @@ class V6RecoveryEngine:
                 ) from exc
             found_cid = find_existing_cid(rescanned)
             if found_cid is not None:
+                if self.throttle_ledger is not None:
+                    for item in rescan.records:
+                        self.throttle_ledger.observe(item.payload)
                 return found_cid
             raise _AmbiguousWriteOutcomeError(
                 f"ledger marker write unconfirmed for {effect_kind_label}"
@@ -7571,6 +7675,27 @@ class V6RecoveryEngine:
                 prior_hint=None,
             )
             prior_hint = latest_hint
+
+            if self.throttle_ledger is not None:
+                # Bind the very scan used for recovery, including immutable records
+                # written since admission. An earlier preflight cannot vouch for it.
+                ledger = ThrottleLedger.from_comments(
+                    request.operation_id,
+                    request.ownership_proof.pr_head_sha,
+                    self.throttle_ledger.expected_app_id,
+                    (item.payload for item in comment_records),
+                    include_prior_batches=not request.full_rescan,
+                )
+                required = request.required_throttle_checkpoint
+                if required is not None:
+                    ledger.verify(required)
+                    if ledger.claimed is None:
+                        raise ReviewInputError(
+                            "throttle resume claim missing",
+                            diagnostic="v6_throttle_checkpoint_unverified",
+                        )
+                self.throttle_ledger.evidence.update(ledger.evidence)
+                self.throttle_ledger.same_head_plans.update(ledger.same_head_plans)
 
             collected = self._collect_full_ledger(
                 comment_records,

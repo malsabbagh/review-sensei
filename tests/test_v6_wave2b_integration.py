@@ -184,7 +184,7 @@ class _Wave2BHarness(unittest.TestCase):
                 workflow_token_transport=_ScriptedTransport(self.pr.handle_wf),
                 app_transport_factory=lambda _g: _ScriptedTransport(self.pr.handle_app),
                 clock=lambda: self.now,
-                sleeper=lambda _s: None,
+                sleeper=self._sleep,
                 broker_fence_verifier=lambda _p: {
                     "repository_id": REPO_ID,
                     "pull_request": PR_NUMBER,
@@ -229,6 +229,9 @@ class _Wave2BHarness(unittest.TestCase):
             "schema: 1\ngithub:\n  writes: true\n  reviews: auto-approve\n",
             encoding="utf-8",
         )
+
+    def _sleep(self, seconds: float) -> None:
+        self.now += seconds
 
     def _http_get(
         self, method: str, path: str, *, token: str
@@ -1720,6 +1723,13 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             self.assertEqual(rc_disp, 0, out_disp)
             self.assertTrue(self.captured_configs[-1].review_remaining)
             self.assertEqual(out_disp["status"], "paused")
+            self.assertNotIn("workflow_resume_attempted", out_disp)
+            self.assertFalse(
+                any(
+                    "reviewsensei:github-throttle" in c["body"]
+                    for c in self.pr.comments
+                )
+            )
             self.assertEqual(out_disp["model_calls_started"], 1)
             self.assertEqual(len(calls_seen), 1)
             self.assertIn("new2", calls_seen[0])

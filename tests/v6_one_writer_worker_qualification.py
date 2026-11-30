@@ -25,6 +25,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import unittest
@@ -49,6 +50,7 @@ from review_sensei_github.v6_recovery_ledger import (
     BatchPlanRecord,
     CompletionReceiptRecord,
     DurableHoldRecord,
+    GitHubThrottleCheckpoint,
     MaintainerStateRecord,
     NonSubmissionProofRecord,
     OwnerMarkerRecord,
@@ -2801,6 +2803,123 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                     self.assertIn(
                         "v6_lease_unauthorized_tuple", str(report["diagnostic"])
                     )
+
+    def test_installed_workflow_resumes_checkpoint_after_github_reset(self) -> None:
+        """Exercise both leases, the installed event route and the PR evidence over TLS."""
+        pr, run_id = 68, 9168
+        provider, port = self._start_mock_provider()
+        policy = self._write_trusted_policy("throttle-policy", port)
+        self.gh_state.ensure_pr(pr)
+        self.gh_state.set_run_attempt(
+            str(run_id), 1, status="in_progress", conclusion=None
+        )
+        repo = {"id": REPO_ID, "full_name": REPO_FULL, "fork": False}
+        event = self.tmp_path / "event.json"
+        event.write_text(
+            json.dumps(
+                {
+                    "repository": repo,
+                    "action": "synchronize",
+                    "pull_request": {
+                        "number": pr,
+                        "head": {"sha": HEAD_SHA, "repo": repo},
+                    },
+                }
+            )
+        )
+        send = self.gh_server.RequestHandlerClass._send_json
+
+        def set_reset(handler, status, payload, *, extra_headers=None):
+            if (
+                status == 201
+                and isinstance(payload, dict)
+                and "reviewsensei:v6:unresolved:v1" in payload.get("body", "")
+            ):
+                extra_headers = {
+                    "X-RateLimit-Remaining": "10",
+                    "X-RateLimit-Reset": str(int(time.time()) + 600),
+                }
+            return send(handler, status, payload, extra_headers=extra_headers)
+
+        self.gh_server.RequestHandlerClass._send_json = set_reset
+
+        # Only the wait is virtual. Execute the workflow-built console script in
+        # isolated Python with the actual Worker, token revocation and GitHub APIs.
+        clock_fixture = textwrap.dedent("""
+            import functools, runpy, sys, time
+            from unittest.mock import patch
+            from review_sensei_github.v6_pilot_runner import run_v6_pilot
+            offset = 0.0
+            def sleep(seconds):
+                global offset
+                assert offset == 0 and 300 < seconds <= 600, seconds
+                offset += seconds
+            sys.argv = sys.argv[1:]
+            with patch("review_sensei_github.v6_pilot_runner.run_v6_pilot",
+                       functools.partial(run_v6_pilot, clock=lambda: time.time() + offset, sleeper=sleep)):
+                runpy.run_path(sys.argv[0], run_name="__main__")
+        """)
+        outcome = self.tmp_path / "outcome.json"
+        argv = self._runner_argv(
+            pr_number=pr,
+            run_id=run_id,
+            operation_id=None,
+            outcome_path=outcome,
+            step_summary_path=self.tmp_path / "summary",
+            analyze_fresh_pr=True,
+            policy_root=policy,
+        )
+        result = subprocess.run(
+            [
+                str(self.venv_python),
+                "-I",
+                "-c",
+                clock_fixture,
+                *argv,
+                "--workflow-event-path",
+                str(event),
+            ],
+            cwd=self.tmp_path,
+            env=self._runner_env(
+                run_id=run_id,
+                extra_env={
+                    "GITHUB_EVENT_NAME": "pull_request",
+                    "GITHUB_REPOSITORY": REPO_FULL,
+                    "GITHUB_REPOSITORY_ID": str(REPO_ID),
+                    "GITHUB_REF": f"refs/pull/{pr}/merge",
+                    "OPENAI_API_KEY": PROVIDER_API_KEY,
+                    "REVIEWSENSEI_PROVIDER": "openai-compatible",
+                    "REVIEWSENSEI_MODEL": "gpt-4o-mini",
+                },
+            ),
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        data = json.loads(outcome.read_text())
+        self.assertTrue(data.get("workflow_resume_attempted"), data)
+        self.assertEqual(
+            (data["status"], data["coordinator_state"]), ("completed", "IDLE"), data
+        )
+        self.assertEqual(data["model_calls_started"], 1)
+        self.assertEqual(provider.calls, 1)
+        state = self.gh_state.prs[pr]
+        self.assertEqual(len(state["reviews"]), 1)
+        records = [
+            r for c in state["comments"] for r in extract_v6_record_markers(c["body"])
+        ]
+        self.assertEqual(
+            [r.claimed for r in records if isinstance(r, GitHubThrottleCheckpoint)],
+            [False, True],
+        )
+        self.assertEqual(
+            sum(isinstance(r, CompletionReceiptRecord) for r in records), 1
+        )
+        self.assertEqual(self.gh_state.runner_mint_count, 2)
+        self.assertTrue(
+            set(self.gh_state.runner_write_tokens) <= self.gh_state.revoked_tokens
+        )
 
     def test_workflow_fresh_pr_analysis_and_cold_rerun_recovery(self) -> None:
         """Test 1: archive-installed CLI runs fresh PR analysis without --operation-id, crashes before receipt, and cold rerun recovers with 0 extra provider calls."""

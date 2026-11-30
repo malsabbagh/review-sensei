@@ -95,6 +95,7 @@ from .v6_recovery_ledger import (
     redact_secrets,
     verify_app_authored_record,
 )
+from .v6_throttle_resume import within_workflow_window
 from .v6_transport import DualCredentialGitHubClient
 
 _REVIEW_ENVELOPE_VERSION = "reviewsensei:v6:review_envelope:v1"
@@ -776,6 +777,13 @@ def _paused_check_outcome(paused: RecoveryPaused, *, policy: str) -> CheckOutcom
         f"Rerun command: `{rerun_cmd}`. "
         f"Resume window: after {resume_iso} (epoch {int(paused.resume_after_epoch)})."
     )
+    if paused.workflow_checkpoint is not None and within_workflow_window(
+        paused.workflow_checkpoint
+    ):
+        summary = (
+            f"GitHub throttled this review. The workflow will attempt one resume after {resume_iso}. "
+            f"If the workflow stops, rerun it after that time."
+        )
     if policy == "advisory":
         summary += " Advisory mode does not impose a merge gate."
     return CheckOutcome(

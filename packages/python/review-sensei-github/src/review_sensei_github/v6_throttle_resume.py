@@ -1,0 +1,229 @@
+"""Verify the PR records authorizing a single delayed review continuation."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field, replace
+from typing import Any, Literal
+
+from review_sensei.errors import ReviewInputError
+
+from .v6_recovery_ledger import (
+    THROTTLE_MARKER_PREFIX,
+    AdvisoryProgressHint,
+    BatchAttemptRecord,
+    BatchDispatchRecord,
+    BatchOutputRecord,
+    BatchPlanManifestRecord,
+    BatchPlanPartRecord,
+    BatchPlanRecord,
+    CompletionReceiptRecord,
+    GitHubThrottleCheckpoint,
+    OwnerMarkerRecord,
+    WriteIntentRecord,
+    canonical_sha256,
+    extract_v6_record_markers,
+    record_to_dict,
+    verify_app_authored_record,
+)
+
+# One primary quota window. Longer delays retain the maintainer recovery path.
+MAX_WORKFLOW_RESUME_WAIT_SECONDS = 3600
+
+_PRIOR_BATCH_RECORDS = (
+    BatchPlanRecord,
+    BatchPlanManifestRecord,
+    BatchPlanPartRecord,
+    BatchDispatchRecord,
+    BatchAttemptRecord,
+    BatchOutputRecord,
+    WriteIntentRecord,
+    CompletionReceiptRecord,
+)
+
+
+def within_workflow_window(checkpoint: GitHubThrottleCheckpoint) -> bool:
+    return (
+        checkpoint.eligible_at - checkpoint.paused_at
+        <= MAX_WORKFLOW_RESUME_WAIT_SECONDS
+    )
+
+
+@dataclass
+class ThrottleLedger:
+    operation_id: str
+    head_sha: str
+    expected_app_id: int
+    include_prior_batches: bool
+    evidence: dict[int, list[tuple[str, str]]] = field(default_factory=dict)
+    same_head_plans: dict[str, int] = field(default_factory=dict)
+    owners: list[OwnerMarkerRecord] = field(default_factory=list)
+    checkpoint: GitHubThrottleCheckpoint | None = None
+    claimed: GitHubThrottleCheckpoint | None = None
+    writes_verified: bool = True
+
+    @classmethod
+    def from_comments(
+        cls,
+        operation_id: str,
+        head_sha: str,
+        app_id: int,
+        comments: Iterable[Mapping[str, Any]],
+        *,
+        include_prior_batches: bool,
+    ) -> ThrottleLedger:
+        ledger = cls(operation_id, head_sha, app_id, include_prior_batches)
+        for comment in comments:
+            ledger.observe(comment)
+        return ledger
+
+    def observe(self, comment: Mapping[str, Any]) -> None:
+        """Retain digests of authenticated records, never their findings payloads."""
+        body, cid = comment.get("body"), comment.get("id")
+        if (
+            type(cid) is not int
+            or cid <= 0
+            or not isinstance(body, str)
+            or (
+                "<!-- reviewsensei:v6:record" not in body
+                and THROTTLE_MARKER_PREFIX not in body
+            )
+            or not verify_app_authored_record(
+                comment, expected_app_id=self.expected_app_id
+            )
+        ):
+            return
+        digests: list[tuple[str, str]] = []
+        for record in extract_v6_record_markers(body, strict=True):
+            if isinstance(record, OwnerMarkerRecord):
+                self.owners.append(record)
+            if isinstance(record, GitHubThrottleCheckpoint):
+                if (
+                    record.pr_head_sha != self.head_sha
+                    or record.operation_id != self.operation_id
+                ):
+                    continue
+                previous = self.claimed if record.claimed else self.checkpoint
+                if previous is not None and previous != record:
+                    raise ReviewInputError(
+                        "conflicting GitHub throttle checkpoints",
+                        diagnostic="v6_throttle_checkpoint_conflict",
+                    )
+                if record.claimed:
+                    self.claimed = record
+                else:
+                    self.checkpoint = record
+            elif not isinstance(record, AdvisoryProgressHint):
+                op = record.operation_id
+                if op != self.operation_id and not op.startswith(
+                    self.operation_id + ":"
+                ):
+                    if not self.include_prior_batches or not isinstance(
+                        record, _PRIOR_BATCH_RECORDS
+                    ):
+                        continue
+                    if (
+                        isinstance(record, (BatchPlanRecord, BatchPlanManifestRecord))
+                        and record.pr_head_sha == self.head_sha
+                    ):
+                        self.same_head_plans[op] = min(
+                            cid, self.same_head_plans.get(op, cid)
+                        )
+                digests.append((op, canonical_sha256(record_to_dict(record))))
+        if digests:
+            self.evidence[cid] = digests
+
+    def observe_write(self, comment: Any) -> None:
+        # An incomplete readback cannot establish which records must survive a restart.
+        if not isinstance(comment, Mapping) or not (
+            type(comment.get("id")) is int
+            and comment["id"] > 0
+            and verify_app_authored_record(
+                comment, expected_app_id=self.expected_app_id
+            )
+            and isinstance(comment.get("body"), str)
+        ):
+            self.writes_verified = False
+            return
+        self.observe(comment)
+
+    def digest_through(self, comment_id: int) -> str:
+        # A same-head review can rely on paid batches from another operation.
+        # Select their plans and associated records regardless of scan order.
+        prefix = []
+        operations = {
+            op for op, cid in self.same_head_plans.items() if cid <= comment_id
+        }
+        operations.add(self.operation_id)
+        for cid, records in self.evidence.items():
+            if cid <= comment_id:
+                hashes = [
+                    sha
+                    for op, sha in records
+                    if op in operations or op.startswith(self.operation_id + ":")
+                ]
+                if hashes:
+                    prefix.append((cid, canonical_sha256(hashes)))
+        return canonical_sha256(sorted(prefix))
+
+    def verify(self, expected: GitHubThrottleCheckpoint) -> None:
+        if self.checkpoint != expected or (
+            self.claimed is not None and self.claimed != replace(expected, claimed=True)
+        ):
+            raise ReviewInputError(
+                "GitHub throttle checkpoint missing or changed",
+                diagnostic="v6_throttle_checkpoint_unverified",
+            )
+        if self.digest_through(expected.through_comment_id) != expected.evidence_sha256:
+            raise ReviewInputError(
+                "checkpointed PR evidence missing or changed",
+                diagnostic="v6_throttle_progress_unverified",
+            )
+        if not any(
+            owner.generation == expected.generation
+            and owner.operation_id == expected.operation_id
+            and owner.pr_head_sha == expected.pr_head_sha
+            and owner.run_id == str(expected.run_id)
+            and owner.run_attempt == expected.run_attempt
+            for owner in self.owners
+        ):
+            raise ReviewInputError(
+                "checkpoint owner missing", diagnostic="v6_throttle_progress_unverified"
+            )
+
+    def route(
+        self,
+        expected: GitHubThrottleCheckpoint | None,
+        *,
+        generation: int,
+        run_id: int,
+        run_attempt: int,
+        now: float,
+    ) -> Literal["review", "pending", "claimed", "resume"]:
+        ticket = self.checkpoint
+        if ticket is None:
+            if expected is None and self.claimed is None:
+                return "review"
+            raise ReviewInputError(
+                "missing GitHub throttle checkpoint",
+                diagnostic="v6_throttle_checkpoint_unverified",
+            )
+        self.verify(expected or ticket)
+        manual_rerun = (
+            expected is None
+            and run_id == ticket.run_id
+            and run_attempt > ticket.run_attempt
+            and now >= ticket.eligible_at
+        )
+        if self.claimed is not None:
+            return "review" if manual_rerun else "claimed"
+        if generation != ticket.generation:
+            if manual_rerun:
+                return "review"
+            raise ReviewInputError(
+                "another writer superseded the throttle checkpoint",
+                diagnostic="v6_throttle_checkpoint_superseded",
+            )
+        if manual_rerun and not within_workflow_window(ticket):
+            return "review"
+        return "pending" if expected is None else "resume"
