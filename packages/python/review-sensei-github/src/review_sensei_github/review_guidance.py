@@ -86,6 +86,7 @@ STALLED_BODY_STATES = frozenset(
     }
 )
 MAX_STATUS_GUIDANCE_BYTES = 768
+_UNSUPPORTED_PREVIEW_LIMIT = 10
 
 
 def _short_sha(value: str | None) -> str:
@@ -154,39 +155,52 @@ def unsupported_hunk_guidance(inventory: object) -> str:
     """Show a bounded preview of the exact unreviewed ranges retained on the PR."""
     if not isinstance(inventory, (list, tuple)):
         return ""
-    ranges: list[str] = []
-    total = 0
+    counts: dict[str, int] = {}
+    previews: dict[str, list[str]] = {}
+    shown = 0
     for entry in inventory:
         if not isinstance(entry, Mapping):
             continue
         path = entry.get("path")
         gaps = entry.get("unsupported_hunks")
-        if not isinstance(path, str) or not isinstance(gaps, list):
+        if not isinstance(path, str) or not isinstance(gaps, list) or not gaps:
             continue
-        total += len(gaps)
-        for gap in gaps[: 10 - len(ranges)]:
+        counts[path] = counts.get(path, 0) + len(gaps)
+        if path not in previews and len(previews) >= _UNSUPPORTED_PREVIEW_LIMIT:
+            continue
+        path_ranges = previews.setdefault(path, [])
+        remaining_slots = _UNSUPPORTED_PREVIEW_LIMIT - shown
+        for gap in gaps[:remaining_slots]:
             if not isinstance(gap, Mapping):
                 continue
             coords = [
                 gap.get(k) for k in ("old_start", "old_count", "new_start", "new_count")
             ]
             if all(type(n) is int and n >= 0 for n in coords):
-                ranges.append(
-                    f"- {display_path(path)} `@@ -{coords[0]},{coords[1]} +{coords[2]},{coords[3]} @@`"
+                path_ranges.append(
+                    f"  - `@@ -{coords[0]},{coords[1]} +{coords[2]},{coords[3]} @@`"
                 )
-    if not total:
+                shown += 1
+    if not counts:
         return ""
-    if total > len(ranges):
-        ranges.append(f"The PR batch plan records all {total} unsupported ranges.")
-    return "\n".join(
-        [
-            "### Text requiring human assessment",
-            "",
-            "These ranges exceeded the automated review limits.",
-            "",
-            *ranges,
-        ]
-    )
+    lines = [
+        "### Text requiring human assessment",
+        "",
+        "These ranges exceeded the automated review limits.",
+        "",
+    ]
+    for path, path_ranges in previews.items():
+        lines.append(
+            f"- {display_path(path)} ({len(path_ranges)} of {counts[path]} shown)"
+        )
+        lines.extend(path_ranges)
+    total = sum(counts.values())
+    if shown < total:
+        lines.append("")
+        if len(previews) < len(counts):
+            lines.append(f"Showing {len(previews)} of {len(counts)} affected files.")
+        lines.append(f"The PR batch plan records all {total} unsupported ranges.")
+    return "\n".join(lines)
 
 
 def remaining_reviewable_text_summary(

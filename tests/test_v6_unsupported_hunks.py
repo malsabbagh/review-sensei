@@ -7,6 +7,9 @@ import hashlib
 from typing import Any
 from unittest.mock import patch
 
+from review_sensei_github.review_guidance import unsupported_hunk_guidance
+from review_sensei_github.v6_credential_matrix import WORKFLOW_READ_ONLY_SCOPES
+from review_sensei_github.v6_fresh_analysis import prepare_v6_fresh_analysis_context
 from review_sensei_github.v6_recovery_ledger import (
     BatchOutputRecord,
     BatchPlanRecord,
@@ -18,7 +21,7 @@ from review_sensei_github.v6_recovery_ledger import (
 )
 
 from review_sensei.models import ProviderResponse
-from tests.test_v6_one_writer_runner import HEAD_A
+from tests.test_v6_one_writer_runner import HEAD_A, OWNER, PR_NUMBER, REPO
 from tests.test_v6_restartable_batching_and_delivery import _DictGitTransport
 from tests.test_v6_wave2b_integration import BASE_SHA, _Wave2BHarness
 
@@ -26,7 +29,7 @@ from tests.test_v6_wave2b_integration import BASE_SHA, _Wave2BHarness
 class V6UnsupportedHunkTests(_Wave2BHarness):
     def _install_git_and_provider(
         self, base: dict[str, str], head: dict[str, str]
-    ) -> None:
+    ) -> _DictGitTransport:
         blobs = {}
         trees = {}
         for ref, files in ((BASE_SHA, base), (HEAD_A, head)):
@@ -67,6 +70,7 @@ class V6UnsupportedHunkTests(_Wave2BHarness):
             commits={},
             trees=trees,
             blobs=blobs,
+            pr_base_sha=BASE_SHA,
             compare_handler=lambda _path, headers: (
                 200,
                 {},
@@ -93,6 +97,125 @@ class V6UnsupportedHunkTests(_Wave2BHarness):
                 return_value=self.registry.return_value,
             )
         )
+        return git_objects
+
+    def test_partial_text_keeps_has_unsupported_with_reviewable_primary_ids(
+        self,
+    ) -> None:
+        transport = self._install_git_and_provider(
+            {"mixed.py": "value = 1\n"},
+            {"mixed.py": "value = 2\n" + "X" * 70_000 + "\n"},
+        )
+        context = prepare_v6_fresh_analysis_context(
+            owner=OWNER,
+            repo=REPO,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            workflow_token_transport=transport,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            policy_root=self.tmp,
+        )
+        (entry,) = context.inventory
+        (pending,) = context.non_text_changes
+        self.assertEqual(entry["disposition"], "partial_text")
+        self.assertEqual(pending["disposition"], "unsupported")
+        self.assertEqual(len(pending["hunk_ids"]), 1)
+        self.assertTrue(context.all_expected_hunk_ids)
+        self.assertTrue(
+            set(pending["hunk_ids"]).isdisjoint(context.all_expected_hunk_ids)
+        )
+        self.assertTrue(context.has_unsupported)
+
+    def test_recovery_and_status_show_per_file_counts_from_the_saved_inventory(
+        self,
+    ) -> None:
+        counts = {"a.py": 6, "b.py": 6, "c.py": 1}
+        self._install_git_and_provider(
+            {path: "value = 1\n" for path in counts},
+            {
+                path: "value = 2\n" + ("X" * 70_000 + "\n") * n
+                for path, n in counts.items()
+            },
+        )
+
+        class InterruptedAfterResult(BaseException):
+            pass
+
+        write = self.pr.handle_app
+
+        def interrupt_after_result(call: dict[str, Any]) -> Any:
+            response = write(call)
+            if call["method"] == "POST" and any(
+                isinstance(record, UnresolvedResultRecord)
+                for record in extract_v6_record_markers(
+                    (call.get("body") or {}).get("body", "")
+                )
+            ):
+                raise InterruptedAfterResult()
+            return response
+
+        with (
+            patch.object(self.pr, "handle_app", side_effect=interrupt_after_result),
+            self.assertRaises(InterruptedAfterResult),
+        ):
+            self._invoke_cli("pull_request")
+        self.assertFalse(self.pr.reviews)
+        records = [
+            r for c in self.pr.comments for r in extract_v6_record_markers(c["body"])
+        ]
+        (plan,) = (r for r in records if isinstance(r, BatchPlanRecord))
+        (result,) = (r for r in records if isinstance(r, UnresolvedResultRecord))
+        (envelope,) = result.findings_payload
+        gaps = {
+            row["path"]: row["unsupported_hunks"] for row in envelope["file_inventory"]
+        }
+        self.assertEqual({path: len(ranges) for path, ranges in gaps.items()}, counts)
+        self.assertEqual(
+            gaps,
+            {row["path"]: row["unsupported_hunks"] for row in plan.non_text_changes},
+        )
+        self.assertEqual(
+            plan.inventory_sha256, canonical_sha256(envelope["file_inventory"])
+        )
+        self.assertEqual(envelope["review_status"], "partial")
+
+        self.provider.complete.reset_mock()
+        code, replay = self._invoke_cli("pull_request")
+        self.assertEqual(code, 0, replay)
+        self.assertEqual(replay["model_calls_started"], 0)
+        self.assertEqual(replay["check_conclusion"], "action_required")
+        self.assertNotIn("approval_review_id", replay)
+        self.assertEqual([r["state"] for r in self.pr.reviews], ["COMMENTED"])
+        code, status = self._invoke_cli("issue_comment")
+        self.assertEqual(code, 0, status)
+        self.provider.complete.assert_not_called()
+        for body in (self.pr.reviews[0]["body"], self.pr.comments[-1]["body"]):
+            self.assertIn("The PR batch plan records all 13 unsupported ranges.", body)
+            self.assertEqual(body.count("`@@ -"), 10)
+            for path, shown in (("a.py", 6), ("b.py", 4), ("c.py", 0)):
+                heading = (
+                    f"<code>&quot;{path}&quot;</code> ({shown} of {counts[path]} shown)"
+                )
+                self.assertIn(heading, body)
+                group = body.split(heading)[1].split("\n- ")[0]
+                for gap in gaps[path][:shown]:
+                    self.assertIn(
+                        f"@@ -{gap['old_start']},{gap['old_count']} +{gap['new_start']},{gap['new_count']} @@",
+                        group,
+                    )
+
+    def test_preview_bounds_path_names_and_attributes_additional_files(self) -> None:
+        gap = {"old_start": 0, "old_count": 0, "new_start": 1, "new_count": 1}
+        inventory = [
+            {"path": f"@file-{i}.py", "unsupported_hunks": [gap]} for i in range(12)
+        ]
+        preview = unsupported_hunk_guidance(inventory)
+        self.assertEqual(preview.count("<code>"), 10)
+        self.assertEqual(preview.count("`@@ -"), 10)
+        self.assertIn("&#64;file-0.py", preview)
+        self.assertNotIn("@file-", preview)
+        self.assertIn("Showing 10 of 12 affected files.", preview)
+        self.assertIn("The PR batch plan records all 12 unsupported ranges.", preview)
 
     def test_reviews_both_normal_hunks_and_withholds_approval_for_the_oversized_line(
         self,
