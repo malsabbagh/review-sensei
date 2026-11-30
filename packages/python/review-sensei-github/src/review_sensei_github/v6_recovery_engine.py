@@ -38,6 +38,7 @@ from .errors import (
     GitHubHTTPRateLimitError,
     GitHubHTTPTransientError,
 )
+from .review_guidance import unsupported_hunk_guidance
 from .v6_credential_matrix import (
     CredentialKind,
     GitHubEventKind,
@@ -45,12 +46,17 @@ from .v6_credential_matrix import (
     authorize_v6_endpoint_credential,
 )
 from .v6_fresh_analysis import (
+    V6_FINDING_CLASSIFICATION,
     V6FreshAnalysisContext,
     V6FreshAnalysisError,
     V6PartialBatchError,
     compute_trusted_policy_and_config_digests,
     execute_v6_batch,
     finalize_v6_fresh_analysis_result,
+    require_saved_review_classification,
+    restore_v6_finding,
+    serialize_v6_finding,
+    v6_review_envelope_from_payloads,
     verify_expected_hunks_reviewed,
 )
 from .v6_pagination import (
@@ -1655,12 +1661,6 @@ def _match_native_effects_for_intent(
     return tuple(matched_ids), contradictory
 
 
-_REVIEW_ENVELOPE_VERSION = "reviewsensei:v6:review_envelope:v1"
-_REVIEW_ENVELOPE_HINT_KEYS = frozenset(
-    {"_v6_review_envelope", "review_body", "comments", "event"}
-)
-
-
 def _effective_binding_inputs(
     request: RecoveryRequest, *, pr_head_sha: str
 ) -> tuple[str, str, str, str, str]:
@@ -2087,41 +2087,28 @@ class _PlannedDelivery:
     payload_sha256: str
 
 
+def _utf8_prefix(text: str, max_bytes: int) -> str:
+    """Take a byte-bounded prefix, preferring a newline in its latter half."""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    prefix = raw[: max(0, max_bytes)].decode("utf-8", errors="ignore")
+    newline = prefix.rfind("\n")
+    return prefix[: newline + 1] if newline > len(prefix) // 2 else prefix
+
+
 def _utf8_split_chunks(text: str, max_bytes: int) -> list[str]:
     """Split ``text`` losslessly into UTF-8 chunks each at most ``max_bytes``."""
 
     if max_bytes <= 0:
         raise ValueError("max_bytes must be positive")
-    if not text:
-        return []
-    encoded_total = len(text.encode("utf-8"))
-    if encoded_total <= max_bytes:
-        return [text]
-
     chunks: list[str] = []
-    remaining = text
-    while remaining:
-        raw = remaining.encode("utf-8")
-        if len(raw) <= max_bytes:
-            chunks.append(remaining)
-            break
-        prefix_bytes = raw[:max_bytes]
-        cut_prefix = prefix_bytes.decode("utf-8", errors="ignore")
-        if not cut_prefix:
-            # Ensure forward progress even if a single codepoint somehow exceeds limit.
-            cut_prefix = remaining[0]
-        # Prefer splitting cleanly at a newline inside the last half of the chunk.
-        newline_pos = cut_prefix.rfind("\n")
-        if newline_pos > len(cut_prefix) // 2:
-            split_at = newline_pos + 1
-        else:
-            split_at = len(cut_prefix)
-        chunk = remaining[:split_at]
+    while text:
+        chunk = _utf8_prefix(text, max_bytes)
         if not chunk:
-            chunk = cut_prefix
-            split_at = len(chunk)
+            raise ValueError("max_bytes is too small for the next UTF-8 character")
         chunks.append(chunk)
-        remaining = remaining[split_at:]
+        text = text[len(chunk) :]
     return chunks
 
 
@@ -2160,20 +2147,10 @@ def _extract_review_components(
     pr_result: UnresolvedResultRecord,
 ) -> tuple[str, list[dict[str, Any]]]:
     findings = pr_result.findings_payload
-    has_envelope_hints = any(
-        bool(_REVIEW_ENVELOPE_HINT_KEYS.intersection(entry.keys()))
-        for entry in findings
-    )
-    if has_envelope_hints:
-        if len(findings) != 1:
-            raise ReviewInputError(
-                "review envelope findings_payload must contain exactly one envelope mapping",
-                diagnostic="v6_invalid_review_envelope",
-            )
-        envelope = findings[0]
+    envelope = v6_review_envelope_from_payloads(findings)
+    if envelope is not None:
         if (
-            envelope.get("_v6_review_envelope") != _REVIEW_ENVELOPE_VERSION
-            or not isinstance(envelope.get("review_body"), str)
+            not isinstance(envelope.get("review_body"), str)
             or not isinstance(envelope.get("comments"), Sequence)
             or isinstance(envelope.get("comments"), (str, bytes, bytearray))
         ):
@@ -2193,10 +2170,10 @@ def _extract_review_components(
                 f"v6 pilot publisher forbids non-COMMENT review event {raw_event!r}",
                 diagnostic="v6_unsupported_review_event",
             )
-        return (
-            str(envelope["review_body"]).rstrip(),
-            [dict(c) for c in raw_comments],
-        )
+        review_body = str(envelope["review_body"]).rstrip()
+        if guidance := unsupported_hunk_guidance(envelope.get("file_inventory")):
+            review_body = f"{guidance}\n\n{review_body}"
+        return review_body, [dict(c) for c in raw_comments]
 
     return (
         f"ReviewSensei recovery publication ({len(findings)} finding(s)).",
@@ -2242,6 +2219,12 @@ def _build_detail_comment_bodies(
     return grouped
 
 
+def _native_review_body_limit(request: RecoveryRequest) -> int:
+    return min(
+        request.max_native_review_body_bytes, DEFAULT_MAX_NATIVE_REVIEW_BODY_BYTES
+    )
+
+
 def _render_native_review_with_detail_links(
     *,
     request: RecoveryRequest,
@@ -2266,6 +2249,11 @@ def _render_native_review_with_detail_links(
         joined = f"{joined}\n\n{effect_tag}" if joined else effect_tag
     if request.effect_endpoint_id in {"issue_reply", "inline_reply"}:
         return {"body": joined}
+    if len(joined.encode("utf-8")) > _native_review_body_limit(request):
+        raise ReviewInputError(
+            "bounded native COMMENT review body exceeded max_native_review_body_bytes",
+            diagnostic="v6_native_review_too_large",
+        )
     return {
         "commit_id": request.ownership_proof.pr_head_sha,
         "event": "COMMENT",
@@ -2318,10 +2306,7 @@ def _plan_review_and_detail_comments(
                 diagnostic="v6_mention_binding_invalid",
             )
         return _PlannedDelivery((), body, (), payload_sha256)
-    max_review_bytes = max(
-        512,
-        min(request.max_native_review_body_bytes, MAX_MARKER_ENCODED_BYTES),
-    )
+    max_review_bytes = _native_review_body_limit(request)
     max_inline = max(0, request.max_native_review_inline_comments)
     raw_review_body, raw_comments = _extract_review_components(
         request, pr_result=pr_result
@@ -2347,7 +2332,7 @@ def _plan_review_and_detail_comments(
             overflow_comments.append((idx, comment))
 
     effect_tag = _effect_tag(request.operation_id, payload_sha256)
-    effect_tag_bytes = len(effect_tag.encode("utf-8")) + 4
+    effect_tag_bytes = len(effect_tag.encode("utf-8"))
     worst_link_len = len(
         f"- [Detail comment 999/999](https://github.com/{request.owner}/{request.repo}/pull/{request.pull_request}#issuecomment-999999999999)\n".encode(
             "utf-8"
@@ -2370,7 +2355,10 @@ def _plan_review_and_detail_comments(
     ]
 
     # Converge lead body prefix + detail comments so final native review fits even with all links.
-    estimated_detail_count = max(1, len(overflow_sections)) if overflow_sections else 0
+    continuation_note = "\n\n_(Review output exceeded native review limits; full details continue in linked PR detail comment(s) below.)_"
+    note_bytes = len(continuation_note.encode("utf-8"))
+    raw_body_bytes = len(raw_review_body.encode("utf-8"))
+    estimated_detail_count = len(overflow_sections)
     for _ in range(4):
         links_overhead = (
             len("\n\n### Detail Comments\n".encode("utf-8"))
@@ -2378,46 +2366,25 @@ def _plan_review_and_detail_comments(
             if estimated_detail_count > 0
             else 0
         )
-        continuation_note = "\n\n_(Review output exceeded native review limits; full details continue in linked PR detail comment(s) below.)_"
-        note_bytes = len(continuation_note.encode("utf-8"))
-        lead_budget = max(256, max_review_bytes - effect_tag_bytes - links_overhead)
-
+        separator_bytes = 4 if estimated_detail_count else 2
+        lead_budget = (
+            max_review_bytes - effect_tag_bytes - links_overhead - separator_bytes
+        )
         detail_sections: list[str] = []
-        raw_body_bytes = len(raw_review_body.encode("utf-8"))
-        if raw_body_bytes <= lead_budget and (
-            not overflow_sections or raw_body_bytes <= lead_budget
+        lead_body = raw_review_body
+        if raw_body_bytes > lead_budget or (
+            overflow_sections and continuation_note not in raw_review_body
         ):
-            lead_body = raw_review_body
-            if overflow_sections and continuation_note not in lead_body:
-                candidate = (
-                    f"{lead_body}{continuation_note}"
-                    if lead_body
-                    else continuation_note.strip()
-                )
-                if len(candidate.encode("utf-8")) <= lead_budget:
-                    lead_body = candidate
-                else:
-                    split_budget = max(128, lead_budget - note_bytes)
-                    chunks = _utf8_split_chunks(raw_review_body, split_budget)
-                    lead_body = (
-                        f"{chunks[0].rstrip()}{continuation_note}"
-                        if chunks
-                        else continuation_note.strip()
-                    )
-                    remainder = "".join(chunks[1:]).lstrip()
-                    if remainder:
-                        detail_sections.append(
-                            f"### Review Body (Continued)\n\n{remainder}\n"
-                        )
-        else:
-            split_budget = max(128, lead_budget - note_bytes)
-            chunks = _utf8_split_chunks(raw_review_body, split_budget)
-            lead_body = (
-                f"{chunks[0].rstrip()}{continuation_note}"
-                if chunks
-                else continuation_note.strip()
+            # The links identify the rest of the report even when the optional
+            # continuation note, or the first whole character, cannot fit.
+            note = continuation_note if note_bytes <= lead_budget else ""
+            prefix = _utf8_prefix(
+                raw_review_body, lead_budget - (note_bytes if note else 0)
             )
-            remainder = "".join(chunks[1:]).lstrip()
+            lead_body = f"{prefix.rstrip()}{note}" if prefix else note.strip()
+            remainder = (
+                raw_review_body[len(prefix) :].lstrip() if prefix else raw_review_body
+            )
             if remainder:
                 detail_sections.append(f"### Review Body (Continued)\n\n{remainder}\n")
 
@@ -2470,21 +2437,13 @@ def _plan_review_and_detail_comments(
         )
         for d in detail_records
     ]
-    worst_payload = _render_native_review_with_detail_links(
+    _render_native_review_with_detail_links(
         request=request,
         lead_body=lead_body,
         inline_comments=inline_kept,
         payload_sha256=payload_sha256,
         detail_links=worst_links,
     )
-    if (
-        len(str(worst_payload["body"]).encode("utf-8"))
-        > request.max_native_review_body_bytes
-    ):
-        raise ReviewInputError(
-            "bounded native COMMENT review body exceeded max_native_review_body_bytes",
-            diagnostic="v6_native_review_too_large",
-        )
     if len(inline_kept) > request.max_native_review_inline_comments:
         raise ReviewInputError(
             "bounded native COMMENT review exceeded max_native_review_inline_comments",
@@ -3568,6 +3527,7 @@ class V6RecoveryEngine:
     ) -> RecoveryHold:
         if (
             request.emit_durable_hold_on_pr
+            and blocker != "v6_batch_findings_unverified"
             and not (
                 analysis_checkpoint is not None
                 and analysis_checkpoint.confirmed_analysis_stop
@@ -3964,6 +3924,22 @@ class V6RecoveryEngine:
                     operation_id=request.operation_id,
                     blocker="missing_required_pr_evidence",
                     missing_evidence=missing,
+                    zero_model_calls_started=True,
+                )
+        # Batch assembly records the inventory and a versioned classification.
+        # Legacy COMMENT deliveries can carry unrelated extension metadata.
+        if request.fresh_analysis_context_loader is not None or any(
+            "file_inventory" in payload
+            or payload.get("finding_classification") == V6_FINDING_CLASSIFICATION
+            for payload in result.findings_payload
+        ):
+            try:
+                require_saved_review_classification(result.findings_payload)
+            except ReviewInputError:
+                return RecoveryHold(
+                    operation_id=request.operation_id,
+                    blocker="v6_batch_findings_unverified",
+                    missing_evidence=(result.record_id,),
                     zero_model_calls_started=True,
                 )
         return result
@@ -5573,7 +5549,20 @@ class V6RecoveryEngine:
             "corrupted_pr_unresolved_result_digest",
             "incomplete_partitioned_result_missing_manifest",
             "missing_required_pr_evidence",
+            "v6_batch_findings_unverified",
         }:
+            if (
+                existing_validated.blocker == "v6_batch_findings_unverified"
+                and owner_cid is None
+            ):
+                # Record this generation's owner so a later full rescan can reconcile it.
+                owner_cid = self._persist_owner_marker_if_needed(
+                    request=scoped_request,
+                    guard=guard,
+                    prior_hint=prior_hint,
+                    existing_owners=owners,
+                    comment_ids_by_record_id=comment_ids_by_record_id,
+                )
             return (
                 scoped_request,
                 None,
@@ -6028,7 +6017,7 @@ class V6RecoveryEngine:
                 else max(1, scoped_request.ownership_proof.writer_epoch)
             )
 
-            from review_sensei.models import ReviewComment, ReviewResult
+            from review_sensei.models import ReviewResult
 
             for b in context.planned_batches:
                 if b.batch_id in incomplete_batches:
@@ -6107,17 +6096,13 @@ class V6RecoveryEngine:
                                 raise ReviewInputError("batch output digest mismatch")
                             loaded_summary = str(restored.get("summary") or "")
                             raw_restored_findings = restored.get("findings")
-                            if not isinstance(
-                                raw_restored_findings, Sequence
-                            ) or isinstance(
-                                raw_restored_findings, (str, bytes, bytearray)
+                            if not isinstance(raw_restored_findings, list) or not all(
+                                isinstance(f, Mapping) for f in raw_restored_findings
                             ):
                                 raise ReviewInputError(
                                     "invalid restored batch findings"
                                 )
-                            loaded_findings = tuple(
-                                dict(f) for f in raw_restored_findings
-                            )
+                            loaded_findings = raw_restored_findings
                         except (ReviewInputError, ValueError, KeyError, IndexError):
                             return (
                                 scoped_request,
@@ -6145,20 +6130,32 @@ class V6RecoveryEngine:
                                 ),
                             )
 
-                    reconstructed_comments = tuple(
-                        ReviewComment(
-                            path=str(c["path"]),
-                            line=(None if c.get("line") is None else int(c["line"])),
-                            body=str(c["body"]),
-                            side=str(c.get("side") or "RIGHT"),
-                            severity=(
-                                str(c["severity"])
-                                if isinstance(c.get("severity"), str)
-                                else None
+                    try:
+                        reconstructed_comments = tuple(
+                            restore_v6_finding(c) for c in loaded_findings
+                        )
+                    except (ReviewInputError, TypeError):
+                        return (
+                            scoped_request,
+                            None,
+                            calls_started_this_run,
+                            owners,
+                            owner_cid,
+                            unresolved_results,
+                            result_parts,
+                            result_manifests,
+                            comment_ids_by_record_id,
+                            self._finalize_hold(
+                                request=scoped_request,
+                                guard=guard,
+                                prior_hint=prior_hint,
+                                blocker="v6_batch_findings_unverified",
+                                missing_evidence=(existing_out.record_id,),
+                                model_calls_started=calls_started_this_run,
+                                operation_model_calls_total=known_op_calls,
+                                operation_model_calls_unknown=op_calls_unknown,
                             ),
                         )
-                        for c in loaded_findings
-                    )
                     batch_results_by_id[b.batch_id] = ReviewResult(
                         summary=loaded_summary,
                         comments=reconstructed_comments,
@@ -6570,18 +6567,7 @@ class V6RecoveryEngine:
                 batch_results_by_id[b.batch_id] = batch_res
 
                 serialized_findings = tuple(
-                    {
-                        "path": c.path,
-                        "line": c.line,
-                        "side": c.side,
-                        "body": c.body,
-                        **(
-                            {"severity": c.severity}
-                            if getattr(c, "severity", None) is not None
-                            else {}
-                        ),
-                    }
-                    for c in batch_res.comments
+                    serialize_v6_finding(c) for c in batch_res.comments
                 )
                 output_rec = BatchOutputRecord(
                     record_id=(
@@ -8105,6 +8091,18 @@ class V6RecoveryEngine:
                         comment_ids_by_record_id=comment_ids_by_record_id,
                     )
             if isinstance(validated, RecoveryHold):
+                if (
+                    validated.blocker == "v6_batch_findings_unverified"
+                    and effective_request.has_active_write_lease
+                    and owner_cid is None
+                ):
+                    self._persist_owner_marker_if_needed(
+                        request=effective_request,
+                        guard=guard,
+                        prior_hint=prior_hint,
+                        existing_owners=owners,
+                        comment_ids_by_record_id=comment_ids_by_record_id,
+                    )
                 return self._finalize_hold(
                     request=effective_request,
                     guard=guard,

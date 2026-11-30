@@ -231,6 +231,12 @@ class V6DiffUnit:
 
 
 @dataclass(frozen=True)
+class _FileCoverageGap:
+    parent_hunk_ids: list[str]
+    unsupported_hunks: list[dict[str, Any]]
+
+
+@dataclass(frozen=True)
 class V6PlannedBatch:
     """One deterministic, prompt-budgeted batch covering exact primary hunk IDs."""
 
@@ -1455,7 +1461,7 @@ def _split_and_group_diff_units(
     batch_max_hunks: int,
     prompt_ceiling_bytes: int,
     measure_prompt_fn: Callable[[str], int],
-) -> tuple[list[V6DiffUnit], dict[str, tuple[str, ...]], set[str]]:
+) -> tuple[list[V6DiffUnit], dict[str, tuple[str, ...]], dict[str, _FileCoverageGap]]:
     """Split file diffs into bounded hunk/sub-hunk units and attach grouping keys."""
 
     parsed_records: list[DiffFileRecord] = []
@@ -1468,19 +1474,21 @@ def _split_and_group_diff_units(
 
     units: list[V6DiffUnit] = []
     sub_hunks_by_parent: dict[str, tuple[str, ...]] = {}
-    oversized_paths: set[str] = set()
+    unsupported_by_path: dict[str, _FileCoverageGap] = {}
+
+    def fits(patch: str) -> bool:
+        return (
+            len(patch.encode("utf-8"))
+            <= min(batch_max_bytes, DEFAULT_REVIEW_LIMITS.max_diff_bytes)
+            and measure_prompt_fn(patch) <= prompt_ceiling_bytes
+        )
 
     for rec in parsed_records:
         file_key = rec.canonical_path or rec.old_path or ""
         cluster_dir, stem, is_test = group_map.get(file_key, ("", file_key, 0))
 
         if not rec.hunks:
-            rec_bytes = len(rec.text.encode("utf-8"))
-            if (
-                rec_bytes <= DEFAULT_REVIEW_LIMITS.max_diff_bytes
-                and rec_bytes <= batch_max_bytes
-                and measure_prompt_fn(rec.text) <= prompt_ceiling_bytes
-            ):
+            if fits(rec.text):
                 synthetic_id = f"{file_key}#h0:0,0+0,0:{hashlib.sha256(rec.text.encode('utf-8')).hexdigest()[:16]}"
                 units.append(
                     V6DiffUnit(
@@ -1497,19 +1505,18 @@ def _split_and_group_diff_units(
                     )
                 )
                 sub_hunks_by_parent[synthetic_id] = (synthetic_id,)
-            elif rec.canonical_path is not None:
-                oversized_paths.add(rec.canonical_path)
+            else:
+                unsupported_by_path[file_key] = _FileCoverageGap([], [])
             continue
 
+        parent_ids: list[str] = []
+        gaps: list[dict[str, Any]] = []
         for hunk in rec.hunks:
             parent_hunk_id = _compute_hunk_id(file_key, hunk)
+            parent_ids.append(parent_hunk_id)
             hunk_body = hunk.text if hunk.text.endswith("\n") else f"{hunk.text}\n"
             single_hunk_diff = f"{rec.header}{hunk_body}"
-            single_bytes = len(single_hunk_diff.encode("utf-8"))
-            if (
-                single_bytes <= batch_max_bytes
-                and measure_prompt_fn(single_hunk_diff) <= prompt_ceiling_bytes
-            ):
+            if fits(single_hunk_diff):
                 units.append(
                     V6DiffUnit(
                         file_path=file_key,
@@ -1527,27 +1534,33 @@ def _split_and_group_diff_units(
                 sub_hunks_by_parent[parent_hunk_id] = (parent_hunk_id,)
                 continue
 
+            unadmitted: dict[str, str] = {}
             parts = subdivide_hunk(
                 rec,
                 hunk,
                 snapshot,
-                admit=lambda part: (
-                    len(part.patch.encode("utf-8")) <= batch_max_bytes
-                    and measure_prompt_fn(part.patch) <= prompt_ceiling_bytes
-                ),
+                admit=lambda part: fits(part.patch),
+                unadmitted_reasons=unadmitted,
             )
             part_ids: list[str] = []
-            part_failed = False
             for part_idx, part in enumerate(parts):
-                part_bytes = len(part.patch.encode("utf-8"))
-                if (
-                    part_bytes > DEFAULT_REVIEW_LIMITS.max_diff_bytes
-                    or part_bytes > batch_max_bytes
-                    or measure_prompt_fn(part.patch) > prompt_ceiling_bytes
-                ):
-                    part_failed = True
-                    break
                 sub_id = f"{parent_hunk_id}#s{part_idx}"
+                if unadmitted and (reason := unadmitted.get(part.evidence_id)):
+                    # subdivide_hunk verifies the exact partition and its old/new cursors.
+                    assert part.analysis is not None
+                    piece = part.analysis.hunk_records[0]
+                    gaps.append(
+                        {
+                            "hunk_id": sub_id,
+                            "parent_hunk_id": parent_hunk_id,
+                            "old_start": piece.old_start,
+                            "old_count": piece.old_count,
+                            "new_start": piece.new_start,
+                            "new_count": piece.new_count,
+                            "reason": reason,
+                        }
+                    )
+                    continue
                 part_ids.append(sub_id)
                 units.append(
                     V6DiffUnit(
@@ -1570,32 +1583,14 @@ def _split_and_group_diff_units(
                         ),
                     )
                 )
-            if part_failed:
-                # Remove ALL units for this oversized file so inventory, units, and batches stay consistent.
-                if rec.canonical_path is not None:
-                    oversized_paths.add(rec.canonical_path)
-                    units = [u for u in units if u.file_path != rec.canonical_path]
-                else:
-                    units = [u for u in units if u.parent_hunk_id != parent_hunk_id]
-            else:
+            # Only a complete partition can stand in for its parent during verification.
+            if not unadmitted:
                 sub_hunks_by_parent[parent_hunk_id] = tuple(part_ids)
-
-    if oversized_paths:
-        units = [u for u in units if u.file_path not in oversized_paths]
-        pruned_parents = {
-            hid
-            for rec in parsed_records
-            if rec.canonical_path in oversized_paths
-            for hunk in rec.hunks
-            for hid in (
-                _compute_hunk_id(rec.canonical_path or rec.old_path or "", hunk),
-            )
-        }
-        for hid in pruned_parents:
-            sub_hunks_by_parent.pop(hid, None)
+        if gaps:
+            unsupported_by_path[file_key] = _FileCoverageGap(parent_ids, gaps)
 
     units.sort(key=lambda u: u.group_key)
-    return units, sub_hunks_by_parent, oversized_paths
+    return units, sub_hunks_by_parent, unsupported_by_path
 
 
 def _render_batch_diff_text(batch_units: Sequence[V6DiffUnit]) -> str:
@@ -1962,6 +1957,111 @@ def _load_trusted_configuration(policy_root: Path | None) -> ProductConfiguratio
     return default_configuration(root=policy_root)
 
 
+V6_FINDING_CLASSIFICATION = "validated-inputs-v1"
+V6_REVIEW_ENVELOPE_VERSION = "reviewsensei:v6:review_envelope:v1"
+_REVIEW_ENVELOPE_HINT_KEYS = frozenset(
+    {"_v6_review_envelope", "review_body", "comments", "event"}
+)
+
+
+def serialize_v6_finding(comment: ReviewComment) -> dict[str, object]:
+    """Retain the original proposal and admission, including explicit nulls."""
+    return {
+        **comment.to_dict(),
+        "line": comment.line,
+        "side": comment.side,
+        "blocking": comment.blocking,
+        "effective_blocking": comment.effective_blocking,
+        "needs_human": comment.needs_human,
+    }
+
+
+def restore_v6_finding(finding: Mapping[str, Any]) -> ReviewComment:
+    if not {"blocking", "effective_blocking", "needs_human"}.issubset(finding):
+        raise ReviewInputError("Missing recorded finding classification")
+    return ReviewComment(**finding)
+
+
+def v6_review_envelope_from_payloads(
+    payloads: Sequence[Mapping[str, Any]],
+) -> Mapping[str, Any] | None:
+    """Distinguish standalone payloads from a single supported review envelope."""
+    if not all(isinstance(item, Mapping) for item in payloads):
+        raise ReviewInputError(
+            "malformed v6 review payload", diagnostic="v6_invalid_review_envelope"
+        )
+    if not any(_REVIEW_ENVELOPE_HINT_KEYS.intersection(item) for item in payloads):
+        return None
+    if len(payloads) != 1:
+        raise ReviewInputError(
+            "review envelope findings_payload must contain exactly one envelope mapping",
+            diagnostic="v6_invalid_review_envelope",
+        )
+    envelope = payloads[0]
+    if envelope.get("_v6_review_envelope") != V6_REVIEW_ENVELOPE_VERSION:
+        raise ReviewInputError(
+            "malformed v6 review envelope", diagnostic="v6_invalid_review_envelope"
+        )
+    return envelope
+
+
+def require_saved_review_classification(payloads: Sequence[Mapping[str, Any]]) -> None:
+    """Require the assembly-time classification proof before reusing a batch verdict."""
+    envelope = v6_review_envelope_from_payloads(payloads)
+    if envelope is None:
+        return
+    # Accepted coverage can qualify a partial review for the same verdict.
+    if envelope.get("review_status") in ("complete", "partial"):
+        require_classified_review_findings(envelope)
+
+
+def require_classified_review_findings(envelope: Mapping[str, Any]) -> None:
+    """Verify the source classification before using findings from a saved review."""
+    findings = envelope.get("findings")
+    if (
+        envelope.get("finding_classification") == V6_FINDING_CLASSIFICATION
+        and isinstance(findings, list)
+        and all(isinstance(row, Mapping) for row in findings)
+    ):
+        try:
+            comments = tuple(restore_v6_finding(row) for row in findings)
+            if "review_verdict" in envelope:
+                verdict = ReviewVerdict.from_dict(envelope["review_verdict"])
+                if verdict.restore_comments(comments) != comments:
+                    raise ReviewInputError("Conflicting saved finding admission")
+            return
+        except (ReviewInputError, TypeError):
+            pass
+    raise ReviewInputError(
+        "The saved review does not establish its original finding classification.",
+        diagnostic="v6_batch_findings_unverified",
+    )
+
+
+def v6_inline_comment_body(
+    comment: ReviewComment,
+    result: ReviewResult,
+    publication_scope: tuple[int, int, str, str] | None,
+) -> str:
+    """Render the exact native body used for publication and receipt verification."""
+    if publication_scope is None:
+        return comment.body
+    repo_id, pr, head, base = publication_scope
+    marker = finding_marker(
+        repository_id=repo_id,
+        pull_request=pr,
+        head_sha=head,
+        base_sha=base,
+        result=result,
+        blocking=comment.blocks_approval,
+        needs_human=comment.needs_human,
+        fingerprint=finding_lifecycle_for_comment(comment).fingerprint,
+    )
+    # Finding prose is display text. Only the publisher supplies scope.
+    body = comment.body.replace("<!-- reviewsensei:", "&lt;!-- reviewsensei:")
+    return f"{body}\n\n{finding_instance_marker(comment)}\n\n{marker}"
+
+
 def _review_result_to_unresolved_payload(
     result: ReviewResult,
     *,
@@ -1985,45 +2085,24 @@ def _review_result_to_unresolved_payload(
     inline_comments: list[dict[str, Any]] = []
     for comment in result.comments:
         if comment.line is not None and comment.side in {"LEFT", "RIGHT"}:
-            body = comment.body
-            if publication_scope is not None:
-                repo_id, pr, head, base = publication_scope
-                lifecycle = finding_lifecycle_for_comment(comment)
-                marker = finding_marker(
-                    repository_id=repo_id,
-                    pull_request=pr,
-                    head_sha=head,
-                    base_sha=base,
-                    result=result,
-                    blocking=comment.blocks_approval,
-                    needs_human=comment.needs_human,
-                    fingerprint=lifecycle.fingerprint,
-                )
-                # Finding prose is display text. Only the publisher supplies scope.
-                body = body.replace("<!-- reviewsensei:", "&lt;!-- reviewsensei:")
-                body = f"{body}\n\n{finding_instance_marker(comment)}\n\n{marker}"
             inline_comments.append(
                 {
                     "path": comment.path,
                     "line": comment.line,
                     "side": comment.side,
-                    "body": body,
+                    "body": v6_inline_comment_body(comment, result, publication_scope),
                 }
             )
-    findings: list[dict[str, Any]] = []
-    for comment in result.comments:
-        finding = dict(comment.to_dict())
-        if comment.effective_blocking is not None:
-            finding["effective_blocking"] = comment.effective_blocking
-        if comment.needs_human:
-            finding["needs_human"] = True
-        findings.append(finding)
     envelope: dict[str, Any] = {
-        "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
+        "_v6_review_envelope": V6_REVIEW_ENVELOPE_VERSION,
         "review_body": review_body,
         "event": "COMMENT",
         "comments": inline_comments,
-        "findings": findings,
+        # Only fresh or classification-verified batch inputs reach assembly.
+        # The App-authored result digest binds this assertion even for empty
+        # selections, where the final findings cannot describe their inputs.
+        "finding_classification": V6_FINDING_CLASSIFICATION,
+        "findings": [serialize_v6_finding(c) for c in result.comments],
         "file_inventory": [dict(entry) for entry in file_inventory],
         "provider": result.provider,
         "model": result.model,
@@ -2064,6 +2143,8 @@ def _review_result_to_unresolved_payload(
             val = binding_metadata.get(key)
             if isinstance(val, str) and val:
                 digests.append(f"v6:{key}:{val}")
+                if key == "inventory_sha256":
+                    envelope[key] = val
     return (envelope,), tuple(digests)
 
 
@@ -2533,22 +2614,50 @@ def prepare_v6_fresh_analysis_context(
         base_sha=merge_base_sha,
         head_sha=head_sha,
     )
-    review_units, sub_hunks_by_parent, oversized_paths = _split_and_group_diff_units(
-        text_diffs,
-        snapshot=snapshot,
-        batch_max_bytes=batch_max_bytes,
-        batch_max_hunks=batch_max_hunks,
-        prompt_ceiling_bytes=prompt_ceiling_bytes,
-        measure_prompt_fn=_measure_fn,
+    review_units, sub_hunks_by_parent, unsupported_by_path = (
+        _split_and_group_diff_units(
+            text_diffs,
+            snapshot=snapshot,
+            batch_max_bytes=batch_max_bytes,
+            batch_max_hunks=batch_max_hunks,
+            prompt_ceiling_bytes=prompt_ceiling_bytes,
+            measure_prompt_fn=_measure_fn,
+        )
     )
 
-    if oversized_paths:
-        for entry in file_inventory:
-            if entry.get("path") in oversized_paths:
-                entry["status"] = "unsupported"
-                entry["disposition"] = "unsupported"
-                entry["reason"] = "single_line_exceeds_review_limit"
-                entry["hunk_ids"] = []
+    # Keep the authoritative parent hunk inventory. The plan holds only admitted
+    # primary IDs in batches and only unadmitted ranges in non_text_changes.
+    reviewable_paths = {unit.file_path for unit in review_units}
+    non_text_changes: list[dict[str, Any]] = []
+    for entry in file_inventory:
+        path = entry["path"]
+        if path not in unsupported_by_path:
+            if entry["disposition"] != "text":
+                non_text_changes.append(dict(entry))
+            continue
+        gap = unsupported_by_path[path]
+        gaps = gap.unsupported_hunks
+        gap_entry = {
+            **entry,
+            "status": "unsupported",
+            "disposition": "unsupported",
+            "reason": "hunk_exceeds_review_limit"
+            if gaps
+            else "file_exceeds_review_limit",
+            "hunk_ids": [gap["hunk_id"] for gap in gaps],
+            "unsupported_hunks": gaps,
+        }
+        non_text_changes.append(gap_entry)
+        entry["disposition"] = (
+            "partial_text" if path in reviewable_paths else "unsupported"
+        )
+        # Compare numbers hunks across files. Bind these gaps to the per-file
+        # parent IDs used in their batches, including parents with no fitting part.
+        entry["hunk_ids"] = gap.parent_hunk_ids
+        entry["unsupported_hunks"] = gaps
+        if entry["disposition"] == "unsupported":
+            entry["status"] = "unsupported"
+            entry["reason"] = gap_entry["reason"]
 
     planned_batches = _pack_units_into_planned_batches(
         review_units,
@@ -2561,15 +2670,12 @@ def prepare_v6_fresh_analysis_context(
 
     inventory_tuple = tuple(dict(entry) for entry in file_inventory)
     inventory_sha256 = canonical_sha256(inventory_tuple)
-    non_text_changes = tuple(
-        dict(entry) for entry in inventory_tuple if entry.get("disposition") != "text"
-    )
     all_expected_hunk_ids = tuple(u.hunk_id for u in review_units)
     combined_diff_sha256 = hashlib.sha256(
         combined_diff_text.encode("utf-8")
     ).hexdigest()
     has_unsupported = any(
-        entry.get("disposition") in {"unsupported", "binary"}
+        entry.get("disposition") in {"partial_text", "unsupported", "binary"}
         for entry in inventory_tuple
     )
 
@@ -2584,7 +2690,7 @@ def prepare_v6_fresh_analysis_context(
         head_sha=head_sha,
         inventory_sha256=inventory_sha256,
         inventory=inventory_tuple,
-        non_text_changes=non_text_changes,
+        non_text_changes=tuple(non_text_changes),
         policy_digest=policy_digest,
         configuration_digest=configuration_digest,
         max_provider_calls=max_provider_calls,

@@ -1029,7 +1029,7 @@ def render_review_markdown(
         parts.append(f"### {title}")
         for comment in group:
             if finding_ids is not None and (identifier := finding_ids.get(comment)):
-                parts.extend(["", f"### {escape_markdown_label(identifier)}"])
+                parts.extend(["", f"#### {escape_markdown_label(identifier)}"])
             parts.extend(["", render_markdown_finding(comment)])
     return "\n".join(parts) + "\n"
 

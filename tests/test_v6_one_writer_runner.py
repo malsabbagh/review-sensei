@@ -35,6 +35,7 @@ from review_sensei_github.v6_credential_matrix import (
     RepositoryVisibility,
 )
 from review_sensei_github.v6_fresh_analysis import (
+    V6_FINDING_CLASSIFICATION,
     _format_compare_file_diff,
     run_v6_fresh_pr_analysis,
 )
@@ -2114,6 +2115,81 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         self.assertEqual(pr.comments, [])
         self.assertEqual([r["id"] for r in pr.reviews], [5001])
 
+    def test_cli_acquire_refusal_reports_only_a_confirmed_coordinator_state(
+        self,
+    ) -> None:
+        from email.message import Message
+        from unittest.mock import patch
+
+        from review_sensei_github import v6_pilot_runner
+
+        pr = _SimulatedPRSurface()
+        store = _SimulatedCoordinatorStore(clock=lambda: 1_764_200_000.0, pr=pr)
+        store.state = "RESERVED"
+        store.generation = store.lease_epoch = 1
+        client = V6CoordinatorClient(
+            base_url="https://coordinator.invalid",
+            oidc_token_provider=lambda: "oidc-test",
+            opener=store.opener,
+        )
+        args = [
+            "v6-run",
+            "--repository",
+            f"{OWNER}/{REPO}",
+            "--repository-id",
+            str(REPO_ID),
+            "--pull-request",
+            str(PR_NUMBER),
+            "--head-sha",
+            HEAD_A,
+        ]
+        for fields, expected in (
+            ({"slot_state": "FUTURE_STATE"}, None),
+            ({"slot_state": {"state": "FUTURE_STATE"}}, None),
+            ({"slot_state": 7}, None),
+            ({"slot_state": {"state": 7}}, None),
+            ({}, None),
+            ({"slot_state": "RECONCILING"}, "RECONCILING"),
+        ):
+            with self.subTest(fields=fields):
+                store.calls.clear()
+                reply = {"diagnostic": "v6_lease_reserved", **fields}
+                refusal = HTTPError(
+                    "https://coordinator.invalid/github/v6/lease/acquire",
+                    409,
+                    "Conflict",
+                    Message(),
+                    io.BytesIO(json.dumps(reply).encode()),
+                )
+                with (
+                    patch.dict(
+                        os.environ, {"GITHUB_TOKEN": "workflow-read"}, clear=True
+                    ),
+                    patch.object(
+                        v6_pilot_runner, "V6CoordinatorClient", return_value=client
+                    ),
+                    patch.object(
+                        v6_pilot_runner,
+                        "UrllibGitHubTransport",
+                        return_value=_ScriptedTransport(pr.handle_wf),
+                    ) as transport,
+                    patch.object(store, "_err", side_effect=refusal),
+                    redirect_stdout(io.StringIO()) as output,
+                ):
+                    self.assertEqual(github_main(args), 1)
+                report = json.loads(output.getvalue())
+                self.assertEqual(report["status"], "hold")
+                self.assertEqual(report["diagnostic"], "v6_lease_reserved")
+                self.assertEqual(report["coordinator_state"], expected)
+                transport.assert_called_once_with(
+                    token="workflow-read", api_url="https://api.github.com"
+                )
+                self.assertEqual(
+                    [route for route, _ in store.calls],
+                    ["/github/v6/lease/status", "/github/v6/lease/acquire"],
+                )
+                self.assertEqual((pr.comments, pr.reviews), ([], []))
+
     def _assert_cold_review_recovery(
         self, *, kind: str, state: str, attributed: bool
     ) -> None:
@@ -3839,6 +3915,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
                 "review_body": "Real formatted summary",
                 "event": "COMMENT",
+                "finding_classification": "external-note",
                 "comments": [
                     {"path": "src/a.py", "line": 3, "side": "RIGHT", "body": "Fix"}
                 ],
@@ -3886,6 +3963,9 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         self.assertEqual(outcome.status, "completed")
         self.assertIn("Real formatted summary", pr.reviews[-1]["body"])
+        self.assertEqual([review["state"] for review in pr.reviews], ["COMMENTED"])
+        self.assertIn("v6_batch_findings_unverified", outcome.post_delivery_diagnostics)
+        self.assertIsNone(outcome.approval_review_id)
 
         # 2. Anchored envelope with non-Mapping comments fails closed.
         bad_envelope = (
@@ -5260,6 +5340,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 "event": "COMMENT",
                 "comments": [],
                 "findings": [],
+                "finding_classification": V6_FINDING_CLASSIFICATION,
                 "provider": "openai-compatible",
                 "model": "gpt-4o-mini",
                 "review_status": "complete",

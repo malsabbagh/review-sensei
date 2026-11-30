@@ -89,7 +89,9 @@ class FindingIdentifierTests(unittest.TestCase):
     def test_full_digest_fallback_is_opt_in_and_local_to_the_collision(self):
         left = "a" * 16 + "0" * 48
         right = "a" * 16 + "1" * 48
-        digests = (left, right, FINGERPRINT)
+        other_left = "b" * 16 + "0" * 48
+        other_right = "b" * 16 + "1" * 48
+        digests = (left, right, other_left, other_right, FINGERPRINT)
         with self.assertRaises(ReviewInputError):
             assign_finding_identifiers(digests)
         self.assertEqual(
@@ -97,6 +99,8 @@ class FindingIdentifierTests(unittest.TestCase):
             {
                 left: f"RS-{left.upper()}",
                 right: f"RS-{right.upper()}",
+                other_left: f"RS-{other_left.upper()}",
+                other_right: f"RS-{other_right.upper()}",
                 FINGERPRINT: "RS-012345",
             },
         )
@@ -567,7 +571,7 @@ class ReviewMarkdownRenderingTests(unittest.TestCase):
         self.assertEqual(
             render_review_markdown(result, finding_ids={second: "RS-222222"}),
             "Report\n\n### Required fixes\n\n**report.txt:2**\n\n[required fix]\n\nShow the units."
-            "\n\n### RS-222222\n\n**report.txt:2**\n\n[required fix]\n\nShow the totals.\n",
+            "\n\n#### RS-222222\n\n**report.txt:2**\n\n[required fix]\n\nShow the totals.\n",
         )
 
 

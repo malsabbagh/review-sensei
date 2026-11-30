@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from functools import cache
+from functools import cached_property
 from typing import Any
 
 from review_sensei.bounded_evidence import (
@@ -15,6 +15,7 @@ from review_sensei.bounded_evidence import (
     read_partitioned_evidence,
 )
 from review_sensei.configuration import ProductConfiguration, default_configuration
+from review_sensei.context import finding_lifecycle_for_comment
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
 from review_sensei.human_assessment import finding_instance_fingerprint
 from review_sensei.human_file_review import (
@@ -51,6 +52,8 @@ from .errors import (
 from .publication import (
     _FINDING_MARKER_V2_RE,
     FINDING_INSTANCE_MARKER_PREFIX,
+    FINDING_MARKER_PREFIX,
+    FINDING_MARKER_PREFIX_V2,
     finding_fingerprint_from_body,
     finding_instance_from_body,
     finding_publication_scope,
@@ -62,6 +65,13 @@ from .v6_credential_matrix import (
     RepositoryVisibility,
 )
 from .v6_finding_targets import FindingTarget, FindingTargets, recorded_finding_aliases
+from .v6_fresh_analysis import (
+    V6_REVIEW_ENVELOPE_VERSION,
+    require_classified_review_findings,
+    require_saved_review_classification,
+    v6_inline_comment_body,
+    v6_review_envelope_from_payloads,
+)
 from .v6_maintainer_commands import (
     V6MaintainerState,
     latest_v6_batch_plan,
@@ -99,7 +109,6 @@ from .v6_recovery_ledger import (
 )
 from .v6_transport import DualCredentialGitHubClient
 
-_REVIEW_ENVELOPE_VERSION = "reviewsensei:v6:review_envelope:v1"
 _MENTION_REPLY_SCHEMA = "reviewsensei:v6:mention-reply:v1"
 _DEFAULT_APP_SLUG = "reviewsensei[bot]"
 _MAX_SCAN_PAGES = 10
@@ -259,7 +268,7 @@ def _reconstruct_review_envelope_details(
 
     if len(published_payloads) == 1 and isinstance(published_payloads[0], Mapping):
         envelope = published_payloads[0]
-        if envelope.get("_v6_review_envelope") == _REVIEW_ENVELOPE_VERSION:
+        if envelope.get("_v6_review_envelope") == V6_REVIEW_ENVELOPE_VERSION:
             raw_inv_sha = envelope.get("inventory_sha256")
             envelope_inv_sha = (
                 raw_inv_sha.strip()
@@ -505,13 +514,6 @@ def _thread_instance(
     return instance if instance in members else None
 
 
-def _original_commit_agrees(root: Mapping[str, Any], marked_head: str) -> bool:
-    original = root.get("originalCommit")
-    return original is None or (
-        isinstance(original, Mapping) and original.get("oid") == marked_head
-    )
-
-
 def _effective_coverage_flags(
     result: ReviewResult,
     *,
@@ -635,12 +637,20 @@ def _scan_review_threads(
     return None
 
 
+def _normalized_fingerprints(values: Collection[object]) -> frozenset[str]:
+    return frozenset(
+        value.strip().lower()
+        for value in values
+        if isinstance(value, str) and value.strip()
+    )
+
+
 def _resolve_threads(
     *,
     dual_client: DualCredentialGitHubClient,
     owner: str,
     repo: str,
-    repository_id: int,
+    evidence: _ReviewEvidence,
     pull_request: int,
     event: GitHubEventKind,
     visibility: RepositoryVisibility,
@@ -654,59 +664,60 @@ def _resolve_threads(
     cleared_human_fps: frozenset[str] = frozenset(),
     extra_resolved_fingerprints: Collection[str] = (),
     targets: FindingTargets,
-    head_sha: str,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Resolve App-authored threads requested by inline reply or resolved fingerprints."""
 
     target_root_id: int | None = None
-    target_fingerprints: set[str] = set()
-    reply_instances: set[str] = set()
-    disposed_instances = targets.cleared_instances(disposed_fps)
-    authorized_human_clearances = disposed_instances | targets.cleared_instances(
-        cleared_human_fps
-    )
-    command_instances = (
-        targets.cleared_instances(extra_resolved_fingerprints) & disposed_instances
-    )
-
-    if effect_kind == "inline_reply" or effect_endpoint_id == "inline_reply":
-        for item in published_payloads:
-            if (
-                isinstance(item, Mapping)
-                and item.get("schema") == _MENTION_REPLY_SCHEMA
-                and item.get("kind") == "inline_reply"
-                and item.get("resolve") is True
-                and type(item.get("root_id")) is int
-                and item["root_id"] > 0
-            ):
-                target_root_id = item["root_id"]
-                break
-
-    for item in published_payloads:
-        if not isinstance(item, Mapping):
-            continue
-        is_mention = item.get("schema") == _MENTION_REPLY_SCHEMA
-        if _is_reply_effect(effect_kind, effect_endpoint_id) and not is_mention:
-            continue
-        raw_fps = item.get("resolved_finding_fingerprints")
-        if isinstance(raw_fps, Sequence) and not isinstance(
-            raw_fps, (str, bytes, bytearray)
-        ):
-            digests = {
-                fp.strip().lower()
-                for fp in raw_fps
-                if isinstance(fp, str) and fp.strip()
-            }
-            if is_mention:
-                reply_instances.update(targets.cleared_instances(digests))
-            else:
-                target_fingerprints.update(digests)
-
-    targeted_instances = command_instances | reply_instances
-    if target_root_id is None and not (target_fingerprints or targeted_instances):
-        return (), ()
-
+    # Command targets carry a whole-finding clearance only when backed by
+    # the authorized disposition for this head.
+    command_fps = _normalized_fingerprints(extra_resolved_fingerprints) & disposed_fps
+    reply_human_fps: set[str] = set()
+    review_resolved_fps: set[str] = set()
     diagnostics: list[str] = []
+
+    if len(published_payloads) == 1 and isinstance(published_payloads[0], Mapping):
+        item = published_payloads[0]
+        raw_fps = item.get("resolved_finding_fingerprints")
+        fps = (
+            _normalized_fingerprints(raw_fps)
+            if isinstance(raw_fps, (list, tuple))
+            else set()
+        )
+        if _is_reply_effect(effect_kind, effect_endpoint_id):
+            if item.get("schema") == _MENTION_REPLY_SCHEMA:
+                reply_human_fps.update(fps & cleared_human_fps)
+                if (
+                    "inline_reply" in (effect_kind, effect_endpoint_id)
+                    and item.get("kind") == "inline_reply"
+                    and "reassessment" not in item
+                    and item.get("resolve") is True
+                    and type(item.get("root_id")) is int
+                    and item["root_id"] > 0
+                ):
+                    target_root_id = item["root_id"]
+        elif (
+            fps
+            and item.get("_v6_review_envelope") == V6_REVIEW_ENVELOPE_VERSION
+            and item.get("review_status") == "complete"
+        ):
+            try:
+                require_classified_review_findings(item)
+            except ReviewInputError:
+                diagnostics.append("thread_resolution_classification_unverified")
+            else:
+                review_resolved_fps.update(fps)
+
+    command_instances = targets.cleared_instances(command_fps)
+    reply_instances = targets.cleared_instances(reply_human_fps)
+    targeted_instances = command_instances | reply_instances
+    fingerprint_targets = command_fps | reply_human_fps | review_resolved_fps
+    if (
+        target_root_id is None
+        and not fingerprint_targets
+        and not targeted_instances
+    ):
+        return (), tuple(diagnostics)
+
     resolved_ids: list[str] = []
     try:
         nodes = _scan_review_threads(
@@ -720,9 +731,9 @@ def _resolve_threads(
             now_epoch=now_epoch,
         )
     except (GitHubHTTPError, ReviewSenseiError):
-        return (), ("thread_resolution_lookup_failed",)
+        return (), (*diagnostics, "thread_resolution_lookup_failed")
     if nodes is None:
-        return (), ("thread_resolution_lookup_failed",)
+        return (), (*diagnostics, "thread_resolution_lookup_failed")
 
     candidate_ids: list[str] = []
     for node in nodes:
@@ -747,55 +758,99 @@ def _resolve_threads(
         if not is_app:
             continue
         root_body = root.get("body")
-        scope = finding_publication_scope(root_body)
-        requires_human_clearance = False
-        if scope is not None:
-            if scope[:2] != (
-                repository_id,
-                pull_request,
-            ) or not _original_commit_agrees(root, scope[2]):
-                continue
-            requires_human_clearance = scope[5] is True
-        candidate_fps = {
-            fp.lower()
-            for fp in (
-                finding_fingerprint_from_body(root_body),
-                finding_instance_from_body(root_body),
-            )
-            if isinstance(fp, str) and fp
+        marker_fps = _marker_fingerprints(root_body)
+        possible_instances = {
+            inst for fp in marker_fps for inst in targets.by_digest.get(fp, ())
         }
-        instance = _thread_instance(node, root_body, targets)
-        current_head = scope is not None and scope[2] == head_sha
-        instance_targeted = current_head and instance in targeted_instances
-        if requires_human_clearance:
-            if not current_head:
-                continue
-            if instance in authorized_human_clearances and (
-                instance_targeted or candidate_fps & target_fingerprints
-            ):
-                candidate_ids.append(thread_id)
-            elif (
-                instance is None
+        root_targeted = (
+            target_root_id is not None and root.get("databaseId") == target_root_id
+        )
+        if not (
+            root_targeted
+            or (marker_fps & fingerprint_targets)
+            or (possible_instances & targeted_instances)
+            or (not marker_fps and (fingerprint_targets or targeted_instances))
+        ):
+            continue
+        try:
+            finding = evidence.classify_thread(node, root, targets=targets)
+        except (GitHubHTTPError, ReviewSenseiError, OSError):
+            return (), (*diagnostics, "thread_resolution_lookup_failed")
+
+        effective_targets = (
+            targets
+            if finding.instance is None
+            or finding.instance in targets.instances
+            or finding.review_id is None
+            else evidence.review_targets(finding.review_id)
+        )
+        disposed_instances = effective_targets.cleared_instances(disposed_fps)
+        cleared_human_instances = effective_targets.cleared_instances(cleared_human_fps)
+        authorized_human_clearances = disposed_instances | cleared_human_instances
+        thread_cmd_instances = effective_targets.cleared_instances(command_fps)
+        thread_reply_instances = effective_targets.cleared_instances(reply_human_fps)
+        thread_targeted = thread_cmd_instances | thread_reply_instances
+
+        instance_targeted = (
+            finding.current_head
+            and finding.instance is not None
+            and finding.instance in thread_targeted
+        )
+        review_resolved = bool(finding.fingerprints & review_resolved_fps)
+
+        if finding.instance_unverified:
+            if (
+                finding.current_head
+                and finding.needs_human
                 and "thread_resolution_instance_unverified" not in diagnostics
             ):
                 requested = (
                     authorized_human_clearances
-                    if candidate_fps & target_fingerprints
-                    else authorized_human_clearances & targeted_instances
+                    if review_resolved
+                    else authorized_human_clearances & thread_targeted
                 )
                 if any(
-                    requested.intersection(targets.by_digest.get(fp, ()))
-                    for fp in candidate_fps
+                    requested.intersection(effective_targets.by_digest.get(fp, ()))
+                    for fp in finding.fingerprints
                 ):
                     diagnostics.append("thread_resolution_instance_unverified")
             continue
-        if instance_targeted:
-            candidate_ids.append(thread_id)
+
+        if not (root_targeted or instance_targeted or review_resolved):
             continue
-        if target_root_id is not None and root.get("databaseId") == target_root_id:
-            candidate_ids.append(thread_id)
+
+        if finding.needs_human:
+            if not (
+                finding.current_head
+                and finding.instance is not None
+                and finding.instance in authorized_human_clearances
+                and (instance_targeted or review_resolved)
+            ):
+                continue
+        elif not finding.classified and not instance_targeted:
+            if "thread_resolution_classification_unverified" not in diagnostics:
+                diagnostics.append("thread_resolution_classification_unverified")
             continue
-        if target_fingerprints and (candidate_fps & target_fingerprints):
+
+        # A human-only reassessment cannot close an independent merge blocker.
+        if (
+            root_targeted
+            or (
+                instance_targeted
+                and (
+                    not finding.blocking
+                    or finding.instance in disposed_instances
+                )
+            )
+            or (review_resolved and finding.classified and not finding.needs_human)
+            or (
+                review_resolved
+                and finding.classified
+                and finding.needs_human
+                and not finding.blocking
+                and finding.instance in cleared_human_instances
+            )
+        ):
             candidate_ids.append(thread_id)
 
     for thread_id in candidate_ids:
@@ -1178,14 +1233,26 @@ def _completed_review_id(
     return receipt.github_effect_id
 
 
-def _receipted_inline_findings(
+@dataclass(frozen=True)
+class _ReceiptedReviewProof:
+    inline_findings: dict[_InlineAnchor, ReviewComment | None]
+    targets: FindingTargets
+    classified: bool
+    native_anchors: frozenset[_InlineAnchor] = frozenset()
+
+
+def _receipted_review_proof(
     *,
     repository: str,
+    repository_id: int,
     pull_request: int,
     review: Mapping[str, Any],
     records: Sequence[V6LedgerRecord],
-) -> dict[_InlineAnchor, ReviewComment | None]:
-    """Recover bare legacy inline classifications only from their original completed write."""
+) -> _ReceiptedReviewProof:
+    """Bind each native inline to a unique finding in its original receipted write."""
+    empty = _ReceiptedReviewProof(
+        inline_findings={}, targets=FindingTargets(()), classified=False
+    )
     review_id, head, body = (
         review.get("id"),
         review.get("commit_id"),
@@ -1196,14 +1263,14 @@ def _receipted_inline_findings(
         or review.get("state") != "COMMENTED"
         or not isinstance(body, str)
     ):
-        return {}
+        return empty
     receipts = [
         r
         for r in records
         if isinstance(r, CompletionReceiptRecord) and r.github_effect_id == review_id
     ]
     if len(receipts) != 1:
-        return {}
+        return empty
     receipt = receipts[0]
     matching = [
         r
@@ -1214,7 +1281,7 @@ def _receipted_inline_findings(
     if not body.rstrip().endswith(
         _effect_tag(receipt.operation_id, receipt.payload_sha256)
     ):
-        return {}
+        return empty
     results = [r for r in matching if isinstance(r, UnresolvedResultRecord)]
     for manifest in (r for r in matching if isinstance(r, ResultManifestRecord)):
         restored = _reconstruct_partitioned_review_result(
@@ -1226,7 +1293,7 @@ def _receipted_inline_findings(
         if restored is not None:
             results.append(restored)
     if len(results) != 1:
-        return {}
+        return empty
     record = results[0]
     if (
         record.pr_head_sha != head
@@ -1237,19 +1304,44 @@ def _receipted_inline_findings(
         or canonical_sha256(_to_json_compatible(record.findings_payload))
         != record.payload_sha256
     ):
-        return {}
+        return empty
     result, valid = _reconstruct_review_result(record.findings_payload)
     if not valid:
-        return {}
+        return empty
     native_rows = record.findings_payload[0].get("comments")
     if not isinstance(native_rows, (list, tuple)):
-        return {}
-    from_findings: dict[_InlineAnchor, ReviewComment | None] = {}
-    for comment in result.comments:
-        if comment.line is not None and comment.side in {"LEFT", "RIGHT"}:
-            anchor = (comment.path, comment.line, comment.side, comment.body)
-            from_findings[anchor] = comment if anchor not in from_findings else None
-    published: dict[_InlineAnchor, ReviewComment | None] = {}
+        return empty
+    # One publication uses one scope for all its inline bodies. Re-render from
+    # the original findings so marker bits, escaped prose and both identities
+    # must agree with the exact receipted native row at the original anchor.
+    scopes = {
+        scope[:4]
+        for row in native_rows
+        if isinstance(row, Mapping)
+        and (scope := finding_publication_scope(row.get("body"))) is not None
+    }
+    if len(scopes) > 1:
+        return empty
+    publication_scope = next(iter(scopes), None)
+    if publication_scope is not None:
+        bases = {
+            digest.split(":", 2)[2]
+            for digest in record.required_evidence_digests
+            if digest.startswith(("v6:base_sha:", "v6:base:"))
+        }
+        if publication_scope[:3] != (repository_id, pull_request, head) or (
+            bases and bases != {publication_scope[3]}
+        ):
+            return empty
+    # This earlier review can supply a thread's disposition even when a newer
+    # review supplies the verdict. Its receipt only establishes publication.
+    classified = True
+    try:
+        require_classified_review_findings(record.findings_payload[0])
+    except ReviewInputError:
+        classified = False
+    native_anchors: set[_InlineAnchor] = set()
+    published_anchors: list[_InlineAnchor] = []
     for row in native_rows:
         if not isinstance(row, Mapping):
             continue
@@ -1261,10 +1353,320 @@ def _receipted_inline_findings(
             and isinstance(text, str)
         ):
             anchor = (path, line, side, text)
-            published[anchor] = (
-                from_findings.get(anchor) if anchor not in published else None
+            native_anchors.add(anchor)
+            published_anchors.append(anchor)
+    if not classified:
+        return _ReceiptedReviewProof(
+            inline_findings={},
+            targets=FindingTargets(()),
+            classified=False,
+            native_anchors=frozenset(native_anchors),
+        )
+    from_findings: dict[_InlineAnchor, ReviewComment | None] = {}
+    for comment in result.comments:
+        if comment.line is not None and comment.side in {"LEFT", "RIGHT"}:
+            expected_body = v6_inline_comment_body(comment, result, publication_scope)
+            anchor = (comment.path, comment.line, comment.side, expected_body)
+            from_findings[anchor] = comment if anchor not in from_findings else None
+    published: dict[_InlineAnchor, ReviewComment | None] = {}
+    for anchor in published_anchors:
+        published[anchor] = (
+            from_findings.get(anchor) if anchor not in published else None
+        )
+    review_targets = _review_finding_targets(
+        result,
+        [row for row in native_rows if isinstance(row, Mapping)],
+    )
+    return _ReceiptedReviewProof(
+        inline_findings=published,
+        targets=review_targets,
+        classified=True,
+        native_anchors=frozenset(native_anchors),
+    )
+
+
+def _receipted_inline_findings(
+    *,
+    repository: str,
+    repository_id: int,
+    pull_request: int,
+    review: Mapping[str, Any],
+    records: Sequence[V6LedgerRecord],
+) -> dict[_InlineAnchor, ReviewComment | None]:
+    """Bind each native inline to a unique classified finding in its original write."""
+    proof = _receipted_review_proof(
+        repository=repository,
+        repository_id=repository_id,
+        pull_request=pull_request,
+        review=review,
+        records=records,
+    )
+    return proof.inline_findings if proof.classified else {}
+
+
+def _marker_fingerprints(body: object) -> frozenset[str]:
+    return frozenset(
+        fp
+        for fp in (
+            finding_fingerprint_from_body(body),
+            finding_instance_from_body(body),
+        )
+        if fp
+    )
+
+
+@dataclass(frozen=True)
+class _ThreadFinding:
+    fingerprints: frozenset[str] = frozenset()
+    instance: str | None = None
+    blocking: bool = False
+    needs_human: bool = False
+    classified: bool = False
+    current_head: bool = False
+    receipted: bool = False
+    review_id: int | None = None
+    instance_unverified: bool = False
+
+
+@dataclass
+class _ReviewEvidence:
+    """Share original review proof between automatic resolution and native approval."""
+
+    repository: str
+    repository_id: int
+    pull_request: int
+    head_sha: str
+    app_id: int | None
+    app_slug: str
+    configured_bot_id: int | None
+    fetch_comments: Callable[[], Sequence[Mapping[str, Any]]]
+    fetch_reviews: Callable[[], list[Mapping[str, Any]] | None]
+    by_review: dict[int, dict[_InlineAnchor, ReviewComment | None]] = field(
+        default_factory=dict, init=False
+    )
+    by_review_proof: dict[int, _ReceiptedReviewProof] = field(
+        default_factory=dict, init=False
+    )
+
+    @cached_property
+    def comments(self) -> Sequence[Mapping[str, Any]]:
+        return self.fetch_comments()
+
+    @cached_property
+    def reviews(self) -> list[Mapping[str, Any]] | None:
+        return self.fetch_reviews()
+
+    @cached_property
+    def bot_user_id(self) -> int | None:
+        if self.configured_bot_id is None and any(
+            rev.get("performed_via_github_app") is None
+            and _is_app_user(
+                rev.get("user"),
+                expected_bot_login=self.app_slug,
+                expected_bot_user_id=None,
             )
-    return published
+            for rev in self.reviews or ()
+        ):
+            return _review_intent_bot_id(
+                self.comments,
+                app_id=self.app_id,
+                bot_login=self.app_slug,
+                review_path=f"/repos/{self.repository}/pulls/{self.pull_request}/reviews",
+                head_sha=self.head_sha,
+            )
+        return self.configured_bot_id
+
+    @cached_property
+    def owned_reviews(self) -> dict[int, Mapping[str, Any]]:
+        return {
+            rev["id"]: rev
+            for rev in self.reviews or ()
+            if type(rev.get("id")) is int
+            and rev["id"] > 0
+            and _owned_native_review(rev, self.app_id, self.app_slug, self.bot_user_id)
+        }
+
+    @cached_property
+    def ledger(self) -> list[V6LedgerRecord]:
+        records: list[V6LedgerRecord] = []
+        for comment in self.comments:
+            text = comment.get("body")
+            if not isinstance(text, str):
+                raise ReviewInputError("Unverified approval ledger comment")
+            verified = verify_app_authored_record(
+                comment,
+                expected_app_id=self.app_id,
+                expected_bot_login=self.app_slug,
+                expected_bot_user_id=self.bot_user_id,
+            )
+            for line in text.splitlines():
+                if not line.strip().startswith("<!-- reviewsensei:v6:record "):
+                    continue
+                approval_record = (
+                    '"effect_kind":"pr_approval_publish"' in line
+                    or f'{self.head_sha}:approval"' in line
+                )
+                if verified:
+                    records.extend(
+                        extract_v6_record_markers(line, strict=approval_record)
+                    )
+                elif approval_record and _is_app_user(
+                    comment.get("user"),
+                    expected_bot_login=self.app_slug,
+                    expected_bot_user_id=self.bot_user_id,
+                ):
+                    raise ReviewInputError("Unverified approval ledger writer")
+        return records
+
+    def _proof_for_review(self, review_id: int) -> _ReceiptedReviewProof:
+        if review_id not in self.by_review_proof:
+            proof = _receipted_review_proof(
+                repository=self.repository,
+                repository_id=self.repository_id,
+                pull_request=self.pull_request,
+                review=self.owned_reviews[review_id],
+                records=self.ledger,
+            )
+            self.by_review_proof[review_id] = proof
+            self.by_review[review_id] = proof.inline_findings if proof.classified else {}
+        return self.by_review_proof[review_id]
+
+    def review_targets(self, review_id: int) -> FindingTargets:
+        return self._proof_for_review(review_id).targets
+
+    def _thread_anchor(
+        self, node: Mapping[str, Any], root: Mapping[str, Any]
+    ) -> tuple[int, _InlineAnchor] | None:
+        parent, original = root.get("pullRequestReview"), root.get("originalCommit")
+        if not isinstance(parent, Mapping) or not isinstance(original, Mapping):
+            return None
+        review_id, commit = parent.get("databaseId"), parent.get("commit")
+        if (
+            type(review_id) is not int
+            or review_id not in self.owned_reviews
+            or not isinstance(commit, Mapping)
+        ):
+            return None
+        if (
+            not isinstance(original.get("oid"), str)
+            or original["oid"] != commit.get("oid")
+            or original["oid"] != self.owned_reviews[review_id].get("commit_id")
+        ):
+            return None
+        path, line, side, body = (
+            node.get("path"),
+            node.get("originalLine"),
+            node.get("diffSide"),
+            root.get("body"),
+        )
+        if (
+            not isinstance(path, str)
+            or type(line) is not int
+            or side not in ("LEFT", "RIGHT")
+            or not isinstance(body, str)
+        ):
+            return None
+        return review_id, (path, line, side, body)
+
+    def original_finding(
+        self, node: Mapping[str, Any], root: Mapping[str, Any]
+    ) -> ReviewComment | None:
+        matched = self._thread_anchor(node, root)
+        if matched is None:
+            return None
+        review_id, anchor = matched
+        proof = self._proof_for_review(review_id)
+        return proof.inline_findings.get(anchor) if proof.classified else None
+
+    def classify_thread(
+        self,
+        node: Mapping[str, Any],
+        root: Mapping[str, Any],
+        *,
+        targets: FindingTargets,
+    ) -> _ThreadFinding:
+        body = root.get("body")
+        scope = finding_publication_scope(body)
+        original_commit = root.get("originalCommit")
+        marker_fps: frozenset[str] = frozenset()
+        if scope is not None:
+            if (
+                not isinstance(body, str)
+                or scope[:2] != (self.repository_id, self.pull_request)
+                or (
+                    original_commit is not None
+                    and (
+                        not isinstance(original_commit, Mapping)
+                        or original_commit.get("oid") != scope[2]
+                    )
+                )
+                or body.count(FINDING_MARKER_PREFIX)
+                + body.count(FINDING_MARKER_PREFIX_V2)
+                != 1
+            ):
+                return _ThreadFinding()
+            current_head = scope[2] == self.head_sha
+            marker_fps = _marker_fingerprints(body)
+            if (
+                FINDING_INSTANCE_MARKER_PREFIX in body
+                and finding_instance_from_body(body) is None
+            ):
+                return _ThreadFinding(
+                    fingerprints=marker_fps,
+                    blocking=bool(scope[4]),
+                    needs_human=bool(scope[5]),
+                    classified=False,
+                    current_head=current_head,
+                    instance_unverified=True,
+                )
+        else:
+            current_head = (
+                isinstance(original_commit, Mapping)
+                and original_commit.get("oid") == self.head_sha
+            )
+
+        matched = self._thread_anchor(node, root)
+        review_id = matched[0] if matched is not None else None
+        proof = self._proof_for_review(review_id) if review_id is not None else None
+        original = (
+            proof.inline_findings.get(matched[1])
+            if proof is not None and matched is not None and proof.classified
+            else None
+        )
+        if original is not None:
+            inst = finding_instance_fingerprint(original)
+            lifecycle_fp = finding_lifecycle_for_comment(original).fingerprint
+            return _ThreadFinding(
+                fingerprints=marker_fps | {inst, lifecycle_fp},
+                instance=inst,
+                blocking=original.blocks_approval,
+                needs_human=original.needs_human,
+                classified=True,
+                current_head=current_head,
+                receipted=True,
+                review_id=review_id,
+            )
+        if scope is None:
+            return _ThreadFinding(current_head=current_head)
+        receipted = (
+            proof is not None
+            and matched is not None
+            and matched[1] in proof.native_anchors
+        )
+        inst = _thread_instance(node, body, targets) if current_head else None
+        fps = marker_fps | ({inst} if inst is not None else set())
+        # An old marker can identify an open requirement. An advisory
+        # marker alone cannot establish either admission field.
+        return _ThreadFinding(
+            fingerprints=fps,
+            instance=inst,
+            blocking=bool(scope[4]),
+            needs_human=bool(scope[5]),
+            classified=False,
+            current_head=current_head,
+            receipted=receipted,
+            review_id=review_id,
+        )
 
 
 def _evaluate_open_app_blocking_threads(
@@ -1272,7 +1674,6 @@ def _evaluate_open_app_blocking_threads(
     *,
     owner: str,
     repo: str,
-    repository_id: int,
     pull_request: int,
     event: GitHubEventKind,
     visibility: RepositoryVisibility,
@@ -1283,10 +1684,7 @@ def _evaluate_open_app_blocking_threads(
     cleared_human_fps: frozenset[str] = frozenset(),
     current_disposed_instances: frozenset[str],
     targets: FindingTargets,
-    head_sha: str,
-    legacy_finding: Callable[
-        [Mapping[str, Any], Mapping[str, Any]], ReviewComment | None
-    ],
+    evidence: _ReviewEvidence,
 ) -> str | None:
     """Return a bounded reason for an open or unverifiable gate."""
 
@@ -1302,6 +1700,8 @@ def _evaluate_open_app_blocking_threads(
     )
     if nodes is None:
         return "approval_threads_unverified"
+    disposed_instances = targets.cleared_instances(disposed_fps)
+    cleared_human_instances = targets.cleared_instances(cleared_human_fps)
     for node in nodes:
         if node.get("isResolved") is not False:
             continue
@@ -1314,51 +1714,58 @@ def _evaluate_open_app_blocking_threads(
         root = root_nodes[0]
         if not isinstance(root, Mapping):
             return "approval_threads_unverified"
+        author = root.get("author")
+        if (
+            not isinstance(author, Mapping)
+            or not isinstance(author.get("login"), str)
+            or not author["login"].strip()
+        ):
+            return "approval_threads_unverified"
         try:
-            is_app = graphql_app_author(root.get("author"), app_slug)
+            is_app = graphql_app_author(author, app_slug)
         except ReviewSenseiError:
             return "approval_threads_unverified"
         if not is_app:
             continue
-        root_body = root.get("body")
-        scope = finding_publication_scope(root_body)
-        if scope is not None and scope[:2] != (repository_id, pull_request):
-            continue
-        if scope is not None and not _original_commit_agrees(root, scope[2]):
-            return "approval_thread_classification_unverified"
-        original_commit = root.get("originalCommit")
-        current_head = (
-            scope[2] == head_sha
-            if scope is not None
-            else isinstance(original_commit, Mapping)
-            and original_commit.get("oid") == head_sha
-        )
-        original = None
-        if scope is None or (not current_head and current_disposed_instances):
-            original = legacy_finding(node, root)
-            # The receipt reader binds the original review, commit, anchor and
-            # published body. A different head's marker cannot grant clearance.
-            if (
-                original is not None
-                and finding_instance_fingerprint(original) in current_disposed_instances
-            ):
+        finding = evidence.classify_thread(node, root, targets=targets)
+        if finding.current_head:
+            if finding.instance is not None and finding.instance in disposed_instances:
                 continue
-        if scope is None:
-            if original is None:
+            if finding.blocking:
+                return "approval_blocking_thread_open"
+            if finding.needs_human and (
+                finding.instance is None
+                or finding.instance not in cleared_human_instances
+            ):
+                return "approval_human_thread_open"
+            if not finding.classified:
                 return "approval_thread_classification_unverified"
-            blocking, needs_human = original.blocks_approval, original.needs_human
-            instance: str | None = (
-                finding_instance_fingerprint(original) if current_head else None
-            )
         else:
-            blocking, needs_human = scope[4], scope[5] is True
-            instance = (
-                _thread_instance(node, root_body, targets) if current_head else None
-            )
-        if blocking and instance not in disposed_fps:
-            return "approval_blocking_thread_open"
-        if needs_human and instance not in (disposed_fps | cleared_human_fps):
-            return "approval_human_thread_open"
+            if finding.classified:
+                if (
+                    finding.instance is not None
+                    and finding.instance in current_disposed_instances
+                ):
+                    continue
+                if finding.blocking:
+                    return "approval_blocking_thread_open"
+                if finding.needs_human:
+                    return "approval_human_thread_open"
+            else:
+                if (
+                    finding.receipted
+                    and finding.fingerprints & disposed_fps
+                    and (
+                        not finding.needs_human
+                        or finding.fingerprints & cleared_human_fps
+                    )
+                ):
+                    continue
+                if finding.blocking:
+                    return "approval_blocking_thread_open"
+                if finding.needs_human:
+                    return "approval_human_thread_open"
+                return "approval_thread_classification_unverified"
     return None
 
 
@@ -1376,7 +1783,6 @@ def _maybe_publish_approval(
     prepared: _PreparedReview,
     expected_app_id: int | None,
     expected_bot_login: str | None,
-    expected_bot_user_id: int | None,
     now_epoch: float | None,
     maintainer_state: V6MaintainerState | None = None,
     disposed_fps: frozenset[str] = frozenset(),
@@ -1384,7 +1790,7 @@ def _maybe_publish_approval(
     writer: V6ApprovalWriter | None = None,
     check_confirmed: bool = True,
     current_binding: V6ReviewBinding | None = None,
-    read_comments: Callable[[], Sequence[Mapping[str, Any]]],
+    evidence: _ReviewEvidence,
 ) -> tuple[int | None, tuple[str, ...]]:
     if not prepared.has_envelope:
         return None, ("review_incomplete",)
@@ -1437,16 +1843,7 @@ def _maybe_publish_approval(
     ):
         return None, ("approval_pr_author_unverified",)
     try:
-        reviews = _scan_existing_reviews(
-            dual_client,
-            owner=owner,
-            repo=repo,
-            pull_request=pull_request,
-            event=event,
-            visibility=visibility,
-            granted_scopes=granted_scopes,
-            now_epoch=now_epoch,
-        )
+        reviews = evidence.reviews
     except (GitHubHTTPError, ReviewSenseiError):
         return None, ("approval_reviews_scan_failed",)
     if reviews is None:
@@ -1468,32 +1865,11 @@ def _maybe_publish_approval(
         for rev in reviews
     ):
         return None, ("approval_reviews_scan_failed",)
-    if expected_bot_user_id is None and any(
-        rev.get("performed_via_github_app") is None
-        and _is_app_user(
-            rev["user"], expected_bot_login=app_slug, expected_bot_user_id=None
-        )
-        for rev in reviews
-    ):
-        try:
-            expected_bot_user_id = _review_intent_bot_id(
-                read_comments(),
-                app_id=expected_app_id,
-                bot_login=app_slug,
-                review_path=f"/repos/{owner}/{repo}/pulls/{pull_request}/reviews",
-                head_sha=head_sha,
-            )
-        except (ReviewSenseiError, OSError):
-            return None, ("approval_existing_writer_unverified",)
-    owned_reviews = {
-        rev["id"]: rev
-        for rev in reviews
-        if type(rev.get("id")) is int
-        and rev["id"] > 0
-        and _owned_native_review(
-            rev, expected_app_id, expected_bot_login, expected_bot_user_id
-        )
-    }
+    try:
+        expected_bot_user_id = evidence.bot_user_id
+        owned_reviews = evidence.owned_reviews
+    except (ReviewSenseiError, OSError):
+        return None, ("approval_existing_writer_unverified",)
     for review in reviews:
         if (
             review["state"] != "APPROVED"
@@ -1523,103 +1899,26 @@ def _maybe_publish_approval(
         ):
             return None, ("approval_existing_writer_unverified",)
 
-    @cache
-    def ledger() -> list[V6LedgerRecord]:
-        records: list[V6LedgerRecord] = []
-        for comment in read_comments():
-            text = comment.get("body")
-            if not isinstance(text, str):
-                raise ReviewInputError("Unverified approval ledger comment")
-            verified = verify_app_authored_record(
-                comment,
-                expected_app_id=expected_app_id,
-                expected_bot_login=app_slug,
-                expected_bot_user_id=expected_bot_user_id,
-            )
-            for line in text.splitlines():
-                if not line.strip().startswith("<!-- reviewsensei:v6:record "):
-                    continue
-                approval_record = (
-                    '"effect_kind":"pr_approval_publish"' in line
-                    or f'{head_sha}:approval"' in line
-                )
-                if verified:
-                    records.extend(
-                        extract_v6_record_markers(line, strict=approval_record)
-                    )
-                elif approval_record and _is_app_user(
-                    comment.get("user"),
-                    expected_bot_login=app_slug,
-                    expected_bot_user_id=expected_bot_user_id,
-                ):
-                    raise ReviewInputError("Unverified approval ledger writer")
-        return records
-
-    @cache
-    def original_findings(review_id: int) -> dict[_InlineAnchor, ReviewComment | None]:
-        return _receipted_inline_findings(
-            repository=f"{owner}/{repo}",
-            pull_request=pull_request,
-            review=owned_reviews[review_id],
-            records=ledger(),
-        )
-
-    def legacy_finding(
-        node: Mapping[str, Any], root: Mapping[str, Any]
-    ) -> ReviewComment | None:
-        parent, original = root.get("pullRequestReview"), root.get("originalCommit")
-        if not isinstance(parent, Mapping) or not isinstance(original, Mapping):
-            return None
-        review_id, commit = parent.get("databaseId"), parent.get("commit")
-        if (
-            type(review_id) is not int
-            or review_id not in owned_reviews
-            or not isinstance(commit, Mapping)
-        ):
-            return None
-        if (
-            not isinstance(original.get("oid"), str)
-            or original["oid"] != commit.get("oid")
-            or original["oid"] != owned_reviews[review_id].get("commit_id")
-        ):
-            return None
-        path, line, side, body = (
-            node.get("path"),
-            node.get("originalLine"),
-            node.get("diffSide"),
-            root.get("body"),
-        )
-        if (
-            not isinstance(path, str)
-            or type(line) is not int
-            or side not in ("LEFT", "RIGHT")
-            or not isinstance(body, str)
-        ):
-            return None
-        return original_findings(review_id).get((path, line, side, body))
-
     try:
         disposed_instances = targets.cleared_instances(disposed_fps)
         thread_diagnostic = _evaluate_open_app_blocking_threads(
             dual_client,
             owner=owner,
             repo=repo,
-            repository_id=repository_id,
             pull_request=pull_request,
             event=event,
             visibility=visibility,
             granted_scopes=granted_scopes,
             app_slug=app_slug,
             now_epoch=now_epoch,
-            disposed_fps=disposed_instances,
+            disposed_fps=disposed_fps,
             current_disposed_instances=disposed_instances.intersection(
                 finding_instance_fingerprint(comment)
                 for comment in effective_result.comments
             ),
-            cleared_human_fps=targets.cleared_instances(cleared_human_fps),
-            legacy_finding=legacy_finding,
-            head_sha=head_sha,
+            cleared_human_fps=cleared_human_fps,
             targets=targets,
+            evidence=evidence,
         )
     except (GitHubHTTPError, ReviewSenseiError):
         thread_diagnostic = "approval_threads_unverified"
@@ -1665,8 +1964,7 @@ def _maybe_publish_approval(
         expected_bot_login=expected_bot_login,
         expected_bot_user_id=expected_bot_user_id,
         now_epoch=now_epoch,
-        ledger=ledger,
-        read_comments=read_comments,
+        evidence=evidence,
         owned_reviews=owned_reviews,
         writer=writer,
         check_confirmed=check_confirmed,
@@ -1688,8 +1986,7 @@ def _publish_eligible_approval(
     expected_bot_login: str | None,
     expected_bot_user_id: int | None,
     now_epoch: float | None,
-    ledger: Callable[[], Sequence[V6LedgerRecord]],
-    read_comments: Callable[[], Sequence[Mapping[str, Any]]],
+    evidence: _ReviewEvidence,
     owned_reviews: Mapping[int, Mapping[str, Any]],
     writer: V6ApprovalWriter | None,
     check_confirmed: bool,
@@ -1715,7 +2012,7 @@ def _publish_eligible_approval(
     comment_path = f"/repos/{owner}/{repo}/issues/{pull_request}/comments"
     payload = {"commit_id": head_sha, "event": "APPROVE", "body": approval_body}
     try:
-        records = ledger()
+        records = evidence.ledger
         prior = [
             record
             for record in records
@@ -1900,7 +2197,7 @@ def _publish_eligible_approval(
     if predecessor is not None:
         candidate = existing_ids[0]
         bound_bot_id = _review_intent_bot_id(
-            read_comments(),
+            evidence.comments,
             app_id=expected_app_id,
             bot_login=expected_bot_login or _DEFAULT_APP_SLUG,
             review_path=review_path,
@@ -2178,7 +2475,7 @@ def load_latest_v6_review_envelope(
     first_result_position: dict[tuple[str, str], int] = {}
     latest_plan_position = -1
     manifests: list[tuple[int, ResultManifestRecord]] = []
-    review_records: list[tuple[int, UnresolvedResultRecord]] = []
+    candidates: list[tuple[int, UnresolvedResultRecord]] = []
     last_unverified_result = -1
 
     for comment in resolved_comments:
@@ -2243,22 +2540,7 @@ def load_latest_v6_review_envelope(
                     isinstance(rec, UnresolvedResultRecord)
                     and rec.pr_head_sha == head_sha
                 ):
-                    if (
-                        len(rec.findings_payload) == 1
-                        and isinstance(rec.findings_payload[0], Mapping)
-                        and "_v6_review_envelope" in rec.findings_payload[0]
-                    ):
-                        if (
-                            rec.findings_payload[0]["_v6_review_envelope"]
-                            == _REVIEW_ENVELOPE_VERSION
-                            and canonical_sha256(
-                                _to_json_compatible(rec.findings_payload)
-                            )
-                            == rec.payload_sha256
-                        ):
-                            review_records.append((idx, rec))
-                        else:
-                            last_unverified_result = idx
+                    candidates.append((idx, rec))
 
     repository = f"{owner}/{repo}"
     for idx, manifest in manifests:
@@ -2274,18 +2556,22 @@ def load_latest_v6_review_envelope(
         )
         if restored is None:
             last_unverified_result = max(last_unverified_result, idx)
-        elif (
-            len(restored.findings_payload) == 1
-            and isinstance(restored.findings_payload[0], Mapping)
-            and "_v6_review_envelope" in restored.findings_payload[0]
-        ):
-            if (
-                restored.findings_payload[0]["_v6_review_envelope"]
-                == _REVIEW_ENVELOPE_VERSION
-            ):
-                review_records.append((idx, restored))
-            else:
-                last_unverified_result = max(last_unverified_result, idx)
+        else:
+            candidates.append((idx, restored))
+
+    review_records: list[tuple[int, UnresolvedResultRecord]] = []
+    for idx, candidate in candidates:
+        payloads = candidate.findings_payload
+        try:
+            if v6_review_envelope_from_payloads(payloads) is None:
+                continue
+        except ReviewInputError:
+            last_unverified_result = max(last_unverified_result, idx)
+            continue
+        if canonical_sha256(_to_json_compatible(payloads)) != candidate.payload_sha256:
+            last_unverified_result = max(last_unverified_result, idx)
+        else:
+            review_records.append((idx, candidate))
 
     latest_plan = latest_v6_batch_plan(all_records, head_sha)
     latest_inv_sha = latest_plan.inventory_sha256 if latest_plan is not None else None
@@ -2352,6 +2638,8 @@ def load_latest_v6_review_envelope(
                 # A result with its own complete binding can still qualify.
                 current_binding.verify(latest_result, None)
         current_binding.verify(latest_result, latest_plan)
+    # A receipt can attest publication without attesting the batch inputs.
+    require_saved_review_classification(latest_payloads)
     raw_inv = latest_payloads[0].get("inventory_sha256")
     if isinstance(raw_inv, str) and raw_inv.strip():
         latest_inv_sha = raw_inv.strip()
@@ -2404,11 +2692,7 @@ def run_v6_post_delivery(
         if maintainer_state is not None
         else frozenset()
     )
-    param_reassessed = frozenset(
-        fp.strip().lower()
-        for fp in reassessed_human_fingerprints
-        if isinstance(fp, str) and fp.strip()
-    )
+    param_reassessed = _normalized_fingerprints(reassessed_human_fingerprints)
     state_reassessed = (
         maintainer_state.reassessed_fingerprints_for_head(head_sha)
         if maintainer_state is not None
@@ -2416,24 +2700,6 @@ def run_v6_post_delivery(
     )
     cleared_human_fps = param_reassessed | state_reassessed
 
-    allow_check_and_approval = (
-        not _is_reply_effect(effect_kind, effect_endpoint_id)
-        or review_published_payloads is not None
-    )
-    effective_review_outcome: RecoveryCompleted | None = (
-        recovery_outcome if isinstance(recovery_outcome, RecoveryCompleted) else None
-    )
-    effective_review_payloads: Sequence[Mapping[str, Any]] | None = (
-        review_published_payloads
-        if review_published_payloads is not None
-        else (
-            effective_review_outcome.published_payloads
-            if effective_review_outcome is not None
-            else None
-        )
-    )
-
-    @cache
     def read_comments() -> Sequence[Mapping[str, Any]]:
         return read_maintainer_surface(
             dual_client,
@@ -2445,8 +2711,56 @@ def run_v6_post_delivery(
             now_epoch=now_epoch,
         )
 
+    def read_reviews() -> list[Mapping[str, Any]] | None:
+        return _scan_existing_reviews(
+            dual_client,
+            owner=owner,
+            repo=repo,
+            pull_request=pull_request,
+            event=event,
+            visibility=visibility,
+            granted_scopes=granted_scopes,
+            now_epoch=now_epoch,
+        )
+
+    evidence = _ReviewEvidence(
+        repository=f"{owner}/{repo}",
+        repository_id=repository_id,
+        pull_request=pull_request,
+        head_sha=head_sha,
+        app_id=expected_app_id,
+        app_slug=app_slug,
+        configured_bot_id=expected_bot_user_id,
+        fetch_comments=read_comments,
+        fetch_reviews=read_reviews,
+    )
+
+    effective_review_outcome = (
+        recovery_outcome if isinstance(recovery_outcome, RecoveryCompleted) else None
+    )
+    delivered_payloads = (
+        effective_review_outcome.published_payloads
+        if effective_review_outcome is not None
+        else None
+    )
+    reply_effect = _is_reply_effect(effect_kind, effect_endpoint_id)
+    head_mismatch = (
+        effective_review_outcome is not None
+        and effective_review_outcome.pr_head_sha != head_sha
+    )
+    allow_check_and_approval = not reply_effect or review_published_payloads is not None
+    effective_review_payloads: Sequence[Mapping[str, Any]] | None = (
+        review_published_payloads
+        if review_published_payloads is not None
+        else delivered_payloads
+    )
+
     approval_evidence_diagnostic = None
-    if (
+    if head_mismatch:
+        effective_review_payloads = ()
+        approval_evidence_diagnostic = "approval_pr_head_mismatch"
+        diagnostics.append(approval_evidence_diagnostic)
+    elif (
         outcome_status == "completed"
         and allow_check_and_approval
         and review_published_payloads is None
@@ -2458,7 +2772,6 @@ def run_v6_post_delivery(
             )
             or (current_binding is not None and _auto_approve_enabled(effective_config))
         )
-        and effective_review_outcome.pr_head_sha == head_sha
     ):
         try:
             confirmed_payloads, confirmed_inventory = load_latest_v6_review_envelope(
@@ -2476,7 +2789,7 @@ def run_v6_post_delivery(
                 now_epoch=now_epoch,
                 replayed_receipt=effective_review_outcome.receipt,
                 current_binding=current_binding,
-                comments=read_comments(),
+                comments=evidence.comments,
             )
             if confirmed_payloads:
                 effective_review_payloads, inventory_sha256 = (
@@ -2493,12 +2806,40 @@ def run_v6_post_delivery(
             diagnostics.append(approval_evidence_diagnostic)
             if (
                 effective_review_outcome.reconciled_from_existing_effect
-                or approval_evidence_diagnostic == "v6_review_binding_changed"
+                or approval_evidence_diagnostic
+                in {
+                    "approval_review_result_unverified",
+                    "v6_review_binding_changed",
+                    "v6_batch_findings_unverified",
+                }
             ):
                 effective_review_payloads = ()
 
-    @cache
-    def prepare_review() -> _PreparedReview:
+    if effective_review_payloads and allow_check_and_approval:
+        verdict_hold = None
+        try:
+            # A review delivery supplies its own findings. A reply can use a
+            # separate review as the basis for a verdict.
+            if (
+                not reply_effect
+                and delivered_payloads
+                and delivered_payloads is not effective_review_payloads
+            ):
+                require_saved_review_classification(delivered_payloads)
+                if review_published_payloads is not None and canonical_sha256(
+                    _to_json_compatible(delivered_payloads)
+                ) != canonical_sha256(_to_json_compatible(review_published_payloads)):
+                    verdict_hold = "approval_review_result_unverified"
+            require_saved_review_classification(effective_review_payloads)
+        except ReviewInputError:
+            verdict_hold = "v6_batch_findings_unverified"
+        if verdict_hold is not None:
+            approval_evidence_diagnostic = verdict_hold
+            diagnostics.append(verdict_hold)
+            effective_review_payloads = ()
+
+    prepared: _PreparedReview | None = None
+    if outcome_status == "completed":
         result, has_envelope, rows, envelope_inventory = (
             _reconstruct_review_envelope_details(effective_review_payloads or ())
         )
@@ -2512,42 +2853,39 @@ def run_v6_post_delivery(
             cleared_human_fps=cleared_human_fps,
             targets=targets,
         )
-        return _PreparedReview(
+        prepared = _PreparedReview(
             cleared, targets, has_envelope, inventory_sha256 or envelope_inventory
         )
 
-    thread_payloads: Sequence[Mapping[str, Any]] = (
-        recovery_outcome.published_payloads
-        if isinstance(recovery_outcome, RecoveryCompleted)
-        else ()
-    )
     if (
         outcome_status == "completed"
+        and not head_mismatch
         and (
             isinstance(recovery_outcome, RecoveryCompleted)
             or bool(extra_resolved_fingerprints)
         )
         and _has_capability(capabilities, "thread_resolve")
     ):
+        assert prepared is not None
         resolved_thread_ids, thread_diags = _resolve_threads(
             dual_client=dual_client,
             owner=owner,
             repo=repo,
-            repository_id=repository_id,
+            # The approval decision takes a fresh snapshot after any mutations.
+            evidence=replace(evidence),
             pull_request=pull_request,
             event=event,
             visibility=visibility,
             granted_scopes=granted_scopes,
             effect_kind=effect_kind,
             effect_endpoint_id=effect_endpoint_id,
-            published_payloads=thread_payloads,
+            published_payloads=delivered_payloads or (),
             app_slug=app_slug,
             now_epoch=now_epoch,
             disposed_fps=disposed_fps,
             cleared_human_fps=cleared_human_fps,
             extra_resolved_fingerprints=extra_resolved_fingerprints,
-            head_sha=head_sha,
-            targets=prepare_review().targets,
+            targets=prepared.targets,
         )
         diagnostics.extend(thread_diags)
 
@@ -2563,7 +2901,7 @@ def run_v6_post_delivery(
             outcome_status=outcome_status,
             recovery_outcome=recovery_outcome,
             configuration=effective_config,
-            review=prepare_review()
+            review=prepared
             if outcome_status == "completed" and effective_review_payloads is not None
             else None,
             now_epoch=now_epoch,
@@ -2583,6 +2921,7 @@ def run_v6_post_delivery(
     if evaluate_native_approval and not _has_capability(capabilities, "review_publish"):
         diagnostics.append("approval_publish_capability_unavailable")
     elif evaluate_native_approval and approval_evidence_diagnostic is None:
+        assert prepared is not None
         try:
             approval_review_id, approval_diags = _maybe_publish_approval(
                 dual_client=dual_client,
@@ -2594,17 +2933,16 @@ def run_v6_post_delivery(
                 event=event,
                 visibility=visibility,
                 granted_scopes=granted_scopes,
-                prepared=prepare_review(),
+                prepared=prepared,
                 expected_app_id=expected_app_id,
                 expected_bot_login=expected_bot_login,
-                expected_bot_user_id=expected_bot_user_id,
                 now_epoch=now_epoch,
                 maintainer_state=maintainer_state,
                 disposed_fps=disposed_fps,
                 cleared_human_fps=cleared_human_fps,
                 writer=approval_writer,
                 current_binding=current_binding,
-                read_comments=read_comments,
+                evidence=evidence,
                 check_confirmed=not _has_capability(capabilities, "check_publish")
                 or check_conclusion == "success",
             )

@@ -22,6 +22,7 @@ from review_sensei.errors import ReviewInputError, ReviewSenseiError
 from review_sensei.models import ReviewComment
 from review_sensei.presentation import escape_markdown_text, sanitize_finding_markdown
 
+from .review_guidance import unsupported_hunk_guidance
 from .v6_credential_matrix import (
     WORKFLOW_READ_ONLY_SCOPES,
     GitHubEventKind,
@@ -802,6 +803,8 @@ class _LedgerHeadSnapshot:
     inventory_sha256: str | None
     batch_plans: tuple[BatchPlanRecord, ...]
     completed_batch_ids: frozenset[str]
+    non_text_changes: tuple[Mapping[str, Any], ...] | None
+    batch_outputs: tuple[BatchOutputRecord, ...]
     progress_hints: tuple[AdvisoryProgressHint, ...]
     unresolved_records: tuple[UnresolvedResultRecord, ...]
     review_statuses: tuple[str, ...]
@@ -901,6 +904,7 @@ def _collect_ledger_snapshot(
     inventory_sha256: str | None = (
         latest_plan.inventory_sha256 if latest_plan is not None else None
     )
+    non_text_changes = latest_plan.non_text_changes if latest_plan is not None else None
 
     def _add_finding_dict(
         raw_f: Mapping[str, Any],
@@ -956,6 +960,20 @@ def _collect_ledger_snapshot(
                         entry.get("inventory_sha256"), str
                     ):
                         inventory_sha256 = str(entry["inventory_sha256"])
+                    # A review with no admitted batches saves its inventory in
+                    # the result envelope without publishing a batch plan.
+                    if latest_plan is None:
+                        inventory = entry.get("file_inventory")
+                        if (
+                            isinstance(inventory, list)
+                            and canonical_sha256(inventory) == inventory_sha256
+                        ):
+                            non_text_changes = tuple(
+                                row
+                                for row in inventory
+                                if isinstance(row, Mapping)
+                                and row.get("disposition") != "text"
+                            )
                 raw_findings = entry.get("findings")
                 if not isinstance(raw_findings, Sequence) or isinstance(
                     raw_findings, (str, bytes, bytearray)
@@ -1030,6 +1048,8 @@ def _collect_ledger_snapshot(
         inventory_sha256=inventory_sha256,
         batch_plans=(latest_plan,) if latest_plan is not None else (),
         completed_batch_ids=completed_ids,
+        non_text_changes=non_text_changes,
+        batch_outputs=tuple(outputs_on_head),
         progress_hints=tuple(hints_on_head),
         unresolved_records=tuple(unresolved_on_head),
         review_statuses=tuple(review_statuses),
@@ -1067,8 +1087,13 @@ def _format_status_reply(
 
     total_batches = 0
     completed_batches = 0
-    remaining_batch_ids: list[str] = []
     remaining_files: list[str] = []
+    coverage_acc = state.is_coverage_accepted(
+        snapshot.head_sha, inventory_sha256=snapshot.inventory_sha256
+    )
+    media_acc = state.is_media_accepted(
+        snapshot.head_sha, inventory_sha256=snapshot.inventory_sha256
+    )
     if snapshot.batch_plans:
         latest_plan = snapshot.batch_plans[-1]
         total_batches = len(latest_plan.batches)
@@ -1077,7 +1102,6 @@ def _format_status_reply(
             if bid in snapshot.completed_batch_ids:
                 completed_batches += 1
             else:
-                remaining_batch_ids.append(bid)
                 for key in ("paths", "files"):
                     raw_paths = batch.get(key)
                     if isinstance(raw_paths, Sequence) and not isinstance(
@@ -1091,13 +1115,14 @@ def _format_status_reply(
                     and batch["path"] not in remaining_files
                 ):
                     remaining_files.append(batch["path"])
-        if latest_plan.non_text_changes and not state.is_media_accepted(
-            snapshot.head_sha, inventory_sha256=snapshot.inventory_sha256
-        ):
-            for nt in latest_plan.non_text_changes:
-                nt_path = nt.get("path")
-                if isinstance(nt_path, str) and nt_path not in remaining_files:
-                    remaining_files.append(nt_path)
+    for change in snapshot.non_text_changes or ():
+        disposition = change.get("disposition", change.get("status"))
+        if disposition == "rename_only":
+            continue
+        accepted = media_acc if disposition == "binary" else coverage_acc
+        path = change.get("path")
+        if not accepted and isinstance(path, str) and path not in remaining_files:
+            remaining_files.append(path)
 
     active_disps = state.dispositions_for_head(snapshot.head_sha)
     disp_summary = (
@@ -1111,12 +1136,6 @@ def _format_status_reply(
 
     latest_hint = snapshot.progress_hints[-1] if snapshot.progress_hints else None
     phase_text = latest_hint.recovery_phase if latest_hint is not None else "none"
-    coverage_acc = state.is_coverage_accepted(
-        snapshot.head_sha, inventory_sha256=snapshot.inventory_sha256
-    )
-    media_acc = state.is_media_accepted(
-        snapshot.head_sha, inventory_sha256=snapshot.inventory_sha256
-    )
 
     lines = [
         f"### ReviewSensei v6 Status (`{head_short}`)",
@@ -1156,6 +1175,12 @@ def _format_status_reply(
         lines.append(f"- `{identifiers[finding.target.instance]}` {preview}")
     if total_batches > 0:
         rem_batches = total_batches - completed_batches
+        lines.append(
+            f"- **Batches**: {completed_batches}/{total_batches} complete, {rem_batches} remaining"
+        )
+    else:
+        lines.append("- **Batches**: 0 planned (remaining: 0)")
+    if total_batches or snapshot.non_text_changes:
         rem_files_text = (
             ", ".join(f"`{escape_markdown_text(p)}`" for p in remaining_files[:10])
             + (
@@ -1166,12 +1191,18 @@ def _format_status_reply(
             if remaining_files
             else "none"
         )
-        lines.append(
-            f"- **Batches**: {completed_batches}/{total_batches} complete, {rem_batches} remaining"
-        )
         lines.append(f"- **Remaining files**: {rem_files_text}")
-    else:
-        lines.append("- **Batches**: 0 planned (remaining: 0)")
+    elif (
+        snapshot.non_text_changes is None
+        and snapshot.review_statuses
+        and snapshot.review_statuses[-1] == "partial"
+    ):
+        lines.append(
+            "- **Remaining files**: unknown (no verified file inventory for this partial review)"
+        )
+    if not coverage_acc:
+        if guidance := unsupported_hunk_guidance(snapshot.non_text_changes):
+            lines.extend(["", guidance])
     if latest_hint is not None:
         lines.append(
             f"- **Recovery phase**: `{escape_markdown_text(phase_text)}` "
