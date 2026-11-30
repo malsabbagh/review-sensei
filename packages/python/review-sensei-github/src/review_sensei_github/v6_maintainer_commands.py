@@ -67,6 +67,12 @@ _DEFAULT_APP_SLUG = "reviewsensei[bot]"
 _SHA1_40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX_16_64_RE = re.compile(r"^[0-9a-f]{16,64}$")
 _HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
+_ISSUE_URL_PR_RE = re.compile(
+    r"^https?://[^/]+(?:/api/v3)?/repos/(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)/issues/(?P<pr>[1-9][0-9]*)(?:[/?#].*)?$"
+)
+_HTML_URL_PR_RE = re.compile(
+    r"^https?://[^/]+/(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)/pull/(?P<pr>[1-9][0-9]*)(?:[/?#].*)?$"
+)
 _FINDING_DISPOSITION_ACTIONS = frozenset(FINDING_ACTIONS)
 _ALL_V6_DISPOSITION_ACTIONS = frozenset(DISPOSITION_ACTIONS | {"approve-media"})
 
@@ -595,15 +601,34 @@ def load_v6_maintainer_state(
         ):
             for head in checkpoint_heads.get((rec.operation_id, rec.plan_sha256), ()):
                 by_head[head].append(entry)
+        elif isinstance(rec, WriteIntentRecord):
+            target_heads = set(op_heads.get(rec.operation_id, ()))
+            if rec.pr_head_sha in by_head:
+                target_heads.add(rec.pr_head_sha)
+            for head in target_heads:
+                by_head[head].append(entry)
         elif isinstance(rec, CompletionReceiptRecord):
             for head in op_heads.get(rec.operation_id, ()):
                 by_head[head].append(entry)
         elif (record_head := getattr(rec, "pr_head_sha", None)) in by_head:
             by_head[record_head].append(entry)
+    coord_owner, coord_repo, coord_pr, allow_in_memory_binding = (
+        _resolve_manifest_pr_coordinates(
+            resolved_comments,
+            owner=owner,
+            repo=repo,
+            pull_request=pull_request,
+        )
+    )
     targets_by_head = {}
     for head, entries in by_head.items():
         snapshot = _collect_ledger_snapshot(
-            entries, head_sha=head, owner=owner, repo=repo, pull_request=pull_request
+            entries,
+            head_sha=head,
+            owner=coord_owner,
+            repo=coord_repo,
+            pull_request=coord_pr,
+            allow_in_memory_binding=allow_in_memory_binding,
         )
         targets_by_head[head] = snapshot.target_history
     return replace(state, finding_targets_by_head=MappingProxyType(targets_by_head))
@@ -684,6 +709,68 @@ def _finding_from_mapping(
     )
 
 
+def _extract_comment_pr_coordinates(
+    comments: Sequence[Mapping[str, Any]],
+) -> tuple[tuple[str, str, int] | None, bool]:
+    """Extract uniform ``(owner, repo, pull_request)`` from GitHub comment URLs if present."""
+    found: set[tuple[str, str, int]] = set()
+    saw_url = False
+    for raw_item in comments:
+        payload = getattr(raw_item, "payload", raw_item)
+        if not isinstance(payload, Mapping):
+            continue
+        for key, pattern in (
+            ("issue_url", _ISSUE_URL_PR_RE),
+            ("html_url", _HTML_URL_PR_RE),
+        ):
+            raw_url = payload.get(key)
+            if raw_url is None:
+                continue
+            saw_url = True
+            if not isinstance(raw_url, str):
+                return None, True
+            match = pattern.fullmatch(raw_url.strip())
+            if match is None:
+                return None, True
+            found.add(
+                (match.group("owner"), match.group("repo"), int(match.group("pr")))
+            )
+    if not saw_url:
+        return None, False
+    if len(found) != 1:
+        return None, True
+    return next(iter(found)), True
+
+
+def _resolve_manifest_pr_coordinates(
+    comments: Sequence[Mapping[str, Any]],
+    *,
+    owner: str | None,
+    repo: str | None,
+    pull_request: int | None,
+) -> tuple[str | None, str | None, int | None, bool]:
+    """Resolve PR coordinates for manifest validation, failing closed on partial/conflicting info."""
+    if owner is not None or repo is not None or pull_request is not None:
+        if (
+            isinstance(owner, str)
+            and bool(owner.strip())
+            and isinstance(repo, str)
+            and bool(repo.strip())
+            and type(pull_request) is int
+            and pull_request > 0
+        ):
+            return owner.strip(), repo.strip(), pull_request, False
+        return None, None, None, False
+    url_coords, saw_url = _extract_comment_pr_coordinates(comments)
+    if saw_url:
+        if url_coords is not None:
+            return (*url_coords, False)
+        return None, None, None, False
+    # In-memory App-authenticated comments without URL metadata or PR coords:
+    # allow binding extraction only when all same-head manifests agree on one PR.
+    return None, None, None, True
+
+
 def _restore_result_manifest(
     man: ResultManifestRecord,
     part_by_id: Mapping[str, ResultPartRecord],
@@ -691,6 +778,7 @@ def _restore_result_manifest(
     owner: str | None,
     repo: str | None,
     pull_request: int | None,
+    allow_in_memory_binding: bool = False,
 ) -> UnresolvedResultRecord | None:
     if any(pid not in part_by_id for pid in man.part_record_ids):
         return None
@@ -701,10 +789,28 @@ def _restore_result_manifest(
     ):
         return None
     if "binding" in man.manifest:
+        eff_owner, eff_repo, eff_pr = owner, repo, pull_request
+        if eff_owner is None or eff_repo is None or eff_pr is None:
+            if not allow_in_memory_binding:
+                return None
+            binding = man.manifest.get("binding")
+            if not isinstance(binding, Mapping):
+                return None
+            raw_repo = binding.get("repository")
+            raw_pr = binding.get("pull_request")
+            if (
+                not isinstance(raw_repo, str)
+                or raw_repo.count("/") != 1
+                or type(raw_pr) is not int
+                or raw_pr <= 0
+            ):
+                return None
+            eff_owner, eff_repo = raw_repo.split("/", 1)
+            eff_pr = raw_pr
         return _reconstruct_partitioned_unresolved_record(
-            owner=owner,
-            repo=repo,
-            pull_request=pull_request,
+            owner=eff_owner,
+            repo=eff_repo,
+            pull_request=eff_pr,
             manifest_rec=man,
             result_parts=ordered,
         )
@@ -756,6 +862,7 @@ def _ordered_results(
     owner: str | None,
     repo: str | None,
     pull_request: int | None,
+    allow_in_memory_binding: bool = False,
 ) -> tuple[list[UnresolvedResultRecord], int]:
     parts_by_op: dict[tuple[str, str, str], dict[str, ResultPartRecord]] = {}
     conflicting_part_ids: set[tuple[str, str, str, str]] = set()
@@ -771,6 +878,23 @@ def _ordered_results(
     for op_id, pr_head, payload_sha, rid in conflicting_part_ids:
         parts_by_op.get((op_id, pr_head, payload_sha), {}).pop(rid, None)
 
+    eff_allow_in_memory = allow_in_memory_binding
+    if eff_allow_in_memory and (owner is None or repo is None or pull_request is None):
+        seen_bindings: set[tuple[Any, Any]] = set()
+        for man in records:
+            if (
+                isinstance(man, ResultManifestRecord)
+                and man.pr_head_sha == head_sha
+                and "binding" in man.manifest
+            ):
+                binding = man.manifest.get("binding")
+                if isinstance(binding, Mapping):
+                    seen_bindings.add(
+                        (binding.get("repository"), binding.get("pull_request"))
+                    )
+        if len(seen_bindings) > 1:
+            eff_allow_in_memory = False
+
     reconstructed: list[UnresolvedResultRecord] = []
     excluded_manifests = 0
     for man in records:
@@ -782,7 +906,12 @@ def _ordered_results(
             (man.operation_id, man.pr_head_sha, man.payload_sha256), {}
         )
         restored = _restore_result_manifest(
-            man, part_by_id, owner=owner, repo=repo, pull_request=pull_request
+            man,
+            part_by_id,
+            owner=owner,
+            repo=repo,
+            pull_request=pull_request,
+            allow_in_memory_binding=eff_allow_in_memory,
         )
         if restored is not None:
             reconstructed.append(restored)
@@ -880,6 +1009,7 @@ def _select_outputs_on_head(
     all_records: Sequence[V6LedgerRecord],
     plan_history: Sequence[BatchPlanRecord | None],
     checkpoint_history: Sequence[BatchOutputRecord],
+    unresolved_all: Sequence[UnresolvedResultRecord],
     unresolved_on_head: Sequence[UnresolvedResultRecord],
     head_sha: str,
 ) -> tuple[list[BatchOutputRecord], dict[str, BatchOutputRecord]]:
@@ -892,12 +1022,46 @@ def _select_outputs_on_head(
     latest_plan_sha = canonical_sha256(record_to_dict(latest_plan))
     latest_content_sha = _plan_content_sha256(latest_plan)
 
-    closed_ops: set[str] = {
-        rec.operation_id
-        for rec in all_records
-        if (isinstance(rec, WriteIntentRecord) and rec.pr_head_sha == head_sha)
-        or isinstance(rec, CompletionReceiptRecord)
+    intents_by_op: dict[str, list[WriteIntentRecord]] = {}
+    for rec in all_records:
+        if isinstance(rec, WriteIntentRecord):
+            intents_by_op.setdefault(rec.operation_id, []).append(rec)
+
+    closed_ops: set[str] = set()
+    for op_id, op_intents in intents_by_op.items():
+        if any(
+            intent.pr_head_sha == head_sha and intent.effect_kind == "pr_review_publish"
+            for intent in op_intents
+        ):
+            closed_ops.add(op_id)
+
+    unresolved_on_head_keys = {
+        (u.operation_id, u.payload_sha256) for u in unresolved_on_head
     }
+    plan_op_ids = {p.operation_id for p in plans}
+    for rec in all_records:
+        if not isinstance(rec, CompletionReceiptRecord):
+            continue
+        receipt_intents = intents_by_op.get(rec.operation_id)
+        if receipt_intents:
+            if any(
+                intent.pr_head_sha == head_sha
+                and intent.effect_kind == "pr_review_publish"
+                and intent.payload_sha256 == rec.payload_sha256
+                for intent in receipt_intents
+            ):
+                closed_ops.add(rec.operation_id)
+        elif (rec.operation_id, rec.payload_sha256) in unresolved_on_head_keys or (
+            rec.operation_id in plan_op_ids
+            and not any(
+                u.operation_id == rec.operation_id
+                and u.payload_sha256 == rec.payload_sha256
+                and u.pr_head_sha != head_sha
+                for u in unresolved_all
+            )
+        ):
+            closed_ops.add(rec.operation_id)
+
     for u in unresolved_on_head:
         if any(
             isinstance(entry, Mapping)
@@ -979,6 +1143,7 @@ def _collect_ledger_snapshot(
     owner: str | None = None,
     repo: str | None = None,
     pull_request: int | None = None,
+    allow_in_memory_binding: bool = False,
     reviews: Sequence[Mapping[str, Any]] = (),
     expected_app_id: int | None = None,
     expected_bot_login: str | None = None,
@@ -991,6 +1156,7 @@ def _collect_ledger_snapshot(
         owner=owner,
         repo=repo,
         pull_request=pull_request,
+        allow_in_memory_binding=allow_in_memory_binding,
     )
 
     progress_hints_all = [
@@ -1034,6 +1200,7 @@ def _collect_ledger_snapshot(
         all_records=all_records,
         plan_history=plan_history,
         checkpoint_history=checkpoint_history,
+        unresolved_all=unresolved_all,
         unresolved_on_head=unresolved_on_head,
         head_sha=head_sha,
     )
@@ -1625,13 +1792,22 @@ def execute_v6_maintainer_command(
             diagnostic="not_a_command",
         )
 
+    coord_owner, coord_repo, coord_pr, allow_in_memory_binding = (
+        _resolve_manifest_pr_coordinates(
+            resolved_comments,
+            owner=owner,
+            repo=repo,
+            pull_request=pull_request,
+        )
+    )
     snapshot = _collect_ledger_snapshot(
         verified_records,
         head_sha=head_sha,
         reviews=reviews,
-        owner=owner,
-        repo=repo,
-        pull_request=pull_request,
+        owner=coord_owner,
+        repo=coord_repo,
+        pull_request=coord_pr,
+        allow_in_memory_binding=allow_in_memory_binding,
         expected_app_id=expected_app_id,
         expected_bot_login=expected_bot_login,
         expected_bot_user_id=expected_bot_user_id,

@@ -330,9 +330,9 @@ class FindingHistoryReconciliation:
 
 def _reconstruct_partitioned_unresolved_record(
     *,
-    owner: str | None = None,
-    repo: str | None = None,
-    pull_request: int | None = None,
+    owner: str,
+    repo: str,
+    pull_request: int,
     manifest_rec: ResultManifestRecord,
     result_parts: Sequence[ResultPartRecord],
 ) -> UnresolvedResultRecord | None:
@@ -344,18 +344,11 @@ def _reconstruct_partitioned_unresolved_record(
     binding = manifest_dict.get("binding")
     if not isinstance(binding, Mapping):
         return None
-    if owner is not None or repo is not None or pull_request is not None:
-        if (
-            not owner
-            or not repo
-            or type(pull_request) is not int
-            or pull_request <= 0
-            or binding.get("repository") != f"{owner}/{repo}"
-            or binding.get("pull_request") != pull_request
-        ):
-            return None
-    if (binding.get("head_sha") or binding.get("pr_head_sha")) != (
-        manifest_rec.pr_head_sha
+    if (
+        binding.get("repository") != f"{owner}/{repo}"
+        or binding.get("pull_request") != pull_request
+        or (binding.get("head_sha") or binding.get("pr_head_sha"))
+        != manifest_rec.pr_head_sha
     ):
         return None
     producer = binding.get("producer")

@@ -1932,6 +1932,100 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         self.assertEqual(wrong_repo.diagnostic, "v6_disposition_target_not_found")
         self.assertIn("Excluded 1 saved result manifest", wrong_repo.reply_body)
 
+        # Partial PR coordinates fail closed rather than falling back to unverified binding.
+        partial_coords = execute_v6_maintainer_command(
+            body=f"@reviewsensei override {ids[fp_a]} acceptable risk",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=comments,
+            owner=OWNER,
+            repo=REPO,
+            pull_request=None,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertFalse(partial_coords.applied)
+        self.assertEqual(partial_coords.diagnostic, "v6_disposition_target_not_found")
+        self.assertIn("Excluded 1 saved result manifest", partial_coords.reply_body)
+
+        # Comment URL metadata (as in GitHub REST payloads) enforces PR binding even when coords are omitted.
+        matching_url_comments = [
+            {
+                **c,
+                "issue_url": f"https://api.github.com/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}",
+            }
+            for c in comments
+        ]
+        url_ok = execute_v6_maintainer_command(
+            body=f"@reviewsensei override {ids[fp_a]} acceptable risk",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=matching_url_comments,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertTrue(url_ok.applied)
+        self.assertEqual(url_ok.resolved_fingerprints, (fp_a,))
+
+        cross_pr_url_comments = [
+            {
+                **c,
+                "issue_url": f"https://api.github.com/repos/{OWNER}/{REPO}/issues/{PR_NUMBER + 1}",
+            }
+            for c in comments
+        ]
+        cross_pr_rejected = execute_v6_maintainer_command(
+            body=f"@reviewsensei override {ids[fp_a]} acceptable risk",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=cross_pr_url_comments,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertFalse(cross_pr_rejected.applied)
+        self.assertEqual(
+            cross_pr_rejected.diagnostic, "v6_disposition_target_not_found"
+        )
+        self.assertIn("Excluded 1 saved result manifest", cross_pr_rejected.reply_body)
+
+        # Conflicting bindings across URL-less in-memory manifests on the same head fail closed.
+        other_parts, other_manifest = self._build_multipart_result_records(
+            operation_id="op-multipart-other",
+            head_sha=HEAD_A,
+            findings=[finding_b.to_dict()],
+            pull_request=PR_NUMBER + 5,
+        )
+        mixed_comments = [
+            *comments,
+            *(
+                _app_comment(format_v6_record_marker(rec), comment_id=20 + idx)
+                for idx, rec in enumerate((*other_parts, other_manifest), 1)
+            ),
+        ]
+        mixed_rejected = execute_v6_maintainer_command(
+            body=f"@reviewsensei override {ids[fp_a]} acceptable risk",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=mixed_comments,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertFalse(mixed_rejected.applied)
+        self.assertEqual(mixed_rejected.diagnostic, "v6_disposition_target_not_found")
+        self.assertIn("Excluded 2 saved result manifests", mixed_rejected.reply_body)
+
     def test_review_remaining_adopted_batches_allow_override_and_preserve_scoping(
         self,
     ) -> None:
@@ -2196,6 +2290,63 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         self.assertEqual(
             superseded_redispatch.diagnostic, "v6_disposition_target_superseded"
         )
+
+        # 4. A CompletionReceiptRecord / WriteIntentRecord from an earlier head (HEAD_B)
+        # or non-publication intent on HEAD_A must NOT close op-init on HEAD_A.
+        other_head_intent = WriteIntentRecord(
+            record_id="intent:other-head",
+            operation_id="op-init",
+            writer_epoch=1,
+            pr_head_sha=HEAD_B,
+            effect_kind="pr_review_publish",
+            payload_sha256="e" * 64,
+            target_digest="t-other",
+        )
+        other_head_receipt = CompletionReceiptRecord(
+            record_id="receipt:other-head",
+            operation_id="op-init",
+            writer_epoch=1,
+            github_effect_id=999999,
+            payload_sha256="e" * 64,
+            completed_at="2026-11-30T20:00:00Z",
+        )
+        reply_intent_head_a = WriteIntentRecord(
+            record_id="intent:reply-head-a",
+            operation_id="op-init",
+            writer_epoch=1,
+            pr_head_sha=HEAD_A,
+            effect_kind="issue_reply",
+            payload_sha256="f" * 64,
+            target_digest="t-reply",
+        )
+        still_adoptable_comments = [
+            _app_comment(format_v6_record_marker(rec), comment_id=idx)
+            for idx, rec in enumerate(
+                (
+                    plan_init,
+                    out_b1,
+                    other_head_intent,
+                    other_head_receipt,
+                    reply_intent_head_a,
+                    plan_rem,
+                    out_b2,
+                ),
+                1,
+            )
+        ]
+        still_adoptable = execute_v6_maintainer_command(
+            body=f"@reviewsensei override {ids[adopted_fp]} acceptable risk",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=still_adoptable_comments,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertTrue(still_adoptable.applied)
+        self.assertEqual(still_adoptable.resolved_fingerprints, (adopted_fp,))
 
 
 if __name__ == "__main__":
