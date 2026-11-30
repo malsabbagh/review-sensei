@@ -34,16 +34,21 @@ from .v6_pagination import NoProgressGuard, StabilityVerifiedPaginator
 from .v6_recovery_ledger import (
     MAINTAINER_STATE_SCHEMA,
     AdvisoryProgressHint,
+    BatchAttemptRecord,
+    BatchDispatchRecord,
     BatchOutputRecord,
     BatchPlanManifestRecord,
     BatchPlanPartRecord,
     BatchPlanRecord,
+    CompletionReceiptRecord,
     MaintainerStateRecord,
     ResultManifestRecord,
     ResultPartRecord,
     UnresolvedResultRecord,
     V6LedgerIntegrityError,
     V6LedgerRecord,
+    WriteIntentRecord,
+    _to_json_compatible,
     canonical_sha256,
     extract_v6_record_markers,
     format_v6_record_comment,
@@ -52,7 +57,10 @@ from .v6_recovery_ledger import (
     redact_secrets,
     verify_app_authored_record,
 )
-from .v6_remaining_review import reconstruct_split_batch_plan
+from .v6_remaining_review import (
+    compute_plan_content_sha256,
+    reconstruct_split_batch_plan,
+)
 from .v6_transport import DualCredentialGitHubClient, DualCredentialResponse
 
 _DEFAULT_APP_SLUG = "reviewsensei[bot]"
@@ -550,6 +558,7 @@ def load_v6_maintainer_state(
     # A checkpoint has no head field. Route it through its App-authored plan before
     # the head-local reader verifies its batch and (for split plans) its parts.
     checkpoint_heads: dict[tuple[str, str], set[str]] = {}
+    op_heads: dict[str, set[str]] = {}
     for _, _, rec in records:
         if (
             isinstance(rec, (BatchPlanRecord, BatchPlanManifestRecord))
@@ -563,13 +572,31 @@ def load_v6_maintainer_state(
             checkpoint_heads.setdefault((rec.operation_id, digest), set()).add(
                 rec.pr_head_sha
             )
+            op_heads.setdefault(rec.operation_id, set()).add(rec.pr_head_sha)
+        elif (
+            isinstance(
+                rec,
+                (
+                    UnresolvedResultRecord,
+                    ResultManifestRecord,
+                    WriteIntentRecord,
+                ),
+            )
+            and rec.pr_head_sha in heads
+        ):
+            op_heads.setdefault(rec.operation_id, set()).add(rec.pr_head_sha)
     by_head: dict[str, list[tuple[int, int | None, V6LedgerRecord]]] = {
         head: [] for head in heads
     }
     for entry in records:
         rec = entry[2]
-        if isinstance(rec, BatchOutputRecord):
+        if isinstance(
+            rec, (BatchOutputRecord, BatchDispatchRecord, BatchAttemptRecord)
+        ):
             for head in checkpoint_heads.get((rec.operation_id, rec.plan_sha256), ()):
+                by_head[head].append(entry)
+        elif isinstance(rec, CompletionReceiptRecord):
+            for head in op_heads.get(rec.operation_id, ()):
                 by_head[head].append(entry)
         elif (record_head := getattr(rec, "pr_head_sha", None)) in by_head:
             by_head[record_head].append(entry)
@@ -659,21 +686,21 @@ def _finding_from_mapping(
 
 def _restore_result_manifest(
     man: ResultManifestRecord,
-    part_map: Mapping[int, ResultPartRecord],
+    part_by_id: Mapping[str, ResultPartRecord],
     *,
     owner: str | None,
     repo: str | None,
     pull_request: int | None,
 ) -> UnresolvedResultRecord | None:
-    part_count = len(man.part_record_ids)
-    if any(idx not in part_map for idx in range(part_count)):
+    if any(pid not in part_by_id for pid in man.part_record_ids):
         return None
-    ordered = [part_map[idx] for idx in range(part_count)]
-    if tuple(p.record_id for p in ordered) != man.part_record_ids:
+    ordered = [part_by_id[pid] for pid in man.part_record_ids]
+    if any(
+        p.part_index != idx or p.part_count != len(ordered)
+        for idx, p in enumerate(ordered)
+    ):
         return None
     if "binding" in man.manifest:
-        if not owner or not repo or pull_request is None:
-            return None
         return _reconstruct_partitioned_unresolved_record(
             owner=owner,
             repo=repo,
@@ -685,6 +712,8 @@ def _restore_result_manifest(
     findings_list: list[Mapping[str, Any]] = []
     envelope_parts: dict[str, Any] | None = None
     for part in ordered:
+        if canonical_sha256(_to_json_compatible(part.part_payload)) != part.part_sha256:
+            return None
         payload = dict(part.part_payload)
         if "findings" in payload and isinstance(payload["findings"], (list, tuple)):
             if envelope_parts is None:
@@ -728,12 +757,19 @@ def _ordered_results(
     repo: str | None,
     pull_request: int | None,
 ) -> tuple[list[UnresolvedResultRecord], int]:
-    parts_by_op: dict[tuple[str, str, str], dict[int, ResultPartRecord]] = {}
+    parts_by_op: dict[tuple[str, str, str], dict[str, ResultPartRecord]] = {}
+    conflicting_part_ids: set[tuple[str, str, str, str]] = set()
     for rec in records:
         if isinstance(rec, ResultPartRecord):
-            parts_by_op.setdefault(
-                (rec.operation_id, rec.pr_head_sha, rec.payload_sha256), {}
-            )[rec.part_index] = rec
+            key = (rec.operation_id, rec.pr_head_sha, rec.payload_sha256)
+            bucket = parts_by_op.setdefault(key, {})
+            existing = bucket.get(rec.record_id)
+            if existing is not None and existing != rec:
+                conflicting_part_ids.add((*key, rec.record_id))
+            else:
+                bucket[rec.record_id] = rec
+    for op_id, pr_head, payload_sha, rid in conflicting_part_ids:
+        parts_by_op.get((op_id, pr_head, payload_sha), {}).pop(rid, None)
 
     reconstructed: list[UnresolvedResultRecord] = []
     excluded_manifests = 0
@@ -742,11 +778,11 @@ def _ordered_results(
             reconstructed.append(man)
         if not isinstance(man, ResultManifestRecord):
             continue
-        part_map = parts_by_op.get(
+        part_by_id = parts_by_op.get(
             (man.operation_id, man.pr_head_sha, man.payload_sha256), {}
         )
         restored = _restore_result_manifest(
-            man, part_map, owner=owner, repo=repo, pull_request=pull_request
+            man, part_by_id, owner=owner, repo=repo, pull_request=pull_request
         )
         if restored is not None:
             reconstructed.append(restored)
@@ -826,6 +862,116 @@ class _LedgerHeadSnapshot:
         return f"Excluded {' and '.join(exclusions)} on this head because the saved parts could not be verified."
 
 
+def _plan_content_sha256(plan: BatchPlanRecord) -> str:
+    return compute_plan_content_sha256(
+        base_sha=plan.base_sha,
+        merge_base_sha=plan.merge_base_sha,
+        pr_head_sha=plan.pr_head_sha,
+        inventory_sha256=plan.inventory_sha256,
+        policy_digest=plan.policy_digest,
+        configuration_digest=plan.configuration_digest,
+        batches=plan.batches,
+        non_text_changes=plan.non_text_changes,
+    )
+
+
+def _select_outputs_on_head(
+    *,
+    all_records: Sequence[V6LedgerRecord],
+    plan_history: Sequence[BatchPlanRecord | None],
+    checkpoint_history: Sequence[BatchOutputRecord],
+    unresolved_on_head: Sequence[UnresolvedResultRecord],
+    head_sha: str,
+) -> tuple[list[BatchOutputRecord], dict[str, BatchOutputRecord]]:
+    """Collect active checkpoints for ``latest_plan``, adopting eligible prior same-head batches."""
+    plans = [p for p in plan_history if p is not None]
+    if not plans:
+        return [], {}
+    latest_plan = plans[0]
+    latest_op_id = latest_plan.operation_id
+    latest_plan_sha = canonical_sha256(record_to_dict(latest_plan))
+    latest_content_sha = _plan_content_sha256(latest_plan)
+
+    closed_ops: set[str] = {
+        rec.operation_id
+        for rec in all_records
+        if (isinstance(rec, WriteIntentRecord) and rec.pr_head_sha == head_sha)
+        or isinstance(rec, CompletionReceiptRecord)
+    }
+    for u in unresolved_on_head:
+        if any(
+            isinstance(entry, Mapping)
+            and "_v6_review_envelope" in entry
+            and entry.get("review_status") == "complete"
+            for entry in u.findings_payload
+        ):
+            closed_ops.add(u.operation_id)
+
+    touched_batches_by_plan: dict[tuple[str, str], set[str]] = {}
+    for rec in all_records:
+        if isinstance(
+            rec, (BatchOutputRecord, BatchDispatchRecord, BatchAttemptRecord)
+        ):
+            touched_batches_by_plan.setdefault(
+                (rec.operation_id, rec.plan_sha256), set()
+            ).add(rec.batch_id)
+
+    outputs_by_plan: dict[tuple[str, str], list[BatchOutputRecord]] = {}
+    for out in checkpoint_history:
+        outputs_by_plan.setdefault((out.operation_id, out.plan_sha256), []).append(out)
+
+    selected_ids: set[int] = set()
+    current_checkpoints: dict[str, BatchOutputRecord] = {}
+    for out in outputs_by_plan.get((latest_op_id, latest_plan_sha), ()):
+        selected_ids.add(id(out))
+        previous = current_checkpoints.get(out.batch_id)
+        if previous is None or out.attempt >= previous.attempt:
+            current_checkpoints[out.batch_id] = out
+
+    taken_batch_ids = set(
+        touched_batches_by_plan.get((latest_op_id, latest_plan_sha), ())
+    )
+
+    for plan_entry in plan_history[1:]:
+        if plan_entry is None:
+            break
+        prior_op_id = plan_entry.operation_id
+        if prior_op_id == latest_op_id:
+            continue
+        if prior_op_id in closed_ops:
+            break
+        if _plan_content_sha256(plan_entry) != latest_content_sha:
+            continue
+        prior_plan_sha = canonical_sha256(record_to_dict(plan_entry))
+        prior_outputs = outputs_by_plan.get((prior_op_id, prior_plan_sha), ())
+        by_batch_attempt: dict[tuple[str, int], list[BatchOutputRecord]] = {}
+        max_attempt_by_batch: dict[str, int] = {}
+        for out in prior_outputs:
+            by_batch_attempt.setdefault((out.batch_id, out.attempt), []).append(out)
+            prev_att = max_attempt_by_batch.get(out.batch_id)
+            if prev_att is None or out.attempt > prev_att:
+                max_attempt_by_batch[out.batch_id] = out.attempt
+        for batch in plan_entry.batches:
+            bid = batch["batch_id"]
+            if bid in taken_batch_ids:
+                continue
+            max_att = max_attempt_by_batch.get(bid)
+            if max_att is None:
+                continue
+            recs = by_batch_attempt[(bid, max_att)]
+            if len({canonical_sha256(record_to_dict(r)) for r in recs}) != 1:
+                continue
+            chosen = recs[-1]
+            if chosen.review_status != "complete":
+                continue
+            selected_ids.add(id(chosen))
+            current_checkpoints[bid] = chosen
+            taken_batch_ids.add(bid)
+
+    outputs_on_head = [out for out in checkpoint_history if id(out) in selected_ids]
+    return outputs_on_head, current_checkpoints
+
+
 def _collect_ledger_snapshot(
     records_with_meta: Sequence[tuple[int, int | None, V6LedgerRecord]],
     *,
@@ -884,14 +1030,13 @@ def _collect_ledger_snapshot(
         latest_op_id = latest_plan.operation_id
     elif unresolved_on_head:
         latest_op_id = unresolved_on_head[-1].operation_id
-    latest_plan_sha = (
-        canonical_sha256(record_to_dict(latest_plan)) if latest_plan else None
+    outputs_on_head, current_checkpoints = _select_outputs_on_head(
+        all_records=all_records,
+        plan_history=plan_history,
+        checkpoint_history=checkpoint_history,
+        unresolved_on_head=unresolved_on_head,
+        head_sha=head_sha,
     )
-    outputs_on_head = [
-        out
-        for out in checkpoint_history
-        if out.operation_id == latest_op_id and out.plan_sha256 == latest_plan_sha
-    ]
     unresolved_for_latest = [
         u for u in unresolved_on_head if u.operation_id == latest_op_id
     ]
@@ -933,11 +1078,6 @@ def _collect_ledger_snapshot(
             other_targets[parsed.target] = None
 
     latest_result = unresolved_for_latest[-1] if unresolved_for_latest else None
-    current_checkpoints: dict[str, BatchOutputRecord] = {}
-    for out in outputs_on_head:
-        previous = current_checkpoints.get(out.batch_id)
-        if previous is None or out.attempt >= previous.attempt:
-            current_checkpoints[out.batch_id] = out
     for out in checkpoint_history:
         for item in out.findings:
             _add_finding_dict(

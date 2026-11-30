@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import unittest
 from collections.abc import Mapping
 from dataclasses import replace
@@ -18,11 +19,16 @@ from review_sensei_github.v6_maintainer_commands import (
     latest_v6_batch_plan,
     load_v6_maintainer_state,
 )
-from review_sensei_github.v6_recovery_engine import _split_batch_plan_into_parts
+from review_sensei_github.v6_recovery_engine import (
+    _partition_storage_id,
+    _split_batch_plan_into_parts,
+)
 from review_sensei_github.v6_recovery_ledger import (
     MAINTAINER_STATE_SCHEMA,
     VALID_V6_RECORD_SCHEMAS,
     AdvisoryProgressHint,
+    BatchAttemptRecord,
+    BatchDispatchRecord,
     BatchOutputRecord,
     BatchPlanRecord,
     CompletionReceiptRecord,
@@ -40,6 +46,7 @@ from review_sensei_github.v6_recovery_ledger import (
 )
 from review_sensei_github.v6_transport import DualCredentialGitHubClient
 
+from review_sensei.bounded_evidence import evidence_manifest, partition_evidence
 from review_sensei.context import finding_lifecycle_for_comment
 from review_sensei.errors import ReviewInputError
 from review_sensei.human_assessment import finding_instance_fingerprint
@@ -1760,6 +1767,435 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         )
         self.assertEqual(non_cmd.action, "not-a-command")
         self.assertFalse(non_cmd.applied)
+
+    def _build_multipart_result_records(
+        self,
+        *,
+        operation_id: str,
+        head_sha: str,
+        findings: list[dict[str, Any]],
+        review_status: str = "complete",
+        owner: str = OWNER,
+        repo: str = REPO,
+        pull_request: int = PR_NUMBER,
+    ) -> tuple[list[ResultPartRecord], ResultManifestRecord]:
+        # Deterministic incompressible padding forces zlib payload across >= 2 evidence-part-v1 chunks.
+        incompressible = "".join(
+            hashlib.sha256(f"chunk:{i}".encode("utf-8")).hexdigest() for i in range(900)
+        )
+        envelope = {
+            "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
+            "review_body": f"Review summary {incompressible}",
+            "event": "COMMENT",
+            "comments": [
+                {
+                    "path": f["path"],
+                    "line": f.get("line"),
+                    "side": f.get("side", "RIGHT"),
+                    "body": f["body"],
+                }
+                for f in findings
+            ],
+            "findings": findings,
+            "provider": "openai-compatible",
+            "model": "gpt-4o-mini",
+            "review_status": review_status,
+            "content_digest": "d" * 64,
+        }
+        findings_tuple = (envelope,)
+        payload_sha256 = canonical_sha256(findings_tuple)
+        binding = {
+            "repository": f"{owner}/{repo}",
+            "repository_id": 12345,
+            "pull_request": pull_request,
+            "base_sha": BASE_SHA,
+            "head_sha": head_sha,
+            "policy_digest": "a" * 64,
+            "configuration_digest": "c" * 64,
+            "generation": 0,
+            "producer": f"github-bot:{APP_ID}",
+            "purpose": "evidence",
+            "schema_version": "1.0",
+        }
+        envelope_doc = {"findings_payload": [envelope]}
+        raw_parts = partition_evidence(envelope_doc, binding=binding, item_count=1)
+        self.assertGreaterEqual(len(raw_parts), 2)
+        part_recs: list[ResultPartRecord] = []
+        storage_ids: list[str] = []
+        for idx, part_dict in enumerate(raw_parts):
+            rec_id = f"result-part:{operation_id}:{head_sha[:12]}:{idx:03d}"
+            storage_ids.append(_partition_storage_id(idx, rec_id))
+            part_recs.append(
+                ResultPartRecord(
+                    record_id=rec_id,
+                    operation_id=operation_id,
+                    pr_head_sha=head_sha,
+                    payload_sha256=payload_sha256,
+                    part_index=idx,
+                    part_count=len(raw_parts),
+                    part_sha256=canonical_sha256(part_dict),
+                    part_payload=part_dict,
+                )
+            )
+        manifest_dict = evidence_manifest(
+            envelope_doc,
+            binding=binding,
+            item_count=1,
+            parts=raw_parts,
+            storage_ids=tuple(storage_ids),
+        )
+        manifest_rec = ResultManifestRecord(
+            record_id=f"result-manifest:{operation_id}:{head_sha[:12]}",
+            operation_id=operation_id,
+            pr_head_sha=head_sha,
+            payload_sha256=payload_sha256,
+            part_record_ids=tuple(p.record_id for p in part_recs),
+            part_comment_ids=tuple(100 + idx for idx in range(len(part_recs))),
+            manifest=manifest_dict,
+            required_evidence_digests=(),
+        )
+        return part_recs, manifest_rec
+
+    def test_multipart_evidence_part_v1_manifest_resolves_with_and_without_pr_coords(
+        self,
+    ) -> None:
+        finding_a = ReviewComment(
+            "src/a.py", 12, "Unchecked None return.", blocking=True
+        )
+        finding_b = ReviewComment(
+            "src/b.py", 24, "Missing lock release.", blocking=True
+        )
+        fp_a = finding_instance_fingerprint(finding_a)
+        fp_b = finding_instance_fingerprint(finding_b)
+        ids = assign_finding_identifiers([fp_a, fp_b])
+
+        parts, manifest = self._build_multipart_result_records(
+            operation_id="op-multipart",
+            head_sha=HEAD_A,
+            findings=[finding_a.to_dict(), finding_b.to_dict()],
+        )
+        comments = [
+            _app_comment(format_v6_record_marker(rec), comment_id=idx)
+            for idx, rec in enumerate((*parts, manifest), 1)
+        ]
+
+        # Dry-running with comments only (owner/repo/pull_request omitted) decodes multi-part evidence-part-v1.
+        dry_run = execute_v6_maintainer_command(
+            body=f"@reviewsensei override {ids[fp_a]} acceptable risk",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=comments,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertTrue(dry_run.applied)
+        self.assertEqual(dry_run.action, "accept-risk")
+        self.assertEqual(dry_run.resolved_fingerprints, (fp_a,))
+
+        # Passing matching PR coordinates succeeds too.
+        with_coords = execute_v6_maintainer_command(
+            body=f"@reviewsensei override {ids[fp_b]} acceptable risk",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=comments,
+            owner=OWNER,
+            repo=REPO,
+            pull_request=PR_NUMBER,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertTrue(with_coords.applied)
+        self.assertEqual(with_coords.resolved_fingerprints, (fp_b,))
+
+        # Mismatched PR coordinates fail closed and exclude the manifest.
+        wrong_repo = execute_v6_maintainer_command(
+            body=f"@reviewsensei override {ids[fp_a]} acceptable risk",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=comments,
+            owner=OWNER,
+            repo="other-repo",
+            pull_request=PR_NUMBER,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertFalse(wrong_repo.applied)
+        self.assertEqual(wrong_repo.diagnostic, "v6_disposition_target_not_found")
+        self.assertIn("Excluded 1 saved result manifest", wrong_repo.reply_body)
+
+    def test_review_remaining_adopted_batches_allow_override_and_preserve_scoping(
+        self,
+    ) -> None:
+        earlier_head_finding = ReviewComment(
+            "src/old.py", 5, "Stale commit issue.", blocking=True
+        )
+        adopted_finding = ReviewComment(
+            "src/adopted.py", 18, "SQL injection in adopted batch.", blocking=True
+        )
+        new_batch_finding = ReviewComment(
+            "src/new.py", 33, "Path traversal in remaining batch.", blocking=True
+        )
+        adopted_fp = finding_instance_fingerprint(adopted_finding)
+        new_fp = finding_instance_fingerprint(new_batch_finding)
+        earlier_fp = finding_instance_fingerprint(earlier_head_finding)
+        ids = assign_finding_identifiers([adopted_fp, new_fp, earlier_fp])
+
+        earlier_head_rec = _unresolved_record(
+            head_sha=HEAD_B,
+            op_id="op-head-b",
+            findings=[earlier_head_finding.to_dict()],
+        )
+
+        # Initial run on HEAD_A planned 2 batches, completed batch-1, stopped on batch-2.
+        plan_init = BatchPlanRecord(
+            record_id="plan:op-init",
+            operation_id="op-init",
+            base_sha=BASE_SHA,
+            merge_base_sha=BASE_SHA,
+            pr_head_sha=HEAD_A,
+            inventory_sha256=INV_SHA_1,
+            policy_digest="a" * 64,
+            configuration_digest="c" * 64,
+            max_provider_calls=1,
+            batches=(
+                {
+                    "batch_id": "batch-1",
+                    "primary_hunk_ids": ["h1"],
+                    "paths": ["src/adopted.py"],
+                },
+                {
+                    "batch_id": "batch-2",
+                    "primary_hunk_ids": ["h2"],
+                    "paths": ["src/new.py"],
+                },
+            ),
+        )
+        plan_init_sha = canonical_sha256(record_to_dict(plan_init))
+        out_b1 = BatchOutputRecord(
+            record_id="out:op-init:b1",
+            operation_id="op-init",
+            batch_id="batch-1",
+            plan_sha256=plan_init_sha,
+            hunk_ids_reviewed=("h1",),
+            findings=(adopted_finding.to_dict(),),
+            summary="Batch 1 complete",
+            provider="openai-compatible",
+        )
+        stop_b2 = BatchAttemptRecord(
+            record_id="att:op-init:b2",
+            operation_id="op-init",
+            batch_id="batch-2",
+            attempt=1,
+            plan_sha256=plan_init_sha,
+            status="partial",
+            provider_calls=1,
+            diagnostic="v6_batch_partial:provider-call-budget",
+        )
+
+        # `@reviewsensei review remaining` on HEAD_A adopts batch-1 and completes batch-2.
+        plan_rem = replace(
+            plan_init,
+            record_id="plan:op-remaining",
+            operation_id="op-remaining",
+        )
+        plan_rem_sha = canonical_sha256(record_to_dict(plan_rem))
+        out_b2 = BatchOutputRecord(
+            record_id="out:op-remaining:b2",
+            operation_id="op-remaining",
+            batch_id="batch-2",
+            plan_sha256=plan_rem_sha,
+            hunk_ids_reviewed=("h2",),
+            findings=(new_batch_finding.to_dict(),),
+            summary="Batch 2 complete",
+            provider="openai-compatible",
+        )
+
+        # 1. Even BEFORE result-manifest lands (latest_result is None), adopted batch-1 is current!
+        pre_manifest_comments = [
+            _app_comment(format_v6_record_marker(rec), comment_id=idx)
+            for idx, rec in enumerate(
+                (earlier_head_rec, plan_init, out_b1, stop_b2, plan_rem, out_b2), 1
+            )
+        ]
+        pre_status = execute_v6_maintainer_command(
+            body="@reviewsensei review status",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=pre_manifest_comments,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertIn("Open blocking findings**: 2", pre_status.reply_body)
+        self.assertIn("2/2 complete, 0 remaining", pre_status.reply_body)
+
+        pre_override = execute_v6_maintainer_command(
+            body=f"@reviewsensei override {ids[adopted_fp]} acceptable risk",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=pre_manifest_comments,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertTrue(pre_override.applied)
+        self.assertEqual(pre_override.resolved_fingerprints, (adopted_fp,))
+
+        # 2. AFTER review remaining publishes multi-part evidence-part-v1 result-manifest + receipt:
+        parts, manifest = self._build_multipart_result_records(
+            operation_id="op-remaining",
+            head_sha=HEAD_A,
+            findings=[adopted_finding.to_dict(), new_batch_finding.to_dict()],
+        )
+        intent = WriteIntentRecord(
+            record_id="intent:op-remaining",
+            operation_id="op-remaining",
+            writer_epoch=1,
+            pr_head_sha=HEAD_A,
+            effect_kind="pr_review_publish",
+            payload_sha256=manifest.payload_sha256,
+            target_digest="t-rem",
+        )
+        receipt = CompletionReceiptRecord(
+            record_id="receipt:op-remaining",
+            operation_id="op-remaining",
+            writer_epoch=1,
+            github_effect_id=6120456402,
+            payload_sha256=manifest.payload_sha256,
+            completed_at="2026-11-30T21:00:00Z",
+        )
+        published_comments = [
+            *pre_manifest_comments,
+            *(
+                _app_comment(format_v6_record_marker(rec), comment_id=10 + idx)
+                for idx, rec in enumerate((*parts, manifest, intent, receipt), 1)
+            ),
+        ]
+
+        override_adopted = execute_v6_maintainer_command(
+            body=f"@reviewsensei override {ids[adopted_fp]} acceptable risk",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=published_comments,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertTrue(override_adopted.applied)
+        self.assertEqual(override_adopted.resolved_fingerprints, (adopted_fp,))
+
+        override_new = execute_v6_maintainer_command(
+            body=f"@reviewsensei accept-risk {new_fp} --reason bounded",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=published_comments,
+            owner=OWNER,
+            repo=REPO,
+            pull_request=PR_NUMBER,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertTrue(override_new.applied)
+        self.assertEqual(override_new.resolved_fingerprints, (new_fp,))
+
+        # Earlier commit head finding STILL fails with v6_disposition_target_earlier_head.
+        stale_head = execute_v6_maintainer_command(
+            body=f"@reviewsensei override {ids[earlier_fp]} acceptable risk",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=published_comments,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertFalse(stale_head.applied)
+        self.assertEqual(stale_head.diagnostic, "v6_disposition_target_earlier_head")
+
+        # 3. Closed prior publication window or re-dispatched batch on same head is NOT adopted.
+        closed_intent = WriteIntentRecord(
+            record_id="intent:op-init",
+            operation_id="op-init",
+            writer_epoch=1,
+            pr_head_sha=HEAD_A,
+            effect_kind="pr_review_publish",
+            payload_sha256="e" * 64,
+            target_digest="t-init",
+        )
+        rescan_plan = replace(
+            plan_init, record_id="plan:rescan", operation_id="op-rescan"
+        )
+        rescan_after_closed = [
+            _app_comment(format_v6_record_marker(rec), comment_id=idx)
+            for idx, rec in enumerate(
+                (plan_init, out_b1, closed_intent, rescan_plan), 1
+            )
+        ]
+        superseded_closed = execute_v6_maintainer_command(
+            body=f"@reviewsensei override {ids[adopted_fp]} acceptable risk",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=rescan_after_closed,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertFalse(superseded_closed.applied)
+        self.assertEqual(
+            superseded_closed.diagnostic, "v6_disposition_target_superseded"
+        )
+
+        redispatch_b1 = BatchDispatchRecord(
+            record_id="disp:op-rescan:b1",
+            operation_id="op-rescan",
+            batch_id="batch-1",
+            attempt=1,
+            plan_sha256=canonical_sha256(record_to_dict(rescan_plan)),
+            prompt_sha256="f" * 64,
+            generation=1,
+        )
+        rescan_dispatched = [
+            _app_comment(format_v6_record_marker(rec), comment_id=idx)
+            for idx, rec in enumerate(
+                (plan_init, out_b1, rescan_plan, redispatch_b1), 1
+            )
+        ]
+        superseded_redispatch = execute_v6_maintainer_command(
+            body=f"@reviewsensei override {ids[adopted_fp]} acceptable risk",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=rescan_dispatched,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertFalse(superseded_redispatch.applied)
+        self.assertEqual(
+            superseded_redispatch.diagnostic, "v6_disposition_target_superseded"
+        )
 
 
 if __name__ == "__main__":
