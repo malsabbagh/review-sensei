@@ -1,6 +1,7 @@
 import json
 import unittest
 
+from review_sensei.errors import ReviewInputError
 from review_sensei.models import ReviewComment, ReviewResult
 from review_sensei.presentation import (
     ADVISORY_STATE,
@@ -84,6 +85,25 @@ class FindingIdentifierTests(unittest.TestCase):
         # A non-colliding fingerprint keeps the short readable form.
         single = assign_finding_identifiers([FINGERPRINT])
         self.assertEqual(single[FINGERPRINT], "RS-012345")
+
+    def test_full_digest_fallback_is_opt_in_and_local_to_the_collision(self):
+        left = "a" * 16 + "0" * 48
+        right = "a" * 16 + "1" * 48
+        other_left = "b" * 16 + "0" * 48
+        other_right = "b" * 16 + "1" * 48
+        digests = (left, right, other_left, other_right, FINGERPRINT)
+        with self.assertRaises(ReviewInputError):
+            assign_finding_identifiers(digests)
+        self.assertEqual(
+            assign_finding_identifiers(digests, full_fingerprint_on_collision=True),
+            {
+                left: f"RS-{left.upper()}",
+                right: f"RS-{right.upper()}",
+                other_left: f"RS-{other_left.upper()}",
+                other_right: f"RS-{other_right.upper()}",
+                FINGERPRINT: "RS-012345",
+            },
+        )
 
 
 class FindingRenderingTests(unittest.TestCase):
@@ -539,6 +559,20 @@ class ReviewMarkdownRenderingTests(unittest.TestCase):
 
         self.assertIn("Two lines.\nSecond line.", rendered)
         self.assertIn("plain body", rendered)
+
+    def test_optional_finding_ids_start_their_own_markdown_sections(self):
+        first, second = (
+            ReviewComment("report.txt", 2, body, blocking=True)
+            for body in ("Show the units.", "Show the totals.")
+        )
+        result = ReviewResult(
+            summary="Report", provider="fixture", comments=(first, second)
+        )
+        self.assertEqual(
+            render_review_markdown(result, finding_ids={second: "RS-222222"}),
+            "Report\n\n### Required fixes\n\n**report.txt:2**\n\n[required fix]\n\nShow the units."
+            "\n\n#### RS-222222\n\n**report.txt:2**\n\n[required fix]\n\nShow the totals.\n",
+        )
 
 
 if __name__ == "__main__":

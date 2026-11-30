@@ -188,6 +188,19 @@ findings in the review.
 @reviewsensei verify
 ```
 
+In the v6 source candidate, each finding ID binds its path, line, side and complete explanation
+on the reviewed head. The review body shows the ID beside the finding. Review
+status also lists the IDs of open findings from saved reviews. Exact duplicates
+share a target. A historical lifecycle fingerprint can identify one instance
+when its mapping is unique. If several instances share it, the command reports
+their IDs and records no decisions from that request. Saved ambiguous decisions
+remain in the ledger and leave the findings open.
+
+For an older inline thread on the current head with only a lifecycle marker,
+ReviewSensei matches the original path, line, side and full explanation to the
+saved finding. A thread that requires human clearance stays open when that
+match is missing or its instance marker is unreadable.
+
 The compatible snapshot writer preserves all audit fields in authenticated,
 immutable parts and commits one complete inventory reference in the session.
 It does not remove the ten-ID command limit, increase the request budget, or

@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 from .models import ReviewComment, ReviewInputError, ReviewResult
@@ -232,8 +232,10 @@ def finding_identifier(fingerprint: str, *, hex_digits: int = _FINDING_ID_HEX) -
     return f"{FINDING_ID_PREFIX}{fingerprint[:hex_digits].upper()}"
 
 
-def assign_finding_identifiers(fingerprints: Iterable[str]) -> dict[str, str]:
-    """Assign unique stable IDs, extending only genuinely colliding prefixes."""
+def assign_finding_identifiers(
+    fingerprints: Iterable[str], *, full_fingerprint_on_collision: bool = False
+) -> dict[str, str]:
+    """Widen colliding IDs, optionally using full digests for unresolved collisions."""
 
     unique = list(dict.fromkeys(fingerprints))
     lengths = dict.fromkeys(unique, _FINDING_ID_HEX)
@@ -259,7 +261,16 @@ def assign_finding_identifiers(fingerprints: Iterable[str]) -> dict[str, str]:
                     )
                     widened = True
         if not widened:
-            raise ReviewInputError("finding identifier collision cannot be resolved")
+            if not full_fingerprint_on_collision:
+                raise ReviewInputError(
+                    "finding identifier collision cannot be resolved"
+                )
+            for group in collisions:
+                for fingerprint in group:
+                    identifiers[fingerprint] = finding_identifier(
+                        fingerprint, hex_digits=len(fingerprint)
+                    )
+            return identifiers
 
 
 def _code_spans(line: str) -> list[tuple[str, bool]]:
@@ -994,7 +1005,9 @@ def render_markdown_finding(comment: ReviewComment) -> str:
     )
 
 
-def render_review_markdown(result: ReviewResult) -> str:
+def render_review_markdown(
+    result: ReviewResult, *, finding_ids: Mapping[ReviewComment, str] | None = None
+) -> str:
     """Render one validated review result as readable Markdown.
 
     Provider text passes through :func:`escape_markdown_text` at this sink, so
@@ -1015,6 +1028,8 @@ def render_review_markdown(result: ReviewResult) -> str:
         parts.append("")
         parts.append(f"### {title}")
         for comment in group:
+            if finding_ids is not None and (identifier := finding_ids.get(comment)):
+                parts.extend(["", f"#### {escape_markdown_label(identifier)}"])
             parts.extend(["", render_markdown_finding(comment)])
     return "\n".join(parts) + "\n"
 

@@ -764,3 +764,37 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
                     self.assertNotIn("fixture detail", summary[0])
                     if isinstance(proof_error, GitHubHTTPPermissionError):
                         self.assertIn("permission", summary[0])
+
+    def test_unanchored_summary_matches_findings_under_subheadings(self) -> None:
+        from review_sensei_github.v6_finding_targets import (
+            FindingTarget,
+            FindingTargets,
+        )
+        from review_sensei_github.v6_fresh_analysis import serialize_v6_finding
+        from review_sensei_github.v6_native_review_placement import (
+            place_review_comments,
+        )
+
+        first = ReviewComment("src/a.py", None, "First file finding.", side="FILE")
+        second = ReviewComment("src/b.py", None, "Second file finding.", side="FILE")
+        result = ReviewResult(
+            summary="Summary",
+            comments=(first, second),
+            provider="fixture",
+            review_status="complete",
+        )
+        targets = {c: FindingTarget.for_comment(c) for c in (first, second)}
+        ids = FindingTargets(targets.values()).identifiers()
+        body = render_review_markdown(
+            result, finding_ids={c: ids[t.instance] for c, t in targets.items()}
+        ).strip()
+        summary, inline, overflow = place_review_comments(
+            body,
+            [serialize_v6_finding(first), serialize_v6_finding(second)],
+            saved_findings=[serialize_v6_finding(first), serialize_v6_finding(second)],
+            load_diff_files=None,
+            max_inline=10,
+        )
+        self.assertEqual(summary, body)
+        self.assertEqual(inline, [])
+        self.assertEqual(overflow, [])

@@ -26,7 +26,7 @@ _SavedRow = tuple[ReviewComment, Mapping[str, Any]]
 # paragraphs. Only a full bold location followed by the writer's classification
 # paragraph starts a finding. Section headings can also separate saved content.
 _RENDERED_SECTION_BREAK = re.compile(
-    r"\n\n(?=### [^\n]+(?:\n\n|\Z)|"
+    r"\n\n(?=#{3,4} [^\n]+(?:\n\n|\Z)|"
     r"\*\*[^\n]+\*\*\n\n\[(?:required fix|required decision|optional)\]"
     r"(?: \[[^\n]*\])?\n\n)"
 )
