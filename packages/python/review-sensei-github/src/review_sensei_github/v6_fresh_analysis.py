@@ -1956,6 +1956,111 @@ def _load_trusted_configuration(policy_root: Path | None) -> ProductConfiguratio
     return default_configuration(root=policy_root)
 
 
+V6_FINDING_CLASSIFICATION = "validated-inputs-v1"
+V6_REVIEW_ENVELOPE_VERSION = "reviewsensei:v6:review_envelope:v1"
+_REVIEW_ENVELOPE_HINT_KEYS = frozenset(
+    {"_v6_review_envelope", "review_body", "comments", "event"}
+)
+
+
+def serialize_v6_finding(comment: ReviewComment) -> dict[str, object]:
+    """Retain the original proposal and admission, including explicit nulls."""
+    return {
+        **comment.to_dict(),
+        "line": comment.line,
+        "side": comment.side,
+        "blocking": comment.blocking,
+        "effective_blocking": comment.effective_blocking,
+        "needs_human": comment.needs_human,
+    }
+
+
+def restore_v6_finding(finding: Mapping[str, Any]) -> ReviewComment:
+    if not {"blocking", "effective_blocking", "needs_human"}.issubset(finding):
+        raise ReviewInputError("Missing recorded finding classification")
+    return ReviewComment(**finding)
+
+
+def v6_review_envelope_from_payloads(
+    payloads: Sequence[Mapping[str, Any]],
+) -> Mapping[str, Any] | None:
+    """Distinguish standalone payloads from a single supported review envelope."""
+    if not all(isinstance(item, Mapping) for item in payloads):
+        raise ReviewInputError(
+            "malformed v6 review payload", diagnostic="v6_invalid_review_envelope"
+        )
+    if not any(_REVIEW_ENVELOPE_HINT_KEYS.intersection(item) for item in payloads):
+        return None
+    if len(payloads) != 1:
+        raise ReviewInputError(
+            "review envelope findings_payload must contain exactly one envelope mapping",
+            diagnostic="v6_invalid_review_envelope",
+        )
+    envelope = payloads[0]
+    if envelope.get("_v6_review_envelope") != V6_REVIEW_ENVELOPE_VERSION:
+        raise ReviewInputError(
+            "malformed v6 review envelope", diagnostic="v6_invalid_review_envelope"
+        )
+    return envelope
+
+
+def require_saved_review_classification(payloads: Sequence[Mapping[str, Any]]) -> None:
+    """Require the assembly-time classification proof before reusing a batch verdict."""
+    envelope = v6_review_envelope_from_payloads(payloads)
+    if envelope is None:
+        return
+    # Accepted coverage can qualify a partial review for the same verdict.
+    if envelope.get("review_status") in ("complete", "partial"):
+        require_classified_review_findings(envelope)
+
+
+def require_classified_review_findings(envelope: Mapping[str, Any]) -> None:
+    """Verify the source classification before using findings from a saved review."""
+    findings = envelope.get("findings")
+    if (
+        envelope.get("finding_classification") == V6_FINDING_CLASSIFICATION
+        and isinstance(findings, list)
+        and all(isinstance(row, Mapping) for row in findings)
+    ):
+        try:
+            comments = tuple(restore_v6_finding(row) for row in findings)
+            if "review_verdict" in envelope:
+                verdict = ReviewVerdict.from_dict(envelope["review_verdict"])
+                if verdict.restore_comments(comments) != comments:
+                    raise ReviewInputError("Conflicting saved finding admission")
+            return
+        except (ReviewInputError, TypeError):
+            pass
+    raise ReviewInputError(
+        "The saved review does not establish its original finding classification.",
+        diagnostic="v6_batch_findings_unverified",
+    )
+
+
+def v6_inline_comment_body(
+    comment: ReviewComment,
+    result: ReviewResult,
+    publication_scope: tuple[int, int, str, str] | None,
+) -> str:
+    """Render the exact native body used for publication and receipt verification."""
+    if publication_scope is None:
+        return comment.body
+    repo_id, pr, head, base = publication_scope
+    marker = finding_marker(
+        repository_id=repo_id,
+        pull_request=pr,
+        head_sha=head,
+        base_sha=base,
+        result=result,
+        blocking=comment.blocks_approval,
+        needs_human=comment.needs_human,
+        fingerprint=finding_lifecycle_for_comment(comment).fingerprint,
+    )
+    # Finding prose is display text. Only the publisher supplies scope.
+    body = comment.body.replace("<!-- reviewsensei:", "&lt;!-- reviewsensei:")
+    return f"{body}\n\n{finding_instance_marker(comment)}\n\n{marker}"
+
+
 def _review_result_to_unresolved_payload(
     result: ReviewResult,
     *,
@@ -1973,45 +2078,24 @@ def _review_result_to_unresolved_payload(
     inline_comments: list[dict[str, Any]] = []
     for comment in result.comments:
         if comment.line is not None and comment.side in {"LEFT", "RIGHT"}:
-            body = comment.body
-            if publication_scope is not None:
-                repo_id, pr, head, base = publication_scope
-                lifecycle = finding_lifecycle_for_comment(comment)
-                marker = finding_marker(
-                    repository_id=repo_id,
-                    pull_request=pr,
-                    head_sha=head,
-                    base_sha=base,
-                    result=result,
-                    blocking=comment.blocks_approval,
-                    needs_human=comment.needs_human,
-                    fingerprint=lifecycle.fingerprint,
-                )
-                # Finding prose is display text. Only the publisher supplies scope.
-                body = body.replace("<!-- reviewsensei:", "&lt;!-- reviewsensei:")
-                body = f"{body}\n\n{finding_instance_marker(comment)}\n\n{marker}"
             inline_comments.append(
                 {
                     "path": comment.path,
                     "line": comment.line,
                     "side": comment.side,
-                    "body": body,
+                    "body": v6_inline_comment_body(comment, result, publication_scope),
                 }
             )
-    findings: list[dict[str, Any]] = []
-    for comment in result.comments:
-        finding = dict(comment.to_dict())
-        if comment.effective_blocking is not None:
-            finding["effective_blocking"] = comment.effective_blocking
-        if comment.needs_human:
-            finding["needs_human"] = True
-        findings.append(finding)
     envelope: dict[str, Any] = {
-        "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
+        "_v6_review_envelope": V6_REVIEW_ENVELOPE_VERSION,
         "review_body": review_body,
         "event": "COMMENT",
         "comments": inline_comments,
-        "findings": findings,
+        # Only fresh or classification-verified batch inputs reach assembly.
+        # The App-authored result digest binds this assertion even for empty
+        # selections, where the final findings cannot describe their inputs.
+        "finding_classification": V6_FINDING_CLASSIFICATION,
+        "findings": [serialize_v6_finding(c) for c in result.comments],
         "file_inventory": [dict(entry) for entry in file_inventory],
         "provider": result.provider,
         "model": result.model,
