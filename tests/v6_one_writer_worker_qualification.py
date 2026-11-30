@@ -21,6 +21,7 @@ import shutil
 import signal
 import socket
 import socketserver
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -33,8 +34,10 @@ import urllib.parse
 import urllib.request
 import zipfile
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +46,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+from review_sensei_github.v6_coordinator_client import build_v6_slot_key
 from review_sensei_github.v6_recovery_ledger import (
     BatchAttemptRecord,
     BatchOutputRecord,
@@ -1907,6 +1911,12 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self.addCleanup(self._stop_gh_server)
 
         self.worker_log = self.tmp_path / "worker.log"
+
+    @cached_property
+    def worker_url(self) -> str:
+        return self._start_bridge()
+
+    def _start_bridge(self, slot_databases: dict[str, Path] | None = None) -> str:
         bridge_cfg = self.tmp_path / "bridge-config.json"
         bridge_cfg.write_text(
             json.dumps(
@@ -1915,6 +1925,9 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                     "keyPath": str(self.key_pem),
                     "logPath": str(self.worker_log),
                     "githubPort": self.gh_port,
+                    "slotDatabases": {
+                        key: str(path) for key, path in (slot_databases or {}).items()
+                    },
                     "env": {
                         "GITHUB_APP_ID": str(APP_ID),
                         "GITHUB_APP_PRIVATE_KEY": self.app_key_pem,
@@ -1938,7 +1951,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             text=True,
             env=bridge_env,
         )
-        self.addCleanup(self._stop_bridge_proc)
+        self.addCleanup(self._stop_bridge_proc, self.bridge_proc)
         assert self.bridge_proc.stdout is not None
         ready_line = self.bridge_proc.stdout.readline()
         if not ready_line:
@@ -1946,28 +1959,25 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                 self.bridge_proc.stderr.read() if self.bridge_proc.stderr else ""
             )
             raise RuntimeError(f"worker bridge failed to start: {stderr_text}")
-        self.worker_port = int(json.loads(ready_line)["port"])
-        self.worker_url = f"https://127.0.0.1:{self.worker_port}"
+        port = int(json.loads(ready_line)["port"])
+        return f"https://127.0.0.1:{port}"
 
     def _stop_gh_server(self) -> None:
         self.gh_server.shutdown()
         self.gh_server.server_close()
         self.gh_thread.join(timeout=5)
 
-    def _stop_bridge_proc(self) -> None:
-        if self.bridge_proc.poll() is None:
-            if self.bridge_proc.stdin is not None and not self.bridge_proc.stdin.closed:
-                self.bridge_proc.stdin.close()
+    @staticmethod
+    def _stop_bridge_proc(proc: subprocess.Popen[str]) -> None:
+        if proc.poll() is None:
+            if proc.stdin is not None and not proc.stdin.closed:
+                proc.stdin.close()
             try:
-                self.bridge_proc.wait(timeout=5)
+                proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                self.bridge_proc.terminate()
-                self.bridge_proc.wait(timeout=5)
-        for stream in (
-            self.bridge_proc.stdin,
-            self.bridge_proc.stdout,
-            self.bridge_proc.stderr,
-        ):
+                proc.terminate()
+                proc.wait(timeout=5)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
             if stream is not None and not stream.closed:
                 stream.close()
 
@@ -3315,6 +3325,15 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         return report
 
     def test_writer_mint_refusal_preserves_previous_owner_on_new_head(self) -> None:
+        slot_key = build_v6_slot_key(
+            host="github.com",
+            app_id=APP_ID,
+            installation_id=INSTALLATION_ID,
+            base_repo_id=REPO_ID,
+            pr_number=61,
+        )
+        db_path = self.tmp_path / "mint-refusal.sqlite"
+        self.worker_url = self._start_bridge({slot_key: db_path})
         provider, port = self._start_mock_provider()
         policy = self._write_trusted_policy("mint-refusal", port)
         pr = self.gh_state.ensure_pr(61)
@@ -3341,6 +3360,21 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                 pr["head_sha"] = head
             refused = self._push_review(61, head, run, policy)
             self.assertEqual(refused["diagnostic"], "v6_lease_unauthorized_tuple")
+            # A later acquisition can reconstruct a missing fence from the owner
+            # comment. Check the stored value as soon as each refusal returns.
+            with closing(
+                sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
+            ) as db:
+                row = db.execute(
+                    "SELECT unissued_predecessor FROM v6_pr_slot WHERE slot_key = ?",
+                    (slot_key,),
+                ).fetchone()
+            self.assertIsNotNone(row, f"missing slot after refusal at epoch {epoch}")
+            self.assertIsInstance(row[0], str, f"missing fence at epoch {epoch}")
+            self.assertEqual(
+                json.loads(row[0]),
+                {"reservation_epoch": epoch, "lease_epoch": 1, "head_sha": HEAD_SHA},
+            )
             self.assertEqual(self.gh_state.runner_mint_count, 1)
             self.assertEqual(provider.calls, first_calls)
             self.assertEqual(len(pr["comments"]), first_comments)
