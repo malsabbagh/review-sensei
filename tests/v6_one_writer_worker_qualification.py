@@ -2369,6 +2369,40 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                 slot,
             )
             self.assertEqual(self.gh_state.runner_mint_count, 1)
+            self.gh_state.refuse_writer_mint = True
+            refused = review(71, 714, HEAD_SHA_B)
+            self.gh_state.refuse_writer_mint = False
+            self.assertEqual(refused.returncode, 1, refused.stderr + refused.stdout)
+            self.assertEqual(self.gh_state.runner_mint_attempt_count, 2)
+            self.assertEqual(
+                json.loads(refused.stdout)["diagnostic"], "v6_lease_unauthorized_tuple"
+            )
+            # Read the replacement's fence before the next acquire can recover
+            # it from the owner comment. The interrupted run never owned head B.
+            db_path = slot_databases[slot["slot_key"]]
+            with closing(
+                sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
+            ) as db:
+                row = db.execute(
+                    "SELECT generation, lease_epoch, owner_comment_id, "
+                    "owner_record_sha256, unissued_predecessor FROM v6_pr_slot "
+                    "WHERE slot_key = ? AND state = 'IDLE'",
+                    (slot["slot_key"],),
+                ).fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(
+                row[:4], (2, 3, slot["owner_comment_id"], slot["owner_record_sha256"])
+            )
+            self.assertIsInstance(row[4], str)
+            self.assertEqual(
+                json.loads(row[4]),
+                {
+                    "reservation_epoch": 3,
+                    "lease_epoch": predecessor.lease_epoch,
+                    "head_sha": predecessor.pr_head_sha,
+                },
+            )
+            self.assertEqual(self.gh_state.runner_mint_count, 1)
             resumed = review(71, 711, HEAD_SHA_B, attempt=2)
             self.assertEqual(resumed.returncode, 0, resumed.stderr + resumed.stdout)
             self.assertTrue(json.loads(resumed.stdout)["lease_released"])
@@ -2383,7 +2417,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                 if isinstance(record, OwnerMarkerRecord)
             ]
             self.assertEqual(
-                [(rec.generation, rec.lease_epoch) for rec in owners], [(1, 1), (2, 3)]
+                [(rec.generation, rec.lease_epoch) for rec in owners], [(1, 1), (2, 4)]
             )
             self.assertEqual(owners[-1].generation, slot["generation"])
             self.assertNotEqual(owners[-1].reservation_id, slot["reservation_id"])

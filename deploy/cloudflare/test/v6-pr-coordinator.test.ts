@@ -672,6 +672,39 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     },
   );
 
+  it.each([1, 2])("retains only a known fence after an unanchored replacement is rate limited (generation %i)", async (generation) => {
+    const { env, clock, makeEngine, provider, store, slotKey42 } = createHarness();
+    await store.putSlot({
+      slot_key: slotKey42, state: "RESERVED", generation, lease_epoch: generation,
+      reservation_id: "interrupted", owner_run_id: "10001", owner_run_attempt: 1,
+      owner_head_sha: HEAD_SHA_1, owner_workflow_sha: WORKFLOW_SHA, owner_job: "ReviewSensei v6",
+      owner_comment_id: null, owner_record_sha256: null, acquired_at_ms: null,
+      token_expires_at_ms: null, token_cleared: false, clock_margin_ms: 300_000,
+      encrypted_escrow: null, last_reason_code: null, updated_at_ms: clock.now - V6_RESERVED_STALE_MS,
+    });
+    const request = {
+      oidc_token: "oidc-run-1", pull_request: 42, head_sha: HEAD_SHA_1, capabilities: ["review_publish"],
+    };
+    provider.mintQueue.push(async () => { throw new Error("github_capability_issue_failed_429"); });
+    const refused = await makeEngine().handleAcquire(env, request);
+    expect(refused.status).toBe(429);
+    const idle = await store.getSlot(slotKey42);
+    expect(idle).toMatchObject({
+      state: "IDLE", generation, lease_epoch: generation + 1, reservation_id: null,
+      unissued_predecessor: generation === 1 ? { lease_epoch: 0, head_sha: null } : null,
+    });
+    const retry = await makeEngine().handleAcquire(env, request);
+    if (generation === 1) {
+      expect(retry.status).toBe(200);
+      expect(retry.body).toMatchObject({ state: "ACTIVE", generation: 1, lease_epoch: 3 });
+    } else {
+      expect(retry.status).toBe(409);
+      expect(retry.body.diagnostic).toMatchObject({ code: "v6_lease_slot_continuity_unproved" });
+      expect(await store.getSlot(slotKey42)).toEqual(idle);
+      expect(provider.calls.mints).toBe(1);
+    }
+  });
+
   it.each(["omitted", "supplied before refusal", "supplied on retry", "legacy cached"])(
     "preserves the issued predecessor fence across a refusal (%s)",
     async (anchor) => {

@@ -679,6 +679,10 @@ class V6PilotRunOutcome:
             payload["missing_evidence"] = [
                 redact_secrets(item) for item in self.recovery_outcome.missing_evidence
             ]
+            if self.recovery_outcome.non_submission_proof_comment_id is not None:
+                payload["non_submission_proof_comment_id"] = (
+                    self.recovery_outcome.non_submission_proof_comment_id
+                )
         elif isinstance(self.recovery_outcome, RecoveryPaused):
             payload["resume_after_epoch"] = self.recovery_outcome.resume_after_epoch
             payload["rerun_command"] = self.recovery_outcome.rerun_command

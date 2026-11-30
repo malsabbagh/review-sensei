@@ -2864,7 +2864,9 @@ export class V6PrCoordinatorEngine {
                 owner_comment_id: anchorId ?? current.owner_comment_id,
                 owner_record_sha256: verifiedAnchorSha256 ?? current.owner_record_sha256,
                 unissued_predecessor: predecessor,
-                last_reason_code: rateLimit429 ? null : "v6_lease_unauthorized_tuple",
+                // An interrupted later generation without a pinned owner has no
+                // provable fence. Keep its refusal visible to the next acquire.
+                last_reason_code: rateLimit429 && predecessor !== null ? null : "v6_lease_unauthorized_tuple",
                 updated_at_ms: this.clock.nowMs(),
               });
             }

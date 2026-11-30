@@ -98,7 +98,7 @@
       "routes": [
         "/github/v6/lease/acquire"
       ],
-      "guard": "Pre-mint validation aborted prior to dispatching GitHub access_tokens request. Retain the predecessor fence so a retry can use this unissued generation with a fresh lease epoch."
+      "guard": "The caller owns the reservation and pre-mint validation aborted before dispatch. Retain the predecessor fence for a retry with a fresh lease epoch. A failed replacement preflight preserves the interrupted RESERVED row."
     },
     "MINTING->ACTIVE": {
       "routes": [
@@ -122,7 +122,7 @@
       "routes": [
         "/github/v6/lease/acquire"
       ],
-      "guard": "Confirmed deterministic 4xx pre-issuance rejection from GitHub access_tokens with zero token minted. Retain the predecessor fence and any verified owner anchor for a retry in this generation."
+      "guard": "Confirmed deterministic 4xx pre-issuance rejection from GitHub access_tokens with zero token minted. Retain the predecessor fence and any verified owner anchor for a retry in this generation. An interrupted later-generation replacement uses its verified predecessor comment's epoch and head. Without proof the retry refuses continuity."
     },
     "ACTIVE->DRAINING": {
       "routes": [
