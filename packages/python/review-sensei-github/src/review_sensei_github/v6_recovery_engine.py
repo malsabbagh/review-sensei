@@ -2105,7 +2105,9 @@ def _utf8_split_chunks(text: str, max_bytes: int) -> list[str]:
         raise ValueError("max_bytes must be positive")
     chunks: list[str] = []
     while text:
-        chunk = _utf8_prefix(text, max_bytes) or text[0]
+        chunk = _utf8_prefix(text, max_bytes)
+        if not chunk:
+            raise ValueError("max_bytes is too small for the next UTF-8 character")
         chunks.append(chunk)
         text = text[len(chunk) :]
     return chunks

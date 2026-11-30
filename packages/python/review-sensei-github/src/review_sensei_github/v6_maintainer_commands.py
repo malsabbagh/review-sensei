@@ -707,7 +707,7 @@ class _LedgerHeadSnapshot:
     has_complete_review: bool
     inventory_sha256: str | None
     batch_plans: tuple[BatchPlanRecord, ...]
-    non_text_changes: tuple[Mapping[str, Any], ...]
+    non_text_changes: tuple[Mapping[str, Any], ...] | None
     batch_outputs: tuple[BatchOutputRecord, ...]
     progress_hints: tuple[AdvisoryProgressHint, ...]
     unresolved_records: tuple[UnresolvedResultRecord, ...]
@@ -780,7 +780,7 @@ def _collect_ledger_snapshot(
     inventory_sha256: str | None = (
         latest_plan.inventory_sha256 if latest_plan is not None else None
     )
-    non_text_changes = latest_plan.non_text_changes if latest_plan is not None else ()
+    non_text_changes = latest_plan.non_text_changes if latest_plan is not None else None
 
     def _add_finding_dict(raw_f: Mapping[str, Any], *, target_head: str) -> None:
         parsed = _finding_from_mapping(raw_f, head_sha=target_head)
@@ -956,7 +956,7 @@ def _format_status_reply(
                     and batch["path"] not in remaining_files
                 ):
                     remaining_files.append(batch["path"])
-    for change in snapshot.non_text_changes:
+    for change in snapshot.non_text_changes or ():
         disposition = change.get("disposition", change.get("status"))
         if disposition == "rename_only":
             continue
@@ -1006,6 +1006,14 @@ def _format_status_reply(
             else "none"
         )
         lines.append(f"- **Remaining files**: {rem_files_text}")
+    elif (
+        snapshot.non_text_changes is None
+        and snapshot.review_statuses
+        and snapshot.review_statuses[-1] == "partial"
+    ):
+        lines.append(
+            "- **Remaining files**: unknown (no verified file inventory for this partial review)"
+        )
     if not coverage_acc:
         if guidance := unsupported_hunk_guidance(snapshot.non_text_changes):
             lines.extend(["", guidance])

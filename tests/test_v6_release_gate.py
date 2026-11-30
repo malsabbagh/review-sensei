@@ -49,6 +49,7 @@ from review_sensei_github.v6_recovery_engine import (
     StaleWriterOwnershipError,
     V6RecoveryEngine,
     _render_native_review_with_detail_links,
+    _utf8_split_chunks,
 )
 from review_sensei_github.v6_recovery_ledger import (
     AdvisoryProgressHint,
@@ -508,6 +509,19 @@ def _build_client(
 
 class V6ReleaseGateTests(unittest.TestCase):
     """Qualification tests proving all 8 mandatory ReviewSensei v6 release gates."""
+
+    def test_utf8_chunks_require_room_for_each_whole_character(self) -> None:
+        for character in ("é", "€", "📝"):
+            with self.subTest(character=character):
+                width = len(character.encode("utf-8"))
+                text = f"a{character}{character}"
+                with self.assertRaises(ValueError):
+                    _utf8_split_chunks(text, width - 1)
+                chunks = _utf8_split_chunks(text, width)
+                self.assertEqual("".join(chunks), text)
+                self.assertTrue(
+                    all(len(chunk.encode("utf-8")) <= width for chunk in chunks)
+                )
 
     def test_native_review_byte_budget_includes_final_detail_links_and_tag(
         self,

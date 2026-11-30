@@ -293,6 +293,53 @@ class V6UnsupportedHunkTests(_Wave2BHarness):
         self.assertIn("@@ -0,0 +1,1 @@", body)
         self.assertIn("The saved PR inventory lists all 11 unsupported ranges.", body)
 
+    def test_status_reports_unknown_files_for_a_partial_review_without_verified_inventory(
+        self,
+    ) -> None:
+        for source_id, metadata in (
+            (431, {}),
+            (
+                432,
+                {
+                    "file_inventory": [
+                        {"path": "previous.txt", "disposition": "unsupported"}
+                    ],
+                    "inventory_sha256": canonical_sha256([]),
+                },
+            ),
+        ):
+            with self.subTest(metadata=metadata):
+                operation = f"partial-{source_id}"
+                payload = (
+                    {
+                        "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
+                        "review_status": "partial",
+                        "review_body": "Partial review",
+                        "event": "COMMENT",
+                        "comments": [],
+                        **metadata,
+                    },
+                )
+                record = UnresolvedResultRecord(
+                    record_id=f"result:{operation}",
+                    operation_id=operation,
+                    pr_head_sha=HEAD_A,
+                    payload_sha256=canonical_sha256(payload),
+                    findings_payload=payload,
+                    required_evidence_digests=(),
+                )
+                self.pr.add_comment(format_v6_record_marker(record), is_app=True)
+                self.source_comment.update(
+                    id=source_id, body="@reviewsensei review status"
+                )
+                code, status = self._invoke_cli("issue_comment")
+                self.assertEqual(code, 0, status)
+                body = self.pr.comments[-1]["body"]
+                self.assertIn("Remaining files**: unknown", body)
+                self.assertIn("partial review", body)
+                self.assertNotIn("previous.txt", body)
+                self.assertNotIn("approval_review_id", status)
+
     def test_preview_bounds_path_names_and_attributes_additional_files(self) -> None:
         gap = {"old_start": 0, "old_count": 0, "new_start": 1, "new_count": 1}
         inventory = [
