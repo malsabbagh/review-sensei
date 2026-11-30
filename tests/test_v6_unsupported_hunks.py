@@ -215,7 +215,9 @@ class V6UnsupportedHunkTests(_Wave2BHarness):
         self.assertEqual(code, 0, status)
         self.provider.complete.assert_not_called()
         for body in (self.pr.reviews[0]["body"], self.pr.comments[-1]["body"]):
-            self.assertIn("The PR batch plan records all 13 unsupported ranges.", body)
+            self.assertIn(
+                "The saved PR inventory lists all 13 unsupported ranges.", body
+            )
             self.assertEqual(body.count("`@@ -"), 10)
             for path, shown in (("a.py", 6), ("b.py", 3), ("c.py", 1)):
                 heading = (
@@ -228,6 +230,68 @@ class V6UnsupportedHunkTests(_Wave2BHarness):
                         f"@@ -{gap['old_start']},{gap['old_count']} +{gap['new_start']},{gap['new_count']} @@",
                         group,
                     )
+
+    def test_status_keeps_whole_file_uncertainty_after_media_acknowledgement(
+        self,
+    ) -> None:
+        transport = self._install_git_and_provider(
+            {"app.py": "old\n", "script.sh": "run\n", "old.txt": "moved\n"},
+            {
+                "app.py": "new\n",
+                "script.sh": "run\n",
+                "new.txt": "moved\n",
+                "image.bin": "a\0b",
+            },
+        )
+        for entry in transport.trees[HEAD_A, True]["tree"]:
+            if entry["path"] == "script.sh":
+                entry["mode"] = "100755"
+        code, review = self._invoke_cli("pull_request")
+        self.assertEqual(code, 0, review)
+        self.assertEqual(review["check_conclusion"], "action_required")
+        self.actor_permission = "maintain"
+
+        def command(source_id: int, body: str) -> dict[str, Any]:
+            self.source_comment.update(id=source_id, body=body)
+            code, response = self._invoke_cli("issue_comment")
+            self.assertEqual(code, 0, response)
+            return response
+
+        command(431, "@reviewsensei review status")
+        before = self.pr.comments[-1]["body"]
+        self.assertIn("1/1 complete, 0 remaining", before)
+        self.assertIn(
+            "- **Remaining files**: `image.bin`, `script.sh`", before.splitlines()
+        )
+        media = command(432, "@reviewsensei I reviewed the media files and I approve")
+        self.assertEqual(media["check_conclusion"], "action_required")
+        command(433, "@reviewsensei review status")
+        after = self.pr.comments[-1]["body"]
+        self.assertIn("- **Remaining files**: `script.sh`", after.splitlines())
+        self.assertIn("**Media accepted**: `yes`", after)
+
+    def test_status_shows_saved_ranges_when_no_text_fits_a_batch(self) -> None:
+        self._install_git_and_provider(
+            {}, {"generated.txt": ("X" * 70_000 + "\n") * 11}
+        )
+        code, review = self._invoke_cli("pull_request")
+        self.assertEqual(code, 0, review)
+        self.assertEqual(review["model_calls_started"], 0)
+        self.assertEqual(review["check_conclusion"], "action_required")
+        records = [
+            r for c in self.pr.comments for r in extract_v6_record_markers(c["body"])
+        ]
+        self.assertFalse(any(isinstance(r, BatchPlanRecord) for r in records))
+        (result,) = (r for r in records if isinstance(r, UnresolvedResultRecord))
+        (entry,) = result.findings_payload[0]["file_inventory"]
+        self.assertEqual(len(entry["unsupported_hunks"]), 11)
+        code, status = self._invoke_cli("issue_comment")
+        self.assertEqual(code, 0, status)
+        body = self.pr.comments[-1]["body"]
+        self.assertIn("0 planned", body)
+        self.assertIn("- **Remaining files**: `generated.txt`", body.splitlines())
+        self.assertIn("@@ -0,0 +1,1 @@", body)
+        self.assertIn("The saved PR inventory lists all 11 unsupported ranges.", body)
 
     def test_preview_bounds_path_names_and_attributes_additional_files(self) -> None:
         gap = {"old_start": 0, "old_count": 0, "new_start": 1, "new_count": 1}
@@ -247,7 +311,9 @@ class V6UnsupportedHunkTests(_Wave2BHarness):
         self.assertNotIn("@file-", preview)
         self.assertIn("Showing 10 of 12 affected files.", preview)
         self.assertIn("Unlisted files account for 4 of the 16 ranges.", preview)
-        self.assertIn("The PR batch plan records all 16 unsupported ranges.", preview)
+        self.assertIn(
+            "The saved PR inventory lists all 16 unsupported ranges.", preview
+        )
 
     def test_edited_renames_bind_gaps_and_receipts_to_the_destination(self) -> None:
         previous_paths = {

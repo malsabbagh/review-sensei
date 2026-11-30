@@ -537,6 +537,58 @@ class V6ReleaseGateTests(unittest.TestCase):
             render(byte_count - 1)
         self.assertEqual(err.exception.diagnostic, "v6_native_review_too_large")
 
+    def test_small_native_review_budget_can_publish_a_link_to_the_full_report(
+        self,
+    ) -> None:
+        observation = "Observation vérifiée.\n"
+        summary = observation * 40 + "Final observation."
+        envelope = (
+            {
+                "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
+                "review_body": summary,
+                "event": "COMMENT",
+                "comments": [],
+            },
+        )
+        request = replace(
+            _make_request(),
+            max_native_review_body_bytes=320,
+            initial_result_loader=lambda: (envelope, ("ev-diff-1",)),
+        )
+        pr = SimulatedGitHubPR()
+        client, _, _ = _build_client(pr)
+        result = V6RecoveryEngine(client).recover_and_publish(request)
+        self.assertIsInstance(result, RecoveryCompleted)
+        (native,) = pr.reviews
+        (detail,) = (
+            c for c in pr.comments if c["body"].startswith("## ReviewSensei Detail (")
+        )
+        body = native["body"]
+        self.assertLessEqual(len(body.encode()), request.max_native_review_body_bytes)
+        self.assertIn(f"#issuecomment-{detail['id']}", body)
+        self.assertEqual(
+            body.count(observation.rstrip())
+            + detail["body"].count(observation.rstrip()),
+            40,
+        )
+        self.assertIn("Final observation.", detail["body"])
+
+        # A limit smaller than the mandatory effect marker cannot be published.
+        small_pr = SimulatedGitHubPR()
+        client, _, _ = _build_client(small_pr)
+        with self.assertRaises(ReviewInputError) as err:
+            V6RecoveryEngine(client).recover_and_publish(
+                replace(request, max_native_review_body_bytes=64)
+            )
+        self.assertEqual(err.exception.diagnostic, "v6_native_review_too_large")
+        self.assertFalse(small_pr.reviews)
+        self.assertFalse(
+            any(
+                c["body"].startswith("## ReviewSensei Detail (")
+                for c in small_pr.comments
+            )
+        )
+
     def test_native_review_keeps_overflow_in_pr_details_when_caller_limit_is_higher(
         self,
     ) -> None:

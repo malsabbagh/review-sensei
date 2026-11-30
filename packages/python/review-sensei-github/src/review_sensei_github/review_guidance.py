@@ -209,7 +209,7 @@ def unsupported_hunk_guidance(inventory: object) -> str:
                 f"Showing {len(previews)} of {len(counts)} affected files. "
                 f"Unlisted files account for {unlisted_ranges} of the {total} ranges."
             )
-        lines.append(f"The PR batch plan records all {total} unsupported ranges.")
+        lines.append(f"The saved PR inventory lists all {total} unsupported ranges.")
     return "\n".join(lines)
 
 

@@ -342,9 +342,11 @@ group the old/new diff ranges by file. The preview shows up to ten ranges
 across up to ten files and gives a shown/total count for each listed file.
 Each listed file gets at least one location. If other files are omitted, the
 preview also reports how many unsupported ranges belong to those files.
-The PR batch plan lists every unsupported range. A maintainer can inspect the
-identified ranges and assess the coverage risk, or the author can rework the
-change so a new review can cover it. A media acknowledgement applies only to media.
+The saved review inventory lists every unsupported range, including when no
+text fit in a batch. A PR with planned batches also records those ranges in its
+batch plan. A maintainer can inspect the identified ranges and assess the
+coverage risk, or the author can rework the change so a new review can cover it.
+A media acknowledgement applies only to media.
 
 The installed caller must route this command to the command handler. An older
 caller can send it to discussion even when the activated reusable workflow
