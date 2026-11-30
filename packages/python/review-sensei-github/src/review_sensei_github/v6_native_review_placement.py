@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -62,6 +64,10 @@ def _unanchored_summary(
                 (finding, row)
             )
 
+    # The writer escapes Markdown in finding prose. These paragraph starts
+    # delimit its own location headers and section headings, even for findings
+    # whose prose spans multiple paragraphs.
+    rendered_rows = Counter(re.split(r"\n\n(?=\*\*|### )", review_body.rstrip("\n")))
     sections = [review_body]
     for idx, comment in comments:
         path, line, side = comment.get("path"), comment.get("line"), comment.get("side")
@@ -70,28 +76,37 @@ def _unanchored_summary(
         # lookup only recovers display metadata for an already unplaced row.
         saved_side = comment.get("side", "RIGHT")
         sources = (
-            retained.get((path, line, saved_side), ())
+            retained.get((path, line, saved_side), [])
             if isinstance(path, str)
             and (type(line) is int or line is None)
             and isinstance(saved_side, str)
-            else ()
+            else []
         )
-        source = next(
+        matches = [
             (
-                (finding, row)
-                for finding, row in sources
-                if _matches_retained_body(body, finding)
-            ),
-            None,
-        )
-        if source is not None:
-            finding, row = source
-            if render_markdown_finding(finding) in review_body and all(
-                key not in comment or comment[key] == row.get(key)
-                for key in _CLASSIFICATION_FIELDS
-            ):
+                index,
+                all(
+                    key not in comment or comment[key] == row.get(key)
+                    for key in _CLASSIFICATION_FIELDS
+                ),
+            )
+            for index, (finding, row) in enumerate(sources)
+            if _matches_retained_body(body, finding)
+        ]
+        matched = next((match for match in matches if match[1]), None)
+        if matched is None and len(matches) == 1:
+            # The identity is unambiguous. Keep all supplied fields, including
+            # any candidate-specific classification, in a separate body row.
+            matched = matches[0]
+        if matched is not None:
+            source_index, same_classification = matched
+            finding, row = sources.pop(source_index)
+            rendered = render_markdown_finding(finding)
+            if same_classification and rendered_rows[rendered]:
+                rendered_rows[rendered] -= 1
                 continue
             comment = {**row, **comment}
+            body = finding.body
         # Bare/older results may carry prose or classification only in the
         # candidate. Display what was recorded without inferring an absent flag.
         labels = [

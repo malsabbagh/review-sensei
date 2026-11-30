@@ -3,7 +3,7 @@
 import unittest
 from dataclasses import replace
 
-from review_sensei_github.errors import GitHubHTTPError
+from review_sensei_github.errors import GitHubHTTPError, GitHubResponseTooLargeError
 from review_sensei_github.v6_coordinator_client import build_v6_slot_key
 from review_sensei_github.v6_credential_matrix import (
     WORKFLOW_READ_ONLY_SCOPES,
@@ -11,12 +11,14 @@ from review_sensei_github.v6_credential_matrix import (
     RepositoryVisibility,
 )
 from review_sensei_github.v6_fresh_analysis import _review_result_to_unresolved_payload
+from review_sensei_github.v6_pagination import NoProgressGuard
 from review_sensei_github.v6_recovery_engine import (
     RecoveryCompleted,
     RecoveryHold,
     RecoveryRequest,
     StaleWriterOwnershipError,
     V6RecoveryEngine,
+    _plan_review_and_detail_comments,
 )
 from review_sensei_github.v6_recovery_ledger import (
     NonSubmissionProofRecord,
@@ -28,6 +30,7 @@ from review_sensei_github.v6_recovery_ledger import (
 from review_sensei_github.v6_transport import DualCredentialGitHubClient
 
 from review_sensei.models import ReviewComment, ReviewResult
+from review_sensei.presentation import render_markdown_finding
 from tests.test_v6_one_writer_runner import (
     APP_ID,
     HEAD_A,
@@ -44,8 +47,8 @@ from tests.test_v6_one_writer_runner import (
 
 
 class V6NativeReviewPlacementTests(unittest.TestCase):
-    def fixture(self, pr, app_handler=None):
-        reads = _ScriptedTransport(pr.handle_wf)
+    def fixture(self, pr, app_handler=None, *, read_handler=None):
+        reads = _ScriptedTransport(read_handler or pr.handle_wf)
         writes = _ScriptedTransport(app_handler or pr.handle_app)
         engine = V6RecoveryEngine(
             DualCredentialGitHubClient(
@@ -153,9 +156,11 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
                         format_v6_record_marker(_make_unresolved(findings=payload))
                     )
                 engine, request, reads, writes = self.fixture(pr)
+                summary = []
                 result = engine.recover_and_publish(
                     replace(
                         request,
+                        step_summary_sink=summary.append,
                         initial_result_loader=None
                         if restored
                         else lambda: (payload, digests),
@@ -165,8 +170,22 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
                 self.assertEqual(result.model_calls_started, 0 if restored else 1)
                 self.assertEqual(result.published_payloads, payload)
                 self.assertEqual(
-                    [c["path"] for c in reads.calls if "/compare/" in c["path"]],
-                    [f"/repos/{OWNER}/{REPO}/compare/{HEAD_B}...{HEAD_A}"],
+                    [
+                        (c["method"], c["path"], c["headers"]["Accept"])
+                        for c in reads.calls
+                        if "/compare/" in c["path"]
+                    ],
+                    [
+                        (
+                            "GET",
+                            f"/repos/{OWNER}/{REPO}/compare/{HEAD_B}...{HEAD_A}",
+                            "application/vnd.github.v3.diff",
+                        )
+                    ],
+                )
+                self.assertEqual(
+                    sum("Native review diff unavailable" in line for line in summary),
+                    0 if native_diff else 1,
                 )
                 (native,) = [
                     c["body"]
@@ -195,6 +214,114 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
                     "Keep this unspecified side.",
                 ):
                     self.assertIn(prose, native["body"])
+
+    def test_absent_or_empty_diff_loader_preserves_each_unplaced_finding(self):
+        right = ReviewComment(
+            "src/a.py", 5, "Check both sides.\n\nSecond paragraph.", blocking=True
+        )
+        left = replace(right, side="LEFT")
+        rows, _ = _review_result_to_unresolved_payload(
+            ReviewResult("Summary.", (right, left), provider="fixture"),
+            diff_sha256="e" * 64,
+            publication_scope=(REPO_ID, PR_NUMBER, HEAD_A, HEAD_B),
+        )
+        self.assertEqual(render_markdown_finding(right), render_markdown_finding(left))
+        # A restored summary has only one occurrence for two distinct comments.
+        saved = _make_unresolved(
+            findings=({**rows[0], "review_body": render_markdown_finding(right)},)
+        )
+        _, request, _, _ = self.fixture(_SimulatedPRSurface())
+        for kwargs in ({}, {"load_diff_files": lambda: {}}):
+            with self.subTest(default_loader=not kwargs):
+                plan = _plan_review_and_detail_comments(
+                    request,
+                    pr_result=saved,
+                    payload_sha256=saved.payload_sha256,
+                    **kwargs,
+                )
+                self.assertEqual(plan.native_inline_comments, ())
+                self.assertEqual(plan.native_lead_body.count("Check both sides."), 2)
+                self.assertEqual(plan.native_lead_body.count("Second paragraph."), 2)
+                self.assertIn("blocking=true", plan.native_lead_body)
+                self.assertNotIn("instance=", plan.native_lead_body)
+
+    def test_restored_rows_match_the_whole_section_and_recorded_classification(self):
+        optional = ReviewComment(
+            "src/a.py", 5, "Record the value.", blocking=False, severity="low"
+        )
+        required = replace(optional, blocking=True, severity="high")
+        rows, _ = _review_result_to_unresolved_payload(
+            ReviewResult("Summary.", (optional,), provider="fixture"),
+            diff_sha256="e" * 64,
+        )
+        envelope = dict(rows[0])
+        # A restored envelope can carry separately recorded rows at the same
+        # location, with plain prose instead of publisher instance markers.
+        envelope["findings"] = [optional.to_dict(), required.to_dict()]
+        plain = envelope["comments"][0]
+        envelope["comments"] = [
+            {**plain, "blocking": True},
+            {**plain, "blocking": False},
+        ]
+        envelope["review_body"] = render_markdown_finding(
+            replace(optional, body="Record the value. Then show its units.")
+        )
+        saved = _make_unresolved(findings=(envelope,))
+        _, request, _, _ = self.fixture(_SimulatedPRSurface())
+        plan = _plan_review_and_detail_comments(
+            request, pr_result=saved, payload_sha256=saved.payload_sha256
+        )
+        self.assertIn('blocking=true, severity="high"', plan.native_lead_body)
+        self.assertIn('blocking=false, severity="low"', plan.native_lead_body)
+        self.assertEqual(plan.native_lead_body.count("Record the value."), 3)
+
+    def test_unique_restored_match_keeps_candidate_and_saved_classification(self):
+        finding = ReviewComment(
+            "src/a.py", 5, "Keep the note.", blocking=True, severity="high"
+        )
+        rows, _ = _review_result_to_unresolved_payload(
+            ReviewResult("Summary.", (finding,), provider="fixture"),
+            diff_sha256="e" * 64,
+        )
+        envelope = dict(rows[0])
+        envelope["comments"] = [{**envelope["comments"][0], "severity": "medium"}]
+        saved = _make_unresolved(findings=(envelope,))
+        _, request, _, _ = self.fixture(_SimulatedPRSurface())
+        plan = _plan_review_and_detail_comments(
+            request, pr_result=saved, payload_sha256=saved.payload_sha256
+        )
+        self.assertIn(render_markdown_finding(finding), plan.native_lead_body)
+        self.assertIn("blocking=true", plan.native_lead_body)
+        self.assertIn('severity="medium"', plan.native_lead_body)
+
+    def test_unreadable_comparison_emits_only_a_bounded_diagnostic(self):
+        for reply in (
+            "ordinary response text",
+            {"detail": "fixture detail"},
+            GitHubResponseTooLargeError("fixture detail"),
+        ):
+            with self.subTest(reply=type(reply).__name__):
+                pr = _SimulatedPRSurface()
+
+                def read(call):
+                    if "/compare/" in call["path"]:
+                        if isinstance(reply, Exception):
+                            raise reply
+                        return 200, {}, reply
+                    return pr.handle_wf(call)
+
+                engine, request, _, _ = self.fixture(pr, read_handler=read)
+                summary = []
+                files = engine._read_native_review_files(
+                    replace(request, step_summary_sink=summary.append),
+                    NoProgressGuard(operation_id=request.operation_id),
+                    None,
+                )
+                self.assertEqual(files, {})
+                self.assertEqual(len(summary), 1)
+                self.assertIn("Native review diff unavailable", summary[0])
+                self.assertNotIn("fixture detail", summary[0])
+                self.assertNotIn("ordinary response text", summary[0])
 
     def test_moved_head_cannot_supply_anchor_evidence(self):
         pr = _SimulatedPRSurface(head_sha=HEAD_B)
@@ -268,21 +395,26 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
                     return status, headers, body
 
                 engine, request, _, writes = self.fixture(pr, handler)
+                summary = []
+                slot = build_v6_slot_key(
+                    host="github.com",
+                    app_id=APP_ID,
+                    installation_id=INSTALLATION_ID,
+                    base_repo_id=REPO_ID,
+                    pr_number=PR_NUMBER,
+                )
                 outcome = engine.recover_and_publish(
                     replace(
                         request,
                         generation=1,
-                        slot_key=build_v6_slot_key(
-                            host="github.com",
-                            app_id=APP_ID,
-                            installation_id=INSTALLATION_ID,
-                            base_repo_id=REPO_ID,
-                            pr_number=PR_NUMBER,
-                        ),
+                        slot_key=slot,
+                        step_summary_sink=summary.append,
                     )
                 )
                 self.assertIsInstance(outcome, RecoveryHold)
                 self.assertEqual(outcome.blocker, "definitive_github_rejection_422")
+                self.assertTrue(outcome.zero_model_calls_started)
+                self.assertEqual(outcome.model_calls_started, 0)
                 (proof,) = [
                     c
                     for c in pr.comments
@@ -291,6 +423,19 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
                         for rec in extract_v6_record_markers(c["body"])
                     )
                 ]
+                (record,) = extract_v6_record_markers(proof["body"])
+                self.assertEqual(record.http_status, 422)
+                hold_note = next(note for note in summary if "recovery hold" in note)
+                for field in (
+                    f"repository: `{OWNER}/{REPO}`",
+                    f"pull_request: #{PR_NUMBER}",
+                    f"slot_key: `{slot}`",
+                    f"head: `{HEAD_A[:12]}`",
+                ):
+                    self.assertIn(field, hold_note)
+                self.assertEqual(
+                    "non_submission_proof_comment_id" in hold_note, confirmed
+                )
                 self.assertEqual(
                     outcome.non_submission_proof_comment_id,
                     proof["id"] if confirmed else None,

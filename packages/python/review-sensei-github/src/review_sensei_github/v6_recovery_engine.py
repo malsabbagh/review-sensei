@@ -3776,6 +3776,14 @@ class V6RecoveryEngine:
         """Read GitHub's own changed lines on the immutable PR comparison."""
         repo_path = f"/repos/{request.owner}/{request.repo}"
 
+        def unavailable(reason: str) -> Mapping[str, DiffFileRecord]:
+            write_v6_step_summary(
+                f"Native review diff unavailable ({reason}). "
+                "Findings are retained in the review body.\n",
+                sink=request.step_summary_sink,
+            )
+            return {}
+
         def read(endpoint: str, path: str, accept: str) -> DualCredentialResponse:
             return self._execute_with_throttle(
                 request=request,
@@ -3800,7 +3808,7 @@ class V6RecoveryEngine:
             "application/vnd.github+json",
         )
         if pr.status != 200 or not isinstance(pr.body, Mapping):
-            return {}
+            return unavailable("PR metadata unavailable")
         head, base = pr.body.get("head"), pr.body.get("base")
         head_sha = request.ownership_proof.pr_head_sha
         if not isinstance(head, Mapping) or head.get("sha") != head_sha:
@@ -3810,7 +3818,7 @@ class V6RecoveryEngine:
             )
         base_sha = base.get("sha") if isinstance(base, Mapping) else None
         if not isinstance(base_sha, str) or not _SHA1_40_RE.fullmatch(base_sha):
-            return {}
+            return unavailable("missing base commit")
         try:
             diff = read(
                 "pr_compare",
@@ -3818,17 +3826,19 @@ class V6RecoveryEngine:
                 "application/vnd.github.v3.diff",
             )
         except (GitHubResponseTooLargeError, UnicodeDecodeError, json.JSONDecodeError):
-            return {}
+            return unavailable("comparison response unreadable or too large")
         if (
             diff.status != 200
             or not isinstance(diff.body, str)
             or not diff.body.strip()
         ):
-            return {}
+            return unavailable("missing comparison diff")
         try:
             analysis = analyze_diff(diff.body)
         except ReviewInputError:
-            return {}
+            return unavailable("invalid comparison diff")
+        if not analysis.file_records:
+            return unavailable("no comparison file records")
         return {
             file.canonical_path: file
             for file in analysis.file_records
