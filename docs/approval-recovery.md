@@ -105,6 +105,10 @@ payload records that the writer assembled it from classified inputs. This also
 applies to an empty selection. Verification preserves an earlier review and its
 publication receipt when that evidence is missing.
 
+For a partial review, accepting coverage uncertainty or confirming eligible
+media satisfies only the coverage requirement. The runner still checks the
+saved finding classifications before issuing a passing check or native approval.
+
 ## Continue a published partial text review
 
 The following operation requires core 0.8.12 / hosted 0.3.13 or a compatible later

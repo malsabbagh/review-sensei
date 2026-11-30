@@ -658,6 +658,91 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
                 for c in evidence:
                     self.assertIn(c, self.pr.comments)
 
+    def _accept_saved_partial_coverage(self, *, classified: bool) -> None:
+        plan = self._initial_review_plan()
+        self.pr.add_comment(format_v6_record_marker(plan))
+        inventory = plan.inventory_sha256
+        note = ReviewComment(
+            path="src/a.py", line=2, body="Fixture note", blocking=False
+        )
+        self._seed_review_envelope_and_thread(
+            comments=(note,),
+            review_status="partial",
+            inventory_sha256=inventory,
+            legacy_batch_result=not classified,
+        )
+        (saved,) = extract_v6_record_markers(self.pr.comments.pop(1)["body"])
+        self.assertIsInstance(saved, UnresolvedResultRecord)
+        self._append_partitioned_result(saved)
+        evidence = copy.deepcopy(self.pr.comments)
+        original_review = self.pr.reviews[0].copy()
+        self.source_comment.update(
+            id=493,
+            body="@reviewsensei accept-coverage-uncertainty --reason binary asset",
+        )
+        with patch(
+            "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
+            side_effect=AssertionError("coverage acceptance started fresh analysis"),
+        ):
+            rc, outcome = self._invoke_cli("issue_comment")
+        self.assertEqual(rc, 0, outcome)
+        self.assertEqual(outcome["model_calls_started"], 0)
+        state = load_v6_maintainer_state(self.pr.comments, head_sha=HEAD_A)
+        self.assertTrue(state.is_coverage_accepted(HEAD_A, inventory_sha256=inventory))
+        for record in evidence:
+            self.assertIn(record, self.pr.comments)
+        self.assertEqual(self.pr.reviews[0], original_review)
+        if classified:
+            self.assertEqual(outcome["check_conclusion"], "success")
+            self.assertEqual(
+                [r["state"] for r in self.pr.reviews], ["COMMENTED", "APPROVED"]
+            )
+            self.assertEqual(outcome["approval_review_id"], self.pr.reviews[-1]["id"])
+        else:
+            self.assertEqual(outcome["diagnostic"], "v6_batch_findings_unverified")
+            self.assertEqual(outcome["check_conclusion"], "action_required")
+            self.assertNotIn("approval_review_id", outcome)
+            self.assertEqual(self.pr.reviews, [original_review])
+
+    def test_coverage_acceptance_holds_unclassified_saved_partial(self) -> None:
+        self._accept_saved_partial_coverage(classified=False)
+
+    def test_coverage_acceptance_qualifies_classified_saved_partial(self) -> None:
+        self._accept_saved_partial_coverage(classified=True)
+
+    def test_older_partial_requires_proof_to_classify_an_open_legacy_inline(
+        self,
+    ) -> None:
+        note = ReviewComment(
+            path="src/a.py", line=2, body="Earlier fixture note", blocking=False
+        )
+        self._seed_review_envelope_and_thread(
+            comments=(note,),
+            review_status="partial",
+            legacy_batch_result=True,
+            legacy_inline=True,
+        )
+        original_review = self.pr.reviews[0].copy()
+        self.source_comment.update(id=494, body="@reviewsensei rescan")
+        with patch(
+            "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
+            return_value=self._fresh_context(),
+        ):
+            rc, fresh = self._invoke_cli("issue_comment")
+        self.assertEqual(rc, 0, fresh)
+        self.assertEqual(
+            (fresh["model_calls_started"], fresh["check_conclusion"]), (1, "success")
+        )
+        self.assertIn(
+            "approval_thread_classification_unverified",
+            fresh["post_delivery_diagnostics"],
+        )
+        self.assertNotIn("approval_review_id", fresh)
+        self.assertEqual(self.pr.reviews[0], original_review)
+        self.assertEqual(
+            [r["state"] for r in self.pr.reviews], ["COMMENTED", "COMMENTED"]
+        )
+
     def test_verify_holds_when_latest_partition_is_unreceipted_or_incomplete(
         self,
     ) -> None:
@@ -1558,7 +1643,13 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertFalse(self.pr.reviews)
 
     def test_resume_requires_original_classification_on_assembled_review(self) -> None:
-        context = self._fresh_context()
+        self._check_resume_requires_classification(partial=False)
+
+    def test_resume_requires_original_classification_on_assembled_partial(self) -> None:
+        self._check_resume_requires_classification(partial=True)
+
+    def _check_resume_requires_classification(self, *, partial: bool) -> None:
+        context = replace(self._fresh_context(), has_unsupported=partial)
         comment = ReviewComment(
             path="src/a.py",
             line=2,
@@ -1581,6 +1672,9 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
                 if isinstance(r, UnresolvedResultRecord)
             )
             envelope = dict(result.findings_payload[0])
+            self.assertEqual(
+                envelope["review_status"], "partial" if partial else "complete"
+            )
             row = dict(envelope["findings"][0])
             for missing in (
                 "finding_classification",
@@ -1632,7 +1726,7 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertEqual(rc, 0, resumed)
         self.assertEqual(
             (resumed["model_calls_started"], resumed["check_conclusion"]),
-            (0, "failure"),
+            (0, "action_required" if partial else "failure"),
         )
         self.assertEqual(context.service.review.call_count, 1)
         self.assertEqual([r["state"] for r in self.pr.reviews], ["COMMENTED"])

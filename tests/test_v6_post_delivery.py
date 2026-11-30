@@ -1382,6 +1382,92 @@ class V6PostDeliveryTests(unittest.TestCase):
         self.assertIn("human_adjudication_open", out_rem.diagnostics)
         self.assertNotEqual(fp_h2, fp_h1)
 
+    def test_accepted_partial_receipt_requires_classification_at_final_verdict(
+        self,
+    ) -> None:
+        inventory = "1" * 64
+        state = V6MaintainerState(
+            head_sha=HEAD_A, accepted_coverage=(f"{HEAD_A}:{inventory}",)
+        )
+        note = {
+            "path": "src/a.py",
+            "line": 2,
+            "body": "Fixture note",
+            "severity": "low",
+            "blocking": False,
+        }
+        partial = _review_envelope(review_status="partial", findings=[note])
+        row = partial["findings"][0]
+        cases = (
+            ("classified", partial, "success", None),
+            (
+                "blocker",
+                {**partial, "findings": [{**row, "blocking": True}]},
+                "failure",
+                "required_fixes_open",
+            ),
+            (
+                "legacy empty selection",
+                {
+                    k: v
+                    for k, v in _review_envelope(review_status="partial").items()
+                    if k != "finding_classification"
+                },
+                "action_required",
+                "v6_batch_findings_unverified",
+            ),
+            (
+                "missing proposal",
+                {
+                    **partial,
+                    "findings": [{k: v for k, v in row.items() if k != "blocking"}],
+                },
+                "action_required",
+                "v6_batch_findings_unverified",
+            ),
+        )
+        for label, envelope, conclusion, diagnostic in cases:
+            with self.subTest(label=label):
+                gh = _FakeGitHub()
+                client, _, _ = gh.client()
+                out = run_v6_post_delivery(
+                    approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+                    dual_client=client,
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    head_sha=HEAD_A,
+                    event=GitHubEventKind.PULL_REQUEST,
+                    visibility=RepositoryVisibility.PUBLIC,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    capabilities=("review_publish", "check_publish"),
+                    outcome_status="completed",
+                    recovery_outcome=RecoveryCompleted(
+                        operation_id="op-partial",
+                        pr_head_sha=HEAD_A,
+                        receipt=_receipt("op-partial"),
+                        github_effect_id=7001,
+                        reconciled_from_existing_effect=True,
+                        used_pr_resident_result=True,
+                        published_payloads=(envelope,),
+                    ),
+                    configuration=_config_with_reviews("auto-approve"),
+                    expected_app_id=APP_ID,
+                    expected_bot_login=BOT_LOGIN,
+                    expected_bot_user_id=BOT_USER_ID,
+                    maintainer_state=state,
+                    inventory_sha256=inventory,
+                )
+                self.assertEqual(out.check_conclusion, conclusion)
+                if diagnostic is None:
+                    self.assertEqual([r["state"] for r in gh.reviews], ["APPROVED"])
+                    self.assertEqual(out.approval_review_id, gh.reviews[0]["id"])
+                else:
+                    self.assertIn(diagnostic, out.diagnostics)
+                    self.assertIsNone(out.approval_review_id)
+                    self.assertEqual(gh.reviews, [])
+
     def test_coverage_and_media_acceptance_unlock_exact_head_and_fail_closed_otherwise(
         self,
     ) -> None:

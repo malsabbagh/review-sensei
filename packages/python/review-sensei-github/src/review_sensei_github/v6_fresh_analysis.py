@@ -1987,11 +1987,15 @@ def require_saved_review_classification(payloads: Sequence[Mapping[str, Any]]) -
     if len(payloads) != 1 or not isinstance(payloads[0], Mapping):
         return
     envelope = payloads[0]
-    if (
-        envelope.get("_v6_review_envelope") != "reviewsensei:v6:review_envelope:v1"
-        or envelope.get("review_status") != "complete"
-    ):
+    if envelope.get("_v6_review_envelope") != "reviewsensei:v6:review_envelope:v1":
         return
+    # Accepted coverage can qualify a partial review for the same verdict.
+    if envelope.get("review_status") in ("complete", "partial"):
+        require_classified_review_findings(envelope)
+
+
+def require_classified_review_findings(envelope: Mapping[str, Any]) -> None:
+    """Verify the source classification before using findings from a saved review."""
     findings = envelope.get("findings")
     if (
         envelope.get("finding_classification") == V6_FINDING_CLASSIFICATION

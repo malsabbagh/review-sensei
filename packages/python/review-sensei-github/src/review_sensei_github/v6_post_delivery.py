@@ -60,7 +60,10 @@ from .v6_credential_matrix import (
     GitHubEventKind,
     RepositoryVisibility,
 )
-from .v6_fresh_analysis import require_saved_review_classification
+from .v6_fresh_analysis import (
+    require_classified_review_findings,
+    require_saved_review_classification,
+)
 from .v6_maintainer_commands import (
     V6MaintainerState,
     latest_v6_batch_plan,
@@ -1175,6 +1178,12 @@ def _receipted_inline_findings(
         return {}
     result, valid = _reconstruct_review_result(record.findings_payload)
     if not valid:
+        return {}
+    # This earlier review can supply a thread's disposition even when a newer
+    # review supplies the verdict. Its receipt only establishes publication.
+    try:
+        require_classified_review_findings(record.findings_payload[0])
+    except ReviewInputError:
         return {}
     native_rows = record.findings_payload[0].get("comments")
     if not isinstance(native_rows, (list, tuple)):

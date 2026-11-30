@@ -32,9 +32,11 @@ charge. An empty findings list needs no per-finding classification.
 The assembly writer records `finding_classification: validated-inputs-v1`
 inside the digested review envelope, alongside the three fields for each
 selected finding. This records the validation of inputs before selection can
-discard a finding. Restoring a complete batch review or issuing a new verdict
-from a published review requires that evidence. Historical reviews and
-receipts retain their original digests.
+discard a finding. Complete and partial batch reviews require that evidence
+for verdict reuse, including after a maintainer accepts a coverage limit. A
+bare inline thread also requires classification from its original receipted
+review before it can contribute to a later approval decision. Historical
+reviews and receipts retain their original digests.
 
 A paid batch attempt can establish incomplete coverage without leaving a
 publication in doubt. The runner records a bounded reason from the review
