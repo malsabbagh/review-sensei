@@ -310,7 +310,7 @@ Reference: [ADR 0136](adr/0136-event-routing-convergence-and-queue-boundaries.md
 
 src/review_sensei/workflow.py owns portable manual GitHub Actions. Before git it validates untrusted base_ref/head_ref/head_repository/review_sensei_version/ diff limits. It fetches explicit refs with list argv, resolves verified base/head commit OIDs, checks merge base and writes bounded triple-dot diffs without head checkout/execution. Installed `review-sensei prepare-diff` exposes it without consumer Code Sensei source.
 
-The generated caller is a read-only bootstrap, granting only `contents: read`, `pull-requests: read`, `issues: read` and `id-token: write`. It routes only on event shape and sends event context to the configured public reusable tag. Backend, model, endpoint, credential reference, runner and GitHub policy come only from its resolved trusted configuration commit, never caller inputs. The reusable workflow resolves one plan from the package, then runs the backend on the runner kind that plan requires: cloud backends on GitHub-hosted compute, local backends on the operator's self-hosted runner (labelled ollama in the example), which must have Ollama and the selected model provisioned before dispatch. Provider egress is explicit
+The generated caller is a read-only bootstrap (`contents: read`, `pull-requests: read`, `issues: read`, `id-token: write`), routing only on event shape to the configured public reusable tag. Backend, model, endpoint, credential reference, runner and GitHub policy come only from its resolved trusted configuration commit, never caller inputs. The reusable workflow resolves one package plan and runs it on the required runner: GitHub-hosted for cloud, or the operator's self-hosted runner (labelled ollama) with Ollama and the selected model provisioned before dispatch. Provider egress is explicit
 opt-in through the canonical `inference.backend` field (or the optional
 `REVIEWSENSEI_PROVIDER` Actions variable); the local backend uses
 `http://127.0.0.1:11434/api` with no API key, cloud backends use their fixed
@@ -332,7 +332,7 @@ generated files, partial current setups, byte-exact managed v3 workflows, and
 managed v4 workflows following another valid public tag produce a reviewable
 migration PR; all current files are a no-op. A custom, malformed,
 or future-version file produces a no-write result so repository-owned workflow
-content is not overwritten. The migration branch is created once per base and tag (`review-sensei/setup-v5-<base12>-<tag>`), is reusable only when its parent is the named base SHA, its author is the ReviewSensei App, its content is exactly current, and its comparison changes generated paths only, and is never force-moved; it changes no path outside the generated set, preserving learnings, secrets, existing variables, and unrelated repository files. See ADR
+content is not overwritten. Migration branch `review-sensei/setup-v5-<base12>-<tag>` is created once per base and tag, never force-moved, and reusable only when parented by the named base SHA, authored by ReviewSensei App, current, and changing only generated paths (preserving learnings, secrets, variables, and unrelated files). See ADR
 0021.
 
 Public JSON documents are versioned under `src/review_sensei/schemas/` with v1
@@ -478,13 +478,13 @@ No automatic-review allowance exists: legitimate changed-head updates remain rev
 - A GitHub publisher can consume `ReviewResult`, reuse the GitHub App auth
   adapter in `src/review_sensei/hosting/github/`, and implement review creation,
   thread replies, and idempotency.
-- The GitHub learning publisher emits validated learning_proposals as one ReviewSensei-owned draft PR per source PR, using content-addressed files, stable source-PR branch/marker, hash-bound commit provenance, latest-default-head rereads and non-force refreshes. Merged generations start fresh, omitting files byte-identical on the latest base. Closed, deleted, manually edited, fork-owned or ambiguous artifacts fail closed. Only merged learning files enter later reviews.
+- GitHub learning publisher emits validated learning_proposals as one ReviewSensei-owned draft PR per source PR with content-addressed files, stable branch/marker, hash-bound provenance, latest-base rereads and non-force refreshes. Merged generations start fresh (omitting byte-identical base files); closed, deleted, edited, fork-owned or ambiguous artifacts fail closed. Only merged learnings enter later reviews.
 - A workflow or queue adapter can enforce `ReviewService.concurrency_plan()`
   without adding GitHub or provider-specific dependencies to the review engine.
 
 ## Open-source integration
 
-The open-source package/CLI is primary. Repositories run it in GitHub Actions: check out trusted base; fetch head only to compute a bounded diff via `review-sensei prepare-diff`; install the exact requested PyPI package, falling back only on package-not-found to the public repository at the executing workflow SHA; run provider; upload validated result and installed version. Other PyPI failures are fatal. No hosted backend, GitHub App installation token, durable queue, database or deployment infrastructure is required. Default local Ollama does not export private source.
+The open-source package/CLI is primary. Actions runs check out trusted base, fetch head only for bounded `review-sensei prepare-diff`, install exact PyPI package (falling back only on package-not-found to public repo at executing SHA; other PyPI errors are fatal), run provider, and upload validated result/version. No hosted backend, GitHub App installation token, durable queue, database or deployment infra is required; default local Ollama never exports private source.
 
 Optional GitHub App identity: a GitHub App registration can provide ReviewSensei
 branding, name, and icon. If App-identity comments or reviews are needed, the
@@ -499,7 +499,7 @@ require an App.
 Installation-time setup bootstrap is also outside the review core. When an App
 installation is created or repositories are added, the webhook/setup boundary
 verifies webhook signatures, deduplicates deliveries, and opens a reviewable
-setup pull request per newly selected repository. The setup service never includes secrets, private keys, installation tokens, raw webhook bodies, authorization headers, or GitHub API bodies in generated files or PR bodies. It creates the generated files and no repository variables at all; the only two product overrides are the optional REVIEWSENSEI_PROVIDER and REVIEWSENSEI_MODEL Actions variables, and OLLAMA_API_KEY remains a user-managed secret.
+setup PR per newly selected repository. The setup service never puts secrets, private keys, installation tokens, raw webhook bodies, authorization headers, or GitHub API bodies in generated files or PR bodies. It creates generated files with zero repository variables; the only product overrides are optional REVIEWSENSEI_PROVIDER and REVIEWSENSEI_MODEL Actions variables, while OLLAMA_API_KEY stays a user-managed secret.
 The generated manual cleanup workflow can open a PR deleting the setup files,
 but the App cannot do that automatically after uninstall because its token is
 revoked.
@@ -636,7 +636,7 @@ Ownership is split explicitly:
 
 The browser-to-Google request may expose normal request metadata such as the
 source IP address, user agent, referrer, and cookies, plus any additional data
-collected by the published tags. The page must not put source code, diffs, prompts, review comments, credentials, or other sensitive ReviewSensei data in dataLayer. Container tags must follow the site's privacy notice and applicable consent requirements; adding a new data field or tag requires maintainer review in the GTM workspace and repository policy review.
+collected by published tags. The page must never put source code, diffs, prompts, review comments, credentials, or sensitive ReviewSensei data in dataLayer. Tags must follow the site's privacy notice and consent requirements; new data fields or tags require GTM-workspace maintainer review and repository policy review.
 
 Controls:
 
@@ -647,7 +647,7 @@ Controls:
 - Changes to the integration or its privacy/data-layer contract go through a
   normal PR and the existing Pages deployment workflow.
 
-Rollback is code-only for the repository integration: revert the snippets in a reviewed PR, merge to main, and verify that the deployed page no longer requests the GTM endpoints. For an active incident, the GTM workspace owner
+Repo rollback is code-only: revert snippets in a reviewed PR, merge to main, and verify the deployed page stops requesting GTM endpoints. In an active incident, the GTM workspace owner
 can pause the container or restore the last approved container version before
 the Pages revert completes. No review-engine data migration is required.
 
@@ -721,7 +721,7 @@ customer setup-v4 caller (operator-managed @v5 tag; all five opt-ins false)
 The generated setup PR is limited to the workflow caller, uninstall workflow,
 and config file. The operator-managed v5 tag is validated during
 installation/reconciliation and remains in the generated caller; the broker
-resolves the tag at capability exchange time and checks the runtime SHA. The workflow may receive the existing customer-owned OLLAMA_API_KEY only through a literal name-only secret mapping. The setup App does not access that value. The Worker does not receive source, diffs, prompts, review output, reply content, provider credentials, or installation-token values for persistence; its ledger retains only hashed identities and bounded counters. Current, custom, malformed, and
+resolves the tag at capability exchange and checks runtime SHA. The workflow may receive customer-owned OLLAMA_API_KEY only via literal name-only secret mapping; the setup App never accesses it. The Worker never receives source, diffs, prompts, review output, replies, provider credentials, or installation tokens for persistence; its ledger retains only hashed identities and bounded counters. Current, custom, malformed, and
 future clients are no-write cases. A byte-exact managed v3 workflow or managed
 v4 workflow following another valid public tag is stale and is migrated; absent
 and legacy/v2 clients are also reconciled through at most one reviewable
@@ -927,7 +927,7 @@ or `deploy/cloudflare/`.
 
 ### Learning publication lifecycle (Issue #97)
 
-Learning publication reconciles hosting state. Before every mutation, reread the source PR's numeric repository id, PR number, head SHA and default base head. Discover open PRs by stable `(repository id, PR number)` marker; prove generated trees from immutable Git objects. Batch digests identify pending content only. Refresh with a provenance-bearing commit parented by H (also R if the default advanced), then update with `force: false`. Create a new generation only after its predecessor merged; create its branch at the final commit, leaving bounded recoverable orphans on interruption. Metadata is limited to source link, one sanitized source-title line, reviewed head, proposal summaries, approval warning and exact marker. Title/body hashes and the commit-bound source-title rendering prevent overwriting manual edits. Accept source-title changes only after a bounded authoritative GitHub issue-timeline read proves the old-to-current rename chain: strictly chronological created_at values after the candidate draft's immutable created_at. Self-consistent PR title/body cannot prove ownership. Revalidate candidate state after discovery and before every Git-object/ref mutation; close/merge races write nothing. Historical discovery caps at 1,000 PRs, initially 20 complete PRs/page. On typed response-size failure, retry at the same item offset with 10, then 5, then 1 PR/page, without duplicates/skips or exceeding the unchanged 512 KiB response cap. Oversized single-item, overfull or pagination-incomplete pages fail closed. ADR 0026 and the learning publisher implementation specify complete candidate precedence/recovery rules.
+Before every mutation, learning publication rereads the source PR's numeric repository id, PR number, head SHA and default base head. Discover open PRs by stable `(repository id, PR number)` marker; prove generated trees from immutable Git objects. Batch digests identify pending content only. Refresh via a provenance commit parented by H (also R if default advanced) and `force: false`. Create new generations only after predecessor merge; branch at the final commit, leaving bounded recoverable orphans on interruption. Metadata includes only source link, sanitized source-title line, reviewed head, proposal summaries, approval warning and exact marker. Title/body hashes and commit-bound title rendering prevent overwriting manual edits. Accept title changes only when a bounded GitHub issue-timeline read proves an old-to-current rename chain with strictly chronological created_at after the draft's immutable created_at; self-consistent PR title/body never proves ownership. Revalidate candidate state after discovery and before every Git-object/ref mutation; close/merge races write nothing. Historical discovery caps at 1,000 PRs (20 complete/page), retrying typed size failures at the same offset with 10, 5, 1 PR/page without duplicates/skips or exceeding 512 KiB. Oversized single-item, overfull or pagination-incomplete pages fail closed. ADR 0026 defines candidate precedence/recovery.
 
 ## Ownership, licensing, and commercial boundary
 
