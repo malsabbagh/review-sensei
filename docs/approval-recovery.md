@@ -109,6 +109,14 @@ For a partial review, accepting coverage uncertainty or confirming eligible
 media satisfies only the coverage requirement. The runner still checks the
 saved finding classifications before issuing a passing check or native approval.
 
+An open inline from an earlier review can still hold native approval after the
+current check passes. The runner matches its original review, commit, line, side
+and published text to a receipted, classified finding. A historical advisory
+marker without that evidence produces `approval_thread_classification_unverified`
+and keeps the thread open. An authorized finding disposition for the current
+head can clear the matching thread. A human reassessment clears only the
+identified human decision.
+
 ## Continue a published partial text review
 
 The following operation requires core 0.8.12 / hosted 0.3.13 or a compatible later

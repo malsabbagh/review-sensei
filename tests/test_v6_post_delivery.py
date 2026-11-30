@@ -19,7 +19,10 @@ from review_sensei_github.v6_credential_matrix import (
     GitHubEventKind,
     RepositoryVisibility,
 )
-from review_sensei_github.v6_fresh_analysis import V6_FINDING_CLASSIFICATION
+from review_sensei_github.v6_fresh_analysis import (
+    V6_FINDING_CLASSIFICATION,
+    _review_result_to_unresolved_payload,
+)
 from review_sensei_github.v6_maintainer_commands import (
     V6MaintainerDisposition,
     V6MaintainerState,
@@ -36,6 +39,10 @@ from review_sensei_github.v6_recovery_ledger import (
     AdvisoryProgressHint,
     CompletionReceiptRecord,
     MaintainerStateRecord,
+    UnresolvedResultRecord,
+    WriteIntentRecord,
+    canonical_sha256,
+    format_v6_record_marker,
 )
 from review_sensei_github.v6_transport import DualCredentialGitHubClient
 from review_sensei_github.v6_workflow_event import WorkflowOperation, analyze_mention
@@ -52,6 +59,7 @@ from review_sensei.models import (
     ReviewComment,
     ReviewResult,
 )
+from review_sensei.review_verdict import ReviewVerdict, comment_selection_digest
 
 OWNER = "octo"
 REPO = "repo"
@@ -178,6 +186,78 @@ class _FakeGitHub:
         self.fail_check_status: int | None = None
         self.fail_threads_graphql: bool = False
         self._next_id = 500
+
+    def add_receipted_thread(
+        self, comment: ReviewComment, *, thread_id: str, root_id: int
+    ) -> None:
+        payload, digests = _review_result_to_unresolved_payload(
+            replace(_dummy_result(), comments=(comment,)),
+            diff_sha256="d" * 64,
+            publication_scope=(REPO_ID, PR_NUMBER, self.head_sha, BASE_A),
+        )
+        digest = canonical_sha256(payload)
+        operation = f"review-{root_id}"
+        result = UnresolvedResultRecord(
+            record_id=f"result-{root_id}",
+            operation_id=operation,
+            pr_head_sha=self.head_sha,
+            payload_sha256=digest,
+            findings_payload=tuple(payload),
+            required_evidence_digests=tuple(digests),
+        )
+        intent = WriteIntentRecord(
+            record_id=f"intent-{root_id}",
+            operation_id=operation,
+            writer_epoch=1,
+            pr_head_sha=self.head_sha,
+            effect_kind="pr_review_publish",
+            payload_sha256=digest,
+            target_digest=digest,
+            target_location=f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews",
+        )
+        receipt = replace(
+            _receipt(operation), github_effect_id=root_id, payload_sha256=digest
+        )
+        for record in (result, intent, receipt):
+            self.comments.append(
+                {
+                    "id": len(self.comments) + 1,
+                    "body": format_v6_record_marker(record),
+                    **_app_meta(),
+                }
+            )
+        self.reviews.append(
+            {
+                "id": root_id,
+                "state": "COMMENTED",
+                "commit_id": self.head_sha,
+                **_app_meta(),
+                "body": f"Review complete\n\n<!-- reviewsensei:v6:effect op={operation} sha256={digest} -->",
+            }
+        )
+        self.threads.append(
+            {
+                "id": thread_id,
+                "isResolved": False,
+                "path": comment.path,
+                "originalLine": comment.line,
+                "diffSide": comment.side,
+                "comments": {
+                    "nodes": [
+                        {
+                            "databaseId": root_id,
+                            "body": payload[0]["comments"][0]["body"],
+                            "author": {"login": "reviewsensei", "__typename": "Bot"},
+                            "originalCommit": {"oid": self.head_sha},
+                            "pullRequestReview": {
+                                "databaseId": root_id,
+                                "commit": {"oid": self.head_sha},
+                            },
+                        }
+                    ]
+                },
+            }
+        )
 
     def handle_wf(self, call: dict[str, Any]) -> tuple[int, Mapping[str, str], Any]:
         method, path = call["method"], call["path"]
@@ -704,29 +784,11 @@ class V6PostDeliveryTests(unittest.TestCase):
     def test_inline_reply_and_fingerprint_thread_resolution(self) -> None:
         # 1. Inline reply with resolve=True resolves App-authored thread, ignores human or needs_human threads.
         gh = _FakeGitHub()
-        gh.threads = [
-            {
-                "id": "THREAD-APP-OK",
-                "isResolved": False,
-                "comments": {
-                    "nodes": [
-                        {
-                            "databaseId": 17,
-                            "body": "Issue\n\n"
-                            + finding_marker(
-                                repository_id=REPO_ID,
-                                pull_request=PR_NUMBER,
-                                head_sha=HEAD_A,
-                                base_sha=BASE_A,
-                                result=_dummy_result(),
-                                blocking=True,
-                                fingerprint="1" * 64,
-                            ),
-                            "author": {"login": "reviewsensei", "__typename": "Bot"},
-                        }
-                    ]
-                },
-            },
+        blocker = ReviewComment(
+            path="src/a.py", line=1, body="Fixture requirement", blocking=True
+        )
+        gh.add_receipted_thread(blocker, thread_id="THREAD-APP-OK", root_id=17)
+        gh.threads += [
             {
                 "id": "THREAD-HUMAN",
                 "isResolved": False,
@@ -854,69 +916,56 @@ class V6PostDeliveryTests(unittest.TestCase):
 
         # 2. PR review resolved_finding_fingerprints resolves matching App thread BEFORE auto-approval live scan!
         gh_fp = _FakeGitHub()
-        fp_target = "f" * 64
-        gh_fp.threads = [
-            {
-                "id": "THREAD-FP-1",
-                "isResolved": False,
-                "comments": {
-                    "nodes": [
-                        {
-                            "databaseId": 50,
-                            "body": "Prior blocking finding\n\n"
-                            + finding_marker(
-                                repository_id=REPO_ID,
-                                pull_request=PR_NUMBER,
-                                head_sha=HEAD_A,
-                                base_sha=BASE_A,
-                                result=_dummy_result(),
-                                blocking=True,
-                                fingerprint=fp_target,
-                            ),
-                            "author": {"login": "reviewsensei", "__typename": "Bot"},
-                        }
-                    ]
-                },
-            }
-        ]
+        fp_target = finding_lifecycle_for_comment(blocker).fingerprint
+        gh_fp.add_receipted_thread(blocker, thread_id="THREAD-FP-1", root_id=50)
         c_fp, _, _ = gh_fp.client()
-        out_fp = run_v6_post_delivery(
-            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
-            dual_client=c_fp,
-            owner=OWNER,
-            repo=REPO,
-            repository_id=REPO_ID,
-            pull_request=PR_NUMBER,
-            head_sha=HEAD_A,
-            event=GitHubEventKind.PULL_REQUEST,
-            visibility=RepositoryVisibility.PUBLIC,
-            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
-            capabilities=("review_publish", "check_publish", "thread_resolve"),
-            outcome_status="completed",
-            recovery_outcome=RecoveryCompleted(
-                operation_id="op-fp",
-                pr_head_sha=HEAD_A,
-                receipt=_receipt("op-fp"),
-                github_effect_id=7020,
-                reconciled_from_existing_effect=False,
-                used_pr_resident_result=False,
-                published_payloads=(
-                    _review_envelope(
-                        review_status="complete",
-                        resolved_fingerprints=[fp_target],
-                    ),
+
+        def publish_reconciliation(review):
+            return run_v6_post_delivery(
+                approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+                dual_client=c_fp,
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PUBLIC,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                capabilities=("review_publish", "check_publish", "thread_resolve"),
+                outcome_status="completed",
+                recovery_outcome=RecoveryCompleted(
+                    operation_id="op-fp",
+                    pr_head_sha=HEAD_A,
+                    receipt=_receipt("op-fp"),
+                    github_effect_id=7020,
+                    reconciled_from_existing_effect=False,
+                    used_pr_resident_result=False,
+                    published_payloads=(review,),
                 ),
-            ),
-            configuration=_config_with_reviews("auto-approve"),
-            expected_app_id=APP_ID,
-            expected_bot_login=BOT_LOGIN,
-            expected_bot_user_id=BOT_USER_ID,
+                configuration=_config_with_reviews("auto-approve"),
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                expected_bot_user_id=BOT_USER_ID,
+            )
+
+        qualified = _review_envelope(
+            review_status="complete", resolved_fingerprints=[fp_target]
         )
+        old = dict(qualified)
+        old.pop("finding_classification")
+        held = publish_reconciliation(old)
+        self.assertIn("v6_batch_findings_unverified", held.diagnostics)
+        self.assertEqual(held.resolved_thread_ids, ())
+        self.assertFalse(gh_fp.threads[0]["isResolved"])
+        self.assertIsNone(held.approval_review_id)
+
+        out_fp = publish_reconciliation(qualified)
         self.assertEqual(out_fp.resolved_thread_ids, ("THREAD-FP-1",))
         self.assertTrue(gh_fp.threads[0]["isResolved"])
         self.assertEqual(out_fp.check_conclusion, "success")
         self.assertIsNotNone(out_fp.approval_review_id)
-        self.assertEqual(gh_fp.reviews[0]["state"], "APPROVED")
+        self.assertEqual([r["state"] for r in gh_fp.reviews], ["COMMENTED", "APPROVED"])
 
     def test_analyze_mention_includes_resolve_without_static_open_note(self) -> None:
         prepared = SimpleNamespace(
@@ -1173,17 +1222,15 @@ class V6PostDeliveryTests(unittest.TestCase):
     def test_reassessed_human_fingerprints_unlock_only_cleared_human_findings(
         self,
     ) -> None:
-        fp_h1 = finding_lifecycle_for_comment(
-            ReviewComment(
-                path="src/a.py",
-                line=5,
-                body="Human check 1",
-                blocking=False,
-                effective_blocking=False,
-                needs_human=True,
-                side="RIGHT",
-            )
-        ).fingerprint
+        human = ReviewComment(
+            path="src/a.py",
+            line=5,
+            body="Human check 1",
+            blocking=False,
+            effective_blocking=False,
+            needs_human=True,
+        )
+        fp_h1 = finding_lifecycle_for_comment(human).fingerprint
         fp_h2 = finding_lifecycle_for_comment(
             ReviewComment(
                 path="src/b.py",
@@ -1233,31 +1280,7 @@ class V6PostDeliveryTests(unittest.TestCase):
 
         # 1. Passing reassessed_human_fingerprints clears needs_human finding & non-blocking human thread.
         gh_ok = _FakeGitHub()
-        gh_ok.threads = [
-            {
-                "id": "THREAD-HUMAN-1",
-                "isResolved": False,
-                "comments": {
-                    "nodes": [
-                        {
-                            "databaseId": 201,
-                            "body": "Human check 1\n\n"
-                            + finding_marker(
-                                repository_id=REPO_ID,
-                                pull_request=PR_NUMBER,
-                                head_sha=HEAD_A,
-                                base_sha=BASE_A,
-                                result=_dummy_result(),
-                                blocking=False,
-                                fingerprint=fp_h1,
-                                needs_human=True,
-                            ),
-                            "author": {"login": "reviewsensei", "__typename": "Bot"},
-                        }
-                    ]
-                },
-            }
-        ]
+        gh_ok.add_receipted_thread(human, thread_id="THREAD-HUMAN-1", root_id=201)
         c_ok, _, _ = gh_ok.client()
         out_ok = run_v6_post_delivery(
             approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
@@ -1398,8 +1421,33 @@ class V6PostDeliveryTests(unittest.TestCase):
         }
         partial = _review_envelope(review_status="partial", findings=[note])
         row = partial["findings"][0]
+        admitted = ReviewVerdict(
+            policy_digest="a" * 64,
+            selected_comments_sha256=comment_selection_digest((ReviewComment(**row),)),
+            selected_admission="A",
+        ).to_dict()
         cases = (
             ("classified", partial, "success", None),
+            (
+                "qualified admission",
+                {
+                    **partial,
+                    "review_verdict": admitted,
+                    "findings": [{**row, "effective_blocking": False}],
+                },
+                "success",
+                None,
+            ),
+            (
+                "conflicting admission",
+                {
+                    **partial,
+                    "review_verdict": admitted,
+                    "findings": [{**row, "effective_blocking": True}],
+                },
+                "action_required",
+                "v6_batch_findings_unverified",
+            ),
             (
                 "blocker",
                 {**partial, "findings": [{**row, "blocking": True}]},

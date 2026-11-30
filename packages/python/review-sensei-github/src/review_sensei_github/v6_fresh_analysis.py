@@ -2003,8 +2003,11 @@ def require_classified_review_findings(envelope: Mapping[str, Any]) -> None:
         and all(isinstance(row, Mapping) for row in findings)
     ):
         try:
-            for row in findings:
-                restore_v6_finding(row)
+            comments = tuple(restore_v6_finding(row) for row in findings)
+            if "review_verdict" in envelope:
+                verdict = ReviewVerdict.from_dict(envelope["review_verdict"])
+                if verdict.restore_comments(comments) != comments:
+                    raise ReviewInputError("Conflicting saved finding admission")
             return
         except (ReviewInputError, TypeError):
             pass
@@ -2012,6 +2015,30 @@ def require_classified_review_findings(envelope: Mapping[str, Any]) -> None:
         "The saved review does not establish its original finding classification.",
         diagnostic="v6_batch_findings_unverified",
     )
+
+
+def v6_inline_comment_body(
+    comment: ReviewComment,
+    result: ReviewResult,
+    publication_scope: tuple[int, int, str, str] | None,
+) -> str:
+    """Render the exact native body used for publication and receipt verification."""
+    if publication_scope is None:
+        return comment.body
+    repo_id, pr, head, base = publication_scope
+    marker = finding_marker(
+        repository_id=repo_id,
+        pull_request=pr,
+        head_sha=head,
+        base_sha=base,
+        result=result,
+        blocking=comment.blocks_approval,
+        needs_human=comment.needs_human,
+        fingerprint=finding_lifecycle_for_comment(comment).fingerprint,
+    )
+    # Finding prose is display text. Only the publisher supplies scope.
+    body = comment.body.replace("<!-- reviewsensei:", "&lt;!-- reviewsensei:")
+    return f"{body}\n\n{finding_instance_marker(comment)}\n\n{marker}"
 
 
 def _review_result_to_unresolved_payload(
@@ -2031,29 +2058,12 @@ def _review_result_to_unresolved_payload(
     inline_comments: list[dict[str, Any]] = []
     for comment in result.comments:
         if comment.line is not None and comment.side in {"LEFT", "RIGHT"}:
-            body = comment.body
-            if publication_scope is not None:
-                repo_id, pr, head, base = publication_scope
-                lifecycle = finding_lifecycle_for_comment(comment)
-                marker = finding_marker(
-                    repository_id=repo_id,
-                    pull_request=pr,
-                    head_sha=head,
-                    base_sha=base,
-                    result=result,
-                    blocking=comment.blocks_approval,
-                    needs_human=comment.needs_human,
-                    fingerprint=lifecycle.fingerprint,
-                )
-                # Finding prose is display text. Only the publisher supplies scope.
-                body = body.replace("<!-- reviewsensei:", "&lt;!-- reviewsensei:")
-                body = f"{body}\n\n{finding_instance_marker(comment)}\n\n{marker}"
             inline_comments.append(
                 {
                     "path": comment.path,
                     "line": comment.line,
                     "side": comment.side,
-                    "body": body,
+                    "body": v6_inline_comment_body(comment, result, publication_scope),
                 }
             )
     envelope: dict[str, Any] = {
