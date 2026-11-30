@@ -60,7 +60,7 @@ from review_sensei.models import (
     build_transaction_configuration_context,
     transaction_stage_identity,
 )
-from review_sensei.outcomes import ResourceBudget
+from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.presentation import render_review_markdown
 from review_sensei.providers.base import (
     ProviderRequest,
@@ -74,6 +74,11 @@ from review_sensei.providers.openai_compatible import (
 from review_sensei.providers.openrouter import OpenRouterRoutingPolicy
 from review_sensei.providers.registry import ProviderSettings, default_registry
 from review_sensei.providers.routing import bind_stage_providers
+from review_sensei.remaining_progress import (
+    coverage_units,
+    matches_remaining_coverage,
+    validate_execution_receipt,
+)
 from review_sensei.review_verdict import (
     ReviewVerdict,
     bind_review_verdict,
@@ -82,6 +87,7 @@ from review_sensei.review_verdict import (
 )
 from review_sensei.service import (
     DEFAULT_STAGES,
+    ReviewRun,
     ReviewService,
     review_work_policy_digest,
 )
@@ -104,7 +110,11 @@ from .v6_finding_history import (
     load_prior_finding_history,
     reconcile_prior_findings,
 )
-from .v6_recovery_ledger import canonical_json_bytes, canonical_sha256
+from .v6_recovery_ledger import (
+    PARTIAL_BATCH_REASONS,
+    canonical_json_bytes,
+    canonical_sha256,
+)
 from .v6_review_reads import RAW_BLOB_MEDIA, GitBlob, complete_tree_entries
 from .v6_transport import DualCredentialGitHubClient, DualCredentialTransport
 
@@ -153,6 +163,10 @@ class V6FreshAnalysisError(ReviewInputError):
         ):
             raise ValueError("provider_calls must be None or a non-negative integer")
         self.provider_calls: int | None = provider_calls
+
+
+class V6PartialBatchError(V6FreshAnalysisError):
+    """A returned analysis result still has unfinished work."""
 
 
 def _is_40_hex(value: Any) -> bool:
@@ -2618,6 +2632,87 @@ def prepare_v6_fresh_analysis_context(
     )
 
 
+def _matches_discovery_receipt(
+    result: ReviewResult, tracker: ResourceBudgetTracker
+) -> bool:
+    try:
+        validate_execution_receipt(result)
+    except ReviewInputError:
+        return False
+    receipt = result.bounded_work_receipt
+    assert receipt is not None
+    return (
+        receipt["execution_identity"] == tracker.execution_identity
+        and receipt["provider_calls"] == tracker.provider_calls
+    )
+
+
+def _run_budgeted_discovery(
+    service: ReviewService, request: ReviewRequest, budget: ResourceBudget
+) -> ReviewRun:
+    # Unified discovery already intersects these allowances on entry. Bind the
+    # same effective budget and absolute deadline to every remaining-work pass.
+    remaining_chunks = {
+        stage.name: request.work_budget.max_chunks for stage in service.stages
+    }
+    tracker = ResourceBudgetTracker(
+        replace(
+            budget,
+            max_provider_calls=min(
+                budget.max_provider_calls, request.work_budget.max_provider_calls
+            ),
+        ),
+        remaining_discovery_chunks=remaining_chunks,
+    )
+    prior = None
+    while True:
+        before_calls = tracker.provider_calls
+        run = service.run(request, tracker=tracker, prior_partial=prior)
+        result = run.result
+        has_receipt = result is not None and result.bounded_work_receipt is not None
+        verified = run.outcome.provider_calls == tracker.provider_calls
+        if result is not None and has_receipt:
+            verified = (
+                verified
+                and run.analysis_accounted
+                and _matches_discovery_receipt(result, tracker)
+            )
+        if prior is not None and result is not None:
+            terminal_no_progress = (
+                result.review_status == "partial"
+                and not has_receipt
+                and run.outcome.diagnostic == "no-progress"
+            )
+            minimum_calls = before_calls if terminal_no_progress else before_calls + 1
+            verified = (
+                verified
+                and run.analysis_accounted
+                and tracker.provider_calls >= minimum_calls
+                and matches_remaining_coverage(
+                    prior, result, expect_progress=not terminal_no_progress
+                )
+            )
+        if not verified:
+            raise V6FreshAnalysisError(
+                "v6_batch_continuation_unverified",
+                provider_calls=tracker.provider_calls,
+            )
+        if result is None or not has_receipt:
+            return run
+        assert result.coverage is not None
+        inventory, reviewed = coverage_units(result.coverage)
+        if (
+            not reviewed
+            or reviewed == inventory
+            or tracker.provider_calls >= tracker.budget.max_provider_calls
+            or tracker.remaining_seconds() <= 0
+        ):
+            return run
+        if 0 in remaining_chunks.values():
+            return replace(run, pending_reasons=("discovery-chunk-limit",))
+        prior = result
+
+
 def execute_v6_batch(
     context: V6FreshAnalysisContext,
     batch: V6PlannedBatch,
@@ -2668,7 +2763,15 @@ def execute_v6_batch(
         if context.review_deadline_seconds is not None:
             budget_kwargs["timeout_ms"] = context.review_deadline_seconds * 1000
         budget = ResourceBudget.create(**budget_kwargs)
-        run = context.service.run(req, budget=budget)
+        budgeted_discovery = (
+            isinstance(context.service, _REAL_REVIEW_SERVICE)
+            and context.service.work_budgets.mode == "unified"
+            and not context.service.decision_configuration.enabled
+        )
+        if budgeted_discovery:
+            run = _run_budgeted_discovery(context.service, req, budget)
+        else:
+            run = context.service.run(req, budget=budget)
         raw_calls = getattr(getattr(run, "outcome", None), "provider_calls", None)
         calls_made: int | None = (
             raw_calls if (type(raw_calls) is int and raw_calls >= 0) else None
@@ -2692,6 +2795,20 @@ def execute_v6_batch(
                 f"batch {batch.batch_id} completed without a valid integer outcome.provider_calls",
                 provider_calls=None,
             )
+        if isinstance(run, ReviewRun) and run.result.review_status == "partial":
+            reason = next(
+                (code for code in PARTIAL_BATCH_REASONS if code in run.pending_reasons),
+                "no-progress" if run.outcome.diagnostic == "no-progress" else None,
+            )
+            if reason is not None:
+                prefix = (
+                    "v6_batch_partial"
+                    if budgeted_discovery and run.analysis_accounted
+                    else "v6_batch_unverified"
+                )
+                raise V6PartialBatchError(
+                    f"{prefix}:{reason}", provider_calls=calls_made
+                )
         return run.result, calls_made
 
     res = context.service.review(req)

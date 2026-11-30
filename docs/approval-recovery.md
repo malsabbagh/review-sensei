@@ -64,6 +64,35 @@ For v6, an authorized maintainer must post the command directly on the pull
 request. If GitHub attributes the comment to an App, the planning job fails
 with `v6_mention_skipped_app_attributed` before executing the command.
 
+## Read v6 batch checkpoints
+
+A push starts a review of the full merge-base-to-head diff. Checkpoint comments
+show the batch plan, saved coverage and incomplete attempts. The hidden marker
+keeps the exact machine-readable record. Its digest also validates older
+marker-only comments. An intent used to bind a native GitHub writer retains its
+standalone marker format. A receipt that already fills the comment size limit
+also keeps its original marker when it cannot be split.
+
+When discovery returns partial coverage, the runner can continue inside the
+same dispatch if the service proves which work is still unattempted. It keeps
+the same request, deadline, call and byte counters, and retains existing
+findings. A confirmed incomplete batch can still leave room to review other
+planned batches. The check stays unsuccessful while any batch is incomplete.
+
+An accounted analysis stop applies to its snapshot. A push creates a new review
+with a fresh inventory and budget. A repeated command on the same incomplete
+snapshot reports its checkpoint. An authorized full rescan or full manual
+dispatch reviews the entire snapshot again. A repeat of that same request
+uses its own checkpoints. A maintainer can explicitly request a new
+remaining-work window for a verified retained plan. It reuses completed
+batches and funds only the unfinished ones. Each batch follows its most recent
+verified outcome. A failed full rescan of a previously completed batch keeps
+that batch incomplete until a later review completes it. A missing remaining-work plan or a
+spent call budget also leaves the next push eligible for a full review. Ambiguous writes,
+unknown accounting and an existing coordinator `HOLD` follow writer recovery.
+A legacy partial marker records call counts but cannot prove that a response
+was accounted for. A maintainer pause continues until a maintainer resumes the PR.
+
 ## Continue a published partial text review
 
 The following operation requires core 0.8.12 / hosted 0.3.13 or a compatible later

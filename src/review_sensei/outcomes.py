@@ -911,6 +911,11 @@ class ResourceBudgetTracker:
     prompt_bytes: int = 0
     response_bytes: int = 0
 
+    # A caller continuing unified discovery in the same execution can carry the
+    # original per-stage planner allowances forward independently of dispatches.
+    remaining_discovery_chunks: dict[str, int] | None = None
+    discovery_expansion_used: bool = field(default=False, init=False)
+
     def __post_init__(self) -> None:
         self.started = self.monotonic()
 

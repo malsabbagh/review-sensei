@@ -14,11 +14,12 @@ import json
 import os
 import re
 import time
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from enum import Enum, auto
 from pathlib import Path
-from typing import Any, TypeAlias
+from typing import Any, Literal, TypeAlias
 from urllib.parse import urlsplit
 
 from review_sensei.bounded_evidence import (
@@ -46,6 +47,7 @@ from .v6_credential_matrix import (
 from .v6_fresh_analysis import (
     V6FreshAnalysisContext,
     V6FreshAnalysisError,
+    V6PartialBatchError,
     compute_trusted_policy_and_config_digests,
     execute_v6_batch,
     finalize_v6_fresh_analysis_result,
@@ -83,6 +85,7 @@ from .v6_recovery_ledger import (
     canonical_json_dumps,
     canonical_sha256,
     extract_v6_record_markers,
+    format_v6_record_comment,
     format_v6_record_marker,
     reconcile_immutable_records,
     record_to_dict,
@@ -313,6 +316,7 @@ class TakeoverReconciliationResult:
     completed_operations: tuple[str, ...]
     reconciliation_evidence: Mapping[str, Any] | None = None
     old_owner_comment_id: int | None = None
+    prior_analysis_hold_comment_id: int | None = None
     blocker: str | None = None
     missing_evidence: tuple[str, ...] = ()
     anchor_comment_id: int | None = None
@@ -370,6 +374,7 @@ class RecoveryRequest:
     mac_verifier: Callable[[OwnerMarkerRecord], bool] | None = None
     affirmative_non_submission: bool = False
     has_active_write_lease: bool = True
+    fresh_pull_request_review: bool = False
     emit_durable_hold_on_pr: bool = False
     step_summary_sink: Callable[[str], None] | Path | None = None
     initial_result_loader: (
@@ -385,6 +390,14 @@ class RecoveryRequest:
     max_native_review_inline_comments: int = DEFAULT_MAX_NATIVE_REVIEW_INLINE_COMMENTS
     fresh_analysis_context_loader: Callable[[], V6FreshAnalysisContext] | None = None
     review_remaining: bool = False
+    full_rescan: bool = False
+
+
+@dataclass(frozen=True)
+class _NativeReviewWriter:
+    app_id: int
+    user_id: int
+    login: str
 
 
 @dataclass(frozen=True)
@@ -397,6 +410,7 @@ class _CollectedLedger:
     unresolved_results: tuple[UnresolvedResultRecord, ...]
     hints: tuple[AdvisoryProgressHint, ...]
     app_marker_comments: tuple[PaginatedRecord, ...]
+    review_writers: Mapping[WriteIntentRecord, _NativeReviewWriter]
     anchor_comment_id: int | None
     comment_ids_by_record_id: Mapping[str, int]
     owner_comment_ids_by_generation: Mapping[int, int]
@@ -409,6 +423,337 @@ class _CollectedLedger:
     batch_attempts: tuple[BatchAttemptRecord, ...] = ()
     batch_outputs: tuple[BatchOutputRecord, ...] = ()
     malformed_app_markers: tuple[tuple[int | None, str], ...] = ()
+
+    def prior_analysis_hold(
+        self,
+        hold: DurableHoldRecord,
+        *,
+        slot_key: str | None,
+        generation: int | None,
+        head_sha: str | None,
+        operation_id: str,
+        fresh_pull_request_review: bool,
+    ) -> bool:
+        """Scope an old analysis stop to its own plan. Native writes reconcile separately."""
+        if (
+            hold.reason_code
+            not in {
+                "v6_batch_incomplete_coverage",
+                "ambiguous_batch_inference_outcome",
+                "review_provider_call_budget_exhausted",
+            }
+            or slot_key != hold.slot_key
+            or generation is None
+            or hold.generation > generation
+            or head_sha is None
+            or hold.pr_head_sha == head_sha
+            or hold.operation_id == operation_id
+        ):
+            return False
+        if not any(
+            owner.slot_key == slot_key
+            and owner.generation == hold.generation
+            and owner.lease_epoch == hold.lease_epoch
+            and owner.pr_head_sha == hold.pr_head_sha
+            and owner.operation_id == hold.operation_id
+            for owner in self.owners
+        ):
+            return False
+        # A later attested writer on another head keeps this historical marker
+        # from blocking subsequent takeovers after the initial full review.
+        if not fresh_pull_request_review and not any(
+            owner.slot_key == slot_key
+            and hold.generation < owner.generation <= generation
+            and owner.pr_head_sha != hold.pr_head_sha
+            for owner in self.owners
+        ):
+            return False
+        plans = [
+            p
+            for p in self.batch_plans
+            if p.operation_id == hold.operation_id and p.pr_head_sha == hold.pr_head_sha
+        ]
+        for manifest in self.batch_plan_manifests:
+            if (
+                manifest.operation_id == hold.operation_id
+                and manifest.pr_head_sha == hold.pr_head_sha
+            ):
+                try:
+                    plans.append(
+                        reconstruct_split_batch_plan(
+                            manifest_rec=manifest, plan_parts=self.batch_plan_parts
+                        )
+                    )
+                except ReviewInputError:
+                    return False
+        if not plans or any(p != plans[0] for p in plans):
+            return False
+        plan = plans[0]
+        plan_sha = canonical_sha256(record_to_dict(plan))
+        prompts = {b["batch_id"]: canonical_sha256(dict(b)) for b in plan.batches}
+        if len(prompts) != len(plan.batches):
+            return False
+        dispatched: dict[tuple[str, int], BatchDispatchRecord] = {}
+        for d in self.batch_dispatches:
+            if d.operation_id != hold.operation_id or d.generation != hold.generation:
+                continue
+            key = (d.batch_id, d.attempt)
+            if (
+                d.plan_sha256 != plan_sha
+                or d.prompt_sha256 != prompts.get(d.batch_id)
+                or (key in dispatched and dispatched[key] != d)
+            ):
+                return False
+            dispatched[key] = d
+        if not dispatched or len(hold.missing_evidence) != 1:
+            return False
+        evidence = hold.missing_evidence[0]
+        if evidence.startswith("batch_attempt:"):
+            attempts: dict[tuple[str, int], BatchAttemptRecord] = {}
+            for attempt in self.batch_attempts:
+                key = (attempt.batch_id, attempt.attempt)
+                if (
+                    attempt.operation_id != hold.operation_id
+                    or attempt.plan_sha256 != plan_sha
+                    or key not in dispatched
+                ):
+                    continue
+                if key in attempts and attempts[key] != attempt:
+                    return False
+                if any(
+                    output.operation_id == hold.operation_id
+                    and output.plan_sha256 == plan_sha
+                    and (output.batch_id, output.attempt) == key
+                    for output in self.batch_outputs
+                ):
+                    return False
+                attempts[key] = attempt
+            return any(
+                a.diagnostic == hold.reason_code
+                and evidence
+                == (
+                    f"batch_attempt:{a.batch_id}:attempt:{a.attempt}:calls:{a.provider_calls}:status:{a.status}"
+                )
+                for a in attempts.values()
+            )
+        if hold.reason_code == "ambiguous_batch_inference_outcome":
+            return any(
+                evidence
+                in {
+                    f"batch_dispatch:{bid}:attempt:{attempt_no}",
+                    f"batch_hunk_coverage:{bid}",
+                    f"batch_output_parts:{bid}",
+                }
+                for bid, attempt_no in dispatched
+            )
+        if hold.reason_code == "review_provider_call_budget_exhausted":
+            _, _, used = _summarize_operation_provider_calls(
+                self, operation_id=hold.operation_id, plan_sha256=plan_sha
+            )
+            return (
+                used >= plan.max_provider_calls
+                and evidence == f"batch_budget:{used}/{plan.max_provider_calls}"
+            )
+        return evidence.startswith("missing reviewed coverage for expected hunk(s):")
+
+
+def _attempt_plan(
+    ledger: _CollectedLedger, attempt: BatchAttemptRecord | BatchOutputRecord
+) -> BatchPlanRecord | None:
+    """Resolve the authenticated plan and exact dispatch for a paid batch attempt."""
+    plans = [p for p in ledger.batch_plans if p.operation_id == attempt.operation_id]
+    manifests = [
+        m for m in ledger.batch_plan_manifests if m.operation_id == attempt.operation_id
+    ]
+    if len(plans) + len(manifests) != 1:
+        return None
+    if manifests:
+        try:
+            plan = reconstruct_split_batch_plan(
+                manifest_rec=manifests[0], plan_parts=ledger.batch_plan_parts
+            )
+        except ReviewInputError:
+            return None
+    else:
+        plan = plans[0]
+    if canonical_sha256(record_to_dict(plan)) != attempt.plan_sha256:
+        return None
+    planned = {b["batch_id"]: b for b in plan.batches}
+    dispatches = [
+        d for d in ledger.batch_dispatches if d.operation_id == plan.operation_id
+    ]
+    outcomes: tuple[BatchOutputRecord | BatchAttemptRecord, ...] = (
+        *ledger.batch_outputs,
+        *ledger.batch_attempts,
+    )
+    charges = [r for r in outcomes if r.operation_id == plan.operation_id]
+    keys = {(d.batch_id, d.attempt) for d in dispatches}
+    if (
+        len(keys) != len(dispatches)
+        or len(keys) != len(charges)
+        or keys != {(r.batch_id, r.attempt) for r in charges}
+        or sum(r.provider_calls for r in charges) > plan.max_provider_calls
+        or any(r.plan_sha256 != attempt.plan_sha256 for r in charges)
+        or any(
+            d.plan_sha256 != attempt.plan_sha256
+            or d.batch_id not in planned
+            or d.prompt_sha256 != canonical_sha256(planned[d.batch_id])
+            for d in dispatches
+        )
+    ):
+        return None
+    return plan
+
+
+@dataclass
+class _PriorBatchWindow:
+    """Prior provider charges and the latest verified outcome for each batch."""
+
+    call_limit: int
+    calls: int = 0
+    remaining_operations: frozenset[str] | None = None
+    latest: dict[str, BatchAttemptRecord | BatchOutputRecord] = field(
+        default_factory=dict
+    )
+
+    def add_outcomes(
+        self,
+        records: Iterable[BatchAttemptRecord | BatchOutputRecord],
+        comment_ids: Mapping[str, int],
+    ) -> str | None:
+        """Keep the most recent authenticated outcome per batch in GitHub order."""
+        for record in records:
+            position = comment_ids.get(record.record_id)
+            if position is None:
+                return record.record_id
+            previous = self.latest.get(record.batch_id)
+            if previous is not None:
+                previous_position = comment_ids[previous.record_id]
+                if previous_position == position and previous != record:
+                    return record.record_id
+                if previous_position >= position:
+                    continue
+            self.latest[record.batch_id] = record
+        return None
+
+
+def _retain_prior_window(
+    ledger: _CollectedLedger,
+    context: V6FreshAnalysisContext,
+    operation_id: str,
+    window: _PriorBatchWindow,
+    *,
+    review_remaining: bool,
+) -> str | None:
+    """Keep completed batches and charges, returning a record ID on uncertainty."""
+    plans: tuple[BatchPlanRecord | BatchPlanManifestRecord, ...] = (
+        *ledger.batch_plans,
+        *ledger.batch_plan_manifests,
+    )
+    candidates = [
+        p
+        for p in plans
+        if (
+            p.pr_head_sha,
+            p.base_sha,
+            p.merge_base_sha,
+            p.inventory_sha256,
+            p.policy_digest,
+            p.configuration_digest,
+        )
+        == (
+            context.head_sha,
+            context.base_sha,
+            context.merge_base_sha,
+            context.inventory_sha256,
+            context.policy_digest,
+            context.configuration_digest,
+        )
+    ]
+    expected_hunks = {
+        b.batch_id: set(b.primary_hunk_ids) for b in context.planned_batches
+    }
+    settled_operations: set[str] = set()
+    for op in dict.fromkeys(p.operation_id for p in candidates):
+        if op == operation_id:
+            continue
+        # Native publication has its own idempotency and reconciliation path.
+        if any(i.operation_id == op for i in ledger.intents) or any(
+            r.operation_id == op for r in ledger.receipts
+        ):
+            continue
+        attempts = [a for a in ledger.batch_attempts if a.operation_id == op]
+        outputs = [o for o in ledger.batch_outputs if o.operation_id == op]
+        if review_remaining and not any(a.confirmed_analysis_stop for a in attempts):
+            # Legacy coverage without a paired dispatch follows the existing
+            # remaining-work reader; it cannot establish a newer paid window.
+            if (
+                attempts
+                or not outputs
+                or not any(d.operation_id == op for d in ledger.batch_dispatches)
+            ):
+                continue
+        outcomes: list[BatchAttemptRecord | BatchOutputRecord] = [*attempts, *outputs]
+        if not outcomes:
+            missing = next(
+                (d for d in ledger.batch_dispatches if d.operation_id == op), None
+            )
+            if missing is not None:
+                return missing.record_id
+            continue
+        plan = _attempt_plan(ledger, outcomes[0])
+        if plan is None:
+            return outcomes[0].record_id
+        if canonical_sha256(plan.batches) != canonical_sha256(
+            [b.to_plan_dict() for b in context.planned_batches]
+        ) or canonical_sha256(plan.non_text_changes) != canonical_sha256(
+            context.non_text_changes
+        ):
+            continue
+        for out in outputs:
+            if out.review_status != "complete" or set(
+                out.hunk_ids_reviewed
+            ) != expected_hunks.get(out.batch_id):
+                return out.record_id
+        for attempt in attempts:
+            if not attempt.confirmed_analysis_stop:
+                return attempt.record_id
+        invalid = window.add_outcomes(outcomes, ledger.comment_ids_by_record_id)
+        if invalid is not None:
+            return invalid
+        settled_operations.add(op)
+        if not review_remaining:
+            window.calls += sum(r.provider_calls for r in outcomes)
+            window.call_limit = min(window.call_limit, plan.max_provider_calls)
+
+    if review_remaining and window.latest:
+        # A completed review closes its window. A later independently verified
+        # plan with settled work can be continued without borrowing old coverage.
+        comment_ids = ledger.comment_ids_by_record_id
+        starts = {p.operation_id: comment_ids.get(p.record_id, 0) for p in candidates}
+        receipts = [
+            comment_ids.get(r.record_id, 0)
+            for r in ledger.receipts
+            if r.operation_id in starts
+        ]
+        if (
+            receipts
+            and all(receipts)
+            and all(starts.values())
+            and len(starts) == len(candidates)
+        ):
+            last_publication = max(receipts)
+            later = frozenset(
+                op for op in settled_operations if starts[op] > last_publication
+            )
+            if later:
+                window.remaining_operations = later
+                window.latest = {
+                    bid: r
+                    for bid, r in window.latest.items()
+                    if r.operation_id in later
+                }
+    return None
 
 
 _HOLD_BLOCKER_CODE_RE = re.compile(r"^[a-z0-9][a-z0-9_.:-]{0,127}$")
@@ -536,6 +881,7 @@ def render_v6_hold_summary(
     repository: str | None = None,
     pull_request: int | None = None,
     pr_head_sha: str | None = None,
+    model_calls: int | Literal["unknown"] = 0,
 ) -> str:
     """Render a sanitized Markdown diagnostic summary for ``GITHUB_STEP_SUMMARY``."""
 
@@ -553,9 +899,7 @@ def render_v6_hold_summary(
     if missing_evidence:
         cleaned = ", ".join(f"`{redact_secrets(item)}`" for item in missing_evidence)
         lines.append(f"- missing_evidence: {cleaned}")
-    lines.append(
-        "- model_calls: 0 (fail-closed hold without mutating PR or clearing obligations)"
-    )
+    lines.append(f"- model_calls: {model_calls} during this phase")
     return "\n".join(lines) + "\n"
 
 
@@ -1022,12 +1366,180 @@ def _approval_effect_matches(
     )
 
 
+def _native_review_writer(
+    intent: WriteIntentRecord,
+    comment: Any,
+    *,
+    expected_app_id: int | None,
+    expected_bot_login: str | None,
+    expected_bot_user_id: int | None,
+) -> _NativeReviewWriter | None:
+    """Bind the review bot to the App on the exact PR-resident write intent."""
+    if (
+        expected_app_id is None
+        or _canonical_native_effect_kind(intent.effect_kind) != "pull_request_review"
+        or not isinstance(comment, Mapping)
+        or comment.get("body") != format_v6_record_marker(intent)
+        or not verify_app_authored_record(
+            comment,
+            expected_app_id=expected_app_id,
+            expected_bot_login=expected_bot_login,
+            expected_bot_user_id=expected_bot_user_id,
+        )
+    ):
+        return None
+    app = comment.get("performed_via_github_app")
+    user = comment.get("user")
+    if not isinstance(app, Mapping) or not isinstance(user, Mapping):
+        return None
+    slug = app.get("slug")
+    uid, login = user.get("id"), user.get("login")
+    if (
+        not isinstance(slug, str)
+        or not slug
+        or type(uid) is not int
+        or uid <= 0
+        or user.get("type") != "Bot"
+        or not isinstance(login, str)
+        or login.casefold() != f"{slug}[bot]".casefold()
+    ):
+        return None
+    return _NativeReviewWriter(expected_app_id, uid, login)
+
+
+class _EffectMatch(Enum):
+    UNRELATED = auto()
+    MATCHED = auto()
+    CONTRADICTORY = auto()
+
+
+def _classify_submitted_review(
+    payload: Mapping[str, Any],
+    *,
+    operation_id: str,
+    payload_sha256: str,
+    expected_head_sha: str | None,
+    expected_state: str | None,
+) -> _EffectMatch:
+    """Check a bound bot's submitted review against the exact durable intent."""
+    body = payload.get("body")
+    if not isinstance(body, str):
+        return _EffectMatch.UNRELATED
+    markers = _EFFECT_OP_RE.findall(body)
+    if not any(op == operation_id for op, _ in markers):
+        return _EffectMatch.UNRELATED
+    matched = (
+        type(payload.get("id")) is int
+        and payload["id"] > 0
+        and expected_head_sha is not None
+        and payload.get("commit_id") == expected_head_sha
+        and payload.get("state")
+        in ("COMMENTED", "APPROVED", "CHANGES_REQUESTED", "DISMISSED")
+        and (expected_state is None or payload["state"] == expected_state)
+        and markers == [(operation_id, payload_sha256)]
+        and body.rstrip().endswith(_effect_tag(operation_id, payload_sha256))
+    )
+    if matched:
+        return _EffectMatch.MATCHED
+    # The bound writer names this exact operation. A different head, state or
+    # marker conflicts with its durable intent and must hold recovery.
+    return _EffectMatch.CONTRADICTORY
+
+
+def _classify_effect(
+    payload: Mapping[str, Any],
+    *,
+    operation_id: str,
+    payload_sha256: str,
+    expected_head_sha: str | None,
+    expected_app_id: int | None,
+    expected_bot_login: str | None,
+    expected_bot_user_id: int | None,
+    review_writer: _NativeReviewWriter | None,
+    effect_kind: str,
+    require_submitted_review: bool = False,
+) -> _EffectMatch:
+    """Classify a listed effect or its targeted readback against the intent."""
+    expected_state = {
+        "pr_review_publish": "COMMENTED",
+        "companion_prose_review_publish": "COMMENTED",
+        "pr_approval_publish": "APPROVED",
+    }.get(effect_kind)
+    if review_writer is not None:
+        if review_writer.app_id != expected_app_id:
+            return _EffectMatch.UNRELATED
+        app = payload.get("performed_via_github_app")
+        user = payload.get("user")
+        bound_bot = isinstance(user, Mapping) and verify_app_authored_record(
+            payload,
+            expected_app_id=review_writer.app_id if app is not None else None,
+            expected_bot_login=review_writer.login,
+            expected_bot_user_id=review_writer.user_id,
+        )
+        if bound_bot and (
+            expected_state is not None
+            or app is None
+            or require_submitted_review
+            or payload.get("state") == "PENDING"
+        ):
+            return _classify_submitted_review(
+                payload,
+                operation_id=operation_id,
+                payload_sha256=payload_sha256,
+                expected_head_sha=expected_head_sha,
+                expected_state=expected_state,
+            )
+        if not bound_bot:
+            # Only the bound App or immutable bot ID can contradict its own
+            # operation. Other reviews on the PR do not speak for this writer.
+            app_id = app.get("id") if isinstance(app, Mapping) else None
+            bot_id = user.get("id") if isinstance(user, Mapping) else None
+            identifies_writer = (
+                type(app_id) is int and app_id == review_writer.app_id
+            ) or (type(bot_id) is int and bot_id == review_writer.user_id)
+            body = payload.get("body")
+            if (
+                identifies_writer
+                and isinstance(body, str)
+                and any(op == operation_id for op, _ in _EFFECT_OP_RE.findall(body))
+            ):
+                return _EffectMatch.CONTRADICTORY
+            return _EffectMatch.UNRELATED
+    if _has_contradictory_effect_marker(
+        payload,
+        operation_id=operation_id,
+        payload_sha256=payload_sha256,
+        expected_head_sha=expected_head_sha,
+        expected_app_id=expected_app_id,
+        expected_bot_login=expected_bot_login,
+        expected_bot_user_id=expected_bot_user_id,
+    ):
+        return _EffectMatch.CONTRADICTORY
+    matched = _matches_effect_payload(
+        payload,
+        operation_id=operation_id,
+        payload_sha256=payload_sha256,
+        expected_head_sha=expected_head_sha,
+        expected_app_id=expected_app_id,
+        expected_bot_login=expected_bot_login,
+        expected_bot_user_id=expected_bot_user_id,
+    )
+    if (
+        matched
+        and expected_state is not None
+        and payload.get("state") != expected_state
+    ):
+        return _EffectMatch.CONTRADICTORY
+    return _EffectMatch.MATCHED if matched else _EffectMatch.UNRELATED
+
+
 def _match_native_effects_for_intent(
     intent: WriteIntentRecord,
     *,
     expected_app_id: int | None,
     expected_bot_login: str | None,
     expected_bot_user_id: int | None,
+    review_writer: _NativeReviewWriter | None,
     reviews: Sequence[PaginatedRecord],
     issue_comments: Sequence[PaginatedRecord],
     review_comments: Sequence[PaginatedRecord],
@@ -1114,7 +1626,7 @@ def _match_native_effects_for_intent(
             ]
             if not any(line.strip() for line in non_ledger_lines):
                 continue
-        if _has_contradictory_effect_marker(
+        match = _classify_effect(
             rec.payload,
             operation_id=intent.operation_id,
             payload_sha256=intent.payload_sha256,
@@ -1122,18 +1634,13 @@ def _match_native_effects_for_intent(
             expected_app_id=expected_app_id,
             expected_bot_login=expected_bot_login,
             expected_bot_user_id=expected_bot_user_id,
-        ):
+            review_writer=review_writer,
+            effect_kind=intent.effect_kind,
+        )
+        if match is _EffectMatch.CONTRADICTORY:
             contradictory = True
             continue
-        if _matches_effect_payload(
-            rec.payload,
-            operation_id=intent.operation_id,
-            payload_sha256=intent.payload_sha256,
-            expected_app_id=expected_app_id,
-            expected_bot_login=expected_bot_login,
-            expected_bot_user_id=expected_bot_user_id,
-            expected_head_sha=intent.pr_head_sha,
-        ):
+        if match is _EffectMatch.MATCHED:
             if kind == "pr_approval_publish" and not _approval_effect_matches(
                 rec.payload, intent
             ):
@@ -1508,7 +2015,7 @@ def _split_batch_plan_into_parts(
         part_sha256=canonical_sha256({"chunk": ""}),
         part_payload={"chunk": ""},
     )
-    overhead_bytes = len(format_v6_record_marker(probe_part).encode("utf-8"))
+    overhead_bytes = len(format_v6_record_comment(probe_part).encode("utf-8"))
     max_escaped_chunk_bytes = MAX_MARKER_ENCODED_BYTES - overhead_bytes - 16
     chunks = _split_json_into_escaped_chunks(
         plan_json, max_escaped_bytes=max_escaped_chunk_bytes
@@ -1529,7 +2036,7 @@ def _split_batch_plan_into_parts(
             part_sha256=part_sha256,
             part_payload=part_payload,
         )
-        format_v6_record_marker(part_rec)
+        format_v6_record_comment(part_rec)
         parts.append(part_rec)
 
     manifest_rec = BatchPlanManifestRecord(
@@ -1551,7 +2058,7 @@ def _split_batch_plan_into_parts(
         part_sha256s=tuple(part.part_sha256 for part in parts),
         batch_count=len(plan_rec.batches),
     )
-    format_v6_record_marker(manifest_rec)
+    format_v6_record_comment(manifest_rec)
     return plan_sha256, tuple(parts), manifest_rec
 
 
@@ -2537,6 +3044,7 @@ class V6RecoveryEngine:
     ) -> _CollectedLedger:
         owners: list[OwnerMarkerRecord] = []
         intents: list[WriteIntentRecord] = []
+        review_writers: dict[WriteIntentRecord, _NativeReviewWriter] = {}
         receipts: list[CompletionReceiptRecord] = []
         non_submissions: list[NonSubmissionProofRecord] = []
         holds: list[DurableHoldRecord] = []
@@ -2608,6 +3116,15 @@ class V6RecoveryEngine:
                         owner_comment_ids_by_generation.setdefault(rec.generation, cid)
                 elif isinstance(rec, WriteIntentRecord):
                     intents.append(rec)
+                    writer = _native_review_writer(
+                        rec,
+                        payload,
+                        expected_app_id=expected_app_id,
+                        expected_bot_login=expected_bot_login,
+                        expected_bot_user_id=expected_bot_user_id,
+                    )
+                    if writer is not None:
+                        review_writers[rec] = writer
                 elif isinstance(rec, CompletionReceiptRecord):
                     receipts.append(rec)
                 elif isinstance(rec, NonSubmissionProofRecord):
@@ -2643,6 +3160,7 @@ class V6RecoveryEngine:
             unresolved_results=tuple(unresolved_results),
             hints=tuple(hints),
             app_marker_comments=tuple(app_marker_comments),
+            review_writers=review_writers,
             anchor_comment_id=anchor_comment_id,
             comment_ids_by_record_id=comment_ids_by_record_id,
             owner_comment_ids_by_generation=owner_comment_ids_by_generation,
@@ -2693,6 +3211,8 @@ class V6RecoveryEngine:
         operation_id: str | None = None,
         effect_kind: str | None = None,
         intent: WriteIntentRecord | None = None,
+        review_writer: _NativeReviewWriter | None = None,
+        require_submitted_review: bool = False,
     ) -> tuple[bool, bool, str | int | None]:
         """Return ``(outcome_known, landed, verified_effect_id)`` via broker."""
 
@@ -2737,12 +3257,15 @@ class V6RecoveryEngine:
         ):
             return False, False, None
         if (effect_kind or request.effect_kind) == "pr_approval_publish" and (
-            intent is None
-            or resp.body.get("id") != candidate_effect_id
-            or not _approval_effect_matches(resp.body, intent)
+            intent is None or not _approval_effect_matches(resp.body, intent)
         ):
             return False, False, None
-        if _matches_effect_payload(
+        if (
+            canonical_kind == "pull_request_review"
+            and resp.body.get("id") != candidate_effect_id
+        ):
+            return False, False, None
+        match = _classify_effect(
             resp.body,
             operation_id=target_op_id,
             payload_sha256=expected_payload_sha256,
@@ -2750,10 +3273,16 @@ class V6RecoveryEngine:
             expected_bot_login=request.expected_bot_login,
             expected_bot_user_id=request.expected_bot_user_id,
             expected_head_sha=expected_head_sha,
-        ):
-            verified_id = resp.body.get("id", candidate_effect_id)
-            return True, True, verified_id
-        return False, False, None
+            review_writer=review_writer,
+            effect_kind=effect_kind or request.effect_kind,
+            require_submitted_review=require_submitted_review,
+        )
+        if match is not _EffectMatch.MATCHED:
+            # A listed candidate changed or conflicts with the intent. The
+            # write remains unverified, so the caller holds without replay.
+            return False, False, None
+        verified_id = resp.body.get("id", candidate_effect_id)
+        return True, True, verified_id
 
     def _reconcile_effect_surface(
         self,
@@ -2768,6 +3297,7 @@ class V6RecoveryEngine:
         operation_id: str | None = None,
         effect_kind: str | None = None,
         intent: WriteIntentRecord | None = None,
+        review_writer: _NativeReviewWriter | None = None,
     ) -> tuple[bool, bool, str | int | None, int]:
         """Determine whether the target mutation landed without duplicate writes."""
 
@@ -2823,11 +3353,11 @@ class V6RecoveryEngine:
                 )
             surfaces = rescan.records
 
-        candidate_ids: list[str | int] = []
+        candidate: tuple[str | int, bool] | None = None
         for record in surfaces:
             if not isinstance(record.payload, Mapping):
                 continue
-            if _has_contradictory_effect_marker(
+            match = _classify_effect(
                 record.payload,
                 operation_id=target_op_id,
                 payload_sha256=expected_payload_sha256,
@@ -2835,37 +3365,38 @@ class V6RecoveryEngine:
                 expected_app_id=request.expected_app_id,
                 expected_bot_login=request.expected_bot_login,
                 expected_bot_user_id=request.expected_bot_user_id,
-            ):
+                review_writer=review_writer,
+                effect_kind=effective_kind,
+            )
+            if match is _EffectMatch.CONTRADICTORY:
                 return False, False, None, 0
-            if _matches_effect_payload(
-                record.payload,
-                operation_id=target_op_id,
-                payload_sha256=expected_payload_sha256,
-                expected_app_id=request.expected_app_id,
-                expected_bot_login=request.expected_bot_login,
-                expected_bot_user_id=request.expected_bot_user_id,
-                expected_head_sha=expected_head_sha,
-            ):
-                effect_id = record.payload.get("id", record.record_id)
-                candidate_ids.append(effect_id)
+            if match is _EffectMatch.MATCHED:
+                if candidate is not None:
+                    # A receipt must identify exactly one submitted effect.
+                    return False, False, None, 0
+                candidate = (
+                    record.payload.get("id", record.record_id),
+                    review_writer is not None
+                    and record.payload.get("performed_via_github_app") is None,
+                )
 
-        if not candidate_ids:
+        if candidate is None:
             return True, False, None, 0
-        if len(candidate_ids) > 1:
-            # Duplicate matches must hold rather than silently picking one.
-            return False, False, None, 0
 
+        candidate_id, require_submitted_review = candidate
         readbacks = 1
         known, landed, verified_id = self._verify_candidate_effect_with_broker(
             request=request,
             guard=guard,
             prior_hint=prior_hint,
-            candidate_effect_id=candidate_ids[0],
+            candidate_effect_id=candidate_id,
             expected_payload_sha256=expected_payload_sha256,
             expected_head_sha=expected_head_sha,
             operation_id=target_op_id,
             effect_kind=effective_kind,
             intent=intent,
+            review_writer=review_writer,
+            require_submitted_review=require_submitted_review,
         )
         if not known:
             return False, False, None, readbacks
@@ -2992,7 +3523,7 @@ class V6RecoveryEngine:
                     visibility=request.visibility,
                     granted_scopes=request.granted_scopes,
                     credential_kind=CredentialKind.APP_BROKER,
-                    body={"body": format_v6_record_marker(receipt)},
+                    body={"body": format_v6_record_comment(receipt)},
                     allow_checkpoint_reserve_override=True,
                     now_epoch=ts,
                 ),
@@ -3035,9 +3566,14 @@ class V6RecoveryEngine:
         model_calls_started: int | None = 0,
         operation_model_calls_total: int | None = None,
         operation_model_calls_unknown: bool = False,
+        analysis_checkpoint: BatchAttemptRecord | None = None,
     ) -> RecoveryHold:
         if (
             request.emit_durable_hold_on_pr
+            and not (
+                analysis_checkpoint is not None
+                and analysis_checkpoint.confirmed_analysis_stop
+            )
             and request.has_active_write_lease
             and request.slot_key is not None
             and request.generation is not None
@@ -3082,7 +3618,7 @@ class V6RecoveryEngine:
                         visibility=request.visibility,
                         granted_scopes=request.granted_scopes,
                         credential_kind=CredentialKind.APP_BROKER,
-                        body={"body": format_v6_record_marker(hold_record)},
+                        body={"body": format_v6_record_comment(hold_record)},
                         allow_checkpoint_reserve_override=True,
                         now_epoch=ts,
                     ),
@@ -3112,6 +3648,9 @@ class V6RecoveryEngine:
                     repository=f"{request.owner}/{request.repo}",
                     pull_request=request.pull_request,
                     pr_head_sha=request.ownership_proof.pr_head_sha,
+                    model_calls=model_calls_started
+                    if model_calls_started is not None
+                    else "unknown",
                 ),
                 sink=request.step_summary_sink,
             )
@@ -3215,7 +3754,7 @@ class V6RecoveryEngine:
                 visibility=request.visibility,
                 granted_scopes=request.granted_scopes,
                 credential_kind=CredentialKind.APP_BROKER,
-                body={"body": format_v6_record_marker(owner_marker)},
+                body={"body": format_v6_record_comment(owner_marker)},
                 now_epoch=ts,
             ),
         )
@@ -3281,7 +3820,7 @@ class V6RecoveryEngine:
                 visibility=request.visibility,
                 granted_scopes=request.granted_scopes,
                 credential_kind=CredentialKind.APP_BROKER,
-                body={"body": format_v6_record_marker(proof_record)},
+                body={"body": format_v6_record_comment(proof_record)},
                 allow_checkpoint_reserve_override=True,
                 now_epoch=ts,
             ),
@@ -3441,7 +3980,7 @@ class V6RecoveryEngine:
         effect_kind_label: str,
         find_existing_cid: Callable[[_CollectedLedger], int | None],
     ) -> int:
-        marker_body = format_v6_record_marker(record)
+        marker_body = format_v6_record_comment(record)
         marker_path = (
             f"/repos/{request.owner}/{request.repo}/issues/"
             f"{request.pull_request}/comments"
@@ -3561,7 +4100,7 @@ class V6RecoveryEngine:
         fits_inline = False
         inline_marker = ""
         try:
-            inline_marker = format_v6_record_marker(inline_rec)
+            inline_marker = format_v6_record_comment(inline_rec)
             fits_inline = len(inline_marker.encode("utf-8")) <= MAX_MARKER_ENCODED_BYTES
         except V6LedgerIntegrityError as exc:
             if exc.diagnostic != "v6_marker_too_large":
@@ -3641,7 +4180,7 @@ class V6RecoveryEngine:
                 part_sha256=part_sha,
                 part_payload=part_dict,
             )
-            format_v6_record_marker(part_rec)
+            format_v6_record_comment(part_rec)
             reused = existing_parts_by_idx.get(idx)
             if reused is None or reused[0].part_sha256 != part_sha:
                 pending_part_writes += 1
@@ -3667,7 +4206,7 @@ class V6RecoveryEngine:
             manifest=manifest_dict,
             required_evidence_digests=tuple(effective_digests),
         )
-        format_v6_record_marker(prospective_manifest)
+        format_v6_record_comment(prospective_manifest)
         planned_multipart_writes = pending_part_writes + 1
         if (
             self.mutation_bound.writes_attempted + planned_multipart_writes
@@ -3778,6 +4317,8 @@ class V6RecoveryEngine:
         graphql_query: str | None = None,
         step_summary_sink: Callable[[str], None] | Path | None = None,
         operation_id: str = "takeover-reconcile",
+        current_head_sha: str | None = None,
+        fresh_pull_request_review: bool = False,
     ) -> TakeoverReconciliationResult:
         """Execute read-only takeover reconciliation strictly on ``GITHUB_TOKEN``."""
 
@@ -4005,10 +4546,75 @@ class V6RecoveryEngine:
                     )
             return items
 
-        unresolved_holds = tuple(h for h in holds if h.resolved_by_record_id is None)
-        if unresolved_holds:
-            blocker = "unresolved_durable_hold"
-            missing = tuple(h.record_id for h in unresolved_holds)
+        unresolved_holds = []
+        prior_analysis_hold_cid = None
+        superseded_analysis_operations: set[str] = set()
+        for hold in holds:
+            if hold.resolved_by_record_id is not None:
+                continue
+            same_generation = hold.generation == effective_old_gen
+            if (
+                (not same_generation or hold.lease_epoch == old_lease_epoch)
+                and expected_app_id is not None
+                and collected.prior_analysis_hold(
+                    hold,
+                    slot_key=slot_key,
+                    generation=effective_old_gen,
+                    head_sha=current_head_sha,
+                    operation_id=operation_id,
+                    fresh_pull_request_review=fresh_pull_request_review,
+                )
+            ):
+                if same_generation:
+                    superseded_analysis_operations.add(hold.operation_id)
+                    prior_analysis_hold_cid = collected.comment_ids_by_record_id.get(
+                        hold.record_id
+                    )
+                continue
+            unresolved_holds.append(hold)
+        charges: tuple[BatchAttemptRecord | BatchOutputRecord, ...] = (
+            *collected.batch_attempts,
+            *collected.batch_outputs,
+        )
+        witnessed: dict[
+            tuple[str, str, str, int], BatchAttemptRecord | BatchOutputRecord | None
+        ] = {}
+        for charge in charges:
+            key = (
+                charge.operation_id,
+                charge.plan_sha256,
+                charge.batch_id,
+                charge.attempt,
+            )
+            confirmed = (
+                isinstance(charge, BatchOutputRecord)
+                and charge.review_status == "complete"
+            ) or (
+                isinstance(charge, BatchAttemptRecord)
+                and charge.confirmed_analysis_stop
+            )
+            if key in witnessed and witnessed[key] != charge:
+                # Conflicting outcomes cannot settle an interrupted dispatch.
+                witnessed[key] = None
+            else:
+                witnessed[key] = charge if confirmed else None
+        pending_dispatches = tuple(
+            d
+            for d in collected.batch_dispatches
+            if d.generation == effective_old_gen
+            and d.operation_id not in superseded_analysis_operations
+            and witnessed.get((d.operation_id, d.plan_sha256, d.batch_id, d.attempt))
+            is None
+        )
+        if unresolved_holds or pending_dispatches:
+            blocker = (
+                "unresolved_durable_hold"
+                if unresolved_holds
+                else "ambiguous_batch_inference_outcome"
+            )
+            missing = tuple(h.record_id for h in unresolved_holds) + tuple(
+                d.record_id for d in pending_dispatches
+            )
             write_v6_step_summary(
                 render_v6_hold_summary(
                     operation_id=operation_id,
@@ -4026,7 +4632,7 @@ class V6RecoveryEngine:
                 unsubmitted_intents=(),
                 pending_unresolved_results=unresolved_results,
                 owner_lineage=validated_owners,
-                unresolved_holds=unresolved_holds,
+                unresolved_holds=tuple(unresolved_holds),
                 completed_operations=(),
                 reconciliation_evidence=_build_evidence(_unresolved_resolutions()),
                 old_owner_comment_id=old_owner_comment_id,
@@ -4133,6 +4739,21 @@ class V6RecoveryEngine:
                 (intent.operation_id, intent.payload_sha256)
             )
             if existing_receipt is not None:
+                if existing_receipt.writer_epoch != intent.writer_epoch:
+                    hold_blocker = hold_blocker or "ambiguous_receipt_outcome"
+                    hold_missing.append(
+                        f"receipt_writer_epoch:{existing_receipt.record_id}"
+                    )
+                    hold_head_sha = hold_head_sha or intent.pr_head_sha
+                    hold_op_id = hold_op_id or intent.operation_id
+                    intent_resolutions.append(
+                        {
+                            "operation_id": intent.operation_id,
+                            "intent_comment_id": intent_cid,
+                            "resolution": "ambiguous_hold",
+                        }
+                    )
+                    continue
                 receipt_cid = collected.comment_ids_by_record_id.get(
                     existing_receipt.record_id
                 )
@@ -4161,6 +4782,7 @@ class V6RecoveryEngine:
 
             matched_ids, contradictory = _match_native_effects_for_intent(
                 intent,
+                review_writer=collected.review_writers.get(intent),
                 expected_app_id=expected_app_id,
                 expected_bot_login=expected_bot_login,
                 expected_bot_user_id=expected_bot_user_id,
@@ -4309,6 +4931,7 @@ class V6RecoveryEngine:
             completed_operations=summary.completed_operations,
             reconciliation_evidence=evidence,
             old_owner_comment_id=old_owner_comment_id,
+            prior_analysis_hold_comment_id=prior_analysis_hold_cid,
             anchor_comment_id=anchor_comment_id,
             operation_model_calls_total=op_calls_total,
             operation_model_calls_unknown=op_calls_unknown,
@@ -4600,7 +5223,7 @@ class V6RecoveryEngine:
 
         fits_inline = False
         try:
-            inline_marker = format_v6_record_marker(plan_rec)
+            inline_marker = format_v6_record_comment(plan_rec)
             fits_inline = len(inline_marker.encode("utf-8")) <= MAX_MARKER_ENCODED_BYTES
         except V6LedgerIntegrityError as exc:
             if exc.diagnostic != "v6_marker_too_large":
@@ -4977,6 +5600,39 @@ class V6RecoveryEngine:
                 ),
             )
 
+        prior_window = _PriorBatchWindow(context.max_provider_calls)
+        incomplete_batches: dict[str, BatchAttemptRecord] = {}
+        if not scoped_request.full_rescan:
+            record_id = _retain_prior_window(
+                collected,
+                context,
+                scoped_request.operation_id,
+                prior_window,
+                review_remaining=scoped_request.review_remaining,
+            )
+            if record_id is not None:
+                return (
+                    scoped_request,
+                    None,
+                    calls_started_this_run,
+                    owners,
+                    owner_cid,
+                    unresolved_results,
+                    result_parts,
+                    result_manifests,
+                    comment_ids_by_record_id,
+                    self._finalize_hold(
+                        request=scoped_request,
+                        guard=guard,
+                        prior_hint=prior_hint,
+                        blocker="ambiguous_batch_inference_outcome",
+                        missing_evidence=(record_id,),
+                        model_calls_started=calls_started_this_run,
+                        operation_model_calls_total=known_op_calls,
+                        operation_model_calls_unknown=op_calls_unknown,
+                    ),
+                )
+
         retained_coverage: V6RetainedCoverageSummary | None = None
         if scoped_request.review_remaining:
             if not context.planned_batches:
@@ -4991,7 +5647,7 @@ class V6RecoveryEngine:
                     result_manifests,
                     comment_ids_by_record_id,
                     self._finalize_hold(
-                        request=scoped_request,
+                        request=replace(scoped_request, emit_durable_hold_on_pr=False),
                         guard=guard,
                         prior_hint=prior_hint,
                         blocker="v6_remaining_requires_retained_coverage",
@@ -5024,9 +5680,19 @@ class V6RecoveryEngine:
                     merge_base_sha=context.merge_base_sha,
                     planned_batches=context.planned_batches,
                     non_text_changes=context.non_text_changes,
-                    batch_plans=collected.batch_plans,
+                    batch_plans=tuple(
+                        p
+                        for p in collected.batch_plans
+                        if prior_window.remaining_operations is None
+                        or p.operation_id in prior_window.remaining_operations
+                    ),
                     batch_plan_parts=collected.batch_plan_parts,
-                    batch_plan_manifests=collected.batch_plan_manifests,
+                    batch_plan_manifests=tuple(
+                        m
+                        for m in collected.batch_plan_manifests
+                        if prior_window.remaining_operations is None
+                        or m.operation_id in prior_window.remaining_operations
+                    ),
                     batch_outputs=collected.batch_outputs,
                     completion_receipts=collected.receipts,
                     intents=collected.intents,
@@ -5043,7 +5709,12 @@ class V6RecoveryEngine:
                     result_manifests,
                     comment_ids_by_record_id,
                     self._finalize_hold(
-                        request=scoped_request,
+                        request=(
+                            replace(scoped_request, emit_durable_hold_on_pr=False)
+                            if exc.diagnostic
+                            == "v6_remaining_requires_retained_coverage"
+                            else scoped_request
+                        ),
                         guard=guard,
                         prior_hint=prior_hint,
                         blocker=(
@@ -5076,7 +5747,6 @@ class V6RecoveryEngine:
             scoped_request, pr_head_sha=context.head_sha
         )
         batch_results_by_id: dict[str, Any] = {}
-
         if context.planned_batches:
             plan_rec, plan_hold = self._ensure_pr_batch_plan(
                 request=scoped_request,
@@ -5162,7 +5832,8 @@ class V6RecoveryEngine:
                         planned_by_id[out_rec.batch_id].primary_hunk_ids
                     )
                     if (
-                        out_rec.review_status != "complete"
+                        out_rec.batch_id in outputs_by_id
+                        or out_rec.review_status != "complete"
                         or set(out_rec.hunk_ids_reviewed) != expected_hunks
                     ):
                         return (
@@ -5212,12 +5883,25 @@ class V6RecoveryEngine:
                     plan_sha256=plan_sha256,
                 )
             )
+            used_provider_calls += prior_window.calls
             pause_accounting["op_calls_total"] = known_op_calls
             pause_accounting["op_calls_unknown"] = op_calls_unknown
             for dispatch in matching_dispatches:
                 matched_out = outputs_by_id.get(dispatch.batch_id)
-                if matched_out is None or matched_out.attempt < dispatch.attempt:
+                if (
+                    matched_out is None
+                    or matched_out.operation_id != dispatch.operation_id
+                    or matched_out.attempt < dispatch.attempt
+                ):
                     att_rec = attempts_by_key.get((dispatch.batch_id, dispatch.attempt))
+                    if (
+                        att_rec is not None
+                        and att_rec.confirmed_analysis_stop
+                        and not op_calls_unknown
+                        and _attempt_plan(collected, att_rec) == plan_rec
+                    ):
+                        incomplete_batches[att_rec.batch_id] = att_rec
+                        continue
                     hold_blocker = (
                         _normalize_hold_blocker(att_rec.diagnostic)
                         if att_rec is not None
@@ -5260,8 +5944,14 @@ class V6RecoveryEngine:
                         ),
                     )
             for att_rec in matching_attempts:
+                if incomplete_batches.get(att_rec.batch_id) == att_rec:
+                    continue
                 matched_out = outputs_by_id.get(att_rec.batch_id)
-                if matched_out is None or matched_out.attempt < att_rec.attempt:
+                if (
+                    matched_out is None
+                    or matched_out.operation_id != att_rec.operation_id
+                    or matched_out.attempt < att_rec.attempt
+                ):
                     att_blocker = _normalize_hold_blocker(att_rec.diagnostic)
                     return (
                         scoped_request,
@@ -5292,6 +5982,47 @@ class V6RecoveryEngine:
                             operation_model_calls_unknown=op_calls_unknown,
                         ),
                     )
+            if prior_window.latest:
+                record_id = prior_window.add_outcomes(
+                    (*outputs_by_id.values(), *incomplete_batches.values()),
+                    collected.comment_ids_by_record_id,
+                )
+                if record_id is not None:
+                    return (
+                        scoped_request,
+                        None,
+                        calls_started_this_run,
+                        owners,
+                        owner_cid,
+                        unresolved_results,
+                        result_parts,
+                        result_manifests,
+                        comment_ids_by_record_id,
+                        self._finalize_hold(
+                            request=scoped_request,
+                            guard=guard,
+                            prior_hint=prior_hint,
+                            blocker="ambiguous_batch_inference_outcome",
+                            missing_evidence=(record_id,),
+                            model_calls_started=calls_started_this_run,
+                            operation_model_calls_total=known_op_calls,
+                            operation_model_calls_unknown=op_calls_unknown,
+                        ),
+                    )
+                outputs_by_id = {
+                    bid: record
+                    for bid, record in prior_window.latest.items()
+                    if isinstance(record, BatchOutputRecord)
+                }
+                incomplete_batches = {
+                    bid: record
+                    for bid, record in prior_window.latest.items()
+                    if isinstance(record, BatchAttemptRecord)
+                    and (
+                        not scoped_request.review_remaining
+                        or record.operation_id == scoped_request.operation_id
+                    )
+                }
             dispatch_gen = (
                 scoped_request.generation
                 if type(scoped_request.generation) is int
@@ -5302,6 +6033,8 @@ class V6RecoveryEngine:
             from review_sensei.models import ReviewComment, ReviewResult
 
             for b in context.planned_batches:
+                if b.batch_id in incomplete_batches:
+                    continue
                 existing_out = outputs_by_id.get(b.batch_id)
                 if existing_out is not None:
                     loaded_findings: Sequence[Mapping[str, Any]] = existing_out.findings
@@ -5437,7 +6170,9 @@ class V6RecoveryEngine:
                     )
                     continue
 
-                if used_provider_calls >= plan_rec.max_provider_calls:
+                if used_provider_calls >= prior_window.call_limit:
+                    if incomplete_batches:
+                        break
                     if scoped_request.review_remaining:
                         now_ep = self.now_fn()
                         checkpoint_hint, reused = self._persist_pause_checkpoint(
@@ -5470,12 +6205,18 @@ class V6RecoveryEngine:
                         result_manifests,
                         comment_ids_by_record_id,
                         self._finalize_hold(
-                            request=scoped_request,
+                            request=(
+                                scoped_request
+                                if op_calls_unknown
+                                else replace(
+                                    scoped_request, emit_durable_hold_on_pr=False
+                                )
+                            ),
                             guard=guard,
                             prior_hint=prior_hint,
                             blocker="review_provider_call_budget_exhausted",
                             missing_evidence=(
-                                f"batch_budget:{used_provider_calls}/{plan_rec.max_provider_calls}",
+                                f"batch_budget:{used_provider_calls}/{prior_window.call_limit}",
                             ),
                             model_calls_started=calls_started_this_run,
                             operation_model_calls_total=known_op_calls,
@@ -5558,18 +6299,21 @@ class V6RecoveryEngine:
                     run_calls: int,
                     total_calls: int | None,
                     total_unknown: bool,
-                ) -> tuple[
-                    RecoveryRequest,
-                    UnresolvedResultRecord | None,
-                    int,
-                    tuple[OwnerMarkerRecord, ...],
-                    int | None,
-                    tuple[UnresolvedResultRecord, ...],
-                    tuple[ResultPartRecord, ...],
-                    tuple[ResultManifestRecord, ...],
-                    dict[str, int],
-                    RecoveryHold | None,
-                ]:
+                ) -> (
+                    tuple[
+                        RecoveryRequest,
+                        UnresolvedResultRecord | None,
+                        int,
+                        tuple[OwnerMarkerRecord, ...],
+                        int | None,
+                        tuple[UnresolvedResultRecord, ...],
+                        tuple[ResultPartRecord, ...],
+                        tuple[ResultManifestRecord, ...],
+                        dict[str, int],
+                        RecoveryHold | None,
+                    ]
+                    | None
+                ):
                     safe_diag = _sanitize_attempt_diagnostic(attempt_diag)
                     attempt_rec = BatchAttemptRecord(
                         record_id=(
@@ -5637,6 +6381,11 @@ class V6RecoveryEngine:
                             ),
                         )
 
+                    if attempt_rec.confirmed_analysis_stop and not total_unknown:
+                        # Readback established an exact charge and incomplete result.
+                        # Other planned batches may proceed; this one receives no coverage.
+                        incomplete_batches[b.batch_id] = attempt_rec
+                        return None
                     attempt_blocker = _normalize_hold_blocker(safe_diag)
                     if (
                         scoped_request.review_remaining
@@ -5712,7 +6461,7 @@ class V6RecoveryEngine:
                         context,
                         b,
                         remaining_provider_calls=(
-                            plan_rec.max_provider_calls - used_provider_calls
+                            prior_window.call_limit - used_provider_calls
                         ),
                     )
                 except V6FreshAnalysisError as batch_exc:
@@ -5730,14 +6479,19 @@ class V6RecoveryEngine:
                         pause_accounting["run_calls"] = calls_started_this_run
                         pause_accounting["op_calls_total"] = known_op_calls
                         pause_accounting["op_calls_unknown"] = op_calls_unknown
-                        return _persist_incomplete_attempt(
-                            attempt_status="failed",
+                        terminal = _persist_incomplete_attempt(
+                            attempt_status="partial"
+                            if isinstance(batch_exc, V6PartialBatchError)
+                            else "failed",
                             attempt_calls=batch_exc.provider_calls,
                             attempt_diag=attempt_diag,
                             run_calls=calls_started_this_run,
                             total_calls=known_op_calls,
                             total_unknown=op_calls_unknown,
                         )
+                        if terminal is not None:
+                            return terminal
+                        continue
                     pause_accounting["op_calls_total"] = None
                     pause_accounting["op_calls_unknown"] = True
                     return (
@@ -5799,7 +6553,7 @@ class V6RecoveryEngine:
                 pause_accounting["op_calls_total"] = known_op_calls
                 pause_accounting["op_calls_unknown"] = op_calls_unknown
                 if batch_res.review_status != "complete":
-                    return _persist_incomplete_attempt(
+                    terminal = _persist_incomplete_attempt(
                         attempt_status=(
                             batch_res.review_status
                             if batch_res.review_status in VALID_BATCH_ATTEMPT_STATUSES
@@ -5811,6 +6565,10 @@ class V6RecoveryEngine:
                         total_calls=known_op_calls,
                         total_unknown=op_calls_unknown,
                     )
+                    assert (
+                        terminal is not None
+                    )  # Untyped partials have no accounting proof.
+                    return terminal
                 batch_results_by_id[b.batch_id] = batch_res
 
                 serialized_findings = tuple(
@@ -5845,7 +6603,7 @@ class V6RecoveryEngine:
                     provider_calls=batch_calls,
                 )
                 try:
-                    format_v6_record_marker(output_rec)
+                    format_v6_record_comment(output_rec)
                 except V6LedgerIntegrityError as marker_exc:
                     if marker_exc.diagnostic != "v6_marker_too_large":
                         raise
@@ -5896,7 +6654,7 @@ class V6RecoveryEngine:
                             part_sha256=canonical_sha256(payload_copy),
                             part_payload=payload_copy,
                         )
-                        format_v6_record_marker(bp_rec)
+                        format_v6_record_comment(bp_rec)
                         candidate_bparts.append(bp_rec)
 
                     if (
@@ -6032,6 +6790,32 @@ class V6RecoveryEngine:
                         ),
                     )
 
+        if incomplete_batches:
+            first = next(iter(incomplete_batches.values()))
+            return (
+                scoped_request,
+                None,
+                calls_started_this_run,
+                owners,
+                owner_cid,
+                unresolved_results,
+                result_parts,
+                result_manifests,
+                comment_ids_by_record_id,
+                self._finalize_hold(
+                    request=scoped_request,
+                    guard=guard,
+                    prior_hint=prior_hint,
+                    blocker=first.diagnostic,
+                    missing_evidence=tuple(
+                        r.record_id for r in incomplete_batches.values()
+                    ),
+                    analysis_checkpoint=first,
+                    model_calls_started=calls_started_this_run,
+                    operation_model_calls_total=known_op_calls,
+                    operation_model_calls_unknown=op_calls_unknown,
+                ),
+            )
         ordered_batch_results = [
             batch_results_by_id[b.batch_id] for b in context.planned_batches
         ]
@@ -6872,10 +7656,23 @@ class V6RecoveryEngine:
                     h.operation_id == request.operation_id
                     or (request.slot_key is not None and h.slot_key == request.slot_key)
                 )
+                and not (
+                    request.expected_app_id is not None
+                    and request.generation is not None
+                    and h.generation < request.generation
+                    and collected.prior_analysis_hold(
+                        h,
+                        slot_key=request.slot_key,
+                        generation=request.generation,
+                        head_sha=request.ownership_proof.pr_head_sha,
+                        operation_id=request.operation_id,
+                        fresh_pull_request_review=request.fresh_pull_request_review,
+                    )
+                )
             ]
             if unresolved_holds:
                 return self._finalize_hold(
-                    request=request,
+                    request=replace(request, emit_durable_hold_on_pr=False),
                     guard=guard,
                     prior_hint=prior_hint,
                     blocker="unresolved_durable_hold",
@@ -7024,6 +7821,7 @@ class V6RecoveryEngine:
                         expected_head_sha=existing_intent.pr_head_sha,
                         rescan_before_verify=False,
                         intent=existing_intent,
+                        review_writer=collected.review_writers.get(existing_intent),
                     )
                 )
                 readback_gets += gets
@@ -7183,7 +7981,13 @@ class V6RecoveryEngine:
                     and validated.blocker == "missing_pr_unresolved_result"
                 ):
                     return self._finalize_hold(
-                        request=request,
+                        request=(
+                            replace(request, emit_durable_hold_on_pr=False)
+                            if result_id_absent
+                            and op_calls_total == 0
+                            and not op_calls_unknown
+                            else request
+                        ),
                         guard=guard,
                         prior_hint=prior_hint,
                         blocker="v6_remaining_requires_retained_coverage",
@@ -7415,6 +8219,11 @@ class V6RecoveryEngine:
             )
             effect_payload_sha256 = canonical_sha256(effect_payload)
 
+            review_writer = (
+                collected.review_writers.get(current_intent)
+                if current_intent is not None
+                else None
+            )
             if current_intent is None:
                 if request.pre_publish_head_verifier is not None:
                     try:
@@ -7489,6 +8298,13 @@ class V6RecoveryEngine:
                 )
                 created_intent_id = verify_write_response_readback(
                     intent_resp, expected_marker=current_intent
+                )
+                review_writer = _native_review_writer(
+                    current_intent,
+                    intent_resp.body,
+                    expected_app_id=request.expected_app_id,
+                    expected_bot_login=request.expected_bot_login,
+                    expected_bot_user_id=request.expected_bot_user_id,
                 )
                 if type(created_intent_id) is int and created_intent_id > 0:
                     intent_cid = created_intent_id
@@ -7636,6 +8452,7 @@ class V6RecoveryEngine:
                         expected_head_sha=request.ownership_proof.pr_head_sha,
                         rescan_before_verify=True,
                         intent=current_intent,
+                        review_writer=review_writer,
                     )
                 )
                 readback_gets += gets

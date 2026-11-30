@@ -1,6 +1,13 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "schema_version": "v6-coordinator-contract-v1",
+  "deferred_publication_analysis": {
+    "route": "/github/v6/analysis/claim",
+    "keep_fields": ["slot_key", "head_sha", "run_id"],
+    "unique_key": ["slot_key", "head_sha"],
+    "slot_transition": false,
+    "issues_writer_token": false
+  },
   "description": "Frozen Phase 1 wire, two-gate state-machine, escrow, revocation, and PR-ledger contract for the ReviewSensei v6 one-writer-per-PR coordinator.",
   "baseline": {
     "pinned_main_sha": "ff406a44754d5016fead2435e547b9fd0536e17b",

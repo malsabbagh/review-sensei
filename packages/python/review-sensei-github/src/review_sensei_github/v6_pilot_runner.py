@@ -628,6 +628,7 @@ class V6PilotRunOutcome:
     approval_review_id: int | None = None
     resolved_thread_ids: tuple[str, ...] = ()
     post_delivery_diagnostics: tuple[str, ...] = ()
+    analyzed_head_sha: str | None = None
     _details: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
@@ -690,6 +691,8 @@ class V6PilotRunOutcome:
             payload["resolved_thread_ids"] = list(self.resolved_thread_ids)
         if self.post_delivery_diagnostics:
             payload["post_delivery_diagnostics"] = list(self.post_delivery_diagnostics)
+        if self.analyzed_head_sha is not None:
+            payload["analyzed_head_sha"] = self.analyzed_head_sha
         return payload
 
 
@@ -729,6 +732,7 @@ class V6PilotRunner:
         slot_key: str | None,
         blocker: str,
         missing_evidence: tuple[str, ...] = (),
+        model_calls: int | Literal["unknown"] = 0,
     ) -> None:
         write_v6_step_summary(
             render_v6_hold_summary(
@@ -739,6 +743,7 @@ class V6PilotRunner:
                 repository=f"{config.owner}/{config.repo}",
                 pull_request=config.pull_request,
                 pr_head_sha=config.head_sha,
+                model_calls=model_calls,
             ),
             sink=config.step_summary_sink,
         )
@@ -1298,7 +1303,12 @@ class V6PilotRunner:
             review_inv_sha,
         )
 
-    def _analyze_read_only(self, config: V6PilotRunConfig) -> V6PilotRunOutcome:
+    def _analyze_read_only(
+        self,
+        config: V6PilotRunConfig,
+        *,
+        held_publication: V6PilotRunOutcome | None = None,
+    ) -> V6PilotRunOutcome:
         """Use read-only admission and the same immutable batch plan as the writer."""
         calls: int | Literal["unknown"] = 0
         try:
@@ -1307,7 +1317,7 @@ class V6PilotRunner:
                 slot_key=config.slot_key,
                 analysis_head_sha=config.head_sha,
             )
-            if status.state != "IDLE":
+            if held_publication is None and status.state != "IDLE":
                 raise ReviewInputError(
                     "PR has an outstanding writer", diagnostic="v6_read_only_slot_busy"
                 )
@@ -1330,6 +1340,22 @@ class V6PilotRunner:
                     )
 
             verify()
+            if held_publication is not None:
+                if (
+                    status.state not in {"HOLD", "RECONCILING"}
+                    or status.slot_key != held_publication.slot_key
+                    or status.generation != held_publication.generation
+                    or status.lease_epoch != held_publication.lease_epoch
+                    or status.owner_head_sha in (None, config.head_sha)
+                ):
+                    raise ReviewInputError(
+                        "The prior writer changed.",
+                        diagnostic="v6_lease_slot_continuity_unproved",
+                    )
+                held_publication = replace(
+                    held_publication, coordinator_state=status.state
+                )
+            review_status = "complete"
             operation = config.workflow_operation
             if operation is not None and operation.conversation is not None:
                 calls = "unknown"
@@ -1356,9 +1382,36 @@ class V6PilotRunner:
                         diagnostic="v6_missing_analysis_plan",
                     )
                 context = prepare()
+                if held_publication is not None:
+                    verify()
+                    claimed, prior_run = self.coordinator.claim_read_only_analysis(
+                        slot_key=status.slot_key,
+                        generation=status.generation,
+                        lease_epoch=status.lease_epoch,
+                        head_sha=config.head_sha,
+                        run_id=config.run_id,
+                    )
+                    if not claimed:
+                        self._emit_hold_summary(
+                            config,
+                            slot_key=status.slot_key,
+                            blocker="v6_head_analysis_already_started",
+                            missing_evidence=(
+                                f"Analysis was reserved in Actions run {prior_run}. Publication is still held.",
+                            ),
+                        )
+                        return self._write_outcome(
+                            config,
+                            replace(
+                                held_publication,
+                                diagnostic="v6_head_analysis_already_started",
+                                operation_model_calls_total="unknown",
+                            ),
+                        )
                 calls = "unknown"
                 findings, _, calls = analyze_v6_context(context)
                 body = str(findings[0]["review_body"])
+                review_status = str(findings[0]["review_status"])
             verify()
             data = body.encode("utf-8")
             if len(data) > 768 * 1024:
@@ -1374,18 +1427,42 @@ class V6PilotRunner:
                     "cannot write the analysis summary",
                     diagnostic="v6_analysis_summary_unavailable",
                 )
-            outcome = V6PilotRunOutcome(
-                status="analyzed", slot_key=status.slot_key, model_calls_started=calls
-            )
+            if held_publication is None:
+                outcome = V6PilotRunOutcome(
+                    status="analyzed",
+                    slot_key=status.slot_key,
+                    model_calls_started=calls,
+                )
+            else:
+                self._emit_hold_summary(
+                    config,
+                    slot_key=status.slot_key,
+                    blocker=held_publication.diagnostic or "v6_lease_hold",
+                    model_calls=calls,
+                    missing_evidence=(
+                        f"Review coverage for this head is {review_status}. Publication is waiting for the previous writer's evidence.",
+                    ),
+                )
+                outcome = replace(
+                    held_publication,
+                    model_calls_started=calls,
+                    operation_model_calls_total=calls,
+                    analyzed_head_sha=config.head_sha,
+                )
         except (ReviewSenseiError, V6CoordinatorError) as exc:
             if isinstance(exc, V6FreshAnalysisError) and calls == "unknown":
                 calls = (
                     exc.provider_calls if exc.provider_calls is not None else "unknown"
                 )
             reason = getattr(exc, "diagnostic", None) or "v6_read_only_analysis_failed"
-            self._emit_hold_summary(config, slot_key=config.slot_key, blocker=reason)
-            outcome = V6PilotRunOutcome(
-                status="hold", diagnostic=reason, model_calls_started=calls
+            self._emit_hold_summary(
+                config, slot_key=config.slot_key, blocker=reason, model_calls=calls
+            )
+            outcome = replace(
+                held_publication or V6PilotRunOutcome(status="hold"),
+                diagnostic=reason,
+                model_calls_started=calls,
+                operation_model_calls_total=calls,
             )
         return self._write_outcome(config, outcome)
 
@@ -1499,7 +1576,41 @@ class V6PilotRunner:
         anchor_comment_id = slot_status.owner_comment_id
         takeover_recon: TakeoverReconciliationResult | None = None
 
-        if current_state == "HOLD":
+        def read_maintainer_state() -> V6MaintainerState:
+            return load_v6_maintainer_state(
+                dual_client=read_only_client,
+                owner=config.owner,
+                repo=config.repo,
+                pull_request=config.pull_request,
+                head_sha=config.head_sha,
+                event=config.event,
+                visibility=config.visibility,
+                granted_scopes=config.granted_scopes,
+                expected_app_id=effective_expected_app_id,
+                expected_bot_login=config.expected_bot_login,
+                expected_bot_user_id=config.expected_bot_user_id,
+                now_epoch=self.clock(),
+            )
+
+        operation = config.workflow_operation
+        fresh_pull_request_review = (
+            config.event == GitHubEventKind.PULL_REQUEST
+            and config.analyze_fresh_pr
+            and operation is not None
+            and operation.operation == "review"
+            and operation.head_sha == config.head_sha
+            and not operation.review_remaining
+            and not config.review_remaining
+        )
+        inspect_held_predecessor = (
+            current_state == "HOLD"
+            and fresh_pull_request_review
+            and slot_status.last_reason_code
+            in {"v6_lease_hold", "v6_lease_reconciliation_evidence_invalid"}
+            and slot_status.owner_head_sha is not None
+            and slot_status.owner_head_sha != config.head_sha
+        )
+        if current_state == "HOLD" and not inspect_held_predecessor:
             diag = slot_status.last_reason_code or "v6_lease_hold"
             hold_op_total: int | Literal["unknown"] = "unknown"
             try:
@@ -1611,7 +1722,7 @@ class V6PilotRunner:
                     ),
                 )
 
-        if current_state == "RECONCILING":
+        if current_state == "RECONCILING" or inspect_held_predecessor:
             takeover_recon = read_only_engine.reconcile_takeover_read_only(
                 owner=config.owner,
                 repo=config.repo,
@@ -1633,6 +1744,8 @@ class V6PilotRunner:
                 graphql_query=config.graphql_query,
                 step_summary_sink=config.step_summary_sink,
                 operation_id=config.operation_id,
+                current_head_sha=config.head_sha,
+                fresh_pull_request_review=fresh_pull_request_review,
             )
             if takeover_recon.old_owner_comment_id is not None:
                 anchor_comment_id = takeover_recon.old_owner_comment_id
@@ -1671,7 +1784,95 @@ class V6PilotRunner:
             ):
                 reconciled_head_sha = takeover_recon.adopted_effects[0][0].pr_head_sha
 
+            # Publication and current-head analysis have separate admission checks.
+            # Bind the old writer before asking the Worker for a read-only reservation.
+            independent_head = (
+                fresh_pull_request_review
+                and effective_expected_app_id is not None
+                and reconciled_head_sha != config.head_sha
+                and reconciled_head_sha == slot_status.owner_head_sha
+                and len(gen_owners) == 1
+                and gen_owners[0].slot_key == slot_key
+                and gen_owners[0].lease_epoch == current_epoch
+                and gen_owners[0].operation_id != config.operation_id
+            )
+
+            def analyze_while_publication_held(diagnostic: str) -> V6PilotRunOutcome:
+                held = V6PilotRunOutcome(
+                    status="hold",
+                    slot_key=slot_key,
+                    coordinator_state=current_state,
+                    generation=current_generation,
+                    lease_epoch=current_epoch,
+                    takeover_reconciliation=takeover_recon,
+                    diagnostic=diagnostic,
+                )
+                try:
+                    assert operation is not None
+                    operation.verify()
+                    if read_maintainer_state().paused:
+                        return self._write_outcome(
+                            config,
+                            replace(
+                                held,
+                                status="skipped",
+                                diagnostic="v6_paused_by_maintainer",
+                            ),
+                        )
+                except ReviewSenseiError as exc:
+                    reason = (
+                        getattr(exc, "diagnostic", None)
+                        or "v6_read_only_analysis_failed"
+                    )
+                    self._emit_hold_summary(config, slot_key=slot_key, blocker=reason)
+                    return self._write_outcome(config, replace(held, diagnostic=reason))
+                return self._analyze_read_only(config, held_publication=held)
+
             try:
+                if independent_head and takeover_recon.blocker is not None:
+                    return analyze_while_publication_held(takeover_recon.blocker)
+                if (
+                    takeover_recon.prior_analysis_hold_comment_id is not None
+                    and operation is not None
+                ):
+                    operation.verify()
+                if inspect_held_predecessor:
+                    hold_cid = takeover_recon.prior_analysis_hold_comment_id
+                    if (
+                        hold_cid is None
+                        or not token_cleared
+                        or slot_status.last_reason_code != "v6_lease_hold"
+                        or anchor_comment_id is None
+                        or reconciled_head_sha != slot_status.owner_head_sha
+                        or takeover_recon.blocker is not None
+                        or operation is None
+                    ):
+                        if independent_head:
+                            return analyze_while_publication_held(
+                                slot_status.last_reason_code or "v6_lease_hold"
+                            )
+                        raise V6CoordinatorError(
+                            "The prior writer still has unresolved evidence.",
+                            diagnostic=takeover_recon.blocker or "v6_lease_hold",
+                        )
+                    transition = self.coordinator.resolve_hold(
+                        slot_key=slot_key,
+                        generation=current_generation,
+                        hold_record_comment_id=hold_cid,
+                        resolution_kind="enter_reconcile",
+                        anchor_comment_id=anchor_comment_id,
+                    )
+                    if (
+                        transition.slot_key,
+                        transition.state,
+                        transition.generation,
+                        transition.lease_epoch,
+                    ) != (slot_key, "RECONCILING", current_generation, current_epoch):
+                        raise V6CoordinatorError(
+                            "The prior writer changed during hold reconciliation.",
+                            diagnostic="v6_lease_slot_continuity_unproved",
+                        )
+                    current_state = transition.state
                 comp = self.coordinator.complete_reconcile(
                     slot_key=slot_key,
                     generation=current_generation,
@@ -1680,8 +1881,17 @@ class V6PilotRunner:
                     anchor_comment_id=anchor_comment_id,
                     head_sha=reconciled_head_sha,
                 )
-            except V6CoordinatorError as exc:
-                diag = exc.diagnostic or "v6_lease_reconciling"
+            except (V6CoordinatorError, ReviewSenseiError) as exc:
+                diag = getattr(exc, "diagnostic", None) or "v6_lease_reconciling"
+                if (
+                    independent_head
+                    and isinstance(exc, V6CoordinatorError)
+                    and diag == "v6_lease_reconciliation_evidence_invalid"
+                    and recon_evidence.get("intent_resolutions")
+                ):
+                    # The coordinator's targeted native read is authoritative for
+                    # publication. The new head can still use read-only admission.
+                    return analyze_while_publication_held(diag)
                 self._emit_hold_summary(
                     config,
                     slot_key=slot_key,
@@ -1714,6 +1924,8 @@ class V6PilotRunner:
                 "incomplete",
             }:
                 diag = takeover_recon.blocker or "v6_lease_hold"
+                if independent_head and current_state in {"HOLD", "RECONCILING"}:
+                    return analyze_while_publication_held(diag)
                 return self._write_outcome(
                     config,
                     V6PilotRunOutcome(
@@ -1762,20 +1974,7 @@ class V6PilotRunner:
         pre_loaded_maintainer_state: V6MaintainerState | None = None
         if config.event == GitHubEventKind.PULL_REQUEST:
             try:
-                pre_loaded_maintainer_state = load_v6_maintainer_state(
-                    dual_client=read_only_client,
-                    owner=config.owner,
-                    repo=config.repo,
-                    pull_request=config.pull_request,
-                    head_sha=config.head_sha,
-                    event=config.event,
-                    visibility=config.visibility,
-                    granted_scopes=config.granted_scopes,
-                    expected_app_id=effective_expected_app_id,
-                    expected_bot_login=config.expected_bot_login,
-                    expected_bot_user_id=config.expected_bot_user_id,
-                    now_epoch=self.clock(),
-                )
+                pre_loaded_maintainer_state = read_maintainer_state()
             except ReviewSenseiError as exc:
                 diag = (
                     getattr(exc, "diagnostic", None)
@@ -1999,6 +2198,7 @@ class V6PilotRunner:
                 mac_verifier=config.mac_verifier,
                 affirmative_non_submission=config.affirmative_non_submission,
                 has_active_write_lease=True,
+                fresh_pull_request_review=fresh_pull_request_review,
                 emit_durable_hold_on_pr=True,
                 step_summary_sink=config.step_summary_sink,
                 initial_result_loader=(
@@ -2043,6 +2243,10 @@ class V6PilotRunner:
                         config.workflow_operation is not None
                         and config.workflow_operation.review_remaining
                     )
+                ),
+                full_rescan=(
+                    config.workflow_operation is not None
+                    and config.workflow_operation.full_rescan
                 ),
             )
 

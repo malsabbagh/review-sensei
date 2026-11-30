@@ -46,6 +46,7 @@ from .v6_recovery_ledger import (
     V6LedgerRecord,
     canonical_sha256,
     extract_v6_record_markers,
+    format_v6_record_comment,
     format_v6_record_marker,
     record_to_dict,
     redact_secrets,
@@ -303,10 +304,9 @@ def format_maintainer_state_comment(
             "format_maintainer_state_comment requires a MaintainerStateRecord",
             diagnostic="v6_invalid_ledger_field",
         )
-    marker = format_v6_record_marker(record)
     if isinstance(summary, str) and summary.strip():
-        return f"{redact_secrets(summary.strip())}\n\n{marker}"
-    return marker
+        return f"{redact_secrets(summary.strip())}\n\n{format_v6_record_marker(record)}"
+    return format_v6_record_comment(record)
 
 
 def read_maintainer_surface(

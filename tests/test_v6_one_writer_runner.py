@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from collections.abc import Callable, Mapping
 from contextlib import redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError
@@ -52,12 +53,16 @@ from review_sensei_github.v6_recovery_engine import (
     RecoveryRequest,
     StaleWriterOwnershipError,
     V6RecoveryEngine,
+    _split_batch_plan_into_parts,
 )
 from review_sensei_github.v6_recovery_ledger import (
     HOLD_SCHEMA,
     MAX_MARKER_ENCODED_BYTES,
     NON_SUBMISSION_SCHEMA,
     OWNER_SCHEMA,
+    BatchAttemptRecord,
+    BatchDispatchRecord,
+    BatchPlanRecord,
     CompletionReceiptRecord,
     DurableHoldRecord,
     NonSubmissionProofRecord,
@@ -71,11 +76,13 @@ from review_sensei_github.v6_recovery_ledger import (
     format_v6_record_marker,
     parse_v6_record_marker,
     reconcile_immutable_records,
+    record_to_dict,
     redact_secrets,
     validate_owner_lineage,
     verify_app_authored_record,
 )
 from review_sensei_github.v6_transport import DualCredentialGitHubClient
+from review_sensei_github.v6_workflow_event import WorkflowOperation
 
 OWNER = "octo"
 REPO = "repo"
@@ -338,7 +345,20 @@ class _SimulatedCoordinatorStore:
                             r.get("commit_id") is None
                             or r.get("commit_id") == intent.pr_head_sha
                         )
-                        and verify_app_authored_record(r, expected_app_id=APP_ID)
+                        # The provider requires a nonempty state before Gate 2 rejects drafts.
+                        and isinstance(r.get("state"), str)
+                        and r["state"] not in ("", "PENDING")
+                        # The Worker resolves its own bot via App metadata.
+                        and isinstance(r.get("user"), Mapping)
+                        and r["user"].get("type") == "Bot"
+                        and verify_app_authored_record(
+                            r,
+                            expected_app_id=APP_ID
+                            if r.get("performed_via_github_app") is not None
+                            else None,
+                            expected_bot_login=BOT_LOGIN,
+                            expected_bot_user_id=BOT_USER_ID,
+                        )
                         and _effect_tag(intent.operation_id, intent.payload_sha256)
                         in r["body"]
                         for r in pr.reviews
@@ -2042,6 +2062,62 @@ class V6OneWriterRunnerTests(unittest.TestCase):
 
     def test_key_two_gate_adopted_missing_receipt_and_clean_release(self) -> None:
         """The Key Test: Gen 1 lands review 5001, dies before receipt; replacement adopts + attaches receipt ONCE."""
+        for kind, state in (
+            ("pr_review_publish", "COMMENTED"),
+            ("pr_approval_publish", "APPROVED"),
+        ):
+            for attributed in (True, False):
+                with self.subTest(kind=kind, review_attributed=attributed):
+                    self._assert_cold_review_recovery(
+                        kind=kind, state=state, attributed=attributed
+                    )
+
+    def test_cold_runner_holds_when_status_lacks_the_trusted_app_id(self) -> None:
+        pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        review = pr.add_review("Submitted review", commit_id=HEAD_A, review_id=5001)
+        del review["performed_via_github_app"]
+        now = 1_764_200_000.0
+        store = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr)
+        store.state = "RECONCILING"
+        store.generation = 1
+        store.token_cleared = True
+        store.slot_key = f"v6-pr:github.com::{INSTALLATION_ID}:{REPO_ID}:{PR_NUMBER}"
+        reads = _ScriptedTransport(pr.handle_wf)
+        runner = V6PilotRunner(
+            coordinator=V6CoordinatorClient(
+                base_url="https://coordinator.invalid",
+                oidc_token_provider=lambda: "oidc-test",
+                opener=store.opener,
+                clock=lambda: now,
+            ),
+            workflow_token_transport=reads,
+            app_transport_factory=lambda _: self.fail("unexpected writer acquisition"),
+            clock=lambda: now,
+        )
+        outcome = runner.run(
+            V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id="op-1",
+            )
+        )
+        self.assertEqual(outcome.status, "hold")
+        self.assertEqual(outcome.diagnostic, "v6_coordinator_status_failed")
+        self.assertEqual(outcome.model_calls_started, 0)
+        self.assertEqual(
+            [route for route, _ in store.calls], ["/github/v6/lease/status"]
+        )
+        self.assertEqual(reads.calls, [])
+        self.assertEqual(pr.comments, [])
+        self.assertEqual([r["id"] for r in pr.reviews], [5001])
+
+    def _assert_cold_review_recovery(
+        self, *, kind: str, state: str, attributed: bool
+    ) -> None:
+        from unittest.mock import patch
 
         now = 1_764_200_000.0
         pr = _SimulatedPRSurface(head_sha=HEAD_A)
@@ -2076,25 +2152,30 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         owner_1_c = pr.add_comment(format_v6_record_marker(owner_1), is_app=True)
         coord_store.owner_comment_id = owner_1_c["id"]
 
+        review_body = f"Gen 1 review\n{_effect_tag('op-1', unresolved.payload_sha256)}"
+        event = "APPROVE" if kind == "pr_approval_publish" else "COMMENT"
         intent_1 = WriteIntentRecord(
             record_id="intent:op-1:1",
             operation_id="op-1",
             writer_epoch=grant_1.lease_epoch,
             pr_head_sha=HEAD_A,
-            effect_kind="pr_review_publish",
+            effect_kind=kind,
             payload_sha256=unresolved.payload_sha256,
             target_digest=canonical_sha256(
-                {"repo": REPO_ID, "pr": PR_NUMBER, "head": HEAD_A}
+                {"event": event, "commit_id": HEAD_A, "body": review_body}
             ),
             generation=1,
             target_location=f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews",
         )
         intent_1_c = pr.add_comment(format_v6_record_marker(intent_1), is_app=True)
-        pr.add_review(
-            f"Gen 1 review\n{_effect_tag('op-1', unresolved.payload_sha256)}",
+        submitted = pr.add_review(
+            review_body,
             commit_id=HEAD_A,
             review_id=5001,
+            state=state,
         )
+        if not attributed:
+            submitted.pop("performed_via_github_app")
 
         # Worker revokes old token (204) -> slot moves to RECONCILING (token_cleared=True), NEVER IDLE!
         drain_res = coord_client.drain(
@@ -2149,21 +2230,29 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             app_transport_factory=lambda _g: app_tr,
             clock=lambda: now,
         )
-        outcome = runner.run(
-            V6PilotRunConfig(
-                owner=OWNER,
-                repo=REPO,
-                repository_id=REPO_ID,
-                pull_request=PR_NUMBER,
-                head_sha=HEAD_A,
-                operation_id="op-1",
-                run_id=5002,
-                workflow_sha=WORKFLOW_SHA,
-                expected_app_id=APP_ID,
-                expected_bot_login=BOT_LOGIN,
-                expected_bot_user_id=BOT_USER_ID,
-            )
+        config = V6PilotRunConfig(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            operation_id="op-1",
+            run_id=5002,
+            workflow_sha=WORKFLOW_SHA,
         )
+        self.assertIsNone(config.expected_app_id)
+        self.assertIsNone(config.expected_bot_login)
+        self.assertIsNone(config.expected_bot_user_id)
+        with patch.object(
+            V6RecoveryEngine,
+            "reconcile_takeover_read_only",
+            autospec=True,
+            side_effect=V6RecoveryEngine.reconcile_takeover_read_only,
+        ) as takeover:
+            outcome = runner.run(config)
+        takeover.assert_called_once()
+        self.assertEqual(takeover.call_args.kwargs["slot_key"], grant_1.slot_key)
+        self.assertEqual(takeover.call_args.kwargs["expected_app_id"], APP_ID)
         self.assertEqual(outcome.status, "completed")
         self.assertTrue(outcome.lease_released)
         self.assertEqual(outcome.coordinator_state, "IDLE")
@@ -2185,6 +2274,13 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         ]
         self.assertEqual(len(receipts), 1)
         self.assertEqual(receipts[0].github_effect_id, 5001)
+        self.assertEqual(submitted["state"], state)
+        self.assertEqual(intent_1_c["performed_via_github_app"]["id"], APP_ID)
+        self.assertEqual(
+            (submitted.get("performed_via_github_app") or {}).get("id"),
+            APP_ID if attributed else None,
+        )
+        self.assertEqual(receipts[0].payload_sha256, intent_1.payload_sha256)
 
         # Verify Gen 2 coordinator transitions: complete-reconcile (adopted_missing_receipt) -> acquire -> release -> complete-reconcile (clean_receipts)!
         recon_calls = [
@@ -2297,6 +2393,148 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         self.assertTrue(summary_lines)
         self.assertEqual(pr.reviews, [])
+
+    def test_new_head_checks_old_writer_before_entering_reconciliation(self) -> None:
+        from unittest.mock import patch
+
+        for case, expected in (
+            ("missing dispatch", "unresolved_durable_hold"),
+            ("wrong prompt digest", "unresolved_durable_hold"),
+            ("conflicting dispatch", "unresolved_durable_hold"),
+            ("wrong attempt count", "unresolved_durable_hold"),
+            ("missing plan part", "unresolved_durable_hold"),
+            ("missing plan", "unresolved_durable_hold"),
+            ("owner epoch mismatch", "unresolved_durable_hold"),
+            ("uncleared writer", "v6_lease_hold"),
+        ):
+            with self.subTest(case=case):
+                now = 1_764_200_000.0
+                pr = _SimulatedPRSurface(head_sha=HEAD_B)
+                store = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr)
+                store.state = "HOLD"
+                store.last_reason_code = "v6_lease_hold"
+                store.token_cleared = case != "uncleared writer"
+                store.generation = store.lease_epoch = 1
+                store.owner_head_sha = HEAD_A
+                store.live_head_sha = HEAD_B
+                owner = _make_owner_record(slot_key=store.slot_key)
+                store.owner_comment_id = pr.add_comment(format_v6_record_marker(owner))[
+                    "id"
+                ]
+                hold = DurableHoldRecord(
+                    record_id="old-hold",
+                    operation_id=owner.operation_id,
+                    slot_key=store.slot_key,
+                    generation=1,
+                    lease_epoch=2 if case == "owner epoch mismatch" else 1,
+                    pr_head_sha=HEAD_A,
+                    held_at=owner.acquired_at,
+                    reason_code="v6_batch_incomplete_coverage",
+                    missing_evidence=(
+                        "batch_attempt:old:attempt:1:calls:1:status:partial",
+                    ),
+                )
+                pr.add_comment(format_v6_record_marker(hold))
+                plan = BatchPlanRecord(
+                    record_id="old-plan",
+                    operation_id=owner.operation_id,
+                    base_sha="0" * 40,
+                    merge_base_sha="0" * 40,
+                    pr_head_sha=HEAD_A,
+                    inventory_sha256="d" * 64,
+                    policy_digest="e" * 64,
+                    configuration_digest="f" * 64,
+                    batches=(
+                        {
+                            "batch_id": "old",
+                            "primary_hunk_ids": ["hunk"],
+                        },
+                    ),
+                    max_provider_calls=3,
+                )
+                plan_sha = canonical_sha256(record_to_dict(plan))
+                if case == "missing plan part":
+                    _, _, manifest = _split_batch_plan_into_parts(
+                        plan, input_digest="1234abcd1234"
+                    )
+                    pr.add_comment(format_v6_record_marker(manifest))
+                elif case != "missing plan":
+                    pr.add_comment(format_v6_record_marker(plan))
+                if case != "missing dispatch":
+                    dispatch = BatchDispatchRecord(
+                        record_id="old-dispatch",
+                        operation_id=owner.operation_id,
+                        generation=1,
+                        batch_id="old",
+                        attempt=1,
+                        plan_sha256=plan_sha,
+                        prompt_sha256="f" * 64
+                        if case == "wrong prompt digest"
+                        else canonical_sha256(dict(plan.batches[0])),
+                    )
+                    pr.add_comment(format_v6_record_marker(dispatch))
+                    if case == "conflicting dispatch":
+                        pr.add_comment(
+                            format_v6_record_marker(
+                                replace(dispatch, prompt_sha256="f" * 64)
+                            )
+                        )
+                attempt = BatchAttemptRecord(
+                    record_id="old-attempt",
+                    operation_id=owner.operation_id,
+                    batch_id="old",
+                    attempt=1,
+                    plan_sha256=plan_sha,
+                    status="partial",
+                    provider_calls=2 if case == "wrong attempt count" else 1,
+                    diagnostic=hold.reason_code,
+                )
+                pr.add_comment(format_v6_record_marker(attempt))
+                runner = V6PilotRunner(
+                    coordinator=V6CoordinatorClient(
+                        base_url="https://coordinator.invalid",
+                        oidc_token_provider=lambda: "fixture",
+                        opener=store.opener,
+                        clock=lambda: now,
+                    ),
+                    workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                    app_transport_factory=lambda _: self.fail(
+                        "unexpected writer acquisition"
+                    ),
+                    clock=lambda: now,
+                )
+                config = V6PilotRunConfig(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    head_sha=HEAD_B,
+                    operation_id="new-review",
+                    analyze_fresh_pr=True,
+                    workflow_operation=WorkflowOperation(
+                        HEAD_B, "review", lambda: None
+                    ),
+                )
+                with patch.object(
+                    runner,
+                    "_analyze_read_only",
+                    side_effect=lambda _config, *, held_publication: held_publication,
+                ) as analyze:
+                    out = runner.run(config)
+                analyze.assert_called_once()
+                self.assertEqual(
+                    (out.status, out.diagnostic, out.model_calls_started),
+                    ("hold", expected, 0),
+                )
+                assert out.takeover_reconciliation is not None
+                if case != "uncleared writer":
+                    self.assertIsNone(
+                        out.takeover_reconciliation.prior_analysis_hold_comment_id
+                    )
+                self.assertEqual(
+                    [path for path, _ in store.calls], ["/github/v6/lease/status"]
+                )
+                self.assertEqual(pr.reviews, [])
 
     def test_clean_exit_writes_receipt_before_release_then_gate2_clean_receipts(
         self,
@@ -3165,6 +3403,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 dropped_once = True
                 status, headers, body = pr.handle_app(call)
                 assert status in (200, 201) and body is not None
+                pr.reviews[-1].pop("performed_via_github_app")
                 raise GitHubHTTPTransientError("simulated dropped HTTP reply")
             return pr.handle_app(call)
 
@@ -3199,9 +3438,6 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 run_id=5002,
                 run_attempt=1,
                 workflow_sha=WORKFLOW_SHA,
-                expected_app_id=APP_ID,
-                expected_bot_login=BOT_LOGIN,
-                expected_bot_user_id=BOT_USER_ID,
                 initial_result_loader=_initial_loader,
             )
         )
@@ -3225,6 +3461,20 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             and rec.operation_id == "op-lost-reply-same-run"
         ]
         self.assertEqual(len(receipts), 1)
+        self.assertEqual(receipts[0].github_effect_id, pr.reviews[0]["id"])
+        self.assertNotIn("performed_via_github_app", pr.reviews[0])
+        intent_records = [
+            (comment, rec)
+            for comment in pr.comments
+            for rec in extract_v6_record_markers(comment["body"])
+            if isinstance(rec, WriteIntentRecord)
+            and rec.operation_id == receipts[0].operation_id
+        ]
+        self.assertEqual(len(intent_records), 1)
+        intent_comment, intent = intent_records[0]
+        self.assertEqual(intent_comment["performed_via_github_app"]["id"], APP_ID)
+        self.assertEqual(intent.payload_sha256, receipts[0].payload_sha256)
+        self.assertEqual(intent.writer_epoch, receipts[0].writer_epoch)
 
     def test_mixed_adopted_effect_and_proved_not_submitted_passes_gate2_and_rejects_hold(
         self,
@@ -3666,6 +3916,63 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         self.assertEqual(bad_outcome.status, "hold")
         self.assertEqual(bad_outcome.diagnostic, "v6_invalid_review_envelope")
         del ReviewInputError  # imported for diagnostic assertion
+
+    def test_simulated_coordinator_requires_native_review_actor_for_adoption(
+        self,
+    ) -> None:
+        pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        coord = _SimulatedCoordinatorStore(clock=lambda: 100, pr=pr)
+        coord.generation = 1
+        digest = canonical_sha256({"body": "Review"})
+        intent = WriteIntentRecord(
+            record_id="intent:op-actor:1",
+            operation_id="op-actor",
+            generation=1,
+            writer_epoch=1,
+            pr_head_sha=HEAD_A,
+            effect_kind="pr_review_publish",
+            payload_sha256=digest,
+            target_digest=digest,
+        )
+        anchor = pr.add_comment(format_v6_record_marker(intent))
+        review = pr.add_review(
+            _effect_tag(intent.operation_id, digest), commit_id=HEAD_A
+        )
+        evidence = {
+            "old_generation": 1,
+            "intent_resolutions": [
+                {
+                    "operation_id": intent.operation_id,
+                    "intent_comment_id": anchor["id"],
+                    "resolution": "adopted_effect",
+                    "native_effect_kind": "pull_request_review",
+                    "native_effect_id": review["id"],
+                }
+            ],
+        }
+        actor = review["user"]
+        for attributed in (True, False):
+            for name, user in (
+                ("intact", actor),
+                ("missing author", None),
+                ("missing type", {k: v for k, v in actor.items() if k != "type"}),
+                ("different bot", {**actor, "id": BOT_USER_ID + 1}),
+            ):
+                with self.subTest(attributed=attributed, actor=name):
+                    observed = {**review, "user": user}
+                    if not attributed:
+                        del observed["performed_via_github_app"]
+                    if user is None:
+                        del observed["user"]
+                    pr.reviews = [observed]
+                    self.assertEqual(
+                        coord._verify_pr_reconciliation_evidence(
+                            pr=pr, outcome="adopted_missing_receipt", evidence=evidence
+                        ),
+                        None
+                        if name == "intact"
+                        else "v6_lease_reconciliation_evidence_invalid",
+                    )
 
     def test_simulated_coordinator_rejects_empty_resolutions_and_ambiguous_hold(
         self,

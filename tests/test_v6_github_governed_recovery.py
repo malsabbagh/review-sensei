@@ -776,6 +776,8 @@ class RecoveryEngineTests(unittest.TestCase):
         landed_review = {
             "id": 9002,
             "body": landed_review_body,
+            "state": "COMMENTED",
+            "commit_id": HEAD_SHA,
             **_app_meta(),
         }
 
@@ -1403,6 +1405,8 @@ class RecoveryEngineTests(unittest.TestCase):
         )
         candidate_review = {
             "id": 9003,
+            "state": "COMMENTED",
+            "commit_id": HEAD_SHA,
             "body": (
                 "ReviewSensei recovery publication (1 finding(s)).\n"
                 f"<!-- reviewsensei:v6:effect op=op-1 sha256={unresolved.payload_sha256} -->"

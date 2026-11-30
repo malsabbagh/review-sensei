@@ -266,6 +266,8 @@ class ReviewRun:
     error: BaseException | None = None
     context_admission: Mapping[str, object] | None = None
     bounded_stop_execution: str | None = None
+    pending_reasons: tuple[str, ...] = ()
+    analysis_accounted: bool = False
 
 
 @dataclass
@@ -1955,6 +1957,8 @@ class ReviewService:
         pull_request_number: int | None = None,
         context_admission: Mapping[str, object] | None = None,
         bounded_stop: bool = False,
+        pending_reasons: tuple[str, ...] = (),
+        analysis_accounted: bool = False,
     ) -> ReviewRun:
         return ReviewRun(
             RunOutcome(
@@ -1974,6 +1978,8 @@ class ReviewService:
             error=error,
             context_admission=context_admission,
             bounded_stop_execution=tracker.execution_identity if bounded_stop else None,
+            pending_reasons=pending_reasons,
+            analysis_accounted=analysis_accounted,
         )
 
     def _coverage_decision(
