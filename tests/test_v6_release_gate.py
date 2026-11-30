@@ -41,12 +41,15 @@ from review_sensei_github.v6_pagination import (
     compute_records_prefix_digest,
 )
 from review_sensei_github.v6_recovery_engine import (
+    DEFAULT_MAX_NATIVE_REVIEW_BODY_BYTES,
     RecoveryCompleted,
     RecoveryHold,
     RecoveryPaused,
     RecoveryRequest,
     StaleWriterOwnershipError,
     V6RecoveryEngine,
+    _render_native_review_with_detail_links,
+    _utf8_split_chunks,
 )
 from review_sensei_github.v6_recovery_ledger import (
     AdvisoryProgressHint,
@@ -64,6 +67,8 @@ from review_sensei_github.v6_transport import (
     DualCredentialGitHubClient,
     classify_github_response,
 )
+
+from review_sensei.errors import ReviewInputError
 
 ROOT = Path(__file__).resolve().parents[1]
 OWNER = "octo"
@@ -504,6 +509,145 @@ def _build_client(
 
 class V6ReleaseGateTests(unittest.TestCase):
     """Qualification tests proving all 8 mandatory ReviewSensei v6 release gates."""
+
+    def test_utf8_chunks_require_room_for_each_whole_character(self) -> None:
+        for character in ("é", "€", "📝"):
+            with self.subTest(character=character):
+                width = len(character.encode("utf-8"))
+                text = f"a{character}{character}"
+                with self.assertRaises(ValueError):
+                    _utf8_split_chunks(text, width - 1)
+                chunks = _utf8_split_chunks(text, width)
+                self.assertEqual("".join(chunks), text)
+                self.assertTrue(
+                    all(len(chunk.encode("utf-8")) <= width for chunk in chunks)
+                )
+
+    def test_native_review_byte_budget_includes_final_detail_links_and_tag(
+        self,
+    ) -> None:
+        request = _make_request()
+        detail_url = (
+            f"https://github.com/{OWNER}/{REPO}/pull/{PR_NUMBER}#issuecomment-123"
+        )
+
+        def render(budget: int) -> str:
+            review = _render_native_review_with_detail_links(
+                request=replace(request, max_native_review_body_bytes=budget),
+                lead_body="Résumé de la revue.\n" * 32,
+                inline_comments=(),
+                payload_sha256="f" * 64,
+                detail_links=((0, detail_url),),
+            )
+            return review["body"]
+
+        body = render(request.max_native_review_body_bytes)
+        self.assertIn(f"[Detail comment 1/1]({detail_url})", body)
+        self.assertIn(f"reviewsensei:v6:effect op={request.operation_id}", body)
+        byte_count = len(body.encode("utf-8"))
+        self.assertGreater(byte_count, len(body))
+        self.assertEqual(render(byte_count), body)
+        with self.assertRaises(ReviewInputError) as err:
+            render(byte_count - 1)
+        self.assertEqual(err.exception.diagnostic, "v6_native_review_too_large")
+
+    def test_small_native_review_budget_can_publish_a_link_to_the_full_report(
+        self,
+    ) -> None:
+        observation = "Observation vérifiée.\n"
+        summary = observation * 40 + "Final observation."
+        envelope = (
+            {
+                "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
+                "review_body": summary,
+                "event": "COMMENT",
+                "comments": [],
+            },
+        )
+        request = replace(
+            _make_request(),
+            max_native_review_body_bytes=320,
+            initial_result_loader=lambda: (envelope, ("ev-diff-1",)),
+        )
+        pr = SimulatedGitHubPR()
+        client, _, _ = _build_client(pr)
+        result = V6RecoveryEngine(client).recover_and_publish(request)
+        self.assertIsInstance(result, RecoveryCompleted)
+        (native,) = pr.reviews
+        (detail,) = (
+            c for c in pr.comments if c["body"].startswith("## ReviewSensei Detail (")
+        )
+        body = native["body"]
+        self.assertLessEqual(len(body.encode()), request.max_native_review_body_bytes)
+        self.assertIn(f"#issuecomment-{detail['id']}", body)
+        self.assertEqual(
+            body.count(observation.rstrip())
+            + detail["body"].count(observation.rstrip()),
+            40,
+        )
+        self.assertIn("Final observation.", detail["body"])
+
+        # A limit smaller than the mandatory effect marker cannot be published.
+        small_pr = SimulatedGitHubPR()
+        client, _, _ = _build_client(small_pr)
+        with self.assertRaises(ReviewInputError) as err:
+            V6RecoveryEngine(client).recover_and_publish(
+                replace(request, max_native_review_body_bytes=64)
+            )
+        self.assertEqual(err.exception.diagnostic, "v6_native_review_too_large")
+        self.assertFalse(small_pr.reviews)
+        self.assertFalse(
+            any(
+                c["body"].startswith("## ReviewSensei Detail (")
+                for c in small_pr.comments
+            )
+        )
+
+    def test_native_review_keeps_overflow_in_pr_details_when_caller_limit_is_higher(
+        self,
+    ) -> None:
+        limit = DEFAULT_MAX_NATIVE_REVIEW_BODY_BYTES
+        observation = "Routine review observation.\n"
+        count = limit // len(observation) + 25
+        summary = (
+            "Summary of the evaluation.\n"
+            + observation * count
+            + "Final observation retained."
+        )
+        envelope = (
+            {
+                "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
+                "review_body": summary,
+                "event": "COMMENT",
+                "comments": [],
+            },
+        )
+        request = replace(
+            _make_request(),
+            max_native_review_body_bytes=limit * 2,
+            initial_result_loader=lambda: (envelope, ("ev-diff-1",)),
+        )
+        self.assertLess(limit, len(summary.encode("utf-8")))
+        self.assertLess(
+            len(summary.encode("utf-8")), request.max_native_review_body_bytes
+        )
+        pr = SimulatedGitHubPR()
+        client, _, _ = _build_client(pr)
+        outcome = V6RecoveryEngine(client).recover_and_publish(request)
+        self.assertIsInstance(outcome, RecoveryCompleted)
+        (native,) = pr.reviews
+        (detail,) = (
+            c for c in pr.comments if c["body"].startswith("## ReviewSensei Detail (")
+        )
+        body = native["body"]
+        self.assertLessEqual(len(body.encode("utf-8")), limit)
+        self.assertIn(f"#issuecomment-{detail['id']}", body)
+        self.assertIn("Final observation retained.", detail["body"])
+        self.assertEqual(
+            body.count(observation.rstrip())
+            + detail["body"].count(observation.rstrip()),
+            count,
+        )
 
     def test_gate_1_cold_recovery_past_75_and_512_requests_without_app_bulk_reads(
         self,

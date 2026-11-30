@@ -30,6 +30,7 @@ from .errors import (
 )
 from .http import _header_value
 from .v6_coordinator_client import (
+    COORDINATOR_STATES,
     DEFAULT_COORDINATOR_BASE_URL,
     V6CoordinatorClient,
     V6CoordinatorError,
@@ -1924,21 +1925,6 @@ class V6PilotRunner:
                 ),
             )
 
-        if current_state in {"RESERVED", "MINTING"}:
-            diag = slot_status.last_reason_code or "v6_lease_reserved"
-            self._emit_hold_summary(config, slot_key=slot_key, blocker=diag)
-            return self._write_outcome(
-                config,
-                V6PilotRunOutcome(
-                    status="hold",
-                    slot_key=slot_key,
-                    coordinator_state=current_state,
-                    generation=current_generation,
-                    lease_epoch=current_epoch,
-                    diagnostic=diag,
-                ),
-            )
-
         if current_state == "RECONCILING" or inspect_held_predecessor:
             try:
                 takeover_recon = read_only_engine.reconcile_takeover_read_only(
@@ -2177,7 +2163,9 @@ class V6PilotRunner:
                     ),
                 )
 
-        if current_state != "IDLE":
+        # Only authenticated acquire can distinguish an in-flight reservation
+        # from a pre-mint crash or a mint that needs credential reconciliation.
+        if current_state not in {"IDLE", "RESERVED", "MINTING"}:
             diag = f"v6_unexpected_coordinator_state:{current_state}"
             self._emit_hold_summary(config, slot_key=slot_key, blocker=diag)
             return self._write_outcome(
@@ -2276,6 +2264,12 @@ class V6PilotRunner:
             )
         except V6CoordinatorError as exc:
             diag = exc.diagnostic or "v6_lease_acquire_refused"
+            reported_state = exc.slot_state.get("state") if exc.slot_state else None
+            if (
+                not isinstance(reported_state, str)
+                or reported_state not in COORDINATOR_STATES
+            ):
+                reported_state = None
             self._emit_hold_summary(
                 config, slot_key=slot_key, blocker=diag, missing_evidence=(str(exc),)
             )
@@ -2284,7 +2278,7 @@ class V6PilotRunner:
                 V6PilotRunOutcome(
                     status="hold",
                     slot_key=slot_key,
-                    coordinator_state=current_state,
+                    coordinator_state=reported_state,
                     generation=current_generation,
                     lease_epoch=current_epoch,
                     takeover_reconciliation=takeover_recon,
@@ -3036,7 +3030,14 @@ class V6PilotRunner:
                         recovery_outcome, workflow_checkpoint=None
                     )
                     diag_code = "v6_throttle_release_unconfirmed"
-                if diag_code is None:
+                if outcome_status == "completed":
+                    outcome_status = "hold"
+                    if diag_code is None:
+                        diag_code = (
+                            getattr(exc, "diagnostic", None)
+                            or "v6_lease_revocation_uncertain"
+                        )
+                elif diag_code is None:
                     diag_code = getattr(exc, "diagnostic", None)
 
         model_calls_started: int | Literal["unknown"] = 0

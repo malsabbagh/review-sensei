@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
+from review_sensei_github.v6_coordinator_client import V6CoordinatorError
 from review_sensei_github.v6_fresh_analysis import (
     V6FreshAnalysisContext,
     V6PlannedBatch,
@@ -1243,6 +1244,10 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
             "review",
         )
         self.assertEqual(claimed.claimed, claim)
+        self.assertEqual(workflow_wait_seconds(ticket, ticket.eligible_at), 0.0)
+        self.assertEqual(workflow_wait_seconds(ticket, ticket.eligible_at + 15), 0.0)
+        self.assertEqual(workflow_wait_seconds(ticket, ticket.eligible_at - 5), 5.0)
+        self.assertIsNone(workflow_wait_seconds(ticket, ticket.eligible_at - 3601))
 
     def test_uncertain_native_intent_blocks_resume_publication(self):
         self._reserve_after_first_output()
@@ -1510,6 +1515,21 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
         )
         self.assertFalse(self.store.token_cleared)
         self.assertEqual((self.waits, len(self.calls), self.pr.reviews), ([], 1, []))
+
+    def test_completed_run_holds_when_release_raises(self):
+        with patch.object(
+            self.coordinator,
+            "release",
+            side_effect=V6CoordinatorError(
+                "release unavailable", diagnostic="v6_lease_release_failed"
+            ),
+        ):
+            rc, outcome = self._invoke_cli("pull_request")
+        self.assertEqual(
+            (rc, outcome["status"], outcome["diagnostic"], outcome["lease_released"]),
+            (1, "hold", "v6_lease_release_failed", False),
+            outcome,
+        )
 
     def test_missing_ticket_after_write_holds_before_successor_acquisition(self):
         self._reserve_after_first_output()

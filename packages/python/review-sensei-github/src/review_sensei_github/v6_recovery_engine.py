@@ -39,6 +39,7 @@ from .errors import (
     GitHubHTTPRateLimitError,
     GitHubHTTPTransientError,
 )
+from .review_guidance import unsupported_hunk_guidance
 from .v6_credential_matrix import (
     CredentialKind,
     GitHubEventKind,
@@ -2305,41 +2306,28 @@ class _PlannedDelivery:
     payload_sha256: str
 
 
+def _utf8_prefix(text: str, max_bytes: int) -> str:
+    """Take a byte-bounded prefix, preferring a newline in its latter half."""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    prefix = raw[: max(0, max_bytes)].decode("utf-8", errors="ignore")
+    newline = prefix.rfind("\n")
+    return prefix[: newline + 1] if newline > len(prefix) // 2 else prefix
+
+
 def _utf8_split_chunks(text: str, max_bytes: int) -> list[str]:
     """Split ``text`` losslessly into UTF-8 chunks each at most ``max_bytes``."""
 
     if max_bytes <= 0:
         raise ValueError("max_bytes must be positive")
-    if not text:
-        return []
-    encoded_total = len(text.encode("utf-8"))
-    if encoded_total <= max_bytes:
-        return [text]
-
     chunks: list[str] = []
-    remaining = text
-    while remaining:
-        raw = remaining.encode("utf-8")
-        if len(raw) <= max_bytes:
-            chunks.append(remaining)
-            break
-        prefix_bytes = raw[:max_bytes]
-        cut_prefix = prefix_bytes.decode("utf-8", errors="ignore")
-        if not cut_prefix:
-            # Ensure forward progress even if a single codepoint somehow exceeds limit.
-            cut_prefix = remaining[0]
-        # Prefer splitting cleanly at a newline inside the last half of the chunk.
-        newline_pos = cut_prefix.rfind("\n")
-        if newline_pos > len(cut_prefix) // 2:
-            split_at = newline_pos + 1
-        else:
-            split_at = len(cut_prefix)
-        chunk = remaining[:split_at]
+    while text:
+        chunk = _utf8_prefix(text, max_bytes)
         if not chunk:
-            chunk = cut_prefix
-            split_at = len(chunk)
+            raise ValueError("max_bytes is too small for the next UTF-8 character")
         chunks.append(chunk)
-        remaining = remaining[split_at:]
+        text = text[len(chunk) :]
     return chunks
 
 
@@ -2411,10 +2399,10 @@ def _extract_review_components(
                 f"v6 pilot publisher forbids non-COMMENT review event {raw_event!r}",
                 diagnostic="v6_unsupported_review_event",
             )
-        return (
-            str(envelope["review_body"]).rstrip(),
-            [dict(c) for c in raw_comments],
-        )
+        review_body = str(envelope["review_body"]).rstrip()
+        if guidance := unsupported_hunk_guidance(envelope.get("file_inventory")):
+            review_body = f"{guidance}\n\n{review_body}"
+        return review_body, [dict(c) for c in raw_comments]
 
     return (
         f"ReviewSensei recovery publication ({len(findings)} finding(s)).",
@@ -2460,6 +2448,12 @@ def _build_detail_comment_bodies(
     return grouped
 
 
+def _native_review_body_limit(request: RecoveryRequest) -> int:
+    return min(
+        request.max_native_review_body_bytes, DEFAULT_MAX_NATIVE_REVIEW_BODY_BYTES
+    )
+
+
 def _render_native_review_with_detail_links(
     *,
     request: RecoveryRequest,
@@ -2484,6 +2478,11 @@ def _render_native_review_with_detail_links(
         joined = f"{joined}\n\n{effect_tag}" if joined else effect_tag
     if request.effect_endpoint_id in {"issue_reply", "inline_reply"}:
         return {"body": joined}
+    if len(joined.encode("utf-8")) > _native_review_body_limit(request):
+        raise ReviewInputError(
+            "bounded native COMMENT review body exceeded max_native_review_body_bytes",
+            diagnostic="v6_native_review_too_large",
+        )
     return {
         "commit_id": request.ownership_proof.pr_head_sha,
         "event": "COMMENT",
@@ -2536,10 +2535,7 @@ def _plan_review_and_detail_comments(
                 diagnostic="v6_mention_binding_invalid",
             )
         return _PlannedDelivery((), body, (), payload_sha256)
-    max_review_bytes = max(
-        512,
-        min(request.max_native_review_body_bytes, MAX_MARKER_ENCODED_BYTES),
-    )
+    max_review_bytes = _native_review_body_limit(request)
     max_inline = max(0, request.max_native_review_inline_comments)
     raw_review_body, raw_comments = _extract_review_components(
         request, pr_result=pr_result
@@ -2565,7 +2561,7 @@ def _plan_review_and_detail_comments(
             overflow_comments.append((idx, comment))
 
     effect_tag = _effect_tag(request.operation_id, payload_sha256)
-    effect_tag_bytes = len(effect_tag.encode("utf-8")) + 4
+    effect_tag_bytes = len(effect_tag.encode("utf-8"))
     worst_link_len = len(
         f"- [Detail comment 999/999](https://github.com/{request.owner}/{request.repo}/pull/{request.pull_request}#issuecomment-999999999999)\n".encode(
             "utf-8"
@@ -2588,7 +2584,10 @@ def _plan_review_and_detail_comments(
     ]
 
     # Converge lead body prefix + detail comments so final native review fits even with all links.
-    estimated_detail_count = max(1, len(overflow_sections)) if overflow_sections else 0
+    continuation_note = "\n\n_(Review output exceeded native review limits; full details continue in linked PR detail comment(s) below.)_"
+    note_bytes = len(continuation_note.encode("utf-8"))
+    raw_body_bytes = len(raw_review_body.encode("utf-8"))
+    estimated_detail_count = len(overflow_sections)
     for _ in range(4):
         links_overhead = (
             len("\n\n### Detail Comments\n".encode("utf-8"))
@@ -2596,46 +2595,25 @@ def _plan_review_and_detail_comments(
             if estimated_detail_count > 0
             else 0
         )
-        continuation_note = "\n\n_(Review output exceeded native review limits; full details continue in linked PR detail comment(s) below.)_"
-        note_bytes = len(continuation_note.encode("utf-8"))
-        lead_budget = max(256, max_review_bytes - effect_tag_bytes - links_overhead)
-
+        separator_bytes = 4 if estimated_detail_count else 2
+        lead_budget = (
+            max_review_bytes - effect_tag_bytes - links_overhead - separator_bytes
+        )
         detail_sections: list[str] = []
-        raw_body_bytes = len(raw_review_body.encode("utf-8"))
-        if raw_body_bytes <= lead_budget and (
-            not overflow_sections or raw_body_bytes <= lead_budget
+        lead_body = raw_review_body
+        if raw_body_bytes > lead_budget or (
+            overflow_sections and continuation_note not in raw_review_body
         ):
-            lead_body = raw_review_body
-            if overflow_sections and continuation_note not in lead_body:
-                candidate = (
-                    f"{lead_body}{continuation_note}"
-                    if lead_body
-                    else continuation_note.strip()
-                )
-                if len(candidate.encode("utf-8")) <= lead_budget:
-                    lead_body = candidate
-                else:
-                    split_budget = max(128, lead_budget - note_bytes)
-                    chunks = _utf8_split_chunks(raw_review_body, split_budget)
-                    lead_body = (
-                        f"{chunks[0].rstrip()}{continuation_note}"
-                        if chunks
-                        else continuation_note.strip()
-                    )
-                    remainder = "".join(chunks[1:]).lstrip()
-                    if remainder:
-                        detail_sections.append(
-                            f"### Review Body (Continued)\n\n{remainder}\n"
-                        )
-        else:
-            split_budget = max(128, lead_budget - note_bytes)
-            chunks = _utf8_split_chunks(raw_review_body, split_budget)
-            lead_body = (
-                f"{chunks[0].rstrip()}{continuation_note}"
-                if chunks
-                else continuation_note.strip()
+            # The links identify the rest of the report even when the optional
+            # continuation note, or the first whole character, cannot fit.
+            note = continuation_note if note_bytes <= lead_budget else ""
+            prefix = _utf8_prefix(
+                raw_review_body, lead_budget - (note_bytes if note else 0)
             )
-            remainder = "".join(chunks[1:]).lstrip()
+            lead_body = f"{prefix.rstrip()}{note}" if prefix else note.strip()
+            remainder = (
+                raw_review_body[len(prefix) :].lstrip() if prefix else raw_review_body
+            )
             if remainder:
                 detail_sections.append(f"### Review Body (Continued)\n\n{remainder}\n")
 
@@ -2688,21 +2666,13 @@ def _plan_review_and_detail_comments(
         )
         for d in detail_records
     ]
-    worst_payload = _render_native_review_with_detail_links(
+    _render_native_review_with_detail_links(
         request=request,
         lead_body=lead_body,
         inline_comments=inline_kept,
         payload_sha256=payload_sha256,
         detail_links=worst_links,
     )
-    if (
-        len(str(worst_payload["body"]).encode("utf-8"))
-        > request.max_native_review_body_bytes
-    ):
-        raise ReviewInputError(
-            "bounded native COMMENT review body exceeded max_native_review_body_bytes",
-            diagnostic="v6_native_review_too_large",
-        )
     if len(inline_kept) > request.max_native_review_inline_comments:
         raise ReviewInputError(
             "bounded native COMMENT review exceeded max_native_review_inline_comments",
