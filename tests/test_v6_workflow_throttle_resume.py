@@ -1847,7 +1847,9 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
                     result,
                     comments=(
                         ReviewComment(
-                            path="src/1.py", line=1, body="Check the new return value."
+                            path="src/1.py",
+                            line=1,
+                            body="Check the new return value. " + ("x" * 350),
                         ),
                     ),
                 )
@@ -1858,7 +1860,13 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
 
         def require_detail(engine, request, **kwargs):
             return recover(
-                engine, replace(request, max_native_review_inline_comments=0), **kwargs
+                engine,
+                replace(
+                    request,
+                    max_native_review_inline_comments=0,
+                    max_native_review_body_bytes=300,
+                ),
+                **kwargs,
             )
 
         with patch.object(V6RecoveryEngine, "recover_and_publish", require_detail):

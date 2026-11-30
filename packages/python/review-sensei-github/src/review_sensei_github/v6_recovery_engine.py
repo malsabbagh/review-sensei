@@ -30,6 +30,7 @@ from review_sensei.bounded_evidence import (
     read_partitioned_evidence,
 )
 from review_sensei.configuration import default_configuration
+from review_sensei.diff import DiffFileRecord, analyze_diff
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
 
 from . import v6_maintainer_commands
@@ -38,6 +39,7 @@ from .errors import (
     GitHubHTTPPermissionError,
     GitHubHTTPRateLimitError,
     GitHubHTTPTransientError,
+    GitHubResponseTooLargeError,
 )
 from .review_guidance import unsupported_hunk_guidance
 from .v6_credential_matrix import (
@@ -60,6 +62,7 @@ from .v6_fresh_analysis import (
     v6_review_envelope_from_payloads,
     verify_expected_hunks_reviewed,
 )
+from .v6_native_review_placement import place_review_comments
 from .v6_pagination import (
     NoProgressGuard,
     PaginatedRecord,
@@ -284,6 +287,7 @@ class RecoveryHold:
     model_calls_started: int | None = 0
     operation_model_calls_total: int | None = None
     operation_model_calls_unknown: bool = False
+    non_submission_proof_comment_id: int | None = None
 
     def __post_init__(self) -> None:
         if self.model_calls_started is not None and (
@@ -895,6 +899,7 @@ def render_v6_hold_summary(
     operation_id: str,
     blocker: str,
     missing_evidence: Sequence[str] = (),
+    non_submission_proof_comment_id: int | None = None,
     slot_key: str | None = None,
     repository: str | None = None,
     pull_request: int | None = None,
@@ -917,6 +922,10 @@ def render_v6_hold_summary(
     if missing_evidence:
         cleaned = ", ".join(f"`{redact_secrets(item)}`" for item in missing_evidence)
         lines.append(f"- missing_evidence: {cleaned}")
+    if non_submission_proof_comment_id is not None:
+        lines.append(
+            f"- non_submission_proof_comment_id: {non_submission_proof_comment_id}"
+        )
     lines.append(f"- model_calls: {model_calls} during this phase")
     return "\n".join(lines) + "\n"
 
@@ -2485,6 +2494,7 @@ def _plan_review_and_detail_comments(
     *,
     pr_result: UnresolvedResultRecord,
     payload_sha256: str,
+    load_diff_files: Callable[[], Mapping[str, DiffFileRecord]] | None = None,
 ) -> _PlannedDelivery:
     """Partition findings/body into K>=0 bounded detail comments + 1 bounded native review."""
 
@@ -2530,24 +2540,22 @@ def _plan_review_and_detail_comments(
         request, pr_result=pr_result
     )
 
-    inline_kept: list[dict[str, Any]] = []
-    overflow_comments: list[tuple[int, dict[str, Any]]] = []
-    for idx, comment in enumerate(raw_comments):
-        c_body = comment.get("body")
-        c_path = comment.get("path")
-        c_line = comment.get("line")
-        is_valid_inline = (
-            isinstance(c_path, str)
-            and bool(c_path.strip())
-            and type(c_line) is int
-            and c_line > 0
-            and isinstance(c_body, str)
-            and len(c_body.encode("utf-8")) <= 16_384
-        )
-        if is_valid_inline and len(inline_kept) < max_inline:
-            inline_kept.append(comment)
-        else:
-            overflow_comments.append((idx, comment))
+    # Extraction above already verified the version and singleton envelope.
+    # A bare finding may have extra fields, including a key named "findings".
+    envelope = (
+        pr_result.findings_payload[0] if len(pr_result.findings_payload) == 1 else {}
+    )
+    raw_review_body, inline_kept, overflow_comments = place_review_comments(
+        raw_review_body,
+        raw_comments,
+        saved_findings=envelope.get("findings")
+        if "_v6_review_envelope" in envelope
+        else None,
+        load_diff_files=load_diff_files
+        if pr_result.pr_head_sha == request.ownership_proof.pr_head_sha
+        else None,
+        max_inline=max_inline,
+    )
 
     effect_tag = _effect_tag(request.operation_id, payload_sha256)
     effect_tag_bytes = len(effect_tag.encode("utf-8"))
@@ -4033,6 +4041,7 @@ class V6RecoveryEngine:
         operation_model_calls_total: int | None = None,
         operation_model_calls_unknown: bool = False,
         analysis_checkpoint: BatchAttemptRecord | None = None,
+        step_summary_detail: str | None = None,
     ) -> RecoveryHold:
         if (
             request.emit_durable_hold_on_pr
@@ -4113,22 +4122,26 @@ class V6RecoveryEngine:
             ):
                 pass
 
-        if not request.has_active_write_lease or request.step_summary_sink is not None:
-            write_v6_step_summary(
-                render_v6_hold_summary(
-                    operation_id=request.operation_id,
-                    blocker=blocker,
-                    missing_evidence=missing_evidence,
-                    slot_key=request.slot_key,
-                    repository=f"{request.owner}/{request.repo}",
-                    pull_request=request.pull_request,
-                    pr_head_sha=request.ownership_proof.pr_head_sha,
-                    model_calls=model_calls_started
-                    if model_calls_started is not None
-                    else "unknown",
-                ),
-                sink=request.step_summary_sink,
+        if (
+            step_summary_detail is not None
+            or not request.has_active_write_lease
+            or request.step_summary_sink is not None
+        ):
+            summary = render_v6_hold_summary(
+                operation_id=request.operation_id,
+                blocker=blocker,
+                missing_evidence=missing_evidence,
+                slot_key=request.slot_key,
+                repository=f"{request.owner}/{request.repo}",
+                pull_request=request.pull_request,
+                pr_head_sha=request.ownership_proof.pr_head_sha,
+                model_calls=model_calls_started
+                if model_calls_started is not None
+                else "unknown",
             )
+            if step_summary_detail is not None:
+                summary += f"\n{step_summary_detail}\n"
+            write_v6_step_summary(summary, sink=request.step_summary_sink)
 
         return RecoveryHold(
             operation_id=request.operation_id,
@@ -4260,6 +4273,82 @@ class V6RecoveryEngine:
             expected_bot_user_id=request.expected_bot_user_id,
         )
 
+    def _read_native_review_files(
+        self,
+        request: RecoveryRequest,
+        guard: NoProgressGuard,
+        prior_hint: AdvisoryProgressHint | None,
+    ) -> Mapping[str, DiffFileRecord]:
+        """Read GitHub's own changed lines on the immutable PR comparison."""
+        repo_path = f"/repos/{request.owner}/{request.repo}"
+
+        def unavailable(reason: str) -> Mapping[str, DiffFileRecord]:
+            write_v6_step_summary(
+                f"Native review diff unavailable ({reason}). "
+                "Findings are retained in the review body.\n",
+                sink=request.step_summary_sink,
+            )
+            return {}
+
+        def read(endpoint: str, path: str, accept: str) -> DualCredentialResponse:
+            return self._execute_with_throttle(
+                request=request,
+                guard=guard,
+                prior_durable_hint=prior_hint,
+                call_fn=lambda ts: self.client.execute(
+                    endpoint,
+                    method="GET",
+                    path=path,
+                    headers={"Accept": accept},
+                    event=request.event,
+                    visibility=request.visibility,
+                    granted_scopes=request.granted_scopes,
+                    credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
+                    now_epoch=ts,
+                ),
+            )
+
+        pr = read(
+            "pr_metadata",
+            f"{repo_path}/pulls/{request.pull_request}",
+            "application/vnd.github+json",
+        )
+        if pr.status != 200 or not isinstance(pr.body, Mapping):
+            return unavailable("PR metadata unavailable")
+        head, base = pr.body.get("head"), pr.body.get("base")
+        head_sha = request.ownership_proof.pr_head_sha
+        if not isinstance(head, Mapping) or head.get("sha") != head_sha:
+            raise StaleWriterOwnershipError(
+                "PR head differs from the native review target",
+                diagnostic="v6_pr_head_mismatch",
+            )
+        base_sha = base.get("sha") if isinstance(base, Mapping) else None
+        if not isinstance(base_sha, str) or not _SHA1_40_RE.fullmatch(base_sha):
+            return unavailable("missing base commit")
+        try:
+            diff = read(
+                "pr_compare",
+                f"{repo_path}/compare/{base_sha}...{head_sha}",
+                "application/vnd.github.v3.diff",
+            )
+        except (GitHubResponseTooLargeError, UnicodeDecodeError, json.JSONDecodeError):
+            return unavailable("comparison response unreadable or too large")
+        if diff.status != 200:
+            return unavailable(f"comparison returned HTTP {diff.status}")
+        if not isinstance(diff.body, str) or not diff.body.strip():
+            return unavailable("missing comparison diff")
+        try:
+            analysis = analyze_diff(diff.body)
+        except ReviewInputError:
+            return unavailable("invalid comparison diff")
+        if not analysis.file_records:
+            return unavailable("no comparison file records")
+        return {
+            file.canonical_path: file
+            for file in analysis.file_records
+            if file.canonical_path is not None and not file.binary
+        }
+
     def _persist_non_submission_proof(
         self,
         *,
@@ -4295,10 +4384,108 @@ class V6RecoveryEngine:
             http_status=http_status,
             diagnostic=diagnostic,
         )
-        comment = self._post_publication_record(
-            request, guard, prior_hint, proof_record, "non_submission_proof"
+        proof_path = (
+            f"/repos/{request.owner}/{request.repo}/issues/"
+            f"{request.pull_request}/comments"
         )
-        return int(comment["id"])
+        self.mutation_bound.consume("write_intent_comment", "non_submission_proof")
+        resp = self._execute_with_throttle(
+            request=request,
+            guard=guard,
+            prior_durable_hint=prior_hint,
+            pre_attempt_hook=self._make_write_pre_attempt_hook(
+                request=request,
+                guard=guard,
+                prior_durable_hint=prior_hint,
+                endpoint_id="write_intent_comment",
+                target_path=proof_path,
+            ),
+            call_fn=lambda ts: self.client.execute(
+                "write_intent_comment",
+                method="POST",
+                path=proof_path,
+                event=request.event,
+                visibility=request.visibility,
+                granted_scopes=request.granted_scopes,
+                credential_kind=CredentialKind.APP_BROKER,
+                body={"body": format_v6_record_comment(proof_record)},
+                allow_checkpoint_reserve_override=True,
+                now_epoch=ts,
+            ),
+        )
+        eff_id = verify_write_response_readback(
+            resp,
+            expected_marker=proof_record,
+            expected_app_id=request.expected_app_id,
+            expected_bot_login=request.expected_bot_login,
+            expected_bot_user_id=request.expected_bot_user_id,
+        )
+        return eff_id if type(eff_id) is int and eff_id > 0 else None
+
+    def _hold_after_review_rejection(
+        self,
+        *,
+        request: RecoveryRequest,
+        guard: NoProgressGuard,
+        prior_hint: AdvisoryProgressHint | None,
+        payload_sha256: str,
+        status: int,
+        blocker: str,
+    ) -> RecoveryHold:
+        proof_note = ""
+        try:
+            proof_id = self._persist_non_submission_proof(
+                request=request,
+                guard=guard,
+                prior_hint=prior_hint,
+                payload_sha256=payload_sha256,
+                proof_kind="definitive_github_rejection",
+                http_status=status,
+                diagnostic=blocker,
+            )
+        except GitHubHTTPRateLimitError:
+            raise
+        except (
+            _AmbiguousWriteOutcomeError,
+            GitHubHTTPError,
+            GitHubResponseTooLargeError,
+            TimeoutError,
+            ConnectionError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+        ) as exc:
+            # The proof comment is a separate write. Its failure cannot change
+            # the known native response or authorize another attempt.
+            proof_id = None
+            if isinstance(exc, GitHubHTTPPermissionError):
+                proof_note = (
+                    "\nGitHub denied permission to record the non-submission proof.\n"
+                )
+        missing = (
+            (f"non_submission_proof:{request.operation_id}:{payload_sha256}",)
+            if proof_id is None
+            else ()
+        )
+        write_v6_step_summary(
+            render_v6_hold_summary(
+                operation_id=request.operation_id,
+                blocker=blocker,
+                missing_evidence=missing,
+                non_submission_proof_comment_id=proof_id,
+                slot_key=request.slot_key,
+                repository=f"{request.owner}/{request.repo}",
+                pull_request=request.pull_request,
+                pr_head_sha=request.ownership_proof.pr_head_sha,
+            )
+            + proof_note,
+            sink=request.step_summary_sink,
+        )
+        return RecoveryHold(
+            operation_id=request.operation_id,
+            blocker=blocker,
+            missing_evidence=missing,
+            non_submission_proof_comment_id=proof_id,
+        )
 
     def _validate_pr_resident_result(
         self,
@@ -8647,6 +8834,9 @@ class V6RecoveryEngine:
                 effective_request,
                 pr_result=pr_result,
                 payload_sha256=payload_sha256,
+                load_diff_files=lambda: self._read_native_review_files(
+                    effective_request, guard, prior_hint
+                ),
             )
             if current_intent is not None and (
                 intent_cid is None
@@ -8696,6 +8886,27 @@ class V6RecoveryEngine:
                 detail_links=detail_links,
             )
             effect_payload_sha256 = canonical_sha256(effect_payload)
+
+            if (
+                current_intent is not None
+                and effective_request.effect_endpoint_id == "pr_review_publish"
+                and current_intent.target_digest != effect_payload_sha256
+            ):
+                # A change in available anchor evidence can change the native
+                # bytes while the immutable findings digest stays identical.
+                return self._finalize_hold(
+                    request=effective_request,
+                    guard=guard,
+                    prior_hint=prior_hint,
+                    blocker="native_review_differs_from_write_intent",
+                    missing_evidence=(
+                        f"target_digest_match:{current_intent.record_id}",
+                    ),
+                    step_summary_detail=(
+                        f"The proposed native review payload has SHA-256 `{effect_payload_sha256}`. "
+                        "It differs from the target digest in the saved write intent."
+                    ),
+                )
 
             review_writer = (
                 collected.review_writers.get(current_intent)
@@ -8831,32 +9042,13 @@ class V6RecoveryEngine:
                         and request.slot_key is not None
                         and request.generation is not None
                     ):
-                        self._persist_non_submission_proof(
+                        return self._hold_after_review_rejection(
                             request=request,
                             guard=guard,
                             prior_hint=prior_hint,
                             payload_sha256=payload_sha256,
-                            proof_kind="definitive_github_rejection",
-                            http_status=write_resp.status,
-                            diagnostic=blocker,
-                        )
-                        write_v6_step_summary(
-                            render_v6_hold_summary(
-                                operation_id=request.operation_id,
-                                blocker=blocker,
-                                missing_evidence=missing,
-                                slot_key=request.slot_key,
-                                repository=f"{request.owner}/{request.repo}",
-                                pull_request=request.pull_request,
-                                pr_head_sha=request.ownership_proof.pr_head_sha,
-                            ),
-                            sink=request.step_summary_sink,
-                        )
-                        return RecoveryHold(
-                            operation_id=request.operation_id,
+                            status=write_resp.status,
                             blocker=blocker,
-                            missing_evidence=missing,
-                            zero_model_calls_started=True,
                         )
                     return self._finalize_hold(
                         request=request,
@@ -8935,35 +9127,13 @@ class V6RecoveryEngine:
                     blocker = _definitive_rejection_diagnostic(
                         http_err.http_status, str(http_err)
                     )
-                    missing = (
-                        f"non_submission_proof:{request.operation_id}:{payload_sha256}",
-                    )
-                    self._persist_non_submission_proof(
+                    return self._hold_after_review_rejection(
                         request=request,
                         guard=guard,
                         prior_hint=prior_hint,
                         payload_sha256=payload_sha256,
-                        proof_kind="definitive_github_rejection",
-                        http_status=http_err.http_status,
-                        diagnostic=blocker,
-                    )
-                    write_v6_step_summary(
-                        render_v6_hold_summary(
-                            operation_id=request.operation_id,
-                            blocker=blocker,
-                            missing_evidence=missing,
-                            slot_key=request.slot_key,
-                            repository=f"{request.owner}/{request.repo}",
-                            pull_request=request.pull_request,
-                            pr_head_sha=request.ownership_proof.pr_head_sha,
-                        ),
-                        sink=request.step_summary_sink,
-                    )
-                    return RecoveryHold(
-                        operation_id=request.operation_id,
+                        status=http_err.http_status,
                         blocker=blocker,
-                        missing_evidence=missing,
-                        zero_model_calls_started=True,
                     )
                 raise
 

@@ -69,9 +69,9 @@ the exact App approval and records its receipt, or holds the unresolved intent.
 Check the resulting diagnostic before choosing another operation. A successful
 workflow can truthfully report that approval is withheld.
 
-For v6, an authorized maintainer must post the command directly on the pull
-request. If GitHub attributes the comment to an App, the planning job fails
-with `v6_mention_skipped_app_attributed` before executing the command.
+For v6, mentions and commands are authorized by the authenticated GitHub user
+identity (`User`, non-bot) and repository permissions, regardless of whether
+GitHub sets `performed_via_github_app` on a user-authorized comment.
 
 ## Read v6 batch checkpoints
 
@@ -196,6 +196,19 @@ findings in the review.
 @reviewsensei accept-risk abc123abc123abcd --reason tracked mitigation
 @reviewsensei verify
 ```
+
+In the v6 source candidate, each finding ID binds its path, line, side and complete explanation
+on the reviewed head. The review body shows the ID beside the finding. Review
+status also lists the IDs of open findings from saved reviews. Exact duplicates
+share a target. A historical lifecycle fingerprint can identify one instance
+when its mapping is unique. If several instances share it, the command reports
+their IDs and records no decisions from that request. Saved ambiguous decisions
+remain in the ledger and leave the findings open.
+
+For an older inline thread on the current head with only a lifecycle marker,
+ReviewSensei matches the original path, line, side and full explanation to the
+saved finding. A thread that requires human clearance stays open when that
+match is missing or its instance marker is unreadable.
 
 The compatible snapshot writer preserves all audit fields in authenticated,
 immutable parts and commits one complete inventory reference in the session.

@@ -95,6 +95,10 @@ from tests.test_v6_one_writer_runner import (
 )
 
 BASE_SHA = "1" * 40
+MANY_CHANGED_LINES = (
+    "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n"
+    "@@ -1 +1,57 @@\n-old\n" + "".join(f"+value = {i}\n" for i in range(57))
+)
 SLOT_B = f"v6-pr:github.com:{APP_ID}:7777:{REPO_ID}:{PR_NUMBER}"
 SLOT_M = f"v6-pr:github.com:{APP_ID}:7778:{REPO_ID}:{PR_NUMBER}"
 SLOT_S = f"v6-pr:github.com:{APP_ID}:7779:{REPO_ID}:{PR_NUMBER}"
@@ -1260,9 +1264,12 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
         from review_sensei_github.v6_coordinator_client import V6CoordinatorClient
 
         # Build >50 inline findings + envelope so overflow MUST go into verified detail comments.
+        pr.native_review_diff = MANY_CHANGED_LINES + MANY_CHANGED_LINES.replace(
+            "src/a.py", "src/b.py"
+        )
         many_comments = [
             {
-                "path": f"src/file_{i:02d}.py",
+                "path": "src/a.py" if i % 2 == 0 else "src/b.py",
                 "line": i + 1,
                 "side": "RIGHT",
                 "body": f"Finding body #{i:02d}",
@@ -1289,10 +1296,11 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
             opener=coord.opener,
             clock=lambda: now,
         )
+        app_writes = _ScriptedTransport(pr.handle_app)
         runner = V6PilotRunner(
             coordinator=coord_client,
             workflow_token_transport=_ScriptedTransport(pr.handle_wf),
-            app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
+            app_transport_factory=lambda _g: app_writes,
             clock=lambda: now,
             sleeper=lambda _s: None,
             broker_fence_verifier=lambda _p: {
@@ -1326,6 +1334,15 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
         self.assertEqual(outcome1.status, "completed")
         self.assertTrue(outcome1.lease_released)
         self.assertEqual(len(pr.reviews), 1)
+        (submitted_inline,) = [
+            call["body"]["comments"]
+            for call in app_writes.calls
+            if call["method"] == "POST"
+            and call["path"] == f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews"
+        ]
+        self.assertEqual(
+            submitted_inline, many_comments[:DEFAULT_MAX_NATIVE_REVIEW_INLINE_COMMENTS]
+        )
         self.assertLessEqual(
             len(pr.reviews[0]["body"].encode("utf-8")),
             DEFAULT_MAX_NATIVE_REVIEW_BODY_BYTES,
@@ -2135,10 +2152,11 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
         )
         pr.add_comment(format_v6_record_marker(owner_rec), is_app=True)
         # Seed a stale/mismatched receipt for detail:1 while PR has >50 findings requiring detail:1
+        pr.native_review_diff = MANY_CHANGED_LINES
         findings = tuple(
             {
-                "path": f"src/f{i}.py",
-                "line": 1,
+                "path": "src/a.py",
+                "line": i + 1,
                 "side": "RIGHT",
                 "body": f"Finding body number {i}",
             }
@@ -4367,14 +4385,15 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
             model_name="gpt-4o-mini",
         )
         op_id = "op-detail-recheck"
+        pr.native_review_diff = MANY_CHANGED_LINES
         owner_rec = _make_owner_record(
             operation_id=op_id, pr_head_sha=HEAD_A, slot_key=SLOT_B
         )
         pr.add_comment(format_v6_record_marker(owner_rec), is_app=True)
         findings = tuple(
             {
-                "path": f"src/f{i}.py",
-                "line": 1,
+                "path": "src/a.py",
+                "line": i + 1,
                 "side": "RIGHT",
                 "body": f"Finding body number {i}",
             }

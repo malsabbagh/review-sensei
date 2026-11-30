@@ -54,8 +54,10 @@ from review_sensei.configuration import (
     default_configuration,
 )
 from review_sensei.context import finding_lifecycle_for_comment
+from review_sensei.human_assessment import finding_instance_fingerprint
 from review_sensei.models import (
     ConversationReply,
+    FindingLifecycleRecord,
     ProviderResponse,
     ReviewComment,
     ReviewResult,
@@ -1349,6 +1351,9 @@ class V6PostDeliveryTests(unittest.TestCase):
             {
                 "id": "THREAD-DISP-1",
                 "isResolved": False,
+                "path": "src/a.py",
+                "diffSide": "RIGHT",
+                "originalLine": 10,
                 "comments": {
                     "nodes": [
                         {
@@ -1996,6 +2001,87 @@ class V6PostDeliveryTests(unittest.TestCase):
         self.assertEqual(out_media_nocov.check_conclusion, "action_required")
         self.assertIsNone(out_media_nocov.approval_review_id)
 
+    def test_uncertain_lifecycle_requires_each_member_disposition(self) -> None:
+        from review_sensei_github.v6_fresh_analysis import (
+            _review_result_to_unresolved_payload,
+        )
+        from review_sensei_github.v6_post_delivery import _apply_maintainer_clearances
+
+        first, second = (
+            ReviewComment("report.txt", None, body, side="FILE", needs_human=True)
+            for body in ("Round the total.", "Include the units.")
+        )
+        concern = finding_lifecycle_for_comment(first).fingerprint
+        group = FindingLifecycleRecord(fingerprint=concern, state="uncertain")
+        result = ReviewResult(
+            summary="Report findings",
+            provider="fixture",
+            comments=(first, second),
+            finding_lifecycles=(group,),
+            review_status="complete",
+        )
+        payloads, _ = _review_result_to_unresolved_payload(result, diff_sha256="d" * 64)
+        instances = [finding_instance_fingerprint(c) for c in result.comments]
+        for disposed, expected_human, expected_state in (
+            ([concern], [True, True], "uncertain"),
+            (instances[:1], [False, True], "uncertain"),
+            (instances, [False, False], "fixed"),
+        ):
+            effective = _apply_maintainer_clearances(
+                result,
+                (),
+                disposed_fps=frozenset(disposed),
+                cleared_human_fps=frozenset({concern}),
+            )
+            self.assertEqual(
+                [c.needs_human for c in effective.comments], expected_human
+            )
+            self.assertEqual(effective.finding_lifecycles[0].state, expected_state)
+
+            gh = _FakeGitHub()
+            decisions = tuple(
+                V6MaintainerDisposition(
+                    fingerprint=fp,
+                    head_sha=HEAD_A,
+                    actor="maintainer",
+                    action="dismiss",
+                    reason="Reviewed",
+                    recorded_at="2026-01-01T00:00:00Z",
+                )
+                for fp in disposed
+            )
+            outcome = run_v6_post_delivery(
+                dual_client=gh.client()[0],
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PUBLIC,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                capabilities=("check_publish", "review_publish"),
+                outcome_status="completed",
+                recovery_outcome=None,
+                review_published_payloads=payloads,
+                maintainer_state=V6MaintainerState(
+                    head_sha=HEAD_A, dispositions=decisions
+                ),
+                reassessed_human_fingerprints=(concern,),
+                configuration=_config_with_reviews("auto-approve"),
+                approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                expected_bot_user_id=BOT_USER_ID,
+            )
+            pending = any(expected_human)
+            self.assertEqual(
+                outcome.check_conclusion, "action_required" if pending else "success"
+            )
+            self.assertEqual("human_adjudication_open" in outcome.diagnostics, pending)
+            self.assertEqual(outcome.approval_review_id is None, pending)
+        self.assertEqual(result.finding_lifecycles, (group,))
+
     def test_apply_maintainer_clearances_does_not_misalign_raw_fingerprints(
         self,
     ) -> None:
@@ -2041,6 +2127,174 @@ class V6PostDeliveryTests(unittest.TestCase):
         )
         self.assertTrue(filtered.comments[0].blocks_approval)
         self.assertFalse(filtered.comments[1].blocks_approval)
+
+    def test_unmatched_saved_alias_is_reported_independently_of_dispositions(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_post_delivery import (
+            _apply_maintainer_clearances,
+            _reconstruct_review_envelope_details,
+            _review_finding_targets,
+        )
+
+        alias = "b" * 64
+        warning = "v6_finding_alias_unmatched"
+        all_effects = ("check_publish", "thread_resolve", "review_publish")
+        decision = V6MaintainerDisposition(
+            fingerprint=alias,
+            action="dismiss",
+            reason="Reviewed",
+            actor="maintainer",
+            head_sha=HEAD_A,
+            recorded_at="2026-01-01T00:00:00Z",
+        )
+        for side, saved_alias, decisions, capabilities, warns, clears in (
+            (None, alias, (), ("check_publish",), True, False),
+            (None, alias, (decision,), all_effects, True, False),
+            ("RIGHT", alias.upper(), (decision,), all_effects, False, True),
+            ("RIGHT", alias, (), all_effects, False, False),
+            (None, "invalid fixture alias", (), all_effects, False, False),
+        ):
+            with self.subTest(
+                side=side,
+                alias=saved_alias,
+                decisions=bool(decisions),
+                capabilities=capabilities,
+            ):
+                # The legacy result parser defaults a null side to RIGHT. The raw
+                # alias has no exact side evidence for that retained finding.
+                row = {
+                    "path": "units.txt",
+                    "line": 2,
+                    "body": "Include the units.",
+                    "side": side,
+                    "concern_fingerprint": saved_alias,
+                    "blocking": True,
+                }
+                rows = [row, {**row, "line": 3}] if warns else [row]
+                envelope = _review_envelope(findings=rows)
+                parsed, has_env, raw_rows, _ = _reconstruct_review_envelope_details(
+                    (envelope,)
+                )
+                self.assertTrue(has_env)
+                diags: list[str] = []
+                state = V6MaintainerState(head_sha=HEAD_A, dispositions=decisions)
+                targets = _review_finding_targets(
+                    parsed, raw_rows, state, HEAD_A, diagnostics=diags
+                )
+                cleared = _apply_maintainer_clearances(
+                    parsed,
+                    raw_rows,
+                    disposed_fps=state.disposed_fingerprints_for_head(HEAD_A),
+                    cleared_human_fps=frozenset(),
+                    targets=targets,
+                )
+                self.assertEqual(diags.count(warning), int(warns))
+                self.assertEqual(
+                    all(not c.blocks_approval for c in cleared.comments), clears
+                )
+                for value in (saved_alias, row["body"], row["path"]):
+                    self.assertNotIn(value, " ".join(diags))
+
+                gh = _FakeGitHub()
+                client, _, _ = gh.client()
+                out = run_v6_post_delivery(
+                    dual_client=client,
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    head_sha=HEAD_A,
+                    event=GitHubEventKind.PULL_REQUEST,
+                    visibility=RepositoryVisibility.PUBLIC,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    capabilities=capabilities,
+                    outcome_status="completed",
+                    recovery_outcome=RecoveryCompleted(
+                        operation_id="op-1",
+                        pr_head_sha=HEAD_A,
+                        receipt=_receipt(),
+                        github_effect_id=7001,
+                        reconciled_from_existing_effect=False,
+                        used_pr_resident_result=False,
+                        published_payloads=(envelope,),
+                    ),
+                    maintainer_state=state,
+                    configuration=_config_with_reviews("auto-approve"),
+                    approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+                    expected_app_id=APP_ID,
+                    expected_bot_login=BOT_LOGIN,
+                    expected_bot_user_id=BOT_USER_ID,
+                )
+                self.assertEqual(out.check_conclusion, "action_required")
+                self.assertIn("v6_batch_findings_unverified", out.diagnostics)
+                self.assertIsNone(out.approval_review_id)
+                self.assertEqual(out.resolved_thread_ids, ())
+                self.assertEqual(gh.comments, [])
+
+    def test_needs_human_thread_resolution_is_head_scoped_and_reports_unverified_instance(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_finding_targets import FindingTarget
+
+        human = ReviewComment(
+            path="src/a.py",
+            line=2,
+            body="Verify the edge case.",
+            blocking=False,
+            effective_blocking=False,
+            needs_human=True,
+        )
+        instance = finding_instance_fingerprint(human)
+        decision = V6MaintainerDisposition(
+            fingerprint=instance,
+            action="dismiss",
+            reason="Verified",
+            actor="maintainer",
+            head_sha=HEAD_A,
+            recorded_at="2026-01-01T00:00:00Z",
+        )
+        gh = _FakeGitHub()
+        gh.add_receipted_thread(human, thread_id="THREAD-CURRENT", root_id=21)
+        gh.head_sha = "e" * 40
+        gh.add_receipted_thread(human, thread_id="THREAD-OTHER-HEAD", root_id=22)
+        gh.head_sha = HEAD_A
+        gh.add_receipted_thread(human, thread_id="THREAD-UNVERIFIED", root_id=23)
+        unverified_root = gh.threads[2]["comments"]["nodes"][0]
+        prose, _, group = unverified_root["body"].rsplit("\n\n", 2)
+        unverified_root["body"] = (
+            f"{prose}\n\n<!-- reviewsensei:instance:v1 incomplete -->\n\n{group}"
+        )
+
+        client, _, _ = gh.client()
+        out = run_v6_post_delivery(
+            dual_client=client,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("thread_resolve",),
+            outcome_status="completed",
+            recovery_outcome=None,
+            maintainer_state=V6MaintainerState(
+                head_sha=HEAD_A,
+                dispositions=(decision,),
+                finding_targets_by_head={HEAD_A: (FindingTarget.for_comment(human),)},
+            ),
+            extra_resolved_fingerprints=(instance,),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual(out.resolved_thread_ids, ("THREAD-CURRENT",))
+        self.assertTrue(gh.threads[0]["isResolved"])
+        self.assertFalse(gh.threads[1]["isResolved"])
+        self.assertFalse(gh.threads[2]["isResolved"])
+        self.assertIn("thread_resolution_instance_unverified", out.diagnostics)
 
 
 if __name__ == "__main__":

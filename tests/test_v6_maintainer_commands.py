@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import unittest
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
 from review_sensei_github.v6_credential_matrix import (
@@ -14,8 +15,10 @@ from review_sensei_github.v6_credential_matrix import (
 from review_sensei_github.v6_maintainer_commands import (
     execute_v6_maintainer_command,
     format_maintainer_state_comment,
+    latest_v6_batch_plan,
     load_v6_maintainer_state,
 )
+from review_sensei_github.v6_recovery_engine import _split_batch_plan_into_parts
 from review_sensei_github.v6_recovery_ledger import (
     MAINTAINER_STATE_SCHEMA,
     VALID_V6_RECORD_SCHEMAS,
@@ -24,6 +27,8 @@ from review_sensei_github.v6_recovery_ledger import (
     BatchPlanRecord,
     CompletionReceiptRecord,
     MaintainerStateRecord,
+    ResultManifestRecord,
+    ResultPartRecord,
     UnresolvedResultRecord,
     V6LedgerIntegrityError,
     WriteIntentRecord,
@@ -37,7 +42,8 @@ from review_sensei_github.v6_transport import DualCredentialGitHubClient
 
 from review_sensei.context import finding_lifecycle_for_comment
 from review_sensei.errors import ReviewInputError
-from review_sensei.models import ReviewComment
+from review_sensei.human_assessment import finding_instance_fingerprint
+from review_sensei.models import ReviewComment, ReviewResult
 from review_sensei.presentation import assign_finding_identifiers
 
 OWNER = "octo"
@@ -112,6 +118,21 @@ def _unresolved_record(
         payload_sha256=canonical_sha256(payload),
         findings_payload=tuple(payload),
         required_evidence_digests=(),
+    )
+
+
+def _one_batch_plan(op_id: str) -> BatchPlanRecord:
+    return BatchPlanRecord(
+        record_id=f"plan:{op_id}",
+        operation_id=op_id,
+        base_sha=BASE_SHA,
+        merge_base_sha=BASE_SHA,
+        pr_head_sha=HEAD_A,
+        inventory_sha256=INV_SHA_1,
+        policy_digest="a" * 64,
+        configuration_digest="b" * 64,
+        max_provider_calls=1,
+        batches=({"batch_id": "batch-1", "primary_hunk_ids": ["h1"]},),
     )
 
 
@@ -357,6 +378,67 @@ class V6MaintainerLedgerRecordTests(unittest.TestCase):
         self.assertFalse(state_b.is_media_accepted(HEAD_B))
         self.assertEqual(state_b.reassessed_fingerprints_for_head(HEAD_B), frozenset())
 
+    def test_unscoped_load_keeps_each_heads_own_instance_history(self) -> None:
+        comments = []
+        expected = {}
+        for head, body in ((HEAD_A, "Show the units."), (HEAD_B, "Show the total.")):
+            finding = ReviewComment("report.txt", 2, body, blocking=True)
+            expected[head] = {finding_instance_fingerprint(finding)}
+            saved = _unresolved_record(
+                head_sha=head, op_id=head, findings=[finding.to_dict()]
+            )
+            state = MaintainerStateRecord(
+                record_id=f"state-{head}",
+                operation_id=f"command-{head}",
+                pr_head_sha=head,
+                paused=False,
+                actor="owner",
+                updated_at="2026-01-01T00:00:00Z",
+                reassessed_human_fingerprints=(
+                    finding_lifecycle_for_comment(finding).fingerprint,
+                ),
+            )
+            for record in (saved, state):
+                comments.append(
+                    _app_comment(
+                        format_v6_record_marker(record), comment_id=len(comments) + 1
+                    )
+                )
+        (target,) = expected[HEAD_B]
+        decided = execute_v6_maintainer_command(
+            body=f"@reviewsensei dismiss {target} --reason Reviewed",
+            actor="owner",
+            actor_association="OWNER",
+            head_sha=HEAD_B,
+            comments=comments,
+            expected_app_id=APP_ID,
+        )
+        self.assertEqual(decided.resolved_fingerprints, (target,))
+        self.assertIsNotNone(decided.state_record)
+        comments.append(
+            _app_comment(format_v6_record_marker(decided.state_record), comment_id=5)
+        )
+        restored = load_v6_maintainer_state(comments, expected_app_id=APP_ID)
+        self.assertEqual(restored.disposed_fingerprints_for_head(HEAD_B), {target})
+        self.assertFalse(restored.disposed_fingerprints_for_head(HEAD_A))
+        (original,) = expected[HEAD_A]
+        on_original = execute_v6_maintainer_command(
+            body=f"@reviewsensei dismiss {original} --reason Reviewed",
+            actor="owner",
+            actor_association="OWNER",
+            head_sha=HEAD_A,
+            comments=comments,
+            expected_app_id=APP_ID,
+        )
+        self.assertEqual(on_original.resolved_fingerprints, (original,))
+        self.assertEqual(
+            {
+                head: {t.instance for t in targets}
+                for head, targets in restored.finding_targets_by_head.items()
+            },
+            expected,
+        )
+
     def test_load_v6_maintainer_state_paginates_via_workflow_token(self) -> None:
         rec = MaintainerStateRecord(
             record_id="ms-page",
@@ -489,6 +571,235 @@ class V6MaintainerLedgerRecordTests(unittest.TestCase):
 
 
 class V6MaintainerCommandExecutionTests(unittest.TestCase):
+    def test_status_and_missing_target_report_a_same_head_manifest_digest_mismatch(
+        self,
+    ) -> None:
+        row = {
+            "path": "report.txt",
+            "line": 2,
+            "body": "Fixture prose",
+            "blocking": True,
+        }
+        payload = {"items": [row]}
+        digest = canonical_sha256([row])
+        part = ResultPartRecord(
+            record_id="saved-part",
+            operation_id="saved",
+            pr_head_sha=HEAD_A,
+            payload_sha256=digest,
+            part_index=0,
+            part_count=1,
+            part_sha256=canonical_sha256(payload),
+            part_payload=payload,
+        )
+        manifest = ResultManifestRecord(
+            record_id="saved-manifest",
+            operation_id="saved",
+            pr_head_sha=HEAD_A,
+            payload_sha256=digest,
+            part_record_ids=(part.record_id,),
+            part_comment_ids=(1,),
+            manifest={},
+        )
+        changed_payload = {"items": [{**row, "body": "Unverified fixture prose"}]}
+        changed_part = replace(
+            part,
+            part_payload=changed_payload,
+            part_sha256=canonical_sha256(changed_payload),
+        )
+        part_comment = _app_comment(format_v6_record_marker(changed_part), comment_id=1)
+        manifest_comment = _app_comment(format_v6_record_marker(manifest), comment_id=2)
+        current = _app_comment(
+            format_v6_record_marker(
+                _unresolved_record(
+                    findings=[
+                        {
+                            "path": "units.txt",
+                            "line": 1,
+                            "body": "Include units.",
+                            "blocking": True,
+                        }
+                    ]
+                )
+            ),
+            comment_id=3,
+        )
+
+        def run(body: str, comments: list[dict[str, Any]], head: str = HEAD_A):
+            return execute_v6_maintainer_command(
+                body=body,
+                actor="maintainer",
+                actor_association="OWNER",
+                head_sha=head,
+                comments=comments,
+                expected_app_id=APP_ID,
+            )
+
+        status = "@reviewsensei review status"
+        warning = "Excluded 1 saved result manifest on this head because the saved parts could not be verified."
+        corrupt = [part_comment, manifest_comment, current]
+        reply = run(status, corrupt).reply_body
+        self.assertIn(warning, reply)
+        self.assertIn("Open blocking findings**: 1", reply)
+        self.assertIn("Include units.", reply)
+        excluded = finding_instance_fingerprint(
+            ReviewComment("report.txt", 2, "Unverified fixture prose")
+        )
+        command = f"@reviewsensei dismiss {excluded} --reason Reviewed"
+        missing = run(command, corrupt)
+        self.assertEqual(missing.diagnostic, "v6_disposition_target_not_found")
+        self.assertFalse(missing.applied)
+        self.assertIsNone(missing.state_record)
+        self.assertFalse(missing.updated_state.dispositions)
+        self.assertIn(warning, missing.reply_body)
+        for value in (digest, "report.txt", "Unverified fixture prose"):
+            self.assertNotIn(value, reply)
+            self.assertNotIn(value, missing.reply_body)
+
+        valid = [
+            _app_comment(format_v6_record_marker(part), comment_id=1),
+            manifest_comment,
+        ]
+        self.assertIn("Fixture prose", run(status, valid).reply_body)
+        for comments, head in (
+            (valid, HEAD_A),
+            ([], HEAD_A),
+            (corrupt, HEAD_B),
+            ([part_comment, _human_comment(manifest_comment["body"])], HEAD_A),
+        ):
+            self.assertNotIn(
+                "saved result manifest", run(status, comments, head).reply_body
+            )
+            self.assertNotIn(
+                "saved result manifest", run(command, comments, head).reply_body
+            )
+
+    def test_operator_sees_excluded_older_batch_plans_and_newest_damage_still_holds(
+        self,
+    ) -> None:
+        old = _one_batch_plan("earlier")
+        latest = _one_batch_plan("current")
+        _, parts, manifest = _split_batch_plan_into_parts(old, input_digest="fixture")
+        row = ReviewComment("units.txt", 2, "Include the units.", blocking=True)
+        saved = _unresolved_record(op_id=latest.operation_id, findings=[row.to_dict()])
+        other = _one_batch_plan("unrelated")
+        _, _, foreign = _split_batch_plan_into_parts(
+            replace(other, pr_head_sha=HEAD_B), input_digest="fixture"
+        )
+        ordinary = [
+            _app_comment(format_v6_record_marker(r), comment_id=i)
+            for i, r in enumerate((foreign, latest, saved), 3)
+        ]
+        warning = "Excluded 1 saved batch plan manifest on this head because the saved parts could not be verified."
+
+        def run(body, earlier):
+            return execute_v6_maintainer_command(
+                body=body,
+                actor="owner",
+                actor_association="OWNER",
+                head_sha=HEAD_A,
+                expected_app_id=APP_ID,
+                comments=[*earlier, *ordinary],
+            )
+
+        status = "@reviewsensei review status"
+        broken = [_app_comment(format_v6_record_marker(manifest), comment_id=2)]
+        reply = run(status, broken).reply_body
+        self.assertEqual(reply.count(warning), 1)
+        self.assertIn("Open blocking findings**: 1", reply)
+        missing = run(
+            "@reviewsensei dismiss " + "e" * 64 + " --reason Reviewed", broken
+        )
+        self.assertEqual(missing.diagnostic, "v6_disposition_target_not_found")
+        self.assertIn(warning, missing.reply_body)
+        self.assertIsNone(missing.state_record)
+        for detail in (
+            old.operation_id,
+            manifest.record_id,
+            manifest.part_record_ids[0],
+        ):
+            self.assertNotIn(detail, reply)
+        restored = [
+            _app_comment(format_v6_record_marker(p), comment_id=i)
+            for i, p in enumerate(parts, 1)
+        ]
+        self.assertNotIn("Excluded", run(status, [*restored, *broken]).reply_body)
+        self.assertNotIn(
+            "Excluded", run(status, [_human_comment(broken[0]["body"])]).reply_body
+        )
+        self.assertEqual(latest_v6_batch_plan([manifest, latest], HEAD_A), latest)
+        with self.assertRaises(ReviewInputError) as caught:
+            latest_v6_batch_plan([latest, manifest], HEAD_A)
+        self.assertEqual(
+            caught.exception.diagnostic,
+            "incomplete_partitioned_batch_plan_missing_part",
+        )
+
+    def test_continue_follows_the_latest_final_status_and_legacy_batch_attempt(
+        self,
+    ) -> None:
+        plan = _one_batch_plan("current")
+        complete = BatchOutputRecord(
+            record_id="first",
+            operation_id=plan.operation_id,
+            batch_id="batch-1",
+            plan_sha256=canonical_sha256(record_to_dict(plan)),
+            hunk_ids_reviewed=("h1",),
+            findings=(),
+            summary="Finished batch",
+            provider="fixture",
+        )
+        retry = replace(complete, record_id="retry", attempt=2, review_status="partial")
+        final = _unresolved_record(op_id=plan.operation_id)
+        row = ReviewComment("units.txt", 2, "Include the units.").to_dict()
+        legacy = replace(
+            final, findings_payload=(row,), payload_sha256=canonical_sha256([row])
+        )
+        for result, outputs, should_continue, done in (
+            (final, (retry,), False, 0),
+            (
+                _unresolved_record(op_id=plan.operation_id, review_status="partial"),
+                (complete,),
+                True,
+                1,
+            ),
+            (
+                _unresolved_record(op_id=plan.operation_id, review_status="incomplete"),
+                (complete,),
+                True,
+                1,
+            ),
+            (legacy, (complete,), False, 1),
+            (legacy, (complete, retry), True, 0),
+            (legacy, (retry, complete), True, 0),
+        ):
+            with self.subTest(
+                payload=result.payload_sha256, outputs=[o.attempt for o in outputs]
+            ):
+                records = (plan, *outputs, result)
+
+                def run(body: str):
+                    return execute_v6_maintainer_command(
+                        body=body,
+                        actor="owner",
+                        actor_association="OWNER",
+                        head_sha=HEAD_A,
+                        expected_app_id=APP_ID,
+                        comments=[
+                            _app_comment(format_v6_record_marker(r), comment_id=i)
+                            for i, r in enumerate(records, 1)
+                        ],
+                    )
+
+                self.assertEqual(
+                    run("@reviewsensei review continue").should_trigger_review,
+                    should_continue,
+                )
+                self.assertIn(
+                    f"{done}/1 complete, {1 - done} remaining",
+                    run("@reviewsensei review status").reply_body,
+                )
+
     def test_status_reads_ledger_records_and_reports_remaining_batches(self) -> None:
         fp_block = _finding_fp("src/a.py", 10, "Null deref", blocking=True)
         fp_human = _finding_fp("src/b.py", 20, "Check edge case", blocking=False)
@@ -795,7 +1106,19 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         self.assertTrue(res_override.applied)
         self.assertTrue(res_override.should_refresh_check)
         self.assertTrue(res_override.should_recheck_approval)
-        self.assertEqual(res_override.resolved_fingerprints, (fp1, fp2))
+        # Historical IDs can identify one row each. New decisions persist the
+        # row's instance, so later siblings cannot inherit the decision.
+        self.assertEqual(
+            res_override.resolved_fingerprints,
+            (
+                finding_instance_fingerprint(
+                    ReviewComment("src/a.py", 10, "Issue one")
+                ),
+                finding_instance_fingerprint(
+                    ReviewComment("src/b.py", 20, "Issue two")
+                ),
+            ),
+        )
         self.assertIsNotNone(res_override.state_record)
 
         # Repeating identical disposition on same head dedupes without emitting a duplicate record.
@@ -921,6 +1244,388 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
             references=("   ",), fingerprints=(), snapshot=snap
         )
         self.assertEqual(empty_ref_diag, "v6_disposition_target_invalid")
+
+    def test_old_decision_does_not_move_to_a_replacement_on_the_same_head(self) -> None:
+        from review_sensei_github.v6_post_delivery import (
+            _apply_maintainer_clearances,
+            _review_finding_targets,
+        )
+
+        earlier, latest = (
+            ReviewComment("report.txt", 3, text, blocking=True)
+            for text in ("Include the total.", "Show the unit.")
+        )
+        concern = finding_lifecycle_for_comment(earlier).fingerprint
+        old = MaintainerStateRecord(
+            record_id="state-old",
+            operation_id="old-command",
+            pr_head_sha=HEAD_A,
+            paused=False,
+            actor="owner",
+            updated_at="2026-01-01T00:00:00Z",
+            dispositions=(
+                {
+                    "fingerprint": concern,
+                    "action": "dismiss",
+                    "reason": "Reviewed",
+                    "actor": "owner",
+                    "head_sha": HEAD_A,
+                    "recorded_at": "2026-01-01T00:00:00Z",
+                },
+            ),
+        )
+        plan = _one_batch_plan("op-old")
+        output = BatchOutputRecord(
+            record_id="old-checkpoint",
+            operation_id=plan.operation_id,
+            batch_id="batch-1",
+            plan_sha256=canonical_sha256(record_to_dict(plan)),
+            hunk_ids_reviewed=("h1",),
+            findings=(earlier.to_dict(),),
+            summary="Earlier report",
+            provider="fixture",
+        )
+        _, parts, manifest = _split_batch_plan_into_parts(plan, input_digest="f" * 64)
+        new_plan = replace(plan, record_id="new-plan", operation_id="op-new")
+        saved = _unresolved_record(
+            op_id=new_plan.operation_id, findings=[latest.to_dict()]
+        )
+        result = ReviewResult(
+            summary="Updated report", provider="fixture", comments=(latest,)
+        )
+        other_head = _unresolved_record(
+            head_sha=HEAD_B, op_id="other-head", findings=[earlier.to_dict()]
+        )
+        checkpoint = replace(
+            output,
+            operation_id=new_plan.operation_id,
+            plan_sha256=canonical_sha256(record_to_dict(new_plan)),
+        )
+        for history in (
+            (_unresolved_record(findings=[earlier.to_dict()]), new_plan),
+            (plan, output, new_plan),
+            (*parts, manifest, output, new_plan),
+            (new_plan, checkpoint, replace(checkpoint, record_id="retry", attempt=2)),
+        ):
+            comments = [
+                _app_comment(format_v6_record_marker(r), comment_id=i)
+                for i, r in enumerate((other_head, *history, old, saved), 1)
+            ]
+            for scope in (HEAD_A, None):
+                state = load_v6_maintainer_state(
+                    comments, head_sha=scope, expected_app_id=APP_ID
+                )
+                effective = _apply_maintainer_clearances(
+                    result,
+                    (),
+                    disposed_fps=state.disposed_fingerprints_for_head(HEAD_A),
+                    cleared_human_fps=frozenset(),
+                    targets=_review_finding_targets(result, (), state, HEAD_A),
+                )
+                self.assertTrue(effective.comments[0].blocks_approval)
+                self.assertEqual(state.latest_record, old)
+
+            def run(body: str):
+                return execute_v6_maintainer_command(
+                    body=body,
+                    actor="owner",
+                    actor_association="OWNER",
+                    head_sha=HEAD_A,
+                    comments=comments,
+                    expected_app_id=APP_ID,
+                )
+
+            status = run("@reviewsensei review status").reply_body
+            self.assertIn("Open blocking findings**: 1", status)
+            self.assertIn("Ambiguous historical dispositions**: 1", status)
+            self.assertIn(latest.body, status)
+            self.assertNotIn(earlier.body, status)
+            ambiguous = run(f"@reviewsensei override RS-{concern[:6]}")
+            self.assertEqual(ambiguous.diagnostic, "v6_disposition_target_ambiguous")
+            self.assertIsNone(ambiguous.state_record)
+            superseded = run(
+                f"@reviewsensei override {finding_instance_fingerprint(latest)} "
+                f"{finding_instance_fingerprint(earlier)}"
+            )
+            self.assertEqual(superseded.diagnostic, "v6_disposition_target_superseded")
+            self.assertIsNone(superseded.state_record)
+            self.assertFalse(superseded.resolved_fingerprints)
+            self.assertIn("superseded", superseded.reply_body)
+            self.assertIn(finding_instance_fingerprint(earlier), superseded.reply_body)
+            self.assertNotIn(
+                finding_instance_fingerprint(latest), superseded.reply_body
+            )
+            self.assertNotIn(earlier.body, superseded.reply_body)
+            self.assertNotIn(earlier.path, superseded.reply_body)
+
+        foreign_plan = replace(plan, pr_head_sha=HEAD_B)
+        for history in (
+            (
+                foreign_plan,
+                replace(
+                    output, plan_sha256=canonical_sha256(record_to_dict(foreign_plan))
+                ),
+            ),
+            (plan, replace(output, operation_id="unrelated")),
+            (plan, replace(output, plan_sha256="0" * 64)),
+            (plan, replace(output, hunk_ids_reviewed=("elsewhere",))),
+        ):
+            comments = [
+                _app_comment(format_v6_record_marker(r), comment_id=i)
+                for i, r in enumerate((*history, new_plan, saved), 1)
+            ]
+            command = execute_v6_maintainer_command(
+                body=f"@reviewsensei override RS-{concern[:6]}",
+                actor="owner",
+                actor_association="OWNER",
+                head_sha=HEAD_A,
+                comments=comments,
+                expected_app_id=APP_ID,
+            )
+            self.assertEqual(
+                command.resolved_fingerprints, (finding_instance_fingerprint(latest),)
+            )
+
+    def test_status_resolves_mixed_ledger_digests_only_when_unique(self) -> None:
+        findings = tuple(
+            ReviewComment("units.txt", i, f"Include unit {i}.", blocking=True)
+            for i in range(1, 5)
+        )
+        shared = finding_instance_fingerprint(findings[0])
+        unique_alias = "d" * 64
+        rows = [finding.to_dict() for finding in findings]
+        rows[1]["fingerprint"] = shared
+        rows[2]["concern"] = unique_alias
+        saved = _unresolved_record(findings=rows)
+        decisions = MaintainerStateRecord(
+            record_id="mixed-state",
+            operation_id="mixed-command",
+            pr_head_sha=HEAD_A,
+            paused=False,
+            actor="owner",
+            updated_at="2026-01-01T00:00:00Z",
+            dispositions=tuple(
+                {
+                    "fingerprint": digest,
+                    "action": "dismiss",
+                    "reason": "Reviewed",
+                    "actor": "owner",
+                    "head_sha": HEAD_A,
+                    "recorded_at": "2026-01-01T00:00:00Z",
+                }
+                for digest in (
+                    shared,
+                    unique_alias,
+                    finding_instance_fingerprint(findings[3]),
+                )
+            ),
+        )
+        reply = execute_v6_maintainer_command(
+            body="@reviewsensei review status",
+            actor="owner",
+            actor_association="OWNER",
+            head_sha=HEAD_A,
+            expected_app_id=APP_ID,
+            comments=[
+                _app_comment(format_v6_record_marker(r), comment_id=i)
+                for i, r in enumerate((saved, decisions), 1)
+            ],
+        ).reply_body
+        self.assertIn("Open blocking findings**: 2", reply)
+        self.assertIn("Ambiguous historical dispositions**: 1", reply)
+        for finding in findings[:2]:
+            self.assertIn(finding.body, reply)
+        for finding in findings[2:]:
+            self.assertNotIn(finding.body, reply)
+
+    def test_status_uses_the_latest_saved_classification_of_an_instance(self) -> None:
+        row = {"path": "report.txt", "line": 2, "body": "Show the unit."}
+        history = []
+        for i, (blocking, human) in enumerate(
+            ((False, False), (True, False), (False, True), (False, False))
+        ):
+            saved = _unresolved_record(
+                op_id=f"review-{i}",
+                findings=[
+                    {**row, "effective_blocking": blocking, "needs_human": human}
+                ],
+            )
+            envelope = record_to_dict(saved)["findings_payload"][0]
+            envelope["carried_forward_findings"] = [
+                {**row, "effective_blocking": not blocking, "needs_human": not human}
+            ]
+            saved = replace(
+                saved,
+                findings_payload=(envelope,),
+                payload_sha256=canonical_sha256([envelope]),
+            )
+            history.append(
+                _app_comment(format_v6_record_marker(saved), comment_id=i + 1)
+            )
+            status = execute_v6_maintainer_command(
+                body="@reviewsensei review status",
+                actor="owner",
+                actor_association="OWNER",
+                head_sha=HEAD_A,
+                comments=history,
+                expected_app_id=APP_ID,
+            ).reply_body
+            self.assertIn(f"Open blocking findings**: {int(blocking)}", status)
+            self.assertIn(f"Open human-decision findings**: {int(human)}", status)
+
+    def test_full_and_short_display_ids_work_in_the_same_command(self) -> None:
+        first, second = (
+            ReviewComment("units.txt", i, f"Include unit {i}.", blocking=True)
+            for i in (1, 2)
+        )
+        first_fp, second_fp = map(finding_instance_fingerprint, (first, second))
+        alias = first_fp[:16] + ("0" if first_fp[16] != "0" else "1") * 48
+        saved = _unresolved_record(
+            findings=[first.to_dict(), {**second.to_dict(), "fingerprint": alias}]
+        )
+        comments = [_app_comment(format_v6_record_marker(saved), comment_id=1)]
+
+        def run(body: str):
+            return execute_v6_maintainer_command(
+                body=body,
+                actor="owner",
+                actor_association="OWNER",
+                head_sha=HEAD_A,
+                comments=comments,
+                expected_app_id=APP_ID,
+            )
+
+        full_id = f"RS-{first_fp.upper()}"
+        short_id = f"RS-{second_fp[:6].upper()}"
+        status = run("@reviewsensei review status").reply_body
+        self.assertIn(f"`{full_id}` units.txt:1", status)
+        self.assertIn(f"`{short_id}` units.txt:2", status)
+        ambiguous = run(f"@reviewsensei override {short_id} RS-{first_fp[:16]}")
+        self.assertEqual(ambiguous.diagnostic, "v6_disposition_target_ambiguous")
+        self.assertIsNone(ambiguous.state_record)
+        self.assertEqual(
+            run(f"@reviewsensei override {first_fp}").resolved_fingerprints,
+            (first_fp,),
+        )
+        together = run(f"@reviewsensei override {full_id} {short_id}")
+        self.assertEqual(together.resolved_fingerprints, (first_fp, second_fp))
+        assert together.state_comment_body is not None
+        comments.append(_app_comment(together.state_comment_body, comment_id=2))
+        self.assertIn(
+            "Open blocking findings**: 0", run("@reviewsensei review status").reply_body
+        )
+
+    def test_legacy_prefix_collision_and_same_prose_on_opposite_sides(self) -> None:
+        left, right = (
+            ReviewComment(
+                "report.txt", 2, "Use consistent units.", side=side, blocking=True
+            )
+            for side in ("LEFT", "RIGHT")
+        )
+        left_fp, right_fp = map(finding_instance_fingerprint, (left, right))
+        # A distinct persisted legacy digest shares the left instance's short ID.
+        old_right = left_fp[:6] + ("0" if left_fp[6] != "0" else "1") * 58
+        rows = [
+            left.to_dict(),
+            {**right.to_dict(), "fingerprint": old_right},
+            left.to_dict(),
+        ]
+        for order in (rows, list(reversed(rows))):
+
+            def run(body: str, *updates: UnresolvedResultRecord):
+                return execute_v6_maintainer_command(
+                    body=body,
+                    actor="maintainer",
+                    actor_association="OWNER",
+                    head_sha=HEAD_A,
+                    comments=[
+                        _app_comment(format_v6_record_marker(r), comment_id=i)
+                        for i, r in enumerate(
+                            (_unresolved_record(findings=order), *updates), 1
+                        )
+                    ],
+                    expected_app_id=APP_ID,
+                )
+
+            short_id = f"RS-{left_fp[:6].upper()}"
+            longer_id = f"RS-{left_fp[:8].upper()}"
+            status = run("@reviewsensei review status")
+            self.assertIn("Open blocking findings**: 2", status.reply_body)
+            self.assertIn(f"`{longer_id}` report.txt:2 (LEFT)", status.reply_body)
+            self.assertIn(
+                f"`RS-{right_fp[:6].upper()}` report.txt:2 (RIGHT)", status.reply_body
+            )
+            ambiguous = run(f"@reviewsensei override {short_id}")
+            self.assertEqual(ambiguous.diagnostic, "v6_disposition_target_ambiguous")
+            self.assertIsNone(ambiguous.state_record)
+            self.assertEqual(
+                run(f"@reviewsensei override {longer_id}").resolved_fingerprints,
+                (left_fp,),
+            )
+            self.assertEqual(
+                run(f"@reviewsensei override {old_right}").resolved_fingerprints,
+                (right_fp,),
+            )
+
+            # Introduce a 16-digit collision in a different eight-digit prefix
+            # of the same six-digit family. The previously printed left ID survives.
+            added = ReviewComment("report.txt", 3, "Include the total.", blocking=True)
+            extended_rows = [
+                *order,
+                {**added.to_dict(), "fingerprint": old_right[:16] + "f" * 48},
+            ]
+            update = _unresolved_record(op_id="next", findings=extended_rows)
+            self.assertIn(
+                f"`{longer_id}` report.txt:2 (LEFT)",
+                run("@reviewsensei review status", update).reply_body,
+            )
+            self.assertEqual(
+                run(
+                    f"@reviewsensei override {longer_id}", update
+                ).resolved_fingerprints,
+                (left_fp,),
+            )
+            collision = run(
+                f"@reviewsensei override {longer_id} RS-{old_right[:16]}", update
+            )
+            self.assertEqual(collision.diagnostic, "v6_disposition_target_ambiguous")
+            self.assertIsNone(collision.state_record)
+            unprinted = run(f"@reviewsensei override RS-{right_fp[:8]}", update)
+            self.assertEqual(unprinted.diagnostic, "v6_disposition_target_not_found")
+
+            # A later alias on the very same finding widens its current label
+            # again. Both digests behind the old label still name only the left.
+            later_alias = left_fp[:8] + ("0" if left_fp[8] != "0" else "1") * 56
+            widened = _unresolved_record(
+                op_id="reclassified",
+                findings=[*extended_rows, {**left.to_dict(), "concern": later_alias}],
+            )
+            self.assertIn(
+                f"`RS-{left_fp[:10].upper()}`",
+                run("@reviewsensei review status", update, widened).reply_body,
+            )
+            self.assertEqual(
+                run(
+                    f"@reviewsensei override {longer_id}", update, widened
+                ).resolved_fingerprints,
+                (left_fp,),
+            )
+
+            # The old left ID itself now names two distinct instances.
+            sibling = ReviewComment("report.txt", 4, "List the units.", blocking=True)
+            collision = run(
+                f"@reviewsensei override {longer_id}",
+                update,
+                _unresolved_record(
+                    op_id="last",
+                    findings=[
+                        *extended_rows,
+                        {**sibling.to_dict(), "fingerprint": left_fp[:8] + "f" * 56},
+                    ],
+                ),
+            )
+            self.assertEqual(collision.diagnostic, "v6_disposition_target_ambiguous")
+            self.assertIsNone(collision.state_record)
 
     def test_coverage_and_media_acceptance_and_auth_checks(self) -> None:
         plan = BatchPlanRecord(
