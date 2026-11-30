@@ -1649,7 +1649,9 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
         self.assertEqual((self.waits, len(self.calls), self.pr.reviews), ([600], 1, []))
         self.assertEqual(len(self._records(GitHubThrottleCheckpoint)), 1)
 
-    def _publish_with_incomplete_intent_response(self, effect_kind, readback):
+    def _publish_with_incomplete_intent_response(
+        self, effect_kind, readback, *, retain_app=False
+    ):
         app, workflow = self.pr.handle_app, self.pr.handle_wf
         trace = []
         intent_cid = None
@@ -1681,6 +1683,10 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
                     self.pr.comments[:] = [
                         c for c in self.pr.comments if c["id"] != intent_cid
                     ]
+                elif readback == "actor_absent":
+                    stored = next(c for c in self.pr.comments if c["id"] == intent_cid)
+                    stored.pop("user", None)
+                    stored.pop("author", None)
                 elif readback == "unattributed":
                     stored = next(c for c in self.pr.comments if c["id"] == intent_cid)
                     stored.pop("performed_via_github_app")
@@ -1696,7 +1702,12 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
                     stored["body"] = format_v6_record_marker(
                         replace(record, target_digest="f" * 64)
                     )
-                return status, headers, {"id": intent_cid, "body": body["body"]}
+                partial = {"id": intent_cid, "body": body["body"]}
+                if retain_app:
+                    partial["performed_via_github_app"] = body[
+                        "performed_via_github_app"
+                    ]
+                return status, headers, partial
             return status, headers, body
 
         def read(call):
@@ -1724,14 +1735,16 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
             "pr_approval_publish": "APPROVE",
             "issue_comment": "detail",
         }[effect_kind]
-        if readback == "exact":
+        if readback in {"exact", "app_only"}:
             self.assertEqual(
                 (rc, out["status"], self.store.state), (0, "completed", "IDLE"), out
             )
             self.assertEqual(trace.count((effect, None)), 1, trace)
-            self.assertLess(
-                trace.index(("read", intent_cid)), trace.index((effect, None)), trace
-            )
+            before_effect = trace[: trace.index((effect, None))]
+            if readback == "exact":
+                self.assertIn(("read", intent_cid), before_effect)
+            else:
+                self.assertNotIn(("read", intent_cid), before_effect)
             self.assertEqual(
                 [r["state"] for r in self.pr.reviews], ["COMMENTED", "APPROVED"]
             )
@@ -1752,6 +1765,59 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
 
     def test_review_requires_authenticated_intent_before_publication(self):
         self._publish_with_incomplete_intent_response("pr_review_publish", "missing")
+
+    def _publish_with_bound_actor(self, effect_kind, readback, **binding):
+        run = V6PilotRunner.run
+
+        def with_actor(runner, config, **kwargs):
+            return run(runner, replace(config, **binding), **kwargs)
+
+        with patch.object(V6PilotRunner, "run", with_actor):
+            self._publish_with_incomplete_intent_response(
+                effect_kind, readback, retain_app=True
+            )
+
+    def test_configured_login_holds_review_when_app_intent_lacks_actor(self):
+        self._publish_with_bound_actor(
+            "pr_review_publish", "actor_absent", expected_bot_login=BOT_LOGIN
+        )
+
+    def test_app_only_response_can_confirm_review_intent_without_actor(self):
+        self._publish_with_incomplete_intent_response(
+            "pr_review_publish", "app_only", retain_app=True
+        )
+
+    def test_app_only_verdict_after_binding_a_native_review_actor(self):
+        write = self.pr.handle_app
+
+        def write_review(call):
+            result = write(call)
+            if (
+                call["method"] == "POST"
+                and call["path"].endswith("/reviews")
+                and call["body"].get("event") == "COMMENT"
+            ):
+                self.pr.reviews[-1].pop("performed_via_github_app")
+            return result
+
+        with patch.object(self.pr, "handle_app", side_effect=write_review):
+            self._publish_with_incomplete_intent_response(
+                "pr_approval_publish", "app_only", retain_app=True
+            )
+        self.assertNotIn("performed_via_github_app", self.pr.reviews[0])
+
+    def test_configured_numeric_actor_holds_verdict_when_app_intent_lacks_actor(self):
+        self._publish_with_bound_actor(
+            "pr_approval_publish", "actor_absent", expected_bot_user_id=BOT_USER_ID
+        )
+
+    def test_matching_actor_readback_confirms_app_intent_before_verdict(self):
+        self._publish_with_bound_actor(
+            "pr_approval_publish",
+            "exact",
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
 
     def test_detail_requires_authenticated_intent_before_publication(self):
         def review(prompt, **kwargs):

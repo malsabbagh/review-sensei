@@ -151,6 +151,53 @@ class ScriptedTransport:
 class RecoveryLedgerTests(unittest.TestCase):
     """Verify immutable ledger schemas, markers, App provenance, and reconciliation."""
 
+    def test_explicit_bot_identity_requires_its_fields_on_a_github_actor(self):
+        app = {"performed_via_github_app": {"id": APP_ID}}
+        actor = _app_meta()["user"]
+        self.assertTrue(verify_app_authored_record(app, expected_app_id=APP_ID))
+        for binding in (
+            {"expected_bot_login": BOT_LOGIN},
+            {"expected_bot_user_id": actor["id"]},
+            {"expected_bot_login": BOT_LOGIN, "expected_bot_user_id": actor["id"]},
+        ):
+            with self.subTest(binding=binding):
+                self.assertFalse(
+                    verify_app_authored_record(
+                        {**app, "user": None, "author": None},
+                        expected_app_id=APP_ID,
+                        **binding,
+                    )
+                )
+                for field in ("user", "author"):
+                    self.assertTrue(
+                        verify_app_authored_record(
+                            {**app, field: actor}, expected_app_id=APP_ID, **binding
+                        )
+                    )
+                self.assertFalse(
+                    verify_app_authored_record(
+                        {**app, "user": {}}, expected_app_id=APP_ID, **binding
+                    )
+                )
+
+    def test_inferred_native_bot_id_corroborates_a_present_actor(self):
+        meta = _app_meta()
+        binding = {
+            "expected_app_id": APP_ID,
+            "inferred_bot_user_id": meta["user"]["id"],
+        }
+        self.assertTrue(verify_app_authored_record(meta, **binding))
+        self.assertFalse(
+            verify_app_authored_record(
+                {**meta, "user": {**meta["user"], "id": 1}}, **binding
+            )
+        )
+        self.assertTrue(
+            verify_app_authored_record(
+                {"performed_via_github_app": {"id": APP_ID}}, **binding
+            )
+        )
+
     def test_writer_ownership_proof_strict_validation(self) -> None:
         proof = _make_proof()
         with self.assertRaises(FrozenInstanceError):

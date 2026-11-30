@@ -499,6 +499,70 @@ class V6PostDeliveryTests(unittest.TestCase):
         self.assertIsNone(out.check_run_id)
         self.assertIn("check_access_denied", out.diagnostics)
 
+    def test_approval_history_with_app_evidence_and_absent_actor(self) -> None:
+        gh = _FakeGitHub()
+        client, _, _ = gh.client()
+
+        def run(writer: V6ApprovalWriter, **identity: Any):
+            return run_v6_post_delivery(
+                approval_writer=writer,
+                dual_client=client,
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PUBLIC,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                capabilities=("review_publish", "check_publish"),
+                outcome_status="completed",
+                recovery_outcome=RecoveryCompleted(
+                    operation_id="op-approve",
+                    pr_head_sha=HEAD_A,
+                    receipt=_receipt("op-approve"),
+                    github_effect_id=7010,
+                    reconciled_from_existing_effect=False,
+                    used_pr_resident_result=False,
+                    published_payloads=(_review_envelope(),),
+                ),
+                configuration=_config_with_reviews("auto-approve"),
+                expected_app_id=APP_ID,
+                **identity,
+            )
+
+        def stop_before_approval(endpoint: str, path: str) -> None:
+            if endpoint == "pr_approval_publish":
+                raise RuntimeError("stopped before approval")
+
+        initial = run(V6ApprovalWriter(1, 1, stop_before_approval))
+        self.assertIn("approval_evaluation_unavailable", initial.diagnostics)
+        (prior_intent,) = gh.comments
+        for identity, actor, diagnostic in (
+            ({}, None, "approval_write_outcome_unverified"),
+            ({"expected_bot_login": BOT_LOGIN}, None, "approval_intent_scan_failed"),
+            (
+                {"expected_bot_user_id": BOT_USER_ID},
+                None,
+                "approval_intent_scan_failed",
+            ),
+            (
+                {"expected_bot_login": BOT_LOGIN},
+                {"type": "Bot", "id": BOT_USER_ID},
+                "approval_intent_scan_failed",
+            ),
+            ({"expected_bot_user_id": BOT_USER_ID}, {}, "approval_intent_scan_failed"),
+        ):
+            with self.subTest(identity=identity, actor=actor):
+                prior_intent.pop("user", None)
+                if actor is not None:
+                    prior_intent["user"] = actor
+                out = run(V6ApprovalWriter(2, 2, lambda *_: None), **identity)
+                self.assertIsNone(out.approval_review_id)
+                self.assertIn(diagnostic, out.diagnostics)
+                self.assertEqual(gh.comments, [prior_intent])
+                self.assertEqual(gh.reviews, [])
+
     def test_auto_approve_eligible_vs_withheld_and_idempotency(self) -> None:
         clean_completed = RecoveryCompleted(
             operation_id="op-approve",

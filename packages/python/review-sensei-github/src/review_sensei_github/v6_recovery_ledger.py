@@ -2693,8 +2693,9 @@ def verify_app_authored_record(
     expected_app_id: int | None = None,
     expected_bot_login: str | None = None,
     expected_bot_user_id: int | None = None,
+    inferred_bot_user_id: int | None = None,
 ) -> bool:
-    """Verify GitHub App / bot authorship provenance for a PR comment or review."""
+    """Require configured authorship evidence and compare an inferred ID on a present actor."""
 
     if not isinstance(record_metadata, Mapping):
         return False
@@ -2714,6 +2715,11 @@ def verify_app_authored_record(
     user_info = record_metadata.get("user")
     if user_info is None:
         user_info = record_metadata.get("author")
+    has_explicit_bot_identity = (
+        expected_bot_user_id is not None or expected_bot_login is not None
+    )
+    if user_info is None and has_explicit_bot_identity:
+        return False
     if user_info is not None and not isinstance(user_info, Mapping):
         return False
 
@@ -2721,18 +2727,20 @@ def verify_app_authored_record(
         user_type = user_info.get("type") or user_info.get("__typename")
         if user_type is not None and str(user_type).lower() != "bot":
             return False
-        if expected_bot_user_id is not None:
+        bot_id = (
+            expected_bot_user_id
+            if expected_bot_user_id is not None
+            else inferred_bot_user_id
+        )
+        if bot_id is not None:
             uid = user_info.get("id")
-            if type(uid) is not int or uid != expected_bot_user_id:
+            if type(uid) is not int or uid != bot_id:
                 return False
         if expected_bot_login is not None:
             login = user_info.get("login")
             if not isinstance(login, str) or login != expected_bot_login:
                 return False
         if not has_verified_app:
-            has_explicit_bot_identity = (
-                expected_bot_user_id is not None or expected_bot_login is not None
-            )
             has_verified_app = (
                 expected_app_id is None
                 and has_explicit_bot_identity

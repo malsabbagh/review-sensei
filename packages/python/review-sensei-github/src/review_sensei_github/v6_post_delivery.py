@@ -1341,6 +1341,8 @@ def _maybe_publish_approval(
         inventory_sha256=effective_inv_sha,
     )
 
+    # Native reviews can supply a bot ID even with App-only configuration.
+    configured_bot_user_id = expected_bot_user_id
     app_slug = expected_bot_login or _DEFAULT_APP_SLUG
     try:
         pr_resp = dual_client.execute(
@@ -1474,11 +1476,15 @@ def _maybe_publish_approval(
             text = comment.get("body")
             if not isinstance(text, str):
                 raise ReviewInputError("Unverified approval ledger comment")
+            has_actor = (
+                comment.get("user") is not None or comment.get("author") is not None
+            )
             verified = verify_app_authored_record(
                 comment,
                 expected_app_id=expected_app_id,
-                expected_bot_login=app_slug,
-                expected_bot_user_id=expected_bot_user_id,
+                expected_bot_login=app_slug if has_actor else expected_bot_login,
+                expected_bot_user_id=configured_bot_user_id,
+                inferred_bot_user_id=expected_bot_user_id,
             )
             for line in text.splitlines():
                 if not line.strip().startswith("<!-- reviewsensei:v6:record "):
@@ -1491,10 +1497,22 @@ def _maybe_publish_approval(
                     records.extend(
                         extract_v6_record_markers(line, strict=approval_record)
                     )
-                elif approval_record and _is_app_user(
-                    comment.get("user"),
-                    expected_bot_login=app_slug,
-                    expected_bot_user_id=expected_bot_user_id,
+                elif approval_record and (
+                    _is_app_user(
+                        comment.get("user"),
+                        expected_bot_login=app_slug,
+                        expected_bot_user_id=expected_bot_user_id,
+                    )
+                    or (
+                        (
+                            expected_bot_login is not None
+                            or configured_bot_user_id is not None
+                        )
+                        and expected_app_id is not None
+                        and verify_app_authored_record(
+                            comment, expected_app_id=expected_app_id
+                        )
+                    )
                 ):
                     raise ReviewInputError("Unverified approval ledger writer")
         return records
@@ -1600,7 +1618,8 @@ def _maybe_publish_approval(
         granted_scopes=granted_scopes,
         expected_app_id=expected_app_id,
         expected_bot_login=expected_bot_login,
-        expected_bot_user_id=expected_bot_user_id,
+        expected_bot_user_id=configured_bot_user_id,
+        native_bot_user_id=expected_bot_user_id,
         now_epoch=now_epoch,
         ledger=ledger,
         read_comments=read_comments,
@@ -1624,6 +1643,7 @@ def _publish_eligible_approval(
     expected_app_id: int | None,
     expected_bot_login: str | None,
     expected_bot_user_id: int | None,
+    native_bot_user_id: int | None,
     now_epoch: float | None,
     ledger: Callable[[], Sequence[V6LedgerRecord]],
     read_comments: Callable[[], Sequence[Mapping[str, Any]]],
@@ -1747,7 +1767,7 @@ def _publish_eligible_approval(
         target_location=review_path,
     )
 
-    bound_bot_id = expected_bot_user_id
+    bound_bot_id = native_bot_user_id
 
     def persist(
         endpoint: str,
@@ -1782,13 +1802,14 @@ def _publish_eligible_approval(
             expected_app_id=expected_app_id,
             expected_bot_login=expected_bot_login,
             expected_bot_user_id=expected_bot_user_id,
+            inferred_bot_user_id=native_bot_user_id,
         )
         if (
             isinstance(record, WriteIntentRecord)
             and expected_app_id is not None
             and confirmed.get("performed_via_github_app") is not None
             and _owned_native_review(
-                confirmed, expected_app_id, expected_bot_login, expected_bot_user_id
+                confirmed, expected_app_id, expected_bot_login, native_bot_user_id
             )
         ):
             bound_bot_id = confirmed["user"]["id"]
@@ -1855,10 +1876,7 @@ def _publish_eligible_approval(
         if (
             bound_bot_id is None
             or owned_reviews[candidate]["user"]["id"] != bound_bot_id
-            or (
-                expected_bot_user_id is not None
-                and expected_bot_user_id != bound_bot_id
-            )
+            or (native_bot_user_id is not None and native_bot_user_id != bound_bot_id)
         ):
             return None, ("approval_existing_writer_unverified",)
         if not confirm_native(candidate):

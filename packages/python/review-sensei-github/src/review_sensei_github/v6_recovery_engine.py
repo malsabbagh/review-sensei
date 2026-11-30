@@ -1067,6 +1067,7 @@ def _confirmed_immutable_comment(
     expected_app_id: int | None,
     expected_bot_login: str | None,
     expected_bot_user_id: int | None,
+    inferred_bot_user_id: int | None = None,
 ) -> Mapping[str, Any] | None:
     """Find the unique authenticated comment for the exact immutable record in a complete PR scan."""
     record_id = getattr(record, "record_id", None)
@@ -1081,6 +1082,7 @@ def _confirmed_immutable_comment(
             expected_app_id=expected_app_id,
             expected_bot_login=expected_bot_login,
             expected_bot_user_id=expected_bot_user_id,
+            inferred_bot_user_id=inferred_bot_user_id,
         ):
             continue
         try:
@@ -1136,6 +1138,7 @@ def confirm_publication_record(
     expected_app_id: int | None,
     expected_bot_login: str | None,
     expected_bot_user_id: int | None,
+    inferred_bot_user_id: int | None = None,
 ) -> Mapping[str, Any]:
     """Submit once and require the intended authenticated ledger record before proceeding."""
     try:
@@ -1146,6 +1149,7 @@ def confirm_publication_record(
             expected_app_id=expected_app_id,
             expected_bot_login=expected_bot_login,
             expected_bot_user_id=expected_bot_user_id,
+            inferred_bot_user_id=inferred_bot_user_id,
         )
         return response.body
     except (_AmbiguousWriteOutcomeError, GitHubHTTPTransientError, OSError):
@@ -1174,6 +1178,7 @@ def confirm_publication_record(
         expected_app_id=expected_app_id,
         expected_bot_login=expected_bot_login,
         expected_bot_user_id=expected_bot_user_id,
+        inferred_bot_user_id=inferred_bot_user_id,
     )
     if confirmed is None:
         raise _UnconfirmedLedgerRecord(
@@ -1194,6 +1199,7 @@ def verify_write_response_readback(
     expected_app_id: int | None = None,
     expected_bot_login: str | None = None,
     expected_bot_user_id: int | None = None,
+    inferred_bot_user_id: int | None = None,
     expected_operation_id: str | None = None,
     expected_payload_sha256: str | None = None,
 ) -> str | int:
@@ -1227,6 +1233,7 @@ def verify_write_response_readback(
             expected_app_id=expected_app_id,
             expected_bot_login=expected_bot_login,
             expected_bot_user_id=expected_bot_user_id,
+            inferred_bot_user_id=inferred_bot_user_id,
         ):
             raise _AmbiguousWriteOutcomeError(
                 "ledger write response has no authenticated comment ID"
