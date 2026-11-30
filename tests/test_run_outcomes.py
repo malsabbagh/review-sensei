@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from review_sensei_github import (
@@ -219,9 +220,180 @@ class RunOutcomeWiringTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
 
     def test_failed_provider_call_is_counted_for_format_errors(self):
         provider = FakeProvider("", error=ReviewFormatError("bad output"))
+        run = ReviewService(
+            provider,
+            budget=ResourceBudget.create(max_retry_attempts=0),
+        ).run(ReviewRequest(diff=DIFF))
+        self.assertEqual(run.outcome.status, "provider_failed")
+        self.assertEqual(run.outcome.diagnostic, "invalid_provider_output")
+        self.assertEqual(run.outcome.provider_calls, 1)
+        self.assertEqual(run.outcome.structural_retries, 0)
+
+    def test_provider_format_error_retries_structurally_then_succeeds(self):
+        provider = SequenceProvider(
+            [
+                ReviewFormatError("malformed json"),
+                '{"summary":"Recovered.","comments":[]}',
+            ]
+        )
+        run = ReviewService(provider).run(ReviewRequest(diff=DIFF))
+        self.assertEqual(run.outcome.status, "reviewed")
+        self.assertEqual(run.outcome.provider_calls, 2)
+        self.assertEqual(run.outcome.retry_attempts, 0)
+        self.assertEqual(run.outcome.structural_retries, 1)
+        self.assertEqual(len(provider.requests), 2)
+        self.assertIn("<review-output-correction>", provider.requests[1].prompt)
+        self.assertIsNotNone(run.result)
+        self.assertEqual(run.result.summary, "Recovered.")
+
+    def test_provider_format_error_exhausts_structural_retry(self):
+        provider = SequenceProvider(
+            [
+                ReviewFormatError("first bad output"),
+                ReviewFormatError("second bad output"),
+                '{"summary":"Too late.","comments":[]}',
+            ]
+        )
         run = ReviewService(provider).run(ReviewRequest(diff=DIFF))
         self.assertEqual(run.outcome.status, "provider_failed")
+        self.assertEqual(run.outcome.diagnostic, "invalid_provider_output")
+        self.assertEqual(run.outcome.stage_summary["Default Review Stage"], "failed")
+        self.assertEqual(run.outcome.provider_calls, 2)
+        self.assertEqual(run.outcome.retry_attempts, 0)
+        self.assertEqual(run.outcome.structural_retries, 1)
+        self.assertIsInstance(run.error, ReviewFormatError)
+        self.assertEqual(len(provider.responses), 1)
+
+    def test_malformed_provider_output_input_errors_retry_then_succeed_or_exhaust(self):
+        for first_failure in (
+            ReviewInputError("provider response must be non-empty"),
+            ReviewInputError("provider response must be valid UTF-8"),
+        ):
+            with self.subTest(message=str(first_failure)):
+                provider = SequenceProvider(
+                    [
+                        first_failure,
+                        '{"summary":"Recovered.","comments":[]}',
+                    ]
+                )
+                run = ReviewService(provider).run(ReviewRequest(diff=DIFF))
+                self.assertEqual(run.outcome.status, "reviewed")
+                self.assertEqual(run.outcome.provider_calls, 2)
+                self.assertEqual(run.outcome.structural_retries, 1)
+
+        exhausted = SequenceProvider(
+            [
+                ReviewInputError("provider response must be non-empty"),
+                ReviewInputError("provider response must be non-empty"),
+            ]
+        )
+        run = ReviewService(exhausted).run(ReviewRequest(diff=DIFF))
+        self.assertEqual(run.outcome.status, "provider_failed")
+        self.assertEqual(run.outcome.diagnostic, "invalid_provider_output")
+        self.assertEqual(run.outcome.stage_summary["Default Review Stage"], "failed")
+        self.assertEqual(run.outcome.provider_calls, 2)
+        self.assertEqual(run.outcome.structural_retries, 1)
+        self.assertIsInstance(run.error, ReviewFormatError)
+
+    def test_empty_or_missing_response_text_retries_structurally(self):
+        class DuckResponseProvider:
+            name = "duck"
+            model = "duck-model"
+
+            def __init__(self, responses):
+                self.responses = list(responses)
+                self.requests = []
+
+            def complete(self, request):
+                self.requests.append(request)
+                return self.responses.pop(0)
+
+        for bad_response in (
+            SimpleNamespace(text="", provider="duck", model="duck-model"),
+            SimpleNamespace(text="\ud800", provider="duck", model="duck-model"),
+            SimpleNamespace(text=None, provider="duck", model="duck-model"),
+        ):
+            with self.subTest(bad_response=bad_response):
+                provider = DuckResponseProvider(
+                    [
+                        bad_response,
+                        ProviderResponse(
+                            text='{"summary":"Recovered.","comments":[]}',
+                            provider="duck",
+                            model="duck-model",
+                        ),
+                    ]
+                )
+                run = ReviewService(provider).run(ReviewRequest(diff=DIFF))
+                self.assertEqual(run.outcome.status, "reviewed")
+                self.assertEqual(run.outcome.provider_calls, 2)
+                self.assertEqual(run.outcome.structural_retries, 1)
+
+        exhausted = DuckResponseProvider(
+            [
+                SimpleNamespace(text="", provider="duck", model="duck-model"),
+                SimpleNamespace(text="", provider="duck", model="duck-model"),
+            ]
+        )
+        run = ReviewService(exhausted).run(ReviewRequest(diff=DIFF))
+        self.assertEqual(run.outcome.status, "provider_failed")
+        self.assertEqual(run.outcome.diagnostic, "invalid_provider_output")
+        self.assertEqual(run.outcome.provider_calls, 2)
+        self.assertEqual(run.outcome.structural_retries, 1)
+
+    def test_non_output_provider_input_error_does_not_retry(self):
+        provider = SequenceProvider(
+            [
+                ReviewInputError("unsupported provider request"),
+                '{"summary":"Should not be called.","comments":[]}',
+            ]
+        )
+        run = ReviewService(provider).run(ReviewRequest(diff=DIFF))
+        self.assertEqual(run.outcome.status, "provider_failed")
+        self.assertEqual(run.outcome.diagnostic, "invalid_provider_output")
         self.assertEqual(run.outcome.provider_calls, 1)
+        self.assertEqual(run.outcome.structural_retries, 0)
+
+    def test_transport_retry_plus_provider_format_error_share_budget(self):
+        clock = Clock()
+        provider = SequenceProvider(
+            [
+                ProviderError("rate limited", transient=True, retry_after_seconds=0.25),
+                ReviewFormatError("malformed json"),
+                '{"summary":"Recovered.","comments":[]}',
+            ]
+        )
+        run = ReviewService(provider).run(
+            ReviewRequest(diff=DIFF),
+            monotonic=clock,
+            sleeper=clock.sleep,
+        )
+        self.assertEqual(run.outcome.status, "reviewed")
+        self.assertEqual(run.outcome.provider_calls, 3)
+        self.assertEqual(run.outcome.retry_attempts, 1)
+        self.assertEqual(run.outcome.structural_retries, 1)
+        self.assertEqual(clock.sleeps, [0.25])
+
+    def test_provider_format_error_after_deadline_reports_deadline_exceeded(self):
+        clock = Clock()
+
+        class SlowFormatErrorProvider(FakeProvider):
+            def complete(self, request):
+                self.requests.append(request)
+                clock.value += 1.0
+                raise ReviewFormatError("late malformed output")
+
+        provider = SlowFormatErrorProvider("")
+        run = ReviewService(provider).run(
+            ReviewRequest(diff=DIFF),
+            budget=ResourceBudget.create(timeout_ms=500),
+            monotonic=clock,
+            sleeper=clock.sleep,
+        )
+        self.assertEqual(run.outcome.status, "budget_exhausted")
+        self.assertEqual(run.outcome.diagnostic, "deadline_exceeded")
+        self.assertEqual(run.outcome.provider_calls, 1)
+        self.assertEqual(run.outcome.structural_retries, 0)
 
     def test_structural_retries_respect_budget_retry_ceiling(self):
         provider = SequenceProvider(["not-json", "still-not-json"])
