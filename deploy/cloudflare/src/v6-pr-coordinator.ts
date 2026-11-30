@@ -147,6 +147,8 @@ export interface SlotRecord {
 export interface V6CoordinatorStore {
   getSlot(slotKey: string): Promise<SlotRecord | null>;
   putSlot(record: SlotRecord): Promise<void>;
+  analysisRun(slotKey: string, headSha: string): Promise<string | null>;
+  claimAnalysis(slotKey: string, headSha: string, runId: string): Promise<boolean>;
 }
 
 export interface V6Clock {
@@ -993,6 +995,18 @@ function isValidReconcileScanCursor(
  */
 export class InMemoryV6CoordinatorStore implements V6CoordinatorStore {
   private readonly slots = new Map<string, SlotRecord>();
+  private readonly analysisRuns = new Map<string, string>();
+
+  async analysisRun(slotKey: string, headSha: string): Promise<string | null> {
+    return this.analysisRuns.get(`${slotKey}:${headSha}`) ?? null;
+  }
+
+  async claimAnalysis(slotKey: string, headSha: string, runId: string): Promise<boolean> {
+    const key = `${slotKey}:${headSha}`;
+    if (this.analysisRuns.has(key)) return false;
+    this.analysisRuns.set(key, runId);
+    return true;
+  }
 
   async getSlot(slotKey: string): Promise<SlotRecord | null> {
     const found = this.slots.get(slotKey);
@@ -1097,7 +1111,29 @@ export class DurableObjectSqlV6CoordinatorStore implements V6CoordinatorStore {
         updated_at_ms INTEGER NOT NULL
       )
     `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS v6_pr_read_only_analysis (
+        slot_key TEXT NOT NULL, head_sha TEXT NOT NULL, run_id TEXT NOT NULL,
+        PRIMARY KEY (slot_key, head_sha)
+      )
+    `);
     this.initialized = true;
+  }
+
+  async analysisRun(slotKey: string, headSha: string): Promise<string | null> {
+    this.ensureSchema();
+    const rows = this.sql.exec(
+      "SELECT run_id FROM v6_pr_read_only_analysis WHERE slot_key = ? AND head_sha = ?", slotKey, headSha,
+    ).toArray();
+    return rows.length === 1 ? String(rows[0].run_id) : null;
+  }
+
+  async claimAnalysis(slotKey: string, headSha: string, runId: string): Promise<boolean> {
+    this.ensureSchema();
+    return this.sql.exec(
+      "INSERT INTO v6_pr_read_only_analysis (slot_key, head_sha, run_id) VALUES (?, ?, ?) ON CONFLICT DO NOTHING RETURNING run_id",
+      slotKey, headSha, runId,
+    ).toArray().length === 1;
   }
 
   async getSlot(slotKey: string): Promise<SlotRecord | null> {
@@ -2171,6 +2207,11 @@ export class V6PrCoordinatorEngine {
     try {
       reservationOutcome = await this.withSlotLock(slotKey, async () => {
         const existing = await this.readSlot(slotKey);
+        if (edge.claims.event_name === "pull_request" &&
+            body.operation_id === `v6:${edge.baseRepoId}:${pullRequest}:${headSha.slice(0, 12)}:pr_review_publish` &&
+            await this.store.analysisRun(slotKey, headSha) !== null) {
+          return { kind: "error", result: diagnosticResponse(409, "v6_head_analysis_already_started", { rayId }) };
+        }
         if (existing === null || existing.state === "IDLE") {
           // Guard against coordinator state loss if PR already holds a prior owner anchor.
           if (existing === null && predecessorAnchorId !== undefined) {
@@ -4747,6 +4788,53 @@ export class V6PrCoordinatorEngine {
     }
   }
 
+  /** Reserve one read-only analysis for a new head while a prior publication is fenced. */
+  async handleClaimAnalysis(env: WorkerEnv, body: unknown, rayId?: string): Promise<V6RouteResult> {
+    if (!isObject(body) || Object.keys(body).some(key => ![
+      "oidc_token", "slot_key", "generation", "lease_epoch", "head_sha", "control_budget",
+    ].includes(key)) || typeof body.slot_key !== "string" || !isPositiveSafeInt(body.generation) ||
+        !isPositiveSafeInt(body.lease_epoch) || typeof body.head_sha !== "string" ||
+        !SHA1_HEX40_PATTERN.test(body.head_sha)) {
+      return diagnosticResponse(400, "broker_invalid_request", { rayId });
+    }
+    const headSha = body.head_sha;
+    try {
+      const edge = await this.verifyTupleAndEdge(env, body);
+      const { slotKey, pullRequest } = this.validateSlotKeyForEdge(body.slot_key, edge);
+      const { repository, event_name, ref, run_id, run_attempt } = edge.claims;
+      if (edge.rollbackRepos.has(repository.toLowerCase())) {
+        return diagnosticResponse(403, "v6_lease_rollback_blocked", { rayId });
+      }
+      if (!this.clock.isTrusted() || event_name !== "pull_request" || ref !== `refs/pull/${pullRequest}/merge`) {
+        return diagnosticResponse(403, "v6_lease_unauthorized_tuple", { rayId });
+      }
+      const pr = await this.provider.pullRequestBinding(repository, pullRequest, edge.readToken);
+      if (pr === null || pr.state !== "open" || pr.is_fork_pr || pr.head_repo_id !== edge.baseRepoId ||
+          pr.base_repo_id !== edge.baseRepoId || pr.head_sha !== headSha ||
+          (edge.firstPrAfter !== undefined && !(Date.parse(pr.created_at ?? "") > edge.firstPrAfter))) {
+        return diagnosticResponse(403, "v6_lease_unauthorized_tuple", { rayId });
+      }
+      const run = await this.provider.workflowRunAttempt(repository, run_id, run_attempt, edge.readToken, "current");
+      if (run === null || run.run_id !== run_id || run.run_attempt !== Number(run_attempt) ||
+          run.head_sha !== headSha || run.status !== "in_progress" || run.conclusion !== null) {
+        return diagnosticResponse(403, "v6_lease_unauthorized_tuple", { rayId });
+      }
+      return await this.withSlotLock(slotKey, async () => {
+        const slot = await this.readSlot(slotKey);
+        if (slot === null || !["HOLD", "RECONCILING"].includes(slot.state) ||
+            slot.generation !== body.generation || slot.lease_epoch !== body.lease_epoch ||
+            slot.owner_head_sha === null || slot.owner_head_sha === headSha) {
+          return diagnosticResponse(409, "v6_lease_slot_continuity_unproved", { rayId });
+        }
+        const claimed = await this.store.claimAnalysis(slotKey, headSha, run_id);
+        const analysisRun = claimed ? run_id : await this.store.analysisRun(slotKey, headSha);
+        return { status: 200, body: {slot_key: slotKey, head_sha: headSha, claimed, analysis_run_id: analysisRun} };
+      });
+    } catch (error) {
+      return this.mapEdgeError("/github/v6/analysis/claim", error, rayId);
+    }
+  }
+
   async handleResolveHold(
     env: WorkerEnv,
     body: unknown,
@@ -5140,6 +5228,8 @@ export class V6PrCoordinator extends DurableObject<WorkerEnv> {
             return await engine.handleRelease(this.env, body, undefined, rayId);
           case "/github/v6/lease/status":
             return await engine.handleStatus(this.env, body, undefined, rayId);
+          case "/github/v6/analysis/claim":
+            return await engine.handleClaimAnalysis(this.env, body, rayId);
           case "/github/v6/lease/resolve-hold":
             return await engine.handleResolveHold(this.env, body, undefined, rayId);
           default:

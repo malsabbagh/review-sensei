@@ -613,6 +613,42 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     expect(await store.getSlot(slotKey42)).toEqual(slot);
   });
 
+  it("reserves one read-only analysis for the active run on a different live head without granting a writer", async () => {
+    const { env, engine, provider, store, slotKey42 } = createHarness();
+    await engine.handleAcquire(env, {
+      oidc_token: "oidc-run-1", pull_request: 42, head_sha: HEAD_SHA_1, capabilities: ["review_publish"],
+    });
+    const active = (await store.getSlot(slotKey42))!;
+    const claim = { oidc_token: "oidc-run-2", slot_key: slotKey42, generation: active.generation,
+      lease_epoch: active.lease_epoch, head_sha: HEAD_SHA_2 };
+    const binding = provider.prBindings.get(42)!;
+    provider.prBindings.set(42, { ...binding, head_sha: HEAD_SHA_2 });
+    const run = { run_id: "20002", run_attempt: 1, status: "in_progress", conclusion: null, head_sha: HEAD_SHA_2 };
+    provider.runAttempts.set("20002:1", run);
+    expect((await engine.handleClaimAnalysis(env, claim)).status).toBe(409);
+    const held = { ...active, state: "HOLD" as const, token_cleared: true, encrypted_escrow: null, token_expires_at_ms: null };
+    await store.putSlot(held);
+    expect((await engine.handleClaimAnalysis(env, { ...claim, generation: active.generation + 1 })).status).toBe(409);
+    for (const invalid of [{ ...run, head_sha: HEAD_SHA_1 }, { ...run, status: "completed", conclusion: "success" }]) {
+      provider.runAttempts.set("20002:1", invalid);
+      expect((await engine.handleClaimAnalysis(env, claim)).status).toBe(403);
+    }
+    expect(await store.analysisRun(slotKey42, HEAD_SHA_2)).toBeNull();
+    provider.runAttempts.set("20002:1", run);
+    const replies = await Promise.all([engine.handleClaimAnalysis(env, claim), engine.handleClaimAnalysis(env, claim)]);
+    expect(replies.map(r => r.body.claimed).sort()).toEqual([false, true]);
+    expect(replies.every(r => r.status === 200 && r.body.analysis_run_id === run.run_id && !("token" in r.body))).toBe(true);
+    expect(await store.getSlot(slotKey42)).toEqual(held);
+    await store.putSlot({ ...held, state: "IDLE" });
+    const replay = await engine.handleAcquire(env, {
+      oidc_token: "oidc-run-2", pull_request: 42, head_sha: HEAD_SHA_2, capabilities: ["review_publish"],
+      operation_id: `v6:987654321:42:${HEAD_SHA_2.slice(0, 12)}:pr_review_publish`,
+    });
+    expect(replay.body.error).toBe("v6_head_analysis_already_started");
+    expect(provider.calls.mints).toBe(1);
+    expect(provider.calls.writes).toBe(0);
+  });
+
   it("reuses active escrowed token for same owner (1 mint) and blocks contenders + separates PRs", async () => {
     const { env, engine, provider, store, auditEvents, slotKey42 } = createHarness();
 
@@ -5771,10 +5807,12 @@ describe("v6 resumable Gate 2 reconciliation", () => {
     };
 
     // 1. pull_request_review states: APPROVED and COMMENTED succeed -> IDLE; PENDING fails closed -> HOLD.
-    for (const [state, expectedStatus, expectedSlotState] of [
-      ["APPROVED", 200, "IDLE"],
-      ["COMMENTED", 200, "IDLE"],
-      ["PENDING", 409, "HOLD"],
+    for (const [reviewId, state, performedViaAppId, expectedStatus, expectedSlotState] of [
+      [6101, "APPROVED", 12345, 200, "IDLE"],
+      [6102, "COMMENTED", 12345, 200, "IDLE"],
+      [6103, "COMMENTED", null, 200, "IDLE"],
+      [6104, "COMMENTED", 54321, 409, "HOLD"],
+      [6105, "PENDING", null, 409, "HOLD"],
     ] as const) {
       const { env, engine, provider, store, slotKey42, payloadSha } =
         await setupReconcilingWithIntent(
@@ -5783,15 +5821,16 @@ describe("v6 resumable Gate 2 reconciliation", () => {
           "pull_request_review",
           `/repos/${PILOT_REPO}/pulls/42/reviews`,
         );
-      provider.reviews.set(6101, {
-        id: 6101,
+      provider.reviews.set(reviewId, {
+        id: reviewId,
         login: "reviewsensei[bot]",
         userType: "Bot",
         commit_id: HEAD_SHA_1,
         body: `Summary\n<!-- reviewsensei:v6:effect op=op-review-${state.toLowerCase()} sha256=${payloadSha} -->`,
         state,
-        performedViaAppId: 12345,
+        performedViaAppId,
       });
+      const reviewRead = vi.spyOn(provider, "pullRequestReview");
       const rec = await engine.handleCompleteReconcile(env, {
         oidc_token: "oidc-run-1",
         slot_key: slotKey42,
@@ -5805,13 +5844,21 @@ describe("v6 resumable Gate 2 reconciliation", () => {
               intent_comment_id: 5101,
               resolution: "adopted_effect",
               native_effect_kind: "pull_request_review",
-              native_effect_id: 6101,
+              native_effect_id: reviewId,
             },
           ],
         },
       });
       expect(rec.status).toBe(expectedStatus);
       expect((await store.getSlot(slotKey42))?.state).toBe(expectedSlotState);
+      expect(reviewRead.mock.calls.map(([repo, pr, id]) => [repo, pr, id])).toEqual([
+        [PILOT_REPO, 42, reviewId],
+      ]);
+      expect(await reviewRead.mock.results[0].value).toMatchObject({
+        id: reviewId, state, performedViaAppId,
+      });
+      expect([...provider.comments.keys()]).toEqual([5101]);
+      expect(provider.calls.writes).toBe(0);
       if (expectedStatus === 409) {
         expect(rec.body.diagnostic).toMatchObject({
           code: "v6_lease_reconciliation_evidence_invalid",

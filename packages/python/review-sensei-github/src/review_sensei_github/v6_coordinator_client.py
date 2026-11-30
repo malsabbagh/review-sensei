@@ -1045,6 +1045,35 @@ class V6CoordinatorClient:
             ),
         )
 
+    def claim_read_only_analysis(
+        self,
+        *,
+        slot_key: str,
+        generation: int,
+        lease_epoch: int,
+        head_sha: str,
+        run_id: int,
+    ) -> tuple[bool, str]:
+        """Reserve this head's automatic budget while its predecessor cannot publish."""
+        payload = {
+            "slot_key": validate_v6_slot_key(slot_key),
+            "generation": _require_int(generation, name="generation", minimum=1),
+            "lease_epoch": _require_int(lease_epoch, name="lease_epoch", minimum=1),
+            "head_sha": head_sha,
+        }
+        data = self._post("/github/v6/analysis/claim", payload)
+        claimed = _require_bool(data.get("claimed"), name="claimed")
+        previous_run = data.get("analysis_run_id")
+        if (
+            data.get("slot_key") != slot_key
+            or data.get("head_sha") != head_sha
+            or not isinstance(previous_run, str)
+            or not re.fullmatch(r"[1-9][0-9]*", previous_run)
+            or (claimed and previous_run != str(run_id))
+        ):
+            raise V6CoordinatorError("Missing exact-head analysis reservation")
+        return claimed, previous_run
+
     def resolve_hold(
         self,
         *,

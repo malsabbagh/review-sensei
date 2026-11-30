@@ -499,6 +499,11 @@
     "action": "reconcile_slot",
     "hint": "The PR coordinator slot requires bounded reconciliation before a new lease can be granted. Complete reconciliation first."
   },
+  "v6_head_analysis_already_started": {
+    "stage": "v6_analysis",
+    "action": "inspect_prior_run",
+    "hint": "Read the earlier Actions review for this commit. A new commit opens a fresh automatic review."
+  },
   "v6_lease_hold": {
     "stage": "v6_hold",
     "action": "resolve_hold",

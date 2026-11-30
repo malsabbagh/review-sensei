@@ -20,11 +20,13 @@ import shutil
 import tempfile
 import unittest
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from review_sensei_github.errors import GitHubHTTPPermissionError
+from review_sensei_github.v6_coordinator_client import build_v6_slot_key
 from review_sensei_github.v6_credential_matrix import (
     WORKFLOW_READ_ONLY_SCOPES,
     CredentialKind,
@@ -446,13 +448,22 @@ class SimulatedGitHubPR:
             method == "POST"
             and parsed.path == f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews"
         ):
+            states = {
+                "COMMENT": "COMMENTED",
+                "APPROVE": "APPROVED",
+                "REQUEST_CHANGES": "CHANGES_REQUESTED",
+            }
+            event = body.get("event")
+            if "event" in body and event not in states:
+                return 422, self._app_headers(), {"message": "Invalid review event"}
             review_id = self._next_review_id
             self._next_review_id += 1
             review: dict[str, Any] = {
                 "id": review_id,
                 "body": str(body["body"]),
                 "commit_id": body.get("commit_id"),
-                "event": body.get("event"),
+                "event": event,
+                "state": states[event] if "event" in body else "PENDING",
                 **_app_meta(),
             }
             self.reviews.append(review)
@@ -1084,6 +1095,452 @@ class V6ReleaseGateTests(unittest.TestCase):
         self.assertEqual(summary.completed_operations, ("op-active",))
         self.assertEqual(summary.unreconciled_intents, (pending_intent,))
         self.assertEqual(summary.conflicting_records, ())
+
+    def test_lost_native_review_with_app_attributed_intent(self) -> None:
+        # GitHub accepted one attributed COMMENT; vary only the API surfaces used
+        # to reconcile its lost response. The intent is a separate issue comment.
+        unresolved = _make_unresolved_record()
+        operation = unresolved.operation_id
+        digest = unresolved.payload_sha256
+        marker = f"<!-- reviewsensei:v6:effect op={operation} sha256={digest} -->"
+        different_digest = canonical_sha256({"fixture": "different review payload"})
+        self.assertNotEqual(digest, different_digest)
+        other_digest_marker = marker.replace(digest, different_digest)
+        other_operation_marker = marker.replace(f"op={operation} ", f"op={operation}0 ")
+        draft_bodies = {
+            "other operation alongside submitted review": f"Separate draft\n{other_operation_marker}",
+            "unmarked draft alongside submitted review": "Separate draft",
+        }
+        # Scenario, expected outcome, intent App, listed App, targeted App.
+        cases = [
+            ("attributed list and readback", "receipt", APP_ID, APP_ID, APP_ID),
+            ("unattributed list and readback", "receipt", APP_ID, None, None),
+            (
+                "attributed list and unattributed readback",
+                "receipt",
+                APP_ID,
+                APP_ID,
+                None,
+            ),
+            (
+                "unattributed list and attributed readback",
+                "receipt",
+                APP_ID,
+                None,
+                APP_ID,
+            ),
+            (
+                "unrelated review alongside submitted review",
+                "receipt",
+                APP_ID,
+                None,
+                None,
+            ),
+            (
+                "other operation alongside submitted review",
+                "receipt",
+                APP_ID,
+                APP_ID,
+                APP_ID,
+            ),
+            ("missing intent attribution", "list hold", None, None, None),
+            (
+                "unmarked draft alongside submitted review",
+                "receipt",
+                APP_ID,
+                APP_ID,
+                APP_ID,
+            ),
+            ("different App", "list hold", APP_ID, APP_ID + 1, None),
+        ]
+        for scenario in (
+            "different bot",
+            "missing native author",
+            "pending review",
+            "changes requested on comment intent",
+            "dismissed review",
+            "wrong commit",
+            "duplicate review",
+            "duplicate with App attribution",
+            "conflicting attributed bot alongside submitted review",
+            "conflicting App alongside submitted review",
+            "different marker",
+            "incomplete marker",
+            "missing commit",
+        ):
+            for listed_app in (APP_ID, None):
+                cases.append((scenario, "list hold", APP_ID, listed_app, None))
+        for scenario in (
+            "different readback id",
+            "different readback author",
+            "missing native author on readback",
+            "pending readback",
+            "incomplete readback",
+            "approved readback on comment intent",
+            "wrong head on readback",
+            "second marker on readback",
+        ):
+            for targeted_app in (APP_ID, None):
+                cases.append((scenario, "readback hold", APP_ID, APP_ID, targeted_app))
+
+        for case, expected, intent_app, listed_app, targeted_app in cases:
+            with self.subTest(
+                case=case, intent=intent_app, listed=listed_app, targeted=targeted_app
+            ):
+                pr = SimulatedGitHubPR()
+                pr.add_comment(format_v6_record_marker(unresolved), is_app=True)
+                path = f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews"
+                listed_pages = []
+                readbacks = []
+
+                def list_reviews(call, default):
+                    status, headers, rows = default()
+                    if urlsplit(call["path"]).path != path or not rows:
+                        return status, headers, rows
+                    review = rows[0]
+                    if listed_app is None:
+                        review.pop("performed_via_github_app")
+                    elif listed_app != APP_ID:
+                        review["performed_via_github_app"] = {"id": listed_app}
+                    if case == "different bot":
+                        review["user"] = {**review["user"], "id": BOT_USER_ID + 1}
+                    elif case == "missing native author":
+                        del review["user"]
+                    elif case in (
+                        "pending review",
+                        "changes requested on comment intent",
+                        "dismissed review",
+                    ):
+                        review["state"] = {
+                            "pending review": "PENDING",
+                            "changes requested on comment intent": "CHANGES_REQUESTED",
+                            "dismissed review": "DISMISSED",
+                        }[case]
+                    elif case == "different marker":
+                        self.assertTrue(review["body"].endswith(marker))
+                        review["body"] = (
+                            review["body"].removesuffix(marker) + other_digest_marker
+                        )
+                    elif case == "incomplete marker":
+                        self.assertTrue(review["body"].endswith(marker))
+                        review["body"] = review["body"].replace(
+                            marker, marker.replace(digest, digest[:-1])
+                        )
+                    elif case == "missing commit":
+                        del review["commit_id"]
+                    elif case == "wrong commit":
+                        review["commit_id"] = "b" * 40
+                    elif case.startswith("duplicate"):
+                        duplicate = {**review, "id": review["id"] + 1}
+                        if case == "duplicate with App attribution":
+                            duplicate["performed_via_github_app"] = {"id": APP_ID}
+                        rows.append(duplicate)
+                    elif case.endswith("alongside submitted review"):
+                        other = {
+                            **review,
+                            "id": review["id"] + 1,
+                            "performed_via_github_app": {"id": APP_ID},
+                        }
+                        if case == "conflicting App alongside submitted review":
+                            other["performed_via_github_app"] = {"id": APP_ID + 1}
+                        elif case in draft_bodies:
+                            other["body"] = draft_bodies[case]
+                            other["state"] = "PENDING"
+                            del other["commit_id"]
+                        else:
+                            other["user"] = {**review["user"], "id": BOT_USER_ID + 1}
+                        if case == "unrelated review alongside submitted review":
+                            other["body"] = "A separate review on this pull request."
+                        rows.append(other)
+                    listed_pages.append(rows)
+                    return status, headers, rows
+
+                def publish(call, default):
+                    status, headers, response = default()
+                    if call["method"] == "POST" and call["path"] == path:
+                        # The runner receives no POST response. Listing and
+                        # targeted readback are its only evidence of the effect.
+                        raise TimeoutError("response unavailable after submission")
+                    if (
+                        call["method"] == "POST"
+                        and "issues/" in call["path"]
+                        and intent_app is None
+                    ):
+                        self.assertIsInstance(response["body"], str)
+                        if any(
+                            isinstance(r, WriteIntentRecord)
+                            for r in extract_v6_record_markers(response["body"])
+                        ):
+                            self.assertEqual(
+                                response.pop("performed_via_github_app"),
+                                _app_meta()["performed_via_github_app"],
+                            )
+                            pr.comments[-1].pop("performed_via_github_app")
+                    if call["method"] == "GET" and call["path"].startswith(path + "/"):
+                        if targeted_app is None:
+                            response.pop("performed_via_github_app")
+                        if case == "different readback id":
+                            response["id"] += 1
+                        elif case == "different readback author":
+                            response["user"] = {
+                                **response["user"],
+                                "id": BOT_USER_ID + 1,
+                            }
+                        elif case == "missing native author on readback":
+                            del response["user"]
+                        elif case == "incomplete readback":
+                            del response["commit_id"]
+                        elif case == "pending readback":
+                            response["state"] = "PENDING"
+                        elif case == "approved readback on comment intent":
+                            response["state"] = "APPROVED"
+                        elif case == "wrong head on readback":
+                            response["commit_id"] = "b" * 40
+                        elif case == "second marker on readback":
+                            response["body"] += "\n" + other_digest_marker
+                        readbacks.append(response)
+                    return status, headers, response
+
+                client, _, app = _build_client(
+                    pr, workflow_interceptor=list_reviews, broker_interceptor=publish
+                )
+                req = replace(
+                    _make_request(), expected_bot_login=None, expected_bot_user_id=None
+                )
+                outcome = V6RecoveryEngine(client).recover_and_publish(req)
+                review_posts = [
+                    c for c in app.calls if c["path"] == path and c["method"] == "POST"
+                ]
+                self.assertEqual(len(review_posts), 1)
+                self.assertEqual(review_posts[0]["body"]["event"], "COMMENT")
+                intent_comments = [
+                    comment
+                    for comment in pr.comments
+                    if any(
+                        isinstance(r, WriteIntentRecord)
+                        for r in extract_v6_record_markers(comment["body"])
+                    )
+                ]
+                self.assertEqual(len(intent_comments), 1)
+                if intent_app is None:
+                    self.assertNotIn("performed_via_github_app", intent_comments[0])
+                else:
+                    self.assertEqual(
+                        intent_comments[0]["performed_via_github_app"],
+                        _app_meta()["performed_via_github_app"],
+                    )
+                    self.assertEqual(intent_comments[0]["user"], _app_meta()["user"])
+                self.assertEqual(len(pr.reviews), 1)
+                self.assertEqual(
+                    pr.reviews[0]["performed_via_github_app"],
+                    _app_meta()["performed_via_github_app"],
+                )
+                self.assertEqual(pr.reviews[0]["user"], _app_meta()["user"])
+                self.assertEqual(pr.reviews[0]["state"], "COMMENTED")
+                self.assertEqual(pr.reviews[0]["commit_id"], HEAD_SHA)
+                self.assertTrue(listed_pages)
+                for listed in listed_pages:
+                    first = listed[0]
+                    self.assertEqual(
+                        (first.get("performed_via_github_app") or {}).get("id"),
+                        listed_app,
+                    )
+                    if case == "different bot":
+                        self.assertEqual(first["user"]["id"], BOT_USER_ID + 1)
+                    elif case == "missing native author":
+                        self.assertNotIn("user", first)
+                    elif case == "missing commit":
+                        self.assertNotIn("commit_id", first)
+                    elif case in (
+                        "conflicting App alongside submitted review",
+                        "conflicting attributed bot alongside submitted review",
+                    ):
+                        original, conflicting = listed
+                        self.assertEqual(original["user"]["id"], BOT_USER_ID)
+                        expected_identity = (
+                            (APP_ID + 1, BOT_USER_ID)
+                            if case == "conflicting App alongside submitted review"
+                            else (APP_ID, BOT_USER_ID + 1)
+                        )
+                        self.assertEqual(
+                            (
+                                conflicting["performed_via_github_app"]["id"],
+                                conflicting["user"]["id"],
+                            ),
+                            expected_identity,
+                        )
+                    elif case == "dismissed review":
+                        self.assertEqual(first["state"], "DISMISSED")
+                    elif case == "different marker":
+                        self.assertTrue(first["body"].endswith(other_digest_marker))
+                        self.assertNotIn(marker, first["body"])
+                    elif case in draft_bodies:
+                        submitted, draft = listed
+                        self.assertTrue(submitted["body"].endswith(marker))
+                        self.assertEqual(draft["body"], draft_bodies[case])
+                        self.assertNotIn(marker, draft["body"])
+                        self.assertNotEqual(submitted["id"], draft["id"])
+                        self.assertEqual(draft["state"], "PENDING")
+                        self.assertNotIn("commit_id", draft)
+                direct_paths = [
+                    c["path"]
+                    for c in app.calls
+                    if c["method"] == "GET" and c["path"].startswith(path + "/")
+                ]
+                self.assertEqual(
+                    direct_paths,
+                    []
+                    if expected == "list hold"
+                    else [f"{path}/{pr.reviews[0]['id']}"],
+                )
+                self.assertEqual(
+                    [
+                        (row.get("performed_via_github_app") or {}).get("id")
+                        for row in readbacks
+                    ],
+                    [] if expected == "list hold" else [targeted_app],
+                )
+                if case == "wrong head on readback":
+                    self.assertEqual(readbacks[0]["commit_id"], "b" * 40)
+                    self.assertEqual(listed_pages[-1][0]["commit_id"], HEAD_SHA)
+                elif case == "incomplete readback":
+                    self.assertEqual(listed_pages[-1][0]["commit_id"], HEAD_SHA)
+                    self.assertNotIn("commit_id", readbacks[0])
+                elif case == "missing native author on readback":
+                    self.assertEqual(listed_pages[-1][0]["user"]["id"], BOT_USER_ID)
+                    self.assertNotIn("user", readbacks[0])
+                elif case == "second marker on readback":
+                    self.assertTrue(
+                        readbacks[0]["body"].endswith(
+                            marker + "\n" + other_digest_marker
+                        )
+                    )
+                    self.assertTrue(listed_pages[-1][0]["body"].endswith(marker))
+                receipts = [
+                    r
+                    for r in pr.collect_ledger_records()
+                    if isinstance(r, CompletionReceiptRecord)
+                ]
+                if expected == "receipt":
+                    self.assertIsInstance(outcome, RecoveryCompleted)
+                    self.assertEqual(outcome.model_calls_started, 0)
+                    self.assertEqual(
+                        [r.github_effect_id for r in receipts], [pr.reviews[0]["id"]]
+                    )
+                    (intent,) = extract_v6_record_markers(intent_comments[0]["body"])
+                    self.assertEqual(receipts[0].operation_id, intent.operation_id)
+                    self.assertEqual(receipts[0].payload_sha256, intent.payload_sha256)
+                    self.assertEqual(receipts[0].writer_epoch, intent.writer_epoch)
+                else:
+                    self.assertIsInstance(outcome, RecoveryHold)
+                    self.assertEqual(outcome.blocker, "lost_write_outcome_unverified")
+                    self.assertFalse(receipts)
+
+    def test_takeover_matches_the_submitted_event_to_the_review_intent(self) -> None:
+        path = f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews"
+        slot = build_v6_slot_key(
+            host="github.com",
+            app_id=APP_ID,
+            installation_id=1,
+            base_repo_id=REPO_ID,
+            pr_number=PR_NUMBER,
+        )
+        for kind, event, state, later_state, adopted in (
+            ("pr_approval_publish", "APPROVE", "APPROVED", None, True),
+            ("pr_approval_publish", "APPROVE", "APPROVED", "COMMENTED", False),
+            ("pr_approval_publish", "APPROVE", "APPROVED", "DISMISSED", False),
+            ("pr_approval_publish", "COMMENT", "COMMENTED", None, False),
+            ("pull_request_review", "REQUEST_CHANGES", "CHANGES_REQUESTED", None, True),
+            ("pull_request_review", "APPROVE", "APPROVED", "DISMISSED", True),
+            ("pr_review_publish", "REQUEST_CHANGES", "CHANGES_REQUESTED", None, False),
+        ):
+            with self.subTest(kind=kind, event=event, later_state=later_state):
+                pr = SimulatedGitHubPR()
+                digest = canonical_sha256({"body": "Submitted review", "event": event})
+                request_body = {
+                    "event": event,
+                    "commit_id": HEAD_SHA,
+                    "body": f"Submitted review\n<!-- reviewsensei:v6:effect op=op-event sha256={digest} -->",
+                }
+                intent = WriteIntentRecord(
+                    record_id="intent:op-event:1",
+                    operation_id="op-event",
+                    generation=1,
+                    writer_epoch=1,
+                    pr_head_sha=HEAD_SHA,
+                    effect_kind=kind,
+                    target_location=path,
+                    target_digest=canonical_sha256(request_body),
+                    payload_sha256=digest,
+                )
+                anchor = pr.add_comment(format_v6_record_marker(intent), is_app=True)
+                status, _, posted = pr.handle_broker_request(
+                    {"method": "POST", "path": path, "body": request_body}
+                )
+                review = pr.reviews[0]
+                self.assertEqual(
+                    (status, posted["state"], review["state"]), (201, state, state)
+                )
+                if later_state is not None:
+                    # A subsequent GET can disagree with the original create response.
+                    review["state"] = later_state
+                # The intent supplies the App identity when GitHub omits it on the review.
+                del review["performed_via_github_app"]
+                client, _, app = _build_client(pr)
+                result = V6RecoveryEngine(client).reconcile_takeover_read_only(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    slot_key=slot,
+                    old_generation=1,
+                    event=GitHubEventKind.PULL_REQUEST,
+                    visibility=RepositoryVisibility.PUBLIC,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    expected_app_id=APP_ID,
+                    scan_review_comments=False,
+                    scan_check_runs=False,
+                )
+                self.assertEqual(app.calls, [])
+                self.assertEqual(result.model_calls_started, 0)
+                self.assertEqual(len(pr.reviews), 1)
+                resolution = {
+                    "operation_id": intent.operation_id,
+                    "intent_comment_id": anchor["id"],
+                }
+                if adopted:
+                    self.assertEqual(
+                        result.reconciliation_outcome, "adopted_missing_receipt"
+                    )
+                    self.assertEqual(result.adopted_effects, ((intent, posted["id"]),))
+                    resolution.update(
+                        resolution="adopted_effect",
+                        native_effect_kind="pull_request_review",
+                        native_effect_id=posted["id"],
+                    )
+                else:
+                    self.assertEqual(result.reconciliation_outcome, "ambiguous_hold")
+                    self.assertEqual(result.blocker, "contradictory_effect_match")
+                    self.assertEqual(result.adopted_effects, ())
+                    resolution["resolution"] = "ambiguous_hold"
+                assert result.reconciliation_evidence is not None
+                self.assertEqual(
+                    result.reconciliation_evidence["intent_resolutions"], [resolution]
+                )
+
+        # Dismissal uses a separate endpoint. Creating a draft omits the event.
+        for event in ("DISMISS", "PENDING"):
+            with self.subTest(invalid_event=event):
+                pr = SimulatedGitHubPR()
+                status, _, _ = pr.handle_broker_request(
+                    {
+                        "method": "POST",
+                        "path": path,
+                        "body": {"event": event, "body": "Review"},
+                    }
+                )
+                self.assertEqual(status, 422)
+                self.assertEqual(pr.reviews, [])
 
     def test_gate_6_lost_write_response_reconciles_with_zero_duplicates_and_model_calls(
         self,
