@@ -365,6 +365,7 @@ class _Wave2BHarness(unittest.TestCase):
         legacy_inline: bool = False,
         inventory_sha256: str | None = None,
         include_binding: bool = True,
+        review_head: str = HEAD_A,
     ) -> list[str]:
         result = ReviewResult(
             summary="Review complete",
@@ -379,7 +380,7 @@ class _Wave2BHarness(unittest.TestCase):
             diff_sha256="d" * 64,
             publication_scope=None
             if legacy_inline
-            else (REPO_ID, PR_NUMBER, HEAD_A, BASE_SHA),
+            else (REPO_ID, PR_NUMBER, review_head, BASE_SHA),
             binding_metadata=(
                 {
                     "base_sha": self.pull["base"]["sha"],
@@ -395,10 +396,12 @@ class _Wave2BHarness(unittest.TestCase):
         if inventory_sha256 is not None:
             env["inventory_sha256"] = inventory_sha256
         final_payloads = (env,)
+        suffix = "initial" if review_head == HEAD_A else review_head
+        operation_id = f"op-{suffix}-review"
         rec = UnresolvedResultRecord(
-            record_id="unresolved:op-initial-review",
-            operation_id="op-initial-review",
-            pr_head_sha=HEAD_A,
+            record_id=f"unresolved:{operation_id}",
+            operation_id=operation_id,
+            pr_head_sha=review_head,
             payload_sha256=canonical_sha256(final_payloads),
             findings_payload=final_payloads,
             required_evidence_digests=tuple(digests),
@@ -407,22 +410,22 @@ class _Wave2BHarness(unittest.TestCase):
         tag = f"<!-- reviewsensei:v6:effect op={rec.operation_id} sha256={rec.payload_sha256} -->"
         native = self.pr.add_review(
             f"Review complete\n\n{tag}",
-            commit_id=HEAD_A,
+            commit_id=review_head,
             is_app=True,
             state="COMMENTED",
         )
         intent = WriteIntentRecord(
-            record_id="intent:initial",
+            record_id=f"intent:{suffix}",
             operation_id=rec.operation_id,
             writer_epoch=0,
-            pr_head_sha=HEAD_A,
+            pr_head_sha=review_head,
             effect_kind="pr_review_publish",
             payload_sha256=rec.payload_sha256,
             target_digest=rec.payload_sha256,
             target_location=f"/repos/{self.slug}/pulls/{PR_NUMBER}/reviews",
         )
         receipt = CompletionReceiptRecord(
-            record_id="receipt:initial",
+            record_id=f"receipt:{suffix}",
             operation_id=rec.operation_id,
             writer_epoch=0,
             github_effect_id=native["id"],
@@ -433,7 +436,7 @@ class _Wave2BHarness(unittest.TestCase):
             self.pr.add_comment(format_v6_record_marker(entry), is_app=True)
         fps: list[str] = []
         published = iter(env["comments"])
-        for idx, c in enumerate(comments):
+        for idx, c in enumerate(comments, start=len(self.pr.review_threads)):
             inst_fp = finding_instance_fingerprint(c)
             fps.append(inst_fp)
             if c.line is not None:
@@ -450,10 +453,10 @@ class _Wave2BHarness(unittest.TestCase):
                                 {
                                     "databaseId": 1000 + idx,
                                     "body": thread_body,
-                                    "originalCommit": {"oid": HEAD_A},
+                                    "originalCommit": {"oid": review_head},
                                     "pullRequestReview": {
                                         "databaseId": native["id"],
-                                        "commit": {"oid": HEAD_A},
+                                        "commit": {"oid": review_head},
                                     },
                                     "author": {
                                         "login": "reviewsensei",
@@ -1161,11 +1164,14 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         envelope = result.findings_payload[0]
         self.assertEqual(envelope["comments"], [])
         labels = assign_finding_identifiers(instances)
-        for finding, instance in zip(findings, instances):
-            self.assertIn(
-                f"{labels[instance]}\n\n**report.txt**\n\n[required fix]\n\n{finding.body}",
-                envelope["review_body"],
-            )
+        sections = envelope["review_body"].split("\n\n### ")[2:]
+        self.assertEqual(
+            sections,
+            [
+                f"{labels[instance]}\n\n**report.txt**\n\n[required fix]\n\n{finding.body}"
+                for finding, instance in zip(findings, instances)
+            ],
+        )
         self._append_partitioned_result(result)
 
         # A stored group decision from an older writer still round-trips, but
@@ -1237,6 +1243,79 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertEqual(complete["approval_review_id"], self.pr.reviews[-1]["id"])
         self.assertEqual(self.pr.reviews[-1]["commit_id"], HEAD_A)
 
+    def test_status_preserves_ledger_order_across_partitioned_and_inline_results(
+        self,
+    ) -> None:
+        finding = ReviewComment(
+            "report.txt", 2, "Describe the interval.", blocking=False
+        )
+        self._seed_review_envelope_and_thread(comments=(finding,))
+        (initial,) = extract_v6_record_markers(self.pr.comments.pop(0)["body"])
+        self._append_partitioned_result(initial)
+        envelope = record_to_dict(initial)["findings_payload"][0]
+        envelope["findings"][0].update(effective_blocking=True, needs_human=True)
+        result = replace(
+            initial,
+            operation_id="next",
+            record_id="next-result",
+            findings_payload=(envelope,),
+            payload_sha256=canonical_sha256([envelope]),
+        )
+        self.pr.add_comment(format_v6_record_marker(result), is_app=True)
+        self.source_comment.update(id=720, body="@reviewsensei review status")
+        self._invoke_cli("issue_comment")
+        status = self.pr.comments[-1]["body"]
+        self.assertIn("Open blocking findings**: 1", status)
+        self.assertIn("Open human-decision findings**: 1", status)
+        self._append_partitioned_result(
+            replace(initial, operation_id="last", record_id="last-result")
+        )
+        self.source_comment.update(id=721)
+        self._invoke_cli("issue_comment")
+        status = self.pr.comments[-1]["body"]
+        self.assertIn("Open blocking findings**: 0", status)
+        self.assertIn("Open human-decision findings**: 0", status)
+
+    def test_current_disposition_matches_only_the_receipted_historical_inline(
+        self,
+    ) -> None:
+        target, sibling = (
+            ReviewComment("report.txt", 2, body, blocking=True)
+            for body in ("Show the units.", "Show the totals.")
+        )
+        self._seed_review_envelope_and_thread(
+            comments=(target, sibling),
+            review_head="e" * 40,
+            legacy_inline=True,
+        )
+        (instance,) = self._seed_review_envelope_and_thread(comments=(target,))
+        historical, other, _ = self.pr.review_threads
+        self.source_comment.update(
+            id=710, body=f"@reviewsensei dismiss {instance} --reason Reviewed"
+        )
+        with patch.dict(historical, {"originalLine": 3}):
+            rc, held = self._invoke_cli("issue_comment")
+            self.assertEqual(rc, 0, held)
+            self.assertEqual(held["check_conclusion"], "success")
+            self.assertNotIn("approval_review_id", held)
+            self.assertIn(
+                "approval_thread_classification_unverified",
+                held["post_delivery_diagnostics"],
+            )
+        rc, held = self._verify(711)
+        self.assertEqual(rc, 0, held)
+        self.assertNotIn("approval_review_id", held)
+        self.assertIn(
+            "approval_blocking_thread_open", held["post_delivery_diagnostics"]
+        )
+        # With the sibling independently resolved, the matching historical
+        # thread is the only open thread left for the approval gate.
+        with patch.dict(other, {"isResolved": True}):
+            rc, verified = self._verify(712)
+        self.assertEqual(rc, 0, verified)
+        self.assertEqual(verified["approval_review_id"], self.pr.reviews[-1]["id"])
+        self.assertEqual(self.pr.reviews[-1]["commit_id"], HEAD_A)
+
     def test_instance_disposition_resolves_only_the_targeted_native_thread(
         self,
     ) -> None:
@@ -1255,6 +1334,39 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertEqual(decided["check_conclusion"], "failure")
         self.assertNotIn("approval_review_id", decided)
         self.assertNotEqual(first, second)
+
+    def test_current_disposition_keeps_historical_marker_without_its_receipt_open(
+        self,
+    ) -> None:
+        comment = ReviewComment("report.txt", 2, "Show the units.", blocking=True)
+        old_head = "e" * 40
+        self._seed_review_envelope_and_thread(comments=(comment,), review_head=old_head)
+        (instance,) = self._seed_review_envelope_and_thread(comments=(comment,))
+        self.pr.comments = [
+            c for c in self.pr.comments if f"receipt:{old_head}" not in c["body"]
+        ]
+        self.source_comment.update(
+            id=722, body=f"@reviewsensei dismiss {instance} --reason Reviewed"
+        )
+        rc, held = self._invoke_cli("issue_comment")
+        self.assertEqual(rc, 0, held)
+        self.assertEqual(held["resolved_thread_ids"], ["THREAD-2"])
+        self.assertNotIn("approval_review_id", held)
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+        current = self.pr.review_threads[1]
+        with (
+            patch.dict(current, {"isResolved": False}),
+            patch.dict(self.pr.review_threads[0], {"isResolved": True}),
+            patch.dict(
+                current["comments"]["nodes"][0], {"originalCommit": {"oid": old_head}}
+            ),
+        ):
+            _, mismatch = self._verify(723)
+            self.assertIn(
+                "approval_thread_classification_unverified",
+                mismatch["post_delivery_diagnostics"],
+            )
+            self.assertNotIn("approval_review_id", mismatch)
 
     def test_gap2_issue_and_inline_maintainer_commands_and_pause_gating(self) -> None:
         blocking_comment = ReviewComment(

@@ -486,6 +486,13 @@ def _thread_instance(
     return instance if instance in members else None
 
 
+def _original_commit_agrees(root: Mapping[str, Any], marked_head: str) -> bool:
+    original = root.get("originalCommit")
+    return original is None or (
+        isinstance(original, Mapping) and original.get("oid") == marked_head
+    )
+
+
 def _effective_coverage_flags(
     result: ReviewResult,
     *,
@@ -725,7 +732,10 @@ def _resolve_threads(
         scope = finding_publication_scope(root_body)
         requires_human_clearance = False
         if scope is not None:
-            if scope[:2] != (repository_id, pull_request):
+            if scope[:2] != (
+                repository_id,
+                pull_request,
+            ) or not _original_commit_agrees(root, scope[2]):
                 continue
             requires_human_clearance = scope[5] is True
         candidate_fps = {
@@ -1264,6 +1274,7 @@ def _evaluate_open_app_blocking_threads(
     now_epoch: float | None,
     disposed_fps: frozenset[str] = frozenset(),
     cleared_human_fps: frozenset[str] = frozenset(),
+    current_disposed_instances: frozenset[str],
     targets: FindingTargets,
     head_sha: str,
     legacy_finding: Callable[
@@ -1304,25 +1315,38 @@ def _evaluate_open_app_blocking_threads(
             continue
         root_body = root.get("body")
         scope = finding_publication_scope(root_body)
-        if scope is None:
-            legacy = legacy_finding(node, root)
-            if legacy is None:
-                return "approval_thread_classification_unverified"
-            blocking, needs_human = legacy.blocks_approval, legacy.needs_human
-            original = root.get("originalCommit")
-            instance: str | None = (
-                finding_instance_fingerprint(legacy)
-                if isinstance(original, Mapping) and original.get("oid") == head_sha
-                else None
-            )
-        elif scope[:2] != (repository_id, pull_request):
+        if scope is not None and scope[:2] != (repository_id, pull_request):
             continue
+        if scope is not None and not _original_commit_agrees(root, scope[2]):
+            return "approval_thread_classification_unverified"
+        original_commit = root.get("originalCommit")
+        current_head = (
+            scope[2] == head_sha
+            if scope is not None
+            else isinstance(original_commit, Mapping)
+            and original_commit.get("oid") == head_sha
+        )
+        original = None
+        if scope is None or (not current_head and current_disposed_instances):
+            original = legacy_finding(node, root)
+            # The receipt reader binds the original review, commit, anchor and
+            # published body. A different head's marker cannot grant clearance.
+            if (
+                original is not None
+                and finding_instance_fingerprint(original) in current_disposed_instances
+            ):
+                continue
+        if scope is None:
+            if original is None:
+                return "approval_thread_classification_unverified"
+            blocking, needs_human = original.blocks_approval, original.needs_human
+            instance: str | None = (
+                finding_instance_fingerprint(original) if current_head else None
+            )
         else:
             blocking, needs_human = scope[4], scope[5] is True
             instance = (
-                _thread_instance(node, root_body, targets)
-                if scope[2] == head_sha
-                else None
+                _thread_instance(node, root_body, targets) if current_head else None
             )
         if blocking and instance not in disposed_fps:
             return "approval_blocking_thread_open"
@@ -1593,6 +1617,7 @@ def _maybe_publish_approval(
         return original_findings(review_id).get((path, line, side, body))
 
     try:
+        disposed_instances = targets.cleared_instances(disposed_fps)
         thread_diagnostic = _evaluate_open_app_blocking_threads(
             dual_client,
             owner=owner,
@@ -1604,7 +1629,10 @@ def _maybe_publish_approval(
             granted_scopes=granted_scopes,
             app_slug=app_slug,
             now_epoch=now_epoch,
-            disposed_fps=targets.cleared_instances(disposed_fps),
+            disposed_fps=disposed_instances,
+            current_disposed_instances=disposed_instances.intersection(
+                finding_instance_fingerprint(comment) for comment in result.comments
+            ),
             cleared_human_fps=targets.cleared_instances(cleared_human_fps),
             legacy_finding=legacy_finding,
             head_sha=head_sha,

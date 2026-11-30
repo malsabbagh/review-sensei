@@ -982,6 +982,18 @@ def render_review_text(result: ReviewResult) -> str:
     return "\n".join(lines) + "\n"
 
 
+def render_markdown_finding(comment: ReviewComment) -> str:
+    """Render a classified finding for placement in the review body."""
+
+    return "\n\n".join(
+        (
+            f"**{escape_markdown_label(_finding_location(comment))}**",
+            _finding_labels(comment),
+            escape_markdown_text(comment.body),
+        )
+    )
+
+
 def render_review_markdown(
     result: ReviewResult, *, finding_ids: Mapping[ReviewComment, str] | None = None
 ) -> str:
@@ -1005,14 +1017,9 @@ def render_review_markdown(
         parts.append("")
         parts.append(f"### {title}")
         for comment in group:
-            if finding_ids is not None:
-                parts.extend(["", escape_markdown_label(finding_ids[comment])])
-            parts.append("")
-            parts.append(f"**{escape_markdown_label(_finding_location(comment))}**")
-            labels = _finding_labels(comment)
-            if labels:
-                parts.extend(["", labels])
-            parts.extend(["", escape_markdown_text(comment.body)])
+            if finding_ids is not None and (identifier := finding_ids.get(comment)):
+                parts.extend(["", f"### {escape_markdown_label(identifier)}"])
+            parts.extend(["", render_markdown_finding(comment)])
     return "\n".join(parts) + "\n"
 
 
@@ -1055,6 +1062,7 @@ __all__ = [
     "render_body_findings",
     "render_finding",
     "render_finding_reference",
+    "render_markdown_finding",
     "render_review",
     "render_review_markdown",
     "render_review_summary",

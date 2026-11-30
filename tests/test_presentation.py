@@ -540,6 +540,20 @@ class ReviewMarkdownRenderingTests(unittest.TestCase):
         self.assertIn("Two lines.\nSecond line.", rendered)
         self.assertIn("plain body", rendered)
 
+    def test_optional_finding_ids_start_their_own_markdown_sections(self):
+        first, second = (
+            ReviewComment("report.txt", 2, body, blocking=True)
+            for body in ("Show the units.", "Show the totals.")
+        )
+        result = ReviewResult(
+            summary="Report", provider="fixture", comments=(first, second)
+        )
+        self.assertEqual(
+            render_review_markdown(result, finding_ids={second: "RS-222222"}),
+            "Report\n\n### Required fixes\n\n**report.txt:2**\n\n[required fix]\n\nShow the units."
+            "\n\n### RS-222222\n\n**report.txt:2**\n\n[required fix]\n\nShow the totals.\n",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

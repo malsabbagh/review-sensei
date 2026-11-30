@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import unittest
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
 from review_sensei_github.v6_credential_matrix import (
@@ -16,6 +17,7 @@ from review_sensei_github.v6_maintainer_commands import (
     format_maintainer_state_comment,
     load_v6_maintainer_state,
 )
+from review_sensei_github.v6_recovery_engine import _split_batch_plan_into_parts
 from review_sensei_github.v6_recovery_ledger import (
     MAINTAINER_STATE_SCHEMA,
     VALID_V6_RECORD_SCHEMAS,
@@ -357,6 +359,41 @@ class V6MaintainerLedgerRecordTests(unittest.TestCase):
         self.assertFalse(state_b.is_coverage_accepted(HEAD_B))
         self.assertFalse(state_b.is_media_accepted(HEAD_B))
         self.assertEqual(state_b.reassessed_fingerprints_for_head(HEAD_B), frozenset())
+
+    def test_unscoped_load_keeps_each_heads_own_instance_history(self) -> None:
+        comments = []
+        expected = {}
+        for head, body in ((HEAD_A, "Show the units."), (HEAD_B, "Show the total.")):
+            finding = ReviewComment("report.txt", 2, body, blocking=True)
+            expected[head] = {finding_instance_fingerprint(finding)}
+            saved = _unresolved_record(
+                head_sha=head, op_id=head, findings=[finding.to_dict()]
+            )
+            state = MaintainerStateRecord(
+                record_id=f"state-{head}",
+                operation_id=f"command-{head}",
+                pr_head_sha=head,
+                paused=False,
+                actor="owner",
+                updated_at="2026-01-01T00:00:00Z",
+                reassessed_human_fingerprints=(
+                    finding_lifecycle_for_comment(finding).fingerprint,
+                ),
+            )
+            for record in (saved, state):
+                comments.append(
+                    _app_comment(
+                        format_v6_record_marker(record), comment_id=len(comments) + 1
+                    )
+                )
+        restored = load_v6_maintainer_state(comments, expected_app_id=APP_ID)
+        self.assertEqual(
+            {
+                head: {t.instance for t in targets}
+                for head, targets in restored.finding_targets_by_head.items()
+            },
+            expected,
+        )
 
     def test_load_v6_maintainer_state_paginates_via_workflow_token(self) -> None:
         rec = MaintainerStateRecord(
@@ -964,27 +1001,137 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
                 },
             ),
         )
-        records = (_unresolved_record(findings=[earlier.to_dict()]), old)
-        comments = [
-            _app_comment(format_v6_record_marker(r), comment_id=i)
-            for i, r in enumerate(records, 1)
-        ]
+        plan = BatchPlanRecord(
+            record_id="old-plan",
+            operation_id="op-old",
+            base_sha=BASE_SHA,
+            merge_base_sha=BASE_SHA,
+            pr_head_sha=HEAD_A,
+            inventory_sha256=INV_SHA_1,
+            policy_digest="a" * 64,
+            configuration_digest="b" * 64,
+            max_provider_calls=1,
+            batches=({"batch_id": "batch-1", "primary_hunk_ids": ["h1"]},),
+        )
+        output = BatchOutputRecord(
+            record_id="old-checkpoint",
+            operation_id=plan.operation_id,
+            batch_id="batch-1",
+            plan_sha256=canonical_sha256(record_to_dict(plan)),
+            hunk_ids_reviewed=("h1",),
+            findings=(earlier.to_dict(),),
+            summary="Earlier report",
+            provider="fixture",
+        )
+        _, parts, manifest = _split_batch_plan_into_parts(plan, input_digest="f" * 64)
+        new_plan = replace(plan, record_id="new-plan", operation_id="op-new")
+        saved = _unresolved_record(
+            op_id=new_plan.operation_id, findings=[latest.to_dict()]
+        )
         result = ReviewResult(
             summary="Updated report", provider="fixture", comments=(latest,)
         )
-        for scope in (HEAD_A, None):
-            state = load_v6_maintainer_state(
-                comments, head_sha=scope, expected_app_id=APP_ID
+        for history in (
+            (_unresolved_record(findings=[earlier.to_dict()]),),
+            (plan, output),
+            (*parts, manifest, output),
+        ):
+            comments = [
+                _app_comment(format_v6_record_marker(r), comment_id=i)
+                for i, r in enumerate((*history, old, new_plan, saved), 1)
+            ]
+            for scope in (HEAD_A, None):
+                state = load_v6_maintainer_state(
+                    comments, head_sha=scope, expected_app_id=APP_ID
+                )
+                effective = _apply_maintainer_clearances(
+                    result,
+                    (),
+                    disposed_fps=state.disposed_fingerprints_for_head(HEAD_A),
+                    cleared_human_fps=frozenset(),
+                    targets=_review_finding_targets(result, (), state, HEAD_A),
+                )
+                self.assertTrue(effective.comments[0].blocks_approval)
+                self.assertEqual(state.latest_record, old)
+
+            def run(body: str):
+                return execute_v6_maintainer_command(
+                    body=body,
+                    actor="owner",
+                    actor_association="OWNER",
+                    head_sha=HEAD_A,
+                    comments=comments,
+                    expected_app_id=APP_ID,
+                )
+
+            status = run("@reviewsensei review status").reply_body
+            self.assertIn("Open blocking findings**: 1", status)
+            self.assertIn("Ambiguous historical dispositions**: 1", status)
+            self.assertIn(latest.body, status)
+            self.assertNotIn(earlier.body, status)
+            ambiguous = run(f"@reviewsensei override RS-{concern[:6]}")
+            self.assertEqual(ambiguous.diagnostic, "v6_disposition_target_ambiguous")
+            self.assertIsNone(ambiguous.state_record)
+            self.assertEqual(
+                run(
+                    f"@reviewsensei override {finding_instance_fingerprint(earlier)}"
+                ).diagnostic,
+                "v6_disposition_target_not_found",
             )
-            effective = _apply_maintainer_clearances(
-                result,
-                (),
-                disposed_fps=state.disposed_fingerprints_for_head(HEAD_A),
-                cleared_human_fps=frozenset(),
-                targets=_review_finding_targets(result, (), state, HEAD_A),
+
+        foreign_plan = replace(plan, pr_head_sha=HEAD_B)
+        for history in (
+            (
+                foreign_plan,
+                replace(
+                    output, plan_sha256=canonical_sha256(record_to_dict(foreign_plan))
+                ),
+            ),
+            (plan, replace(output, operation_id="unrelated")),
+            (plan, replace(output, plan_sha256="0" * 64)),
+            (plan, replace(output, hunk_ids_reviewed=("elsewhere",))),
+        ):
+            comments = [
+                _app_comment(format_v6_record_marker(r), comment_id=i)
+                for i, r in enumerate((*history, new_plan, saved), 1)
+            ]
+            command = execute_v6_maintainer_command(
+                body=f"@reviewsensei override RS-{concern[:6]}",
+                actor="owner",
+                actor_association="OWNER",
+                head_sha=HEAD_A,
+                comments=comments,
+                expected_app_id=APP_ID,
             )
-            self.assertTrue(effective.comments[0].blocks_approval)
-            self.assertEqual(state.latest_record, old)
+            self.assertEqual(
+                command.resolved_fingerprints, (finding_instance_fingerprint(latest),)
+            )
+
+    def test_status_uses_the_latest_saved_classification_of_an_instance(self) -> None:
+        row = {"path": "report.txt", "line": 2, "body": "Show the unit."}
+        history = []
+        for i, (blocking, human) in enumerate(
+            ((False, False), (True, False), (False, True), (False, False))
+        ):
+            saved = _unresolved_record(
+                op_id=f"review-{i}",
+                findings=[
+                    {**row, "effective_blocking": blocking, "needs_human": human}
+                ],
+            )
+            history.append(
+                _app_comment(format_v6_record_marker(saved), comment_id=i + 1)
+            )
+            status = execute_v6_maintainer_command(
+                body="@reviewsensei review status",
+                actor="owner",
+                actor_association="OWNER",
+                head_sha=HEAD_A,
+                comments=history,
+                expected_app_id=APP_ID,
+            ).reply_body
+            self.assertIn(f"Open blocking findings**: {int(blocking)}", status)
+            self.assertIn(f"Open human-decision findings**: {int(human)}", status)
 
     def test_legacy_prefix_collision_and_same_prose_on_opposite_sides(self) -> None:
         left, right = (

@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 import time
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from types import MappingProxyType
@@ -538,12 +538,40 @@ def load_v6_maintainer_state(
     heads.update(state.reassessed_human_by_head)
     if head_sha is not None:
         heads.intersection_update({head_sha})
+    if not heads:
+        return state
+    # A checkpoint has no head field. Route it through its App-authored plan before
+    # the head-local reader verifies its batch and (for split plans) its parts.
+    checkpoint_heads: dict[tuple[str, str], set[str]] = {}
+    for _, _, rec in records:
+        if (
+            isinstance(rec, (BatchPlanRecord, BatchPlanManifestRecord))
+            and rec.pr_head_sha in heads
+        ):
+            digest = (
+                rec.plan_sha256
+                if isinstance(rec, BatchPlanManifestRecord)
+                else canonical_sha256(record_to_dict(rec))
+            )
+            checkpoint_heads.setdefault((rec.operation_id, digest), set()).add(
+                rec.pr_head_sha
+            )
+    by_head: dict[str, list[tuple[int, int | None, V6LedgerRecord]]] = {
+        head: [] for head in heads
+    }
+    for entry in records:
+        rec = entry[2]
+        if isinstance(rec, BatchOutputRecord):
+            for head in checkpoint_heads.get((rec.operation_id, rec.plan_sha256), ()):
+                by_head[head].append(entry)
+        elif (record_head := getattr(rec, "pr_head_sha", None)) in by_head:
+            by_head[record_head].append(entry)
     targets_by_head = {}
-    for head in heads:
+    for head, entries in by_head.items():
         snapshot = _collect_ledger_snapshot(
-            records, head_sha=head, owner=owner, repo=repo, pull_request=pull_request
+            entries, head_sha=head, owner=owner, repo=repo, pull_request=pull_request
         )
-        targets_by_head[head] = tuple(f.target for f in snapshot.findings_on_head)
+        targets_by_head[head] = snapshot.target_history
     return replace(state, finding_targets_by_head=MappingProxyType(targets_by_head))
 
 
@@ -622,7 +650,7 @@ def _finding_from_mapping(
     )
 
 
-def _reconstruct_result_manifests(
+def _ordered_results(
     records: Sequence[V6LedgerRecord],
     *,
     owner: str | None,
@@ -630,17 +658,18 @@ def _reconstruct_result_manifests(
     pull_request: int | None,
 ) -> list[UnresolvedResultRecord]:
     parts_by_op: dict[tuple[str, str, str], dict[int, ResultPartRecord]] = {}
-    manifests: list[ResultManifestRecord] = []
     for rec in records:
         if isinstance(rec, ResultPartRecord):
             parts_by_op.setdefault(
                 (rec.operation_id, rec.pr_head_sha, rec.payload_sha256), {}
             )[rec.part_index] = rec
-        elif isinstance(rec, ResultManifestRecord):
-            manifests.append(rec)
 
     reconstructed: list[UnresolvedResultRecord] = []
-    for man in manifests:
+    for man in records:
+        if isinstance(man, UnresolvedResultRecord):
+            reconstructed.append(man)
+        if not isinstance(man, ResultManifestRecord):
+            continue
         part_map = parts_by_op.get(
             (man.operation_id, man.pr_head_sha, man.payload_sha256), {}
         )
@@ -704,31 +733,48 @@ def _reconstruct_result_manifests(
     return reconstructed
 
 
+def _batch_plans_newest_first(
+    records: Sequence[V6LedgerRecord], head_sha: str
+) -> Iterator[BatchPlanRecord]:
+    parts_by_op: dict[str, list[BatchPlanPartRecord]] = {}
+    for part in records:
+        if isinstance(part, BatchPlanPartRecord) and part.pr_head_sha == head_sha:
+            parts_by_op.setdefault(part.operation_id, []).append(part)
+    latest = True
+    for record in reversed(records):
+        if not isinstance(record, (BatchPlanRecord, BatchPlanManifestRecord)) or (
+            record.pr_head_sha != head_sha
+        ):
+            continue
+        if isinstance(record, BatchPlanRecord):
+            yield record
+        else:
+            try:
+                plan = reconstruct_split_batch_plan(
+                    manifest_rec=record,
+                    plan_parts=parts_by_op.get(record.operation_id, ()),
+                )
+            except ReviewInputError:
+                if latest:
+                    raise
+            else:
+                yield plan
+        latest = False
+
+
 def latest_v6_batch_plan(
     records: Sequence[V6LedgerRecord], head_sha: str
 ) -> BatchPlanRecord | None:
     """Select the latest plan in PR order, validating its parts if partitioned."""
-    for record in reversed(records):
-        if (
-            isinstance(record, (BatchPlanRecord, BatchPlanManifestRecord))
-            and record.pr_head_sha == head_sha
-        ):
-            if isinstance(record, BatchPlanRecord):
-                return record
-            return reconstruct_split_batch_plan(
-                manifest_rec=record,
-                plan_parts=[
-                    part for part in records if isinstance(part, BatchPlanPartRecord)
-                ],
-            )
-    return None
+    return next(_batch_plans_newest_first(records, head_sha), None)
 
 
 @dataclass(frozen=True)
 class _LedgerHeadSnapshot:
     head_sha: str
     findings_on_head: tuple[_VerifiedFinding, ...]
-    findings_other_heads: tuple[_VerifiedFinding, ...]
+    target_history: tuple[FindingTarget, ...]
+    targets_other_heads: tuple[FindingTarget, ...]
     has_complete_review: bool
     inventory_sha256: str | None
     batch_plans: tuple[BatchPlanRecord, ...]
@@ -751,86 +797,114 @@ def _collect_ledger_snapshot(
     expected_bot_user_id: int | None = None,
 ) -> _LedgerHeadSnapshot:
     all_records = [rec for _, _, rec in records_with_meta]
-    unresolved_all: list[UnresolvedResultRecord] = [
-        rec for rec in all_records if isinstance(rec, UnresolvedResultRecord)
-    ]
-    unresolved_all.extend(
-        _reconstruct_result_manifests(
-            all_records, owner=owner, repo=repo, pull_request=pull_request
-        )
+    unresolved_all = _ordered_results(
+        all_records, owner=owner, repo=repo, pull_request=pull_request
     )
 
-    batch_outputs_all = [
-        rec for rec in all_records if isinstance(rec, BatchOutputRecord)
-    ]
     progress_hints_all = [
         rec for rec in all_records if isinstance(rec, AdvisoryProgressHint)
     ]
 
-    latest_plan = latest_v6_batch_plan(all_records, head_sha)
-    latest_plan_sha = (
-        canonical_sha256(record_to_dict(latest_plan))
-        if latest_plan is not None
-        else None
-    )
-
-    unresolved_on_head = [u for u in unresolved_all if u.pr_head_sha == head_sha]
+    plans = list(_batch_plans_newest_first(all_records, head_sha))
+    latest_plan = plans[0] if plans else None
+    # Checkpoints have no head field. Bind each to its own verified plan,
+    # including superseded operations that never wrote a final result.
+    planned_hunks = {}
+    for plan in plans:
+        digest = canonical_sha256(record_to_dict(plan))
+        for batch in plan.batches:
+            planned_hunks[plan.operation_id, digest, batch["batch_id"]] = frozenset(
+                batch["primary_hunk_ids"]
+            )
+    checkpoint_history = [
+        rec
+        for rec in all_records
+        if isinstance(rec, BatchOutputRecord)
+        and planned_hunks.get((rec.operation_id, rec.plan_sha256, rec.batch_id))
+        == frozenset(rec.hunk_ids_reviewed)
+    ]
+    unresolved_on_head = [
+        u
+        for u in unresolved_all
+        if u.pr_head_sha == head_sha
+        and any(
+            "_v6_review_envelope" in entry or ("path" in entry and "body" in entry)
+            for entry in u.findings_payload
+        )
+    ]
+    latest_op_id: str | None = None
     if latest_plan is not None:
-        latest_op_id: str | None = latest_plan.operation_id
-        outputs_on_head = [
-            o
-            for o in batch_outputs_all
-            if o.plan_sha256 == latest_plan_sha
-            and o.operation_id == latest_plan.operation_id
-        ]
-        unresolved_for_latest = [
-            u for u in unresolved_on_head if u.operation_id == latest_plan.operation_id
-        ]
-        hints_on_head = [
-            h for h in progress_hints_all if h.operation_id == latest_plan.operation_id
-        ]
-    else:
-        latest_op_id = (
-            unresolved_on_head[-1].operation_id if unresolved_on_head else None
-        )
-        outputs_on_head = []
-        unresolved_for_latest = (
-            [u for u in unresolved_on_head if u.operation_id == latest_op_id]
-            if latest_op_id is not None
-            else []
-        )
-        hints_on_head = (
-            [h for h in progress_hints_all if h.operation_id == latest_op_id]
-            if latest_op_id is not None
-            else []
-        )
+        latest_op_id = latest_plan.operation_id
+    elif unresolved_on_head:
+        latest_op_id = unresolved_on_head[-1].operation_id
+    latest_plan_sha = (
+        canonical_sha256(record_to_dict(latest_plan)) if latest_plan else None
+    )
+    outputs_on_head = [
+        out
+        for out in checkpoint_history
+        if out.operation_id == latest_op_id and out.plan_sha256 == latest_plan_sha
+    ]
+    unresolved_for_latest = [
+        u for u in unresolved_on_head if u.operation_id == latest_op_id
+    ]
+    hints_on_head = [h for h in progress_hints_all if h.operation_id == latest_op_id]
 
     findings_on_head_map: dict[str, _VerifiedFinding] = {}
-    findings_other_map: dict[str, _VerifiedFinding] = {}
+    target_history: dict[FindingTarget, None] = {}
+    other_targets: dict[FindingTarget, None] = {}
     review_statuses: list[str] = []
     inventory_sha256: str | None = (
         latest_plan.inventory_sha256 if latest_plan is not None else None
     )
 
-    def _add_finding_dict(raw_f: Mapping[str, Any], *, target_head: str) -> None:
+    def _add_finding_dict(
+        raw_f: Mapping[str, Any],
+        *,
+        target_head: str,
+        current: bool,
+        carried: bool = False,
+    ) -> None:
         parsed = _finding_from_mapping(raw_f, head_sha=target_head)
         if parsed is None:
             return
-        dest = findings_on_head_map if target_head == head_sha else findings_other_map
-        instance = parsed.target.instance
-        previous = dest.setdefault(instance, parsed)
-        if not parsed.target.aliases.issubset(previous.target.aliases):
-            aliases = previous.target.aliases | parsed.target.aliases
-            dest[instance] = replace(previous, target=FindingTarget(instance, aliases))
+        if target_head == head_sha:
+            target_history[parsed.target] = None
+            if current:
+                instance = parsed.target.instance
+                existing = findings_on_head_map.get(instance)
+                if existing is None:
+                    findings_on_head_map[instance] = parsed
+                elif not carried:
+                    findings_on_head_map[instance] = replace(
+                        parsed,
+                        blocking=existing.blocking or parsed.blocking,
+                        needs_human=existing.needs_human or parsed.needs_human,
+                    )
+        else:
+            other_targets[parsed.target] = None
+
+    latest_result = unresolved_for_latest[-1] if unresolved_for_latest else None
+    current_checkpoints: dict[str, BatchOutputRecord] = {}
+    if latest_result is None:
+        for out in outputs_on_head:
+            previous = current_checkpoints.get(out.batch_id)
+            if previous is None or out.attempt >= previous.attempt:
+                current_checkpoints[out.batch_id] = out
+    for out in checkpoint_history:
+        for item in out.findings:
+            _add_finding_dict(
+                item,
+                target_head=head_sha,
+                current=current_checkpoints.get(out.batch_id) is out,
+            )
 
     for u in unresolved_all:
         for entry in u.findings_payload:
             if not isinstance(entry, Mapping):
                 continue
             if "_v6_review_envelope" in entry:
-                if u.pr_head_sha == head_sha and (
-                    latest_op_id is None or u.operation_id == latest_op_id
-                ):
+                if u is latest_result:
                     rs = entry.get("review_status")
                     if isinstance(rs, str) and rs.strip():
                         review_statuses.append(rs.strip())
@@ -843,26 +917,23 @@ def _collect_ledger_snapshot(
                     raw_findings, (str, bytes, bytearray)
                 ):
                     raw_findings = entry.get("comments")
-                if isinstance(raw_findings, Sequence) and not isinstance(
-                    raw_findings, (str, bytes, bytearray)
+                for rows, carried in (
+                    (raw_findings, False),
+                    (entry.get("carried_forward_findings"), True),
                 ):
-                    for item in raw_findings:
-                        if isinstance(item, Mapping):
-                            _add_finding_dict(item, target_head=u.pr_head_sha)
-                carried = entry.get("carried_forward_findings")
-                if isinstance(carried, Sequence) and not isinstance(
-                    carried, (str, bytes, bytearray)
-                ):
-                    for item in carried:
-                        if isinstance(item, Mapping):
-                            _add_finding_dict(item, target_head=u.pr_head_sha)
+                    if isinstance(rows, (list, tuple)):
+                        for item in rows:
+                            if isinstance(item, Mapping):
+                                _add_finding_dict(
+                                    item,
+                                    target_head=u.pr_head_sha,
+                                    current=u is latest_result,
+                                    carried=carried,
+                                )
             else:
-                _add_finding_dict(entry, target_head=u.pr_head_sha)
-
-    for out in outputs_on_head:
-        for item in out.findings:
-            if isinstance(item, Mapping):
-                _add_finding_dict(item, target_head=head_sha)
+                _add_finding_dict(
+                    entry, target_head=u.pr_head_sha, current=u is latest_result
+                )
 
     for rev in reviews:
         if not isinstance(rev, Mapping):
@@ -881,9 +952,16 @@ def _collect_ledger_snapshot(
         if isinstance(raw_findings, Sequence) and not isinstance(
             raw_findings, (str, bytes, bytearray)
         ):
+            current_review = (
+                commit_id == head_sha and latest_result is None and latest_plan is None
+            )
+            if current_review:
+                findings_on_head_map.clear()
             for item in raw_findings:
                 if isinstance(item, Mapping):
-                    _add_finding_dict(item, target_head=commit_id)
+                    _add_finding_dict(
+                        item, target_head=commit_id, current=current_review
+                    )
 
     has_complete_review = bool(review_statuses) and review_statuses[-1] == "complete"
     if not has_complete_review and latest_plan is not None:
@@ -905,7 +983,8 @@ def _collect_ledger_snapshot(
     return _LedgerHeadSnapshot(
         head_sha=head_sha,
         findings_on_head=tuple(findings_on_head_map.values()),
-        findings_other_heads=tuple(findings_other_map.values()),
+        target_history=tuple(target_history),
+        targets_other_heads=tuple(other_targets),
         has_complete_review=has_complete_review,
         inventory_sha256=inventory_sha256,
         batch_plans=(latest_plan,) if latest_plan is not None else (),
@@ -922,7 +1001,7 @@ def _format_status_reply(
     state: V6MaintainerState,
 ) -> str:
     head_short = snapshot.head_sha[:12]
-    targets = FindingTargets(f.target for f in snapshot.findings_on_head)
+    targets = FindingTargets(snapshot.target_history)
     disposed_fps = targets.cleared_instances(
         state.disposed_fingerprints_for_head(snapshot.head_sha)
     )
@@ -1071,9 +1150,10 @@ def _resolve_disposition_targets(
 ) -> tuple[list[tuple[str, str | None]], str | None, str | None]:
     """Resolve target references/fingerprints strictly against exact-head findings."""
 
-    current = FindingTargets(f.target for f in snapshot.findings_on_head)
-    earlier = FindingTargets(f.target for f in snapshot.findings_other_heads)
-    labels = current.identifiers()
+    history = FindingTargets(snapshot.target_history)
+    current = {f.target.instance for f in snapshot.findings_on_head}
+    earlier = FindingTargets(snapshot.targets_other_heads)
+    labels = history.identifiers()
     resolved: list[tuple[str, str | None]] = []
     seen: set[str] = set()
     for token in (*references, *fingerprints):
@@ -1083,23 +1163,29 @@ def _resolve_disposition_targets(
         minimum = 6 if token in references else 8
         if len(prefix) < minimum or re.fullmatch("[a-f0-9]{1,64}", prefix) is None:
             return [], "v6_disposition_target_invalid", "Invalid finding target."
-        matches = current.matching_prefix(prefix, displayed=token in references)
+        matches = history.matching_prefix(prefix, displayed=token in references)
         if len(matches) > 1:
-            choices = ", ".join(labels[fp] for fp in sorted(matches))
+            choices = ", ".join(labels[fp] for fp in sorted(matches & current))
             return (
                 [],
                 "v6_disposition_target_ambiguous",
                 f"Finding target `{token}` matches multiple findings on head `{snapshot.head_sha[:12]}`. "
-                f"Use an individual finding ID ({choices}).",
+                + (
+                    f"Use an individual finding ID ({choices})."
+                    if choices
+                    else "None are current."
+                ),
             )
-        if not matches:
-            if earlier.matching_prefix(prefix, displayed=token in references):
+        if not matches & current:
+            if not matches and earlier.matching_prefix(
+                prefix, displayed=token in references
+            ):
                 return (
                     [],
                     "v6_disposition_target_earlier_head",
                     f"Finding `{token}` belongs to an earlier commit, not current head `{snapshot.head_sha[:12]}`.",
                 )
-            available = ", ".join(labels.values()) or "none"
+            available = ", ".join(labels[fp] for fp in sorted(current)) or "none"
             return (
                 [],
                 "v6_disposition_target_not_found",
@@ -1339,9 +1425,7 @@ def execute_v6_maintainer_command(
     )
     current_state = replace(
         current_state,
-        finding_targets_by_head=MappingProxyType(
-            {head_sha: tuple(f.target for f in snapshot.findings_on_head)}
-        ),
+        finding_targets_by_head=MappingProxyType({head_sha: snapshot.target_history}),
     )
     effective_complete_review = (
         has_complete_review
