@@ -1573,16 +1573,30 @@ def format_prior_findings_instructions(
     batch_paths: Collection[str] | None = None,
     max_total_bytes: int = DEFAULT_REVIEW_LIMITS.max_instructions_bytes,
 ) -> str | None:
-    """Format bounded prior-finding context for ``ReviewRequest.instructions``."""
+    """Format bounded prior-finding context for ``ReviewRequest.instructions``.
+
+    When ``batch_paths`` is provided, only prior findings targeting paths in that
+    batch are included so a batch never re-emits findings for unrelated files
+    outside its diff. Whole-PR reconciliation in ``reconcile_prior_findings``
+    still accounts for all prior findings separately.
+    """
 
     if not prior_findings:
         return base_instructions
 
-    batch_set = set(batch_paths) if batch_paths is not None else None
+    if batch_paths is not None:
+        batch_set = set(batch_paths)
+        scoped_findings: Sequence[PriorFinding] = [
+            pf for pf in prior_findings if pf.path in batch_set
+        ]
+        if not scoped_findings:
+            return base_instructions
+    else:
+        scoped_findings = prior_findings
+
     ordered = sorted(
-        prior_findings,
+        scoped_findings,
         key=lambda pf: (
-            0 if (batch_set is not None and pf.path in batch_set) else 1,
             pf.path,
             pf.line or 0,
             pf.fingerprint,

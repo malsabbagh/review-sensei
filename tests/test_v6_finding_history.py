@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 from review_sensei_github.v6_credential_matrix import WORKFLOW_READ_ONLY_SCOPES
 from review_sensei_github.v6_finding_history import (
     PriorFinding,
+    format_prior_findings_instructions,
     load_prior_finding_history,
     reconcile_prior_findings,
 )
@@ -1275,6 +1276,251 @@ class V6FindingHistoryTests(unittest.TestCase):
             self.assertEqual(reconciled_explicit.resolved_finding_fingerprints, (fp_a,))
             self.assertEqual(
                 reconciled_explicit.resolutions[0].reason, "explicit_verification"
+            )
+
+    def test_format_prior_findings_instructions_scopes_to_batch_paths(self) -> None:
+        pf_ledger = PriorFinding(
+            fingerprint="a" * 64,
+            path="src/v6_recovery_ledger.py",
+            line=42,
+            side="RIGHT",
+            body="Ledger validation defect",
+            severity="high",
+            blocking=True,
+            category="correctness",
+            prior_head_sha="1" * 40,
+        )
+        pf_event = PriorFinding(
+            fingerprint="b" * 64,
+            path="src/v6_workflow_event.py",
+            line=17,
+            side="RIGHT",
+            body="Workflow event defect",
+            severity="medium",
+            blocking=False,
+            category="correctness",
+            prior_head_sha="1" * 40,
+        )
+        findings = (pf_ledger, pf_event)
+
+        # Unbatched (batch_paths=None) retains all prior findings.
+        whole_pr = format_prior_findings_instructions(
+            findings,
+            prior_head_sha="1" * 40,
+            base_instructions="Base guidance",
+        )
+        assert whole_pr is not None
+        self.assertIn("Base guidance", whole_pr)
+        self.assertIn("<prior-finding-history", whole_pr)
+        self.assertIn("src/v6_recovery_ledger.py:42", whole_pr)
+        self.assertIn("src/v6_workflow_event.py:17", whole_pr)
+
+        # A batch covering unrelated paths gets no out-of-batch prior findings.
+        unrelated_batch = format_prior_findings_instructions(
+            findings,
+            prior_head_sha="1" * 40,
+            base_instructions="Base guidance",
+            batch_paths=("tests/test_v6_workflow_throttle_resume.py",),
+        )
+        self.assertEqual(unrelated_batch, "Base guidance")
+        self.assertIsNone(
+            format_prior_findings_instructions(
+                findings,
+                prior_head_sha="1" * 40,
+                base_instructions=None,
+                batch_paths=("tests/test_v6_workflow_throttle_resume.py",),
+            )
+        )
+        self.assertIsNone(
+            format_prior_findings_instructions(
+                findings,
+                prior_head_sha="1" * 40,
+                base_instructions=None,
+                batch_paths=(),
+            )
+        )
+
+        # A batch covering one of the prior-finding files only receives that file's findings.
+        scoped_batch = format_prior_findings_instructions(
+            findings,
+            prior_head_sha="1" * 40,
+            base_instructions=None,
+            batch_paths=("src/v6_recovery_ledger.py",),
+        )
+        assert scoped_batch is not None
+        self.assertIn("src/v6_recovery_ledger.py:42", scoped_batch)
+        self.assertNotIn("src/v6_workflow_event.py", scoped_batch)
+
+    def test_multi_batch_scopes_batch_prompts_while_preserving_carry_forward(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "repo"
+            repo_dir.mkdir()
+            _git(repo_dir, "init")
+            (repo_dir / "src").mkdir()
+            (repo_dir / "tests").mkdir()
+            (repo_dir / "src" / "alpha.py").write_text("alpha = 1\n", encoding="utf-8")
+            (repo_dir / "src" / "beta.py").write_text("beta = 1\n", encoding="utf-8")
+            (repo_dir / "tests" / "test_gamma.py").write_text(
+                "def test_ok():\n    assert True\n", encoding="utf-8"
+            )
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "base")
+            base_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            # Push 1 introduces bugs in alpha.py and beta.py.
+            (repo_dir / "src" / "alpha.py").write_text(
+                "alpha = 1 / 0\n", encoding="utf-8"
+            )
+            (repo_dir / "src" / "beta.py").write_text(
+                "beta = 2 / 0\n", encoding="utf-8"
+            )
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "push 1")
+            head1_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            comment_alpha = ReviewComment(
+                path="src/alpha.py",
+                line=1,
+                side="RIGHT",
+                body="Division by zero in alpha",
+                blocking=True,
+                severity="high",
+                category="correctness",
+            )
+            comment_beta = ReviewComment(
+                path="src/beta.py",
+                line=1,
+                side="RIGHT",
+                body="Division by zero in beta",
+                blocking=True,
+                severity="high",
+                category="correctness",
+            )
+            fp_alpha = finding_lifecycle_for_comment(comment_alpha).fingerprint
+            fp_beta = finding_lifecycle_for_comment(comment_beta).fingerprint
+
+            envelope_p1 = {
+                "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
+                "review_body": "Prior review",
+                "event": "COMMENT",
+                "comments": [
+                    {
+                        "path": "src/alpha.py",
+                        "line": 1,
+                        "side": "RIGHT",
+                        "body": comment_alpha.body,
+                    },
+                    {
+                        "path": "src/beta.py",
+                        "line": 1,
+                        "side": "RIGHT",
+                        "body": comment_beta.body,
+                    },
+                ],
+                "findings": [comment_alpha.to_dict(), comment_beta.to_dict()],
+                "review_status": "complete",
+            }
+            payload_p1 = (envelope_p1,)
+            rec_p1 = UnresolvedResultRecord(
+                record_id="res-multi-1",
+                operation_id="op-multi-1",
+                pr_head_sha=head1_sha,
+                payload_sha256=canonical_sha256(payload_p1),
+                findings_payload=payload_p1,
+                required_evidence_digests=("diff:sha256:" + ("a" * 64),),
+            )
+
+            # Push 2 fixes src/alpha.py and adds a test in tests/test_gamma.py;
+            # src/beta.py is untouched since Push 1.
+            (repo_dir / "src" / "alpha.py").write_text(
+                "alpha = 1 / 2\n", encoding="utf-8"
+            )
+            (repo_dir / "tests" / "test_gamma.py").write_text(
+                "def test_ok():\n    assert 1 == 1\n", encoding="utf-8"
+            )
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "push 2")
+            head2_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            transport = _export_transport(
+                repo_dir,
+                base_sha=base_sha,
+                head_sha=head2_sha,
+                issue_comments=[_app_issue_comment(comment_id=901, record=rec_p1)],
+            )
+            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
+                ctx = prepare_v6_fresh_analysis_context(
+                    owner=OWNER,
+                    repo=REPO,
+                    pull_request=PR_NUMBER,
+                    head_sha=head2_sha,
+                    workflow_token_transport=transport,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    allow_custom_endpoint=True,
+                    batch_max_files=1,
+                    expected_app_id=APP_ID,
+                )
+
+            self.assertEqual(len(ctx.planned_batches), 3)
+            captured_by_path: dict[tuple[str, ...], ReviewRequest] = {}
+
+            class _MultiBatchSvc:
+                def run(
+                    self, req: ReviewRequest, budget: ResourceBudget | None = None
+                ) -> SimpleNamespace:
+                    del budget
+                    # Identify batch by diff content.
+                    for batch in ctx.planned_batches:
+                        if batch.diff_text == req.diff:
+                            captured_by_path[batch.paths] = req
+                            break
+                    return SimpleNamespace(
+                        outcome=RunOutcome("reviewed", provider_calls=1),
+                        result=ReviewResult(
+                            summary="Clean batch",
+                            comments=(),
+                            provider="openai-compatible",
+                            model="gpt-4o-mini",
+                            review_status="complete",
+                        ),
+                    )
+
+            payloads, _digests, calls = analyze_v6_context(
+                replace(ctx, service=_MultiBatchSvc())
+            )
+            self.assertEqual(calls, 3)
+
+            req_alpha = captured_by_path[("src/alpha.py",)]
+            req_beta = captured_by_path[("src/beta.py",)]
+            req_gamma = captured_by_path[("tests/test_gamma.py",)]
+
+            assert req_alpha.instructions is not None
+            self.assertIn("src/alpha.py:1", req_alpha.instructions)
+            self.assertNotIn("src/beta.py", req_alpha.instructions)
+
+            assert req_beta.instructions is not None
+            self.assertIn("src/beta.py:1", req_beta.instructions)
+            self.assertNotIn("src/alpha.py", req_beta.instructions)
+
+            self.assertIsNone(req_gamma.instructions)
+
+            # Reconciliation still accounts for all prior findings across batches.
+            envelope = payloads[0]
+            self.assertEqual(envelope["resolved_finding_fingerprints"], [fp_alpha])
+            self.assertEqual(
+                {
+                    item["fingerprint"]: item["state"]
+                    for item in envelope["finding_lifecycles"]
+                },
+                {fp_alpha: "fixed", fp_beta: "still-present"},
+            )
+            self.assertEqual(len(envelope["carried_forward_findings"]), 1)
+            self.assertEqual(
+                envelope["carried_forward_findings"][0]["fingerprint"], fp_beta
             )
 
 
