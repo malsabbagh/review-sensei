@@ -388,7 +388,33 @@ class V6MaintainerLedgerRecordTests(unittest.TestCase):
                         format_v6_record_marker(record), comment_id=len(comments) + 1
                     )
                 )
+        (target,) = expected[HEAD_B]
+        decided = execute_v6_maintainer_command(
+            body=f"@reviewsensei dismiss {target} --reason Reviewed",
+            actor="owner",
+            actor_association="OWNER",
+            head_sha=HEAD_B,
+            comments=comments,
+            expected_app_id=APP_ID,
+        )
+        self.assertEqual(decided.resolved_fingerprints, (target,))
+        self.assertIsNotNone(decided.state_record)
+        comments.append(
+            _app_comment(format_v6_record_marker(decided.state_record), comment_id=5)
+        )
         restored = load_v6_maintainer_state(comments, expected_app_id=APP_ID)
+        self.assertEqual(restored.disposed_fingerprints_for_head(HEAD_B), {target})
+        self.assertFalse(restored.disposed_fingerprints_for_head(HEAD_A))
+        (original,) = expected[HEAD_A]
+        on_original = execute_v6_maintainer_command(
+            body=f"@reviewsensei dismiss {original} --reason Reviewed",
+            actor="owner",
+            actor_association="OWNER",
+            head_sha=HEAD_A,
+            comments=comments,
+            expected_app_id=APP_ID,
+        )
+        self.assertEqual(on_original.resolved_fingerprints, (original,))
         self.assertEqual(
             {
                 head: {t.instance for t in targets}
@@ -594,7 +620,7 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
             )
 
         status = "@reviewsensei review status"
-        warning = "Excluded 1 saved result manifest on this head due to a payload digest mismatch."
+        warning = "Excluded 1 saved result manifest on this head because the saved parts could not be verified."
         corrupt = [part_comment, manifest_comment, current]
         reply = run(status, corrupt).reply_body
         self.assertIn(warning, reply)
@@ -625,8 +651,12 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
             (corrupt, HEAD_B),
             ([part_comment, _human_comment(manifest_comment["body"])], HEAD_A),
         ):
-            self.assertNotIn(warning, run(status, comments, head).reply_body)
-            self.assertNotIn(warning, run(command, comments, head).reply_body)
+            self.assertNotIn(
+                "saved result manifest", run(status, comments, head).reply_body
+            )
+            self.assertNotIn(
+                "saved result manifest", run(command, comments, head).reply_body
+            )
 
     def test_status_reads_ledger_records_and_reports_remaining_batches(self) -> None:
         fp_block = _finding_fp("src/a.py", 10, "Null deref", blocking=True)
@@ -1135,14 +1165,20 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         other_head = _unresolved_record(
             head_sha=HEAD_B, op_id="other-head", findings=[earlier.to_dict()]
         )
+        checkpoint = replace(
+            output,
+            operation_id=new_plan.operation_id,
+            plan_sha256=canonical_sha256(record_to_dict(new_plan)),
+        )
         for history in (
-            (_unresolved_record(findings=[earlier.to_dict()]),),
-            (plan, output),
-            (*parts, manifest, output),
+            (_unresolved_record(findings=[earlier.to_dict()]), new_plan),
+            (plan, output, new_plan),
+            (*parts, manifest, output, new_plan),
+            (new_plan, checkpoint, replace(checkpoint, record_id="retry", attempt=2)),
         ):
             comments = [
                 _app_comment(format_v6_record_marker(r), comment_id=i)
-                for i, r in enumerate((other_head, *history, old, new_plan, saved), 1)
+                for i, r in enumerate((other_head, *history, old, saved), 1)
             ]
             for scope in (HEAD_A, None):
                 state = load_v6_maintainer_state(
@@ -1219,6 +1255,58 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
                 command.resolved_fingerprints, (finding_instance_fingerprint(latest),)
             )
 
+    def test_status_resolves_mixed_ledger_digests_only_when_unique(self) -> None:
+        findings = tuple(
+            ReviewComment("units.txt", i, f"Include unit {i}.", blocking=True)
+            for i in range(1, 5)
+        )
+        shared = finding_instance_fingerprint(findings[0])
+        unique_alias = "d" * 64
+        rows = [finding.to_dict() for finding in findings]
+        rows[1]["fingerprint"] = shared
+        rows[2]["concern"] = unique_alias
+        saved = _unresolved_record(findings=rows)
+        decisions = MaintainerStateRecord(
+            record_id="mixed-state",
+            operation_id="mixed-command",
+            pr_head_sha=HEAD_A,
+            paused=False,
+            actor="owner",
+            updated_at="2026-01-01T00:00:00Z",
+            dispositions=tuple(
+                {
+                    "fingerprint": digest,
+                    "action": "dismiss",
+                    "reason": "Reviewed",
+                    "actor": "owner",
+                    "head_sha": HEAD_A,
+                    "recorded_at": "2026-01-01T00:00:00Z",
+                }
+                for digest in (
+                    shared,
+                    unique_alias,
+                    finding_instance_fingerprint(findings[3]),
+                )
+            ),
+        )
+        reply = execute_v6_maintainer_command(
+            body="@reviewsensei review status",
+            actor="owner",
+            actor_association="OWNER",
+            head_sha=HEAD_A,
+            expected_app_id=APP_ID,
+            comments=[
+                _app_comment(format_v6_record_marker(r), comment_id=i)
+                for i, r in enumerate((saved, decisions), 1)
+            ],
+        ).reply_body
+        self.assertIn("Open blocking findings**: 2", reply)
+        self.assertIn("Ambiguous historical dispositions**: 1", reply)
+        for finding in findings[:2]:
+            self.assertIn(finding.body, reply)
+        for finding in findings[2:]:
+            self.assertNotIn(finding.body, reply)
+
     def test_status_uses_the_latest_saved_classification_of_an_instance(self) -> None:
         row = {"path": "report.txt", "line": 2, "body": "Show the unit."}
         history = []
@@ -1230,6 +1318,15 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
                 findings=[
                     {**row, "effective_blocking": blocking, "needs_human": human}
                 ],
+            )
+            envelope = record_to_dict(saved)["findings_payload"][0]
+            envelope["carried_forward_findings"] = [
+                {**row, "effective_blocking": not blocking, "needs_human": not human}
+            ]
+            saved = replace(
+                saved,
+                findings_payload=(envelope,),
+                payload_sha256=canonical_sha256([envelope]),
             )
             history.append(
                 _app_comment(format_v6_record_marker(saved), comment_id=i + 1)
@@ -1322,6 +1419,24 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
             self.assertIsNone(collision.state_record)
             unprinted = run(f"@reviewsensei override RS-{right_fp[:8]}", update)
             self.assertEqual(unprinted.diagnostic, "v6_disposition_target_not_found")
+
+            # A later alias on the very same finding widens its current label
+            # again. Both digests behind the old label still name only the left.
+            later_alias = left_fp[:8] + ("0" if left_fp[8] != "0" else "1") * 56
+            widened = _unresolved_record(
+                op_id="reclassified",
+                findings=[*extended_rows, {**left.to_dict(), "concern": later_alias}],
+            )
+            self.assertIn(
+                f"`RS-{left_fp[:10].upper()}`",
+                run("@reviewsensei review status", update, widened).reply_body,
+            )
+            self.assertEqual(
+                run(
+                    f"@reviewsensei override {longer_id}", update, widened
+                ).resolved_fingerprints,
+                (left_fp,),
+            )
 
             # The old left ID itself now names two distinct instances.
             sibling = ReviewComment("report.txt", 4, "List the units.", blocking=True)

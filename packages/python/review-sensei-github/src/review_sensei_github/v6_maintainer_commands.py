@@ -650,6 +650,69 @@ def _finding_from_mapping(
     )
 
 
+def _restore_result_manifest(
+    man: ResultManifestRecord,
+    part_map: Mapping[int, ResultPartRecord],
+    *,
+    owner: str | None,
+    repo: str | None,
+    pull_request: int | None,
+) -> UnresolvedResultRecord | None:
+    part_count = len(man.part_record_ids)
+    if any(idx not in part_map for idx in range(part_count)):
+        return None
+    ordered = [part_map[idx] for idx in range(part_count)]
+    if tuple(p.record_id for p in ordered) != man.part_record_ids:
+        return None
+    if "binding" in man.manifest:
+        if not owner or not repo or pull_request is None:
+            return None
+        return _reconstruct_partitioned_unresolved_record(
+            owner=owner,
+            repo=repo,
+            pull_request=pull_request,
+            manifest_rec=man,
+            result_parts=ordered,
+        )
+    # Historical unframed parts carry the finding rows directly.
+    findings_list: list[Mapping[str, Any]] = []
+    envelope_parts: dict[str, Any] | None = None
+    for part in ordered:
+        payload = dict(part.part_payload)
+        if "findings" in payload and isinstance(payload["findings"], (list, tuple)):
+            if envelope_parts is None:
+                envelope_parts = dict(payload)
+            else:
+                envelope_parts["findings"] = [
+                    *envelope_parts["findings"],
+                    *payload["findings"],
+                ]
+        elif "items" in payload and isinstance(payload["items"], (list, tuple)):
+            for item in payload["items"]:
+                if isinstance(item, Mapping):
+                    findings_list.append(item)
+        else:
+            findings_list.append(payload)
+    if envelope_parts is not None:
+        findings_payload: tuple[Mapping[str, Any], ...] = (envelope_parts,)
+    else:
+        findings_payload = tuple(findings_list)
+    if canonical_sha256(findings_payload) != man.payload_sha256:
+        return None
+    try:
+        return UnresolvedResultRecord(
+            record_id=man.record_id,
+            operation_id=man.operation_id,
+            pr_head_sha=man.pr_head_sha,
+            payload_sha256=man.payload_sha256,
+            findings_payload=findings_payload,
+            required_evidence_digests=man.required_evidence_digests,
+            artifact_cache_sha256=man.artifact_cache_sha256,
+        )
+    except ReviewInputError:
+        return None
+
+
 def _ordered_results(
     records: Sequence[V6LedgerRecord],
     *,
@@ -666,7 +729,7 @@ def _ordered_results(
             )[rec.part_index] = rec
 
     reconstructed: list[UnresolvedResultRecord] = []
-    digest_mismatches = 0
+    excluded_manifests = 0
     for man in records:
         if isinstance(man, UnresolvedResultRecord):
             reconstructed.append(man)
@@ -675,66 +738,14 @@ def _ordered_results(
         part_map = parts_by_op.get(
             (man.operation_id, man.pr_head_sha, man.payload_sha256), {}
         )
-        part_count = len(man.part_record_ids)
-        if any(idx not in part_map for idx in range(part_count)):
-            continue
-        ordered = [part_map[idx] for idx in range(part_count)]
-        if tuple(p.record_id for p in ordered) != man.part_record_ids:
-            continue
-        if "binding" in man.manifest:
-            if owner and repo and pull_request is not None:
-                restored = _reconstruct_partitioned_unresolved_record(
-                    owner=owner,
-                    repo=repo,
-                    pull_request=pull_request,
-                    manifest_rec=man,
-                    result_parts=ordered,
-                )
-                if restored is not None:
-                    reconstructed.append(restored)
-            continue
-        # Historical unframed parts carry the finding rows directly.
-        findings_list: list[Mapping[str, Any]] = []
-        envelope_parts: dict[str, Any] | None = None
-        for part in ordered:
-            payload = dict(part.part_payload)
-            if "findings" in payload and isinstance(payload["findings"], (list, tuple)):
-                if envelope_parts is None:
-                    envelope_parts = dict(payload)
-                else:
-                    envelope_parts["findings"] = [
-                        *envelope_parts["findings"],
-                        *payload["findings"],
-                    ]
-            elif "items" in payload and isinstance(payload["items"], (list, tuple)):
-                for item in payload["items"]:
-                    if isinstance(item, Mapping):
-                        findings_list.append(item)
-            else:
-                findings_list.append(payload)
-        if envelope_parts is not None:
-            findings_payload: tuple[Mapping[str, Any], ...] = (envelope_parts,)
-        else:
-            findings_payload = tuple(findings_list)
-        if canonical_sha256(findings_payload) != man.payload_sha256:
-            if man.pr_head_sha == head_sha:
-                digest_mismatches += 1
-            continue
-        try:
-            reconstructed.append(
-                UnresolvedResultRecord(
-                    record_id=man.record_id,
-                    operation_id=man.operation_id,
-                    pr_head_sha=man.pr_head_sha,
-                    payload_sha256=man.payload_sha256,
-                    findings_payload=findings_payload,
-                    required_evidence_digests=man.required_evidence_digests,
-                    artifact_cache_sha256=man.artifact_cache_sha256,
-                )
-            )
-        except ReviewInputError:
-            continue
-    return reconstructed, digest_mismatches
+        restored = _restore_result_manifest(
+            man, part_map, owner=owner, repo=repo, pull_request=pull_request
+        )
+        if restored is not None:
+            reconstructed.append(restored)
+        elif man.pr_head_sha == head_sha:
+            excluded_manifests += 1
+    return reconstructed, excluded_manifests
 
 
 def _batch_plans_newest_first(
@@ -786,15 +797,15 @@ class _LedgerHeadSnapshot:
     progress_hints: tuple[AdvisoryProgressHint, ...]
     unresolved_records: tuple[UnresolvedResultRecord, ...]
     review_statuses: tuple[str, ...]
-    manifest_digest_mismatches: int
+    excluded_manifests: int
 
     @property
     def manifest_warning(self) -> str:
-        count = self.manifest_digest_mismatches
+        count = self.excluded_manifests
         if not count:
             return ""
         noun = "manifest" if count == 1 else "manifests"
-        return f"Excluded {count} saved result {noun} on this head due to a payload digest mismatch."
+        return f"Excluded {count} saved result {noun} on this head because the saved parts could not be verified."
 
 
 def _collect_ledger_snapshot(
@@ -810,7 +821,7 @@ def _collect_ledger_snapshot(
     expected_bot_user_id: int | None = None,
 ) -> _LedgerHeadSnapshot:
     all_records = [rec for _, _, rec in records_with_meta]
-    unresolved_all, digest_mismatches = _ordered_results(
+    unresolved_all, excluded_manifests = _ordered_results(
         all_records,
         head_sha=head_sha,
         owner=owner,
@@ -1009,7 +1020,7 @@ def _collect_ledger_snapshot(
         progress_hints=tuple(hints_on_head),
         unresolved_records=tuple(unresolved_on_head),
         review_statuses=tuple(review_statuses),
-        manifest_digest_mismatches=digest_mismatches,
+        excluded_manifests=excluded_manifests,
     )
 
 

@@ -148,6 +148,14 @@ class V6PostDeliveryOutcome:
     diagnostics: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class _PreparedReview:
+    result: ReviewResult
+    targets: FindingTargets
+    has_envelope: bool
+    inventory_sha256: str | None
+
+
 @dataclass
 class V6ApprovalWriter:
     """Share the active writer fence and the approval's release evidence with the runner."""
@@ -877,41 +885,18 @@ def _publish_check_run(
     outcome_status: str,
     recovery_outcome: RecoveryOutcome | None,
     configuration: ProductConfiguration,
-    finding_diagnostics: list[str],
+    review: _PreparedReview | None,
     now_epoch: float | None,
     maintainer_state: V6MaintainerState | None = None,
-    disposed_fps: frozenset[str] = frozenset(),
-    cleared_human_fps: frozenset[str] = frozenset(),
-    inventory_sha256: str | None = None,
-    published_payloads: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[int | None, str | None, tuple[str, ...]]:
     policy = _review_policy(configuration)
-    effective_payloads: Sequence[Mapping[str, Any]] | None = published_payloads
-    if effective_payloads is None and isinstance(recovery_outcome, RecoveryCompleted):
-        effective_payloads = recovery_outcome.published_payloads
-    if outcome_status == "completed" and effective_payloads is not None:
-        result, _, raw_comments, envelope_inv_sha = (
-            _reconstruct_review_envelope_details(effective_payloads)
-        )
-        effective_result = _apply_maintainer_clearances(
-            result,
-            raw_comments,
-            targets=_review_finding_targets(
-                result,
-                raw_comments,
-                maintainer_state,
-                head_sha,
-                diagnostics=finding_diagnostics,
-            ),
-            disposed_fps=disposed_fps,
-            cleared_human_fps=cleared_human_fps,
-        )
-        effective_inv_sha = inventory_sha256 or envelope_inv_sha
+    if outcome_status == "completed" and review is not None:
+        effective_result = review.result
         cov_accepted, mixed_satisfied = _effective_coverage_flags(
             effective_result,
             head_sha=head_sha,
             maintainer_state=maintainer_state,
-            inventory_sha256=effective_inv_sha,
+            inventory_sha256=review.inventory_sha256,
         )
         if cov_accepted:
             check_outcome = review_check_outcome(
@@ -1377,7 +1362,7 @@ def _maybe_publish_approval(
     event: GitHubEventKind,
     visibility: RepositoryVisibility,
     granted_scopes: Collection[str],
-    recovery_outcome: RecoveryCompleted | None,
+    prepared: _PreparedReview,
     expected_app_id: int | None,
     expected_bot_login: str | None,
     expected_bot_user_id: int | None,
@@ -1385,47 +1370,20 @@ def _maybe_publish_approval(
     maintainer_state: V6MaintainerState | None = None,
     disposed_fps: frozenset[str] = frozenset(),
     cleared_human_fps: frozenset[str] = frozenset(),
-    inventory_sha256: str | None = None,
-    published_payloads: Sequence[Mapping[str, Any]] | None = None,
     writer: V6ApprovalWriter | None = None,
     check_confirmed: bool = True,
     current_binding: V6ReviewBinding | None = None,
     read_comments: Callable[[], Sequence[Mapping[str, Any]]],
-    finding_diagnostics: list[str],
 ) -> tuple[int | None, tuple[str, ...]]:
-    effective_payloads = (
-        published_payloads
-        if published_payloads is not None
-        else (
-            recovery_outcome.published_payloads if recovery_outcome is not None else ()
-        )
-    )
-    result, has_envelope, raw_comments, envelope_inv_sha = (
-        _reconstruct_review_envelope_details(effective_payloads)
-    )
-    if not has_envelope:
+    if not prepared.has_envelope:
         return None, ("review_incomplete",)
-
-    targets = _review_finding_targets(
-        result,
-        raw_comments,
-        maintainer_state,
-        head_sha,
-        diagnostics=finding_diagnostics,
-    )
-    effective_result = _apply_maintainer_clearances(
-        result,
-        raw_comments,
-        targets=targets,
-        disposed_fps=disposed_fps,
-        cleared_human_fps=cleared_human_fps,
-    )
-    effective_inv_sha = inventory_sha256 or envelope_inv_sha
+    targets = prepared.targets
+    effective_result = prepared.result
     cov_accepted, mixed_satisfied = _effective_coverage_flags(
         effective_result,
         head_sha=head_sha,
         maintainer_state=maintainer_state,
-        inventory_sha256=effective_inv_sha,
+        inventory_sha256=prepared.inventory_sha256,
     )
 
     app_slug = expected_bot_login or _DEFAULT_APP_SLUG
@@ -1644,7 +1602,8 @@ def _maybe_publish_approval(
             now_epoch=now_epoch,
             disposed_fps=disposed_instances,
             current_disposed_instances=disposed_instances.intersection(
-                finding_instance_fingerprint(comment) for comment in result.comments
+                finding_instance_fingerprint(comment)
+                for comment in effective_result.comments
             ),
             cleared_human_fps=targets.cleared_instances(cleared_human_fps),
             legacy_finding=legacy_finding,
@@ -2446,52 +2405,6 @@ def run_v6_post_delivery(
     )
     cleared_human_fps = param_reassessed | state_reassessed
 
-    thread_payloads: Sequence[Mapping[str, Any]] = (
-        recovery_outcome.published_payloads
-        if isinstance(recovery_outcome, RecoveryCompleted)
-        else ()
-    )
-    if (
-        outcome_status == "completed"
-        and (
-            isinstance(recovery_outcome, RecoveryCompleted)
-            or bool(extra_resolved_fingerprints)
-        )
-        and _has_capability(capabilities, "thread_resolve")
-    ):
-        thread_result, _, raw_findings, _ = _reconstruct_review_envelope_details(
-            review_published_payloads
-            if review_published_payloads is not None
-            else thread_payloads
-        )
-        resolved_thread_ids, thread_diags = _resolve_threads(
-            dual_client=dual_client,
-            owner=owner,
-            repo=repo,
-            repository_id=repository_id,
-            pull_request=pull_request,
-            event=event,
-            visibility=visibility,
-            granted_scopes=granted_scopes,
-            effect_kind=effect_kind,
-            effect_endpoint_id=effect_endpoint_id,
-            published_payloads=thread_payloads,
-            app_slug=app_slug,
-            now_epoch=now_epoch,
-            disposed_fps=disposed_fps,
-            cleared_human_fps=cleared_human_fps,
-            extra_resolved_fingerprints=extra_resolved_fingerprints,
-            head_sha=head_sha,
-            targets=_review_finding_targets(
-                thread_result,
-                raw_findings,
-                maintainer_state,
-                head_sha,
-                diagnostics=diagnostics,
-            ),
-        )
-        diagnostics.extend(thread_diags)
-
     allow_check_and_approval = (
         not _is_reply_effect(effect_kind, effect_endpoint_id)
         or review_published_payloads is not None
@@ -2573,6 +2486,60 @@ def run_v6_post_delivery(
             ):
                 effective_review_payloads = ()
 
+    @cache
+    def prepare_review() -> _PreparedReview:
+        result, has_envelope, rows, envelope_inventory = (
+            _reconstruct_review_envelope_details(effective_review_payloads or ())
+        )
+        targets = _review_finding_targets(
+            result, rows, maintainer_state, head_sha, diagnostics=diagnostics
+        )
+        cleared = _apply_maintainer_clearances(
+            result,
+            rows,
+            disposed_fps=disposed_fps,
+            cleared_human_fps=cleared_human_fps,
+            targets=targets,
+        )
+        return _PreparedReview(
+            cleared, targets, has_envelope, inventory_sha256 or envelope_inventory
+        )
+
+    thread_payloads: Sequence[Mapping[str, Any]] = (
+        recovery_outcome.published_payloads
+        if isinstance(recovery_outcome, RecoveryCompleted)
+        else ()
+    )
+    if (
+        outcome_status == "completed"
+        and (
+            isinstance(recovery_outcome, RecoveryCompleted)
+            or bool(extra_resolved_fingerprints)
+        )
+        and _has_capability(capabilities, "thread_resolve")
+    ):
+        resolved_thread_ids, thread_diags = _resolve_threads(
+            dual_client=dual_client,
+            owner=owner,
+            repo=repo,
+            repository_id=repository_id,
+            pull_request=pull_request,
+            event=event,
+            visibility=visibility,
+            granted_scopes=granted_scopes,
+            effect_kind=effect_kind,
+            effect_endpoint_id=effect_endpoint_id,
+            published_payloads=thread_payloads,
+            app_slug=app_slug,
+            now_epoch=now_epoch,
+            disposed_fps=disposed_fps,
+            cleared_human_fps=cleared_human_fps,
+            extra_resolved_fingerprints=extra_resolved_fingerprints,
+            head_sha=head_sha,
+            targets=prepare_review().targets,
+        )
+        diagnostics.extend(thread_diags)
+
     if _has_capability(capabilities, "check_publish") and allow_check_and_approval:
         check_run_id, check_conclusion, check_diags = _publish_check_run(
             dual_client=dual_client,
@@ -2585,13 +2552,11 @@ def run_v6_post_delivery(
             outcome_status=outcome_status,
             recovery_outcome=recovery_outcome,
             configuration=effective_config,
-            finding_diagnostics=diagnostics,
+            review=prepare_review()
+            if outcome_status == "completed" and effective_review_payloads is not None
+            else None,
             now_epoch=now_epoch,
             maintainer_state=maintainer_state,
-            disposed_fps=disposed_fps,
-            cleared_human_fps=cleared_human_fps,
-            inventory_sha256=inventory_sha256,
-            published_payloads=effective_review_payloads,
         )
         diagnostics.extend(check_diags)
 
@@ -2618,7 +2583,7 @@ def run_v6_post_delivery(
                 event=event,
                 visibility=visibility,
                 granted_scopes=granted_scopes,
-                recovery_outcome=effective_review_outcome,
+                prepared=prepare_review(),
                 expected_app_id=expected_app_id,
                 expected_bot_login=expected_bot_login,
                 expected_bot_user_id=expected_bot_user_id,
@@ -2626,12 +2591,9 @@ def run_v6_post_delivery(
                 maintainer_state=maintainer_state,
                 disposed_fps=disposed_fps,
                 cleared_human_fps=cleared_human_fps,
-                inventory_sha256=inventory_sha256,
-                published_payloads=effective_review_payloads,
                 writer=approval_writer,
                 current_binding=current_binding,
                 read_comments=read_comments,
-                finding_diagnostics=diagnostics,
                 check_confirmed=not _has_capability(capabilities, "check_publish")
                 or check_conclusion == "success",
             )

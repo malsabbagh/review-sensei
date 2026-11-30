@@ -21,7 +21,11 @@ from review_sensei_github.cli import main as github_cli
 from review_sensei_github.errors import GitHubResponseTooLargeError
 from review_sensei_github.http import GitHubHttp
 from review_sensei_github.v6_coordinator_client import V6CoordinatorClient
-from review_sensei_github.v6_credential_matrix import GitHubEventKind
+from review_sensei_github.v6_credential_matrix import (
+    WORKFLOW_READ_ONLY_SCOPES,
+    GitHubEventKind,
+    RepositoryVisibility,
+)
 from review_sensei_github.v6_fresh_analysis import (
     V6FreshAnalysisContext,
     V6PlannedBatch,
@@ -30,12 +34,20 @@ from review_sensei_github.v6_fresh_analysis import (
     compute_trusted_policy_and_config_digests,
     filtered_hosted_environ,
 )
-from review_sensei_github.v6_maintainer_commands import load_v6_maintainer_state
+from review_sensei_github.v6_maintainer_commands import (
+    V6MaintainerDisposition,
+    V6MaintainerState,
+    load_v6_maintainer_state,
+)
 from review_sensei_github.v6_pilot_runner import (
     V6PilotRunConfig,
     run_v6_pilot,
 )
-from review_sensei_github.v6_recovery_engine import _split_batch_plan_into_parts
+from review_sensei_github.v6_post_delivery import V6ApprovalWriter, run_v6_post_delivery
+from review_sensei_github.v6_recovery_engine import (
+    RecoveryCompleted,
+    _split_batch_plan_into_parts,
+)
 from review_sensei_github.v6_recovery_ledger import (
     BatchOutputRecord,
     BatchPlanRecord,
@@ -51,7 +63,10 @@ from review_sensei_github.v6_recovery_ledger import (
     format_v6_record_marker,
     record_to_dict,
 )
-from review_sensei_github.v6_transport import DEFAULT_APP_CHECKPOINT_RESERVE
+from review_sensei_github.v6_transport import (
+    DEFAULT_APP_CHECKPOINT_RESERVE,
+    DualCredentialGitHubClient,
+)
 from review_sensei_github.v6_workflow_event import resolve_workflow_event
 
 from review_sensei.bounded_evidence import evidence_manifest, partition_evidence
@@ -367,6 +382,7 @@ class _Wave2BHarness(unittest.TestCase):
         inventory_sha256: str | None = None,
         include_binding: bool = True,
         review_head: str = HEAD_A,
+        suffix: str | None = None,
     ) -> list[str]:
         result = ReviewResult(
             summary="Review complete",
@@ -397,7 +413,8 @@ class _Wave2BHarness(unittest.TestCase):
         if inventory_sha256 is not None:
             env["inventory_sha256"] = inventory_sha256
         final_payloads = (env,)
-        suffix = "initial" if review_head == HEAD_A else review_head
+        if suffix is None:
+            suffix = "initial" if review_head == HEAD_A else review_head
         operation_id = f"op-{suffix}-review"
         rec = UnresolvedResultRecord(
             record_id=f"unresolved:{operation_id}",
@@ -628,6 +645,64 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertEqual(verified["approval_review_id"], self.pr.reviews[-1]["id"])
         self.assertEqual(
             [r["state"] for r in self.pr.reviews], ["COMMENTED", "APPROVED"]
+        )
+
+    def test_status_counts_excluded_framed_manifests_once_without_changing_targets(
+        self,
+    ) -> None:
+        current = ReviewComment("units.txt", 2, "Show the units.", blocking=True)
+        excluded = ReviewComment("totals.txt", 3, "Show the totals.", blocking=True)
+        self._seed_review_envelope_and_thread(comments=(current,))
+        (result,) = extract_v6_record_markers(self.pr.comments.pop(0)["body"])
+        self._append_partitioned_result(result)
+        envelope = record_to_dict(result)["findings_payload"][0]
+        envelope["findings"] = [excluded.to_dict()]
+        damaged = replace(
+            result,
+            findings_payload=(envelope,),
+            payload_sha256=canonical_sha256([envelope]),
+            operation_id="damaged",
+        )
+        damaged_id = self._append_partitioned_result(damaged)
+        part_comment = next(c for c in self.pr.comments if c["id"] == damaged_id)
+        (part,) = extract_v6_record_markers(part_comment["body"])
+        part_comment["body"] = format_v6_record_marker(
+            replace(part, part_sha256="0" * 64)
+        )
+        missing_id = self._append_partitioned_result(
+            replace(damaged, operation_id="missing")
+        )
+        self.pr.comments = [c for c in self.pr.comments if c["id"] != missing_id]
+        warning = "Excluded 2 saved result manifests on this head because the saved parts could not be verified."
+        self.source_comment.update(id=724, body="@reviewsensei review status")
+        rc, status = self._invoke_cli("issue_comment")
+        self.assertEqual(rc, 0, status)
+        status_body = self.pr.comments[-1]["body"]
+        self.assertIn("Open blocking findings**: 1", status_body)
+        self.assertIn(current.body, status_body)
+
+        self.source_comment.update(
+            id=725,
+            body=f"@reviewsensei dismiss {finding_instance_fingerprint(excluded)} --reason Reviewed",
+        )
+        rc, missing = self._invoke_cli("issue_comment")
+        self.assertEqual(rc, 0, missing)
+        self.assertEqual(missing["diagnostic"], "v6_disposition_target_not_found")
+        for reply in (status_body, self.pr.comments[-1]["body"]):
+            self.assertEqual(reply.count(warning), 1)
+            for detail in (
+                excluded.path,
+                excluded.body,
+                damaged.payload_sha256,
+                damaged.operation_id,
+            ):
+                self.assertNotIn(detail, reply)
+        self.assertFalse(
+            any(
+                isinstance(r, MaintainerStateRecord)
+                for c in self.pr.comments
+                for r in extract_v6_record_markers(c["body"], strict=False)
+            )
         )
 
     def test_verify_holds_when_latest_partition_is_unreceipted_or_incomplete(
@@ -1355,6 +1430,84 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertEqual(decided["check_conclusion"], "failure")
         self.assertNotIn("approval_review_id", decided)
         self.assertNotEqual(first, second)
+
+    def test_replayed_receipt_uses_confirmed_review_for_all_three_effects(self) -> None:
+        self._seed_review_envelope_and_thread(comments=())
+        (receipt,) = extract_v6_record_markers(self.pr.comments[-1]["body"])
+        finding = ReviewComment("units.txt", 2, "Show the units.", blocking=True)
+        (instance,) = self._seed_review_envelope_and_thread(
+            comments=(finding,), suffix="later"
+        )
+        decision = V6MaintainerDisposition(
+            fingerprint=instance,
+            action="dismiss",
+            reason="Reviewed",
+            actor="maintainer",
+            head_sha=HEAD_A,
+            recorded_at="2026-01-01T00:00:00Z",
+        )
+        outcome = run_v6_post_delivery(
+            dual_client=DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(self.pr.handle_wf),
+                broker_app_transport=_ScriptedTransport(self.pr.handle_app),
+            ),
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish", "thread_resolve"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id=receipt.operation_id,
+                pr_head_sha=HEAD_A,
+                receipt=receipt,
+                github_effect_id=receipt.github_effect_id,
+                reconciled_from_existing_effect=True,
+                used_pr_resident_result=True,
+                published_payloads=(),
+            ),
+            configuration=_load_trusted_configuration(self.tmp),
+            expected_app_id=APP_ID,
+            maintainer_state=V6MaintainerState(
+                head_sha=HEAD_A, dispositions=(decision,)
+            ),
+            extra_resolved_fingerprints=(instance,),
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+        )
+        self.assertEqual(outcome.resolved_thread_ids, ("THREAD-1",))
+        self.assertEqual(outcome.check_conclusion, "success")
+        self.assertEqual(outcome.approval_review_id, self.pr.reviews[-1]["id"])
+        self.assertEqual(self.pr.reviews[-1]["state"], "APPROVED")
+
+    def test_current_v2_thread_can_resolve_after_an_unreadable_instance_marker(
+        self,
+    ) -> None:
+        comments = tuple(
+            ReviewComment("units.txt", 2, text, blocking=True, needs_human=True)
+            for text in ("Show the scale.", "Show the units.")
+        )
+        instances = self._seed_review_envelope_and_thread(comments=comments)
+        first, second = (t["comments"]["nodes"][0] for t in self.pr.review_threads)
+        for root, comment in zip((first, second), comments):
+            prose, _, group = root["body"].rsplit("\n\n", 2)
+            self.assertEqual(prose, comment.body)
+            self.assertIn("human=true", group)
+            root["body"] = f"{prose}\n\n{group}"
+        first["body"] = first["body"].replace(
+            "\n\n", "\n\n<!-- reviewsensei:instance:v1 incomplete -->\n\n"
+        )
+        targets = " ".join(assign_finding_identifiers(instances).values())
+        self.source_comment.update(id=726, body=f"@reviewsensei override {targets}")
+        rc, outcome = self._invoke_cli("issue_comment")
+        self.assertEqual(rc, 0, outcome)
+        self.assertEqual(outcome["resolved_thread_ids"], ["THREAD-2"])
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+        self.assertEqual(outcome["check_conclusion"], "success")
+        self.assertNotIn("approval_review_id", outcome)
 
     def test_current_disposition_keeps_historical_marker_without_its_receipt_open(
         self,

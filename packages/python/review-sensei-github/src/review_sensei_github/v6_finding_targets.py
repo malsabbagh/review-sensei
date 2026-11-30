@@ -62,11 +62,9 @@ class FindingTargets:
         return {fp: self._labels[fp] for fp in sorted(self.instances)}
 
     def matching_prefix(self, prefix: str, *, displayed: bool) -> set[str]:
+        digests = [digest for digest in self.by_digest if digest.startswith(prefix)]
         matches = {
-            instance
-            for digest, instances in self.by_digest.items()
-            if digest.startswith(prefix)
-            for instance in instances
+            instance for digest in digests for instance in self.by_digest[digest]
         }
 
         if (
@@ -74,8 +72,25 @@ class FindingTargets:
             and len(matches) == 1
             and len(prefix) != 6
             and prefix not in self.by_digest
+            and f"RS-{prefix.upper()}" not in self._labels.values()
         ):
-            if f"RS-{prefix.upper()}" not in self._labels.values():
+            # A later alias of the same instance can widen a printed ID again.
+            # Require evidence of the collision that produced its earlier width.
+            sibling = next(
+                (
+                    d
+                    for d in self.by_digest
+                    if d.startswith(prefix[:-2]) and not d.startswith(prefix)
+                ),
+                None,
+            )
+            if (
+                sibling is None
+                or assign_finding_identifiers(
+                    (digests[0], sibling), full_fingerprint_on_collision=True
+                )[digests[0]]
+                != f"RS-{prefix.upper()}"
+            ):
                 return set()
         return matches
 
