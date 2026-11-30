@@ -682,9 +682,9 @@ def _resolve_threads(
             now_epoch=now_epoch,
         )
     except (GitHubHTTPError, ReviewSenseiError):
-        return (), ("thread_resolution_lookup_failed",)
+        return (), (*diagnostics, "thread_resolution_lookup_failed")
     if nodes is None:
-        return (), ("thread_resolution_lookup_failed",)
+        return (), (*diagnostics, "thread_resolution_lookup_failed")
 
     fingerprint_targets = target_fingerprints | reply_targets
     candidate_ids: list[str] = []
@@ -719,7 +719,7 @@ def _resolve_threads(
         try:
             finding = evidence.classify_thread(node, root, disposed_fps)
         except (GitHubHTTPError, ReviewSenseiError, OSError):
-            return (), ("thread_resolution_lookup_failed",)
+            return (), (*diagnostics, "thread_resolution_lookup_failed")
         fixed = bool(finding.fingerprints & target_fingerprints)
         reassessed = bool(finding.fingerprints & reply_targets)
         if not (root_targeted or fixed or reassessed):
@@ -2501,6 +2501,12 @@ def run_v6_post_delivery(
     effective_review_outcome = (
         recovery_outcome if isinstance(recovery_outcome, RecoveryCompleted) else None
     )
+    delivered_payloads = (
+        effective_review_outcome.published_payloads
+        if effective_review_outcome is not None
+        else None
+    )
+    reply_effect = _is_reply_effect(effect_kind, effect_endpoint_id)
     head_mismatch = (
         effective_review_outcome is not None
         and effective_review_outcome.pr_head_sha != head_sha
@@ -2526,9 +2532,7 @@ def run_v6_post_delivery(
             granted_scopes=granted_scopes,
             effect_kind=effect_kind,
             effect_endpoint_id=effect_endpoint_id,
-            published_payloads=effective_review_outcome.published_payloads
-            if effective_review_outcome is not None
-            else (),
+            published_payloads=delivered_payloads or (),
             app_slug=app_slug,
             now_epoch=now_epoch,
             disposed_fps=disposed_fps,
@@ -2537,18 +2541,11 @@ def run_v6_post_delivery(
         )
         diagnostics.extend(thread_diags)
 
-    allow_check_and_approval = (
-        not _is_reply_effect(effect_kind, effect_endpoint_id)
-        or review_published_payloads is not None
-    )
+    allow_check_and_approval = not reply_effect or review_published_payloads is not None
     effective_review_payloads: Sequence[Mapping[str, Any]] | None = (
         review_published_payloads
         if review_published_payloads is not None
-        else (
-            effective_review_outcome.published_payloads
-            if effective_review_outcome is not None
-            else None
-        )
+        else delivered_payloads
     )
 
     approval_evidence_diagnostic = None
@@ -2612,11 +2609,26 @@ def run_v6_post_delivery(
                 effective_review_payloads = ()
 
     if effective_review_payloads and allow_check_and_approval:
+        verdict_hold = None
         try:
+            # A review delivery supplies its own findings. A reply can use a
+            # separate review as the basis for a verdict.
+            if (
+                not reply_effect
+                and delivered_payloads
+                and delivered_payloads is not effective_review_payloads
+            ):
+                require_saved_review_classification(delivered_payloads)
+                if review_published_payloads is not None and canonical_sha256(
+                    _to_json_compatible(delivered_payloads)
+                ) != canonical_sha256(_to_json_compatible(review_published_payloads)):
+                    verdict_hold = "approval_review_result_unverified"
             require_saved_review_classification(effective_review_payloads)
         except ReviewInputError:
-            approval_evidence_diagnostic = "v6_batch_findings_unverified"
-            diagnostics.append(approval_evidence_diagnostic)
+            verdict_hold = "v6_batch_findings_unverified"
+        if verdict_hold is not None:
+            approval_evidence_diagnostic = verdict_hold
+            diagnostics.append(verdict_hold)
             effective_review_payloads = ()
 
     if _has_capability(capabilities, "check_publish") and allow_check_and_approval:

@@ -45,6 +45,7 @@ from .v6_credential_matrix import (
     authorize_v6_endpoint_credential,
 )
 from .v6_fresh_analysis import (
+    V6_FINDING_CLASSIFICATION,
     V6FreshAnalysisContext,
     V6FreshAnalysisError,
     V6PartialBatchError,
@@ -3955,10 +3956,11 @@ class V6RecoveryEngine:
                     missing_evidence=missing,
                     zero_model_calls_started=True,
                 )
-        # Batch assembly always records the file inventory. Standalone COMMENT
-        # payloads can be delivered independently of any check or approval.
+        # Batch assembly records the inventory and a versioned classification.
+        # Legacy COMMENT deliveries can carry unrelated extension metadata.
         if request.fresh_analysis_context_loader is not None or any(
-            "file_inventory" in payload or "finding_classification" in payload
+            "file_inventory" in payload
+            or payload.get("finding_classification") == V6_FINDING_CLASSIFICATION
             for payload in result.findings_payload
         ):
             try:

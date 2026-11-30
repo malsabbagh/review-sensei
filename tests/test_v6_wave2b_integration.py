@@ -36,7 +36,10 @@ from review_sensei_github.v6_pilot_runner import (
     V6PilotRunConfig,
     run_v6_pilot,
 )
-from review_sensei_github.v6_recovery_engine import _split_batch_plan_into_parts
+from review_sensei_github.v6_recovery_engine import (
+    _effect_tag,
+    _split_batch_plan_into_parts,
+)
 from review_sensei_github.v6_recovery_ledger import (
     BatchOutputRecord,
     BatchPlanRecord,
@@ -409,9 +412,9 @@ class _Wave2BHarness(unittest.TestCase):
             required_evidence_digests=tuple(digests),
         )
         self.pr.add_comment(format_v6_record_marker(rec), is_app=True)
-        tag = f"<!-- reviewsensei:v6:effect op={rec.operation_id} sha256={rec.payload_sha256} -->"
+        tag = _effect_tag(rec.operation_id, rec.payload_sha256)
         native = self.pr.add_review(
-            f"Review complete\n\n{tag}",
+            f"{env['review_body'].rstrip()}\n\n{tag}",
             commit_id=review_head,
             is_app=True,
             state="COMMENTED",
@@ -823,6 +826,36 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             "approval_blocking_thread_open", fresh["post_delivery_diagnostics"]
         )
         self.assertNotIn("approval_review_id", fresh)
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+
+    def test_historical_inline_requires_agreeing_base_tags(self) -> None:
+        note = ReviewComment(path="a.py", line=1, body="Fixture note", blocking=False)
+        self._seed_review_envelope_and_thread(comments=(note,), review_head="e" * 40)
+        marker = self.pr.comments[0]
+        (saved,) = extract_v6_record_markers(marker["body"])
+        self.assertIn(f"v6:base_sha:{BASE_SHA}", saved.required_evidence_digests)
+
+        def with_base_alias(base: str) -> str:
+            record = replace(
+                saved,
+                required_evidence_digests=(
+                    *saved.required_evidence_digests,
+                    f"v6:base:{base}",
+                ),
+            )
+            return format_v6_record_marker(record)
+
+        with patch.dict(marker, body=with_base_alias("c" * 40)):
+            held = self._rescan_above_original_thread()
+        self.assertIn(
+            "approval_thread_classification_unverified",
+            held["post_delivery_diagnostics"],
+        )
+        self.assertNotIn("approval_review_id", held)
+        with patch.dict(marker, body=with_base_alias(BASE_SHA)):
+            rc, verified = self._verify(620)
+        self.assertEqual(rc, 0, verified)
+        self.assertEqual(verified["approval_review_id"], self.pr.reviews[-1]["id"])
         self.assertFalse(self.pr.review_threads[0]["isResolved"])
 
     def test_unclassified_scoped_advisory_needs_a_matching_whole_finding_disposition(
@@ -1882,6 +1915,8 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
                 "blocking",
                 "effective_blocking",
                 "needs_human",
+                "path",
+                "body",
             ):
                 if missing == "finding_classification":
                     payloads = ({k: v for k, v in envelope.items() if k != missing},)
@@ -2039,8 +2074,12 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
                 {**current, "blocking": "false"},
                 {k: v for k, v in current.items() if k != "effective_blocking"},
                 {**current, "needs_human": 0},
+                {k: v for k, v in current.items() if k != "path"},
+                {k: v for k, v in current.items() if k != "body"},
+                {**current, "line": "abc"},
+                {**current, "unexpected_field": True},
             )
-            for source_id, finding in enumerate(cases, start=423):
+            for source_id, finding in enumerate(cases, start=630):
                 record = replace(output, findings=(finding,))
                 self.source_comment.update(id=source_id, body="@reviewsensei verify")
                 with (
