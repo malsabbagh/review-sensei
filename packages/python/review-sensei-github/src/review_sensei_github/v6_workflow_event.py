@@ -10,6 +10,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, TypeGuard
+from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from review_sensei.configuration import ProductConfiguration
@@ -27,10 +28,15 @@ from .conversation import (
     authorized_human_comment,
     has_standalone_sensei_mention,
 )
-from .errors import GitHubConversationError, GitHubHTTPError
+from .errors import (
+    GitHubConversationError,
+    GitHubHTTPError,
+    GitHubHTTPPermissionError,
+    GitHubHTTPRateLimitError,
+)
 from .http import GitHubHttp
 from .trigger import issue_comment_requests_remaining, resolve_issue_comment
-from .v6_credential_matrix import GitHubEventKind
+from .v6_credential_matrix import CredentialKind, GitHubEventKind
 from .v6_fresh_analysis import (
     V6FreshAnalysisError,
     _load_trusted_configuration,
@@ -44,6 +50,7 @@ from .v6_reply_reassessment import (
     load_v6_reassessment_context,
     reassess_v6_human_reply,
 )
+from .v6_transport import classify_github_response
 
 COMMENT_EVENTS = {
     GitHubEventKind.ISSUE_COMMENT,
@@ -71,6 +78,22 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
+class _WorkflowEventHttp(GitHubHttp):
+    def _check_rate_limit(self, error: HTTPError, body: str) -> None:
+        if error.code in (403, 429):
+            try:
+                classify_github_response(
+                    error.code,
+                    error.headers,
+                    body,
+                    credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
+                    endpoint_id="workflow_event_read",
+                )
+            except GitHubHTTPPermissionError:
+                # A genuine permission denial remains a status for the endpoint's own check.
+                pass
+
+
 def workflow_reader(api_url: str, repository: str) -> GitHubHttp:
     """Constrain all context preparation, including pagination, to same-repo GETs."""
     prefix = api_url.rstrip("/") + "/repos/" + repository + "/"
@@ -81,7 +104,7 @@ def workflow_reader(api_url: str, repository: str) -> GitHubHttp:
             raise refuse("v6_untrusted_context_request")
         return opener.open(req, timeout=timeout)
 
-    return GitHubHttp(api_url=api_url, opener=read)
+    return _WorkflowEventHttp(api_url=api_url, opener=read)
 
 
 @dataclass(frozen=True)
@@ -323,6 +346,8 @@ def resolve_workflow_event(
                 expected_head_sha=head,
                 defer_evidence=defer,
             )
+        except GitHubHTTPRateLimitError:
+            raise
         except (GitHubConversationError, GitHubHTTPError) as exc:
             raise refuse("v6_mention_binding_invalid") from exc
         if not isinstance(result, PreparedConversation):

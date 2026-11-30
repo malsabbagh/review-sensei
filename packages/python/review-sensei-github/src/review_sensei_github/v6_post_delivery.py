@@ -86,7 +86,8 @@ from .v6_recovery_engine import (
     _approval_effect_matches,
     _definitive_rejection_diagnostic,
     _effect_tag,
-    verify_write_response_readback,
+    _ThrottlePausedSignal,
+    confirm_publication_record,
 )
 from .v6_recovery_ledger import (
     BatchPlanManifestRecord,
@@ -107,6 +108,7 @@ from .v6_recovery_ledger import (
     redact_secrets,
     verify_app_authored_record,
 )
+from .v6_throttle_resume import within_workflow_window
 from .v6_transport import DualCredentialGitHubClient
 
 _MENTION_REPLY_SCHEMA = "reviewsensei:v6:mention-reply:v1"
@@ -155,6 +157,7 @@ class V6PostDeliveryOutcome:
     approval_review_id: int | None = None
     resolved_thread_ids: tuple[str, ...] = ()
     diagnostics: tuple[str, ...] = ()
+    throttle_pause: RecoveryPaused | None = None
 
 
 @dataclass(frozen=True)
@@ -905,6 +908,13 @@ def _paused_check_outcome(paused: RecoveryPaused, *, policy: str) -> CheckOutcom
         f"Rerun command: `{rerun_cmd}`. "
         f"Resume window: after {resume_iso} (epoch {int(paused.resume_after_epoch)})."
     )
+    if paused.workflow_checkpoint is not None and within_workflow_window(
+        paused.workflow_checkpoint
+    ):
+        summary = (
+            f"GitHub throttled this review. The workflow will attempt one resume after {resume_iso}. "
+            f"If the workflow stops, rerun it after that time."
+        )
     if policy == "advisory":
         summary += " Advisory mode does not impose a merge gate."
     return CheckOutcome(
@@ -1434,6 +1444,7 @@ class _ReviewEvidence:
     configured_bot_id: int | None
     fetch_comments: Callable[[], Sequence[Mapping[str, Any]]]
     fetch_reviews: Callable[[], list[Mapping[str, Any]] | None]
+    expected_bot_login: str | None = None
     by_review: dict[int, dict[_InlineAnchor, ReviewComment | None]] = field(
         default_factory=dict, init=False
     )
@@ -1486,11 +1497,17 @@ class _ReviewEvidence:
             text = comment.get("body")
             if not isinstance(text, str):
                 raise ReviewInputError("Unverified approval ledger comment")
+            has_actor = (
+                comment.get("user") is not None or comment.get("author") is not None
+            )
             verified = verify_app_authored_record(
                 comment,
                 expected_app_id=self.app_id,
-                expected_bot_login=self.app_slug,
-                expected_bot_user_id=self.bot_user_id,
+                expected_bot_login=(
+                    self.app_slug if has_actor else self.expected_bot_login
+                ),
+                expected_bot_user_id=self.configured_bot_id,
+                inferred_bot_user_id=self.bot_user_id,
             )
             for line in text.splitlines():
                 if not line.strip().startswith("<!-- reviewsensei:v6:record "):
@@ -1503,10 +1520,22 @@ class _ReviewEvidence:
                     records.extend(
                         extract_v6_record_markers(line, strict=approval_record)
                     )
-                elif approval_record and _is_app_user(
-                    comment.get("user"),
-                    expected_bot_login=self.app_slug,
-                    expected_bot_user_id=self.bot_user_id,
+                elif approval_record and (
+                    _is_app_user(
+                        comment.get("user"),
+                        expected_bot_login=self.app_slug,
+                        expected_bot_user_id=self.bot_user_id,
+                    )
+                    or (
+                        (
+                            self.expected_bot_login is not None
+                            or self.configured_bot_id is not None
+                        )
+                        and self.app_id is not None
+                        and verify_app_authored_record(
+                            comment, expected_app_id=self.app_id
+                        )
+                    )
                 ):
                     raise ReviewInputError("Unverified approval ledger writer")
         return records
@@ -1798,6 +1827,8 @@ def _maybe_publish_approval(
         inventory_sha256=prepared.inventory_sha256,
     )
 
+    # Native reviews can supply a bot ID even with App-only configuration.
+    configured_bot_user_id = evidence.configured_bot_id
     app_slug = expected_bot_login or _DEFAULT_APP_SLUG
     try:
         pr_resp = dual_client.execute(
@@ -1957,7 +1988,8 @@ def _maybe_publish_approval(
         granted_scopes=granted_scopes,
         expected_app_id=expected_app_id,
         expected_bot_login=expected_bot_login,
-        expected_bot_user_id=expected_bot_user_id,
+        expected_bot_user_id=configured_bot_user_id,
+        native_bot_user_id=expected_bot_user_id,
         now_epoch=now_epoch,
         evidence=evidence,
         owned_reviews=owned_reviews,
@@ -1980,6 +2012,7 @@ def _publish_eligible_approval(
     expected_app_id: int | None,
     expected_bot_login: str | None,
     expected_bot_user_id: int | None,
+    native_bot_user_id: int | None,
     now_epoch: float | None,
     evidence: _ReviewEvidence,
     owned_reviews: Mapping[int, Mapping[str, Any]],
@@ -2102,7 +2135,7 @@ def _publish_eligible_approval(
         target_location=review_path,
     )
 
-    bound_bot_id = expected_bot_user_id
+    bound_bot_id = native_bot_user_id
 
     def persist(
         endpoint: str,
@@ -2112,34 +2145,43 @@ def _publish_eligible_approval(
         writer.before_write(endpoint, comment_path)
         if isinstance(record, WriteIntentRecord):
             writer.unresolved_intent = True
-        response = dual_client.execute(
-            endpoint,
-            method="POST",
-            path=comment_path,
+        confirmed = confirm_publication_record(
+            dual_client,
+            post=lambda: dual_client.execute(
+                endpoint,
+                method="POST",
+                path=comment_path,
+                event=event,
+                visibility=visibility,
+                granted_scopes=granted_scopes,
+                credential_kind=CredentialKind.APP_BROKER,
+                body={"body": format_v6_record_comment(record)},
+                now_epoch=now_epoch,
+                allow_checkpoint_reserve_override=isinstance(
+                    record, (CompletionReceiptRecord, NonSubmissionProofRecord)
+                ),
+            ),
+            record=record,
+            comment_path=comment_path,
             event=event,
             visibility=visibility,
             granted_scopes=granted_scopes,
-            credential_kind=CredentialKind.APP_BROKER,
-            body={"body": format_v6_record_comment(record)},
             now_epoch=now_epoch,
-            allow_checkpoint_reserve_override=isinstance(
-                record, (CompletionReceiptRecord, NonSubmissionProofRecord)
-            ),
+            expected_app_id=expected_app_id,
+            expected_bot_login=expected_bot_login,
+            expected_bot_user_id=expected_bot_user_id,
+            inferred_bot_user_id=native_bot_user_id,
         )
-        cid = verify_write_response_readback(response, expected_marker=record)
-        if type(cid) is not int:
-            raise _AmbiguousWriteOutcomeError("missing numeric ledger comment ID")
         if (
             isinstance(record, WriteIntentRecord)
-            and isinstance(response.body, Mapping)
             and expected_app_id is not None
-            and response.body.get("performed_via_github_app") is not None
+            and confirmed.get("performed_via_github_app") is not None
             and _owned_native_review(
-                response.body, expected_app_id, expected_bot_login, expected_bot_user_id
+                confirmed, expected_app_id, expected_bot_login, native_bot_user_id
             )
         ):
-            bound_bot_id = response.body["user"]["id"]
-        return cid
+            bound_bot_id = confirmed["user"]["id"]
+        return int(confirmed["id"])
 
     def receipt_id(review: Any) -> int | None:
         if (
@@ -2202,10 +2244,7 @@ def _publish_eligible_approval(
         if (
             bound_bot_id is None
             or owned_reviews[candidate]["user"]["id"] != bound_bot_id
-            or (
-                expected_bot_user_id is not None
-                and expected_bot_user_id != bound_bot_id
-            )
+            or (native_bot_user_id is not None and native_bot_user_id != bound_bot_id)
         ):
             return None, ("approval_existing_writer_unverified",)
         if not confirm_native(candidate):
@@ -2728,6 +2767,7 @@ def run_v6_post_delivery(
         configured_bot_id=expected_bot_user_id,
         fetch_comments=read_comments,
         fetch_reviews=read_reviews,
+        expected_bot_login=expected_bot_login,
     )
 
     effective_review_outcome = (
@@ -2885,23 +2925,31 @@ def run_v6_post_delivery(
         diagnostics.extend(thread_diags)
 
     if _has_capability(capabilities, "check_publish") and allow_check_and_approval:
-        check_run_id, check_conclusion, check_diags = _publish_check_run(
-            dual_client=dual_client,
-            owner=owner,
-            repo=repo,
-            head_sha=head_sha,
-            event=event,
-            visibility=visibility,
-            granted_scopes=granted_scopes,
-            outcome_status=outcome_status,
-            recovery_outcome=recovery_outcome,
-            configuration=effective_config,
-            review=prepared
-            if outcome_status == "completed" and effective_review_payloads is not None
-            else None,
-            now_epoch=now_epoch,
-            maintainer_state=maintainer_state,
-        )
+        try:
+            check_run_id, check_conclusion, check_diags = _publish_check_run(
+                dual_client=dual_client,
+                owner=owner,
+                repo=repo,
+                head_sha=head_sha,
+                event=event,
+                visibility=visibility,
+                granted_scopes=granted_scopes,
+                outcome_status=outcome_status,
+                recovery_outcome=recovery_outcome,
+                configuration=effective_config,
+                review=prepared
+                if outcome_status == "completed"
+                and effective_review_payloads is not None
+                else None,
+                now_epoch=now_epoch,
+                maintainer_state=maintainer_state,
+            )
+        except _ThrottlePausedSignal as paused:
+            return V6PostDeliveryOutcome(
+                resolved_thread_ids=resolved_thread_ids,
+                diagnostics=tuple(diagnostics),
+                throttle_pause=paused.outcome,
+            )
         diagnostics.extend(check_diags)
 
     evaluate_native_approval = (
@@ -2940,6 +2988,14 @@ def run_v6_post_delivery(
                 evidence=evidence,
                 check_confirmed=not _has_capability(capabilities, "check_publish")
                 or check_conclusion == "success",
+            )
+        except _ThrottlePausedSignal as paused:
+            return V6PostDeliveryOutcome(
+                check_run_id=check_run_id,
+                check_conclusion=check_conclusion,
+                resolved_thread_ids=resolved_thread_ids,
+                diagnostics=tuple(diagnostics),
+                throttle_pause=paused.outcome,
             )
         except Exception:
             # Preserve a completed review and its independent check on a finalizer failure.

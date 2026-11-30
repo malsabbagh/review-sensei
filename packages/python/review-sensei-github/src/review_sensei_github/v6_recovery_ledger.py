@@ -44,6 +44,7 @@ BATCH_ATTEMPT_SCHEMA = "reviewsensei:v6:batch-attempt:v1"
 BATCH_CHECKPOINT_ID_PREFIX = "batch-checkpoint:"
 BATCH_OUTPUT_SCHEMA = "reviewsensei:v6:batch-output:v1"
 PROGRESS_HINT_SCHEMA = "reviewsensei:v6:progress:v1"
+GITHUB_THROTTLE_SCHEMA = "reviewsensei:v6:github-throttle:v1"
 MAINTAINER_STATE_SCHEMA = "reviewsensei:v6:maintainer-state:v1"
 
 MAX_MARKER_ENCODED_BYTES = 65536
@@ -86,11 +87,15 @@ VALID_V6_RECORD_SCHEMAS: frozenset[str] = frozenset(
         BATCH_ATTEMPT_SCHEMA,
         BATCH_OUTPUT_SCHEMA,
         PROGRESS_HINT_SCHEMA,
+        GITHUB_THROTTLE_SCHEMA,
         MAINTAINER_STATE_SCHEMA,
     }
 )
 
-_MARKER_PREFIX = "<!-- reviewsensei:v6:record "
+RECORD_MARKER_PREFIX = "<!-- reviewsensei:v6:record "
+# Older runners strictly reject unknown v6:record schemas. Keep the scheduling
+# annotation outside their immutable writer/result record namespace.
+THROTTLE_MARKER_PREFIX = "<!-- reviewsensei:github-throttle "
 _MARKER_RE = re.compile(
     r"^<!-- reviewsensei:v6:record sha256=(?P<sha>[0-9a-f]{64}) "
     r"payload=(?P<payload>\{.*\}) -->$"
@@ -1140,6 +1145,57 @@ class AdvisoryProgressHint:
         )
 
 
+_THROTTLE_V1_FIELDS = (
+    "schema",
+    "operation_id",
+    "pr_head_sha",
+    "binding_sha256",
+    "generation",
+    "run_id",
+    "run_attempt",
+    "paused_at",
+    "eligible_at",
+    "through_comment_id",
+    "evidence_sha256",
+    "claimed",
+)
+
+
+@dataclass(frozen=True)
+class GitHubThrottleCheckpoint:
+    """One workflow continuation for a verified PR ledger prefix."""
+
+    operation_id: str
+    pr_head_sha: str
+    binding_sha256: str
+    generation: int
+    run_id: int
+    run_attempt: int
+    paused_at: int
+    eligible_at: int
+    through_comment_id: int
+    evidence_sha256: str
+    progress: AdvisoryProgressHint
+    claimed: bool = False
+    schema: str = GITHUB_THROTTLE_SCHEMA
+
+    def __post_init__(self) -> None:
+        if (
+            self.schema != GITHUB_THROTTLE_SCHEMA
+            or type(self.claimed) is not bool
+            or not isinstance(self.progress, AdvisoryProgressHint)
+            or self.progress.operation_id != self.operation_id
+        ):
+            raise ReviewInputError("invalid GitHub throttle checkpoint")
+        _require_sha1_40(self.pr_head_sha, name="pr_head_sha")
+        _require_sha256_64(self.binding_sha256, name="binding_sha256")
+        _require_sha256_64(self.evidence_sha256, name="evidence_sha256")
+        for key in ("generation", "run_id", "run_attempt", "eligible_at"):
+            _require_strict_int(getattr(self, key), name=key, minimum=1)
+        _require_strict_int(self.paused_at, name="paused_at")
+        _require_strict_int(self.through_comment_id, name="through_comment_id")
+
+
 @dataclass(frozen=True)
 class OwnerMarkerRecord:
     """Coordinator-attested PR-resident ownership anchor (reviewsensei:v6:owner:v1)."""
@@ -1399,6 +1455,7 @@ V6LedgerRecord: TypeAlias = (
     | BatchAttemptRecord
     | BatchOutputRecord
     | AdvisoryProgressHint
+    | GitHubThrottleCheckpoint
     | MaintainerStateRecord
 )
 
@@ -1406,6 +1463,11 @@ V6LedgerRecord: TypeAlias = (
 def record_to_dict(record: V6LedgerRecord) -> dict[str, Any]:
     """Convert a v6 ledger record dataclass into a canonical JSON-compatible dict."""
 
+    if isinstance(record, GitHubThrottleCheckpoint):
+        return {
+            **{key: getattr(record, key) for key in _THROTTLE_V1_FIELDS},
+            "progress": record_to_dict(record.progress),
+        }
     if isinstance(record, OwnerMarkerRecord):
         return {
             "schema": record.schema,
@@ -2367,6 +2429,19 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 updated_at=_require_mapping_str(payload, "updated_at"),
             )
 
+        if schema == GITHUB_THROTTLE_SCHEMA:
+            if set(payload) != {*_THROTTLE_V1_FIELDS, "progress"}:
+                raise ReviewInputError("unexpected GitHub throttle checkpoint fields")
+            hint = payload["progress"]
+            if (
+                not isinstance(hint, Mapping)
+                or hint.get("schema") != PROGRESS_HINT_SCHEMA
+            ):
+                raise ReviewInputError("missing GitHub throttle progress hint")
+            return GitHubThrottleCheckpoint(
+                **{**payload, "progress": _record_from_mapping(hint)}
+            )
+
         # PROGRESS_HINT_SCHEMA
         forbidden = _FORBIDDEN_PROGRESS_HINT_KEYS.intersection(payload.keys())
         if forbidden:
@@ -2438,7 +2513,12 @@ def format_v6_record_marker(record: V6LedgerRecord) -> str:
             "escaped marker payload still contains forbidden HTML comment delimiter",
             diagnostic="v6_malformed_marker",
         )
-    marker = f"{_MARKER_PREFIX}sha256={digest} payload={safe_json} -->"
+    prefix = (
+        THROTTLE_MARKER_PREFIX
+        if isinstance(record, GitHubThrottleCheckpoint)
+        else RECORD_MARKER_PREFIX
+    )
+    marker = f"{prefix}sha256={digest} payload={safe_json} -->"
     if len(marker.encode("utf-8")) > MAX_MARKER_ENCODED_BYTES:
         raise V6LedgerIntegrityError(
             f"v6 marker exceeds maximum encoded size ({MAX_MARKER_ENCODED_BYTES} bytes)",
@@ -2552,6 +2632,9 @@ def parse_v6_record_marker(marker_text: str) -> V6LedgerRecord:
             f"v6 marker exceeds maximum encoded size ({MAX_MARKER_ENCODED_BYTES} bytes)",
             diagnostic="v6_marker_too_large",
         )
+    is_throttle = line.startswith(THROTTLE_MARKER_PREFIX)
+    if is_throttle:
+        line = RECORD_MARKER_PREFIX + line.removeprefix(THROTTLE_MARKER_PREFIX)
     match = _MARKER_RE.fullmatch(line)
     if match is None:
         raise V6LedgerIntegrityError(
@@ -2579,6 +2662,10 @@ def parse_v6_record_marker(marker_text: str) -> V6LedgerRecord:
             diagnostic="v6_malformed_marker",
         )
     record = _record_from_mapping(parsed)
+    if is_throttle != isinstance(record, GitHubThrottleCheckpoint):
+        raise V6LedgerIntegrityError(
+            "unexpected throttle marker schema", diagnostic="v6_malformed_marker"
+        )
     actual_sha = canonical_sha256(record_to_dict(record))
     if not hmac.compare_digest(actual_sha, expected_sha):
         raise V6LedgerIntegrityError(
@@ -2604,7 +2691,10 @@ def extract_v6_record_markers(
     records: list[V6LedgerRecord] = []
     for raw_line in body.splitlines():
         stripped = raw_line.strip()
-        if "<!-- reviewsensei:v6:" not in stripped:
+        if (
+            "<!-- reviewsensei:v6:" not in stripped
+            and THROTTLE_MARKER_PREFIX not in stripped
+        ):
             continue
         if _EFFECT_MARKER_RE.fullmatch(stripped) is not None:
             continue
@@ -2624,8 +2714,9 @@ def verify_app_authored_record(
     expected_app_id: int | None = None,
     expected_bot_login: str | None = None,
     expected_bot_user_id: int | None = None,
+    inferred_bot_user_id: int | None = None,
 ) -> bool:
-    """Verify GitHub App / bot authorship provenance for a PR comment or review."""
+    """Require configured authorship evidence and compare an inferred ID on a present actor."""
 
     if not isinstance(record_metadata, Mapping):
         return False
@@ -2645,6 +2736,11 @@ def verify_app_authored_record(
     user_info = record_metadata.get("user")
     if user_info is None:
         user_info = record_metadata.get("author")
+    has_explicit_bot_identity = (
+        expected_bot_user_id is not None or expected_bot_login is not None
+    )
+    if user_info is None and has_explicit_bot_identity:
+        return False
     if user_info is not None and not isinstance(user_info, Mapping):
         return False
 
@@ -2652,18 +2748,20 @@ def verify_app_authored_record(
         user_type = user_info.get("type") or user_info.get("__typename")
         if user_type is not None and str(user_type).lower() != "bot":
             return False
-        if expected_bot_user_id is not None:
+        bot_id = (
+            expected_bot_user_id
+            if expected_bot_user_id is not None
+            else inferred_bot_user_id
+        )
+        if bot_id is not None:
             uid = user_info.get("id")
-            if type(uid) is not int or uid != expected_bot_user_id:
+            if type(uid) is not int or uid != bot_id:
                 return False
         if expected_bot_login is not None:
             login = user_info.get("login")
             if not isinstance(login, str) or login != expected_bot_login:
                 return False
         if not has_verified_app:
-            has_explicit_bot_identity = (
-                expected_bot_user_id is not None or expected_bot_login is not None
-            )
             has_verified_app = (
                 expected_app_id is None
                 and has_explicit_bot_identity

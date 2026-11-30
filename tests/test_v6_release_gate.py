@@ -1287,7 +1287,7 @@ class V6ReleaseGateTests(unittest.TestCase):
                 APP_ID,
                 APP_ID,
             ),
-            ("missing intent attribution", "list hold", None, None, None),
+            ("missing intent attribution", "intent hold", None, None, None),
             (
                 "unmarked draft alongside submitted review",
                 "receipt",
@@ -1455,8 +1455,6 @@ class V6ReleaseGateTests(unittest.TestCase):
                 review_posts = [
                     c for c in app.calls if c["path"] == path and c["method"] == "POST"
                 ]
-                self.assertEqual(len(review_posts), 1)
-                self.assertEqual(review_posts[0]["body"]["event"], "COMMENT")
                 intent_comments = [
                     comment
                     for comment in pr.comments
@@ -1466,14 +1464,21 @@ class V6ReleaseGateTests(unittest.TestCase):
                     )
                 ]
                 self.assertEqual(len(intent_comments), 1)
-                if intent_app is None:
+                if expected == "intent hold":
+                    self.assertIsInstance(outcome, RecoveryHold)
+                    self.assertEqual(outcome.blocker, "v6_ledger_write_unconfirmed")
                     self.assertNotIn("performed_via_github_app", intent_comments[0])
-                else:
                     self.assertEqual(
-                        intent_comments[0]["performed_via_github_app"],
-                        _app_meta()["performed_via_github_app"],
+                        (review_posts, pr.reviews, readbacks), ([], [], [])
                     )
-                    self.assertEqual(intent_comments[0]["user"], _app_meta()["user"])
+                    continue
+                self.assertEqual(
+                    intent_comments[0]["performed_via_github_app"],
+                    _app_meta()["performed_via_github_app"],
+                )
+                self.assertEqual(intent_comments[0]["user"], _app_meta()["user"])
+                self.assertEqual(len(review_posts), 1)
+                self.assertEqual(review_posts[0]["body"]["event"], "COMMENT")
                 self.assertEqual(len(pr.reviews), 1)
                 self.assertEqual(
                     pr.reviews[0]["performed_via_github_app"],

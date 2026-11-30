@@ -151,6 +151,53 @@ class ScriptedTransport:
 class RecoveryLedgerTests(unittest.TestCase):
     """Verify immutable ledger schemas, markers, App provenance, and reconciliation."""
 
+    def test_explicit_bot_identity_requires_its_fields_on_a_github_actor(self):
+        app = {"performed_via_github_app": {"id": APP_ID}}
+        actor = _app_meta()["user"]
+        self.assertTrue(verify_app_authored_record(app, expected_app_id=APP_ID))
+        for binding in (
+            {"expected_bot_login": BOT_LOGIN},
+            {"expected_bot_user_id": actor["id"]},
+            {"expected_bot_login": BOT_LOGIN, "expected_bot_user_id": actor["id"]},
+        ):
+            with self.subTest(binding=binding):
+                self.assertFalse(
+                    verify_app_authored_record(
+                        {**app, "user": None, "author": None},
+                        expected_app_id=APP_ID,
+                        **binding,
+                    )
+                )
+                for field in ("user", "author"):
+                    self.assertTrue(
+                        verify_app_authored_record(
+                            {**app, field: actor}, expected_app_id=APP_ID, **binding
+                        )
+                    )
+                self.assertFalse(
+                    verify_app_authored_record(
+                        {**app, "user": {}}, expected_app_id=APP_ID, **binding
+                    )
+                )
+
+    def test_inferred_native_bot_id_corroborates_a_present_actor(self):
+        meta = _app_meta()
+        binding = {
+            "expected_app_id": APP_ID,
+            "inferred_bot_user_id": meta["user"]["id"],
+        }
+        self.assertTrue(verify_app_authored_record(meta, **binding))
+        self.assertFalse(
+            verify_app_authored_record(
+                {**meta, "user": {**meta["user"], "id": 1}}, **binding
+            )
+        )
+        self.assertTrue(
+            verify_app_authored_record(
+                {"performed_via_github_app": {"id": APP_ID}}, **binding
+            )
+        )
+
     def test_writer_ownership_proof_strict_validation(self) -> None:
         proof = _make_proof()
         with self.assertRaises(FrozenInstanceError):
@@ -705,7 +752,7 @@ class RecoveryEngineTests(unittest.TestCase):
                 (
                     201,
                     {"X-RateLimit-Remaining": "4999"},
-                    {"id": 201, "body": call["body"]["body"]},
+                    {"id": 201, "body": call["body"]["body"], **_app_meta()},
                 )
                 if call["method"] == "POST" and "/issues/12/comments" in call["path"]
                 else (
@@ -817,7 +864,7 @@ class RecoveryEngineTests(unittest.TestCase):
                 return (
                     201,
                     {"X-RateLimit-Remaining": "4997"},
-                    {"id": 301, "body": call["body"]["body"]},
+                    {"id": 301, "body": call["body"]["body"], **_app_meta()},
                 )
             raise AssertionError(call)
 
@@ -893,7 +940,7 @@ class RecoveryEngineTests(unittest.TestCase):
                 return (
                     201,
                     {"X-RateLimit-Remaining": "4998"},
-                    {"id": 302, "body": call["body"]["body"]},
+                    {"id": 302, "body": call["body"]["body"], **_app_meta()},
                 )
             raise AssertionError(f"unexpected call on restart: {call}")
 
@@ -1018,7 +1065,7 @@ class RecoveryEngineTests(unittest.TestCase):
             lambda call: (
                 201,
                 {"X-RateLimit-Remaining": "4999"},
-                {"id": 1, "body": call["body"]["body"]},
+                {"id": 1, "body": call["body"]["body"], **_app_meta()},
             )
         )
         engine = V6RecoveryEngine(
@@ -1086,7 +1133,7 @@ class RecoveryEngineTests(unittest.TestCase):
                     lambda c: (
                         201,
                         {"X-RateLimit-Remaining": "4999"},
-                        {"id": 5, "body": c["body"]["body"]},
+                        {"id": 5, "body": c["body"]["body"], **_app_meta()},
                     )
                 ),
             ),
@@ -1508,7 +1555,7 @@ class RecoveryEngineTests(unittest.TestCase):
             return (
                 201,
                 {"X-RateLimit-Remaining": "4999"},
-                {"id": 201, "body": call["body"]["body"]},
+                {"id": 201, "body": call["body"]["body"], **_app_meta()},
             )
 
         app_t_a1 = ScriptedTransport(app_a1)
@@ -1588,7 +1635,7 @@ class RecoveryEngineTests(unittest.TestCase):
             return (
                 201,
                 {"X-RateLimit-Remaining": "4999"},
-                {"id": 202, "body": call["body"]["body"]},
+                {"id": 202, "body": call["body"]["body"], **_app_meta()},
             )
 
         eng_a3 = V6RecoveryEngine(
@@ -1779,7 +1826,7 @@ class RecoveryEngineTests(unittest.TestCase):
             lambda c: (
                 201 if c["method"] == "POST" and "/comments" in c["path"] else 200,
                 {"X-RateLimit-Remaining": "4999"},
-                {"id": 501, "body": c["body"]["body"]},
+                {"id": 501, "body": c["body"]["body"], **_app_meta()},
             )
         )
         req = RecoveryRequest(

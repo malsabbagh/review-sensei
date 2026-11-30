@@ -13,13 +13,15 @@ import json
 import math
 import re
 import time
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from functools import partial
 from types import MappingProxyType
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, NoReturn, Protocol
 
 from review_sensei.errors import ReviewInputError
 
@@ -37,6 +39,10 @@ from .v6_credential_matrix import (
     authorize_v6_endpoint_credential,
     get_v6_endpoint_rule,
 )
+
+if TYPE_CHECKING:
+    from .v6_throttle_resume import ThrottleLedger
+
 
 WORKFLOW_TOKEN_DEFAULT_LIMIT = 1000
 WORKFLOW_TOKEN_GHEC_LIMIT = 15000
@@ -577,6 +583,34 @@ class CredentialQuotaTracker:
         return self.snapshot()
 
 
+_wake_throttle_handler: ContextVar[
+    Callable[[GitHubHTTPRateLimitError], NoReturn] | None
+] = ContextVar("v6_wake_throttle_handler", default=None)
+
+
+@contextmanager
+def on_github_wake_throttle(
+    handler: Callable[[GitHubHTTPRateLimitError], NoReturn],
+) -> Iterator[None]:
+    """Let a checkpointed wake stop on a classified GitHub throttle before any retry or reconciliation."""
+    token = _wake_throttle_handler.set(handler)
+    try:
+        yield
+    finally:
+        _wake_throttle_handler.reset(token)
+
+
+def pause_throttled_wake(error: GitHubHTTPRateLimitError) -> None:
+    handler = _wake_throttle_handler.get()
+    if handler is not None:
+        handler(error)
+
+
+def _raise_rate_limit(error: GitHubHTTPRateLimitError) -> NoReturn:
+    pause_throttled_wake(error)
+    raise error
+
+
 def classify_github_response(
     status: int,
     headers: Mapping[str, str] | Any,
@@ -619,17 +653,19 @@ def classify_github_response(
                 gql_remaining if gql_remaining is not None else remaining
             )
             effective_reset = gql_reset if gql_reset is not None else reset_epoch
-            raise GitHubHTTPRateLimitError(
-                f"GitHub GraphQL rate limit triggered for {endpoint_id!r} using "
-                f"{credential_kind.value} ({gql_reason})",
-                credential_kind=credential_kind.value,
-                rate_limit_kind="graphql_200",
-                retry_after_seconds=retry_after_seconds,
-                reset_epoch=effective_reset,
-                remaining=effective_remaining,
-                resource=resource or "graphql",
-                http_status=200,
-                endpoint_id=endpoint_id,
+            _raise_rate_limit(
+                GitHubHTTPRateLimitError(
+                    f"GitHub GraphQL rate limit triggered for {endpoint_id!r} using "
+                    f"{credential_kind.value} ({gql_reason})",
+                    credential_kind=credential_kind.value,
+                    rate_limit_kind="graphql_200",
+                    retry_after_seconds=retry_after_seconds,
+                    reset_epoch=effective_reset,
+                    remaining=effective_remaining,
+                    resource=resource or "graphql",
+                    http_status=200,
+                    endpoint_id=endpoint_id,
+                ),
             )
         if isinstance(parsed_body, Mapping):
             errors = parsed_body.get("errors")
@@ -654,17 +690,19 @@ def classify_github_response(
         lower_message=lower_message,
     )
     if rate_limit_kind is not None:
-        raise GitHubHTTPRateLimitError(
-            f"GitHub {rate_limit_kind} rate limit triggered (HTTP {status}) for "
-            f"{endpoint_id!r} using {credential_kind.value}",
-            credential_kind=credential_kind.value,
-            rate_limit_kind=rate_limit_kind,
-            retry_after_seconds=retry_after_seconds,
-            reset_epoch=reset_epoch,
-            remaining=remaining,
-            resource=resource,
-            http_status=status,
-            endpoint_id=endpoint_id,
+        _raise_rate_limit(
+            GitHubHTTPRateLimitError(
+                f"GitHub {rate_limit_kind} rate limit triggered (HTTP {status}) for "
+                f"{endpoint_id!r} using {credential_kind.value}",
+                credential_kind=credential_kind.value,
+                rate_limit_kind=rate_limit_kind,
+                retry_after_seconds=retry_after_seconds,
+                reset_epoch=reset_epoch,
+                remaining=remaining,
+                resource=resource,
+                http_status=status,
+                endpoint_id=endpoint_id,
+            ),
         )
 
     raise GitHubHTTPPermissionError(
@@ -737,6 +775,10 @@ def evaluate_throttle_wait(
 
     if error.retry_after_seconds is not None and error.retry_after_seconds > 0:
         wait_seconds = float(error.retry_after_seconds)
+        if error.reset_epoch is not None and (
+            error.remaining == 0 or error.rate_limit_kind == "primary"
+        ):
+            wait_seconds = max(wait_seconds, error.reset_epoch - now)
     elif error.reset_epoch is not None and float(error.reset_epoch) > now:
         wait_seconds = float(error.reset_epoch) - now
     else:
@@ -824,6 +866,7 @@ class DualCredentialGitHubClient:
         ):
             raise ValueError("app_quota must track APP_BROKER")
 
+        self.throttle_ledger: ThrottleLedger | None = None
         self.workflow_token_transport = workflow_token_transport
         self.broker_app_transport = broker_app_transport
         self._is_ghec = bool(is_ghec)
@@ -982,17 +1025,19 @@ class DualCredentialGitHubClient:
                 precheck_tracker.remaining is not None
                 and precheck_tracker.remaining <= self.app_checkpoint_reserve
             ):
-                raise GitHubHTTPRateLimitError(
-                    f"app_broker remaining quota ({precheck_tracker.remaining}) is "
-                    f"within checkpoint reserve ({self.app_checkpoint_reserve}); "
-                    f"refusing non-checkpoint operation {endpoint_id!r}",
-                    credential_kind=CredentialKind.APP_BROKER.value,
-                    rate_limit_kind="primary",
-                    remaining=precheck_tracker.remaining,
-                    reset_epoch=precheck_tracker.reset_epoch,
-                    resource=precheck_tracker.resource or request_bucket,
-                    http_status=None,
-                    endpoint_id=endpoint_id,
+                _raise_rate_limit(
+                    GitHubHTTPRateLimitError(
+                        f"app_broker remaining quota ({precheck_tracker.remaining}) is "
+                        f"within checkpoint reserve ({self.app_checkpoint_reserve}); "
+                        f"refusing non-checkpoint operation {endpoint_id!r}",
+                        credential_kind=CredentialKind.APP_BROKER.value,
+                        rate_limit_kind="primary",
+                        remaining=precheck_tracker.remaining,
+                        reset_epoch=precheck_tracker.reset_epoch,
+                        resource=precheck_tracker.resource or request_bucket,
+                        http_status=None,
+                        endpoint_id=endpoint_id,
+                    ),
                 )
 
         request = self.broker_app_transport.request
@@ -1004,13 +1049,33 @@ class DualCredentialGitHubClient:
             if callable(read_input) and method == authorized_rule.method:
                 request = partial(read_input, endpoint_id)
 
-        status, response_headers, response_body = request(
-            method,
-            path,
-            headers=headers,
-            body=body,
-            timeout_seconds=timeout_seconds,
-        )
+        # Local quota and authorization refusals have not submitted a mutation.
+        ledger = self.throttle_ledger
+        submitted: set[tuple[str, int | None]] = set()
+        if ledger is not None and (
+            (
+                method == "POST"
+                and endpoint_id
+                in {"write_intent_comment", "completion_receipt_comment"}
+            )
+            or (method == "PATCH" and endpoint_id == "advisory_progress_hint")
+        ):
+            comment_body = (body or {}).get("body")
+            if isinstance(comment_body, str):
+                cid = int(path.rsplit("/", 1)[-1]) if method == "PATCH" else None
+                submitted = ledger.begin_write(comment_body, comment_id=cid)
+        try:
+            status, response_headers, response_body = request(
+                method,
+                path,
+                headers=headers,
+                body=body,
+                timeout_seconds=timeout_seconds,
+            )
+        except GitHubHTTPRateLimitError as error:
+            _raise_rate_limit(error)
+        if ledger is not None and submitted and status in {200, 201}:
+            ledger.confirm_writes(response_body, submitted=submitted)
         response_bucket = _parse_response_quota_bucket(
             response_headers, default_bucket=request_bucket
         )
