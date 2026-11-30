@@ -2238,14 +2238,15 @@ export class V6PrCoordinatorEngine {
       | { kind: "error"; result: V6RouteResult }
       | { kind: "reused"; slot: SlotRecord }
       | { kind: "verify_cold_start_anchor" }
+      | { kind: "check_reserved"; slot: SlotRecord }
       | {
           kind: "reserved";
           slot: SlotRecord;
           anchorId: number | undefined;
-          predecessor: OwnerFence;
+          predecessor: OwnerFence | null;
+          replacedReservation?: SlotRecord;
         };
 
-    let crashedReservedSlot: SlotRecord | null = null;
     try {
       reservationOutcome = await this.withSlotLock(slotKey, async () => {
         const existing = await this.readSlot(slotKey);
@@ -2358,14 +2359,7 @@ export class V6PrCoordinatorEngine {
               }),
             };
           }
-          crashedReservedSlot = existing;
-          return {
-            kind: "error",
-            result: diagnosticResponse(409, "v6_lease_reserved", {
-              slotState: "RESERVED",
-              rayId,
-            }),
-          };
+          return { kind: "check_reserved", slot: existing };
         }
 
         if (existing.state === "MINTING") {
@@ -2537,8 +2531,8 @@ export class V6PrCoordinatorEngine {
     }
 
     // Handle crash-before-mint recovery (`RESERVED` left behind by a dead engine instance).
-    if (crashedReservedSlot !== null) {
-      const stale = crashedReservedSlot as SlotRecord;
+    if (reservationOutcome.kind === "check_reserved") {
+      const stale = reservationOutcome.slot;
       const sameCrashedOwner =
         stale.owner_run_id === edge.claims.run_id &&
         stale.owner_run_attempt === Number(edge.claims.run_attempt);
@@ -2567,55 +2561,24 @@ export class V6PrCoordinatorEngine {
           rayId,
         });
       }
-      reservationOutcome = await this.withSlotLock(slotKey, async () => {
-        const current = await this.readSlot(slotKey);
-        if (
-          current === null ||
-          current.state !== "RESERVED" ||
-          current.reservation_id !== stale.reservation_id ||
-          (current.reservation_id !== null && this.activeReservations.has(current.reservation_id))
-        ) {
-          return {
-            kind: "error",
-            result: diagnosticResponse(409, "v6_lease_reserved", {
-              slotState: current?.state,
-              rayId,
-            }),
-          };
-        }
-        const idle: SlotRecord = {
-          ...current,
-          state: "IDLE",
-          reservation_id: null,
-          last_reason_code: null,
-          updated_at_ms: this.clock.nowMs(),
-        };
-        await this.store.putSlot(idle);
-        const generation = idle.generation + 1;
-        const leaseEpoch = idle.lease_epoch + 1;
-        const reservationId = this.generateReservationId();
-        const reserved: SlotRecord = {
-          ...idle,
-          state: "RESERVED",
-          generation,
-          lease_epoch: leaseEpoch,
-          reservation_id: reservationId,
+      // The abandoned reservation never issued a writer for this generation.
+      // Replace its fence only after pre-mint validation, under the slot lock.
+      reservationOutcome = {
+        kind: "reserved",
+        replacedReservation: stale,
+        anchorId: predecessorAnchorId ?? stale.owner_comment_id ?? undefined,
+        predecessor: stale.generation === 1 ? { lease_epoch: 0, head_sha: null } : null,
+        slot: {
+          ...stale,
+          lease_epoch: stale.lease_epoch + 1,
+          reservation_id: this.generateReservationId(),
           owner_run_id: edge.claims.run_id,
           owner_run_attempt: Number(edge.claims.run_attempt),
           owner_head_sha: headSha,
           owner_workflow_sha: edge.claims.job_workflow_sha,
           owner_job: edge.claims.workflow,
-          updated_at_ms: this.clock.nowMs(),
-        };
-        await this.store.putSlot(reserved);
-        this.activeReservations.add(reservationId);
-        return {
-          kind: "reserved",
-          slot: reserved,
-          anchorId: predecessorAnchorId,
-          predecessor: { lease_epoch: idle.lease_epoch, head_sha: idle.owner_head_sha },
-        };
-      });
+        },
+      };
     }
 
     if (reservationOutcome.kind === "error") {
@@ -2707,23 +2670,25 @@ export class V6PrCoordinatorEngine {
     }
 
     // New reservation path (`RESERVED` -> pre-mint checks -> `MINTING` -> `ACTIVE`).
-    const reservedSlot = reservationOutcome.slot;
+    const { slot: reservedSlot, replacedReservation } = reservationOutcome;
+    const expectedReservation = replacedReservation ?? reservedSlot;
     const myReservationId = reservedSlot.reservation_id!;
     const myGeneration = reservedSlot.generation;
-    const predecessor = reservationOutcome.predecessor;
+    let predecessor = reservationOutcome.predecessor;
     let verifiedAnchorSha256: string | null = null;
 
     const releaseActiveReservation = () => {
       this.activeReservations.delete(myReservationId);
     };
 
-    const abortReservedToIdle = async (
+    const abortBeforeMint = async (
       status: number,
       code: V6DiagnosticCode,
     ): Promise<V6RouteResult> => {
-      await this.withSlotLock(slotKey, async () => {
+      const slotState = await this.withSlotLock(slotKey, async () => {
         const current = await this.store.getSlot(slotKey);
         if (
+          replacedReservation === undefined &&
           current !== null &&
           current.state === "RESERVED" &&
           current.reservation_id === myReservationId &&
@@ -2737,13 +2702,16 @@ export class V6PrCoordinatorEngine {
             last_reason_code: code,
             updated_at_ms: this.clock.nowMs(),
           });
+          return "IDLE" as const;
         }
+        // A rejected replacement never took ownership of the interrupted reservation.
+        return current?.state ?? "IDLE";
       });
       this.emitAudit("/github/v6/lease/acquire", slotKey, "refused", {
-        state: "IDLE",
+        state: slotState,
         diagnostic: code,
       });
-      return diagnosticResponse(status, code, { slotState: "IDLE", rayId });
+      return diagnosticResponse(status, code, { slotState, rayId });
     };
 
     try {
@@ -2754,20 +2722,20 @@ export class V6PrCoordinatorEngine {
         edge.readToken,
       );
       if (prBinding === null || prBinding.base_repo_id !== edge.baseRepoId || prBinding.state !== "open") {
-        return await abortReservedToIdle(403, "v6_lease_unauthorized_tuple");
+        return await abortBeforeMint(403, "v6_lease_unauthorized_tuple");
       }
       if (edge.firstPrAfter !== undefined &&
           !(Date.parse(prBinding.created_at ?? "") > edge.firstPrAfter)) {
-        return await abortReservedToIdle(403, "v6_lease_unauthorized_tuple");
+        return await abortBeforeMint(403, "v6_lease_unauthorized_tuple");
       }
       if (
         (prBinding.is_fork_pr || prBinding.head_repo_id !== prBinding.base_repo_id) &&
         (requestedScope.hasWriteScope || edge.claims.event_name !== "pull_request")
       ) {
-        return await abortReservedToIdle(403, "v6_lease_unauthorized_tuple");
+        return await abortBeforeMint(403, "v6_lease_unauthorized_tuple");
       }
       if (prBinding.head_sha !== headSha) {
-        return await abortReservedToIdle(409, "v6_lease_head_changed");
+        return await abortBeforeMint(409, "v6_lease_head_changed");
       }
 
       // 2. Validate caller run_id / run_attempt is active and matches OIDC claims.
@@ -2783,7 +2751,7 @@ export class V6PrCoordinatorEngine {
         callerAttempt.run_attempt !== Number(edge.claims.run_attempt) ||
         callerAttempt.status === "completed"
       ) {
-        return await abortReservedToIdle(403, "v6_lease_unauthorized_tuple");
+        return await abortBeforeMint(403, "v6_lease_unauthorized_tuple");
       }
 
       // 3. Validate optional predecessor_anchor_comment_id continuity against persisted slot state.
@@ -2801,11 +2769,20 @@ export class V6PrCoordinatorEngine {
           assertRecordMatchesSlot(verifiedAnchor.payload, {
             slot_key: slotKey,
             generation: myGeneration - 1,
-            lease_epoch: predecessor.lease_epoch,
-            owner_head_sha: predecessor.head_sha,
+            lease_epoch: predecessor?.lease_epoch,
+            owner_head_sha: predecessor?.head_sha,
           });
+          // RESERVED holds the interrupted caller's head and epoch. Its retained
+          // owner digest binds the predecessor's actual head and epoch on the PR.
+          if (
+            replacedReservation !== undefined &&
+            (anchorId !== replacedReservation.owner_comment_id ||
+              verifiedAnchor.sha256 !== replacedReservation.owner_record_sha256)
+          ) {
+            throw new Error("v6_lease_slot_continuity_unproved");
+          }
         } catch {
-          return await abortReservedToIdle(409, "v6_lease_slot_continuity_unproved");
+          return await abortBeforeMint(409, "v6_lease_slot_continuity_unproved");
         }
 
         const existingInStore = await this.readSlot(slotKey);
@@ -2816,9 +2793,15 @@ export class V6PrCoordinatorEngine {
           (existingInStore.owner_record_sha256 !== null &&
             verifiedAnchor.sha256 !== existingInStore.owner_record_sha256)
         ) {
-          return await abortReservedToIdle(409, "v6_lease_slot_continuity_unproved");
+          return await abortBeforeMint(409, "v6_lease_slot_continuity_unproved");
         }
         verifiedAnchorSha256 = verifiedAnchor.sha256;
+        if (predecessor === null) {
+          predecessor = {
+            lease_epoch: Number(verifiedAnchor.payload.lease_epoch),
+            head_sha: String(verifiedAnchor.payload.pr_head_sha),
+          };
+        }
       }
 
       // 4. Persist MINTING call marker BEFORE calling GitHub POST /access_tokens.
@@ -2827,16 +2810,21 @@ export class V6PrCoordinatorEngine {
         if (
           current === null ||
           current.state !== "RESERVED" ||
-          current.reservation_id !== myReservationId ||
-          current.generation !== myGeneration
+          current.reservation_id !== expectedReservation.reservation_id ||
+          current.generation !== expectedReservation.generation ||
+          current.lease_epoch !== expectedReservation.lease_epoch ||
+          (replacedReservation !== undefined &&
+            current.reservation_id !== null &&
+            this.activeReservations.has(current.reservation_id))
         ) {
           return false;
         }
         await this.store.putSlot({
-          ...current,
+          ...reservedSlot,
           state: "MINTING",
           updated_at_ms: this.clock.nowMs(),
         });
+        this.activeReservations.add(myReservationId);
         return true;
       });
       if (!movedToMinting) {

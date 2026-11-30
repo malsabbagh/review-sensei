@@ -617,7 +617,7 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
   it.each([400, 401, 403, 404, 422, 429])(
     "keeps the first owner generation available after pre-mint validation and a refused mint (%i)",
     async (status) => {
-      const { env, engine, makeEngine, provider } = createHarness();
+      const { env, engine, makeEngine, provider, store, slotKey42 } = createHarness();
       const request = {
         oidc_token: "oidc-run-1", pull_request: 42, head_sha: HEAD_SHA_1,
         capabilities: ["review_publish"],
@@ -625,12 +625,24 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
       const stale = await engine.handleAcquire(env, { ...request, head_sha: HEAD_SHA_2 });
       expect(stale.body.diagnostic).toMatchObject({ code: "v6_lease_head_changed" });
       expect(provider.calls.mints).toBe(0);
+      expect(await store.getSlot(slotKey42)).toMatchObject({
+        state: "IDLE",
+        generation: 1,
+        lease_epoch: 1,
+        unissued_predecessor: { lease_epoch: 0, head_sha: null },
+      });
 
       provider.mintQueue.push(async () => { throw new Error(`github_capability_issue_failed_${status}`); });
       const refused = await makeEngine().handleAcquire(env, request);
       expect(refused.status).toBe(status === 429 ? 429 : 403);
       expect(refused.body.slot_state).toBe("IDLE");
       expect(refused.body).not.toHaveProperty("token");
+      expect(await store.getSlot(slotKey42)).toMatchObject({
+        state: "IDLE",
+        generation: 1,
+        lease_epoch: 2,
+        unissued_predecessor: { lease_epoch: 0, head_sha: null },
+      });
 
       const retry = await makeEngine().handleAcquire(env, request);
       expect(retry.status).toBe(200);
@@ -706,6 +718,21 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
         state: "IDLE", generation: 2, lease_epoch: 2, reservation_id: null,
         unissued_predecessor: { lease_epoch: 1, head_sha: HEAD_SHA_1 },
       });
+      if (anchor === "omitted") {
+        const refusedWithFence = (await store.getSlot(slotKey42))!;
+        await store.putSlot({ ...refusedWithFence, unissued_predecessor: null });
+        const legacyWithoutAnchor = await store.getSlot(slotKey42);
+        provider.comments.set(owner.id, owner);
+        const denied = await makeEngine().handleAcquire(env, {
+          ...next,
+          predecessor_anchor_comment_id: owner.id,
+        });
+        expect(denied.status).toBe(409);
+        expect(denied.body.diagnostic).toMatchObject({ code: "v6_lease_slot_continuity_unproved" });
+        expect(await store.getSlot(slotKey42)).toEqual(legacyWithoutAnchor);
+        provider.comments.delete(owner.id);
+        await store.putSlot(refusedWithFence);
+      }
       if (anchor === "legacy cached") {
         // A pre-migration IDLE row with a definite refusal and a pinned owner.
         await store.putSlot({ ...(await store.getSlot(slotKey42))!, unissued_predecessor: null });
@@ -724,7 +751,10 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
         provider.comments.set(owner.id, owner);
       }
       const retry = await makeEngine().handleAcquire(env, {
-        ...next, ...(anchor === "supplied on retry" && { predecessor_anchor_comment_id: owner.id }),
+        ...next,
+        ...((anchor === "supplied on retry" || anchor === "legacy cached") && {
+          predecessor_anchor_comment_id: owner.id,
+        }),
       });
       expect(retry.status).toBe(200);
       expect(retry.body).toMatchObject({
@@ -770,6 +800,69 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     expect(refused.status).toBe(403);
     const retry = await makeEngine().handleAcquire(env, { ...request, predecessor_anchor_comment_id: 9002 });
     expect(retry.body).toMatchObject({ state: "ACTIVE", generation: 3, lease_epoch: 4 });
+  });
+
+  it("preserves predecessor fence when a replaced RESERVED crash hits a definitive mint refusal", async () => {
+    const { env, clock, engine, makeEngine, provider, store, slotKey42 } = createHarness();
+    const request = {
+      oidc_token: "oidc-run-1", pull_request: 42, head_sha: HEAD_SHA_1,
+      capabilities: ["review_publish"],
+    };
+    const grant = await engine.handleAcquire(env, request);
+    expect(grant.status).toBe(200);
+    const owner = await buildLedgerComment(new V6EscrowCrypto(SIGNING_KEY), {
+      schema: "reviewsensei:v6:owner:v1", record_id: "owner-1", operation_id: "op-1",
+      slot_key: slotKey42, generation: 1, lease_epoch: 1, reservation_id: grant.body.reservation_id,
+      run_id: "10001", run_attempt: 1, pr_head_sha: HEAD_SHA_1, workflow_sha: WORKFLOW_SHA,
+      acquired_at: "2026-11-27T00:00:00Z", expires_at: "2026-11-27T01:00:00Z",
+      coordinator_attestation_mac: grant.body.coordinator_attestation_mac,
+    });
+    provider.comments.set(owner.id, owner);
+    const release = await engine.handleRelease(env, {
+      oidc_token: request.oidc_token, slot_key: slotKey42, generation: 1, lease_epoch: 1,
+      reservation_id: grant.body.reservation_id,
+    });
+    expect(release.status).toBe(200);
+    const reconciled = await engine.handleCompleteReconcile(env, {
+      oidc_token: request.oidc_token, slot_key: slotKey42, generation: 1,
+      reconciliation_outcome: "clean_receipts",
+      reconciliation_evidence: { old_generation: 1, intent_resolutions: [], old_owner_comment_id: owner.id },
+    });
+    expect(reconciled.status).toBe(200);
+
+    // Simulate an abandoned RESERVED row left behind by a crashed run before minting.
+    provider.prBindings.set(42, { ...provider.prBindings.get(42)!, head_sha: HEAD_SHA_2 });
+    const now = clock.nowMs();
+    await store.putSlot({
+      ...(await store.getSlot(slotKey42))!,
+      state: "RESERVED",
+      generation: 2,
+      lease_epoch: 2,
+      reservation_id: "crashed-res-2",
+      owner_run_id: "10001",
+      owner_run_attempt: 1,
+      owner_head_sha: HEAD_SHA_2,
+      updated_at_ms: now,
+    });
+    clock.now += V6_RESERVED_STALE_MS;
+    provider.mintQueue.push(async () => { throw new Error("github_capability_issue_failed_422"); });
+    const refused = await makeEngine().handleAcquire(env, {
+      ...request, head_sha: HEAD_SHA_2, predecessor_anchor_comment_id: owner.id,
+    });
+    expect(refused.status).toBe(403);
+    expect(await store.getSlot(slotKey42)).toMatchObject({
+      state: "IDLE",
+      generation: 2,
+      lease_epoch: 3,
+      reservation_id: null,
+      unissued_predecessor: { lease_epoch: 1, head_sha: HEAD_SHA_1 },
+    });
+
+    const retry = await makeEngine().handleAcquire(env, {
+      ...request, head_sha: HEAD_SHA_2, predecessor_anchor_comment_id: owner.id,
+    });
+    expect(retry.status).toBe(200);
+    expect(retry.body).toMatchObject({ state: "ACTIVE", generation: 2, lease_epoch: 4 });
   });
 
   it("reserves one read-only analysis for the active run on a different live head without granting a writer", async () => {
@@ -899,8 +992,16 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     );
   });
 
-  it("blocks simultaneous contender in RESERVED and fences delayed stale mint continuation", async () => {
-    const { env, engine, provider, store, auditEvents, slotKey42 } = createHarness();
+  it("excludes contenders during live reservation and mint, and fences a delayed mint", async () => {
+    const { env, engine, clock, provider, store, auditEvents, slotKey42 } = createHarness();
+
+    let finishPreflight!: () => void;
+    provider.prReadHook = () => {
+      provider.prReadHook = undefined;
+      return new Promise((resolve) => {
+        finishPreflight = resolve;
+      });
+    };
 
     let resolveSlowMint!: (val: {
       token: string;
@@ -922,8 +1023,22 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
       capabilities: ["review_publish"],
     });
 
-    // Wait until mint is in flight
+    // Even a same-attempt retry past the stale threshold cannot replace a live reservation.
+    await vi.waitFor(() => expect(provider.calls.prReads).toBe(1));
+    clock.now += V6_RESERVED_STALE_MS;
+    const retry = await engine.handleAcquire(env, {
+      oidc_token: "oidc-run-1",
+      pull_request: 42,
+      head_sha: HEAD_SHA_1,
+      capabilities: ["review_publish"],
+    });
+    expect(retry.status).toBe(409);
+    expect(retry.body.slot_state).toBe("RESERVED");
+    expect(retry.body).not.toHaveProperty("token");
+    expect(provider.calls.mints).toBe(0);
+    finishPreflight();
     await vi.waitFor(() => expect(provider.calls.mints).toBe(1));
+    clock.now += V6_MINTING_STALE_MS;
 
     // Simultaneous contender B is refused immediately
     const contenderB = await engine.handleAcquire(env, {
@@ -934,6 +1049,9 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     });
     expect(contenderB.status).toBe(409);
     expect(contenderB.body.diagnostic).toMatchObject({ code: "v6_lease_reserved" });
+    expect(contenderB.body.slot_state).toBe("MINTING");
+    expect(contenderB.body).not.toHaveProperty("token");
+    expect(provider.calls.mints).toBe(1);
 
     // Simulate timeout/reconcile fencing the slot while contender A's mint was delayed
     const current = await store.getSlot(slotKey42);
@@ -959,6 +1077,28 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     expect((await store.getSlot(slotKey42))?.state).toBe("RECONCILING");
     expect(provider.calls.revocations).toEqual([{ token: "ghs_late_stale_token" }]);
     assertZeroPlaintextSecrets(store, auditEvents, ["ghs_late_stale_token"], [contenderB, lateResult]);
+  });
+
+  it("holds a cold slot whose referenced owner comment is unavailable", async () => {
+    const { env, engine, store, provider, slotKey42 } = createHarness();
+    const request = {
+      oidc_token: "oidc-run-1",
+      pull_request: 42,
+      head_sha: HEAD_SHA_1,
+      capabilities: ["review_publish"],
+      predecessor_anchor_comment_id: 9001,
+    };
+
+    const result = await engine.handleAcquire(env, request);
+    expect(result).toMatchObject({
+      status: 409,
+      body: { slot_state: "HOLD", diagnostic: { code: "v6_lease_slot_continuity_unproved" } },
+    });
+    expect(await store.getSlot(slotKey42)).toMatchObject({
+      state: "HOLD", owner_comment_id: 9001, owner_record_sha256: null,
+    });
+    expect((await engine.handleAcquire(env, request)).status).toBe(409);
+    expect(provider.calls.mints).toBe(0);
   });
 
   it("handles all crash points across fresh engine instances over durable store", async () => {
@@ -999,7 +1139,7 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     expect(blocked.body.diagnostic).toMatchObject({ code: "v6_lease_reserved" });
     expect(provider.calls.mints).toBe(0);
 
-    // With non-mint proof (run 10001:1 completed), fresh engine clears RESERVED -> IDLE and acquires
+    // A terminal predecessor never held a token for this generation.
     provider.runAttempts.set("10001:1", {
       run_id: "10001",
       run_attempt: 1,
@@ -1007,14 +1147,31 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
       conclusion: "cancelled",
       head_sha: HEAD_SHA_1,
     });
-    const resumed = await fresh1.handleAcquire(env, {
+    const takeover = {
       oidc_token: "oidc-run-2",
       pull_request: 42,
       head_sha: HEAD_SHA_1,
       capabilities: ["review_publish"],
-    });
+    };
+    // Two eligible claimants finish preflight on opposite sides of the slot transition.
+    let resumePreflight!: () => void;
+    provider.prReadHook = () => {
+      provider.prReadHook = undefined;
+      return new Promise((resolve) => {
+        resumePreflight = resolve;
+      });
+    };
+    const delayed = fresh1.handleAcquire(env, { ...takeover, oidc_token: "oidc-run-1-att2" });
+    await vi.waitFor(() => expect(resumePreflight).toBeDefined());
+    const resumed = await fresh1.handleAcquire(env, takeover);
+    resumePreflight();
+    const fenced = await delayed;
+    expect(fenced.status).toBe(409);
+    expect(fenced.body).not.toHaveProperty("token");
+    expect(provider.calls.mints).toBe(1);
     expect(resumed.status).toBe(200);
-    expect(resumed.body.generation).toBe(2);
+    expect(resumed.body).toMatchObject({ generation: 1, lease_epoch: 2 });
+    expect(resumed.body.reservation_id).not.toBe("res-crashed");
     const activeToken = resumed.body.token as string;
 
     // 2. Response lost after escrow (ACTIVE persisted): fresh engine returns exact same token to owner, denies second owner
@@ -1042,17 +1199,17 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     await fresh2.handleRelease(env, {
       oidc_token: "oidc-run-2",
       slot_key: slotKey42,
-      generation: 2,
-      lease_epoch: 2,
+      generation: resumed.body.generation,
+      lease_epoch: resumed.body.lease_epoch,
       reservation_id: resumed.body.reservation_id,
     });
     await fresh2.handleCompleteReconcile(env, {
       oidc_token: "oidc-run-2",
       slot_key: slotKey42,
-      generation: 2,
+      generation: resumed.body.generation,
       reconciliation_outcome: "clean_receipts",
       reconciliation_evidence: {
-        old_generation: 2,
+        old_generation: resumed.body.generation,
         intent_resolutions: [],
       },
     });
@@ -1074,10 +1231,10 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     const after3h = await makeEngine().handleCompleteReconcile(env, {
       oidc_token: "oidc-run-2",
       slot_key: slotKey42,
-      generation: 3,
+      generation: 2,
       reconciliation_outcome: "clean_receipts",
       reconciliation_evidence: {
-        old_generation: 3,
+        old_generation: 2,
         intent_resolutions: [],
       },
     });
@@ -2382,7 +2539,8 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
       capabilities: ["review_publish"],
     });
     expect(sameRunRecovered.status).toBe(200);
-    expect(sameRunRecovered.body.generation).toBe(3);
+    expect(sameRunRecovered.body).toMatchObject({ generation: 2, lease_epoch: 3 });
+    expect(sameRunRecovered.body.reservation_id).not.toBe("res-same-run-crashed");
 
     // Drain aborts with 409 if slot mutates during workflowRunAttempt check
     provider.runAttempts.set("10001:1", {

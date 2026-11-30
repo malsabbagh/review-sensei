@@ -60,8 +60,10 @@ from review_sensei_github.v6_recovery_ledger import (
     ResultPartRecord,
     UnresolvedResultRecord,
     WriteIntentRecord,
+    canonical_sha256,
     extract_v6_record_markers,
     format_v6_record_marker,
+    record_to_dict,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -761,10 +763,16 @@ def _build_offline_venv_and_install(
 class _CrashHook:
     method: str
     path: str
-    pid: int
+    runner: subprocess.Popen[Any]
     body_contains: str | None = None
     kill_before_write: bool = True
     triggered: bool = False
+    coordinator: subprocess.Popen[str] | None = None
+
+    def kill_children(self) -> None:
+        self.runner.kill()
+        if self.coordinator is not None:
+            self.coordinator.kill()
 
 
 @dataclass
@@ -788,6 +796,7 @@ class _SimulatedGitHubState:
     minted_tokens_history: list[str] = field(default_factory=list)
     runner_write_tokens: list[str] = field(default_factory=list)
     runner_mint_count: int = 0
+    runner_mint_attempt_count: int = 0
     refuse_writer_mint: bool = False
     prs: dict[int, dict[str, Any]] = field(default_factory=dict)
     run_attempts: dict[tuple[str, int], dict[str, Any]] = field(default_factory=dict)
@@ -1098,8 +1107,7 @@ def _make_github_handler(
                 ):
                     return False
                 hook.triggered = True
-                pid = hook.pid
-            os.kill(pid, signal.SIGKILL)
+            hook.kill_children()
             return True
 
         def _should_drop_reply(self, method: str, path: str) -> bool:
@@ -1275,6 +1283,8 @@ def _make_github_handler(
                 path,
             )
             if attempt_match:
+                if self._maybe_trigger_crash("GET", path):
+                    return
                 run_id, attempt = attempt_match.group(1), int(attempt_match.group(2))
                 with state.lock:
                     info = state.run_attempts.get((run_id, attempt))
@@ -1594,6 +1604,9 @@ def _make_github_handler(
                 body = self._read_json_body()
                 perms = dict(body.get("permissions") or {})
                 perms.setdefault("metadata", "read")
+                if "write" in perms.values():
+                    with state.lock:
+                        state.runner_mint_attempt_count += 1
                 if state.refuse_writer_mint and "write" in perms.values():
                     self._send_json(422, {"message": "Fixture mint refused"})
                     return
@@ -1608,10 +1621,12 @@ def _make_github_handler(
                         "revoked": False,
                     }
                     state.minted_tokens_history.append(tok)
-                    # Count write-scoped tokens minted for runners (excluding read-only edge metadata tokens).
+                    # Issuance happens at the provider before the runner receives a reply.
                     if any(v == "write" for v in perms.values()):
                         state.runner_write_tokens.append(tok)
                         state.runner_mint_count += 1
+                if self._maybe_trigger_crash("POST", path, json.dumps(perms)):
+                    return
                 self._send_json(
                     201,
                     {
@@ -1856,6 +1871,24 @@ def _make_openai_provider_handler(
             )
 
     return ProviderHandler
+
+
+class CrashHookTests(unittest.TestCase):
+    def test_finished_runner_does_not_prevent_coordinator_crash(self) -> None:
+        with (
+            subprocess.Popen([sys.executable, "-c", "pass"]) as runner,
+            subprocess.Popen(
+                [sys.executable, "-c", "input()"],
+                stdin=subprocess.PIPE,
+                text=True,
+            ) as coordinator,
+        ):
+            self.assertEqual(runner.wait(timeout=5), 0)
+            _CrashHook(
+                "GET", "/fixture", runner, coordinator=coordinator
+            ).kill_children()
+            self.assertEqual(coordinator.wait(timeout=5), -signal.SIGKILL)
+            self.assertEqual(runner.returncode, 0)
 
 
 class V6OneWriterWorkerQualificationTests(unittest.TestCase):
@@ -2203,6 +2236,225 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self._assert_no_secret_leaks(st_raw)
         return st_body
 
+    def test_recover_interrupted_acquire_from_installed_runner(self) -> None:
+        slot_dir = self.tmp_path / "crash-slots"
+        slot_dir.mkdir()
+        slot_databases = {
+            build_v6_slot_key(
+                host="github.com",
+                app_id=APP_ID,
+                installation_id=INSTALLATION_ID,
+                base_repo_id=REPO_ID,
+                pr_number=number,
+            ): slot_dir / f"pr-{number}.sqlite"
+            for number in (71, 72)
+        }
+        self.worker_url = self._start_bridge(slot_databases)
+        findings = self.tmp_path / "findings.json"
+        findings.write_text(
+            json.dumps({"findings": [{"body": "Check bounds"}]}), encoding="utf-8"
+        )
+
+        def argv(pr: int, run: int, head: str, attempt: int) -> list[str]:
+            self.gh_state.set_run_attempt(
+                str(run), attempt, status="in_progress", conclusion=None, head_sha=head
+            )
+            return self._runner_argv(
+                pr_number=pr,
+                run_id=run,
+                run_attempt=attempt,
+                head_sha=head,
+                operation_id=None,
+                initial_findings_path=findings,
+                outcome_path=self.tmp_path / f"out-{run}.json",
+                step_summary_path=self.tmp_path / f"summary-{run}.md",
+            )
+
+        def review(
+            pr: int, run: int, head: str, *, attempt: int = 1
+        ) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                argv(pr, run, head, attempt),
+                env=self._runner_env(run_id=run, run_attempt=attempt),
+                cwd=self.tmp_path,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+
+        def crash(
+            pr: int,
+            run: int,
+            head: str,
+            state: str,
+            method: str,
+            path: str,
+            body_contains: str | None = None,
+        ) -> dict[str, Any]:
+            args = argv(pr, run, head, 1)
+            with self.gh_state.lock:
+                proc = subprocess.Popen(
+                    args,
+                    env=self._runner_env(run_id=run),
+                    cwd=self.tmp_path,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                hook = _CrashHook(
+                    method,
+                    path,
+                    proc,
+                    body_contains=body_contains,
+                    coordinator=self.bridge_proc,
+                )
+                self.gh_state.crash_hook = hook
+            try:
+                self.assertEqual(proc.wait(timeout=30), -signal.SIGKILL)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            self.assertTrue(hook.triggered)
+            self.assertEqual(self.bridge_proc.wait(timeout=5), -signal.SIGKILL)
+            self.worker_url = self._start_bridge(slot_databases)
+            return self._assert_coordinator_slot_state(
+                pr_number=pr, run_id=run, expected_state=state
+            )
+
+        with self.subTest(state="RESERVED"):
+            pr = self.gh_state.ensure_pr(71)
+            first = review(71, 710, HEAD_SHA)
+            self.assertEqual(first.returncode, 0, first.stderr + first.stdout)
+            pr["head_sha"] = HEAD_SHA_B
+            slot = crash(
+                71,
+                711,
+                HEAD_SHA_B,
+                "RESERVED",
+                "GET",
+                f"/repos/{REPO_FULL}/actions/runs/711/attempts/1",
+            )
+            comments = {c["id"]: c for c in pr["comments"]}
+            self.assertIn(slot["owner_comment_id"], comments)
+            (predecessor,) = extract_v6_record_markers(
+                comments[slot["owner_comment_id"]]["body"]
+            )
+            self.assertIsInstance(predecessor, OwnerMarkerRecord)
+            self.assertEqual(
+                slot["owner_record_sha256"],
+                canonical_sha256(record_to_dict(predecessor)),
+            )
+            self.assertEqual(self.gh_state.runner_mint_count, 1)
+            contender = review(71, 712, HEAD_SHA_B)
+            self.assertEqual(
+                json.loads(contender.stdout)["diagnostic"], "v6_lease_reserved"
+            )
+            self.assertEqual(self.gh_state.runner_mint_count, 1)
+            self.gh_state.set_run_attempt(
+                "711",
+                1,
+                status="completed",
+                conclusion="cancelled",
+                head_sha=HEAD_SHA_B,
+            )
+            obsolete = review(71, 713, HEAD_SHA)
+            self.assertEqual(
+                json.loads(obsolete.stdout)["diagnostic"], "v6_lease_head_changed"
+            )
+            # Failed preflight must preserve the predecessor anchor and the staleness clock.
+            self.assertEqual(
+                self._assert_coordinator_slot_state(
+                    pr_number=71, run_id=713, expected_state="RESERVED"
+                ),
+                slot,
+            )
+            self.assertEqual(self.gh_state.runner_mint_count, 1)
+            resumed = review(71, 711, HEAD_SHA_B, attempt=2)
+            self.assertEqual(resumed.returncode, 0, resumed.stderr + resumed.stdout)
+            self.assertTrue(json.loads(resumed.stdout)["lease_released"])
+            self.assertEqual(self.gh_state.runner_mint_count, 2)
+            self.assertEqual(
+                [r["commit_id"] for r in pr["reviews"]], [HEAD_SHA, HEAD_SHA_B]
+            )
+            owners = [
+                record
+                for comment in pr["comments"]
+                for record in extract_v6_record_markers(comment["body"])
+                if isinstance(record, OwnerMarkerRecord)
+            ]
+            self.assertEqual(
+                [(rec.generation, rec.lease_epoch) for rec in owners], [(1, 1), (2, 3)]
+            )
+            self.assertEqual(owners[-1].generation, slot["generation"])
+            self.assertNotEqual(owners[-1].reservation_id, slot["reservation_id"])
+            self._assert_coordinator_slot_state(
+                pr_number=71, run_id=711, run_attempt=2, expected_state="IDLE"
+            )
+
+        with self.subTest(state="MINTING"):
+            pr = self.gh_state.ensure_pr(72)
+            prior_mints = self.gh_state.runner_mint_count
+            slot = crash(
+                72,
+                721,
+                HEAD_SHA,
+                "MINTING",
+                "POST",
+                f"/app/installations/{INSTALLATION_ID}/access_tokens",
+                body_contains='"write"',
+            )
+            self.assertEqual(self.gh_state.runner_mint_count, prior_mints + 1)
+            self.assertIsNone(slot["owner_comment_id"])
+            self.assertIsNone(slot["owner_record_sha256"])
+            prior_token = self.gh_state.runner_write_tokens[-1]
+            self.gh_state.set_run_attempt(
+                "721", 1, status="completed", conclusion="cancelled"
+            )
+            pr["head_sha"] = HEAD_SHA_B
+            fresh = review(72, 722, HEAD_SHA_B)
+            self.assertEqual(
+                json.loads(fresh.stdout)["diagnostic"], "v6_lease_reserved"
+            )
+            self._assert_coordinator_slot_state(
+                pr_number=72, run_id=722, expected_state="MINTING"
+            )
+
+            # Age only the persisted call marker. The provider still accepts the
+            # unobserved token, and the Worker never saw its value or expiry.
+            db_path = slot_databases[slot["slot_key"]]
+            with closing(
+                sqlite3.connect(f"{db_path.as_uri()}?mode=rw", uri=True)
+            ) as db:
+                updated = db.execute(
+                    "UPDATE v6_pr_slot SET updated_at_ms = updated_at_ms - 60000 "
+                    "WHERE slot_key = ? AND state = 'MINTING' AND reservation_id = ?",
+                    (slot["slot_key"], slot["reservation_id"]),
+                )
+                self.assertEqual(updated.rowcount, 1)
+                db.commit()
+            stale = review(72, 722, HEAD_SHA_B, attempt=2)
+            report = json.loads(stale.stdout)
+            self.assertEqual(report["diagnostic"], "v6_lease_mint_uncertain")
+            self.assertEqual(report["coordinator_state"], "RECONCILING")
+            again = review(72, 723, HEAD_SHA_B)
+            self.assertEqual(again.returncode, 1, again.stderr + again.stdout)
+            held = self._assert_coordinator_slot_state(
+                pr_number=72, run_id=723, expected_state="RECONCILING"
+            )
+            self.assertFalse(held["token_cleared"])
+            self.assertIsNone(held["token_expires_at_ms"])
+            self.assertFalse(self.gh_state.active_tokens[prior_token]["revoked"])
+            self.assertEqual(self.gh_state.runner_mint_count, prior_mints + 1)
+            self.assertEqual((pr["reviews"], pr["comments"]), ([], []))
+
+        with self.subTest(bridge="default storage"):
+            self._stop_bridge_proc(self.bridge_proc)
+            self.worker_url = self._start_bridge()
+            slot = self._assert_coordinator_slot_state(
+                pr_number=71, run_id=711, run_attempt=2, expected_state="IDLE"
+            )
+            self.assertEqual(slot["generation"], 0)
+
     def test_integrated_worker_and_wheel_runner_acceptance_scenarios(self) -> None:
         # 0. Verify provenance hashes and installed packages inside venv (never repo checkout).
         provenance = self.provenance
@@ -2353,6 +2605,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         )
         self.assertEqual(st_code, 200, st_raw)
         self.assertEqual(st_body["state"], "IDLE", st_raw)
+        self.assertEqual(st_body["generation"], 1)
         self._assert_no_secret_leaks(
             self.worker_log,
             st_raw,
@@ -2361,6 +2614,14 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             out_41,
             sum_41,
         )
+
+        # A second default bridge in the same directory starts with an empty slot.
+        self._stop_bridge_proc(self.bridge_proc)
+        self.worker_url = self._start_bridge()
+        empty_slot = self._assert_coordinator_slot_state(
+            pr_number=41, run_id=901, expected_state="IDLE"
+        )
+        self.assertEqual(empty_slot["generation"], 0)
 
         # =====================================================================
         # Scenario 2: Fresh PR #42 -> SIGKILL after review #1 before receipt -> cold successor adopts once
@@ -2408,7 +2669,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                 method="POST",
                 path=f"/repos/{REPO_FULL}/issues/42/comments",
                 body_contains="reviewsensei:v6:receipt:v1",
-                pid=proc_42_r1.pid,
+                runner=proc_42_r1,
             )
         rc_42_r1 = proc_42_r1.wait(timeout=30)
         stdout_42_r1 = ""
@@ -2568,7 +2829,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             self.gh_state.crash_hook = _CrashHook(
                 method="POST",
                 path=f"/repos/{REPO_FULL}/pulls/43/reviews",
-                pid=proc_43_r1.pid,
+                runner=proc_43_r1,
             )
         rc_43_r1 = proc_43_r1.wait(timeout=30)
         stdout_43_r1 = ""
@@ -2858,7 +3119,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                 method="POST",
                 path=f"/repos/{REPO_FULL}/issues/51/comments",
                 body_contains="reviewsensei:v6:receipt:v1",
-                pid=proc_r1.pid,
+                runner=proc_r1,
             )
         rc_r1 = proc_r1.wait(timeout=30)
         stdout_r1 = proc_r1.stdout.read() if proc_r1.stdout else ""
@@ -3001,7 +3262,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                 method="POST",
                 path=f"/repos/{REPO_FULL}/issues/52/comments",
                 body_contains="reviewsensei:v6:receipt:v1",
-                pid=proc_r1.pid,
+                runner=proc_r1,
             )
         rc_r1 = proc_r1.wait(timeout=30)
         stdout_r1 = proc_r1.stdout.read() if proc_r1.stdout else ""
@@ -3350,7 +3611,9 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
 
         third_head = "e" * 40
         self.gh_state.refuse_writer_mint = True
-        for head, run, epoch in ((HEAD_SHA_B, 6102, 2), (third_head, 6103, 3)):
+        for attempt_idx, (head, run, epoch) in enumerate(
+            ((HEAD_SHA_B, 6102, 2), (third_head, 6103, 3)), start=1
+        ):
             with self.gh_state.lock:
                 self.gh_state.commits[head] = [pr["head_sha"]]
                 self.gh_state.trees[(head, True)] = {
@@ -3375,6 +3638,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                 json.loads(row[0]),
                 {"reservation_epoch": epoch, "lease_epoch": 1, "head_sha": HEAD_SHA},
             )
+            self.assertEqual(self.gh_state.runner_mint_attempt_count, 1 + attempt_idx)
             self.assertEqual(self.gh_state.runner_mint_count, 1)
             self.assertEqual(provider.calls, first_calls)
             self.assertEqual(len(pr["comments"]), first_comments)
@@ -3388,6 +3652,9 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             self.assertEqual(slot["owner_record_sha256"], issued["owner_record_sha256"])
 
         self.gh_state.refuse_writer_mint = False
+        # Restart the Worker bridge before retrying to prove SQLite fence retention.
+        self._stop_bridge_proc(self.bridge_proc)
+        self.worker_url = self._start_bridge({slot_key: db_path})
         retry = self._push_review(61, third_head, 6104, policy)
         self.assertEqual(retry["status"], "completed", retry["diagnostic"])
         self.assertTrue(retry["lease_released"])
@@ -3561,7 +3828,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                     body_contains="reviewsensei:v6:receipt:v1"
                     if after_submit
                     else None,
-                    pid=old_run.pid,
+                    runner=old_run,
                 )
             old_run.communicate(timeout=30)
             self.assertEqual(old_run.returncode, -signal.SIGKILL)
@@ -3953,7 +4220,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                 method="POST",
                 path=f"/repos/{REPO_FULL}/issues/54/comments",
                 body_contains="reviewsensei:v6:intent:v1",
-                pid=proc_r1.pid,
+                runner=proc_r1,
             )
         rc_r1 = proc_r1.wait(timeout=60)
         stdout_r1 = proc_r1.stdout.read() if proc_r1.stdout else ""

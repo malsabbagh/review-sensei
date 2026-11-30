@@ -229,7 +229,7 @@
       "token_cleared": "boolean",
       "clock_margin_ms": "integer>=0",
       "encrypted_escrow": "object|null",
-      "unissued_predecessor": "object|null",
+      "unissued_predecessor": "object{lease_epoch:integer>=0,head_sha:sha1_hex40|null}|null",
       "last_reason_code": "diagnostic_code|null",
       "updated_at_ms": "integer>=0"
     },

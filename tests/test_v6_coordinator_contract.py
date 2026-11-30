@@ -252,6 +252,10 @@ class V6CoordinatorContractTests(unittest.TestCase):
         self.assertIn("acquired_at_ms", coord_keep)
         self.assertEqual(coord["slot_state_fields"]["token_cleared"], "boolean")
         self.assertEqual(coord["slot_state_fields"]["acquired_at_ms"], "integer|null")
+        self.assertEqual(
+            coord["slot_state_fields"]["unissued_predecessor"],
+            "object{lease_epoch:integer>=0,head_sha:sha1_hex40|null}|null",
+        )
         for banned in (
             "github_app_private_key",
             "reviewsensei_signing_key",
