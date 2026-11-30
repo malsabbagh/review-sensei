@@ -248,11 +248,13 @@ class V6PlannedBatch:
     paths: tuple[str, ...]
     primary_hunk_ids: tuple[str, ...]
     parent_hunk_ids: tuple[str, ...]
+    hunk_checkpoints: bool = False
 
     def to_plan_dict(self) -> dict[str, Any]:
         """Compact JSON-compatible representation stored inside ``BatchPlanRecord``."""
 
         return {
+            **({"checkpoint_format": "hunks-v1"} if self.hunk_checkpoints else {}),
             "batch_id": self.batch_id,
             "primary_hunk_ids": list(self.primary_hunk_ids),
             "parent_hunk_ids": list(self.parent_hunk_ids),
@@ -307,6 +309,14 @@ class V6FreshAnalysisContext:
     incremental_changed_lines: Mapping[str, frozenset[int]] | None = None
     incremental_deleted_lines: Mapping[str, frozenset[int]] | None = None
     incremental_removed_paths: tuple[str, ...] = ()
+
+    @property
+    def budgeted_discovery(self) -> bool:
+        return (
+            isinstance(self.service, _REAL_REVIEW_SERVICE)
+            and self.service.work_budgets.mode == "unified"
+            and not self.service.decision_configuration.enabled
+        )
 
 
 def filtered_hosted_environ(
@@ -2736,12 +2746,8 @@ def execute_v6_batch(
         if context.review_deadline_seconds is not None:
             budget_kwargs["timeout_ms"] = context.review_deadline_seconds * 1000
         budget = ResourceBudget.create(**budget_kwargs)
-        budgeted_discovery = (
-            isinstance(context.service, _REAL_REVIEW_SERVICE)
-            and context.service.work_budgets.mode == "unified"
-            and not context.service.decision_configuration.enabled
-        )
-        if budgeted_discovery and window is not None:
+        budgeted_discovery = context.budgeted_discovery
+        if budgeted_discovery and batch.hunk_checkpoints and window is not None:
             try:
                 run, calls, cause, progress = run_batch_pass(
                     context.service, req, budget, window

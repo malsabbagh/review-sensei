@@ -17,17 +17,28 @@ from review_sensei_github.v6_recovery_ledger import (
     BatchAttemptRecord,
     BatchDispatchRecord,
     BatchOutputRecord,
+    BatchPlanRecord,
+    ResultPartRecord,
     canonical_sha256,
     extract_v6_record_markers,
+    format_v6_record_marker,
+    record_to_dict,
 )
 
-from review_sensei.budgets import ReviewWorkBudgets
+from review_sensei.budgets import MAX_TOTAL_OUTPUT_BYTES, ReviewWorkBudgets
 from review_sensei.errors import ProviderError, ReviewInputError
 from review_sensei.evidence import EvidenceSnapshot
 from review_sensei.models import ProviderResponse, ReviewComment
 from review_sensei.service import ReviewService
 from review_sensei.stages import Stage
-from tests.test_v6_one_writer_runner import HEAD_A, OWNER, PR_NUMBER, REPO
+from tests.test_v6_one_writer_runner import (
+    APP_ID,
+    HEAD_A,
+    OWNER,
+    PR_NUMBER,
+    REPO,
+    REPO_ID,
+)
 from tests.test_v6_wave2b_integration import BASE_SHA, _Wave2BHarness
 
 
@@ -42,7 +53,9 @@ class HunkCheckpointTests(_Wave2BHarness):
         self.prompts = []
         self.call_limit = 16
         self.keep_finding = False
-        self.transient_first = False
+        self.transient_responses = 0
+        self.total_output_bytes = MAX_TOTAL_OUTPUT_BYTES
+        self.stages = (Stage("inspect", "Review {diff}", ("summary", "comments")),)
         self.sandbox.enter_context(
             patch(
                 "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
@@ -99,8 +112,8 @@ class HunkCheckpointTests(_Wave2BHarness):
                 seen = frozenset(map(int, re.findall(r"\+unit_(\d+) ", request.prompt)))
                 fixture.seen.append(seen)
                 fixture.prompts.append(request)
-                if fixture.transient_first:
-                    fixture.transient_first = False
+                if fixture.transient_responses:
+                    fixture.transient_responses -= 1
                     raise ProviderError("private transient failure", transient=True)
                 if fixture.bad and 36 in seen:
                     if fixture.first_summary_oversized:
@@ -147,9 +160,11 @@ class HunkCheckpointTests(_Wave2BHarness):
             model_name="fixture",
             service=ReviewService(
                 Provider(),
-                stages=(Stage("inspect", "Review {diff}", ("summary", "comments")),),
+                stages=self.stages,
                 work_budgets=ReviewWorkBudgets(
-                    mode="unified", batch_diff_bytes=self.inner_bytes
+                    mode="unified",
+                    batch_diff_bytes=self.inner_bytes,
+                    max_total_output_bytes=self.total_output_bytes,
                 ),
             ),
         )
@@ -232,6 +247,22 @@ class HunkCheckpointTests(_Wave2BHarness):
         self.assertEqual(self.seen[count:], [])
         self.assertFalse(self.pr.reviews)
 
+    def test_verification_failure_keeps_the_charge_and_withholds_publication(self):
+        original = ReviewService.run
+
+        def wrong_count(service, *args, **kwargs):
+            run = original(service, *args, **kwargs)
+            return replace(run, outcome=replace(run.outcome, provider_calls=0))
+
+        with patch.object(ReviewService, "run", wrong_count):
+            _, held = self._invoke_cli("pull_request")
+        (attempt,) = self.records(BatchAttemptRecord)
+        self.assertEqual((attempt.status, attempt.provider_calls), ("failed", 1))
+        self.assertEqual(attempt.diagnostic, "v6_batch_continuation_unverified")
+        self.assertEqual(held["operation_model_calls_total"], len(self.seen))
+        self.assertEqual(held["status"], "hold")
+        self.assertFalse(self.pr.reviews)
+
     def test_restart_skips_verified_hunks_inside_the_partial_file(self):
         self.inner_bytes = 1100
         self.first_summary_oversized = False
@@ -287,7 +318,7 @@ class HunkCheckpointTests(_Wave2BHarness):
             _, held = self._invoke_cli("pull_request")
         self.assertEqual(held["diagnostic"], "v6_batch_partial:unknown", held)
         (attempt,) = self.records(BatchAttemptRecord)
-        self.assertIsNotNone(attempt.progress)
+        self.assertTrue(attempt.has_checkpoint)
         self.assertEqual(self.seen[-1], {37})
         self.assertFalse(self.pr.reviews)
         count = len(self.seen)
@@ -302,18 +333,26 @@ class HunkCheckpointTests(_Wave2BHarness):
         policy, config = self._trusted_digests()
         binding = dict(
             repository=self.slug,
-            repository_id=101,
+            repository_id=REPO_ID,
             pull_request=PR_NUMBER,
             base_sha=BASE_SHA,
             head_sha=HEAD_A,
             policy_digest=policy,
             configuration_digest=config,
-            producer="github-bot:7777",
+            producer=f"github-bot:{APP_ID}",
             generation=0,
             purpose="evidence",
             schema_version="1.0",
         )
-        progress = read_checkpoint(attempt, (), binding)
+        saved_parts = self.records(ResultPartRecord)
+        progress = read_checkpoint(attempt, saved_parts, binding)
+        wrong_scope = {**binding, "repository_id": 102}
+        with self.assertRaises(ReviewInputError):
+            read_checkpoint(attempt, saved_parts, wrong_scope)
+        with self.assertRaises(ReviewInputError):
+            read_checkpoint(
+                replace(attempt, plan_sha256="f" * 64), saved_parts, binding
+            )
         comments = tuple(
             ReviewComment(
                 path="shared.py", line=290, body=f"Finding {i}. " + "a" * 3500
@@ -321,18 +360,39 @@ class HunkCheckpointTests(_Wave2BHarness):
             for i in range(20)
         )
         large = replace(progress, result=replace(progress.result, comments=comments))
-        manifest, parts = prepare_checkpoint(attempt, large, binding)
-        self.assertGreater(len(parts), 0)
+        charged = replace(attempt, record_id="original-attempt", status="partial")
+        manifest, parts = prepare_checkpoint(charged, large, binding)
+        self.assertGreater(len(parts), 1)
         self.assertEqual(
             read_checkpoint(manifest, parts, binding).to_document(), large.to_document()
         )
         with self.assertRaises(ReviewInputError):
             read_checkpoint(manifest, parts[1:], binding)
         with self.assertRaises(ReviewInputError):
-            read_checkpoint(manifest, parts, {**binding, "repository_id": 102})
+            read_checkpoint(manifest, parts, wrong_scope)
+        chunks, root = parts[:-1], parts[-1]
+        extra_index = len(chunks)
+        first = chunks[0]
+        prefix = first.record_id.rsplit(":", 1)[0]
+        extra = replace(
+            first,
+            record_id=f"{prefix}:{extra_index}",
+            part_count=extra_index + 1,
+            part_index=extra_index,
+        )
+        with self.assertRaises(ReviewInputError):
+            read_checkpoint(
+                manifest,
+                (
+                    *(replace(chunk, part_count=extra_index + 1) for chunk in chunks),
+                    extra,
+                    root,
+                ),
+                binding,
+            )
 
     def test_transient_retry_stays_bounded_and_keeps_details_out_of_the_ledger(self):
-        self.transient_first = True
+        self.transient_responses = 1
         self.bad = False
         _, complete = self._invoke_cli("pull_request")
         self.assertEqual(complete["status"], "completed", complete)
@@ -341,6 +401,99 @@ class HunkCheckpointTests(_Wave2BHarness):
         )
         self.assertEqual(complete["operation_model_calls_total"], 4)
         self.assertNotIn("private transient failure", str(self.pr.comments))
+
+    def test_lost_responses_stay_reserved_across_discovery_stages(self):
+        self.bad = False
+        self.transient_responses = 2
+        self.total_output_bytes = 180
+        self.stages += (Stage("verify", "Verify {diff}", ("summary", "comments")),)
+        _, held = self._invoke_cli("pull_request")
+        first_batch = set(range(1, 29))
+        limits = [
+            request.max_response_bytes
+            for seen, request in zip(self.seen, self.prompts)
+            if seen == first_batch
+        ]
+        known_bytes = len(json.dumps({"summary": "Checked.", "comments": []}).encode())
+        self.assertEqual(limits, [60, 60, 60, 60 - known_bytes])
+        self.assertEqual(held["status"], "hold", held)
+        self.assertFalse(self.pr.reviews)
+
+    def test_checkpoint_has_rollback_readable_attempt_and_authenticated_parts(self):
+        _, held = self._invoke_cli("pull_request")
+        self.assertEqual(held["status"], "hold", held)
+        attempt = self.records(BatchAttemptRecord)[-1]
+        self.assertEqual(
+            set(record_to_dict(attempt)),
+            {
+                "schema",
+                "record_id",
+                "operation_id",
+                "batch_id",
+                "attempt",
+                "plan_sha256",
+                "status",
+                "provider_calls",
+                "diagnostic",
+            },
+        )
+        self.assertEqual(attempt.status, "incomplete")
+        (plan,) = self.records(BatchPlanRecord)
+        self.assertTrue(all(b["checkpoint_format"] == "hunks-v1" for b in plan.batches))
+        roots = [
+            c
+            for c in self.pr.comments
+            if any(
+                isinstance(r, ResultPartRecord)
+                and r.record_id == f"batch-part:{attempt.record_id}:root"
+                for r in extract_v6_record_markers(c["body"])
+            )
+        ]
+        self.assertEqual(len(roots), 1)
+        # A valid-looking copy by a different author cannot activate this stop.
+        roots[0].update(
+            user={"id": 12, "login": "contributor"}, performed_via_github_app=None
+        )
+        count = len(self.seen)
+        self.bad = False
+        _, refused = self.remaining(415)
+        self.assertEqual(
+            refused["diagnostic"], "v6_batch_continuation_unverified", refused
+        )
+        self.assertEqual(len(self.seen), count)
+        self.assertFalse(self.pr.reviews)
+
+    def test_upgrade_resumes_an_existing_whole_batch_plan(self):
+        with patch(
+            "review_sensei_github.v6_recovery_engine._checkpoint_context",
+            side_effect=lambda ledger, context: (context, None),
+        ):
+            _, held = self._invoke_cli("pull_request")
+        self.assertEqual(held["status"], "hold", held)
+        (old_plan,) = self.records(BatchPlanRecord)
+        self.assertFalse(any("checkpoint_format" in b for b in old_plan.batches))
+        self.assertFalse(self.pr.reviews)
+        count = len(self.seen)
+        self.bad = False
+        _, resumed = self.remaining(416)
+        self.assertEqual(resumed["status"], "completed", resumed)
+        self.assertEqual(self.seen[count:], [set(range(29, 37))])
+
+    def test_mixed_plan_formats_cannot_fund_remaining_work(self):
+        self._invoke_cli("pull_request")
+        (plan,) = self.records(BatchPlanRecord)
+        historical = replace(
+            plan,
+            record_id="older-layout",
+            operation_id="older-operation",
+            batches=tuple(b.to_plan_dict() for b in self.context().planned_batches),
+        )
+        self.pr.add_comment(format_v6_record_marker(historical))
+        count = len(self.seen)
+        _, held = self.remaining(417)
+        self.assertEqual(held["diagnostic"], "ambiguous_batch_inference_outcome", held)
+        self.assertEqual(self.seen[count:], [])
+        self.assertFalse(self.pr.reviews)
 
     def test_exhausted_window_waits_for_a_new_remaining_request(self):
         self.call_limit = 3

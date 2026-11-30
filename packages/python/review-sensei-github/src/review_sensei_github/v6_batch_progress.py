@@ -167,9 +167,9 @@ def matches_discovery_receipt(
     except ReviewInputError:
         return False
     receipt = result.bounded_work_receipt
-    assert receipt is not None
     return (
-        receipt["execution_identity"] == tracker.execution_identity
+        receipt is not None
+        and receipt["execution_identity"] == tracker.execution_identity
         and receipt["provider_calls"] == tracker.provider_calls
     )
 
@@ -241,7 +241,7 @@ def run_batch_pass(
         remaining_discovery_chunks=chunks,
     )
     counters = prior.counters if prior and not window.new_allowance else BatchCounters()
-    if prior and not window.new_allowance:
+    if prior:
         tracker.discovery_expansion_used = prior.expansion_used
     for name, count in asdict(counters).items():
         setattr(tracker, name, count)
@@ -331,7 +331,11 @@ def run_batch_pass(
                 result,
                 original_limit,
                 BatchCounters(
-                    **{name: getattr(tracker, name) for name in asdict(counters)}
+                    provider_calls=tracker.provider_calls,
+                    prompt_bytes=tracker.prompt_bytes,
+                    response_bytes=tracker.response_bytes,
+                    transport_retries=tracker.transport_retries,
+                    structural_retries=tracker.structural_retries,
                 ),
                 dict(chunks),
                 tracker.discovery_expansion_used,

@@ -3240,8 +3240,8 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                 (stop.batch_id, stop.provider_calls, stop.diagnostic),
                 (middle_id, 1, first["diagnostic"]),
             )
-            self.assertEqual(stop.status, "partial")
-            self.assertIsNotNone(stop.progress)
+            self.assertEqual(stop.status, "incomplete")
+            self.assertTrue(stop.has_checkpoint)
         self.assertIsNone(first.get("approval_review_id"))
         self.assertEqual(pr["reviews"], [])
 

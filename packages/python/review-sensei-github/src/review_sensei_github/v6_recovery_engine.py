@@ -657,20 +657,14 @@ class _PriorBatchWindow:
         return None
 
 
-def _retain_prior_window(
-    ledger: _CollectedLedger,
-    context: V6FreshAnalysisContext,
-    operation_id: str,
-    window: _PriorBatchWindow,
-    *,
-    review_remaining: bool,
-) -> str | None:
-    """Keep completed batches and charges, returning a record ID on uncertainty."""
+def _snapshot_plans(
+    ledger: _CollectedLedger, context: V6FreshAnalysisContext
+) -> list[BatchPlanRecord | BatchPlanManifestRecord]:
     plans: tuple[BatchPlanRecord | BatchPlanManifestRecord, ...] = (
         *ledger.batch_plans,
         *ledger.batch_plan_manifests,
     )
-    candidates = [
+    return [
         p
         for p in plans
         if (
@@ -690,6 +684,57 @@ def _retain_prior_window(
             context.configuration_digest,
         )
     ]
+
+
+def _checkpoint_context(
+    ledger: _CollectedLedger, context: V6FreshAnalysisContext
+) -> tuple[V6FreshAnalysisContext, str | None]:
+    """Keep a snapshot's plan format stable across upgrades and rollbacks."""
+    if not context.budgeted_discovery or not context.planned_batches:
+        return context, None
+    hunk_context = replace(
+        context,
+        planned_batches=tuple(
+            replace(batch, hunk_checkpoints=True) for batch in context.planned_batches
+        ),
+    )
+    legacy_layout = tuple(batch.to_plan_dict() for batch in context.planned_batches)
+    hunk_layout = tuple(batch.to_plan_dict() for batch in hunk_context.planned_batches)
+    formats: set[bool] = set()
+    for candidate in _snapshot_plans(ledger, context):
+        try:
+            plan = (
+                reconstruct_split_batch_plan(
+                    manifest_rec=candidate, plan_parts=ledger.batch_plan_parts
+                )
+                if isinstance(candidate, BatchPlanManifestRecord)
+                else candidate
+            )
+        except ReviewInputError:
+            # The normal plan reader handles incomplete or conflicting evidence.
+            continue
+        if plan.non_text_changes == context.non_text_changes:
+            if plan.batches == legacy_layout:
+                formats.add(False)
+            elif plan.batches == hunk_layout:
+                formats.add(True)
+        if len(formats) > 1:
+            return hunk_context, plan.record_id
+    # A pre-upgrade reader could resume a legacy plan using whole batches.
+    # Keep that plan's semantics for every operation on its exact layout.
+    return (context if False in formats else hunk_context), None
+
+
+def _retain_prior_window(
+    ledger: _CollectedLedger,
+    context: V6FreshAnalysisContext,
+    operation_id: str,
+    window: _PriorBatchWindow,
+    *,
+    review_remaining: bool,
+) -> str | None:
+    """Keep completed batches and charges, returning a record ID on uncertainty."""
+    candidates = _snapshot_plans(ledger, context)
     expected_hunks = {
         b.batch_id: set(b.primary_hunk_ids) for b in context.planned_batches
     }
@@ -5622,10 +5667,11 @@ class V6RecoveryEngine:
                 ),
             )
 
+        context, conflicting_plan_id = _checkpoint_context(collected, context)
         prior_window = _PriorBatchWindow(context.max_provider_calls)
         incomplete_batches: dict[str, BatchAttemptRecord] = {}
         if not scoped_request.full_rescan:
-            record_id = _retain_prior_window(
+            record_id = conflicting_plan_id or _retain_prior_window(
                 collected,
                 context,
                 scoped_request.operation_id,
@@ -5797,7 +5843,12 @@ class V6RecoveryEngine:
                     comment_ids_by_record_id,
                     plan_hold,
                 )
-            if plan_rec is None:
+            if (
+                plan_rec is None
+                or plan_rec.batches
+                != tuple(b.to_plan_dict() for b in context.planned_batches)
+                or plan_rec.non_text_changes != context.non_text_changes
+            ):
                 return (
                     scoped_request,
                     None,
@@ -5858,7 +5909,9 @@ class V6RecoveryEngine:
                     previous = attempts_by_key.get(
                         (out_rec.batch_id, out_rec.attempt - 1)
                     )
-                    legacy_recovery = previous is not None and previous.progress is None
+                    legacy_recovery = (
+                        previous is not None and not previous.has_checkpoint
+                    )
                     if (
                         out_rec.batch_id in outputs_by_id
                         or out_rec.review_status != "complete"
@@ -5933,7 +5986,7 @@ class V6RecoveryEngine:
                         and matched_out.operation_id == dispatch.operation_id
                         and matched_out.attempt > dispatch.attempt
                         and att_rec is not None
-                        and att_rec.progress is None
+                        and not att_rec.has_checkpoint
                         and not op_calls_unknown
                     ):
                         # Historical complete outputs can supersede a paired,
@@ -6070,7 +6123,7 @@ class V6RecoveryEngine:
                     for bid, record in prior_window.latest.items()
                     if isinstance(record, BatchAttemptRecord)
                     and (
-                        record.progress is not None
+                        record.has_checkpoint
                         or not scoped_request.review_remaining
                         or record.operation_id == scoped_request.operation_id
                     )
@@ -6088,34 +6141,35 @@ class V6RecoveryEngine:
                 scoped_request, pr_head_sha=context.head_sha
             )
             checkpoints: dict[str, BatchProgress] = {}
-            try:
-                for bid, retained in incomplete_batches.items():
-                    if retained.progress is not None:
-                        checkpoints[bid] = read_checkpoint(
-                            retained, result_parts, checkpoint_binding
-                        )
-            except ReviewInputError:
-                return (
-                    scoped_request,
-                    None,
-                    calls_started_this_run,
-                    owners,
-                    owner_cid,
-                    unresolved_results,
-                    result_parts,
-                    result_manifests,
-                    comment_ids_by_record_id,
-                    self._finalize_hold(
-                        request=scoped_request,
-                        guard=guard,
-                        prior_hint=prior_hint,
-                        blocker="v6_batch_continuation_unverified",
-                        missing_evidence=(retained.record_id,),
-                        model_calls_started=calls_started_this_run,
-                        operation_model_calls_total=known_op_calls,
-                        operation_model_calls_unknown=op_calls_unknown,
-                    ),
-                )
+            for bid, retained in incomplete_batches.items():
+                if not retained.has_checkpoint:
+                    continue
+                try:
+                    checkpoints[bid] = read_checkpoint(
+                        retained, result_parts, checkpoint_binding
+                    )
+                except ReviewInputError:
+                    return (
+                        scoped_request,
+                        None,
+                        calls_started_this_run,
+                        owners,
+                        owner_cid,
+                        unresolved_results,
+                        result_parts,
+                        result_manifests,
+                        comment_ids_by_record_id,
+                        self._finalize_hold(
+                            request=scoped_request,
+                            guard=guard,
+                            prior_hint=prior_hint,
+                            blocker="v6_batch_continuation_unverified",
+                            missing_evidence=(retained.record_id,),
+                            model_calls_started=calls_started_this_run,
+                            operation_model_calls_total=known_op_calls,
+                            operation_model_calls_unknown=op_calls_unknown,
+                        ),
+                    )
 
             now = self.now_fn()
             starts = [

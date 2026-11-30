@@ -83,11 +83,21 @@ batches.
 The runner dispatches independent batches before returning to unfinished hunks.
 It uses the existing call, chunk, byte and time allowances. Transient errors
 receive bounded backoff when time and a response allowance remain. A lost
-response keeps its byte reservation. If validated output exceeds the summary
-limit, the runner can request a shorter summary with a lower token ceiling.
+response keeps its byte reservation across stages. If validated output exceeds
+the summary limit, the runner can request a shorter summary with a lower token ceiling.
 A retry that makes no verified progress saves the checkpoint
 for a maintainer's `@reviewsensei review remaining` request. Publication and
 approval require complete required coverage.
+
+The App saves checkpoint parts before writing the v1 batch attempt that identifies
+them. A runner rolled back to an older reader can read the incomplete attempt and
+its call charge. Hunk-aware plans include a format identifier so an older runner
+holds before spending a remaining-work grant. An existing whole-batch plan keeps
+its original recovery behavior when the runner is upgraded.
+
+A new remaining-work window replenishes the number of chunks each stage may run.
+It preserves the batch's verified hunks, any shorter-summary requirement and
+whether its single context expansion has already run.
 
 An accounted analysis stop applies to its snapshot. A push creates a new review
 with a fresh inventory and budget. A repeated command on the same incomplete

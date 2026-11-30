@@ -48,7 +48,7 @@ class DecisionExecution:
             self.settings.max_output_bytes - self.output_reserved,
             self.total_output_limit
             - self.tracker.response_bytes
-            - (self.output_reserved - self.output_bytes),
+            - self.tracker.response_bytes_reserved,
         )
         if (
             self.tracker.admit_call(payload) is not None
@@ -65,12 +65,14 @@ class DecisionExecution:
         self.calls += 1
         self.input_bytes += size
         self.output_reserved += response_limit
+        self.tracker.response_bytes_reserved += response_limit
         self.tracker.record_call(payload)
         raw = send(self.remaining_seconds(), response_limit)
         if not isinstance(raw, str):
             raise ProviderError("decision response is invalid")
         actual = len(raw.encode("utf-8"))
         self.tracker.record_response(raw)
+        self.tracker.response_bytes_reserved -= response_limit
         self.output_bytes += actual
         if actual > response_limit:
             # Preserve observed bytes and all prior unknown reservations. A

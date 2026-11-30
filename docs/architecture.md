@@ -5,7 +5,7 @@
 The Python runner reads paginated evidence with the workflow credential and
 reconstructs large diffs from immutable Git objects. The Cloudflare broker
 applies its own request and response limits to its authority checks and writes.
-Retain per-hunk coverage.
+Retain hunk coverage (ADR 0144).
 Accounted partial batches save that coverage and their findings in the PR ledger.
 Restart verifies both the plan and the core request before charging
 the remaining hunks to an authorized window.

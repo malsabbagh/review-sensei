@@ -915,6 +915,8 @@ class ResourceBudgetTracker:
     # original per-stage planner allowances forward independently of dispatches.
     remaining_discovery_chunks: dict[str, int] | None = None
     discovery_expansion_used: bool = field(default=False, init=False)
+    # Unresolved response allowances share the same lifetime as observed bytes.
+    response_bytes_reserved: int = field(default=0, init=False)
 
     def __post_init__(self) -> None:
         self.started = self.monotonic()

@@ -41,6 +41,7 @@ BATCH_PLAN_PART_SCHEMA = "reviewsensei:v6:batch-plan-part:v1"
 BATCH_PLAN_MANIFEST_SCHEMA = "reviewsensei:v6:batch-plan-manifest:v1"
 BATCH_DISPATCH_SCHEMA = "reviewsensei:v6:batch-dispatch:v1"
 BATCH_ATTEMPT_SCHEMA = "reviewsensei:v6:batch-attempt:v1"
+BATCH_CHECKPOINT_ID_PREFIX = "batch-checkpoint:"
 BATCH_OUTPUT_SCHEMA = "reviewsensei:v6:batch-output:v1"
 PROGRESS_HINT_SCHEMA = "reviewsensei:v6:progress:v1"
 MAINTAINER_STATE_SCHEMA = "reviewsensei:v6:maintainer-state:v1"
@@ -987,16 +988,21 @@ class BatchAttemptRecord:
     provider_calls: int
     diagnostic: str
     schema: str = BATCH_ATTEMPT_SCHEMA
-    progress: Mapping[str, Any] | None = None
+
+    @property
+    def has_checkpoint(self) -> bool:
+        return self.record_id.startswith(BATCH_CHECKPOINT_ID_PREFIX)
 
     @property
     def confirmed_analysis_stop(self) -> bool:
         kind, _, reason = self.diagnostic.partition(":")
         return (
-            self.status == "partial"
-            and kind == "v6_batch_partial"
+            kind == "v6_batch_partial"
             and reason in PARTIAL_BATCH_REASONS
-            and (reason != "unknown" or self.progress is not None)
+            and (
+                (self.status == "incomplete" and self.has_checkpoint)
+                or (self.status == "partial" and reason != "unknown")
+            )
         )
 
     def __post_init__(self) -> None:
@@ -1018,17 +1024,16 @@ class BatchAttemptRecord:
             )
         _require_strict_int(self.provider_calls, name="provider_calls", minimum=0)
         _require_non_empty_str(self.diagnostic, name="diagnostic")
-        if self.progress is not None:
-            if not self.confirmed_analysis_stop or not isinstance(
-                self.progress, Mapping
-            ):
+        if self.has_checkpoint:
+            _require_sha256_64(
+                self.record_id.removeprefix(BATCH_CHECKPOINT_ID_PREFIX),
+                name="batch checkpoint digest",
+            )
+            if self.status != "incomplete" or not self.confirmed_analysis_stop:
                 raise ReviewInputError(
-                    "invalid batch progress envelope",
+                    "invalid batch checkpoint attempt",
                     diagnostic="v6_invalid_ledger_field",
                 )
-            object.__setattr__(
-                self, "progress", MappingProxyType(_to_json_compatible(self.progress))
-            )
         if len(self.diagnostic) > 256:
             raise ReviewInputError(
                 "diagnostic exceeds maximum length (256)",
@@ -1578,11 +1583,6 @@ def record_to_dict(record: V6LedgerRecord) -> dict[str, Any]:
             "status": record.status,
             "provider_calls": record.provider_calls,
             "diagnostic": record.diagnostic,
-            **(
-                {"progress": _to_json_compatible(record.progress)}
-                if record.progress is not None
-                else {}
-            ),
         }
     if isinstance(record, BatchOutputRecord):
         return {
@@ -2228,9 +2228,7 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 "provider_calls",
                 "diagnostic",
             }
-            if set(payload) not in (expected_keys, expected_keys | {"progress"}) or (
-                "progress" in payload and not isinstance(payload["progress"], Mapping)
-            ):
+            if set(payload) != expected_keys:
                 raise V6LedgerIntegrityError(
                     "BatchAttemptRecord has unexpected or missing keys",
                     diagnostic="v6_malformed_marker",
@@ -2245,7 +2243,6 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 status=_require_mapping_str(payload, "status"),
                 provider_calls=_require_mapping_int(payload, "provider_calls"),
                 diagnostic=_require_mapping_str(payload, "diagnostic"),
-                progress=payload.get("progress"),
             )
 
         if schema == BATCH_OUTPUT_SCHEMA:
@@ -2502,7 +2499,7 @@ def format_v6_record_comment(record: V6LedgerRecord) -> str:
         reason = PARTIAL_BATCH_REASONS.get(record.diagnostic.partition(":")[2])
         if reason:
             caption += f" {reason}"
-        if record.progress is not None:
+        if record.has_checkpoint:
             caption += " Verified coverage is saved. A maintainer can resume unfinished work with `@reviewsensei review remaining`."
     else:
         caption = {

@@ -8,6 +8,7 @@ import unittest
 from dataclasses import replace
 from unittest import mock
 
+from review_sensei_github.v6_batch_progress import BatchWindow, run_batch_pass
 from review_sensei_github.v6_coordinator_client import V6CoordinatorClient
 from review_sensei_github.v6_credential_matrix import GitHubEventKind
 from review_sensei_github.v6_fresh_analysis import (
@@ -345,8 +346,8 @@ class PartialBatchProgressTests(unittest.TestCase):
             work_budget=TotalWorkBudget(max_chunks=6, max_provider_calls=18),
         )
         budget = ResourceBudget.create(limits=request.limits, max_provider_calls=18)
-        for first_request in (1, 2):
-            with self.subTest(first_request=first_request):
+        for first_request, new_window in ((1, False), (2, False), (1, True)):
+            with self.subTest(first_request=first_request, new_window=new_window):
                 provider = self.context(HEAD_A).service.provider
                 service = ReviewService(
                     provider,
@@ -405,7 +406,20 @@ class PartialBatchProgressTests(unittest.TestCase):
                         "review_sensei.discovery_work.execute_plan", side_effect=observe
                     ),
                 ):
-                    run = _run_budgeted_discovery(service, request, budget)
+                    if new_window:
+                        window = BatchWindow(120_000, lambda: 0.0, 18)
+                        _, _, _, checkpoint = run_batch_pass(
+                            service, request, budget, window
+                        )
+                        self.assertTrue(checkpoint.expansion_used)
+                        run, _, _, _ = run_batch_pass(
+                            service,
+                            request,
+                            budget,
+                            replace(window, prior=checkpoint, new_allowance=True),
+                        )
+                    else:
+                        run = _run_budgeted_discovery(service, request, budget)
                 self.assertEqual(bridges, [(first_request, requested[first_request])])
                 self.assertLessEqual(run.outcome.provider_calls, 18)
                 if first_request == 1:
@@ -451,7 +465,7 @@ class PartialBatchProgressTests(unittest.TestCase):
         self.assertEqual(out.diagnostic, "v6_batch_partial:invalid_provider_output")
         self.assertEqual(self.pr.reviews, [])
         ((attempt, caption),) = self.checkpoints(BatchAttemptRecord)
-        self.assertEqual(attempt.status, "partial")
+        self.assertEqual(attempt.status, "incomplete")
         self.assertEqual(
             attempt.provider_calls
             + sum(r.provider_calls for r, _ in self.checkpoints(BatchOutputRecord)),
@@ -496,7 +510,10 @@ class PartialBatchProgressTests(unittest.TestCase):
                 ((attempt, _),) = self.checkpoints(BatchAttemptRecord)
                 ((owner, _),) = self.checkpoints(OwnerMarkerRecord)
                 historical = replace(
-                    attempt, diagnostic="v6_batch_incomplete_coverage", progress=None
+                    attempt,
+                    record_id="historical-attempt",
+                    status="partial",
+                    diagnostic="v6_batch_incomplete_coverage",
                 )
                 for comment in self.pr.comments:
                     if attempt in extract_v6_record_markers(comment["body"]):
