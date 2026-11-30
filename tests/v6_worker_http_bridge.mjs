@@ -7,7 +7,6 @@
 import { registerHooks, createRequire } from "node:module";
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { createServer } from "node:https";
-import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { format } from "node:util";
@@ -175,10 +174,7 @@ class SqliteDurableObjectNamespace {
     const key = typeof id?.name === "string" ? id.name : String(id);
     let entry = this.instances.get(key);
     if (!entry) {
-      // A cold fixture process reopens the same per-PR slot after a crash.
-      const db = new DatabaseSync(
-        join(dirname(configPath), `${encodeURIComponent(key)}.sqlite`),
-      );
+      const db = new DatabaseSync(config.slotDatabases?.[key] ?? ":memory:");
       let mutex = Promise.resolve();
       const ctx = {
         id: { toString: () => key, name: key },

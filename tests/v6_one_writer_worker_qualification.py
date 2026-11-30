@@ -37,6 +37,7 @@ from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +46,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+from review_sensei_github.v6_coordinator_client import build_v6_slot_key
 from review_sensei_github.v6_recovery_ledger import (
     BatchAttemptRecord,
     BatchOutputRecord,
@@ -1912,14 +1914,23 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self.addCleanup(self._stop_gh_server)
 
         self.worker_log = self.tmp_path / "worker.log"
-        self.bridge_cfg = self.tmp_path / "bridge-config.json"
-        self.bridge_cfg.write_text(
+
+    @cached_property
+    def worker_url(self) -> str:
+        return self._start_bridge()
+
+    def _start_bridge(self, slot_databases: dict[str, Path] | None = None) -> str:
+        bridge_cfg = self.tmp_path / "bridge-config.json"
+        bridge_cfg.write_text(
             json.dumps(
                 {
                     "certPath": str(self.cert_pem),
                     "keyPath": str(self.key_pem),
                     "logPath": str(self.worker_log),
                     "githubPort": self.gh_port,
+                    "slotDatabases": {
+                        key: str(path) for key, path in (slot_databases or {}).items()
+                    },
                     "env": {
                         "GITHUB_APP_ID": str(APP_ID),
                         "GITHUB_APP_PRIVATE_KEY": self.app_key_pem,
@@ -1931,15 +1942,12 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        self._start_bridge()
-
-    def _start_bridge(self) -> None:
         bridge_env = {
             **os.environ,
             "NODE_EXTRA_CA_CERTS": str(self.ca_pem),
         }
         self.bridge_proc = subprocess.Popen(
-            ["node", "--experimental-sqlite", str(BRIDGE_PATH), str(self.bridge_cfg)],
+            ["node", "--experimental-sqlite", str(BRIDGE_PATH), str(bridge_cfg)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -1954,8 +1962,8 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                 self.bridge_proc.stderr.read() if self.bridge_proc.stderr else ""
             )
             raise RuntimeError(f"worker bridge failed to start: {stderr_text}")
-        self.worker_port = int(json.loads(ready_line)["port"])
-        self.worker_url = f"https://127.0.0.1:{self.worker_port}"
+        port = int(json.loads(ready_line)["port"])
+        return f"https://127.0.0.1:{port}"
 
     def _stop_gh_server(self) -> None:
         self.gh_server.shutdown()
@@ -2199,6 +2207,19 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         return st_body
 
     def test_recover_interrupted_acquire_from_installed_runner(self) -> None:
+        slot_dir = self.tmp_path / "crash-slots"
+        slot_dir.mkdir()
+        slot_databases = {
+            build_v6_slot_key(
+                host="github.com",
+                app_id=APP_ID,
+                installation_id=INSTALLATION_ID,
+                base_repo_id=REPO_ID,
+                pr_number=number,
+            ): slot_dir / f"pr-{number}.sqlite"
+            for number in (71, 72)
+        }
+        self.worker_url = self._start_bridge(slot_databases)
         findings = self.tmp_path / "findings.json"
         findings.write_text(
             json.dumps({"findings": [{"body": "Check bounds"}]}), encoding="utf-8"
@@ -2265,7 +2286,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                     proc.wait(timeout=5)
             self.assertTrue(hook.triggered)
             self.assertEqual(self.bridge_proc.wait(timeout=5), -signal.SIGKILL)
-            self._start_bridge()
+            self.worker_url = self._start_bridge(slot_databases)
             return self._assert_coordinator_slot_state(
                 pr_number=pr, run_id=run, expected_state=state
             )
@@ -2324,6 +2345,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             self.assertEqual(
                 [(rec.generation, rec.lease_epoch) for rec in owners], [(1, 1), (2, 3)]
             )
+            self.assertEqual(owners[-1].generation, slot["generation"])
             self.assertNotEqual(owners[-1].reservation_id, slot["reservation_id"])
             self._assert_coordinator_slot_state(
                 pr_number=71, run_id=711, run_attempt=2, expected_state="IDLE"
@@ -2357,12 +2379,16 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
 
             # Age only the persisted call marker. The provider still accepts the
             # unobserved token, and the Worker never saw its value or expiry.
-            name = urllib.parse.quote(slot["slot_key"], safe="")
-            with closing(sqlite3.connect(self.tmp_path / f"{name}.sqlite")) as db:
-                db.execute(
-                    "UPDATE v6_pr_slot SET updated_at_ms = updated_at_ms - 60000 WHERE slot_key = ?",
-                    (slot["slot_key"],),
+            db_path = slot_databases[slot["slot_key"]]
+            with closing(
+                sqlite3.connect(f"{db_path.as_uri()}?mode=rw", uri=True)
+            ) as db:
+                updated = db.execute(
+                    "UPDATE v6_pr_slot SET updated_at_ms = updated_at_ms - 60000 "
+                    "WHERE slot_key = ? AND state = 'MINTING' AND reservation_id = ?",
+                    (slot["slot_key"], slot["reservation_id"]),
                 )
+                self.assertEqual(updated.rowcount, 1)
                 db.commit()
             stale = review(72, 722, HEAD_SHA_B, attempt=2)
             report = json.loads(stale.stdout)
@@ -2378,6 +2404,14 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             self.assertFalse(self.gh_state.active_tokens[prior_token]["revoked"])
             self.assertEqual(self.gh_state.runner_mint_count, prior_mints + 1)
             self.assertEqual((pr["reviews"], pr["comments"]), ([], []))
+
+        with self.subTest(bridge="default storage"):
+            self._stop_bridge_proc(self.bridge_proc)
+            self.worker_url = self._start_bridge()
+            slot = self._assert_coordinator_slot_state(
+                pr_number=71, run_id=711, run_attempt=2, expected_state="IDLE"
+            )
+            self.assertEqual(slot["generation"], 0)
 
     def test_integrated_worker_and_wheel_runner_acceptance_scenarios(self) -> None:
         # 0. Verify provenance hashes and installed packages inside venv (never repo checkout).

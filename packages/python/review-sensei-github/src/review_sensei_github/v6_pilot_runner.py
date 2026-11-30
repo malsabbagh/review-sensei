@@ -2023,8 +2023,11 @@ class V6PilotRunner:
         except V6CoordinatorError as exc:
             diag = exc.diagnostic or "v6_lease_acquire_refused"
             reported_state = exc.slot_state.get("state") if exc.slot_state else None
-            if isinstance(reported_state, str) and reported_state in COORDINATOR_STATES:
-                current_state = reported_state
+            if (
+                not isinstance(reported_state, str)
+                or reported_state not in COORDINATOR_STATES
+            ):
+                reported_state = None
             self._emit_hold_summary(
                 config, slot_key=slot_key, blocker=diag, missing_evidence=(str(exc),)
             )
@@ -2033,7 +2036,7 @@ class V6PilotRunner:
                 V6PilotRunOutcome(
                     status="hold",
                     slot_key=slot_key,
-                    coordinator_state=current_state,
+                    coordinator_state=reported_state,
                     generation=current_generation,
                     lease_epoch=current_epoch,
                     takeover_reconciliation=takeover_recon,
