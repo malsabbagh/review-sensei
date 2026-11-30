@@ -16,20 +16,32 @@ from typing import Any
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
-from review_sensei_github.v6_credential_matrix import WORKFLOW_READ_ONLY_SCOPES
+from review_sensei_github.v6_credential_matrix import (
+    WORKFLOW_READ_ONLY_SCOPES,
+    GitHubEventKind,
+    RepositoryVisibility,
+)
 from review_sensei_github.v6_finding_history import (
     PriorFinding,
     format_prior_findings_instructions,
     load_prior_finding_history,
+    merge_carried_forward_into_review_body,
     reconcile_prior_findings,
 )
 from review_sensei_github.v6_fresh_analysis import (
+    _review_result_to_unresolved_payload,
     analyze_v6_context,
     execute_v6_batch,
     finalize_v6_fresh_analysis_result,
     prepare_v6_fresh_analysis_context,
 )
-from review_sensei_github.v6_recovery_engine import _evidence_binding_for_request
+from review_sensei_github.v6_recovery_engine import (
+    RecoveryRequest,
+    WriterOwnershipProof,
+    _build_review_effect_payload,
+    _evidence_binding_for_request,
+    _plan_review_and_detail_comments,
+)
 from review_sensei_github.v6_recovery_ledger import (
     ResultManifestRecord,
     ResultPartRecord,
@@ -47,6 +59,7 @@ from review_sensei.models import (
     ReviewResult,
 )
 from review_sensei.outcomes import ResourceBudget, RunOutcome
+from review_sensei.presentation import escape_markdown_label, finding_identifier
 
 OWNER = "octo-org"
 REPO = "widget"
@@ -1521,6 +1534,269 @@ class V6FindingHistoryTests(unittest.TestCase):
             self.assertEqual(len(envelope["carried_forward_findings"]), 1)
             self.assertEqual(
                 envelope["carried_forward_findings"][0]["fingerprint"], fp_beta
+            )
+
+    def test_carried_forward_blockers_and_decisions_surfaced_in_review_body(
+        self,
+    ) -> None:
+        fp_blk = "a" * 64
+        fp_hum = "b" * 64
+        fp_opt = "c" * 64
+        prior_head = "1" * 40
+        current_head = "2" * 40
+
+        optional_current = ReviewComment(
+            path="src/new.py",
+            line=12,
+            body="Minor style note on new code.",
+            blocking=False,
+            severity="low",
+            category="maintainability",
+            side="RIGHT",
+        )
+        result = ReviewResult(
+            summary="No new defects in modified files.",
+            comments=(optional_current,),
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="complete",
+        )
+        carried_forward = (
+            {
+                "fingerprint": fp_blk,
+                "path": "tests/v6_worker_http_bridge.mjs",
+                "line": 177,
+                "side": "RIGHT",
+                "body": "Shared DB leaks state across tests.\n<!-- reviewsensei:fake -->",
+                "blocking": True,
+                "severity": "medium",
+                "category": "correctness",
+                "prior_head_sha": prior_head,
+            },
+            {
+                "fingerprint": fp_hum,
+                "path": "src/auth.py",
+                "line": 42,
+                "side": "RIGHT",
+                "body": "Confirm intentional timeout relaxation.",
+                "blocking": False,
+                "needs_human": True,
+                "severity": "medium",
+                "category": "security",
+                "prior_head_sha": prior_head,
+            },
+            {
+                "fingerprint": fp_opt,
+                "path": "src/notes.py",
+                "line": 5,
+                "side": "RIGHT",
+                "body": "Optional old nit.",
+                "blocking": False,
+                "severity": "low",
+                "prior_head_sha": prior_head,
+            },
+        )
+        payloads, _ = _review_result_to_unresolved_payload(
+            result,
+            diff_sha256="d" * 64,
+            prior_head_sha=prior_head,
+            carried_forward_findings=carried_forward,
+        )
+        envelope = payloads[0]
+        body = envelope["review_body"]
+        blk_id = finding_identifier(fp_blk)
+        hum_id = finding_identifier(fp_hum)
+        opt_id = finding_identifier(fp_opt)
+
+        self.assertIn("### Carried-forward required fixes", body)
+        self.assertIn(blk_id, body)
+        self.assertIn(
+            escape_markdown_label("tests/v6_worker_http_bridge.mjs:177"), body
+        )
+        self.assertIn(f"carried forward from `{prior_head[:7]}`", body)
+        self.assertIn("Shared DB leaks state across tests.", body)
+        # Untrusted HTML comment in body must be escaped at the markdown sink.
+        self.assertNotIn("<!-- reviewsensei:fake -->", body)
+
+        self.assertIn("### Carried-forward required decisions", body)
+        self.assertIn(hum_id, body)
+        self.assertIn("src/auth.py:42", body)
+        self.assertIn("[needs human]", body)
+
+        # Optional carried-forward items stay omitted from the blockers sections.
+        self.assertNotIn(opt_id, body)
+        self.assertNotIn("Optional old nit.", body)
+
+        # Carried-forward sections appear BEFORE Optional findings so truncation never drops blockers first.
+        self.assertLess(
+            body.index("### Carried-forward required fixes"),
+            body.index("### Optional findings"),
+        )
+        self.assertLess(
+            body.index("### Carried-forward required decisions"),
+            body.index("### Optional findings"),
+        )
+
+        # Recovery engine publication must preserve without duplicating, and support legacy envelopes too.
+        req = RecoveryRequest(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:{current_head}:pr_review_publish",
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            ownership_proof=WriterOwnershipProof(
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:{current_head}:pr_review_publish",
+                run_id=1,
+                run_attempt=1,
+                writer_epoch=1,
+                pr_head_sha=current_head,
+                verified_by_broker=True,
+            ),
+            effect_kind="pr_review",
+            effect_path=f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews",
+            observed_evidence_digests=("diff:sha256:" + ("d" * 64),),
+        )
+        rec_with_rendered = UnresolvedResultRecord(
+            record_id="res-rendered",
+            operation_id=req.operation_id,
+            pr_head_sha=current_head,
+            payload_sha256=canonical_sha256(payloads),
+            findings_payload=tuple(payloads),
+            required_evidence_digests=req.observed_evidence_digests,
+        )
+        published_payload = _build_review_effect_payload(
+            req,
+            pr_result=rec_with_rendered,
+            payload_sha256=rec_with_rendered.payload_sha256,
+        )
+        self.assertEqual(
+            published_payload["body"].count("### Carried-forward required fixes"), 1
+        )
+        self.assertEqual(
+            published_payload["body"].count("### Carried-forward required decisions"), 1
+        )
+
+        # Legacy/pre-fix envelope where envelope["review_body"] lacked carried-forward sections:
+        legacy_env = dict(envelope)
+        legacy_env["review_body"] = "No new defects on this push."
+        legacy_payloads = (legacy_env,)
+        rec_legacy = UnresolvedResultRecord(
+            record_id="res-legacy",
+            operation_id=req.operation_id,
+            pr_head_sha=current_head,
+            payload_sha256=canonical_sha256(legacy_payloads),
+            findings_payload=legacy_payloads,
+            required_evidence_digests=req.observed_evidence_digests,
+        )
+        legacy_published = _build_review_effect_payload(
+            req,
+            pr_result=rec_legacy,
+            payload_sha256=rec_legacy.payload_sha256,
+        )
+        self.assertIn("### Carried-forward required fixes", legacy_published["body"])
+        self.assertIn(blk_id, legacy_published["body"])
+        self.assertIn(
+            "### Carried-forward required decisions", legacy_published["body"]
+        )
+        self.assertIn(hum_id, legacy_published["body"])
+
+    def test_carried_forward_findings_respect_body_limit_and_detail_fallback(
+        self,
+    ) -> None:
+        prior_head = "1" * 40
+        current_head = "2" * 40
+        carried = [
+            {
+                "fingerprint": f"{idx:064x}",
+                "path": f"src/file_{idx}.py",
+                "line": idx + 1,
+                "side": "RIGHT",
+                "body": f"Carried blocker {idx}: " + ("detail " * 80),
+                "blocking": True,
+                "severity": "high",
+                "prior_head_sha": prior_head,
+            }
+            for idx in range(1, 10)
+        ]
+        body = merge_carried_forward_into_review_body(
+            "Clean on modified files.",
+            carried,
+        )
+        envelope = {
+            "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
+            "review_body": body,
+            "event": "COMMENT",
+            "comments": [],
+            "findings": [],
+            "carried_forward_findings": carried,
+        }
+        req = RecoveryRequest(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:{current_head}:pr_review_publish",
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            ownership_proof=WriterOwnershipProof(
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:{current_head}:pr_review_publish",
+                run_id=1,
+                run_attempt=1,
+                writer_epoch=1,
+                pr_head_sha=current_head,
+                verified_by_broker=True,
+            ),
+            effect_kind="pr_review",
+            effect_path=f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews",
+            observed_evidence_digests=("diff:sha256:" + ("e" * 64),),
+            max_native_review_body_bytes=1500,
+        )
+        rec = UnresolvedResultRecord(
+            record_id="res-overflow",
+            operation_id=req.operation_id,
+            pr_head_sha=current_head,
+            payload_sha256=canonical_sha256((envelope,)),
+            findings_payload=(envelope,),
+            required_evidence_digests=req.observed_evidence_digests,
+        )
+        planned = _plan_review_and_detail_comments(
+            req,
+            pr_result=rec,
+            payload_sha256=rec.payload_sha256,
+        )
+        self.assertGreaterEqual(len(planned.detail_comments), 1)
+        rendered = _build_review_effect_payload(
+            req,
+            pr_result=rec,
+            payload_sha256=rec.payload_sha256,
+            detail_links=[
+                (
+                    d.index,
+                    f"https://github.com/{OWNER}/{REPO}/pull/{PR_NUMBER}#issuecomment-{100 + d.index}",
+                )
+                for d in planned.detail_comments
+            ],
+        )
+        self.assertLessEqual(len(rendered["body"].encode("utf-8")), 1500)
+        self.assertIn("### Carried-forward required fixes", rendered["body"])
+        self.assertIn("### Detail Comments", rendered["body"])
+        combined = (
+            rendered["body"]
+            + "\n"
+            + "\n".join(d.content_markdown for d in planned.detail_comments)
+        )
+        for idx in range(1, 10):
+            self.assertIn(finding_identifier(f"{idx:064x}"), combined)
+            self.assertIn(
+                escape_markdown_label(f"src/file_{idx}.py:{idx + 1}"), combined
             )
 
 

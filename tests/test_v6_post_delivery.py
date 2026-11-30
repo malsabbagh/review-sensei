@@ -2296,6 +2296,221 @@ class V6PostDeliveryTests(unittest.TestCase):
         self.assertFalse(gh.threads[2]["isResolved"])
         self.assertIn("thread_resolution_instance_unverified", out.diagnostics)
 
+    def test_carried_forward_blockers_and_decisions_gate_check_and_approval(
+        self,
+    ) -> None:
+        fp_blk = "a" * 64
+        fp_hum = "b" * 64
+        fp_opt = "c" * 64
+        prior_head = "9" * 40
+
+        def _payloads(carried: list[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
+            return (
+                {
+                    "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
+                    "review_body": "Clean on modified files.",
+                    "event": "COMMENT",
+                    "comments": [],
+                    "finding_classification": V6_FINDING_CLASSIFICATION,
+                    "findings": [],
+                    "carried_forward_findings": carried,
+                    "provider": "openai",
+                    "model": "gpt-4o",
+                    "review_status": "complete",
+                },
+            )
+
+        def _completed(
+            op_id: str, effect_id: int, carried: list[dict[str, Any]]
+        ) -> RecoveryCompleted:
+            return RecoveryCompleted(
+                operation_id=op_id,
+                pr_head_sha=HEAD_A,
+                receipt=_receipt(op_id),
+                github_effect_id=effect_id,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                published_payloads=_payloads(carried),
+            )
+
+        # 1. Blocking carried-forward finding fails check & withholds approval even when
+        #    current findings are empty and no open GitHub threads exist.
+        gh_blk = _FakeGitHub()
+        client_blk, _, _ = gh_blk.client()
+        out_blk = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            dual_client=client_blk,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=_completed(
+                "op-cf-blk",
+                8101,
+                [
+                    {
+                        "fingerprint": fp_blk,
+                        "path": "tests/v6_worker_http_bridge.mjs",
+                        "line": 177,
+                        "side": "RIGHT",
+                        "body": "Carried blocker",
+                        "blocking": True,
+                        "severity": "medium",
+                        "prior_head_sha": prior_head,
+                    }
+                ],
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual(out_blk.check_conclusion, "failure")
+        self.assertIsNone(out_blk.approval_review_id)
+        self.assertIn("required_fixes_open", out_blk.diagnostics)
+
+        # 2. Disposing the carried-forward blocker via maintainer override clears the gate.
+        gh_disp = _FakeGitHub()
+        client_disp, _, _ = gh_disp.client()
+        disp_state = V6MaintainerState(
+            dispositions=(
+                V6MaintainerDisposition(
+                    fingerprint=fp_blk,
+                    action="accept-risk",
+                    reason="acceptable risk",
+                    actor="maintainer",
+                    head_sha=HEAD_A,
+                    recorded_at="2026-11-30T00:00:00Z",
+                    finding_reference="RS-AAAAAA",
+                ),
+            ),
+        )
+        out_disp = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            dual_client=client_disp,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=_completed(
+                "op-cf-disp",
+                8102,
+                [
+                    {
+                        "fingerprint": fp_blk,
+                        "path": "tests/v6_worker_http_bridge.mjs",
+                        "line": 177,
+                        "side": "RIGHT",
+                        "body": "Carried blocker",
+                        "blocking": True,
+                        "severity": "medium",
+                        "prior_head_sha": prior_head,
+                    }
+                ],
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            maintainer_state=disp_state,
+        )
+        self.assertEqual(out_disp.check_conclusion, "success")
+        self.assertIsNotNone(out_disp.approval_review_id)
+
+        # 3. needs_human carried-forward finding produces action_required and withholds approval.
+        gh_hum = _FakeGitHub()
+        client_hum, _, _ = gh_hum.client()
+        out_hum = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            dual_client=client_hum,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=_completed(
+                "op-cf-hum",
+                8103,
+                [
+                    {
+                        "fingerprint": fp_hum,
+                        "path": "src/auth.py",
+                        "line": 42,
+                        "side": "RIGHT",
+                        "body": "Needs maintainer decision",
+                        "blocking": False,
+                        "needs_human": True,
+                        "severity": "medium",
+                        "prior_head_sha": prior_head,
+                    }
+                ],
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual(out_hum.check_conclusion, "action_required")
+        self.assertIsNone(out_hum.approval_review_id)
+        self.assertIn("human_adjudication_open", out_hum.diagnostics)
+
+        # 4. Optional-only carried-forward finding does not block check or approval.
+        gh_opt = _FakeGitHub()
+        client_opt, _, _ = gh_opt.client()
+        out_opt = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            dual_client=client_opt,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=_completed(
+                "op-cf-opt",
+                8104,
+                [
+                    {
+                        "fingerprint": fp_opt,
+                        "path": "src/notes.py",
+                        "line": 5,
+                        "side": "RIGHT",
+                        "body": "Optional carried-forward nit",
+                        "blocking": False,
+                        "severity": "low",
+                        "prior_head_sha": prior_head,
+                    }
+                ],
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual(out_opt.check_conclusion, "success")
+        self.assertIsNotNone(out_opt.approval_review_id)
+
 
 if __name__ == "__main__":
     unittest.main()

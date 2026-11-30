@@ -52,6 +52,10 @@ from .v6_credential_matrix import (
     RepositoryVisibility,
     authorize_v6_endpoint_credential,
 )
+from .v6_finding_history import (
+    PriorFinding,
+    merge_carried_forward_into_review_body,
+)
 from .v6_fresh_analysis import (
     V6_FINDING_CLASSIFICATION,
     V6FreshAnalysisContext,
@@ -2466,6 +2470,26 @@ def _extract_review_components(
                 diagnostic="v6_unsupported_review_event",
             )
         review_body = str(envelope["review_body"]).rstrip()
+        raw_carried = envelope.get("carried_forward_findings")
+        if isinstance(raw_carried, Sequence) and not isinstance(
+            raw_carried, (str, bytes, bytearray)
+        ):
+            raw_current = envelope.get("findings")
+            if not isinstance(raw_current, Sequence) or isinstance(
+                raw_current, (str, bytes, bytearray)
+            ):
+                raw_current = raw_comments
+            current_fps: list[str] = []
+            for item in raw_current:
+                if isinstance(item, Mapping):
+                    pf = PriorFinding.from_mapping(item, prior_head_sha="")
+                    if pf is not None:
+                        current_fps.append(pf.fingerprint)
+            review_body = merge_carried_forward_into_review_body(
+                review_body,
+                [item for item in raw_carried if isinstance(item, Mapping)],
+                current_fingerprints=current_fps,
+            ).rstrip()
         if guidance := unsupported_hunk_guidance(envelope.get("file_inventory")):
             review_body = f"{guidance}\n\n{review_body}"
         return review_body, [dict(c) for c in raw_comments]

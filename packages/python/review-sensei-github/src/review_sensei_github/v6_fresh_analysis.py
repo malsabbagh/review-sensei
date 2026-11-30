@@ -114,6 +114,7 @@ from .v6_finding_history import (
     build_prior_findings_metadata,
     format_prior_findings_instructions,
     load_prior_finding_history,
+    merge_carried_forward_into_review_body,
     reconcile_prior_findings,
 )
 from .v6_finding_targets import FindingTarget, FindingTargets
@@ -2100,6 +2101,16 @@ def _review_result_to_unresolved_payload(
     review_body = render_review_markdown(
         result, finding_ids={c: ids[target.instance] for c, target in targets.items()}
     ).strip()
+    if carried_forward_findings:
+        review_body = merge_carried_forward_into_review_body(
+            review_body,
+            carried_forward_findings,
+            current_fingerprints=[
+                fp
+                for target in targets.values()
+                for fp in (target.instance, *target.aliases)
+            ],
+        ).strip()
     inline_comments: list[dict[str, Any]] = []
     for comment in result.comments:
         if comment.line is not None and comment.side in {"LEFT", "RIGHT"}:

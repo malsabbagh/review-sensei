@@ -20,7 +20,7 @@ from __future__ import annotations
 import difflib
 import re
 import time
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
@@ -38,10 +38,18 @@ from review_sensei.context import (
 )
 from review_sensei.diff import analyze_diff
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
+from review_sensei.human_assessment import finding_instance_fingerprint
 from review_sensei.models import (
     FindingLifecycleRecord,
     ReviewComment,
     ReviewResult,
+)
+from review_sensei.presentation import (
+    assign_finding_identifiers,
+    escape_markdown_label,
+    escape_markdown_text,
+    finding_identifier,
+    humanize_lens,
 )
 from review_sensei.validation import DEFAULT_REVIEW_LIMITS
 
@@ -143,6 +151,19 @@ class PriorFinding:
     concern: str | None = None
     effective_blocking: bool | None = None
     needs_human: bool = False
+
+    @property
+    def blocks_approval(self) -> bool:
+        """Return whether this prior finding blocks approval."""
+
+        if self.effective_blocking is not None:
+            return self.effective_blocking
+        if self.blocking is not None:
+            return self.blocking
+        return self.severity is not None and self.severity.lower() in {
+            "critical",
+            "high",
+        }
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize into a JSON-compatible mapping for ledger carry-forward."""
@@ -1681,14 +1702,206 @@ def build_prior_findings_metadata(
     return metadata
 
 
+_CARRIED_REQUIRED_HEADING = "### Carried-forward required fixes"
+_CARRIED_DECISIONS_HEADING = "### Carried-forward required decisions"
+_OPTIONAL_FINDINGS_HEADING = "### Optional findings"
+_HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def parse_carried_forward_findings(
+    raw_items: Any,
+) -> tuple[tuple[PriorFinding, Mapping[str, Any]], ...]:
+    """Parse validated, deduplicated carried-forward findings from raw envelope items."""
+
+    if not isinstance(raw_items, Sequence) or isinstance(
+        raw_items, (str, bytes, bytearray)
+    ):
+        return ()
+    parsed: list[tuple[PriorFinding, Mapping[str, Any]]] = []
+    seen_fps: set[str] = set()
+    for item in raw_items:
+        if not isinstance(item, Mapping):
+            continue
+        finding = PriorFinding.from_mapping(item, prior_head_sha="")
+        if finding is None or finding.fingerprint in seen_fps:
+            continue
+        seen_fps.add(finding.fingerprint)
+        parsed.append((finding, item))
+    return tuple(parsed)
+
+
+def carried_forward_candidate_fingerprints(
+    raw: Mapping[str, Any], finding: PriorFinding
+) -> frozenset[str]:
+    """Return all normalized candidate fingerprints for a carried-forward finding."""
+
+    fps: set[str] = {finding.fingerprint.lower()}
+    if finding.concern:
+        fps.add(finding.concern.lower())
+    try:
+        comment = ReviewComment(
+            path=finding.path,
+            line=finding.line,
+            body=finding.body,
+            blocking=finding.blocking,
+            severity=finding.severity,
+            category=finding.category,
+            symbol=finding.symbol,
+            defect_kind=finding.defect_kind,
+            evidence_id=finding.evidence_id,
+            side=finding.side,
+            effective_blocking=finding.effective_blocking,
+            needs_human=finding.needs_human,
+        )
+        fps.add(finding_lifecycle_for_comment(comment).fingerprint.lower())
+        fps.add(finding_instance_fingerprint(comment).lower())
+    except ReviewSenseiError:
+        pass
+    for key in ("fingerprint", "concern_fingerprint", "concern"):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            fps.add(val.strip().lower())
+    return frozenset(fps)
+
+
+def _has_markdown_heading(body: str, heading: str) -> bool:
+    return any(line.rstrip() == heading for line in body.splitlines())
+
+
+def _carried_forward_location(finding: PriorFinding) -> str:
+    if finding.side == "FILE" or finding.line is None:
+        return finding.path
+    return f"{finding.path}:{finding.line}"
+
+
+def _carried_forward_labels(finding: PriorFinding) -> str:
+    primary = "required fix" if finding.blocks_approval else "required decision"
+    labels = [primary]
+    if finding.severity is not None:
+        labels.append(f"severity: {escape_markdown_label(finding.severity.lower())}")
+    if finding.category is not None:
+        labels.append(f"lens: {escape_markdown_label(humanize_lens(finding.category))}")
+    if finding.needs_human:
+        labels.append("needs human")
+    if finding.prior_head_sha:
+        short_sha = (
+            finding.prior_head_sha[:7]
+            if _HEX_40_RE.fullmatch(finding.prior_head_sha) is not None
+            else escape_markdown_label(finding.prior_head_sha[:12])
+        )
+        labels.append(f"carried forward from `{short_sha}`")
+    else:
+        labels.append("carried forward")
+    return " ".join(f"[{label}]" for label in labels)
+
+
+def _insert_before_optional_findings(review_body: str, extra_section: str) -> str:
+    cleaned_body = review_body.rstrip()
+    cleaned_extra = extra_section.strip()
+    if not cleaned_extra:
+        return cleaned_body
+    if not cleaned_body:
+        return cleaned_extra
+    lines = cleaned_body.splitlines()
+    for idx, line in enumerate(lines):
+        if line.rstrip() == _OPTIONAL_FINDINGS_HEADING:
+            before = "\n".join(lines[:idx]).rstrip()
+            after = "\n".join(lines[idx:]).lstrip()
+            if before:
+                return f"{before}\n\n{cleaned_extra}\n\n{after}"
+            return f"{cleaned_extra}\n\n{after}"
+    return f"{cleaned_body}\n\n{cleaned_extra}"
+
+
+def merge_carried_forward_into_review_body(
+    review_body: str,
+    carried_forward_findings: Sequence[Mapping[str, Any]],
+    *,
+    current_fingerprints: Iterable[str] = (),
+) -> str:
+    """Surface blocking and needs-human carried-forward findings in the v6 review body."""
+
+    parsed = parse_carried_forward_findings(carried_forward_findings)
+    required = [pf for pf, _ in parsed if pf.blocks_approval]
+    decisions = [pf for pf, _ in parsed if not pf.blocks_approval and pf.needs_human]
+    if not required and not decisions:
+        return review_body
+
+    include_required = bool(required) and not _has_markdown_heading(
+        review_body, _CARRIED_REQUIRED_HEADING
+    )
+    include_decisions = bool(decisions) and not _has_markdown_heading(
+        review_body, _CARRIED_DECISIONS_HEADING
+    )
+    if not include_required and not include_decisions:
+        return review_body
+
+    all_fps: list[str] = []
+    for fp in current_fingerprints:
+        if isinstance(fp, str):
+            norm = fp.strip().lower()
+            if _HEX_64_RE.fullmatch(norm) is not None and norm not in all_fps:
+                all_fps.append(norm)
+    for pf in (*required, *decisions):
+        norm = pf.fingerprint.strip().lower()
+        if _HEX_64_RE.fullmatch(norm) is not None and norm not in all_fps:
+            all_fps.append(norm)
+    try:
+        identifiers = assign_finding_identifiers(all_fps) if all_fps else {}
+    except ReviewInputError:
+        identifiers = {}
+
+    groups: list[tuple[str, str, list[PriorFinding]]] = []
+    if include_required:
+        groups.append(
+            (
+                _CARRIED_REQUIRED_HEADING,
+                "Unresolved blocking findings carried forward from prior review(s):",
+                required,
+            )
+        )
+    if include_decisions:
+        groups.append(
+            (
+                _CARRIED_DECISIONS_HEADING,
+                "Unresolved required decisions carried forward from prior review(s):",
+                decisions,
+            )
+        )
+
+    parts: list[str] = []
+    for heading, intro, items in groups:
+        parts.append(heading)
+        parts.append("")
+        parts.append(intro)
+        for pf in items:
+            norm_fp = pf.fingerprint.strip().lower()
+            rs_id = identifiers.get(norm_fp) or finding_identifier(norm_fp)
+            loc = _carried_forward_location(pf)
+            parts.append("")
+            parts.append(
+                f"**{escape_markdown_label(rs_id)} — {escape_markdown_label(loc)}**"
+            )
+            parts.append("")
+            parts.append(_carried_forward_labels(pf))
+            parts.append("")
+            parts.append(escape_markdown_text(pf.body))
+        parts.append("")
+
+    return _insert_before_optional_findings(review_body, "\n".join(parts).strip())
+
+
 __all__ = [
     "FindingHistoryReconciliation",
     "PriorFinding",
     "PriorFindingHistory",
     "PriorFindingResolution",
     "build_prior_findings_metadata",
+    "carried_forward_candidate_fingerprints",
     "format_prior_findings_instructions",
     "load_prior_finding_history",
+    "merge_carried_forward_into_review_body",
+    "parse_carried_forward_findings",
     "reconcile_prior_findings",
     "stable_concern_identity",
     "stable_finding_fingerprint",
