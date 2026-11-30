@@ -827,6 +827,28 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     assertZeroPlaintextSecrets(store, auditEvents, ["ghs_late_stale_token"], [contenderB, lateResult]);
   });
 
+  it("holds a cold slot whose referenced owner comment is unavailable", async () => {
+    const { env, engine, store, provider, slotKey42 } = createHarness();
+    const request = {
+      oidc_token: "oidc-run-1",
+      pull_request: 42,
+      head_sha: HEAD_SHA_1,
+      capabilities: ["review_publish"],
+      predecessor_anchor_comment_id: 9001,
+    };
+
+    const result = await engine.handleAcquire(env, request);
+    expect(result).toMatchObject({
+      status: 409,
+      body: { slot_state: "HOLD", diagnostic: { code: "v6_lease_slot_continuity_unproved" } },
+    });
+    expect(await store.getSlot(slotKey42)).toMatchObject({
+      state: "HOLD", owner_comment_id: 9001, owner_record_sha256: null,
+    });
+    expect((await engine.handleAcquire(env, request)).status).toBe(409);
+    expect(provider.calls.mints).toBe(0);
+  });
+
   it("handles all crash points across fresh engine instances over durable store", async () => {
     const { env, clock, store, makeEngine, provider, slotKey42 } = createHarness();
 

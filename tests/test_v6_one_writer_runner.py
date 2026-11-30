@@ -2145,6 +2145,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         for fields, expected in (
             ({"slot_state": "FUTURE_STATE"}, None),
             ({"slot_state": {"state": "FUTURE_STATE"}}, None),
+            ({"slot_state": 7}, None),
+            ({"slot_state": {"state": 7}}, None),
             ({}, None),
             ({"slot_state": "RECONCILING"}, "RECONCILING"),
         ):

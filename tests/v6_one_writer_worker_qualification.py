@@ -60,8 +60,10 @@ from review_sensei_github.v6_recovery_ledger import (
     ResultPartRecord,
     UnresolvedResultRecord,
     WriteIntentRecord,
+    canonical_sha256,
     extract_v6_record_markers,
     format_v6_record_marker,
+    record_to_dict,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -761,11 +763,16 @@ def _build_offline_venv_and_install(
 class _CrashHook:
     method: str
     path: str
-    pid: int
+    runner: subprocess.Popen[Any]
     body_contains: str | None = None
     kill_before_write: bool = True
     triggered: bool = False
-    coordinator_pid: int | None = None
+    coordinator: subprocess.Popen[str] | None = None
+
+    def kill_children(self) -> None:
+        self.runner.kill()
+        if self.coordinator is not None:
+            self.coordinator.kill()
 
 
 @dataclass
@@ -1098,10 +1105,7 @@ def _make_github_handler(
                 ):
                     return False
                 hook.triggered = True
-                pid = hook.pid
-            os.kill(pid, signal.SIGKILL)
-            if hook.coordinator_pid is not None:
-                os.kill(hook.coordinator_pid, signal.SIGKILL)
+            hook.kill_children()
             return True
 
         def _should_drop_reply(self, method: str, path: str) -> bool:
@@ -1609,7 +1613,7 @@ def _make_github_handler(
                         "revoked": False,
                     }
                     state.minted_tokens_history.append(tok)
-                    # Count write-scoped tokens minted for runners (excluding read-only edge metadata tokens).
+                    # Issuance happens at the provider before the runner receives a reply.
                     if any(v == "write" for v in perms.values()):
                         state.runner_write_tokens.append(tok)
                         state.runner_mint_count += 1
@@ -1859,6 +1863,24 @@ def _make_openai_provider_handler(
             )
 
     return ProviderHandler
+
+
+class CrashHookTests(unittest.TestCase):
+    def test_finished_runner_does_not_prevent_coordinator_crash(self) -> None:
+        with (
+            subprocess.Popen([sys.executable, "-c", "pass"]) as runner,
+            subprocess.Popen(
+                [sys.executable, "-c", "input()"],
+                stdin=subprocess.PIPE,
+                text=True,
+            ) as coordinator,
+        ):
+            self.assertEqual(runner.wait(timeout=5), 0)
+            _CrashHook(
+                "GET", "/fixture", runner, coordinator=coordinator
+            ).kill_children()
+            self.assertEqual(coordinator.wait(timeout=5), -signal.SIGKILL)
+            self.assertEqual(runner.returncode, 0)
 
 
 class V6OneWriterWorkerQualificationTests(unittest.TestCase):
@@ -2273,9 +2295,9 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                 hook = _CrashHook(
                     method,
                     path,
-                    proc.pid,
+                    proc,
                     body_contains=body_contains,
-                    coordinator_pid=self.bridge_proc.pid,
+                    coordinator=self.bridge_proc,
                 )
                 self.gh_state.crash_hook = hook
             try:
@@ -2304,7 +2326,16 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                 "GET",
                 f"/repos/{REPO_FULL}/actions/runs/711/attempts/1",
             )
-            self.assertIsNotNone(slot["owner_comment_id"])
+            comments = {c["id"]: c for c in pr["comments"]}
+            self.assertIn(slot["owner_comment_id"], comments)
+            (predecessor,) = extract_v6_record_markers(
+                comments[slot["owner_comment_id"]]["body"]
+            )
+            self.assertIsInstance(predecessor, OwnerMarkerRecord)
+            self.assertEqual(
+                slot["owner_record_sha256"],
+                canonical_sha256(record_to_dict(predecessor)),
+            )
             self.assertEqual(self.gh_state.runner_mint_count, 1)
             contender = review(71, 712, HEAD_SHA_B)
             self.assertEqual(
@@ -2322,6 +2353,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             self.assertEqual(
                 json.loads(obsolete.stdout)["diagnostic"], "v6_lease_head_changed"
             )
+            # Failed preflight must preserve the predecessor anchor and the staleness clock.
             self.assertEqual(
                 self._assert_coordinator_slot_state(
                     pr_number=71, run_id=713, expected_state="RESERVED"
@@ -2364,6 +2396,8 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                 body_contains='"write"',
             )
             self.assertEqual(self.gh_state.runner_mint_count, prior_mints + 1)
+            self.assertIsNone(slot["owner_comment_id"])
+            self.assertIsNone(slot["owner_record_sha256"])
             prior_token = self.gh_state.runner_write_tokens[-1]
             self.gh_state.set_run_attempt(
                 "721", 1, status="completed", conclusion="cancelled"
@@ -2563,6 +2597,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         )
         self.assertEqual(st_code, 200, st_raw)
         self.assertEqual(st_body["state"], "IDLE", st_raw)
+        self.assertEqual(st_body["generation"], 1)
         self._assert_no_secret_leaks(
             self.worker_log,
             st_raw,
@@ -2571,6 +2606,14 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             out_41,
             sum_41,
         )
+
+        # A second default bridge in the same directory starts with an empty slot.
+        self._stop_bridge_proc(self.bridge_proc)
+        self.worker_url = self._start_bridge()
+        empty_slot = self._assert_coordinator_slot_state(
+            pr_number=41, run_id=901, expected_state="IDLE"
+        )
+        self.assertEqual(empty_slot["generation"], 0)
 
         # =====================================================================
         # Scenario 2: Fresh PR #42 -> SIGKILL after review #1 before receipt -> cold successor adopts once
@@ -2618,7 +2661,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                 method="POST",
                 path=f"/repos/{REPO_FULL}/issues/42/comments",
                 body_contains="reviewsensei:v6:receipt:v1",
-                pid=proc_42_r1.pid,
+                runner=proc_42_r1,
             )
         rc_42_r1 = proc_42_r1.wait(timeout=30)
         stdout_42_r1 = ""
@@ -2778,7 +2821,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             self.gh_state.crash_hook = _CrashHook(
                 method="POST",
                 path=f"/repos/{REPO_FULL}/pulls/43/reviews",
-                pid=proc_43_r1.pid,
+                runner=proc_43_r1,
             )
         rc_43_r1 = proc_43_r1.wait(timeout=30)
         stdout_43_r1 = ""
@@ -3068,7 +3111,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                 method="POST",
                 path=f"/repos/{REPO_FULL}/issues/51/comments",
                 body_contains="reviewsensei:v6:receipt:v1",
-                pid=proc_r1.pid,
+                runner=proc_r1,
             )
         rc_r1 = proc_r1.wait(timeout=30)
         stdout_r1 = proc_r1.stdout.read() if proc_r1.stdout else ""
@@ -3211,7 +3254,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                 method="POST",
                 path=f"/repos/{REPO_FULL}/issues/52/comments",
                 body_contains="reviewsensei:v6:receipt:v1",
-                pid=proc_r1.pid,
+                runner=proc_r1,
             )
         rc_r1 = proc_r1.wait(timeout=30)
         stdout_r1 = proc_r1.stdout.read() if proc_r1.stdout else ""
@@ -3689,7 +3732,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                     body_contains="reviewsensei:v6:receipt:v1"
                     if after_submit
                     else None,
-                    pid=old_run.pid,
+                    runner=old_run,
                 )
             old_run.communicate(timeout=30)
             self.assertEqual(old_run.returncode, -signal.SIGKILL)
@@ -4081,7 +4124,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                 method="POST",
                 path=f"/repos/{REPO_FULL}/issues/54/comments",
                 body_contains="reviewsensei:v6:intent:v1",
-                pid=proc_r1.pid,
+                runner=proc_r1,
             )
         rc_r1 = proc_r1.wait(timeout=60)
         stdout_r1 = proc_r1.stdout.read() if proc_r1.stdout else ""
