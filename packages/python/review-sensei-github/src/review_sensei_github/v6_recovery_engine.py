@@ -2337,6 +2337,8 @@ def _plan_review_and_detail_comments(
         request, pr_result=pr_result
     )
 
+    # Extraction above already verified the version and singleton envelope.
+    # A bare finding may have extra fields, including a key named "findings".
     envelope = (
         pr_result.findings_payload[0] if len(pr_result.findings_payload) == 1 else {}
     )
@@ -2344,7 +2346,7 @@ def _plan_review_and_detail_comments(
         raw_review_body,
         raw_comments,
         saved_findings=envelope.get("findings")
-        if envelope.get("_v6_review_envelope") == _REVIEW_ENVELOPE_VERSION
+        if "_v6_review_envelope" in envelope
         else None,
         load_diff_files=load_diff_files
         if pr_result.pr_head_sha == request.ownership_proof.pr_head_sha
