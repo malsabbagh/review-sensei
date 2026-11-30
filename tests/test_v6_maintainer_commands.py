@@ -26,6 +26,8 @@ from review_sensei_github.v6_recovery_ledger import (
     BatchPlanRecord,
     CompletionReceiptRecord,
     MaintainerStateRecord,
+    ResultManifestRecord,
+    ResultPartRecord,
     UnresolvedResultRecord,
     V6LedgerIntegrityError,
     WriteIntentRecord,
@@ -527,6 +529,105 @@ class V6MaintainerLedgerRecordTests(unittest.TestCase):
 
 
 class V6MaintainerCommandExecutionTests(unittest.TestCase):
+    def test_status_and_missing_target_report_a_same_head_manifest_digest_mismatch(
+        self,
+    ) -> None:
+        row = {
+            "path": "report.txt",
+            "line": 2,
+            "body": "Fixture prose",
+            "blocking": True,
+        }
+        payload = {"items": [row]}
+        digest = canonical_sha256([row])
+        part = ResultPartRecord(
+            record_id="saved-part",
+            operation_id="saved",
+            pr_head_sha=HEAD_A,
+            payload_sha256=digest,
+            part_index=0,
+            part_count=1,
+            part_sha256=canonical_sha256(payload),
+            part_payload=payload,
+        )
+        manifest = ResultManifestRecord(
+            record_id="saved-manifest",
+            operation_id="saved",
+            pr_head_sha=HEAD_A,
+            payload_sha256=digest,
+            part_record_ids=(part.record_id,),
+            part_comment_ids=(1,),
+            manifest={},
+        )
+        changed_payload = {"items": [{**row, "body": "Unverified fixture prose"}]}
+        changed_part = replace(
+            part,
+            part_payload=changed_payload,
+            part_sha256=canonical_sha256(changed_payload),
+        )
+        part_comment = _app_comment(format_v6_record_marker(changed_part), comment_id=1)
+        manifest_comment = _app_comment(format_v6_record_marker(manifest), comment_id=2)
+        current = _app_comment(
+            format_v6_record_marker(
+                _unresolved_record(
+                    findings=[
+                        {
+                            "path": "units.txt",
+                            "line": 1,
+                            "body": "Include units.",
+                            "blocking": True,
+                        }
+                    ]
+                )
+            ),
+            comment_id=3,
+        )
+
+        def run(body: str, comments: list[dict[str, Any]], head: str = HEAD_A):
+            return execute_v6_maintainer_command(
+                body=body,
+                actor="maintainer",
+                actor_association="OWNER",
+                head_sha=head,
+                comments=comments,
+                expected_app_id=APP_ID,
+            )
+
+        status = "@reviewsensei review status"
+        warning = "Excluded 1 saved result manifest on this head due to a payload digest mismatch."
+        corrupt = [part_comment, manifest_comment, current]
+        reply = run(status, corrupt).reply_body
+        self.assertIn(warning, reply)
+        self.assertIn("Open blocking findings**: 1", reply)
+        self.assertIn("Include units.", reply)
+        excluded = finding_instance_fingerprint(
+            ReviewComment("report.txt", 2, "Unverified fixture prose")
+        )
+        command = f"@reviewsensei dismiss {excluded} --reason Reviewed"
+        missing = run(command, corrupt)
+        self.assertEqual(missing.diagnostic, "v6_disposition_target_not_found")
+        self.assertFalse(missing.applied)
+        self.assertIsNone(missing.state_record)
+        self.assertFalse(missing.updated_state.dispositions)
+        self.assertIn(warning, missing.reply_body)
+        for value in (digest, "report.txt", "Unverified fixture prose"):
+            self.assertNotIn(value, reply)
+            self.assertNotIn(value, missing.reply_body)
+
+        valid = [
+            _app_comment(format_v6_record_marker(part), comment_id=1),
+            manifest_comment,
+        ]
+        self.assertIn("Fixture prose", run(status, valid).reply_body)
+        for comments, head in (
+            (valid, HEAD_A),
+            ([], HEAD_A),
+            (corrupt, HEAD_B),
+            ([part_comment, _human_comment(manifest_comment["body"])], HEAD_A),
+        ):
+            self.assertNotIn(warning, run(status, comments, head).reply_body)
+            self.assertNotIn(warning, run(command, comments, head).reply_body)
+
     def test_status_reads_ledger_records_and_reports_remaining_batches(self) -> None:
         fp_block = _finding_fp("src/a.py", 10, "Null deref", blocking=True)
         fp_human = _finding_fp("src/b.py", 20, "Check edge case", blocking=False)

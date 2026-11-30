@@ -653,10 +653,11 @@ def _finding_from_mapping(
 def _ordered_results(
     records: Sequence[V6LedgerRecord],
     *,
+    head_sha: str,
     owner: str | None,
     repo: str | None,
     pull_request: int | None,
-) -> list[UnresolvedResultRecord]:
+) -> tuple[list[UnresolvedResultRecord], int]:
     parts_by_op: dict[tuple[str, str, str], dict[int, ResultPartRecord]] = {}
     for rec in records:
         if isinstance(rec, ResultPartRecord):
@@ -665,6 +666,7 @@ def _ordered_results(
             )[rec.part_index] = rec
 
     reconstructed: list[UnresolvedResultRecord] = []
+    digest_mismatches = 0
     for man in records:
         if isinstance(man, UnresolvedResultRecord):
             reconstructed.append(man)
@@ -715,6 +717,8 @@ def _ordered_results(
         else:
             findings_payload = tuple(findings_list)
         if canonical_sha256(findings_payload) != man.payload_sha256:
+            if man.pr_head_sha == head_sha:
+                digest_mismatches += 1
             continue
         try:
             reconstructed.append(
@@ -730,7 +734,7 @@ def _ordered_results(
             )
         except ReviewInputError:
             continue
-    return reconstructed
+    return reconstructed, digest_mismatches
 
 
 def _batch_plans_newest_first(
@@ -782,6 +786,15 @@ class _LedgerHeadSnapshot:
     progress_hints: tuple[AdvisoryProgressHint, ...]
     unresolved_records: tuple[UnresolvedResultRecord, ...]
     review_statuses: tuple[str, ...]
+    manifest_digest_mismatches: int
+
+    @property
+    def manifest_warning(self) -> str:
+        count = self.manifest_digest_mismatches
+        if not count:
+            return ""
+        noun = "manifest" if count == 1 else "manifests"
+        return f"Excluded {count} saved result {noun} on this head due to a payload digest mismatch."
 
 
 def _collect_ledger_snapshot(
@@ -797,8 +810,12 @@ def _collect_ledger_snapshot(
     expected_bot_user_id: int | None = None,
 ) -> _LedgerHeadSnapshot:
     all_records = [rec for _, _, rec in records_with_meta]
-    unresolved_all = _ordered_results(
-        all_records, owner=owner, repo=repo, pull_request=pull_request
+    unresolved_all, digest_mismatches = _ordered_results(
+        all_records,
+        head_sha=head_sha,
+        owner=owner,
+        repo=repo,
+        pull_request=pull_request,
     )
 
     progress_hints_all = [
@@ -992,6 +1009,7 @@ def _collect_ledger_snapshot(
         progress_hints=tuple(hints_on_head),
         unresolved_records=tuple(unresolved_on_head),
         review_statuses=tuple(review_statuses),
+        manifest_digest_mismatches=digest_mismatches,
     )
 
 
@@ -1091,6 +1109,8 @@ def _format_status_reply(
         f"- **Recorded dispositions**: {len(active_disps)} ({escape_markdown_text(disp_summary)})",
         f"- **Coverage accepted**: `{'yes' if coverage_acc else 'no'}` | **Media accepted**: `{'yes' if media_acc else 'no'}`",
     ]
+    if snapshot.manifest_warning:
+        lines.append(f"- {snapshot.manifest_warning}")
     ambiguous = [
         d
         for d in active_disps
@@ -1177,20 +1197,22 @@ def _resolve_disposition_targets(
                 ),
             )
         if not matches & current:
+            warning = snapshot.manifest_warning
+            note = f"\n\n{warning}" if warning else ""
             if not matches and earlier.matching_prefix(
                 prefix, displayed=token in references
             ):
                 return (
                     [],
                     "v6_disposition_target_earlier_head",
-                    f"Finding `{token}` belongs to an earlier commit, not current head `{snapshot.head_sha[:12]}`.",
+                    f"Finding `{token}` belongs to an earlier commit, not current head `{snapshot.head_sha[:12]}`.{note}",
                 )
             available = ", ".join(labels[fp] for fp in sorted(current)) or "none"
             return (
                 [],
                 "v6_disposition_target_not_found",
                 f"Finding `{token}` was not found among verified App-authored findings on head "
-                f"`{snapshot.head_sha[:12]}` (available: {available}).",
+                f"`{snapshot.head_sha[:12]}` (available: {available}).{note}",
             )
         instance = matches.pop()
         if instance not in seen:

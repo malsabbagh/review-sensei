@@ -61,7 +61,7 @@ from .v6_credential_matrix import (
     GitHubEventKind,
     RepositoryVisibility,
 )
-from .v6_finding_targets import FindingTarget, FindingTargets
+from .v6_finding_targets import FindingTarget, FindingTargets, recorded_finding_aliases
 from .v6_maintainer_commands import (
     V6MaintainerState,
     latest_v6_batch_plan,
@@ -383,18 +383,26 @@ def _review_finding_targets(
     raw_comments: Sequence[Mapping[str, Any]],
     maintainer_state: V6MaintainerState | None = None,
     head_sha: str | None = None,
+    *,
+    diagnostics: list[str] | None = None,
 ) -> FindingTargets:
     # Only attach a historical alias to the exact retained row, even if raw
     # rows were reordered or several findings share an anchor.
-    comments = {(c.path, c.line, c.side, c.body): c for c in result.comments}
     targets = (
         list(maintainer_state.finding_targets_by_head.get(head_sha, ()))
         if maintainer_state is not None and head_sha is not None
         else []
     )
-    targets.extend(FindingTarget.for_comment(c) for c in result.comments)
+    instances = {}
+    for comment in result.comments:
+        target = FindingTarget.for_comment(comment)
+        instances[comment.path, comment.line, comment.side, comment.body] = (
+            target.instance
+        )
+        targets.append(target)
     for row in raw_comments:
-        if not {"fingerprint", "concern", "concern_fingerprint"}.intersection(row):
+        aliases = recorded_finding_aliases(row)
+        if not aliases:
             continue
         path, line, side, body = (
             row.get("path"),
@@ -408,9 +416,12 @@ def _review_finding_targets(
             and isinstance(side, str)
             and isinstance(body, str)
         ):
-            comment = comments.get((path, line, side, body))
-            if comment is not None:
-                targets.append(FindingTarget.for_comment(comment, row))
+            instance = instances.get((path, line, side, body))
+            if instance is not None:
+                targets.append(FindingTarget(instance, aliases))
+                continue
+        if diagnostics is not None and "v6_finding_alias_unmatched" not in diagnostics:
+            diagnostics.append("v6_finding_alias_unmatched")
     return FindingTargets(targets)
 
 
@@ -866,6 +877,7 @@ def _publish_check_run(
     outcome_status: str,
     recovery_outcome: RecoveryOutcome | None,
     configuration: ProductConfiguration,
+    finding_diagnostics: list[str],
     now_epoch: float | None,
     maintainer_state: V6MaintainerState | None = None,
     disposed_fps: frozenset[str] = frozenset(),
@@ -889,9 +901,8 @@ def _publish_check_run(
                 raw_comments,
                 maintainer_state,
                 head_sha,
-            )
-            if disposed_fps or cleared_human_fps
-            else None,
+                diagnostics=finding_diagnostics,
+            ),
             disposed_fps=disposed_fps,
             cleared_human_fps=cleared_human_fps,
         )
@@ -1380,6 +1391,7 @@ def _maybe_publish_approval(
     check_confirmed: bool = True,
     current_binding: V6ReviewBinding | None = None,
     read_comments: Callable[[], Sequence[Mapping[str, Any]]],
+    finding_diagnostics: list[str],
 ) -> tuple[int | None, tuple[str, ...]]:
     effective_payloads = (
         published_payloads
@@ -1399,6 +1411,7 @@ def _maybe_publish_approval(
         raw_comments,
         maintainer_state,
         head_sha,
+        diagnostics=finding_diagnostics,
     )
     effective_result = _apply_maintainer_clearances(
         result,
@@ -2474,6 +2487,7 @@ def run_v6_post_delivery(
                 raw_findings,
                 maintainer_state,
                 head_sha,
+                diagnostics=diagnostics,
             ),
         )
         diagnostics.extend(thread_diags)
@@ -2571,6 +2585,7 @@ def run_v6_post_delivery(
             outcome_status=outcome_status,
             recovery_outcome=recovery_outcome,
             configuration=effective_config,
+            finding_diagnostics=diagnostics,
             now_epoch=now_epoch,
             maintainer_state=maintainer_state,
             disposed_fps=disposed_fps,
@@ -2616,6 +2631,7 @@ def run_v6_post_delivery(
                 writer=approval_writer,
                 current_binding=current_binding,
                 read_comments=read_comments,
+                finding_diagnostics=diagnostics,
                 check_confirmed=not _has_capability(capabilities, "check_publish")
                 or check_conclusion == "success",
             )

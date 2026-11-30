@@ -1672,6 +1672,87 @@ class V6PostDeliveryTests(unittest.TestCase):
         self.assertTrue(filtered.comments[0].blocks_approval)
         self.assertFalse(filtered.comments[1].blocks_approval)
 
+    def test_unmatched_saved_alias_is_reported_independently_of_dispositions(
+        self,
+    ) -> None:
+        alias = "b" * 64
+        warning = "v6_finding_alias_unmatched"
+        all_effects = ("check_publish", "thread_resolve", "review_publish")
+        decision = V6MaintainerDisposition(
+            fingerprint=alias,
+            action="dismiss",
+            reason="Reviewed",
+            actor="maintainer",
+            head_sha=HEAD_A,
+            recorded_at="2026-01-01T00:00:00Z",
+        )
+        for side, saved_alias, decisions, capabilities, warns, clears in (
+            (None, alias, (), ("check_publish",), True, False),
+            (None, alias, (decision,), all_effects, True, False),
+            ("RIGHT", alias.upper(), (decision,), all_effects, False, True),
+            ("RIGHT", alias, (), all_effects, False, False),
+            (None, "invalid fixture alias", (), all_effects, False, False),
+        ):
+            with self.subTest(
+                side=side,
+                alias=saved_alias,
+                decisions=bool(decisions),
+                capabilities=capabilities,
+            ):
+                # The legacy result parser defaults a null side to RIGHT. The raw
+                # alias has no exact side evidence for that retained finding.
+                row = {
+                    "path": "units.txt",
+                    "line": 2,
+                    "body": "Include the units.",
+                    "side": side,
+                    "concern_fingerprint": saved_alias,
+                    "blocking": True,
+                }
+                rows = [row, {**row, "line": 3}] if warns else [row]
+                gh = _FakeGitHub()
+                client, _, _ = gh.client()
+                out = run_v6_post_delivery(
+                    dual_client=client,
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    head_sha=HEAD_A,
+                    event=GitHubEventKind.PULL_REQUEST,
+                    visibility=RepositoryVisibility.PUBLIC,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    capabilities=capabilities,
+                    outcome_status="completed",
+                    recovery_outcome=RecoveryCompleted(
+                        operation_id="op-1",
+                        pr_head_sha=HEAD_A,
+                        receipt=_receipt(),
+                        github_effect_id=7001,
+                        reconciled_from_existing_effect=False,
+                        used_pr_resident_result=False,
+                        published_payloads=(_review_envelope(findings=rows),),
+                    ),
+                    maintainer_state=V6MaintainerState(
+                        head_sha=HEAD_A, dispositions=decisions
+                    ),
+                    configuration=_config_with_reviews("auto-approve"),
+                    approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+                    expected_app_id=APP_ID,
+                    expected_bot_login=BOT_LOGIN,
+                    expected_bot_user_id=BOT_USER_ID,
+                )
+                self.assertEqual(out.diagnostics.count(warning), int(warns))
+                self.assertEqual(
+                    out.check_conclusion, "success" if clears else "failure"
+                )
+                self.assertEqual(out.approval_review_id is not None, clears)
+                self.assertEqual(out.resolved_thread_ids, ())
+                if not clears:
+                    self.assertEqual(gh.comments, [])
+                for value in (saved_alias, row["body"], row["path"]):
+                    self.assertNotIn(value, " ".join(out.diagnostics))
+
 
 if __name__ == "__main__":
     unittest.main()

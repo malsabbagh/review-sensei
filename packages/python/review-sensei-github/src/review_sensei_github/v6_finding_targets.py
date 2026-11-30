@@ -14,6 +14,15 @@ from review_sensei.models import ReviewComment
 from review_sensei.presentation import assign_finding_identifiers
 
 
+def recorded_finding_aliases(row: Mapping[str, object]) -> frozenset[str]:
+    return frozenset(
+        value.lower()
+        for key in ("fingerprint", "concern", "concern_fingerprint")
+        if isinstance(value := row.get(key), str)
+        and re.fullmatch("[a-fA-F0-9]{16,64}", value)
+    )
+
+
 @dataclass(frozen=True)
 class FindingTarget:
     instance: str
@@ -28,10 +37,7 @@ class FindingTarget:
         if lifecycle.concern is not None:
             aliases.add(lifecycle.concern)
         if row is not None:
-            for key in ("fingerprint", "concern", "concern_fingerprint"):
-                value = row.get(key)
-                if isinstance(value, str) and re.fullmatch("[a-fA-F0-9]{16,64}", value):
-                    aliases.add(value.lower())
+            aliases.update(recorded_finding_aliases(row))
         return cls(finding_instance_fingerprint(comment), frozenset(aliases))
 
 

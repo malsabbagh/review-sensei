@@ -754,6 +754,7 @@ class V6PilotRunner:
         if outcome.post_delivery_diagnostics:
             codes = ", ".join(f"`{code}`" for code in outcome.post_delivery_diagnostics)
             guidance = {
+                "v6_finding_alias_unmatched": "A saved finding alias could not be matched to a retained finding by path, line, side and body.",
                 "approval_blocking_thread_open": "Review the unresolved blocking App thread and its recorded finding.",
                 "approval_human_thread_open": "An unresolved App thread needs a human decision.",
                 "approval_thread_classification_unverified": "The original classification of an open App thread could not be verified.",
