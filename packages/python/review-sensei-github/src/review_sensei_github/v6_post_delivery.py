@@ -15,7 +15,6 @@ from review_sensei.bounded_evidence import (
     read_partitioned_evidence,
 )
 from review_sensei.configuration import ProductConfiguration, default_configuration
-from review_sensei.context import finding_lifecycle_for_comment
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
 from review_sensei.human_assessment import finding_instance_fingerprint
 from review_sensei.human_file_review import (
@@ -50,6 +49,8 @@ from .errors import (
     GitHubHTTPTransientError,
 )
 from .publication import (
+    _FINDING_MARKER_V2_RE,
+    FINDING_INSTANCE_MARKER_PREFIX,
     finding_fingerprint_from_body,
     finding_instance_from_body,
     finding_publication_scope,
@@ -60,6 +61,7 @@ from .v6_credential_matrix import (
     GitHubEventKind,
     RepositoryVisibility,
 )
+from .v6_finding_targets import FindingTarget, FindingTargets
 from .v6_maintainer_commands import (
     V6MaintainerState,
     latest_v6_batch_plan,
@@ -376,36 +378,40 @@ def _reconstruct_review_result(
     return parsed, has_envelope
 
 
-def _comment_candidate_fingerprints(
-    comment: ReviewComment, raw_c: Mapping[str, Any] | None
-) -> set[str]:
-    fps: set[str] = set()
-    try:
-        fps.add(finding_lifecycle_for_comment(comment).fingerprint)
-    except ReviewSenseiError:
-        pass
-    try:
-        fps.add(finding_instance_fingerprint(comment))
-    except ReviewSenseiError:
-        pass
-    if isinstance(raw_c, Mapping):
-        for key in ("fingerprint", "concern_fingerprint", "concern"):
-            raw_fp = raw_c.get(key)
-            if isinstance(raw_fp, str) and raw_fp.strip():
-                fps.add(raw_fp.strip().lower())
-    return fps
-
-
-def _raw_comment_identity(
-    raw_c: Mapping[str, Any],
-) -> tuple[str, int | None, str] | None:
-    path = raw_c.get("path")
-    body = raw_c.get("body")
-    if not isinstance(path, str) or not isinstance(body, str):
-        return None
-    raw_line = raw_c.get("line")
-    line = raw_line if type(raw_line) is int else None
-    return (path, line, body)
+def _review_finding_targets(
+    result: ReviewResult,
+    raw_comments: Sequence[Mapping[str, Any]],
+    maintainer_state: V6MaintainerState | None = None,
+    head_sha: str | None = None,
+) -> FindingTargets:
+    # Only attach a historical alias to the exact retained row, even if raw
+    # rows were reordered or several findings share an anchor.
+    comments = {(c.path, c.line, c.side, c.body): c for c in result.comments}
+    targets = (
+        list(maintainer_state.finding_targets_by_head.get(head_sha, ()))
+        if maintainer_state is not None and head_sha is not None
+        else []
+    )
+    targets.extend(FindingTarget.for_comment(c) for c in result.comments)
+    for row in raw_comments:
+        if not {"fingerprint", "concern", "concern_fingerprint"}.intersection(row):
+            continue
+        path, line, side, body = (
+            row.get("path"),
+            row.get("line"),
+            row.get("side", "RIGHT"),
+            row.get("body"),
+        )
+        if (
+            isinstance(path, str)
+            and (line is None or type(line) is int)
+            and isinstance(side, str)
+            and isinstance(body, str)
+        ):
+            comment = comments.get((path, line, side, body))
+            if comment is not None:
+                targets.append(FindingTarget.for_comment(comment, row))
+    return FindingTargets(targets)
 
 
 def _apply_maintainer_clearances(
@@ -414,54 +420,70 @@ def _apply_maintainer_clearances(
     *,
     disposed_fps: frozenset[str],
     cleared_human_fps: frozenset[str],
+    targets: FindingTargets | None = None,
 ) -> ReviewResult:
-    """Filter head-bound disposed findings and reassessed human findings from result gates."""
+    """Apply only decisions that identify one finding in the head's inventory."""
 
     if not disposed_fps and not cleared_human_fps:
         return result
-
-    aligned = len(raw_comments) == len(result.comments)
-    raw_by_identity: dict[tuple[str, int | None, str], list[Mapping[str, Any]]] = {}
-    for entry in raw_comments:
-        if isinstance(entry, Mapping):
-            key = _raw_comment_identity(entry)
-            if key is not None:
-                raw_by_identity.setdefault(key, []).append(entry)
-
+    if targets is None:
+        targets = _review_finding_targets(result, raw_comments)
+    disposed = targets.cleared_instances(disposed_fps)
+    reassessed = targets.cleared_instances(cleared_human_fps)
     updated_comments: list[ReviewComment] = []
-    for index, comment in enumerate(result.comments):
-        comment_key = (comment.path, comment.line, comment.body)
-        raw_c: Mapping[str, Any] | None = None
-        if aligned and _raw_comment_identity(raw_comments[index]) == comment_key:
-            raw_c = raw_comments[index]
-        else:
-            matches = raw_by_identity.get(comment_key, [])
-            if len(matches) == 1:
-                raw_c = matches[0]
-        candidates = _comment_candidate_fingerprints(comment, raw_c)
-        if candidates & disposed_fps:
-            updated_comments.append(
-                replace(comment, effective_blocking=False, needs_human=False)
-            )
-        elif comment.needs_human and (candidates & cleared_human_fps):
-            updated_comments.append(replace(comment, needs_human=False))
-        else:
-            updated_comments.append(comment)
+    for comment in result.comments:
+        instance = finding_instance_fingerprint(comment)
+        if instance in disposed:
+            comment = replace(comment, effective_blocking=False, needs_human=False)
+        elif comment.needs_human and instance in reassessed:
+            comment = replace(comment, needs_human=False)
+        updated_comments.append(comment)
 
-    updated_lifecycles = result.finding_lifecycles
-    if result.finding_lifecycles and disposed_fps:
-        updated_lifecycles = tuple(
-            replace(lc, state="fixed")
-            if lc.fingerprint in disposed_fps and lc.state == "uncertain"
-            else lc
-            for lc in result.finding_lifecycles
-        )
-
+    updated_lifecycles = tuple(
+        replace(lc, state="fixed")
+        if lc.state == "uncertain"
+        and (members := targets.by_digest.get(lc.fingerprint))
+        and members.issubset(disposed)
+        else lc
+        for lc in result.finding_lifecycles
+    )
     return replace(
         result,
         comments=tuple(updated_comments),
         finding_lifecycles=updated_lifecycles,
     )
+
+
+def _thread_instance(
+    node: Mapping[str, Any], body: object, targets: FindingTargets
+) -> str | None:
+    if not isinstance(body, str):
+        return None
+    if FINDING_INSTANCE_MARKER_PREFIX in body:
+        return finding_instance_from_body(body)
+    # Older v2 roots can carry only a group marker. Bind its original side,
+    # line and exact explanation before applying a head-local human decision.
+    prose, _, marker = body.rpartition("\n\n")
+    match = _FINDING_MARKER_V2_RE.fullmatch(marker)
+    if match is None:
+        return None
+    members = targets.by_digest.get(match["fingerprint"])
+    if not members:
+        return None
+    path, line, side = node.get("path"), node.get("originalLine"), node.get("diffSide")
+    if (
+        not isinstance(path, str)
+        or type(line) is not int
+        or side not in ("LEFT", "RIGHT")
+    ):
+        return None
+    try:
+        instance = finding_instance_fingerprint(
+            ReviewComment(path, line, prose, side=side)
+        )
+    except ReviewInputError:
+        return None
+    return instance if instance in members else None
 
 
 def _effective_coverage_flags(
@@ -605,15 +627,21 @@ def _resolve_threads(
     disposed_fps: frozenset[str] = frozenset(),
     cleared_human_fps: frozenset[str] = frozenset(),
     extra_resolved_fingerprints: Collection[str] = (),
+    targets: FindingTargets,
+    head_sha: str,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Resolve App-authored threads requested by inline reply or resolved fingerprints."""
 
     target_root_id: int | None = None
-    target_fingerprints: set[str] = {
-        fp.strip().lower()
-        for fp in extra_resolved_fingerprints
-        if isinstance(fp, str) and fp.strip()
-    }
+    target_fingerprints: set[str] = set()
+    reply_instances: set[str] = set()
+    disposed_instances = targets.cleared_instances(disposed_fps)
+    authorized_human_clearances = disposed_instances | targets.cleared_instances(
+        cleared_human_fps
+    )
+    command_instances = (
+        targets.cleared_instances(extra_resolved_fingerprints) & disposed_instances
+    )
 
     if effect_kind == "inline_reply" or effect_endpoint_id == "inline_reply":
         for item in published_payloads:
@@ -638,11 +666,19 @@ def _resolve_threads(
         if isinstance(raw_fps, Sequence) and not isinstance(
             raw_fps, (str, bytes, bytearray)
         ):
-            for fp in raw_fps:
-                if isinstance(fp, str) and fp.strip():
-                    target_fingerprints.add(fp.strip().lower())
+            digests = {
+                fp.strip().lower()
+                for fp in raw_fps
+                if isinstance(fp, str) and fp.strip()
+            }
+            if is_mention:
+                reply_instances.update(targets.cleared_instances(digests))
+            else:
+                target_fingerprints.update(digests)
 
-    if target_root_id is None and not target_fingerprints:
+    if target_root_id is None and not (
+        target_fingerprints or command_instances or reply_instances
+    ):
         return (), ()
 
     diagnostics: list[str] = []
@@ -663,7 +699,6 @@ def _resolve_threads(
     if nodes is None:
         return (), ("thread_resolution_lookup_failed",)
 
-    authorized_human_clearances = cleared_human_fps | disposed_fps
     candidate_ids: list[str] = []
     for node in nodes:
         if node.get("isResolved") is not False:
@@ -701,15 +736,21 @@ def _resolve_threads(
             )
             if isinstance(fp, str) and fp
         }
+        instance = _thread_instance(node, root_body, targets)
+        current_head = scope is not None and scope[2] == head_sha
+        instance_targeted = current_head and (
+            instance in command_instances or instance in reply_instances
+        )
         if requires_human_clearance:
-            # Never let ordinary inline_reply resolve=True bypass needs_human gates;
-            # only resolve when verified ADR 0061 reassessment or maintainer disposition cleared it.
             if (
-                target_fingerprints
-                and (candidate_fps & target_fingerprints)
-                and (candidate_fps & authorized_human_clearances)
+                current_head
+                and instance in authorized_human_clearances
+                and (instance_targeted or candidate_fps & target_fingerprints)
             ):
                 candidate_ids.append(thread_id)
+            continue
+        if instance_targeted:
+            candidate_ids.append(thread_id)
             continue
         if target_root_id is not None and root.get("databaseId") == target_root_id:
             candidate_ids.append(thread_id)
@@ -833,6 +874,14 @@ def _publish_check_run(
         effective_result = _apply_maintainer_clearances(
             result,
             raw_comments,
+            targets=_review_finding_targets(
+                result,
+                raw_comments,
+                maintainer_state,
+                head_sha,
+            )
+            if disposed_fps or cleared_human_fps
+            else None,
             disposed_fps=disposed_fps,
             cleared_human_fps=cleared_human_fps,
         )
@@ -1215,6 +1264,8 @@ def _evaluate_open_app_blocking_threads(
     now_epoch: float | None,
     disposed_fps: frozenset[str] = frozenset(),
     cleared_human_fps: frozenset[str] = frozenset(),
+    targets: FindingTargets,
+    head_sha: str,
     legacy_finding: Callable[
         [Mapping[str, Any], Mapping[str, Any]], ReviewComment | None
     ],
@@ -1258,22 +1309,24 @@ def _evaluate_open_app_blocking_threads(
             if legacy is None:
                 return "approval_thread_classification_unverified"
             blocking, needs_human = legacy.blocks_approval, legacy.needs_human
-            candidate_fps = _comment_candidate_fingerprints(legacy, None)
+            original = root.get("originalCommit")
+            instance: str | None = (
+                finding_instance_fingerprint(legacy)
+                if isinstance(original, Mapping) and original.get("oid") == head_sha
+                else None
+            )
         elif scope[:2] != (repository_id, pull_request):
             continue
         else:
             blocking, needs_human = scope[4], scope[5] is True
-            candidate_fps = {
-                fp.lower()
-                for fp in (
-                    finding_fingerprint_from_body(root_body),
-                    finding_instance_from_body(root_body),
-                )
-                if isinstance(fp, str) and fp
-            }
-        if blocking and not candidate_fps & disposed_fps:
+            instance = (
+                _thread_instance(node, root_body, targets)
+                if scope[2] == head_sha
+                else None
+            )
+        if blocking and instance not in disposed_fps:
             return "approval_blocking_thread_open"
-        if needs_human and not candidate_fps & (disposed_fps | cleared_human_fps):
+        if needs_human and instance not in (disposed_fps | cleared_human_fps):
             return "approval_human_thread_open"
     return None
 
@@ -1317,9 +1370,16 @@ def _maybe_publish_approval(
     if not has_envelope:
         return None, ("review_incomplete",)
 
+    targets = _review_finding_targets(
+        result,
+        raw_comments,
+        maintainer_state,
+        head_sha,
+    )
     effective_result = _apply_maintainer_clearances(
         result,
         raw_comments,
+        targets=targets,
         disposed_fps=disposed_fps,
         cleared_human_fps=cleared_human_fps,
     )
@@ -1544,9 +1604,11 @@ def _maybe_publish_approval(
             granted_scopes=granted_scopes,
             app_slug=app_slug,
             now_epoch=now_epoch,
-            disposed_fps=disposed_fps,
-            cleared_human_fps=cleared_human_fps,
+            disposed_fps=targets.cleared_instances(disposed_fps),
+            cleared_human_fps=targets.cleared_instances(cleared_human_fps),
             legacy_finding=legacy_finding,
+            head_sha=head_sha,
+            targets=targets,
         )
     except (GitHubHTTPError, ReviewSenseiError):
         thread_diagnostic = "approval_threads_unverified"
@@ -2356,6 +2418,11 @@ def run_v6_post_delivery(
         )
         and _has_capability(capabilities, "thread_resolve")
     ):
+        thread_result, _, raw_findings, _ = _reconstruct_review_envelope_details(
+            review_published_payloads
+            if review_published_payloads is not None
+            else thread_payloads
+        )
         resolved_thread_ids, thread_diags = _resolve_threads(
             dual_client=dual_client,
             owner=owner,
@@ -2373,6 +2440,13 @@ def run_v6_post_delivery(
             disposed_fps=disposed_fps,
             cleared_human_fps=cleared_human_fps,
             extra_resolved_fingerprints=extra_resolved_fingerprints,
+            head_sha=head_sha,
+            targets=_review_finding_targets(
+                thread_result,
+                raw_findings,
+                maintainer_state,
+                head_sha,
+            ),
         )
         diagnostics.extend(thread_diags)
 

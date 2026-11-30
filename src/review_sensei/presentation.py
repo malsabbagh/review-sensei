@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 from .models import ReviewComment, ReviewInputError, ReviewResult
@@ -982,7 +982,9 @@ def render_review_text(result: ReviewResult) -> str:
     return "\n".join(lines) + "\n"
 
 
-def render_review_markdown(result: ReviewResult) -> str:
+def render_review_markdown(
+    result: ReviewResult, *, finding_ids: Mapping[ReviewComment, str] | None = None
+) -> str:
     """Render one validated review result as readable Markdown.
 
     Provider text passes through :func:`escape_markdown_text` at this sink, so
@@ -1003,6 +1005,8 @@ def render_review_markdown(result: ReviewResult) -> str:
         parts.append("")
         parts.append(f"### {title}")
         for comment in group:
+            if finding_ids is not None:
+                parts.extend(["", escape_markdown_label(finding_ids[comment])])
             parts.append("")
             parts.append(f"**{escape_markdown_label(_finding_location(comment))}**")
             labels = _finding_labels(comment)

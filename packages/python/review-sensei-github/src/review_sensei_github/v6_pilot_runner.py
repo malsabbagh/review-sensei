@@ -1008,6 +1008,9 @@ class V6PilotRunner:
         cmd_result = execute_v6_maintainer_command(
             body=cmd_body,
             actor=cmd_actor,
+            owner=config.owner,
+            repo=config.repo,
+            pull_request=config.pull_request,
             head_sha=config.head_sha,
             comments=issue_comments,
             operation_id=config.operation_id,

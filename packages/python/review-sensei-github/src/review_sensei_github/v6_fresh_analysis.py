@@ -110,6 +110,7 @@ from .v6_finding_history import (
     load_prior_finding_history,
     reconcile_prior_findings,
 )
+from .v6_finding_targets import FindingTarget, FindingTargets
 from .v6_recovery_ledger import (
     PARTIAL_BATCH_REASONS,
     canonical_json_bytes,
@@ -1974,7 +1975,13 @@ def _review_result_to_unresolved_payload(
 ) -> tuple[Sequence[Mapping[str, Any]], Sequence[str]]:
     """Convert ``ReviewResult`` into lossless ``UnresolvedResultRecord`` payload and digests."""
 
-    review_body = render_review_markdown(result).strip()
+    targets = {
+        comment: FindingTarget.for_comment(comment) for comment in result.comments
+    }
+    ids = FindingTargets(targets.values()).identifiers()
+    review_body = render_review_markdown(
+        result, finding_ids={c: ids[target.instance] for c, target in targets.items()}
+    ).strip()
     inline_comments: list[dict[str, Any]] = []
     for comment in result.comments:
         if comment.line is not None and comment.side in {"LEFT", "RIGHT"}:

@@ -45,8 +45,10 @@ from review_sensei.configuration import (
     default_configuration,
 )
 from review_sensei.context import finding_lifecycle_for_comment
+from review_sensei.human_assessment import finding_instance_fingerprint
 from review_sensei.models import (
     ConversationReply,
+    FindingLifecycleRecord,
     ProviderResponse,
     ReviewComment,
     ReviewResult,
@@ -1023,6 +1025,9 @@ class V6PostDeliveryTests(unittest.TestCase):
             {
                 "id": "THREAD-DISP-1",
                 "isResolved": False,
+                "path": "src/a.py",
+                "diffSide": "RIGHT",
+                "originalLine": 10,
                 "comments": {
                     "nodes": [
                         {
@@ -1215,6 +1220,9 @@ class V6PostDeliveryTests(unittest.TestCase):
             {
                 "id": "THREAD-HUMAN-1",
                 "isResolved": False,
+                "path": "src/a.py",
+                "diffSide": "RIGHT",
+                "originalLine": 5,
                 "comments": {
                     "nodes": [
                         {
@@ -1584,6 +1592,39 @@ class V6PostDeliveryTests(unittest.TestCase):
         )
         self.assertEqual(out_media_nocov.check_conclusion, "action_required")
         self.assertIsNone(out_media_nocov.approval_review_id)
+
+    def test_uncertain_lifecycle_requires_each_member_disposition(self) -> None:
+        from review_sensei_github.v6_post_delivery import _apply_maintainer_clearances
+
+        first, second = (
+            ReviewComment("report.txt", None, body, side="FILE", needs_human=True)
+            for body in ("Round the total.", "Include the units.")
+        )
+        concern = finding_lifecycle_for_comment(first).fingerprint
+        group = FindingLifecycleRecord(fingerprint=concern, state="uncertain")
+        result = ReviewResult(
+            summary="Report findings",
+            provider="fixture",
+            comments=(first, second),
+            finding_lifecycles=(group,),
+        )
+        instances = [finding_instance_fingerprint(c) for c in result.comments]
+        for disposed, expected_human, expected_state in (
+            ([concern], [True, True], "uncertain"),
+            (instances[:1], [False, True], "uncertain"),
+            (instances, [False, False], "fixed"),
+        ):
+            effective = _apply_maintainer_clearances(
+                result,
+                (),
+                disposed_fps=frozenset(disposed),
+                cleared_human_fps=frozenset({concern}),
+            )
+            self.assertEqual(
+                [c.needs_human for c in effective.comments], expected_human
+            )
+            self.assertEqual(effective.finding_lifecycles[0].state, expected_state)
+        self.assertEqual(result.finding_lifecycles, (group,))
 
     def test_apply_maintainer_clearances_does_not_misalign_raw_fingerprints(
         self,

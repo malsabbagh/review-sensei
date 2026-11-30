@@ -37,7 +37,8 @@ from review_sensei_github.v6_transport import DualCredentialGitHubClient
 
 from review_sensei.context import finding_lifecycle_for_comment
 from review_sensei.errors import ReviewInputError
-from review_sensei.models import ReviewComment
+from review_sensei.human_assessment import finding_instance_fingerprint
+from review_sensei.models import ReviewComment, ReviewResult
 from review_sensei.presentation import assign_finding_identifiers
 
 OWNER = "octo"
@@ -795,7 +796,19 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         self.assertTrue(res_override.applied)
         self.assertTrue(res_override.should_refresh_check)
         self.assertTrue(res_override.should_recheck_approval)
-        self.assertEqual(res_override.resolved_fingerprints, (fp1, fp2))
+        # Historical IDs can identify one row each. New decisions persist the
+        # row's instance, so later siblings cannot inherit the decision.
+        self.assertEqual(
+            res_override.resolved_fingerprints,
+            (
+                finding_instance_fingerprint(
+                    ReviewComment("src/a.py", 10, "Issue one")
+                ),
+                finding_instance_fingerprint(
+                    ReviewComment("src/b.py", 20, "Issue two")
+                ),
+            ),
+        )
         self.assertIsNotNone(res_override.state_record)
 
         # Repeating identical disposition on same head dedupes without emitting a duplicate record.
@@ -921,6 +934,108 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
             references=("   ",), fingerprints=(), snapshot=snap
         )
         self.assertEqual(empty_ref_diag, "v6_disposition_target_invalid")
+
+    def test_old_decision_does_not_move_to_a_replacement_on_the_same_head(self) -> None:
+        from review_sensei_github.v6_post_delivery import (
+            _apply_maintainer_clearances,
+            _review_finding_targets,
+        )
+
+        earlier, latest = (
+            ReviewComment("report.txt", 3, text, blocking=True)
+            for text in ("Include the total.", "Show the unit.")
+        )
+        concern = finding_lifecycle_for_comment(earlier).fingerprint
+        old = MaintainerStateRecord(
+            record_id="state-old",
+            operation_id="old-command",
+            pr_head_sha=HEAD_A,
+            paused=False,
+            actor="owner",
+            updated_at="2026-01-01T00:00:00Z",
+            dispositions=(
+                {
+                    "fingerprint": concern,
+                    "action": "dismiss",
+                    "reason": "Reviewed",
+                    "actor": "owner",
+                    "head_sha": HEAD_A,
+                    "recorded_at": "2026-01-01T00:00:00Z",
+                },
+            ),
+        )
+        records = (_unresolved_record(findings=[earlier.to_dict()]), old)
+        comments = [
+            _app_comment(format_v6_record_marker(r), comment_id=i)
+            for i, r in enumerate(records, 1)
+        ]
+        result = ReviewResult(
+            summary="Updated report", provider="fixture", comments=(latest,)
+        )
+        for scope in (HEAD_A, None):
+            state = load_v6_maintainer_state(
+                comments, head_sha=scope, expected_app_id=APP_ID
+            )
+            effective = _apply_maintainer_clearances(
+                result,
+                (),
+                disposed_fps=state.disposed_fingerprints_for_head(HEAD_A),
+                cleared_human_fps=frozenset(),
+                targets=_review_finding_targets(result, (), state, HEAD_A),
+            )
+            self.assertTrue(effective.comments[0].blocks_approval)
+            self.assertEqual(state.latest_record, old)
+
+    def test_legacy_prefix_collision_and_same_prose_on_opposite_sides(self) -> None:
+        left, right = (
+            ReviewComment(
+                "report.txt", 2, "Use consistent units.", side=side, blocking=True
+            )
+            for side in ("LEFT", "RIGHT")
+        )
+        left_fp, right_fp = map(finding_instance_fingerprint, (left, right))
+        # A distinct persisted legacy digest shares the left instance's short ID.
+        old_right = left_fp[:6] + ("0" if left_fp[6] != "0" else "1") * 58
+        rows = [
+            left.to_dict(),
+            {**right.to_dict(), "fingerprint": old_right},
+            left.to_dict(),
+        ]
+        for order in (rows, list(reversed(rows))):
+
+            def run(body: str):
+                return execute_v6_maintainer_command(
+                    body=body,
+                    actor="maintainer",
+                    actor_association="OWNER",
+                    head_sha=HEAD_A,
+                    comments=[
+                        _app_comment(
+                            format_v6_record_marker(_unresolved_record(findings=order))
+                        )
+                    ],
+                    expected_app_id=APP_ID,
+                )
+
+            short_id = f"RS-{left_fp[:6].upper()}"
+            longer_id = f"RS-{left_fp[:8].upper()}"
+            status = run("@reviewsensei review status")
+            self.assertIn("Open blocking findings**: 2", status.reply_body)
+            self.assertIn(f"`{longer_id}` report.txt:2 (LEFT)", status.reply_body)
+            self.assertIn(
+                f"`RS-{right_fp[:6].upper()}` report.txt:2 (RIGHT)", status.reply_body
+            )
+            ambiguous = run(f"@reviewsensei override {short_id}")
+            self.assertEqual(ambiguous.diagnostic, "v6_disposition_target_ambiguous")
+            self.assertIsNone(ambiguous.state_record)
+            self.assertEqual(
+                run(f"@reviewsensei override {longer_id}").resolved_fingerprints,
+                (left_fp,),
+            )
+            self.assertEqual(
+                run(f"@reviewsensei override {old_right}").resolved_fingerprints,
+                (right_fp,),
+            )
 
     def test_coverage_and_media_acceptance_and_auth_checks(self) -> None:
         plan = BatchPlanRecord(

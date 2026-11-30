@@ -6,29 +6,29 @@ import hashlib
 import re
 import time
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Any
 
-from review_sensei.context import finding_lifecycle_for_comment
 from review_sensei.disposition import (
     AUTHORIZED_ASSOCIATIONS,
     DISPOSITION_ACTIONS,
     FINDING_ACTIONS,
     authorized_maintainer,
     parse_maintainer_command,
-    resolve_finding_reference,
 )
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
 from review_sensei.models import ReviewComment
-from review_sensei.presentation import assign_finding_identifiers, escape_markdown_text
+from review_sensei.presentation import escape_markdown_text, sanitize_finding_markdown
 
 from .v6_credential_matrix import (
     WORKFLOW_READ_ONLY_SCOPES,
     GitHubEventKind,
     RepositoryVisibility,
 )
+from .v6_finding_history import _reconstruct_partitioned_unresolved_record
+from .v6_finding_targets import FindingTarget, FindingTargets
 from .v6_pagination import NoProgressGuard, StabilityVerifiedPaginator
 from .v6_recovery_ledger import (
     MAINTAINER_STATE_SCHEMA,
@@ -213,6 +213,10 @@ class V6MaintainerState:
         default_factory=lambda: MappingProxyType({})
     )
     latest_record: MaintainerStateRecord | None = None
+    # Transient evidence also covers earlier reviews of the same head.
+    finding_targets_by_head: Mapping[str, tuple[FindingTarget, ...]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
 
     def dispositions_for_head(
         self, head_sha: str
@@ -525,15 +529,30 @@ def load_v6_maintainer_state(
         expected_bot_login=expected_bot_login,
         expected_bot_user_id=expected_bot_user_id,
     )
-    return _fold_maintainer_state(records, head_sha=head_sha)
+    state = _fold_maintainer_state(records, head_sha=head_sha)
+    heads = {
+        d.head_sha
+        for d in state.dispositions
+        if d.action in _FINDING_DISPOSITION_ACTIONS
+    }
+    heads.update(state.reassessed_human_by_head)
+    if head_sha is not None:
+        heads.intersection_update({head_sha})
+    targets_by_head = {}
+    for head in heads:
+        snapshot = _collect_ledger_snapshot(
+            records, head_sha=head, owner=owner, repo=repo, pull_request=pull_request
+        )
+        targets_by_head[head] = tuple(f.target for f in snapshot.findings_on_head)
+    return replace(state, finding_targets_by_head=MappingProxyType(targets_by_head))
 
 
 @dataclass(frozen=True)
 class _VerifiedFinding:
-    fingerprint: str
-    concern: str | None
+    target: FindingTarget
     path: str
     line: int | None
+    side: str
     blocking: bool
     needs_human: bool
     head_sha: str
@@ -587,27 +606,15 @@ def _finding_from_mapping(
             effective_blocking=effective_blocking,
             needs_human=needs_human,
         )
-        lifecycle = finding_lifecycle_for_comment(comment)
+        target = FindingTarget.for_comment(comment, raw)
     except ReviewSenseiError:
         return None
 
-    raw_fp = raw.get("fingerprint")
-    if isinstance(raw_fp, str) and _HEX_16_64_RE.fullmatch(raw_fp.lower()):
-        fingerprint = raw_fp.lower()
-    else:
-        fingerprint = lifecycle.fingerprint
-
-    raw_concern = raw.get("concern")
-    concern: str | None = (
-        raw_concern.lower()
-        if isinstance(raw_concern, str) and _HEX_16_64_RE.fullmatch(raw_concern.lower())
-        else lifecycle.concern
-    )
     return _VerifiedFinding(
-        fingerprint=fingerprint,
-        concern=concern,
+        target=target,
         path=comment.path,
         line=comment.line,
+        side=comment.side,
         blocking=comment.blocks_approval,
         needs_human=comment.needs_human,
         head_sha=head_sha,
@@ -617,6 +624,10 @@ def _finding_from_mapping(
 
 def _reconstruct_result_manifests(
     records: Sequence[V6LedgerRecord],
+    *,
+    owner: str | None,
+    repo: str | None,
+    pull_request: int | None,
 ) -> list[UnresolvedResultRecord]:
     parts_by_op: dict[tuple[str, str, str], dict[int, ResultPartRecord]] = {}
     manifests: list[ResultManifestRecord] = []
@@ -639,11 +650,24 @@ def _reconstruct_result_manifests(
         ordered = [part_map[idx] for idx in range(part_count)]
         if tuple(p.record_id for p in ordered) != man.part_record_ids:
             continue
+        if "binding" in man.manifest:
+            if owner and repo and pull_request is not None:
+                restored = _reconstruct_partitioned_unresolved_record(
+                    owner=owner,
+                    repo=repo,
+                    pull_request=pull_request,
+                    manifest_rec=man,
+                    result_parts=ordered,
+                )
+                if restored is not None:
+                    reconstructed.append(restored)
+            continue
+        # Historical unframed parts carry the finding rows directly.
         findings_list: list[Mapping[str, Any]] = []
         envelope_parts: dict[str, Any] | None = None
         for part in ordered:
             payload = dict(part.part_payload)
-            if "findings" in payload and isinstance(payload["findings"], list):
+            if "findings" in payload and isinstance(payload["findings"], (list, tuple)):
                 if envelope_parts is None:
                     envelope_parts = dict(payload)
                 else:
@@ -651,7 +675,7 @@ def _reconstruct_result_manifests(
                         *envelope_parts["findings"],
                         *payload["findings"],
                     ]
-            elif "items" in payload and isinstance(payload["items"], list):
+            elif "items" in payload and isinstance(payload["items"], (list, tuple)):
                 for item in payload["items"]:
                     if isinstance(item, Mapping):
                         findings_list.append(item)
@@ -661,6 +685,8 @@ def _reconstruct_result_manifests(
             findings_payload: tuple[Mapping[str, Any], ...] = (envelope_parts,)
         else:
             findings_payload = tuple(findings_list)
+        if canonical_sha256(findings_payload) != man.payload_sha256:
+            continue
         try:
             reconstructed.append(
                 UnresolvedResultRecord(
@@ -716,6 +742,9 @@ def _collect_ledger_snapshot(
     records_with_meta: Sequence[tuple[int, int | None, V6LedgerRecord]],
     *,
     head_sha: str,
+    owner: str | None = None,
+    repo: str | None = None,
+    pull_request: int | None = None,
     reviews: Sequence[Mapping[str, Any]] = (),
     expected_app_id: int | None = None,
     expected_bot_login: str | None = None,
@@ -725,7 +754,11 @@ def _collect_ledger_snapshot(
     unresolved_all: list[UnresolvedResultRecord] = [
         rec for rec in all_records if isinstance(rec, UnresolvedResultRecord)
     ]
-    unresolved_all.extend(_reconstruct_result_manifests(all_records))
+    unresolved_all.extend(
+        _reconstruct_result_manifests(
+            all_records, owner=owner, repo=repo, pull_request=pull_request
+        )
+    )
 
     batch_outputs_all = [
         rec for rec in all_records if isinstance(rec, BatchOutputRecord)
@@ -784,7 +817,11 @@ def _collect_ledger_snapshot(
         if parsed is None:
             return
         dest = findings_on_head_map if target_head == head_sha else findings_other_map
-        dest.setdefault(parsed.fingerprint, parsed)
+        instance = parsed.target.instance
+        previous = dest.setdefault(instance, parsed)
+        if not parsed.target.aliases.issubset(previous.target.aliases):
+            aliases = previous.target.aliases | parsed.target.aliases
+            dest[instance] = replace(previous, target=FindingTarget(instance, aliases))
 
     for u in unresolved_all:
         for entry in u.findings_payload:
@@ -885,20 +922,25 @@ def _format_status_reply(
     state: V6MaintainerState,
 ) -> str:
     head_short = snapshot.head_sha[:12]
-    disposed_fps = state.disposed_fingerprints_for_head(snapshot.head_sha)
-    reassessed_fps = state.reassessed_fingerprints_for_head(snapshot.head_sha)
+    targets = FindingTargets(f.target for f in snapshot.findings_on_head)
+    disposed_fps = targets.cleared_instances(
+        state.disposed_fingerprints_for_head(snapshot.head_sha)
+    )
+    reassessed_fps = targets.cleared_instances(
+        state.reassessed_fingerprints_for_head(snapshot.head_sha)
+    )
 
     open_blocking = [
         f
         for f in snapshot.findings_on_head
-        if f.blocking and f.fingerprint not in disposed_fps
+        if f.blocking and f.target.instance not in disposed_fps
     ]
     open_human = [
         f
         for f in snapshot.findings_on_head
         if f.needs_human
-        and f.fingerprint not in disposed_fps
-        and f.fingerprint not in reassessed_fps
+        and f.target.instance not in disposed_fps
+        and f.target.instance not in reassessed_fps
     ]
 
     total_batches = 0
@@ -967,9 +1009,34 @@ def _format_status_reply(
         f"- **Paused**: `{'yes' if state.paused else 'no'}`",
         f"- **Open blocking findings**: {len(open_blocking)}",
         f"- **Open human-decision findings**: {len(open_human)}",
-        f"- **Active dispositions**: {len(active_disps)} ({escape_markdown_text(disp_summary)})",
+        f"- **Recorded dispositions**: {len(active_disps)} ({escape_markdown_text(disp_summary)})",
         f"- **Coverage accepted**: `{'yes' if coverage_acc else 'no'}` | **Media accepted**: `{'yes' if media_acc else 'no'}`",
     ]
+    ambiguous = [
+        d
+        for d in active_disps
+        if d.action in _FINDING_DISPOSITION_ACTIONS
+        and len(targets.by_digest.get(d.fingerprint, ())) > 1
+    ]
+    if ambiguous:
+        lines.append(
+            f"- **Ambiguous historical dispositions**: {len(ambiguous)} (no findings cleared by these decisions)"
+        )
+    identifiers = targets.identifiers()
+    for finding in dict.fromkeys((*open_blocking, *open_human)):
+        excerpt = " ".join(finding.body.split())
+        location = (
+            finding.path
+            if finding.line is None
+            else f"{finding.path}:{finding.line} ({finding.side})"
+        )
+        preview = sanitize_finding_markdown(
+            escape_markdown_text(f"{location} — {excerpt}")
+        )
+        preview_bytes = preview.encode("utf-8")
+        if len(preview_bytes) > 160:
+            preview = preview_bytes[:157].decode("utf-8", errors="ignore") + "..."
+        lines.append(f"- `{identifiers[finding.target.instance]}` {preview}")
     if total_batches > 0:
         rem_batches = total_batches - completed_batches
         rem_files_text = (
@@ -1004,129 +1071,45 @@ def _resolve_disposition_targets(
 ) -> tuple[list[tuple[str, str | None]], str | None, str | None]:
     """Resolve target references/fingerprints strictly against exact-head findings."""
 
-    fps_on_head = [f.fingerprint for f in snapshot.findings_on_head]
-    assigned = assign_finding_identifiers(fps_on_head) if fps_on_head else {}
-    by_fp = {f.fingerprint: f for f in snapshot.findings_on_head}
-
-    other_fps = [f.fingerprint for f in snapshot.findings_other_heads]
-
+    current = FindingTargets(f.target for f in snapshot.findings_on_head)
+    earlier = FindingTargets(f.target for f in snapshot.findings_other_heads)
+    labels = current.identifiers()
     resolved: list[tuple[str, str | None]] = []
-    seen_fps: set[str] = set()
-
-    for ref in references:
-        if not isinstance(ref, str) or not ref.strip():
-            return (
-                [],
-                "v6_disposition_target_invalid",
-                "Finding reference must be a non-empty string.",
-            )
-        ref = ref.strip()
-        if not fps_on_head:
-            if other_fps:
-                try:
-                    resolve_finding_reference(ref, other_fps)
-                    return (
-                        [],
-                        "v6_disposition_target_earlier_head",
-                        f"Finding `{ref}` belongs to an earlier commit, not current head `{snapshot.head_sha[:12]}`. Push-bound dispositions must target findings on the current head.",
-                    )
-                except ReviewInputError:
-                    pass
-            return (
-                [],
-                "v6_disposition_target_not_found",
-                f"Cannot apply disposition for `{ref}`: no verified App-authored findings exist on head `{snapshot.head_sha[:12]}`.",
-            )
-        try:
-            fp = resolve_finding_reference(ref, fps_on_head)
-        except ReviewInputError as exc:
-            msg = str(exc)
-            if "ambiguous" in msg:
-                return (
-                    [],
-                    "v6_disposition_target_ambiguous",
-                    f"Finding reference `{ref}` is ambiguous on head `{snapshot.head_sha[:12]}`; specify a longer ID or full fingerprint.",
-                )
-            if other_fps:
-                try:
-                    resolve_finding_reference(ref, other_fps)
-                    return (
-                        [],
-                        "v6_disposition_target_earlier_head",
-                        f"Finding `{ref}` was reported on an earlier head, not `{snapshot.head_sha[:12]}`.",
-                    )
-                except ReviewInputError:
-                    pass
-            available = ", ".join(assigned.values()) if assigned else "none"
-            return (
-                [],
-                "v6_disposition_target_not_found",
-                f"Finding `{ref}` was not found among verified App-authored findings on head `{snapshot.head_sha[:12]}` (available: {available}).",
-            )
-        if fp not in seen_fps:
-            seen_fps.add(fp)
-            resolved.append((fp, assigned.get(fp)))
-
-    for raw_fp in fingerprints:
-        if not isinstance(raw_fp, str) or not raw_fp.strip():
-            return (
-                [],
-                "v6_disposition_target_invalid",
-                "Finding fingerprint must be a non-empty hexadecimal string.",
-            )
-        target = raw_fp.strip().lower()
-        if len(target) < 8:
-            return (
-                [],
-                "v6_disposition_target_invalid",
-                f"Fingerprint prefix `{raw_fp}` is too short (minimum 8 hex characters required).",
-            )
-        exact_matches = [fp for fp in fps_on_head if fp == target]
-        if not exact_matches:
-            exact_matches = [fp for fp in fps_on_head if fp.startswith(target)]
-        if not exact_matches:
-            exact_matches = [
-                f.fingerprint
-                for f in snapshot.findings_on_head
-                if f.concern is not None
-                and (f.concern == target or f.concern.startswith(target))
-            ]
-        if len(exact_matches) == 1:
-            fp = exact_matches[0]
-            if fp not in seen_fps:
-                seen_fps.add(fp)
-                resolved.append((fp, assigned.get(fp)))
-            continue
-        if len(exact_matches) > 1:
+    seen: set[str] = set()
+    for token in (*references, *fingerprints):
+        if not isinstance(token, str) or not token.strip():
+            return [], "v6_disposition_target_invalid", "A finding target is required."
+        prefix = token.strip().lower().removeprefix("rs-")
+        minimum = 6 if token in references else 8
+        if len(prefix) < minimum or re.fullmatch("[a-f0-9]{1,64}", prefix) is None:
+            return [], "v6_disposition_target_invalid", "Invalid finding target."
+        matches = current.matching_prefix(prefix, displayed=token in references)
+        if len(matches) > 1:
+            choices = ", ".join(labels[fp] for fp in sorted(matches))
             return (
                 [],
                 "v6_disposition_target_ambiguous",
-                f"Fingerprint `{raw_fp}` matched multiple findings on head `{snapshot.head_sha[:12]}`; provide the full 64-character fingerprint.",
+                f"Finding target `{token}` matches multiple findings on head `{snapshot.head_sha[:12]}`. "
+                f"Use an individual finding ID ({choices}).",
             )
-        # Check whether it belonged to an earlier head for a clearer error message.
-        earlier_match = any(
-            fp == target or fp.startswith(target) for fp in other_fps
-        ) or any(
-            f.concern is not None
-            and (f.concern == target or f.concern.startswith(target))
-            for f in snapshot.findings_other_heads
-        )
-        if earlier_match:
+        if not matches:
+            if earlier.matching_prefix(prefix, displayed=token in references):
+                return (
+                    [],
+                    "v6_disposition_target_earlier_head",
+                    f"Finding `{token}` belongs to an earlier commit, not current head `{snapshot.head_sha[:12]}`.",
+                )
+            available = ", ".join(labels.values()) or "none"
             return (
                 [],
-                "v6_disposition_target_earlier_head",
-                f"Finding `{raw_fp}` belongs to an earlier commit, not current head `{snapshot.head_sha[:12]}`. Dispositions are bound to an exact commit SHA.",
+                "v6_disposition_target_not_found",
+                f"Finding `{token}` was not found among verified App-authored findings on head "
+                f"`{snapshot.head_sha[:12]}` (available: {available}).",
             )
-        available = (
-            ", ".join(f"{assigned[fp]} (`{fp[:12]}`)" for fp in by_fp)
-            if by_fp
-            else "none"
-        )
-        return (
-            [],
-            "v6_disposition_target_not_found",
-            f"Target finding `{raw_fp}` was not found among verified App-authored findings on head `{snapshot.head_sha[:12]}` (available: {available}).",
-        )
+        instance = matches.pop()
+        if instance not in seen:
+            seen.add(instance)
+            resolved.append((instance, labels[instance]))
 
     if not resolved:
         return (
@@ -1218,6 +1201,7 @@ def _build_next_state_record(
         reassessed_human_fingerprints=reassessed_for_head,
         reassessed_human_by_head=MappingProxyType(reassessed_map),
         latest_record=record,
+        finding_targets_by_head=previous_state.finding_targets_by_head,
     )
     return record, updated_state
 
@@ -1346,9 +1330,18 @@ def execute_v6_maintainer_command(
         verified_records,
         head_sha=head_sha,
         reviews=reviews,
+        owner=owner,
+        repo=repo,
+        pull_request=pull_request,
         expected_app_id=expected_app_id,
         expected_bot_login=expected_bot_login,
         expected_bot_user_id=expected_bot_user_id,
+    )
+    current_state = replace(
+        current_state,
+        finding_targets_by_head=MappingProxyType(
+            {head_sha: tuple(f.target for f in snapshot.findings_on_head)}
+        ),
     )
     effective_complete_review = (
         has_complete_review

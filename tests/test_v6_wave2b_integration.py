@@ -1148,6 +1148,114 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             [r["state"] for r in self.pr.reviews], ["COMMENTED", "PENDING"]
         )
 
+    def test_independent_body_targets_survive_partitioned_command_readback(
+        self,
+    ) -> None:
+        findings = tuple(
+            ReviewComment("report.txt", None, text, side="FILE", blocking=True)
+            for text in ("Include the date.", "Keep the totals.", "Name the unit.")
+        )
+        instances = self._seed_review_envelope_and_thread(comments=findings)
+        self.assertEqual(self.pr.review_threads, [])
+        (result,) = extract_v6_record_markers(self.pr.comments.pop(0)["body"])
+        envelope = result.findings_payload[0]
+        self.assertEqual(envelope["comments"], [])
+        labels = assign_finding_identifiers(instances)
+        for finding, instance in zip(findings, instances):
+            self.assertIn(
+                f"{labels[instance]}\n\n**report.txt**\n\n[required fix]\n\n{finding.body}",
+                envelope["review_body"],
+            )
+        self._append_partitioned_result(result)
+
+        # A stored group decision from an older writer still round-trips, but
+        # cannot clear any of these three independent obligations on replay.
+        (concern,) = {finding_lifecycle_for_comment(c).fingerprint for c in findings}
+        legacy = MaintainerStateRecord(
+            record_id="legacy-state",
+            operation_id="legacy-command",
+            pr_head_sha=HEAD_A,
+            paused=False,
+            actor="maintainer",
+            updated_at="2026-01-01T00:00:00Z",
+            dispositions=(
+                {
+                    "fingerprint": concern,
+                    "action": "dismiss",
+                    "reason": "Assessed earlier",
+                    "actor": "maintainer",
+                    "head_sha": HEAD_A,
+                    "recorded_at": "2026-01-01T00:00:00Z",
+                },
+            ),
+        )
+        self.pr.add_comment(format_v6_record_marker(legacy), is_app=True)
+        rc, held = self._verify(701)
+        self.assertEqual(rc, 0, held)
+        self.assertEqual(held["check_conclusion"], "failure")
+        self.assertNotIn("approval_review_id", held)
+
+        self.source_comment.update(
+            id=702,
+            body=f"@reviewsensei override {labels[instances[0]]} RS-{concern[:6]}",
+        )
+        rc, ambiguous = self._invoke_cli("issue_comment")
+        self.assertEqual(rc, 0, ambiguous)
+        self.assertEqual(ambiguous["diagnostic"], "v6_disposition_target_ambiguous")
+        state_records = [
+            r
+            for c in self.pr.comments
+            for r in extract_v6_record_markers(c["body"], strict=False)
+            if isinstance(r, MaintainerStateRecord)
+        ]
+        self.assertEqual(state_records, [legacy])
+
+        self.source_comment.update(
+            id=703, body=f"@reviewsensei override {labels[instances[0]]}"
+        )
+        rc, partial = self._invoke_cli("issue_comment")
+        self.assertEqual(rc, 0, partial)
+        self.assertEqual(partial["check_conclusion"], "failure")
+        self.assertNotIn("approval_review_id", partial)
+        self.source_comment.update(id=704, body="@reviewsensei review status")
+        self._invoke_cli("issue_comment")
+        status = next(
+            c["body"]
+            for c in reversed(self.pr.comments)
+            if "Open blocking findings" in c["body"]
+        )
+        self.assertIn("**Open blocking findings**: 2", status)
+        for finding, instance in zip(findings[1:], instances[1:]):
+            self.assertIn(f"`{labels[instance]}` report.txt — {finding.body}", status)
+        self.assertIn("**Ambiguous historical dispositions**: 1", status)
+
+        remaining = " ".join(labels[fp] for fp in instances[1:])
+        self.source_comment.update(id=705, body=f"@reviewsensei override {remaining}")
+        rc, complete = self._invoke_cli("issue_comment")
+        self.assertEqual(rc, 0, complete)
+        self.assertEqual(complete["check_conclusion"], "success")
+        self.assertEqual(complete["approval_review_id"], self.pr.reviews[-1]["id"])
+        self.assertEqual(self.pr.reviews[-1]["commit_id"], HEAD_A)
+
+    def test_instance_disposition_resolves_only_the_targeted_native_thread(
+        self,
+    ) -> None:
+        comments = tuple(
+            ReviewComment("src/a.py", 2, text, blocking=True)
+            for text in ("Count the first row.", "Keep the last row.")
+        )
+        first, second = self._seed_review_envelope_and_thread(comments=comments)
+        self.source_comment.update(
+            id=706, body=f"@reviewsensei dismiss {second} --reason Accounted for"
+        )
+        rc, decided = self._invoke_cli("issue_comment")
+        self.assertEqual(rc, 0, decided)
+        self.assertEqual(decided["resolved_thread_ids"], ["THREAD-2"])
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+        self.assertEqual(decided["check_conclusion"], "failure")
+        self.assertNotIn("approval_review_id", decided)
+        self.assertNotEqual(first, second)
+
     def test_gap2_issue_and_inline_maintainer_commands_and_pause_gating(self) -> None:
         blocking_comment = ReviewComment(
             path="src/a.py",
