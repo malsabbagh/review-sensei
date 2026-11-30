@@ -234,19 +234,98 @@ class V6UnsupportedHunkTests(_Wave2BHarness):
         inventory = [
             {"path": f"@file-{i}.py", "unsupported_hunks": [gap]} for i in range(12)
         ]
-        inventory[-1]["unsupported_hunks"] = [
-            gap,
-            {**gap, "new_start": 2},
-            {**gap, "new_start": 3},
-        ]
+        for index in (0, -1):
+            inventory[index]["unsupported_hunks"] = [
+                gap,
+                {**gap, "new_start": 2},
+                {**gap, "new_start": 3},
+            ]
         preview = unsupported_hunk_guidance(inventory)
         self.assertEqual(preview.count("<code>"), 10)
         self.assertEqual(preview.count("`@@ -"), 10)
-        self.assertIn("&#64;file-0.py", preview)
+        self.assertIn("&#64;file-0.py&quot;</code> (1 of 3 shown)", preview)
         self.assertNotIn("@file-", preview)
         self.assertIn("Showing 10 of 12 affected files.", preview)
-        self.assertIn("Unlisted files account for 4 of the 14 ranges.", preview)
-        self.assertIn("The PR batch plan records all 14 unsupported ranges.", preview)
+        self.assertIn("Unlisted files account for 4 of the 16 ranges.", preview)
+        self.assertIn("The PR batch plan records all 16 unsupported ranges.", preview)
+
+    def test_edited_renames_bind_gaps_and_receipts_to_the_destination(self) -> None:
+        previous_paths = {
+            "src/moved name.py": "old/first.py",
+            "src/moved.py": "old/second.py",
+        }
+        long_line = "X" * 70_000
+        # Most of each renamed file is unchanged and distinct from its sibling.
+        tails = {path: f"# unchanged {path}\n" * 3_000 for path in previous_paths}
+        transport = self._install_git_and_provider(
+            {old: "value = 1\n" + tails[path] for path, old in previous_paths.items()},
+            {path: f"value = 2\n{long_line}\n" + tail for path, tail in tails.items()},
+        )
+        patch_body = f"@@ -1 +1,2 @@\n-value = 1\n+value = 2\n+{long_line}\n"
+        files = [
+            {
+                "filename": path,
+                "previous_filename": old,
+                "status": "renamed",
+                "patch": patch_body,
+            }
+            for path, old in previous_paths.items()
+        ]
+        # Compare lists both renames but only returns the first raw diff. The
+        # second must be reconstructed from the immutable old/new blobs.
+        first = files[0]
+        old, new = first["previous_filename"], first["filename"]
+        diff = f"diff --git a/{old} b/{new}\nrename from {old}\nrename to {new}\n--- a/{old}\n+++ b/{new}\n{patch_body}"
+        transport.compare_handler = lambda _path, headers: (
+            200,
+            {},
+            diff
+            if "v3.diff" in headers.get("Accept", "")
+            else {"merge_base_commit": {"sha": BASE_SHA}, "files": files},
+        )
+        code, outcome = self._invoke_cli("pull_request")
+        self.assertEqual(code, 0, outcome)
+        self.assertEqual(outcome["check_conclusion"], "action_required")
+        self.assertNotIn("approval_review_id", outcome)
+        records = [
+            r for c in self.pr.comments for r in extract_v6_record_markers(c["body"])
+        ]
+        (plan,) = (r for r in records if isinstance(r, BatchPlanRecord))
+        (result,) = (r for r in records if isinstance(r, UnresolvedResultRecord))
+        (envelope,) = result.findings_payload
+        inventory = {row["path"]: row for row in envelope["file_inventory"]}
+        pending = {row["path"]: row for row in plan.non_text_changes}
+        reviewed = {
+            hid
+            for r in records
+            if isinstance(r, BatchOutputRecord)
+            for hid in r.hunk_ids_reviewed
+        }
+        self.assertEqual(inventory.keys(), previous_paths.keys())
+        self.assertEqual(pending.keys(), previous_paths.keys())
+        for path, previous in previous_paths.items():
+            with self.subTest(path=path):
+                row, gap_row = inventory[path], pending[path]
+                self.assertEqual(
+                    row["reason"],
+                    "compare_reconciled" if path == new else "blob_unified_diff",
+                )
+                self.assertEqual(
+                    (row["status"], row["disposition"], row["previous_path"]),
+                    ("renamed", "partial_text", previous),
+                )
+                self.assertEqual(
+                    (gap_row["disposition"], gap_row["previous_path"]),
+                    ("unsupported", previous),
+                )
+                self.assertEqual(gap_row["unsupported_hunks"], row["unsupported_hunks"])
+                (gap,) = row["unsupported_hunks"]
+                (parent,) = row["hunk_ids"]
+                self.assertTrue(parent.startswith(path + "#h"))
+                self.assertEqual(gap["parent_hunk_id"], parent)
+                self.assertTrue(any(hid.startswith(parent + "#s") for hid in reviewed))
+                self.assertEqual(gap_row["hunk_ids"], [gap["hunk_id"]])
+                self.assertNotIn(gap["hunk_id"], reviewed)
 
     def test_reviews_both_normal_hunks_and_withholds_approval_for_the_oversized_line(
         self,

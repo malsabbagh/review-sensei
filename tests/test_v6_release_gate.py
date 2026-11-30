@@ -41,6 +41,7 @@ from review_sensei_github.v6_pagination import (
     compute_records_prefix_digest,
 )
 from review_sensei_github.v6_recovery_engine import (
+    DEFAULT_MAX_NATIVE_REVIEW_BODY_BYTES,
     RecoveryCompleted,
     RecoveryHold,
     RecoveryPaused,
@@ -535,6 +536,52 @@ class V6ReleaseGateTests(unittest.TestCase):
         with self.assertRaises(ReviewInputError) as err:
             render(byte_count - 1)
         self.assertEqual(err.exception.diagnostic, "v6_native_review_too_large")
+
+    def test_native_review_keeps_overflow_in_pr_details_when_caller_limit_is_higher(
+        self,
+    ) -> None:
+        limit = DEFAULT_MAX_NATIVE_REVIEW_BODY_BYTES
+        observation = "Routine review observation.\n"
+        count = limit // len(observation) + 25
+        summary = (
+            "Summary of the evaluation.\n"
+            + observation * count
+            + "Final observation retained."
+        )
+        envelope = (
+            {
+                "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
+                "review_body": summary,
+                "event": "COMMENT",
+                "comments": [],
+            },
+        )
+        request = replace(
+            _make_request(),
+            max_native_review_body_bytes=limit * 2,
+            initial_result_loader=lambda: (envelope, ("ev-diff-1",)),
+        )
+        self.assertLess(limit, len(summary.encode("utf-8")))
+        self.assertLess(
+            len(summary.encode("utf-8")), request.max_native_review_body_bytes
+        )
+        pr = SimulatedGitHubPR()
+        client, _, _ = _build_client(pr)
+        outcome = V6RecoveryEngine(client).recover_and_publish(request)
+        self.assertIsInstance(outcome, RecoveryCompleted)
+        (native,) = pr.reviews
+        (detail,) = (
+            c for c in pr.comments if c["body"].startswith("## ReviewSensei Detail (")
+        )
+        body = native["body"]
+        self.assertLessEqual(len(body.encode("utf-8")), limit)
+        self.assertIn(f"#issuecomment-{detail['id']}", body)
+        self.assertIn("Final observation retained.", detail["body"])
+        self.assertEqual(
+            body.count(observation.rstrip())
+            + detail["body"].count(observation.rstrip()),
+            count,
+        )
 
     def test_gate_1_cold_recovery_past_75_and_512_requests_without_app_bulk_reads(
         self,
