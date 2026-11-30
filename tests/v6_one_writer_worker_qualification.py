@@ -3326,6 +3326,10 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         partial = self._push_review(58, HEAD_SHA, 9801, policy)
         self.assertEqual(partial["status"], "hold", partial["diagnostic"])
         self.assertGreater(provider.calls, 0)
+        self.assertIn(
+            f"model_calls: {partial['model_calls_started']} during this phase",
+            (self.tmp_path / "summary-9801.md").read_text(),
+        )
         old_calls = provider.calls
         (attempt,) = [r for r in records() if isinstance(r, BatchAttemptRecord)]
         (owner,) = [r for r in records() if isinstance(r, OwnerMarkerRecord)]

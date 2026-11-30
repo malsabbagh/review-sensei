@@ -3646,6 +3646,9 @@ class V6RecoveryEngine:
                     repository=f"{request.owner}/{request.repo}",
                     pull_request=request.pull_request,
                     pr_head_sha=request.ownership_proof.pr_head_sha,
+                    model_calls=model_calls_started
+                    if model_calls_started is not None
+                    else "unknown",
                 ),
                 sink=request.step_summary_sink,
             )
