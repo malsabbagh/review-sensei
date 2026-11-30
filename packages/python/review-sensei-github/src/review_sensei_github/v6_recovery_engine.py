@@ -1004,6 +1004,24 @@ def _mention_effect_matches(
     return intent.effect_kind == "issue_reply"
 
 
+def _approval_effect_matches(
+    payload: Mapping[str, Any], intent: WriteIntentRecord
+) -> bool:
+    body = payload.get("body")
+    return (
+        payload.get("state") == "APPROVED"
+        and payload.get("commit_id") == intent.pr_head_sha
+        and type(payload.get("id")) is int
+        and payload["id"] > 0
+        and isinstance(body, str)
+        and body.endswith(_effect_tag(intent.operation_id, intent.payload_sha256))
+        and canonical_sha256(
+            {"event": "APPROVE", "commit_id": intent.pr_head_sha, "body": body}
+        )
+        == intent.target_digest
+    )
+
+
 def _match_native_effects_for_intent(
     intent: WriteIntentRecord,
     *,
@@ -1116,6 +1134,11 @@ def _match_native_effects_for_intent(
             expected_bot_user_id=expected_bot_user_id,
             expected_head_sha=intent.pr_head_sha,
         ):
+            if kind == "pr_approval_publish" and not _approval_effect_matches(
+                rec.payload, intent
+            ):
+                contradictory = True
+                continue
             if _MENTION_EFFECT.fullmatch(
                 intent.operation_id
             ) and not _mention_effect_matches(rec.payload, intent):
@@ -2210,7 +2233,7 @@ class V6RecoveryEngine:
 
         def _hook() -> None:
             if (
-                endpoint_id in {"issue_reply", "inline_reply"}
+                endpoint_id in {"issue_reply", "inline_reply", "pr_approval_publish"}
                 or (
                     request.event == GitHubEventKind.ISSUE_COMMENT
                     and endpoint_id == "pr_review_publish"
@@ -2711,6 +2734,12 @@ class V6RecoveryEngine:
             or not _mention_effect_matches(resp.body, intent)
         ):
             return False, False, None
+        if (effect_kind or request.effect_kind) == "pr_approval_publish" and (
+            intent is None
+            or resp.body.get("id") != candidate_effect_id
+            or not _approval_effect_matches(resp.body, intent)
+        ):
+            return False, False, None
         if _matches_effect_payload(
             resp.body,
             operation_id=target_op_id,
@@ -2882,6 +2911,7 @@ class V6RecoveryEngine:
             if (
                 existing.operation_id == receipt.operation_id
                 and existing.payload_sha256 == receipt.payload_sha256
+                and existing.writer_epoch == receipt.writer_epoch
                 and str(existing.github_effect_id) == str(receipt.github_effect_id)
             ):
                 return existing, collected.comment_ids_by_record_id.get(
@@ -2900,12 +2930,24 @@ class V6RecoveryEngine:
         existing_receipts: Sequence[CompletionReceiptRecord] = (),
         comment_ids_by_record_id: Mapping[str, int] | None = None,
         operation_id: str | None = None,
+        effect_writer_epoch: int | None = None,
     ) -> tuple[CompletionReceiptRecord, int, int | None]:
         target_op_id = operation_id or request.operation_id
+        # A successor fences the receipt write with its current lease. The
+        # receipt identifies the writer epoch of the confirmed native effect.
+        receipt_epoch = (
+            request.ownership_proof.writer_epoch
+            if effect_writer_epoch is None
+            else effect_writer_epoch
+        )
         for existing in existing_receipts:
             if (
                 existing.operation_id == target_op_id
                 and existing.payload_sha256 == payload_sha256
+                and (
+                    effect_writer_epoch is None
+                    or existing.writer_epoch == receipt_epoch
+                )
                 and str(existing.github_effect_id) == str(github_effect_id)
             ):
                 existing_cid = (
@@ -2916,9 +2958,9 @@ class V6RecoveryEngine:
                 return existing, 0, existing_cid
 
         receipt = CompletionReceiptRecord(
-            record_id=f"receipt:{target_op_id}:{request.ownership_proof.writer_epoch}",
+            record_id=f"receipt:{target_op_id}:{receipt_epoch}",
             operation_id=target_op_id,
-            writer_epoch=request.ownership_proof.writer_epoch,
+            writer_epoch=receipt_epoch,
             github_effect_id=github_effect_id,
             payload_sha256=payload_sha256,
             completed_at=_utc_now_iso(),
@@ -2971,6 +3013,11 @@ class V6RecoveryEngine:
             if reconciled is not None:
                 found_receipt, found_cid = reconciled
                 return found_receipt, 0, found_cid
+            if effect_writer_epoch is not None:
+                raise ReviewInputError(
+                    "The adopted effect's receipt write could not be verified.",
+                    diagnostic="lost_write_outcome_unverified",
+                ) from exc
             raise _AmbiguousReceiptOutcomeError(
                 f"receipt write outcome unconfirmed for {request.operation_id!r}"
             ) from exc

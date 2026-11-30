@@ -22,10 +22,25 @@ its byte limit. Never reset a session or discard decisions to get past that limi
 
 ## Choose the operation from the retained evidence
 
+With a completed v6 review, `@reviewsensei verify` checks its delivery receipt,
+base commit, trusted policy and configuration before applying the current head's
+maintainer decisions. A changed base, policy or configuration starts fresh
+verification. Missing evidence withholds approval. Fresh verification can start
+model calls. The workflow outcome
+reports the review check in `check_conclusion`, a confirmed native approval in
+`approval_review_id`, and withheld or uncertain finalization in
+`post_delivery_diagnostics` and the Actions step summary.
+
+For an older inline thread without a finding marker, v6 checks the original App
+review, its write intent and receipt, and the finding at its original location.
+An unverified match, an open blocking finding, or a pending human decision
+withholds approval. After a lost approval response, the active writer reads back
+the exact App approval and records its receipt, or holds the unresolved intent.
+
 - A normal review performs analysis. Resolving a GitHub thread by hand does not
   itself trigger a new workflow or prove the finding was independently fixed.
-- `verify` reloads current decisions and reconciles approval and thread cleanup;
-  it does not run a model or fill missing text coverage.
+- With retained complete review evidence, `verify` reloads current decisions
+  and reconciles approval and thread cleanup without model calls.
 - `review continue` unpauses a review or admits the separately authorized bounded
   failed-attempt window. It does not currently mean “review every remaining file
   of a published partial result.”

@@ -21,6 +21,9 @@ from review_sensei_github.v6_credential_matrix import GitHubEventKind
 from review_sensei_github.v6_fresh_analysis import (
     V6FreshAnalysisContext,
     V6PlannedBatch,
+    _load_trusted_configuration,
+    compute_trusted_policy_and_config_digests,
+    filtered_hosted_environ,
 )
 from review_sensei_github.v6_pilot_runner import (
     V6PilotRunConfig,
@@ -459,6 +462,9 @@ class InstalledWorkflowTests(unittest.TestCase):
                 )
             )
         )
+        policy, configuration = compute_trusted_policy_and_config_digests(
+            _load_trusted_configuration(self.tmp), environ=filtered_hosted_environ()
+        )
         context = V6FreshAnalysisContext(
             owner=OWNER,
             repo=REPO,
@@ -477,8 +483,8 @@ class InstalledWorkflowTests(unittest.TestCase):
                 },
             ),
             non_text_changes=(),
-            policy_digest="d" * 64,
-            configuration_digest="e" * 64,
+            policy_digest=policy,
+            configuration_digest=configuration,
             max_provider_calls=2,
             planned_batches=(batch,),
             all_expected_hunk_ids=("h0",),

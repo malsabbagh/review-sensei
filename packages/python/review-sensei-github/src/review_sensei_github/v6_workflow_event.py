@@ -107,6 +107,7 @@ class WorkflowOperation:
     command_actor_association: str | None = None
     command_actor_user_type: str | None = None
     command_kind: str | None = None
+    base_sha: str | None = None
 
 
 def resolve_workflow_event(
@@ -221,6 +222,8 @@ def resolve_workflow_event(
             raise refuse("v6_event_binding_invalid")
     pull = live_pr()
     head = _object(pull.get("head")).get("sha")
+    raw_base = _object(pull.get("base")).get("sha")
+    base = raw_base if isinstance(raw_base, str) and _SHA.fullmatch(raw_base) else None
     if (
         not isinstance(head, str)
         or not _SHA.fullmatch(head)
@@ -229,8 +232,11 @@ def resolve_workflow_event(
         raise refuse("v6_pr_head_mismatch")
 
     def verify_head() -> None:
-        if live_pr()["head"]["sha"] != head:
+        current = live_pr()
+        if current["head"]["sha"] != head:
             raise refuse("v6_pr_head_mismatch")
+        if base is not None and _object(current.get("base")).get("sha") != base:
+            raise refuse("v6_pr_base_mismatch")
 
     if event not in COMMENT_EVENTS:
         review_remaining = False
@@ -258,6 +264,7 @@ def resolve_workflow_event(
             "review",
             verify_review,
             review_remaining=review_remaining,
+            base_sha=base,
         )
     comment = _object(payload.get("comment"))
     author = _object(comment.get("user"))
@@ -358,6 +365,7 @@ def resolve_workflow_event(
                 verify_rescan,
                 source_id,
                 review_remaining=is_remaining,
+                base_sha=base,
             )
         if route == "command":
             is_command = True
@@ -400,6 +408,7 @@ def resolve_workflow_event(
             command_actor_association=assoc if isinstance(assoc, str) else None,
             command_actor_user_type=user_type if isinstance(user_type, str) else None,
             command_kind=kind,
+            base_sha=base,
         )
 
     def load_reassessment() -> V6ReassessmentContext | None:
@@ -423,6 +432,7 @@ def resolve_workflow_event(
         digest,
         lambda: prepare(defer=False),
         reassessment_context=load_reassessment,
+        base_sha=base,
     )
 
 

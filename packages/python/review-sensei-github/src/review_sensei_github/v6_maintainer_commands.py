@@ -50,6 +50,7 @@ from .v6_recovery_ledger import (
     redact_secrets,
     verify_app_authored_record,
 )
+from .v6_remaining_review import reconstruct_split_batch_plan
 from .v6_transport import DualCredentialGitHubClient, DualCredentialResponse
 
 _DEFAULT_APP_SLUG = "reviewsensei[bot]"
@@ -677,65 +678,24 @@ def _reconstruct_result_manifests(
     return reconstructed
 
 
-def _reconstruct_batch_plan_manifests(
-    records: Sequence[V6LedgerRecord],
-) -> list[BatchPlanRecord]:
-    parts_by_key: dict[tuple[str, str, str], dict[int, BatchPlanPartRecord]] = {}
-    manifests: list[BatchPlanManifestRecord] = []
-    for rec in records:
-        if isinstance(rec, BatchPlanPartRecord):
-            parts_by_key.setdefault(
-                (rec.operation_id, rec.pr_head_sha, rec.plan_sha256), {}
-            )[rec.part_index] = rec
-        elif isinstance(rec, BatchPlanManifestRecord):
-            manifests.append(rec)
-
-    reconstructed: list[BatchPlanRecord] = []
-    for man in manifests:
-        part_map = parts_by_key.get(
-            (man.operation_id, man.pr_head_sha, man.plan_sha256), {}
-        )
-        if any(idx not in part_map for idx in range(man.total_parts)):
-            continue
-        ordered = [part_map[idx] for idx in range(man.total_parts)]
-        if tuple(p.record_id for p in ordered) != man.part_record_ids:
-            continue
-        batches: list[Mapping[str, Any]] = []
-        non_text: list[Mapping[str, Any]] = []
-        for part in ordered:
-            raw_batches = part.part_payload.get("batches")
-            if isinstance(raw_batches, Sequence) and not isinstance(
-                raw_batches, (str, bytes, bytearray)
-            ):
-                for b in raw_batches:
-                    if isinstance(b, Mapping):
-                        batches.append(b)
-            raw_nt = part.part_payload.get("non_text_changes")
-            if isinstance(raw_nt, Sequence) and not isinstance(
-                raw_nt, (str, bytes, bytearray)
-            ):
-                for nt in raw_nt:
-                    if isinstance(nt, Mapping):
-                        non_text.append(nt)
-        try:
-            reconstructed.append(
-                BatchPlanRecord(
-                    record_id=man.record_id,
-                    operation_id=man.operation_id,
-                    base_sha=man.base_sha,
-                    merge_base_sha=man.merge_base_sha,
-                    pr_head_sha=man.pr_head_sha,
-                    inventory_sha256=man.inventory_sha256,
-                    policy_digest=man.policy_digest,
-                    configuration_digest=man.configuration_digest,
-                    max_provider_calls=man.max_provider_calls,
-                    batches=tuple(batches),
-                    non_text_changes=tuple(non_text),
-                )
+def latest_v6_batch_plan(
+    records: Sequence[V6LedgerRecord], head_sha: str
+) -> BatchPlanRecord | None:
+    """Select the latest plan in PR order, validating its parts if partitioned."""
+    for record in reversed(records):
+        if (
+            isinstance(record, (BatchPlanRecord, BatchPlanManifestRecord))
+            and record.pr_head_sha == head_sha
+        ):
+            if isinstance(record, BatchPlanRecord):
+                return record
+            return reconstruct_split_batch_plan(
+                manifest_rec=record,
+                plan_parts=[
+                    part for part in records if isinstance(part, BatchPlanPartRecord)
+                ],
             )
-        except ReviewInputError:
-            continue
-    return reconstructed
+    return None
 
 
 @dataclass(frozen=True)
@@ -767,10 +727,6 @@ def _collect_ledger_snapshot(
     ]
     unresolved_all.extend(_reconstruct_result_manifests(all_records))
 
-    batch_plans_all: list[BatchPlanRecord] = [
-        rec for rec in all_records if isinstance(rec, BatchPlanRecord)
-    ]
-    batch_plans_all.extend(_reconstruct_batch_plan_manifests(all_records))
     batch_outputs_all = [
         rec for rec in all_records if isinstance(rec, BatchOutputRecord)
     ]
@@ -778,8 +734,7 @@ def _collect_ledger_snapshot(
         rec for rec in all_records if isinstance(rec, AdvisoryProgressHint)
     ]
 
-    plans_on_head = [p for p in batch_plans_all if p.pr_head_sha == head_sha]
-    latest_plan = plans_on_head[-1] if plans_on_head else None
+    latest_plan = latest_v6_batch_plan(all_records, head_sha)
     latest_plan_sha = (
         canonical_sha256(record_to_dict(latest_plan))
         if latest_plan is not None
@@ -916,7 +871,7 @@ def _collect_ledger_snapshot(
         findings_other_heads=tuple(findings_other_map.values()),
         has_complete_review=has_complete_review,
         inventory_sha256=inventory_sha256,
-        batch_plans=tuple(plans_on_head),
+        batch_plans=(latest_plan,) if latest_plan is not None else (),
         batch_outputs=tuple(outputs_on_head),
         progress_hints=tuple(hints_on_head),
         unresolved_records=tuple(unresolved_on_head),
@@ -1494,8 +1449,10 @@ def execute_v6_maintainer_command(
             else ""
         )
         reply = (
-            f"Targeted verification review requested for `{head_sha[:12]}`{disp_note}. "
-            "Check run and approval eligibility will be re-evaluated."
+            f"Rechecking the recorded review of `{head_sha[:12]}`{disp_note} "
+            "for check and native approval eligibility."
+            if effective_complete_review
+            else f"Requesting a fresh verification review for `{head_sha[:12]}`{disp_note}."
         )
         return V6MaintainerCommandResult(
             action="verify",
@@ -1503,7 +1460,7 @@ def execute_v6_maintainer_command(
             paused=False,
             reply_body=reply,
             updated_state=current_state,
-            should_trigger_review=True,
+            should_trigger_review=not effective_complete_review,
             should_refresh_check=True,
             should_recheck_approval=True,
         )

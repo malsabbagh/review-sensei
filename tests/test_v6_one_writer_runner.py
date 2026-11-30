@@ -46,6 +46,7 @@ from review_sensei_github.v6_pilot_runner import (
     default_v6_operation_id,
     run_v6_pilot_cli,
 )
+from review_sensei_github.v6_post_delivery import _completed_review_id
 from review_sensei_github.v6_recovery_engine import (
     RecoveryCompleted,
     RecoveryRequest,
@@ -712,6 +713,7 @@ class _SimulatedPRSurface:
         self.head_sha = head_sha
         self.enable_v6_post_delivery_graphql = enable_v6_post_delivery_graphql
         self.pr_state = "open"
+        self.base_sha = "b" * 40
         self.pr_user: dict[str, Any] = _human_meta()["user"]
         self.comments: list[dict[str, Any]] = []
         self.reviews: list[dict[str, Any]] = []
@@ -784,7 +786,7 @@ class _SimulatedPRSurface:
                 {
                     "state": self.pr_state,
                     "head": {"sha": self.head_sha},
-                    "base": {"repo": {"id": REPO_ID}},
+                    "base": {"repo": {"id": REPO_ID}, "sha": self.base_sha},
                     "user": dict(self.pr_user),
                 },
             )
@@ -2484,6 +2486,22 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         self.assertEqual(
             second_run.takeover_reconciliation.reconciliation_outcome,
             "proved_not_submitted",
+        )
+        ledger = [
+            r
+            for comment in pr.comments
+            for r in extract_v6_record_markers(comment["body"])
+        ]
+        review_path = f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews"
+        self.assertEqual(
+            _completed_review_id(ledger, unresolved, review_path), pr.reviews[0]["id"]
+        )
+        self.assertIsNone(
+            _completed_review_id(
+                [r for r in ledger if not isinstance(r, NonSubmissionProofRecord)],
+                unresolved,
+                review_path,
+            )
         )
 
     def test_two_gate_ledger_and_coordinator_client_validation(self) -> None:
@@ -4955,6 +4973,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                     pull_request=PR_NUMBER,
                     head_sha=HEAD_A,
                     operation_id="op-wave2a-e2e",
+                    base_sha=pr.base_sha,
                     capabilities=("review_publish", "check_publish", "thread_resolve"),
                     run_id=5002,
                     run_attempt=1,

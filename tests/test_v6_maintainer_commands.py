@@ -681,7 +681,7 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         self.assertFalse(cont_complete.paused)
         self.assertFalse(cont_complete.should_trigger_review)
 
-        # Verify when unpaused triggers targeted verification review on current head.
+        # Verify refreshes the recorded head's check and approval without inference.
         comments_unpaused = [
             _app_comment(cont_complete.state_comment_body or "", comment_id=12),
             _app_comment(format_v6_record_marker(complete_rec), comment_id=13),
@@ -700,7 +700,7 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         self.assertEqual(verify_res.action, "verify")
         self.assertTrue(verify_res.applied)
         self.assertFalse(verify_res.paused)
-        self.assertTrue(verify_res.should_trigger_review)
+        self.assertFalse(verify_res.should_trigger_review)
         self.assertTrue(verify_res.should_refresh_check)
         self.assertTrue(verify_res.should_recheck_approval)
 

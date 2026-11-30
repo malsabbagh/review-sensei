@@ -56,7 +56,12 @@ from .v6_maintainer_commands import (
     record_reassessed_human_fingerprints,
 )
 from .v6_pagination import NoProgressGuard
-from .v6_post_delivery import load_latest_v6_review_envelope, run_v6_post_delivery
+from .v6_post_delivery import (
+    V6ApprovalWriter,
+    V6ReviewBinding,
+    load_latest_v6_review_envelope,
+    run_v6_post_delivery,
+)
 from .v6_recovery_engine import (
     DEFAULT_CLOCK_MARGIN_MS,
     DEFAULT_MUTATION_SANITY_MAX_WRITES,
@@ -187,6 +192,7 @@ def _build_initial_result_loader(
             return run_v6_fresh_pr_analysis(
                 owner=config.owner,
                 repo=config.repo,
+                repository_id=config.repository_id,
                 pull_request=config.pull_request,
                 head_sha=config.head_sha,
                 workflow_token_transport=workflow_token_transport,
@@ -242,6 +248,7 @@ def _build_fresh_analysis_context_loader(
         return prepare_v6_fresh_analysis_context(
             owner=config.owner,
             repo=config.repo,
+            repository_id=config.repository_id,
             pull_request=config.pull_request,
             head_sha=config.head_sha,
             workflow_token_transport=workflow_token_transport,
@@ -620,6 +627,7 @@ class V6PilotRunOutcome:
     check_conclusion: str | None = None
     approval_review_id: int | None = None
     resolved_thread_ids: tuple[str, ...] = ()
+    post_delivery_diagnostics: tuple[str, ...] = ()
     _details: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
@@ -680,6 +688,8 @@ class V6PilotRunOutcome:
             payload["approval_review_id"] = self.approval_review_id
         if self.resolved_thread_ids:
             payload["resolved_thread_ids"] = list(self.resolved_thread_ids)
+        if self.post_delivery_diagnostics:
+            payload["post_delivery_diagnostics"] = list(self.post_delivery_diagnostics)
         return payload
 
 
@@ -736,6 +746,26 @@ class V6PilotRunner:
     def _write_outcome(
         self, config: V6PilotRunConfig, outcome: V6PilotRunOutcome
     ) -> V6PilotRunOutcome:
+        if outcome.post_delivery_diagnostics:
+            codes = ", ".join(f"`{code}`" for code in outcome.post_delivery_diagnostics)
+            guidance = {
+                "approval_blocking_thread_open": "Review the unresolved blocking App thread and its recorded finding.",
+                "approval_human_thread_open": "An unresolved App thread needs a human decision.",
+                "approval_thread_classification_unverified": "The original classification of an open App thread could not be verified.",
+                "approval_write_outcome_unverified": "The approval write has no verified native receipt. Reconcile the recorded intent before any further write.",
+            }
+            details = "\n".join(
+                guidance[code]
+                for code in outcome.post_delivery_diagnostics
+                if code in guidance
+            )
+            write_v6_step_summary(
+                f"### ReviewSensei post-delivery\n\nReview check: "
+                f"{outcome.check_conclusion or 'unconfirmed'}. "
+                f"Native approval: {outcome.approval_review_id or 'unconfirmed'}.\n\n"
+                f"{codes}\n\n{details}\n",
+                sink=config.step_summary_sink,
+            )
         if config.outcome_path is not None:
             config.outcome_path.parent.mkdir(parents=True, exist_ok=True)
             config.outcome_path.write_text(
@@ -912,6 +942,8 @@ class V6PilotRunner:
         engine: V6RecoveryEngine,
         request: RecoveryRequest,
         expected_app_id: int | None,
+        current_binding: V6ReviewBinding,
+        owner_comment_id: int | None = None,
     ) -> tuple[
         RecoveryOutcome | None,
         str,
@@ -984,6 +1016,65 @@ class V6PilotRunner:
             now_epoch=self.clock(),
         )
 
+        review_payloads: Sequence[Mapping[str, Any]] | None = None
+        review_inv_sha: str | None = None
+        if (cmd_result.action == "verify" or not cmd_result.should_trigger_review) and (
+            cmd_result.should_refresh_check or cmd_result.should_recheck_approval
+        ):
+            try:
+                review_payloads, review_inv_sha = load_latest_v6_review_envelope(
+                    dual_client=dual_client,
+                    owner=config.owner,
+                    repo=config.repo,
+                    pull_request=config.pull_request,
+                    head_sha=config.head_sha,
+                    event=config.event,
+                    visibility=config.visibility,
+                    granted_scopes=config.granted_scopes,
+                    expected_app_id=expected_app_id,
+                    expected_bot_login=config.expected_bot_login,
+                    expected_bot_user_id=config.expected_bot_user_id,
+                    now_epoch=self.clock(),
+                    comments=issue_comments,
+                    current_binding=current_binding,
+                )
+                if cmd_result.action == "verify" and review_payloads:
+                    complete = review_payloads[0].get("review_status") == "complete"
+                    if cmd_result.should_trigger_review == complete:
+                        cmd_result = replace(
+                            cmd_result,
+                            should_trigger_review=not complete,
+                            reply_body=(
+                                f"Rechecking the recorded review of `{config.head_sha[:12]}` "
+                                "for check and native approval eligibility."
+                                if complete
+                                else f"Requesting a fresh verification review for `{config.head_sha[:12]}`."
+                            ),
+                        )
+            except ReviewInputError as exc:
+                if (
+                    exc.diagnostic == "v6_review_binding_changed"
+                    and cmd_result.action == "verify"
+                    and config.event == GitHubEventKind.ISSUE_COMMENT
+                ):
+                    cmd_result = replace(
+                        cmd_result,
+                        should_trigger_review=True,
+                        reply_body="The reviewed inputs changed. Starting a fresh verification.",
+                    )
+                else:
+                    review_payloads = ()
+                    cmd_result = replace(
+                        cmd_result,
+                        should_trigger_review=False,
+                        reply_body=(
+                            "The recorded review evidence could not be verified. See the workflow summary."
+                            if cmd_result.action == "verify"
+                            else cmd_result.reply_body
+                        ),
+                        diagnostic=exc.diagnostic or "v6_review_binding_unverified",
+                    )
+
         reply_marker = f"<!-- reviewsensei:command-reply op={config.operation_id} -->"
         state_already_persisted = (
             cmd_result.state_record is not None
@@ -1014,12 +1105,14 @@ class V6PilotRunner:
         )
 
         guard = NoProgressGuard(operation_id=config.operation_id)
-        current_gen_owner_cid = engine._persist_owner_marker_if_needed(
-            request=request,
-            guard=guard,
-            prior_hint=None,
-            existing_owners=tuple(existing_owners),
-        )
+        current_gen_owner_cid = owner_comment_id
+        if current_gen_owner_cid is None:
+            current_gen_owner_cid = engine._persist_owner_marker_if_needed(
+                request=request,
+                guard=guard,
+                prior_hint=None,
+                existing_owners=tuple(existing_owners),
+            )
 
         if inline_command:
             if cmd_result.state_record is not None and not state_already_persisted:
@@ -1190,25 +1283,6 @@ class V6PilotRunner:
                 None,
                 (),
                 None,
-            )
-
-        review_payloads: Sequence[Mapping[str, Any]] | None = None
-        review_inv_sha: str | None = None
-        if cmd_result.should_refresh_check or cmd_result.should_recheck_approval:
-            review_payloads, review_inv_sha = load_latest_v6_review_envelope(
-                dual_client=dual_client,
-                owner=config.owner,
-                repo=config.repo,
-                pull_request=config.pull_request,
-                head_sha=config.head_sha,
-                event=config.event,
-                visibility=config.visibility,
-                granted_scopes=config.granted_scopes,
-                expected_app_id=expected_app_id,
-                expected_bot_login=config.expected_bot_login,
-                expected_bot_user_id=config.expected_bot_user_id,
-                now_epoch=self.clock(),
-                comments=issue_comments,
             )
 
         return (
@@ -1789,6 +1863,8 @@ class V6PilotRunner:
         post_check_conclusion: str | None = None
         post_approval_review_id: int | None = None
         post_resolved_thread_ids: tuple[str, ...] = ()
+        post_delivery_diagnostics: tuple[str, ...] = ()
+        approval_writer: V6ApprovalWriter | None = None
         post_delivery_client: DualCredentialGitHubClient | None = None
         post_maintainer_state: V6MaintainerState | None = pre_loaded_maintainer_state
         post_reassessed_fps: tuple[str, ...] = ()
@@ -1796,6 +1872,7 @@ class V6PilotRunner:
         post_extra_resolved_fps: tuple[str, ...] = ()
         post_inventory_sha256: str | None = None
         skip_post_delivery = False
+        current_binding: V6ReviewBinding | None = None
         effective_configuration = default_configuration()
         try:
             app_transport = self.app_transport_factory(grant)
@@ -1864,6 +1941,14 @@ class V6PilotRunner:
                 )
                 resolved_policy_digest = computed_pol
                 resolved_config_digest = computed_cfg
+
+            current_binding = V6ReviewBinding(
+                config.workflow_operation.base_sha
+                if config.workflow_operation
+                else config.base_sha,
+                resolved_policy_digest,
+                resolved_config_digest,
+            )
 
             now_ms = int(self.clock() * 1000)
             owner_marker = OwnerMarkerRecord(
@@ -1961,6 +2046,76 @@ class V6PilotRunner:
                 ),
             )
 
+            def verify_approval_write(endpoint: str, path: str) -> None:
+                engine.mutation_bound.consume(endpoint, "pr_approval_publish")
+                engine._make_write_pre_attempt_hook(
+                    request=request,
+                    guard=NoProgressGuard(operation_id=request.operation_id),
+                    prior_durable_hint=None,
+                    endpoint_id=endpoint,
+                    target_path=path,
+                )()
+
+            approval_writer = V6ApprovalWriter(
+                grant.generation,
+                grant.lease_epoch,
+                verify_approval_write,
+                slot_key=grant.slot_key,
+            )
+            if takeover_recon is not None and takeover_recon.adopted_effects:
+                guard = NoProgressGuard(operation_id=config.operation_id)
+                current_gen_owner_cid = engine._persist_owner_marker_if_needed(
+                    request=request,
+                    guard=guard,
+                    prior_hint=None,
+                    existing_owners=takeover_recon.owner_lineage,
+                )
+                adopted_receipt: CompletionReceiptRecord | None = None
+                adopted_effect_id: str | int | None = None
+                adopted_receipt_cid: int | None = None
+                for (
+                    adopted_intent,
+                    effect_id,
+                ) in takeover_recon.adopted_effects:
+                    rec, _, rcpt_cid = engine._persist_completion_receipt(
+                        request=request,
+                        operation_id=adopted_intent.operation_id,
+                        effect_writer_epoch=adopted_intent.writer_epoch,
+                        guard=guard,
+                        prior_hint=None,
+                        github_effect_id=effect_id,
+                        payload_sha256=adopted_intent.payload_sha256,
+                    )
+                    if adopted_intent.operation_id == config.operation_id:
+                        adopted_receipt = rec
+                        adopted_effect_id = effect_id
+                        adopted_receipt_cid = rcpt_cid
+                if adopted_receipt is not None and adopted_effect_id is not None:
+                    adopted_payloads = next(
+                        (
+                            ur.findings_payload
+                            for ur in takeover_recon.pending_unresolved_results
+                            if ur.operation_id == config.operation_id
+                            and ur.pr_head_sha == grant.head_sha
+                            and ur.payload_sha256 == adopted_receipt.payload_sha256
+                        ),
+                        (),
+                    )
+                    recovery_outcome = RecoveryCompleted(
+                        operation_id=config.operation_id,
+                        pr_head_sha=grant.head_sha,
+                        receipt=adopted_receipt,
+                        github_effect_id=adopted_effect_id,
+                        reconciled_from_existing_effect=True,
+                        used_pr_resident_result=False,
+                        readback_gets_emitted=0,
+                        model_calls_started=0,
+                        owner_comment_id=current_gen_owner_cid,
+                        receipt_comment_id=adopted_receipt_cid,
+                        published_payloads=adopted_payloads,
+                    )
+                    receipt_verified_before_release = adopted_receipt_cid is not None
+
             if _is_command_operation(config) and config.workflow_operation is not None:
                 (
                     recovery_outcome,
@@ -1974,6 +2129,8 @@ class V6PilotRunner:
                     post_extra_resolved_fps,
                     post_inventory_sha256,
                 ) = self._execute_maintainer_command(
+                    owner_comment_id=current_gen_owner_cid,
+                    current_binding=current_binding,
                     config=config,
                     grant=grant,
                     dual_client=dual_client,
@@ -1990,75 +2147,6 @@ class V6PilotRunner:
                     config=config,
                 )
                 try:
-                    if takeover_recon is not None and takeover_recon.adopted_effects:
-                        guard = NoProgressGuard(operation_id=config.operation_id)
-                        current_gen_owner_cid = engine._persist_owner_marker_if_needed(
-                            request=request,
-                            guard=guard,
-                            prior_hint=None,
-                            existing_owners=takeover_recon.owner_lineage,
-                        )
-                        adopted_receipt: CompletionReceiptRecord | None = None
-                        adopted_effect_id: str | int | None = None
-                        adopted_receipt_cid: int | None = None
-                        for (
-                            adopted_intent,
-                            effect_id,
-                        ) in takeover_recon.adopted_effects:
-                            op_proof = grant.to_ownership_proof(
-                                operation_id=adopted_intent.operation_id,
-                                run_id=config.run_id,
-                                run_attempt=config.run_attempt,
-                            )
-                            op_request = replace(
-                                request,
-                                operation_id=adopted_intent.operation_id,
-                                ownership_proof=op_proof,
-                                effect_kind=adopted_intent.effect_kind,
-                            )
-                            rec, _, rcpt_cid = engine._persist_completion_receipt(
-                                request=op_request,
-                                guard=guard,
-                                prior_hint=None,
-                                github_effect_id=effect_id,
-                                payload_sha256=adopted_intent.payload_sha256,
-                            )
-                            if adopted_intent.operation_id == config.operation_id:
-                                adopted_receipt = rec
-                                adopted_effect_id = effect_id
-                                adopted_receipt_cid = rcpt_cid
-                        if (
-                            adopted_receipt is not None
-                            and adopted_effect_id is not None
-                        ):
-                            adopted_payloads = next(
-                                (
-                                    ur.findings_payload
-                                    for ur in takeover_recon.pending_unresolved_results
-                                    if ur.operation_id == config.operation_id
-                                    and ur.pr_head_sha == grant.head_sha
-                                    and ur.payload_sha256
-                                    == adopted_receipt.payload_sha256
-                                ),
-                                (),
-                            )
-                            recovery_outcome = RecoveryCompleted(
-                                operation_id=config.operation_id,
-                                pr_head_sha=grant.head_sha,
-                                receipt=adopted_receipt,
-                                github_effect_id=adopted_effect_id,
-                                reconciled_from_existing_effect=True,
-                                used_pr_resident_result=False,
-                                readback_gets_emitted=0,
-                                model_calls_started=0,
-                                owner_comment_id=current_gen_owner_cid,
-                                receipt_comment_id=adopted_receipt_cid,
-                                published_payloads=adopted_payloads,
-                            )
-                            receipt_verified_before_release = (
-                                adopted_receipt_cid is not None
-                            )
-
                     if recovery_outcome is None:
                         recovery_outcome = engine.recover_and_publish(request)
                         if isinstance(recovery_outcome, RecoveryCompleted):
@@ -2163,6 +2251,7 @@ class V6PilotRunner:
                             post_reassessed_fps = cleared_fps
                             post_review_payloads, post_inventory_sha256 = (
                                 load_latest_v6_review_envelope(
+                                    current_binding=current_binding,
                                     dual_client=dual_client,
                                     owner=config.owner,
                                     repo=config.repo,
@@ -2247,13 +2336,26 @@ class V6PilotRunner:
                         inventory_sha256=post_inventory_sha256,
                         review_published_payloads=post_review_payloads,
                         extra_resolved_fingerprints=post_extra_resolved_fps,
+                        approval_writer=approval_writer,
+                        current_binding=current_binding,
                     )
                     post_check_run_id = post_outcome.check_run_id
                     post_check_conclusion = post_outcome.check_conclusion
                     post_approval_review_id = post_outcome.approval_review_id
                     post_resolved_thread_ids = post_outcome.resolved_thread_ids
+                    post_delivery_diagnostics = post_outcome.diagnostics
                 except Exception:
-                    pass
+                    post_delivery_diagnostics = ("post_delivery_unavailable",)
+                if post_review_payloads == () and diag_code:
+                    post_delivery_diagnostics = tuple(
+                        dict.fromkeys((diag_code, *post_delivery_diagnostics))
+                    )
+            if approval_writer is not None:
+                if approval_writer.resolution is not None:
+                    current_gen_resolutions.append(approval_writer.resolution)
+                if approval_writer.unresolved_intent:
+                    receipt_verified_before_release = False
+                    diag_code = diag_code or "v6_approval_intent_unresolved"
             try:
                 rel = self.coordinator.release(
                     slot_key=grant.slot_key,
@@ -2277,7 +2379,14 @@ class V6PilotRunner:
                     comp2 = self.coordinator.complete_reconcile(
                         slot_key=grant.slot_key,
                         generation=grant.generation,
-                        reconciliation_outcome="clean_receipts",
+                        reconciliation_outcome=(
+                            "proved_not_submitted"
+                            if any(
+                                item.get("resolution") == "proved_not_submitted"
+                                for item in current_gen_resolutions
+                            )
+                            else "clean_receipts"
+                        ),
                         reconciliation_evidence=clean_evidence,
                         anchor_comment_id=current_gen_owner_cid,
                         head_sha=grant.head_sha,
@@ -2409,6 +2518,7 @@ class V6PilotRunner:
                 check_conclusion=post_check_conclusion,
                 approval_review_id=post_approval_review_id,
                 resolved_thread_ids=post_resolved_thread_ids,
+                post_delivery_diagnostics=post_delivery_diagnostics,
             ),
         )
 
