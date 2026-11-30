@@ -2445,6 +2445,7 @@ PARTIAL_BATCH_REASONS = {
     "output_budget": "The output budget was exhausted.",
     "transport_retry_exhausted": "The transport retry budget was exhausted.",
     "provider-call-budget": "The batch reached its allocation of provider calls.",
+    "discovery-chunk-limit": "The batch reached its discovery chunk limit.",
     "provider_call_limit": "The provider call budget was exhausted.",
     "no-progress": "The remaining review made no verified progress.",
 }

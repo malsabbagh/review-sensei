@@ -32,6 +32,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -43,6 +44,9 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from review_sensei_github.v6_recovery_ledger import (
+    BatchAttemptRecord,
+    BatchOutputRecord,
+    BatchPlanRecord,
     CompletionReceiptRecord,
     DurableHoldRecord,
     MaintainerStateRecord,
@@ -782,6 +786,7 @@ class _SimulatedGitHubState:
     prs: dict[int, dict[str, Any]] = field(default_factory=dict)
     run_attempts: dict[tuple[str, int], dict[str, Any]] = field(default_factory=dict)
     private_current_run_readers: list[str] = field(default_factory=list)
+    maintainer_dispatch_runs: set[str] = field(default_factory=set)
     next_comment_id: int = 1000
     next_review_id: int = 5000
     crash_hook: _CrashHook | None = None
@@ -979,6 +984,12 @@ class _SimulatedGitHubState:
             "run_attempt": str(run_attempt),
             "runner_environment": "github-hosted",
         }
+        if str(run_id) in self.maintainer_dispatch_runs:
+            claims.update(
+                event_name="workflow_dispatch",
+                ref="refs/heads/main",
+                sub=f"repo:{repository}:ref:refs/heads/main",
+            )
         return _sign_rs256_jwt(
             self.oidc_key,
             headers={"alg": "RS256", "typ": "JWT", "kid": "test-oidc-key-1"},
@@ -1235,6 +1246,13 @@ def _make_github_handler(
                         },
                     },
                 )
+                return
+
+            if (
+                path == f"/repos/{REPO_FULL}/collaborators/octocat/permission"
+                and state.maintainer_dispatch_runs
+            ):
+                self._send_json(200, {"permission": "maintain", "user": {"id": 100}})
                 return
 
             pr_files_match = re.fullmatch(
@@ -1694,6 +1712,7 @@ class _MockOpenAIProviderState:
     model: str = "gpt-4o-mini"
     comment_path: str = "src/app.py"
     large_envelope_comments: int = 0
+    review_for_prompt: Callable[[str], dict[str, Any]] | None = None
 
 
 def _make_openai_provider_handler(
@@ -1796,6 +1815,11 @@ def _make_openai_provider_handler(
                     "learning_proposals": [],
                 }
             )
+            if provider_state.review_for_prompt is not None:
+                prompt = "\n".join(
+                    str(message["content"]) for message in req_json["messages"]
+                )
+                review_json = json.dumps(provider_state.review_for_prompt(prompt))
             self._send_json(
                 200,
                 {
@@ -3042,6 +3066,172 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             out_r2,
             sum_r2,
         )
+
+    def test_partial_middle_batch_continues_and_remaining_uses_only_that_batch(
+        self,
+    ) -> None:
+        provider, port = self._start_mock_provider()
+        policy_root = self._write_trusted_policy("partial-batch-policy", port)
+        policy_file = policy_root / ".reviewsensei.yml"
+        policy = yaml.safe_load(policy_file.read_text())
+        policy["advanced"]["review_work"] = {"mode": "unified"}
+        policy["github"]["reviews"] = "auto-approve"
+        policy_file.write_text(yaml.safe_dump(policy))
+
+        paths = ("first.py", "middle.py", "third.py")
+        patch = "@@ -1 +1 @@\n-old\n+" + "a" * 25000 + "\n"
+        diff = "".join(
+            f"diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n{patch}" for p in paths
+        )
+        pr = self.gh_state.ensure_pr(42, diff=diff)
+        pr["compare_files"] = [
+            {"filename": p, "status": "modified", "patch": patch} for p in paths
+        ]
+        for revision, contents in ((BASE_SHA, "old\n"), (HEAD_SHA, "a" * 25000 + "\n")):
+            blob = self.gh_state.store_blob(contents.encode())
+            self.gh_state.trees[(revision, True)] = {
+                "sha": revision,
+                "truncated": False,
+                "tree": [
+                    {"path": p, "type": "blob", "mode": "100644", "sha": blob}
+                    for p in paths
+                ],
+            }
+        seen = []
+        refuse_middle = True
+
+        def review(prompt):
+            scope = tuple(p for p in paths if f"+++ b/{p}" in prompt)
+            seen.append(scope)
+            # Syntactically valid and larger than the retained summary allowance.
+            summary = (
+                "x" * 32000
+                if refuse_middle and scope == ("middle.py",)
+                else "Reviewed."
+            )
+            return {"summary": summary, "comments": []}
+
+        provider.review_for_prompt = review
+        repo = {
+            "id": REPO_ID,
+            "full_name": REPO_FULL,
+            "fork": False,
+            "default_branch": "main",
+        }
+        push = {
+            "repository": repo,
+            "action": "synchronize",
+            "pull_request": {
+                "number": 42,
+                "head": {"sha": HEAD_SHA, "repo": repo},
+            },
+        }
+
+        def invoke(run_id, attempt, event, payload, ref):
+            self.gh_state.set_run_attempt(
+                str(run_id), attempt, status="in_progress", conclusion=None
+            )
+            event_path = self.tmp_path / f"event-{run_id}-{attempt}.json"
+            event_path.write_text(json.dumps(payload))
+            outcome = self.tmp_path / f"outcome-{run_id}-{attempt}.json"
+            command = self._runner_argv(
+                pr_number=42,
+                operation_id=None,
+                run_id=run_id,
+                run_attempt=attempt,
+                outcome_path=outcome,
+                step_summary_path=self.tmp_path / "summary.md",
+                analyze_fresh_pr=True,
+                policy_root=policy_root,
+            ) + ["--event", event, "--workflow-event-path", str(event_path)]
+            proc = subprocess.run(
+                command,
+                cwd=self.tmp_path,
+                env=self._runner_env(
+                    run_id=run_id,
+                    run_attempt=attempt,
+                    extra_env={
+                        "OPENAI_API_KEY": PROVIDER_API_KEY,
+                        "GITHUB_REF": ref,
+                        "GITHUB_EVENT_NAME": event,
+                        "GITHUB_REPOSITORY": REPO_FULL,
+                        "GITHUB_REPOSITORY_ID": str(REPO_ID),
+                        "GITHUB_ACTOR": "octocat",
+                        "GITHUB_ACTOR_ID": "100",
+                        "GITHUB_TRIGGERING_ACTOR": "octocat",
+                    },
+                ),
+                capture_output=True,
+                text=True,
+                timeout=55,
+            )
+            self.assertTrue(outcome.exists(), proc.stderr)
+            result = json.loads(outcome.read_text())
+            self.gh_state.set_run_attempt(
+                str(run_id),
+                attempt,
+                status="completed",
+                conclusion="success" if proc.returncode == 0 else "failure",
+            )
+            return result, proc.returncode
+
+        def records(kind):
+            return [
+                r
+                for c in pr["comments"]
+                for r in extract_v6_record_markers(c["body"], strict=True)
+                if isinstance(r, kind)
+            ]
+
+        first, rc = invoke(9751, 1, "pull_request", push, "refs/pull/42/merge")
+        self.assertNotEqual(rc, 0, first)
+        self.assertEqual(first["diagnostic"], "v6_batch_partial:output_budget", first)
+        self.assertEqual(first["status"], "hold")
+        self.assertEqual(first["operation_model_calls_total"], 3)
+        self.assertEqual(seen, [(p,) for p in paths])
+        (plan,) = records(BatchPlanRecord)
+        self.assertEqual([list(b["paths"]) for b in plan.batches], [[p] for p in paths])
+        first_id, middle_id, third_id = [b["batch_id"] for b in plan.batches]
+        self.assertEqual(
+            [(r.batch_id, r.provider_calls) for r in records(BatchOutputRecord)],
+            [(first_id, 1), (third_id, 1)],
+        )
+        (stop,) = records(BatchAttemptRecord)
+        self.assertEqual(
+            (stop.batch_id, stop.provider_calls, stop.diagnostic),
+            (middle_id, 1, first["diagnostic"]),
+        )
+        self.assertEqual(stop.status, "partial")
+        self.assertIsNone(first.get("approval_review_id"))
+        self.assertEqual(pr["reviews"], [])
+
+        refuse_middle = False
+        replay, rc = invoke(9751, 2, "pull_request", push, "refs/pull/42/merge")
+        self.assertNotEqual(rc, 0, replay)
+        self.assertEqual((replay["status"], replay["model_calls_started"]), ("hold", 0))
+        self.assertEqual(len(seen), 3)
+        self.assertEqual(pr["reviews"], [])
+        self.assertNotIn(
+            ("POST", f"/repos/{REPO_FULL}/pulls/42/reviews"), self.gh_state.requests_log
+        )
+
+        self.gh_state.maintainer_dispatch_runs.add("9752")
+        remaining = {
+            "repository": repo,
+            "sender": {"type": "User", "id": 100, "login": "octocat"},
+            "inputs": {"pull_request_number": "42", "review_remaining": True},
+        }
+        final, rc = invoke(9752, 1, "workflow_dispatch", remaining, "refs/heads/main")
+        self.assertEqual(rc, 0, final)
+        self.assertEqual(
+            (final["status"], final["model_calls_started"]), ("completed", 1)
+        )
+        self.assertEqual(seen[3:], [("middle.py",)])
+        self.assertEqual(
+            [(r.batch_id, r.provider_calls) for r in records(BatchOutputRecord)],
+            [(first_id, 1), (third_id, 1), (middle_id, 1)],
+        )
+        self.assertEqual([r["commit_id"] for r in pr["reviews"]], [HEAD_SHA])
 
     def test_same_run_lost_reply_after_fresh_analysis_reconciles_cleanly(self) -> None:
         """Test 3: Fresh PR analysis + GitHub accepts review #1 and drops HTTP reply -> same Run 1 reconciles to IDLE."""

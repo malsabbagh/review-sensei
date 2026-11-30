@@ -79,8 +79,10 @@ def validate_execution_receipt(result):
         )
 
 
-def extends_remaining_coverage(parent: ReviewResult, child: ReviewResult) -> bool:
-    """Check that the same review gained coverage without losing any obligation."""
+def matches_remaining_coverage(
+    parent: ReviewResult, child: ReviewResult, *, expect_progress: bool
+) -> bool:
+    """Require the expected change in coverage while preserving every prior obligation."""
     before, after = parent.coverage, child.coverage
     if (
         parent.review_status != "partial"
@@ -98,10 +100,11 @@ def extends_remaining_coverage(parent: ReviewResult, child: ReviewResult) -> boo
 
     inventory, reviewed = coverage_units(before)
     next_inventory, next_reviewed = coverage_units(after)
+    matches = reviewed < next_reviewed if expect_progress else reviewed == next_reviewed
     if (
         inventory != next_inventory
         or set(before.enumerated_paths) != set(after.enumerated_paths)
-        or not reviewed < next_reviewed
+        or not matches
     ):
         return False
     # Full canonical obligations, including classification and human proposals,
@@ -114,6 +117,10 @@ def extends_remaining_coverage(parent: ReviewResult, child: ReviewResult) -> boo
         if old - new:
             return False
     return child.review_status != "complete" or after.fully_reviewed
+
+
+def extends_remaining_coverage(parent: ReviewResult, child: ReviewResult) -> bool:
+    return matches_remaining_coverage(parent, child, expect_progress=True)
 
 
 def remaining_progress_proof(

@@ -76,7 +76,7 @@ from review_sensei.providers.registry import ProviderSettings, default_registry
 from review_sensei.providers.routing import bind_stage_providers
 from review_sensei.remaining_progress import (
     coverage_units,
-    extends_remaining_coverage,
+    matches_remaining_coverage,
     validate_execution_receipt,
 )
 from review_sensei.review_verdict import (
@@ -2611,56 +2611,85 @@ def prepare_v6_fresh_analysis_context(
     )
 
 
+def _matches_discovery_receipt(
+    result: ReviewResult, tracker: ResourceBudgetTracker
+) -> bool:
+    try:
+        validate_execution_receipt(result)
+    except ReviewInputError:
+        return False
+    receipt = result.bounded_work_receipt
+    assert receipt is not None
+    return (
+        receipt["execution_identity"] == tracker.execution_identity
+        and receipt["provider_calls"] == tracker.provider_calls
+    )
+
+
 def _run_budgeted_discovery(
     service: ReviewService, request: ReviewRequest, budget: ResourceBudget
 ) -> ReviewRun:
     # Unified discovery already intersects these allowances on entry. Bind the
     # same effective budget and absolute deadline to every remaining-work pass.
+    remaining_chunks = {
+        stage.name: request.work_budget.max_chunks for stage in service.stages
+    }
     tracker = ResourceBudgetTracker(
         replace(
             budget,
             max_provider_calls=min(
                 budget.max_provider_calls, request.work_budget.max_provider_calls
             ),
-        )
+        ),
+        remaining_discovery_chunks=remaining_chunks,
     )
-    run = service.run(request, tracker=tracker)
-    while run.result is not None and run.result.bounded_work_receipt is not None:
-        prior = run.result
-        validate_execution_receipt(prior)
-        receipt = prior.bounded_work_receipt
-        assert receipt is not None and prior.coverage is not None
-        inventory, reviewed = coverage_units(prior.coverage)
-        if (
-            receipt["execution_identity"] != tracker.execution_identity
-            or receipt["provider_calls"] != tracker.provider_calls
-            or run.outcome.provider_calls != tracker.provider_calls
-            or not run.analysis_accounted
-            or not reviewed
-            or reviewed == inventory
-            or tracker.provider_calls >= tracker.budget.max_provider_calls
-            or tracker.budget.max_provider_calls > request.work_budget.max_chunks
-            or tracker.remaining_seconds() <= 0
-        ):
-            break
+    prior = None
+    while True:
         before_calls = tracker.provider_calls
         run = service.run(request, tracker=tracker, prior_partial=prior)
-        if run.result is None:
-            break
-        if (
-            tracker.provider_calls <= before_calls
-            or run.outcome.provider_calls != tracker.provider_calls
-            or not extends_remaining_coverage(prior, run.result)
-        ):
-            # A nonproductive pass supplies no new coverage authority. Keep its
-            # actual cause and accounting, and never credit a contradictory result.
-            if run.result.review_status == "complete":
-                raise V6FreshAnalysisError(
-                    "v6_batch_continuation_unverified",
-                    provider_calls=tracker.provider_calls,
+        result = run.result
+        has_receipt = result is not None and result.bounded_work_receipt is not None
+        verified = run.outcome.provider_calls == tracker.provider_calls
+        if result is not None and has_receipt:
+            verified = (
+                verified
+                and run.analysis_accounted
+                and _matches_discovery_receipt(result, tracker)
+            )
+        if prior is not None and result is not None:
+            terminal_no_progress = (
+                result.review_status == "partial"
+                and not has_receipt
+                and run.outcome.diagnostic == "no-progress"
+            )
+            minimum_calls = before_calls if terminal_no_progress else before_calls + 1
+            verified = (
+                verified
+                and run.analysis_accounted
+                and tracker.provider_calls >= minimum_calls
+                and matches_remaining_coverage(
+                    prior, result, expect_progress=not terminal_no_progress
                 )
-            break
-    return run
+            )
+        if not verified:
+            raise V6FreshAnalysisError(
+                "v6_batch_continuation_unverified",
+                provider_calls=tracker.provider_calls,
+            )
+        if result is None or not has_receipt:
+            return run
+        assert result.coverage is not None
+        inventory, reviewed = coverage_units(result.coverage)
+        if (
+            not reviewed
+            or reviewed == inventory
+            or tracker.provider_calls >= tracker.budget.max_provider_calls
+            or tracker.remaining_seconds() <= 0
+        ):
+            return run
+        if 0 in remaining_chunks.values():
+            return replace(run, pending_reasons=("discovery-chunk-limit",))
+        prior = result
 
 
 def execute_v6_batch(
@@ -2748,7 +2777,7 @@ def execute_v6_batch(
         if isinstance(run, ReviewRun) and run.result.review_status == "partial":
             reason = next(
                 (code for code in PARTIAL_BATCH_REASONS if code in run.pending_reasons),
-                None,
+                "no-progress" if run.outcome.diagnostic == "no-progress" else None,
             )
             if reason is not None:
                 prefix = (

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import unittest
 from dataclasses import replace
 from unittest import mock
@@ -11,7 +12,9 @@ from review_sensei_github.v6_coordinator_client import V6CoordinatorClient
 from review_sensei_github.v6_credential_matrix import GitHubEventKind
 from review_sensei_github.v6_fresh_analysis import (
     V6FreshAnalysisContext,
+    V6FreshAnalysisError,
     V6PlannedBatch,
+    _run_budgeted_discovery,
 )
 from review_sensei_github.v6_pilot_runner import V6PilotRunConfig, V6PilotRunner
 from review_sensei_github.v6_recovery_ledger import (
@@ -29,9 +32,13 @@ from review_sensei_github.v6_workflow_event import WorkflowOperation
 
 from review_sensei.budgets import ReviewWorkBudgets
 from review_sensei.errors import ReviewFormatError
-from review_sensei.models import ProviderResponse
+from review_sensei.execution import execute_plan
+from review_sensei.models import ProviderResponse, ReviewRequest
+from review_sensei.outcomes import ResourceBudget
+from review_sensei.remaining_progress import execution_receipt
 from review_sensei.service import ReviewService
 from review_sensei.stages import Stage
+from review_sensei.validation import TotalWorkBudget
 from tests.test_v6_one_writer_runner import (
     APP_ID,
     BOT_LOGIN,
@@ -188,6 +195,223 @@ class PartialBatchProgressTests(unittest.TestCase):
             for record in extract_v6_record_markers(comment["body"])
             if isinstance(record, record_type)
         ]
+
+    def discovery_request(self, max_chunks):
+        context = self.context(HEAD_A)
+        request = ReviewRequest(
+            diff=context.planned_batches[1].diff_text,
+            model=context.model_name,
+            work_budget=TotalWorkBudget(max_chunks=max_chunks, max_provider_calls=5),
+        )
+        budget = ResourceBudget.create(limits=request.limits, max_provider_calls=5)
+        return context.service, request, budget
+
+    def test_chunks_and_calls_limit_continuation_independently(self):
+        for chunks, status, calls in ((3, "complete", 5), (2, "partial", 3)):
+            with self.subTest(chunks=chunks):
+                self.prompts.clear()
+                service, request, budget = self.discovery_request(chunks)
+                run = _run_budgeted_discovery(service, request, budget)
+                self.assertEqual(run.result.review_status, status)
+                self.assertEqual(run.outcome.provider_calls, calls)
+                self.assertEqual(len(self.prompts), calls)
+                if status == "partial":
+                    self.assertEqual(run.pending_reasons, ("discovery-chunk-limit",))
+                for prompt in self.prompts[3:]:
+                    self.assertIn("+++ b/file2", prompt)
+                    self.assertNotIn("+++ b/file0", prompt)
+                    self.assertNotIn("+++ b/file1", prompt)
+
+    def test_contradictory_second_partial_holds_with_all_dispatched_calls(self):
+        for fault in (
+            "no new coverage",
+            "wrong call count",
+            "wrong execution",
+            "unaccounted",
+            "invalid receipt",
+        ):
+            with self.subTest(fault=fault):
+                self.prompts.clear()
+                service, request, budget = self.discovery_request(8)
+                real_run = service.run
+
+                def faulty_continuation(request, *, tracker, prior_partial=None):
+                    run = real_run(
+                        request, tracker=tracker, prior_partial=prior_partial
+                    )
+                    if prior_partial is None:
+                        return run
+                    # The provider calls happened. Return a partial with either a
+                    # fresh receipt over unchanged coverage or contradictory accounting.
+                    result = (
+                        prior_partial
+                        if fault == "no new coverage"
+                        else replace(run.result, review_status="partial")
+                    )
+                    receipt = execution_receipt(
+                        result,
+                        execution_identity="0" * 32
+                        if fault == "wrong execution"
+                        else tracker.execution_identity,
+                        provider_calls=tracker.provider_calls,
+                    )
+                    result = replace(result, bounded_work_receipt=receipt)
+                    if fault == "invalid receipt":
+                        # The service returned a validated result, but its shared
+                        # receipt mapping no longer matches the covered inventory.
+                        result.bounded_work_receipt["reviewed_digest"] = "0" * 64
+                    return replace(
+                        run,
+                        result=result,
+                        analysis_accounted=fault != "unaccounted",
+                        outcome=replace(
+                            run.outcome,
+                            provider_calls=(
+                                1
+                                if fault == "wrong call count"
+                                else tracker.provider_calls
+                            ),
+                        ),
+                        pending_reasons=("provider-call-budget",),
+                    )
+
+                with (
+                    mock.patch.object(
+                        service, "run", side_effect=faulty_continuation
+                    ) as spy,
+                    self.assertRaises(V6FreshAnalysisError) as raised,
+                ):
+                    _run_budgeted_discovery(service, request, budget)
+                self.assertEqual(
+                    raised.exception.diagnostic, "v6_batch_continuation_unverified"
+                )
+                self.assertEqual(raised.exception.provider_calls, 5)
+                self.assertEqual(len(self.prompts), 5)
+                self.assertEqual(spy.call_count, 2)
+
+    def test_accounted_terminal_second_partial_keeps_cause_and_dispatched_calls(self):
+        service, request, budget = self.discovery_request(8)
+        complete = service.provider.complete
+
+        def large_remaining_summary(request):
+            response = complete(request)
+            if "+++ b/file2" in request.prompt and "+++ b/file1" not in request.prompt:
+                return ProviderResponse(
+                    json.dumps({"summary": "x" * 32000, "comments": []}), "fixture"
+                )
+            return response
+
+        with mock.patch.object(
+            service.provider, "complete", side_effect=large_remaining_summary
+        ):
+            run = _run_budgeted_discovery(service, request, budget)
+        self.assertEqual(
+            (run.result.review_status, run.outcome.diagnostic),
+            ("partial", "no-progress"),
+        )
+        self.assertTrue(run.analysis_accounted)
+        self.assertIsNone(run.result.bounded_work_receipt)
+        self.assertEqual(run.pending_reasons, ("output_budget",))
+        self.assertEqual(run.outcome.provider_calls, len(self.prompts))
+        self.assertEqual(len(self.prompts), 5)
+
+    def test_remaining_prompt_budget_can_stop_before_another_dispatch(self):
+        service, request, budget = self.discovery_request(8)
+        first = service.run(request, budget=budget)
+        self.assertIsNotNone(first.result.bounded_work_receipt)
+        service.work_budgets = replace(
+            service.work_budgets, max_total_prompt_bytes=first.outcome.prompt_bytes
+        )
+        self.prompts.clear()
+        run = _run_budgeted_discovery(service, request, budget)
+        self.assertEqual(
+            (run.outcome.diagnostic, run.result.review_status),
+            ("no-progress", "partial"),
+        )
+        self.assertTrue(run.analysis_accounted)
+        self.assertIsNone(run.result.bounded_work_receipt)
+        self.assertEqual(run.pending_reasons, ("prompt_budget",))
+        self.assertEqual((run.outcome.provider_calls, len(self.prompts)), (3, 3))
+
+    def test_continuation_shares_one_joint_context_expansion(self):
+        request = ReviewRequest(
+            diff="".join(
+                f"diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -1 +1 @@\n-old\n+"
+                + "a" * 700
+                + "\n"
+                for p in (f"file{i}" for i in range(6))
+            ),
+            model="fixture",
+            work_budget=TotalWorkBudget(max_chunks=6, max_provider_calls=18),
+        )
+        budget = ResourceBudget.create(limits=request.limits, max_provider_calls=18)
+        for first_request in (1, 2):
+            with self.subTest(first_request=first_request):
+                provider = self.context(HEAD_A).service.provider
+                service = ReviewService(
+                    provider,
+                    stages=tuple(
+                        Stage(
+                            f"s{i}",
+                            ("B" * 750 if i == 3 else "") + " Read {diff}",
+                            ("summary", "comments"),
+                        )
+                        for i in range(4)
+                    ),
+                    work_budgets=ReviewWorkBudgets(
+                        mode="unified", batch_prompt_bytes=4000
+                    ),
+                )
+                requested = {}
+                bridges = []
+
+                def respond(call):
+                    paths = re.findall(
+                        r"^\+\+\+ b/(file\d+)$", call.prompt, re.MULTILINE
+                    )
+                    response = {"summary": "Checked.", "comments": []}
+                    if (
+                        passes.call_count >= first_request
+                        and passes.call_count not in requested
+                        and len(paths) >= 2
+                    ):
+                        requested[passes.call_count] = tuple(paths[:2])
+                        response["context_requests"] = [
+                            {
+                                "kind": "joint",
+                                "reference": paths[0],
+                                "required_paths": [paths[1]],
+                                "reason": "Review these changed files together.",
+                            }
+                        ]
+                    return ProviderResponse(json.dumps(response), "fixture")
+
+                def observe(plan, **kwargs):
+                    execution = execute_plan(plan, **kwargs)
+                    for item in execution.completed:
+                        if any(
+                            key.startswith("bridge:")
+                            for key in item.batch.requirement_ids
+                        ):
+                            bridges.append(
+                                (passes.call_count, tuple(sorted(item.batch.paths)))
+                            )
+                    return execution
+
+                with (
+                    mock.patch.object(service, "run", wraps=service.run) as passes,
+                    mock.patch.object(provider, "complete", side_effect=respond),
+                    mock.patch(
+                        "review_sensei.discovery_work.execute_plan", side_effect=observe
+                    ),
+                ):
+                    run = _run_budgeted_discovery(service, request, budget)
+                self.assertEqual(bridges, [(first_request, requested[first_request])])
+                self.assertLessEqual(run.outcome.provider_calls, 18)
+                if first_request == 1:
+                    self.assertIn(2, requested)
+                    self.assertIn("scope-expansion-pending", run.pending_reasons)
+                    self.assertEqual(run.result.review_status, "partial")
 
     def test_funded_remaining_scope_finishes_once_inside_the_original_budget(self):
         out = self.run_pilot(self.config)

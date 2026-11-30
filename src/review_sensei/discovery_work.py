@@ -383,7 +383,6 @@ def discover(
     clean_limit_stop = False
     analysis_accounted = True
     comment_stage = False
-    scope_wave_used = not allow_expansion
     context_diagnostics: list[dict[str, object]] = []
     overflow_details: list[PromptOverflowDetail] = []
     refusal_reasons: dict[str, int] = {}
@@ -618,13 +617,17 @@ def discover(
         bundle = EvidenceBundle(
             snapshot, tuple(evidence), analysis.enumeration_complete
         )
+        max_chunks = work.max_chunks
+        remaining_chunks = tracker.remaining_discovery_chunks
+        if remaining_chunks is not None:
+            max_chunks = min(max_chunks, remaining_chunks[stage.name])
         plan = plan_work(
             "discovery",
             bundle,
             requirements,
             budgets=budgets,
             render=render,
-            max_batches=min(work.max_chunks, window_batch_limit),
+            max_batches=min(max_chunks, window_batch_limit),
             correction=_PROVIDER_OUTPUT_CORRECTION,
             authority_digest=evidence_digest(
                 {
@@ -741,6 +744,8 @@ def discover(
         if coverage_decision.skip_provider:
             stage_summary[stage.name] = "skipped"
             continue
+        if remaining_chunks is not None:
+            remaining_chunks[stage.name] -= len(plan.batches)
         execution = execute_plan(
             plan,
             provider=stage_provider,
@@ -781,10 +786,10 @@ def discover(
         )
         bridge_pending = []
         if scopes:
-            if scope_wave_used:
+            if not allow_expansion or tracker.discovery_expansion_used:
                 bridge_pending = list(scopes)
             else:
-                scope_wave_used = True
+                tracker.discovery_expansion_used = True
                 whole_records = {
                     record.canonical_path: EvidenceRecord.from_diff_record(
                         record, snapshot
