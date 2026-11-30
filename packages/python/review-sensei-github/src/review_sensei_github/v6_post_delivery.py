@@ -146,6 +146,7 @@ class V6PostDeliveryOutcome:
     approval_review_id: int | None = None
     resolved_thread_ids: tuple[str, ...] = ()
     diagnostics: tuple[str, ...] = ()
+    throttle_pause: RecoveryPaused | None = None
 
 
 @dataclass
@@ -2467,24 +2468,31 @@ def run_v6_post_delivery(
                 effective_review_payloads = ()
 
     if _has_capability(capabilities, "check_publish") and allow_check_and_approval:
-        check_run_id, check_conclusion, check_diags = _publish_check_run(
-            dual_client=dual_client,
-            owner=owner,
-            repo=repo,
-            head_sha=head_sha,
-            event=event,
-            visibility=visibility,
-            granted_scopes=granted_scopes,
-            outcome_status=outcome_status,
-            recovery_outcome=recovery_outcome,
-            configuration=effective_config,
-            now_epoch=now_epoch,
-            maintainer_state=maintainer_state,
-            disposed_fps=disposed_fps,
-            cleared_human_fps=cleared_human_fps,
-            inventory_sha256=inventory_sha256,
-            published_payloads=effective_review_payloads,
-        )
+        try:
+            check_run_id, check_conclusion, check_diags = _publish_check_run(
+                dual_client=dual_client,
+                owner=owner,
+                repo=repo,
+                head_sha=head_sha,
+                event=event,
+                visibility=visibility,
+                granted_scopes=granted_scopes,
+                outcome_status=outcome_status,
+                recovery_outcome=recovery_outcome,
+                configuration=effective_config,
+                now_epoch=now_epoch,
+                maintainer_state=maintainer_state,
+                disposed_fps=disposed_fps,
+                cleared_human_fps=cleared_human_fps,
+                inventory_sha256=inventory_sha256,
+                published_payloads=effective_review_payloads,
+            )
+        except _ThrottlePausedSignal as paused:
+            return V6PostDeliveryOutcome(
+                resolved_thread_ids=resolved_thread_ids,
+                diagnostics=tuple(diagnostics),
+                throttle_pause=paused.outcome,
+            )
         diagnostics.extend(check_diags)
 
     evaluate_native_approval = (
@@ -2526,8 +2534,14 @@ def run_v6_post_delivery(
                 check_confirmed=not _has_capability(capabilities, "check_publish")
                 or check_conclusion == "success",
             )
-        except _ThrottlePausedSignal:
-            raise
+        except _ThrottlePausedSignal as paused:
+            return V6PostDeliveryOutcome(
+                check_run_id=check_run_id,
+                check_conclusion=check_conclusion,
+                resolved_thread_ids=resolved_thread_ids,
+                diagnostics=tuple(diagnostics),
+                throttle_pause=paused.outcome,
+            )
         except Exception:
             # Preserve a completed review and its independent check on a finalizer failure.
             approval_diags = ("approval_evaluation_unavailable",)

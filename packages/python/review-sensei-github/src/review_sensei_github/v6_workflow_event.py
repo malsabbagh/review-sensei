@@ -93,7 +93,6 @@ class _WorkflowEventHttp(GitHubHttp):
                     body,
                     credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
                     endpoint_id="workflow_event_read",
-                    is_read=True,
                 )
             except GitHubHTTPPermissionError:
                 # A genuine permission denial remains a status for the endpoint's own check.

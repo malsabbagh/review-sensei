@@ -9,6 +9,7 @@ from typing import Any, Literal
 from review_sensei.errors import ReviewInputError
 
 from .v6_recovery_ledger import (
+    RECORD_MARKER_PREFIX,
     THROTTLE_MARKER_PREFIX,
     AdvisoryProgressHint,
     BatchAttemptRecord,
@@ -72,7 +73,12 @@ class ThrottleLedger:
     owners: list[OwnerMarkerRecord] = field(default_factory=list)
     checkpoint: GitHubThrottleCheckpoint | None = None
     claimed: GitHubThrottleCheckpoint | None = None
-    writes_verified: bool = True
+    # Exact submitted marker and, for a PATCH, the required physical comment ID.
+    pending_writes: set[tuple[str, int | None]] = field(default_factory=set)
+
+    @property
+    def writes_verified(self) -> bool:
+        return not self.pending_writes
 
     @classmethod
     def from_comments(
@@ -152,19 +158,33 @@ class ThrottleLedger:
             self.evidence[cid] = digests
         return records
 
-    def observe_write(self, comment: Any) -> None:
-        # An incomplete readback cannot establish which records must survive a restart.
-        if not isinstance(comment, Mapping) or not (
-            type(comment.get("id")) is int
-            and comment["id"] > 0
-            and verify_app_authored_record(
-                comment, expected_app_id=self.expected_app_id
-            )
-            and isinstance(comment.get("body"), str)
-        ):
-            self.writes_verified = False
+    def begin_write(
+        self, body: str, *, comment_id: int | None
+    ) -> set[tuple[str, int | None]]:
+        submitted = {
+            (line, comment_id)
+            for line in body.splitlines()
+            if line.startswith((RECORD_MARKER_PREFIX, THROTTLE_MARKER_PREFIX))
+        }
+        self.pending_writes.update(submitted)
+        return submitted
+
+    def confirm_writes(
+        self, comment: Any, *, submitted: set[tuple[str, int | None]] | None = None
+    ) -> None:
+        """Confirm exact markers from an authenticated response or completed PR scan."""
+        if not self.pending_writes or not isinstance(comment, Mapping):
             return
-        self.observe(comment)
+        body, cid = comment.get("body"), comment.get("id")
+        if not isinstance(body, str) or type(cid) is not int or cid <= 0:
+            return
+        lines = set(body.splitlines())
+        candidates = self.pending_writes if submitted is None else submitted
+        present = {
+            key for key in candidates if key[0] in lines and key[1] in (None, cid)
+        }
+        if present and self.observe(comment):
+            self.pending_writes.difference_update(present)
 
     def digest_through(self, comment_id: int) -> str:
         # A same-head review can rely on paid batches from another operation.

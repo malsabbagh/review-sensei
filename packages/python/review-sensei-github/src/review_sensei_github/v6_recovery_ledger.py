@@ -91,7 +91,7 @@ VALID_V6_RECORD_SCHEMAS: frozenset[str] = frozenset(
     }
 )
 
-_MARKER_PREFIX = "<!-- reviewsensei:v6:record "
+RECORD_MARKER_PREFIX = "<!-- reviewsensei:v6:record "
 # Older runners strictly reject unknown v6:record schemas. Keep the scheduling
 # annotation outside their immutable writer/result record namespace.
 THROTTLE_MARKER_PREFIX = "<!-- reviewsensei:github-throttle "
@@ -2498,7 +2498,7 @@ def format_v6_record_marker(record: V6LedgerRecord) -> str:
     prefix = (
         THROTTLE_MARKER_PREFIX
         if isinstance(record, GitHubThrottleCheckpoint)
-        else _MARKER_PREFIX
+        else RECORD_MARKER_PREFIX
     )
     marker = f"{prefix}sha256={digest} payload={safe_json} -->"
     if len(marker.encode("utf-8")) > MAX_MARKER_ENCODED_BYTES:
@@ -2613,7 +2613,7 @@ def parse_v6_record_marker(marker_text: str) -> V6LedgerRecord:
         )
     is_throttle = line.startswith(THROTTLE_MARKER_PREFIX)
     if is_throttle:
-        line = _MARKER_PREFIX + line.removeprefix(THROTTLE_MARKER_PREFIX)
+        line = RECORD_MARKER_PREFIX + line.removeprefix(THROTTLE_MARKER_PREFIX)
     match = _MARKER_RE.fullmatch(line)
     if match is None:
         raise V6LedgerIntegrityError(

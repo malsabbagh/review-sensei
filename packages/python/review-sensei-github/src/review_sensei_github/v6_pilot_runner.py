@@ -103,7 +103,7 @@ from .v6_transport import (
     DualCredentialGitHubClient,
     DualCredentialTransport,
     evaluate_throttle_wait,
-    on_github_read_throttle,
+    on_github_wake_throttle,
 )
 from .v6_workflow_event import (
     WorkflowOperation,
@@ -1553,12 +1553,12 @@ class V6PilotRunner:
         if resume is None:
             return self._run(config, resume=None)
 
-        def pause_read(error: GitHubHTTPRateLimitError) -> NoReturn:
+        def pause_wake(error: GitHubHTTPRateLimitError) -> NoReturn:
             raise _ThrottlePausedSignal(
                 self._pause_resumed_review(resume, error)
             ) from error
 
-        with on_github_read_throttle(pause_read):
+        with on_github_wake_throttle(pause_wake):
             try:
                 return self._run(config, resume=resume)
             except _ThrottlePausedSignal as paused:
@@ -2897,7 +2897,12 @@ class V6PilotRunner:
                 outcome_status = "hold"
             receipt_verified_before_release = False
         finally:
-            if post_delivery_client is not None and not skip_post_delivery:
+            if (
+                post_delivery_client is not None
+                and not skip_post_delivery
+                and (throttle_ledger is None or throttle_ledger.writes_verified)
+            ):
+                post_pause = None
                 try:
                     post_outcome = run_v6_post_delivery(
                         dual_client=post_delivery_client,
@@ -2932,14 +2937,17 @@ class V6PilotRunner:
                     post_approval_review_id = post_outcome.approval_review_id
                     post_resolved_thread_ids = post_outcome.resolved_thread_ids
                     post_delivery_diagnostics = post_outcome.diagnostics
+                    post_pause = post_outcome.throttle_pause
                 except _ThrottlePausedSignal as paused:
+                    post_pause = paused.outcome
+                except Exception:
+                    post_delivery_diagnostics = ("post_delivery_unavailable",)
+                if post_pause is not None:
                     recovery_outcome = preserve_completed_calls(
-                        paused.outcome, recovery_outcome
+                        post_pause, recovery_outcome
                     )
                     outcome_status = "paused"
                     diag_code = recovery_outcome.reason
-                except Exception:
-                    post_delivery_diagnostics = ("post_delivery_unavailable",)
                 if post_review_payloads == () and diag_code:
                     post_delivery_diagnostics = tuple(
                         dict.fromkeys((diag_code, *post_delivery_diagnostics))
@@ -2950,6 +2958,18 @@ class V6PilotRunner:
                 if approval_writer.unresolved_intent:
                     receipt_verified_before_release = False
                     diag_code = diag_code or "v6_approval_intent_unresolved"
+            if throttle_ledger is not None and not throttle_ledger.writes_verified:
+                receipt_verified_before_release = False
+                if (
+                    isinstance(recovery_outcome, RecoveryPaused)
+                    and recovery_outcome.workflow_checkpoint is not None
+                ):
+                    recovery_outcome = replace(
+                        recovery_outcome, workflow_checkpoint=None
+                    )
+                    diag_code = "v6_ledger_write_unconfirmed"
+                elif outcome_status == "completed":
+                    diag_code = diag_code or "v6_ledger_write_unconfirmed"
             try:
                 rel = self.coordinator.release(
                     slot_key=grant.slot_key,

@@ -107,6 +107,7 @@ from .v6_transport import (
     DualCredentialGitHubClient,
     DualCredentialResponse,
     evaluate_throttle_wait,
+    pause_throttled_wake,
 )
 
 DEFAULT_MUTATION_SANITY_MAX_WRITES = 16
@@ -1054,6 +1055,37 @@ def verify_writer_ownership(
         )
 
 
+def _exact_ledger_marker_at(
+    comments: Sequence[PaginatedRecord],
+    *,
+    request: RecoveryRequest,
+    record: V6LedgerRecord,
+    comment_id: int,
+) -> bool:
+    marker = format_v6_record_marker(record)
+    for item in comments:
+        comment = item.payload
+        if (
+            not isinstance(comment, Mapping)
+            or type(comment.get("id")) is not int
+            or comment["id"] != comment_id
+        ):
+            continue
+        body = comment.get("body")
+        if (
+            isinstance(body, str)
+            and marker in body.splitlines()
+            and verify_app_authored_record(
+                comment,
+                expected_app_id=request.expected_app_id,
+                expected_bot_login=request.expected_bot_login,
+                expected_bot_user_id=request.expected_bot_user_id,
+            )
+        ):
+            return True
+    return False
+
+
 def verify_write_response_readback(
     response: DualCredentialResponse,
     *,
@@ -1091,7 +1123,7 @@ def verify_write_response_readback(
                 "mutation response missing body text for marker verification"
             )
         expected_marker_str = format_v6_record_marker(expected_marker)
-        if expected_marker_str not in resp_body_text:
+        if expected_marker_str not in resp_body_text.splitlines():
             raise _AmbiguousWriteOutcomeError(
                 "mutation response body does not match written v6 marker byte-for-byte"
             )
@@ -2656,7 +2688,12 @@ class V6RecoveryEngine:
         self.remaining_job_seconds = float(remaining_job_seconds)
         self.now_fn = now_fn
         self.broker_fence_verifier = broker_fence_verifier
-        self.throttle_ledger = throttle_ledger
+        if throttle_ledger is not None:
+            self.client.throttle_ledger = throttle_ledger
+
+    @property
+    def throttle_ledger(self) -> ThrottleLedger | None:
+        return self.client.throttle_ledger
 
     def _execute_with_throttle(
         self,
@@ -2673,21 +2710,12 @@ class V6RecoveryEngine:
             try:
                 if pre_attempt_hook is not None:
                     pre_attempt_hook()
-                response = call_fn(self.now_fn())
-                if (
-                    self.throttle_ledger is not None
-                    and response.endpoint_id
-                    in {"write_intent_comment", "completion_receipt_comment"}
-                    and 200 <= response.status < 300
-                ):
-                    # Only an authenticated comment readback can cover this mutation.
-                    readback = response.body if response.status in {200, 201} else None
-                    self.throttle_ledger.observe_write(readback)
-                return response
+                return call_fn(self.now_fn())
             except GitHubHTTPPermissionError:
                 # Never retry 403 permission errors or fall back to App token.
                 raise
             except GitHubHTTPRateLimitError as rate_err:
+                pause_throttled_wake(rate_err)
                 if not allow_throttle_pause:
                     raise
                 now_epoch = self.now_fn()
@@ -3237,8 +3265,6 @@ class V6RecoveryEngine:
                 "unverified throttle checkpoint write",
                 diagnostic="v6_throttle_checkpoint_unverified",
             )
-        if self.throttle_ledger is not None:
-            self.throttle_ledger.observe(resp.body)
 
     def _throttled_page_executor(
         self,
@@ -3493,6 +3519,13 @@ class V6RecoveryEngine:
                     batch_outputs.append(rec)
                 elif isinstance(rec, AdvisoryProgressHint):
                     hints.append(rec)
+        if (
+            self.throttle_ledger is not None
+            and not self.throttle_ledger.writes_verified
+            and not malformed_app_markers
+        ):
+            for item in comment_records:
+                self.throttle_ledger.confirm_writes(item.payload)
         return _CollectedLedger(
             owners=tuple(owners),
             intents=tuple(intents),
@@ -3789,9 +3822,14 @@ class V6RecoveryEngine:
                 and existing.writer_epoch == receipt.writer_epoch
                 and str(existing.github_effect_id) == str(receipt.github_effect_id)
             ):
-                return existing, collected.comment_ids_by_record_id.get(
-                    existing.record_id
-                )
+                cid = collected.comment_ids_by_record_id.get(existing.record_id)
+                if self.throttle_ledger is None or (
+                    cid is not None
+                    and _exact_ledger_marker_at(
+                        rescan.records, request=request, record=receipt, comment_id=cid
+                    )
+                ):
+                    return existing, cid
         return None
 
     def _persist_completion_receipt(
@@ -3966,11 +4004,13 @@ class V6RecoveryEngine:
                     ),
                 )
                 verify_write_response_readback(hold_resp, expected_marker=hold_record)
+            except _ThrottlePausedSignal:
+                if request.required_throttle_checkpoint is not None:
+                    raise
             except (
                 StaleWriterOwnershipError,
                 MutationSanityBoundError,
                 _AmbiguousWriteOutcomeError,
-                _ThrottlePausedSignal,
                 GitHubHTTPPermissionError,
                 GitHubHTTPRateLimitError,
                 GitHubHTTPTransientError,
@@ -4393,10 +4433,9 @@ class V6RecoveryEngine:
                     diagnostic="corrupted_app_ledger_marker",
                 ) from exc
             found_cid = find_existing_cid(rescanned)
-            if found_cid is not None:
-                if self.throttle_ledger is not None:
-                    for item in rescan.records:
-                        self.throttle_ledger.observe(item.payload)
+            if found_cid is not None and _exact_ledger_marker_at(
+                rescan.records, request=request, record=record, comment_id=found_cid
+            ):
                 return found_cid
             raise _AmbiguousWriteOutcomeError(
                 f"ledger marker write unconfirmed for {effect_kind_label}"

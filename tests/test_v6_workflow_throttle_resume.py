@@ -25,6 +25,7 @@ from review_sensei_github.v6_recovery_ledger import (
     BatchPlanRecord,
     CompletionReceiptRecord,
     GitHubThrottleCheckpoint,
+    NonSubmissionProofRecord,
     OwnerMarkerRecord,
     ResultManifestRecord,
     ResultPartRecord,
@@ -1266,13 +1267,11 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
         self.assertEqual((len(self.calls), self.pr.reviews), (1, []))
         self.assertEqual(len(self._records(GitHubThrottleCheckpoint)), 1)
 
-    def test_no_content_ledger_write_with_throttled_reconciliation_cannot_schedule(
-        self,
-    ):
+    def _unconfirmed_output(self, response):
         send, read = self.pr.handle_app, self.pr.handle_wf
         output_posts = []
 
-        def no_content(call):
+        def unconfirmed(call):
             result = send(call)
             if any(
                 isinstance(r, BatchOutputRecord)
@@ -1281,7 +1280,19 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
                 )
             ):
                 output_posts.append(self.now)
-                return 204, {}, None
+                if response == "lost":
+                    raise TimeoutError("response lost after ledger POST")
+                if response == "different_marker":
+                    other = next(
+                        c
+                        for c in self.pr.comments
+                        if any(
+                            isinstance(r, BatchDispatchRecord)
+                            for r in extract_v6_record_markers(c["body"])
+                        )
+                    )
+                    return 201, {}, dict(other)
+                return response, {}, None
             return result
 
         def limited(call):
@@ -1290,7 +1301,7 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
             return read(call)
 
         with (
-            patch.object(self.pr, "handle_app", side_effect=no_content),
+            patch.object(self.pr, "handle_app", side_effect=unconfirmed),
             patch.object(self.pr, "handle_wf", side_effect=limited),
         ):
             rc, outcome = self._invoke_cli("pull_request")
@@ -1300,10 +1311,112 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
             outcome,
         )
         self.assertEqual(
-            (output_posts, self.waits, self.pr.reviews), ([self.start], [], [])
+            (output_posts, self.waits, self.pr.reviews, len(self.calls)),
+            ([self.start], [], [], 1),
         )
         self.assertEqual(self._records(GitHubThrottleCheckpoint), [])
         self.assertTrue(self.store.token_cleared)
+
+    def test_no_content_ledger_write_with_throttled_reconciliation_cannot_schedule(
+        self,
+    ):
+        self._unconfirmed_output(204)
+
+    def test_lost_ledger_response_with_throttled_reconciliation_cannot_schedule(self):
+        self._unconfirmed_output("lost")
+
+    def test_unavailable_ledger_response_with_throttled_reconciliation_cannot_schedule(
+        self,
+    ):
+        self._unconfirmed_output(503)
+
+    def test_different_authenticated_marker_with_throttled_reconciliation_cannot_schedule(
+        self,
+    ):
+        self._unconfirmed_output("different_marker")
+
+    def _reconciled_output_at_reserve(self, *, change_marker=False):
+        send = self.pr.handle_app
+        submissions = []
+
+        def ambiguous(call):
+            status, headers, body = send(call)
+            if self.store.generation == 1 and isinstance(body, dict):
+                output = next(
+                    (
+                        r
+                        for r in extract_v6_record_markers(body.get("body", ""))
+                        if isinstance(r, BatchOutputRecord) and r.batch_id == "batch-1"
+                    ),
+                    None,
+                )
+                if output is not None:
+                    submissions.append(body["id"])
+                    if change_marker:
+                        saved = next(
+                            c for c in self.pr.comments if c["id"] == body["id"]
+                        )
+                        saved["body"] = format_v6_record_marker(
+                            replace(output, summary="different confirmed result")
+                        )
+                    return (
+                        204,
+                        {
+                            "X-RateLimit-Remaining": "10",
+                            "X-RateLimit-Reset": str(int(self.start + 600)),
+                        },
+                        None,
+                    )
+            return status, headers, body
+
+        with patch.object(self.pr, "handle_app", side_effect=ambiguous):
+            rc, outcome = self._invoke_cli("pull_request")
+        self.assertEqual(len(submissions), 1)
+        return rc, outcome
+
+    def test_exact_reconciled_output_restores_checkpoint_eligibility(self):
+        rc, outcome = self._reconciled_output_at_reserve()
+        self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
+        ticket, claim = self._records(GitHubThrottleCheckpoint)
+        self.assertEqual(claim, replace(ticket, claimed=True))
+        self.assertEqual(self.waits, [600])
+        self.assertEqual(
+            [diff for diff, _ in self.calls],
+            [batch.diff_text for batch in self.context.planned_batches],
+        )
+        self.assertEqual(
+            [r["state"] for r in self.pr.reviews], ["COMMENTED", "APPROVED"]
+        )
+
+    def test_same_record_id_with_different_marker_cannot_confirm_output(self):
+        rc, outcome = self._reconciled_output_at_reserve(change_marker=True)
+        self.assertEqual(
+            (rc, outcome["status"], outcome["diagnostic"]),
+            (1, "hold", "ambiguous_write_outcome"),
+            outcome,
+        )
+        self.assertEqual((self.waits, len(self.calls), self.pr.reviews), ([], 1, []))
+        self.assertEqual(self._records(GitHubThrottleCheckpoint), [])
+
+    def test_pending_writes_require_their_own_exact_marker_and_patch_comment_id(self):
+        ticket, ledger = self._saved_checkpoint()
+        original = next(
+            c
+            for c in self.pr.comments
+            if ticket in extract_v6_record_markers(c["body"])
+        )
+        hint = format_v6_record_marker(ticket.progress)
+        submitted = ledger.begin_write(hint, comment_id=original["id"])
+        ticket_write = ledger.begin_write(
+            format_v6_record_marker(ticket), comment_id=None
+        )
+        ledger.confirm_writes(original, submitted=submitted)
+        ledger.confirm_writes(dict(original, id=original["id"] + 1, body=hint))
+        self.assertEqual(ledger.pending_writes, submitted | ticket_write)
+        ledger.confirm_writes(original)
+        self.assertEqual(ledger.pending_writes, submitted)
+        ledger.confirm_writes(dict(original, body=hint))
+        self.assertTrue(ledger.writes_verified)
 
     def test_throttled_checkpoint_post_leaves_resume_unscheduled(self):
         self._reserve_after_first_output()
@@ -1394,6 +1507,32 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
             ([], 1, 1),
         )
 
+    def test_checkpoint_response_requires_exact_submitted_marker_line(self):
+        self._reserve_after_first_output()
+        send = self.pr.handle_app
+
+        def incomplete_echo(call):
+            status, headers, body = send(call)
+            if isinstance(body, dict) and any(
+                isinstance(r, GitHubThrottleCheckpoint)
+                for r in extract_v6_record_markers(body.get("body", ""))
+            ):
+                return status, headers, {**body, "body": body["body"] + " "}
+            return status, headers, body
+
+        with patch.object(self.pr, "handle_app", side_effect=incomplete_echo):
+            rc, outcome = self._invoke_cli("pull_request")
+        self.assertEqual(
+            (rc, outcome["status"], outcome["diagnostic"]),
+            (0, "paused", "v6_throttle_checkpoint_unverified"),
+            outcome,
+        )
+        self.assertEqual((self.waits, len(self.calls), self.pr.reviews), ([], 1, []))
+        self.assertEqual(
+            [r.claimed for r in self._records(GitHubThrottleCheckpoint)], [False]
+        )
+        self.assertTrue(self.store.token_cleared)
+
     def test_uncertain_claim_response_releases_writer_without_spend_or_replay(self):
         self._reserve_after_first_output()
         send = self.pr.handle_app
@@ -1459,6 +1598,227 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
         self.assertEqual(outcome["coordinator_state"], "RECONCILING")
         self.assertEqual((self.waits, len(self.calls), self.pr.reviews), ([600], 1, []))
         self.assertEqual(len(self._records(GitHubThrottleCheckpoint)), 1)
+
+    def _wake_with_limited_write(self, target, expected_reviews):
+        self._reserve_after_first_output()
+        app, workflow = self.pr.handle_app, self.pr.handle_wf
+        attempts, after = [], []
+
+        def limited(call):
+            if attempts:
+                after.append(("App", call["path"]))
+            payload = call.get("body") or {}
+            if call["method"] == "POST" and self.store.generation == 2:
+                if call["path"].endswith("/check-runs"):
+                    kind = "check"
+                elif call["path"].endswith("/reviews"):
+                    kind = "approval" if payload.get("event") == "APPROVE" else "review"
+                elif any(
+                    isinstance(r, CompletionReceiptRecord)
+                    for r in extract_v6_record_markers(payload.get("body", ""))
+                ):
+                    kind = "receipt"
+                else:
+                    kind = "other"
+                if kind == target:
+                    attempts.append(self.now)
+                    if kind == "review":
+                        return (
+                            403,
+                            {
+                                "Retry-After": "7",
+                                "X-RateLimit-Remaining": "0",
+                                "X-RateLimit-Reset": str(int(self.now + 31)),
+                            },
+                            {"message": "API rate limit exceeded"},
+                        )
+                    return (
+                        429,
+                        {"Retry-After": "7"},
+                        {"message": "secondary rate limit"},
+                    )
+            return app(call)
+
+        def read(call):
+            if attempts:
+                after.append(("workflow", call["path"]))
+            return workflow(call)
+
+        with (
+            patch.object(self.pr, "handle_app", side_effect=limited),
+            patch.object(self.pr, "handle_wf", side_effect=read),
+        ):
+            rc, out = self._invoke_cli("pull_request")
+        self.assertEqual(
+            (rc, out["status"], out.get("resume_after_epoch")),
+            (0, "paused", self.now + (31 if target == "review" else 7)),
+            out,
+        )
+        self.assertEqual(
+            (out["model_calls_started"], out["operation_model_calls_total"]), (2, 2)
+        )
+        self.assertEqual((attempts, after, self.waits), ([self.start + 600], [], [600]))
+        self.assertEqual(
+            (self.store.state, self.store.token_cleared), ("RECONCILING", True)
+        )
+        self.assertEqual([r["state"] for r in self.pr.reviews], expected_reviews)
+        if target == "approval":
+            (check,) = self.pr.check_runs
+            self.assertEqual(
+                (out["check_run_id"], out["check_conclusion"]),
+                (check["id"], check["conclusion"]),
+            )
+        else:
+            self.assertNotIn("check_run_id", out)
+        receipts = self._records(CompletionReceiptRecord)
+        self.assertEqual(
+            [r.github_effect_id for r in receipts],
+            [self.pr.reviews[0]["id"]] if target in {"check", "approval"} else [],
+        )
+        self.assertEqual(
+            [r.claimed for r in self._records(GitHubThrottleCheckpoint)], [False, True]
+        )
+        self.assertTrue(self._records(WriteIntentRecord))
+        self.assertFalse(self._records(NonSubmissionProofRecord))
+        rc, replay = self._invoke_cli("pull_request")
+        self.assertEqual(
+            (rc, replay["diagnostic"]),
+            (0, "v6_throttle_resume_already_claimed"),
+            replay,
+        )
+        self.assertEqual(
+            (len(self.calls), self.waits, [r["state"] for r in self.pr.reviews]),
+            (2, [600], expected_reviews),
+        )
+
+    def test_wake_check_write_429_preserves_deadline_and_landed_review_receipt(self):
+        self._wake_with_limited_write("check", ["COMMENTED"])
+
+    def test_wake_native_review_403_preserves_later_reset_and_intent(self):
+        self._wake_with_limited_write("review", [])
+
+    def test_wake_approval_write_429_preserves_deadline_and_prior_receipt(self):
+        self._wake_with_limited_write("approval", ["COMMENTED"])
+
+    def test_wake_receipt_write_429_keeps_review_for_fenced_reconciliation(self):
+        self._wake_with_limited_write("receipt", ["COMMENTED"])
+
+    def test_wake_receipt_reconciliation_refuses_changed_marker_for_same_effect(self):
+        self._reserve_after_first_output()
+        app = self.pr.handle_app
+        receipt_posts = []
+
+        def lose_receipt(call):
+            response = app(call)
+            if call["method"] == "POST":
+                receipt = next(
+                    (
+                        r
+                        for r in extract_v6_record_markers(
+                            (call.get("body") or {}).get("body", "")
+                        )
+                        if isinstance(r, CompletionReceiptRecord)
+                    ),
+                    None,
+                )
+                if receipt is not None:
+                    receipt_posts.append(response[2]["id"])
+                    comment = next(
+                        c for c in self.pr.comments if c["id"] == receipt_posts[-1]
+                    )
+                    comment["body"] = format_v6_record_marker(
+                        replace(receipt, completed_at="2025-01-01T00:00:00Z")
+                    )
+                    raise TimeoutError("receipt response lost")
+            return response
+
+        with patch.object(self.pr, "handle_app", side_effect=lose_receipt):
+            rc, out = self._invoke_cli("pull_request")
+        self.assertEqual(
+            (rc, out["status"], out["diagnostic"]),
+            (1, "hold", "ambiguous_receipt_outcome"),
+            out,
+        )
+        self.assertEqual(
+            (self.store.state, self.store.token_cleared), ("RECONCILING", True)
+        )
+        self.assertEqual([r["state"] for r in self.pr.reviews], ["COMMENTED"])
+        self.assertEqual(
+            (len(receipt_posts), len(self.calls), self.waits), (1, 2, [600])
+        )
+
+    def _wake_native_delivery(self, mode):
+        self._reserve_after_first_output()
+        app = self.pr.handle_app
+        posts = []
+
+        def respond(call):
+            if (
+                call["method"] == "POST"
+                and call["path"].endswith("/reviews")
+                and (call.get("body") or {}).get("event") != "APPROVE"
+            ):
+                posts.append(self.now)
+                if mode == "refused":
+                    return 422, {}, {"message": "invalid review"}
+                if mode == "landed":
+                    app(call)
+                raise TimeoutError("native response unavailable")
+            return app(call)
+
+        with patch.object(self.pr, "handle_app", side_effect=respond):
+            rc, outcome = self._invoke_cli("pull_request")
+        self.assertEqual(
+            (posts, self.waits, len(self.calls)), ([self.start + 600], [600], 2)
+        )
+        return rc, outcome
+
+    def test_wake_definitive_native_rejection_keeps_non_submission_proof(self):
+        rc, out = self._wake_native_delivery("refused")
+        self.assertEqual(
+            (rc, out["status"], out["diagnostic"]),
+            (1, "hold", "definitive_github_rejection_422"),
+            out,
+        )
+        self.assertEqual(
+            [
+                (p.proof_kind, p.http_status)
+                for p in self._records(NonSubmissionProofRecord)
+            ],
+            [("definitive_github_rejection", 422)],
+        )
+        self.assertEqual(
+            (self._records(CompletionReceiptRecord), self.pr.reviews), ([], [])
+        )
+
+    def test_wake_ambiguous_native_post_keeps_intent_without_proof_or_retry(self):
+        rc, out = self._wake_native_delivery("unconfirmed")
+        self.assertEqual(
+            (rc, out["status"], out["diagnostic"]),
+            (1, "hold", "lost_write_outcome_unverified"),
+            out,
+        )
+        self.assertTrue(self._records(WriteIntentRecord))
+        self.assertEqual(
+            (
+                self._records(NonSubmissionProofRecord),
+                self._records(CompletionReceiptRecord),
+                self.pr.reviews,
+            ),
+            ([], [], []),
+        )
+
+    def test_wake_lost_response_after_landed_review_is_adopted_once(self):
+        rc, out = self._wake_native_delivery("landed")
+        self.assertEqual((rc, out["status"]), (0, "completed"), out)
+        self.assertEqual(
+            [r["state"] for r in self.pr.reviews], ["COMMENTED", "APPROVED"]
+        )
+        self.assertEqual(
+            [r.github_effect_id for r in self._records(CompletionReceiptRecord)],
+            [r["id"] for r in self.pr.reviews],
+        )
+        self.assertEqual(self._records(NonSubmissionProofRecord), [])
 
     def test_throttled_post_delivery_graphql_preserves_completed_calls_and_receipt(
         self,
