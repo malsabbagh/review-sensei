@@ -2168,6 +2168,70 @@ class V6PostDeliveryTests(unittest.TestCase):
                 self.assertEqual(out.resolved_thread_ids, ())
                 self.assertEqual(gh.comments, [])
 
+    def test_needs_human_thread_resolution_is_head_scoped_and_reports_unverified_instance(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_finding_targets import FindingTarget
+
+        human = ReviewComment(
+            path="src/a.py",
+            line=2,
+            body="Verify the edge case.",
+            blocking=False,
+            effective_blocking=False,
+            needs_human=True,
+        )
+        instance = finding_instance_fingerprint(human)
+        decision = V6MaintainerDisposition(
+            fingerprint=instance,
+            action="dismiss",
+            reason="Verified",
+            actor="maintainer",
+            head_sha=HEAD_A,
+            recorded_at="2026-01-01T00:00:00Z",
+        )
+        gh = _FakeGitHub()
+        gh.add_receipted_thread(human, thread_id="THREAD-CURRENT", root_id=21)
+        gh.head_sha = "e" * 40
+        gh.add_receipted_thread(human, thread_id="THREAD-OTHER-HEAD", root_id=22)
+        gh.head_sha = HEAD_A
+        gh.add_receipted_thread(human, thread_id="THREAD-UNVERIFIED", root_id=23)
+        unverified_root = gh.threads[2]["comments"]["nodes"][0]
+        prose, _, group = unverified_root["body"].rsplit("\n\n", 2)
+        unverified_root["body"] = (
+            f"{prose}\n\n<!-- reviewsensei:instance:v1 incomplete -->\n\n{group}"
+        )
+
+        client, _, _ = gh.client()
+        out = run_v6_post_delivery(
+            dual_client=client,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("thread_resolve",),
+            outcome_status="completed",
+            recovery_outcome=None,
+            maintainer_state=V6MaintainerState(
+                head_sha=HEAD_A,
+                dispositions=(decision,),
+                finding_targets_by_head={HEAD_A: (FindingTarget.for_comment(human),)},
+            ),
+            extra_resolved_fingerprints=(instance,),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual(out.resolved_thread_ids, ("THREAD-CURRENT",))
+        self.assertTrue(gh.threads[0]["isResolved"])
+        self.assertFalse(gh.threads[1]["isResolved"])
+        self.assertFalse(gh.threads[2]["isResolved"])
+        self.assertIn("thread_resolution_instance_unverified", out.diagnostics)
+
 
 if __name__ == "__main__":
     unittest.main()

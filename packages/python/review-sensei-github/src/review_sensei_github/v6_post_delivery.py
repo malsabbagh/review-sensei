@@ -711,11 +711,7 @@ def _resolve_threads(
     reply_instances = targets.cleared_instances(reply_human_fps)
     targeted_instances = command_instances | reply_instances
     fingerprint_targets = command_fps | reply_human_fps | review_resolved_fps
-    if (
-        target_root_id is None
-        and not fingerprint_targets
-        and not targeted_instances
-    ):
+    if target_root_id is None and not fingerprint_targets and not targeted_instances:
         return (), tuple(diagnostics)
 
     resolved_ids: list[str] = []
@@ -837,10 +833,7 @@ def _resolve_threads(
             root_targeted
             or (
                 instance_targeted
-                and (
-                    not finding.blocking
-                    or finding.instance in disposed_instances
-                )
+                and (not finding.blocking or finding.instance in disposed_instances)
             )
             or (review_resolved and finding.classified and not finding.needs_human)
             or (
@@ -1528,7 +1521,9 @@ class _ReviewEvidence:
                 records=self.ledger,
             )
             self.by_review_proof[review_id] = proof
-            self.by_review[review_id] = proof.inline_findings if proof.classified else {}
+            self.by_review[review_id] = (
+                proof.inline_findings if proof.classified else {}
+            )
         return self.by_review_proof[review_id]
 
     def review_targets(self, review_id: int) -> FindingTargets:
@@ -1653,13 +1648,13 @@ class _ReviewEvidence:
             and matched is not None
             and matched[1] in proof.native_anchors
         )
-        inst = _thread_instance(node, body, targets) if current_head else None
-        fps = marker_fps | ({inst} if inst is not None else set())
+        fallback_inst = _thread_instance(node, body, targets) if current_head else None
+        fps = marker_fps | ({fallback_inst} if fallback_inst is not None else set())
         # An old marker can identify an open requirement. An advisory
         # marker alone cannot establish either admission field.
         return _ThreadFinding(
             fingerprints=fps,
-            instance=inst,
+            instance=fallback_inst,
             blocking=bool(scope[4]),
             needs_human=bool(scope[5]),
             classified=False,

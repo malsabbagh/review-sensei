@@ -44,6 +44,7 @@ from review_sensei_github.v6_recovery_ledger import (
 from review_sensei.configuration import load_configuration
 from review_sensei.convergence import resolve_review_convergence_policy
 from review_sensei.decision_provider import digest as decision_digest
+from review_sensei.diff import analyze_diff
 from review_sensei.models import (
     FindingLifecycleRecord,
     LearningProposal,
@@ -361,7 +362,9 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
             _git(repo_dir, "commit", "-m", "base")
             base_sha = _git(repo_dir, "rev-parse", "HEAD")
 
-            (repo_dir / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")
+            (repo_dir / "src" / "app.py").write_text(
+                "".join(f"value = {i}\n" for i in range(55)), encoding="utf-8"
+            )
             (repo_dir / "assets.bin").write_bytes(b"\x00\x01\xffbin")
             _git(repo_dir, "add", ".")
             _git(repo_dir, "commit", "-m", "head")
@@ -455,6 +458,12 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
                 req,
                 pr_result=pr_result,
                 payload_sha256=canonical_sha256(findings),
+                load_diff_files=lambda: {
+                    file.canonical_path: file
+                    for file in analyze_diff(
+                        _git(repo_dir, "diff", base_sha, head_sha)
+                    ).file_records
+                },
             )
             self.assertEqual(len(planned.native_inline_comments), 50)
             self.assertGreaterEqual(len(planned.detail_comments), 1)
