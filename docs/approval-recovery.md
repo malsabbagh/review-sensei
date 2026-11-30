@@ -60,9 +60,9 @@ the exact App approval and records its receipt, or holds the unresolved intent.
 Check the resulting diagnostic before choosing another operation. A successful
 workflow can truthfully report that approval is withheld.
 
-For v6, an authorized maintainer must post the command directly on the pull
-request. If GitHub attributes the comment to an App, the planning job fails
-with `v6_mention_skipped_app_attributed` before executing the command.
+For v6, mentions and commands are authorized by the authenticated GitHub user
+identity (`User`, non-bot) and repository permissions, regardless of whether
+GitHub sets `performed_via_github_app` on a user-authorized comment.
 
 ## Read v6 batch checkpoints
 
