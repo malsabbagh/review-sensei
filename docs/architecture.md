@@ -2,6 +2,11 @@
 
 ## v6 GitHub review inputs
 
+The batch plan partitions reviewable hunks and fragments into provider batches.
+It identifies unsupported text ranges separately on the PR. Each completed
+batch records the primary IDs it reviewed. Approval uses the overall review
+status and the inventory digest when checking a maintainer's coverage decision.
+
 The Python runner reads paginated evidence with the workflow credential and
 reconstructs large diffs from immutable Git objects. The Cloudflare broker
 applies its own request and response limits to its authority checks and writes.
