@@ -36,6 +36,14 @@ blob leaves coverage incomplete. Streaming applies to workflow-token bulk
 reads. The App broker's authority checks and write responses retain their
 existing response bounds. GitHub can still refuse a page, throttle a read or
 reject a write.
+When a text hunk exceeds the review limits, the planner preserves every
+admitted range in the file. The plan's `non_text_changes` records each
+affected path with the unsupported primary IDs. Its `unsupported_hunks`
+entries identify the parent hunk, the fragment, both sides of its unified
+diff range, and the subdivision stop reason. The file inventory binds these
+entries into its digest. Only admitted primary IDs can appear in batch
+outputs. The final review remains partial even when every batch completes.
+
 The installed runner qualification covers the review of changed text past
 512 KiB, a late pause record, an incomplete page and a refused review POST.
 

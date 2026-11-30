@@ -307,6 +307,13 @@ clearing a flag or relabeling partial analysis complete.
 
 ## Explicitly accept an assessed coverage uncertainty
 
+A v6 review can finish all planned batches and still require human assessment
+of an oversized text line. The native review and `@reviewsensei review status`
+show the path and old/new diff ranges. The PR batch plan lists every unsupported
+range when the preview is abbreviated. A maintainer can inspect the identified
+ranges and assess the coverage risk, or the author can rework the change so a
+new review can cover it. A media acknowledgement applies only to media.
+
 The installed caller must route this command to the command handler. An older
 caller can send it to discussion even when the activated reusable workflow
 supports it. Updating `v5` does not replace the caller's embedded fallback.

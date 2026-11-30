@@ -1686,10 +1686,12 @@ def _extract_review_components(
                 f"v6 pilot publisher forbids non-COMMENT review event {raw_event!r}",
                 diagnostic="v6_unsupported_review_event",
             )
-        return (
-            str(envelope["review_body"]).rstrip(),
-            [dict(c) for c in raw_comments],
-        )
+        from .review_guidance import unsupported_hunk_guidance
+
+        review_body = str(envelope["review_body"]).rstrip()
+        if guidance := unsupported_hunk_guidance(envelope.get("file_inventory")):
+            review_body = f"{guidance}\n\n{review_body}"
+        return review_body, [dict(c) for c in raw_comments]
 
     return (
         f"ReviewSensei recovery publication ({len(findings)} finding(s)).",

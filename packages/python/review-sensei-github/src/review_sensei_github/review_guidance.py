@@ -14,6 +14,7 @@ from review_sensei.disposition import session_honors_coverage_uncertainty
 from review_sensei.errors import BENIGN_LIFECYCLE_RACE_REASONS
 from review_sensei.human_file_review import (
     coverage_only_binary,
+    display_path,
     is_human_confirmable_file,
     is_human_confirmable_hunk,
 )
@@ -147,6 +148,45 @@ class NextActionGuidance:
             "missing_evidence": list(self.missing_evidence),
             "failed_lookup": self.failed_lookup,
         }
+
+
+def unsupported_hunk_guidance(inventory: object) -> str:
+    """Show a bounded preview of the exact unreviewed ranges retained on the PR."""
+    if not isinstance(inventory, (list, tuple)):
+        return ""
+    ranges: list[str] = []
+    total = 0
+    for entry in inventory:
+        if not isinstance(entry, Mapping):
+            continue
+        path = entry.get("path")
+        gaps = entry.get("unsupported_hunks")
+        if not isinstance(path, str) or not isinstance(gaps, list):
+            continue
+        total += len(gaps)
+        for gap in gaps[: 10 - len(ranges)]:
+            if not isinstance(gap, Mapping):
+                continue
+            coords = [
+                gap.get(k) for k in ("old_start", "old_count", "new_start", "new_count")
+            ]
+            if all(type(n) is int and n >= 0 for n in coords):
+                ranges.append(
+                    f"- {display_path(path)} `@@ -{coords[0]},{coords[1]} +{coords[2]},{coords[3]} @@`"
+                )
+    if not total:
+        return ""
+    if total > len(ranges):
+        ranges.append(f"The PR batch plan records all {total} unsupported ranges.")
+    return "\n".join(
+        [
+            "### Text requiring human assessment",
+            "",
+            "These ranges exceeded the automated review limits.",
+            "",
+            *ranges,
+        ]
+    )
 
 
 def remaining_reviewable_text_summary(

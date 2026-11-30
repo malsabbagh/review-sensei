@@ -1994,52 +1994,54 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
             "partial batch must never persist BatchOutputRecord",
         )
 
-    def test_oversized_multihunk_file_prunes_earlier_hunks_consistently(self) -> None:
-        from review_sensei_github.v6_fresh_analysis import (
-            _pack_units_into_planned_batches,
-            _split_and_group_diff_units,
-        )
+    def test_unsplittable_lines_keep_independent_hunks_and_sibling_fragments(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_fresh_analysis import _split_and_group_diff_units
 
         from review_sensei.evidence import EvidenceSnapshot
 
-        # Construct a single file with hunk 0 small and hunk 1 exceeding prompt ceiling on a single line.
         raw_diff = (
             "diff --git a/src/mixed.py b/src/mixed.py\n"
             "--- a/src/mixed.py\n"
             "+++ b/src/mixed.py\n"
-            "@@ -1,1 +1,1 @@\n"
-            "-old\n"
-            "+new\n"
-            "@@ -50,1 +50,1 @@\n"
-            "-x\n"
-            "+" + ("Y" * 5000) + "\n"
+            "@@ -1 +1 @@\n-old\n+new\n"
+            "@@ -50,2 +50,2 @@\n"
+            f"-{'a' * 5000}\n-short old line\n+short new line\n+{'b' * 5000}\n"
+            "@@ -100 +100 @@\n-before\n+after\n"
         )
-        snap = EvidenceSnapshot(
-            repository=f"{OWNER}/{REPO}",
-            pull_request=PR_NUMBER,
-            base_sha=BASE_SHA,
-            head_sha=HEAD_A,
-        )
-        units, subs, oversized = _split_and_group_diff_units(
+        units, complete_parents, unsupported = _split_and_group_diff_units(
             [raw_diff],
-            snapshot=snap,
+            snapshot=EvidenceSnapshot(
+                repository=f"{OWNER}/{REPO}",
+                pull_request=PR_NUMBER,
+                base_sha=BASE_SHA,
+                head_sha=HEAD_A,
+            ),
             batch_max_bytes=2000,
             batch_max_hunks=10,
             prompt_ceiling_bytes=4000,
             measure_prompt_fn=lambda diff: len(diff.encode("utf-8")) + 100,
         )
-        self.assertIn("src/mixed.py", oversized)
-        self.assertEqual(units, [])
-        self.assertEqual(subs, {})
-        planned = _pack_units_into_planned_batches(
-            units,
-            batch_max_bytes=2000,
-            batch_max_files=5,
-            batch_max_hunks=10,
-            prompt_ceiling_bytes=4000,
-            measure_prompt_fn=lambda diff: len(diff.encode("utf-8")) + 100,
+        gap = unsupported["src/mixed.py"]
+        first, middle, last = gap.parent_hunk_ids
+        self.assertEqual(set(complete_parents), {first, last})
+        self.assertEqual({h["parent_hunk_id"] for h in gap.unsupported_hunks}, {middle})
+        self.assertEqual(
+            [(h["old_count"], h["new_count"]) for h in gap.unsupported_hunks],
+            [(1, 0), (0, 1)],
         )
-        self.assertEqual(planned, ())
+        self.assertTrue(
+            {h["hunk_id"] for h in gap.unsupported_hunks}.isdisjoint(
+                u.hunk_id for u in units
+            )
+        )
+        self.assertEqual({u.parent_hunk_id for u in units}, {first, middle, last})
+        patches = "".join(u.patch_text for u in units)
+        self.assertIn("-short old line", patches)
+        self.assertIn("+short new line", patches)
+        self.assertNotIn("a" * 5000, patches)
+        self.assertNotIn("b" * 5000, patches)
 
     def test_env_var_config_digest_parity_with_filtered_hosted_environ(self) -> None:
         from review_sensei.configuration import default_configuration
