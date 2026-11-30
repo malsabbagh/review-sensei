@@ -3573,6 +3573,7 @@ class V6RecoveryEngine:
         operation_model_calls_total: int | None = None,
         operation_model_calls_unknown: bool = False,
         analysis_checkpoint: BatchAttemptRecord | None = None,
+        step_summary_detail: str | None = None,
     ) -> RecoveryHold:
         if (
             request.emit_durable_hold_on_pr
@@ -3644,22 +3645,26 @@ class V6RecoveryEngine:
             ):
                 pass
 
-        if not request.has_active_write_lease or request.step_summary_sink is not None:
-            write_v6_step_summary(
-                render_v6_hold_summary(
-                    operation_id=request.operation_id,
-                    blocker=blocker,
-                    missing_evidence=missing_evidence,
-                    slot_key=request.slot_key,
-                    repository=f"{request.owner}/{request.repo}",
-                    pull_request=request.pull_request,
-                    pr_head_sha=request.ownership_proof.pr_head_sha,
-                    model_calls=model_calls_started
-                    if model_calls_started is not None
-                    else "unknown",
-                ),
-                sink=request.step_summary_sink,
+        if (
+            step_summary_detail is not None
+            or not request.has_active_write_lease
+            or request.step_summary_sink is not None
+        ):
+            summary = render_v6_hold_summary(
+                operation_id=request.operation_id,
+                blocker=blocker,
+                missing_evidence=missing_evidence,
+                slot_key=request.slot_key,
+                repository=f"{request.owner}/{request.repo}",
+                pull_request=request.pull_request,
+                pr_head_sha=request.ownership_proof.pr_head_sha,
+                model_calls=model_calls_started
+                if model_calls_started is not None
+                else "unknown",
             )
+            if step_summary_detail is not None:
+                summary += f"\n{step_summary_detail}\n"
+            write_v6_step_summary(summary, sink=request.step_summary_sink)
 
         return RecoveryHold(
             operation_id=request.operation_id,
@@ -8366,6 +8371,10 @@ class V6RecoveryEngine:
                     blocker="native_review_differs_from_write_intent",
                     missing_evidence=(
                         f"target_digest_match:{current_intent.record_id}",
+                    ),
+                    step_summary_detail=(
+                        f"The proposed native review payload has SHA-256 `{effect_payload_sha256}`. "
+                        "It differs from the target digest in the saved write intent."
                     ),
                 )
 

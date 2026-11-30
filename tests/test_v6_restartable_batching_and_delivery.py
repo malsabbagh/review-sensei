@@ -1261,10 +1261,12 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
         from review_sensei_github.v6_coordinator_client import V6CoordinatorClient
 
         # Build >50 inline findings + envelope so overflow MUST go into verified detail comments.
-        pr.native_review_diff = MANY_CHANGED_LINES
+        pr.native_review_diff = MANY_CHANGED_LINES + MANY_CHANGED_LINES.replace(
+            "src/a.py", "src/b.py"
+        )
         many_comments = [
             {
-                "path": "src/a.py",
+                "path": "src/a.py" if i % 2 == 0 else "src/b.py",
                 "line": i + 1,
                 "side": "RIGHT",
                 "body": f"Finding body #{i:02d}",

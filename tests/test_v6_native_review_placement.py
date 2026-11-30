@@ -1,7 +1,11 @@
 """Native v6 placement and rejection evidence using local PR and diff fixtures."""
 
+import os
+import tempfile
 import unittest
 from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
 
 from review_sensei_github.errors import GitHubHTTPError, GitHubResponseTooLargeError
 from review_sensei_github.v6_coordinator_client import build_v6_slot_key
@@ -417,6 +421,32 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
             "\n".join(detail.content_markdown for detail in plan.detail_comments),
         )
 
+    def test_unavailable_pr_metadata_cannot_supply_inline_evidence(self):
+        for status, payload, reason in (
+            (404, {"detail": "fixture detail"}, "PR metadata unavailable"),
+            (200, {"head": {"sha": HEAD_A}}, "missing base commit"),
+        ):
+            with self.subTest(reason=reason):
+                engine, request, reads, writes = self.fixture(
+                    _SimulatedPRSurface(),
+                    read_handler=lambda _call: (status, {}, payload),
+                )
+                summary = []
+                files = engine._read_native_review_files(
+                    replace(request, step_summary_sink=summary.append),
+                    NoProgressGuard(operation_id=request.operation_id),
+                    None,
+                )
+                self.assertEqual(files, {})
+                self.assertEqual(len(summary), 1)
+                self.assertIn(reason, summary[0])
+                self.assertNotIn("fixture detail", summary[0])
+                self.assertEqual(
+                    [c["path"] for c in reads.calls],
+                    [f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}"],
+                )
+                self.assertFalse(writes.calls)
+
     def test_moved_head_cannot_supply_anchor_evidence(self):
         pr = _SimulatedPRSurface(head_sha=HEAD_B)
         finding = {
@@ -454,11 +484,25 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
         for record in (saved, intent):
             pr.add_comment(format_v6_record_marker(record))
         engine, request, _, writes = self.fixture(pr)
-        outcome = engine.recover_and_publish(
-            replace(request, affirmative_non_submission=True)
-        )
+        # The hosted workflow uses GITHUB_STEP_SUMMARY with an active lease
+        # and no explicitly configured sink.
+        with tempfile.TemporaryDirectory() as directory:
+            summary_path = Path(directory) / "summary.md"
+            summary_path.touch()
+            with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary_path)}):
+                outcome = engine.recover_and_publish(
+                    replace(request, affirmative_non_submission=True)
+                )
+            summary = summary_path.read_text(encoding="utf-8")
         self.assertIsInstance(outcome, RecoveryHold)
         self.assertEqual(outcome.blocker, "native_review_differs_from_write_intent")
+        self.assertEqual(summary.count("ReviewSensei v6 recovery hold"), 1)
+        self.assertIn(outcome.blocker, summary)
+        self.assertIn(f"target_digest_match:{intent.record_id}", summary)
+        self.assertRegex(
+            summary, r"proposed native review payload has SHA-256 `[0-9a-f]{64}`"
+        )
+        self.assertNotIn(finding["body"], summary)
         self.assertFalse(
             any(
                 c["method"] == "POST" and c["path"].endswith("/reviews")
@@ -540,10 +584,21 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
                     if confirmed
                     else (f"non_submission_proof:op-1:{saved.payload_sha256}",),
                 )
+                mutations = [
+                    c
+                    for c in writes.calls
+                    if c["method"] in {"POST", "PATCH", "PUT", "DELETE"}
+                ]
+                (attempt,) = [
+                    index
+                    for index, call in enumerate(mutations)
+                    if call["method"] == "POST" and call["path"].endswith("/reviews")
+                ]
+                (proof_write,) = mutations[attempt + 1 :]
                 self.assertEqual(
-                    sum(
-                        c["method"] == "POST" and c["path"].endswith("/reviews")
-                        for c in writes.calls
-                    ),
-                    1,
+                    (proof_write["method"], proof_write["path"]),
+                    ("POST", f"/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}/comments"),
+                )
+                self.assertEqual(
+                    extract_v6_record_markers(proof_write["body"]["body"]), (record,)
                 )
