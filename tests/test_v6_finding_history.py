@@ -23,11 +23,14 @@ from review_sensei_github.v6_credential_matrix import (
 )
 from review_sensei_github.v6_finding_history import (
     PriorFinding,
+    carried_forward_target,
     format_prior_findings_instructions,
     load_prior_finding_history,
     merge_carried_forward_into_review_body,
+    parse_carried_forward_findings,
     reconcile_prior_findings,
 )
+from review_sensei_github.v6_finding_targets import FindingTarget, FindingTargets
 from review_sensei_github.v6_fresh_analysis import (
     _review_result_to_unresolved_payload,
     analyze_v6_context,
@@ -59,7 +62,7 @@ from review_sensei.models import (
     ReviewResult,
 )
 from review_sensei.outcomes import ResourceBudget, RunOutcome
-from review_sensei.presentation import escape_markdown_label, finding_identifier
+from review_sensei.presentation import escape_markdown_label
 
 OWNER = "octo-org"
 REPO = "widget"
@@ -1604,9 +1607,16 @@ class V6FindingHistoryTests(unittest.TestCase):
         )
         envelope = payloads[0]
         body = envelope["review_body"]
-        blk_id = finding_identifier(fp_blk)
-        hum_id = finding_identifier(fp_hum)
-        opt_id = finding_identifier(fp_opt)
+        cf_targets = {
+            pf.fingerprint: carried_forward_target(pf, raw_cf)
+            for pf, raw_cf in parse_carried_forward_findings(carried_forward)
+        }
+        all_ids = FindingTargets(
+            (FindingTarget.for_comment(optional_current), *cf_targets.values())
+        ).identifiers()
+        blk_id = all_ids[cf_targets[fp_blk].instance]
+        hum_id = all_ids[cf_targets[fp_hum].instance]
+        opt_id = all_ids[cf_targets[fp_opt].instance]
 
         self.assertIn("### Carried-forward required fixes", body)
         self.assertIn(blk_id, body)
@@ -1793,11 +1803,89 @@ class V6FindingHistoryTests(unittest.TestCase):
             + "\n"
             + "\n".join(d.content_markdown for d in planned.detail_comments)
         )
-        for idx in range(1, 10):
-            self.assertIn(finding_identifier(f"{idx:064x}"), combined)
+        cf_targets = [
+            carried_forward_target(pf, raw_cf)
+            for pf, raw_cf in parse_carried_forward_findings(carried)
+        ]
+        cf_ids = FindingTargets(cf_targets).identifiers()
+        for idx, target in enumerate(cf_targets, start=1):
+            self.assertIn(cf_ids[target.instance], combined)
             self.assertIn(
                 escape_markdown_label(f"src/file_{idx}.py:{idx + 1}"), combined
             )
+
+    def test_carried_forward_ids_match_finding_targets_on_shared_concern_and_collision(
+        self,
+    ) -> None:
+        shared_fp = "a" * 64
+        prior_head = "1" * 40
+        current = ReviewComment(
+            path="src/cur.py",
+            line=10,
+            body="Current finding sharing concern.",
+            blocking=True,
+            severity="high",
+            side="RIGHT",
+        )
+        carried_same_concern = {
+            "fingerprint": shared_fp,
+            "concern": shared_fp,
+            "path": "src/old.py",
+            "line": 20,
+            "side": "RIGHT",
+            "body": "Carried blocker sharing concern.",
+            "blocking": True,
+            "severity": "high",
+            "prior_head_sha": prior_head,
+        }
+        cur_target = FindingTarget.for_comment(current)
+        cf_pf, cf_raw = parse_carried_forward_findings((carried_same_concern,))[0]
+        cf_target = carried_forward_target(cf_pf, cf_raw)
+        # Simulate a 6-hex prefix collision between current and carried-forward instances.
+        colliding_cf_instance = cur_target.instance[:6] + cf_target.instance[6:]
+        with mock.patch(
+            "review_sensei_github.v6_finding_targets.finding_instance_fingerprint",
+            side_effect=lambda c: (
+                cur_target.instance if c.path == "src/cur.py" else colliding_cf_instance
+            ),
+        ):
+            payloads, _ = _review_result_to_unresolved_payload(
+                ReviewResult(
+                    summary="One current finding.",
+                    comments=(current,),
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    review_status="complete",
+                ),
+                diff_sha256="d" * 64,
+                prior_head_sha=prior_head,
+                carried_forward_findings=(carried_same_concern,),
+            )
+            combined_targets = FindingTargets(
+                (
+                    FindingTarget.for_comment(current),
+                    carried_forward_target(cf_pf, cf_raw),
+                )
+            )
+            labels = combined_targets.identifiers()
+        body = payloads[0]["review_body"]
+        cur_id = labels[cur_target.instance]
+        cf_id = labels[colliding_cf_instance]
+        self.assertGreater(len(cf_id.removeprefix("RS-")), 6)
+        self.assertIn(cur_id, body)
+        self.assertIn(cf_id, body)
+        self.assertEqual(
+            combined_targets.matching_prefix(
+                cf_id.removeprefix("RS-").lower(), displayed=True
+            ),
+            {colliding_cf_instance},
+        )
+        self.assertEqual(
+            combined_targets.matching_prefix(
+                cur_id.removeprefix("RS-").lower(), displayed=True
+            ),
+            {cur_target.instance},
+        )
 
 
 if __name__ == "__main__":

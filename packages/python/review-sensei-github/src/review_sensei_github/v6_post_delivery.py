@@ -449,7 +449,7 @@ def _carried_forward_gate_flags(
             continue
         if pf.blocks_approval:
             has_blocking = True
-        elif pf.needs_human and not (candidates & cleared_human_fps):
+        if pf.needs_human and not (candidates & cleared_human_fps):
             has_needs_human = True
     return has_blocking, has_needs_human
 

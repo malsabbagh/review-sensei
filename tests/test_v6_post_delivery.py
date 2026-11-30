@@ -2511,6 +2511,53 @@ class V6PostDeliveryTests(unittest.TestCase):
         self.assertEqual(out_opt.check_conclusion, "success")
         self.assertIsNotNone(out_opt.approval_review_id)
 
+        # 5. Carried-forward finding with both blocking=True and needs_human=True
+        #    surfaces both required fixes and required decisions independently.
+        gh_both = _FakeGitHub()
+        client_both, _, _ = gh_both.client()
+        out_both = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            dual_client=client_both,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=_completed(
+                "op-cf-both",
+                8105,
+                [
+                    {
+                        "fingerprint": "d" * 64,
+                        "path": "src/auth.py",
+                        "line": 50,
+                        "side": "RIGHT",
+                        "body": "Blocking and needs maintainer decision",
+                        "blocking": True,
+                        "needs_human": True,
+                        "severity": "high",
+                        "prior_head_sha": prior_head,
+                    }
+                ],
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual(out_both.check_conclusion, "failure")
+        self.assertIsNone(out_both.approval_review_id)
+        posted_check = gh_both.check_runs[-1]
+        self.assertEqual(
+            posted_check["output"]["title"],
+            "Required fixes and human decisions remain",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -45,7 +45,6 @@ from review_sensei.models import (
     ReviewResult,
 )
 from review_sensei.presentation import (
-    assign_finding_identifiers,
     escape_markdown_label,
     escape_markdown_text,
     finding_identifier,
@@ -59,6 +58,7 @@ from .v6_credential_matrix import (
     GitHubEventKind,
     RepositoryVisibility,
 )
+from .v6_finding_targets import FindingTarget, FindingTargets
 from .v6_pagination import NoProgressGuard, PaginatedRecord, StabilityVerifiedPaginator
 from .v6_recovery_ledger import (
     ResultManifestRecord,
@@ -1730,6 +1730,31 @@ def parse_carried_forward_findings(
     return tuple(parsed)
 
 
+def _prior_finding_comment(finding: PriorFinding) -> ReviewComment:
+    return ReviewComment(
+        path=finding.path,
+        line=finding.line,
+        body=finding.body,
+        blocking=finding.blocking,
+        severity=finding.severity,
+        category=finding.category,
+        symbol=finding.symbol,
+        defect_kind=finding.defect_kind,
+        evidence_id=finding.evidence_id,
+        side=finding.side,
+        effective_blocking=finding.effective_blocking,
+        needs_human=finding.needs_human,
+    )
+
+
+def carried_forward_target(
+    finding: PriorFinding, raw: Mapping[str, Any] | None = None
+) -> FindingTarget:
+    """Build the head-local ``FindingTarget`` for a carried-forward finding."""
+
+    return FindingTarget.for_comment(_prior_finding_comment(finding), raw)
+
+
 def carried_forward_candidate_fingerprints(
     raw: Mapping[str, Any], finding: PriorFinding
 ) -> frozenset[str]:
@@ -1739,20 +1764,7 @@ def carried_forward_candidate_fingerprints(
     if finding.concern:
         fps.add(finding.concern.lower())
     try:
-        comment = ReviewComment(
-            path=finding.path,
-            line=finding.line,
-            body=finding.body,
-            blocking=finding.blocking,
-            severity=finding.severity,
-            category=finding.category,
-            symbol=finding.symbol,
-            defect_kind=finding.defect_kind,
-            evidence_id=finding.evidence_id,
-            side=finding.side,
-            effective_blocking=finding.effective_blocking,
-            needs_human=finding.needs_human,
-        )
+        comment = _prior_finding_comment(finding)
         fps.add(finding_lifecycle_for_comment(comment).fingerprint.lower())
         fps.add(finding_instance_fingerprint(comment).lower())
     except ReviewSenseiError:
@@ -1817,13 +1829,22 @@ def merge_carried_forward_into_review_body(
     review_body: str,
     carried_forward_findings: Sequence[Mapping[str, Any]],
     *,
+    current_targets: Iterable[FindingTarget] = (),
     current_fingerprints: Iterable[str] = (),
 ) -> str:
     """Surface blocking and needs-human carried-forward findings in the v6 review body."""
 
     parsed = parse_carried_forward_findings(carried_forward_findings)
-    required = [pf for pf, _ in parsed if pf.blocks_approval]
-    decisions = [pf for pf, _ in parsed if not pf.blocks_approval and pf.needs_human]
+    required = [
+        (pf, carried_forward_target(pf, raw_cf))
+        for pf, raw_cf in parsed
+        if pf.blocks_approval
+    ]
+    decisions = [
+        (pf, carried_forward_target(pf, raw_cf))
+        for pf, raw_cf in parsed
+        if not pf.blocks_approval and pf.needs_human
+    ]
     if not required and not decisions:
         return review_body
 
@@ -1836,22 +1857,18 @@ def merge_carried_forward_into_review_body(
     if not include_required and not include_decisions:
         return review_body
 
-    all_fps: list[str] = []
+    # Include every parsed carried-forward item (including optional items) so
+    # FindingTargets matches v6_maintainer_commands._collect_ledger_snapshot.
+    all_targets: list[FindingTarget] = list(current_targets)
     for fp in current_fingerprints:
         if isinstance(fp, str):
             norm = fp.strip().lower()
-            if _HEX_64_RE.fullmatch(norm) is not None and norm not in all_fps:
-                all_fps.append(norm)
-    for pf in (*required, *decisions):
-        norm = pf.fingerprint.strip().lower()
-        if _HEX_64_RE.fullmatch(norm) is not None and norm not in all_fps:
-            all_fps.append(norm)
-    try:
-        identifiers = assign_finding_identifiers(all_fps) if all_fps else {}
-    except ReviewInputError:
-        identifiers = {}
+            if _HEX_64_RE.fullmatch(norm) is not None:
+                all_targets.append(FindingTarget(norm, frozenset()))
+    all_targets.extend(carried_forward_target(pf, raw_cf) for pf, raw_cf in parsed)
+    identifiers = FindingTargets(all_targets).identifiers() if all_targets else {}
 
-    groups: list[tuple[str, str, list[PriorFinding]]] = []
+    groups: list[tuple[str, str, list[tuple[PriorFinding, FindingTarget]]]] = []
     if include_required:
         groups.append(
             (
@@ -1874,9 +1891,10 @@ def merge_carried_forward_into_review_body(
         parts.append(heading)
         parts.append("")
         parts.append(intro)
-        for pf in items:
-            norm_fp = pf.fingerprint.strip().lower()
-            rs_id = identifiers.get(norm_fp) or finding_identifier(norm_fp)
+        for pf, target in items:
+            rs_id = identifiers.get(target.instance) or finding_identifier(
+                target.instance
+            )
             loc = _carried_forward_location(pf)
             parts.append("")
             parts.append(
@@ -1898,6 +1916,7 @@ __all__ = [
     "PriorFindingResolution",
     "build_prior_findings_metadata",
     "carried_forward_candidate_fingerprints",
+    "carried_forward_target",
     "format_prior_findings_instructions",
     "load_prior_finding_history",
     "merge_carried_forward_into_review_body",

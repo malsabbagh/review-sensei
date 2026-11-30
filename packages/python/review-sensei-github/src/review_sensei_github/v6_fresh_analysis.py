@@ -112,9 +112,11 @@ from .v6_credential_matrix import (
 from .v6_finding_history import (
     PriorFinding,
     build_prior_findings_metadata,
+    carried_forward_target,
     format_prior_findings_instructions,
     load_prior_finding_history,
     merge_carried_forward_into_review_body,
+    parse_carried_forward_findings,
     reconcile_prior_findings,
 )
 from .v6_finding_targets import FindingTarget, FindingTargets
@@ -2097,7 +2099,11 @@ def _review_result_to_unresolved_payload(
     targets = {
         comment: FindingTarget.for_comment(comment) for comment in result.comments
     }
-    ids = FindingTargets(targets.values()).identifiers()
+    cf_targets = [
+        carried_forward_target(pf, raw_cf)
+        for pf, raw_cf in parse_carried_forward_findings(carried_forward_findings)
+    ]
+    ids = FindingTargets((*targets.values(), *cf_targets)).identifiers()
     review_body = render_review_markdown(
         result, finding_ids={c: ids[target.instance] for c, target in targets.items()}
     ).strip()
@@ -2105,11 +2111,7 @@ def _review_result_to_unresolved_payload(
         review_body = merge_carried_forward_into_review_body(
             review_body,
             carried_forward_findings,
-            current_fingerprints=[
-                fp
-                for target in targets.values()
-                for fp in (target.instance, *target.aliases)
-            ],
+            current_targets=targets.values(),
         ).strip()
     inline_comments: list[dict[str, Any]] = []
     for comment in result.comments:

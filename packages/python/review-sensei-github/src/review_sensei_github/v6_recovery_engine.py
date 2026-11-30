@@ -54,8 +54,10 @@ from .v6_credential_matrix import (
 )
 from .v6_finding_history import (
     PriorFinding,
+    carried_forward_target,
     merge_carried_forward_into_review_body,
 )
+from .v6_finding_targets import FindingTarget
 from .v6_fresh_analysis import (
     V6_FINDING_CLASSIFICATION,
     V6FreshAnalysisContext,
@@ -2479,16 +2481,16 @@ def _extract_review_components(
                 raw_current, (str, bytes, bytearray)
             ):
                 raw_current = raw_comments
-            current_fps: list[str] = []
+            current_targets: list[FindingTarget] = []
             for item in raw_current:
                 if isinstance(item, Mapping):
                     pf = PriorFinding.from_mapping(item, prior_head_sha="")
                     if pf is not None:
-                        current_fps.append(pf.fingerprint)
+                        current_targets.append(carried_forward_target(pf, item))
             review_body = merge_carried_forward_into_review_body(
                 review_body,
                 [item for item in raw_carried if isinstance(item, Mapping)],
-                current_fingerprints=current_fps,
+                current_targets=current_targets,
             ).rstrip()
         if guidance := unsupported_hunk_guidance(envelope.get("file_inventory")):
             review_body = f"{guidance}\n\n{review_body}"
