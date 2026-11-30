@@ -19,7 +19,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum, auto
 from pathlib import Path
-from typing import Any, TypeAlias
+from typing import Any, Literal, TypeAlias
 from urllib.parse import urlsplit
 
 from review_sensei.bounded_evidence import (
@@ -316,6 +316,7 @@ class TakeoverReconciliationResult:
     completed_operations: tuple[str, ...]
     reconciliation_evidence: Mapping[str, Any] | None = None
     old_owner_comment_id: int | None = None
+    prior_analysis_hold_comment_id: int | None = None
     blocker: str | None = None
     missing_evidence: tuple[str, ...] = ()
     anchor_comment_id: int | None = None
@@ -373,6 +374,7 @@ class RecoveryRequest:
     mac_verifier: Callable[[OwnerMarkerRecord], bool] | None = None
     affirmative_non_submission: bool = False
     has_active_write_lease: bool = True
+    fresh_pull_request_review: bool = False
     emit_durable_hold_on_pr: bool = False
     step_summary_sink: Callable[[str], None] | Path | None = None
     initial_result_loader: (
@@ -421,6 +423,138 @@ class _CollectedLedger:
     batch_attempts: tuple[BatchAttemptRecord, ...] = ()
     batch_outputs: tuple[BatchOutputRecord, ...] = ()
     malformed_app_markers: tuple[tuple[int | None, str], ...] = ()
+
+    def prior_analysis_hold(
+        self,
+        hold: DurableHoldRecord,
+        *,
+        slot_key: str | None,
+        generation: int | None,
+        head_sha: str | None,
+        operation_id: str,
+        fresh_pull_request_review: bool,
+    ) -> bool:
+        """Scope an old analysis stop to its own plan. Native writes reconcile separately."""
+        if (
+            hold.reason_code
+            not in {
+                "v6_batch_incomplete_coverage",
+                "ambiguous_batch_inference_outcome",
+                "review_provider_call_budget_exhausted",
+            }
+            or slot_key != hold.slot_key
+            or generation is None
+            or hold.generation > generation
+            or head_sha is None
+            or hold.pr_head_sha == head_sha
+            or hold.operation_id == operation_id
+        ):
+            return False
+        if not any(
+            owner.slot_key == slot_key
+            and owner.generation == hold.generation
+            and owner.lease_epoch == hold.lease_epoch
+            and owner.pr_head_sha == hold.pr_head_sha
+            and owner.operation_id == hold.operation_id
+            for owner in self.owners
+        ):
+            return False
+        # A later attested writer on another head keeps this historical marker
+        # from blocking subsequent takeovers after the initial full review.
+        if not fresh_pull_request_review and not any(
+            owner.slot_key == slot_key
+            and hold.generation < owner.generation <= generation
+            and owner.pr_head_sha != hold.pr_head_sha
+            for owner in self.owners
+        ):
+            return False
+        plans = [
+            p
+            for p in self.batch_plans
+            if p.operation_id == hold.operation_id and p.pr_head_sha == hold.pr_head_sha
+        ]
+        for manifest in self.batch_plan_manifests:
+            if (
+                manifest.operation_id == hold.operation_id
+                and manifest.pr_head_sha == hold.pr_head_sha
+            ):
+                try:
+                    plans.append(
+                        reconstruct_split_batch_plan(
+                            manifest_rec=manifest, plan_parts=self.batch_plan_parts
+                        )
+                    )
+                except ReviewInputError:
+                    return False
+        if not plans or any(p != plans[0] for p in plans):
+            return False
+        plan = plans[0]
+        plan_sha = canonical_sha256(record_to_dict(plan))
+        prompts = {b["batch_id"]: canonical_sha256(dict(b)) for b in plan.batches}
+        if len(prompts) != len(plan.batches):
+            return False
+        dispatched: dict[tuple[str, int], BatchDispatchRecord] = {}
+        for d in self.batch_dispatches:
+            if d.operation_id != hold.operation_id or d.generation != hold.generation:
+                continue
+            key = (d.batch_id, d.attempt)
+            if (
+                d.plan_sha256 != plan_sha
+                or d.prompt_sha256 != prompts.get(d.batch_id)
+                or (key in dispatched and dispatched[key] != d)
+            ):
+                return False
+            dispatched[key] = d
+        if not dispatched or len(hold.missing_evidence) != 1:
+            return False
+        evidence = hold.missing_evidence[0]
+        if evidence.startswith("batch_attempt:"):
+            attempts: dict[tuple[str, int], BatchAttemptRecord] = {}
+            for attempt in self.batch_attempts:
+                key = (attempt.batch_id, attempt.attempt)
+                if (
+                    attempt.operation_id != hold.operation_id
+                    or attempt.plan_sha256 != plan_sha
+                    or key not in dispatched
+                ):
+                    continue
+                if key in attempts and attempts[key] != attempt:
+                    return False
+                if any(
+                    output.operation_id == hold.operation_id
+                    and output.plan_sha256 == plan_sha
+                    and (output.batch_id, output.attempt) == key
+                    for output in self.batch_outputs
+                ):
+                    return False
+                attempts[key] = attempt
+            return any(
+                a.diagnostic == hold.reason_code
+                and evidence
+                == (
+                    f"batch_attempt:{a.batch_id}:attempt:{a.attempt}:calls:{a.provider_calls}:status:{a.status}"
+                )
+                for a in attempts.values()
+            )
+        if hold.reason_code == "ambiguous_batch_inference_outcome":
+            return any(
+                evidence
+                in {
+                    f"batch_dispatch:{bid}:attempt:{attempt_no}",
+                    f"batch_hunk_coverage:{bid}",
+                    f"batch_output_parts:{bid}",
+                }
+                for bid, attempt_no in dispatched
+            )
+        if hold.reason_code == "review_provider_call_budget_exhausted":
+            _, _, used = _summarize_operation_provider_calls(
+                self, operation_id=hold.operation_id, plan_sha256=plan_sha
+            )
+            return (
+                used >= plan.max_provider_calls
+                and evidence == f"batch_budget:{used}/{plan.max_provider_calls}"
+            )
+        return evidence.startswith("missing reviewed coverage for expected hunk(s):")
 
 
 def _attempt_plan(
@@ -747,6 +881,7 @@ def render_v6_hold_summary(
     repository: str | None = None,
     pull_request: int | None = None,
     pr_head_sha: str | None = None,
+    model_calls: int | Literal["unknown"] = 0,
 ) -> str:
     """Render a sanitized Markdown diagnostic summary for ``GITHUB_STEP_SUMMARY``."""
 
@@ -764,9 +899,7 @@ def render_v6_hold_summary(
     if missing_evidence:
         cleaned = ", ".join(f"`{redact_secrets(item)}`" for item in missing_evidence)
         lines.append(f"- missing_evidence: {cleaned}")
-    lines.append(
-        "- model_calls: 0 (fail-closed hold without mutating PR or clearing obligations)"
-    )
+    lines.append(f"- model_calls: {model_calls} during this phase")
     return "\n".join(lines) + "\n"
 
 
@@ -4179,6 +4312,8 @@ class V6RecoveryEngine:
         graphql_query: str | None = None,
         step_summary_sink: Callable[[str], None] | Path | None = None,
         operation_id: str = "takeover-reconcile",
+        current_head_sha: str | None = None,
+        fresh_pull_request_review: bool = False,
     ) -> TakeoverReconciliationResult:
         """Execute read-only takeover reconciliation strictly on ``GITHUB_TOKEN``."""
 
@@ -4406,7 +4541,32 @@ class V6RecoveryEngine:
                     )
             return items
 
-        unresolved_holds = tuple(h for h in holds if h.resolved_by_record_id is None)
+        unresolved_holds = []
+        prior_analysis_hold_cid = None
+        superseded_analysis_operations: set[str] = set()
+        for hold in holds:
+            if hold.resolved_by_record_id is not None:
+                continue
+            same_generation = hold.generation == effective_old_gen
+            if (
+                (not same_generation or hold.lease_epoch == old_lease_epoch)
+                and expected_app_id is not None
+                and collected.prior_analysis_hold(
+                    hold,
+                    slot_key=slot_key,
+                    generation=effective_old_gen,
+                    head_sha=current_head_sha,
+                    operation_id=operation_id,
+                    fresh_pull_request_review=fresh_pull_request_review,
+                )
+            ):
+                if same_generation:
+                    superseded_analysis_operations.add(hold.operation_id)
+                    prior_analysis_hold_cid = collected.comment_ids_by_record_id.get(
+                        hold.record_id
+                    )
+                continue
+            unresolved_holds.append(hold)
         charges: tuple[BatchAttemptRecord | BatchOutputRecord, ...] = (
             *collected.batch_attempts,
             *collected.batch_outputs,
@@ -4437,6 +4597,7 @@ class V6RecoveryEngine:
             d
             for d in collected.batch_dispatches
             if d.generation == effective_old_gen
+            and d.operation_id not in superseded_analysis_operations
             and witnessed.get((d.operation_id, d.plan_sha256, d.batch_id, d.attempt))
             is None
         )
@@ -4466,7 +4627,7 @@ class V6RecoveryEngine:
                 unsubmitted_intents=(),
                 pending_unresolved_results=unresolved_results,
                 owner_lineage=validated_owners,
-                unresolved_holds=unresolved_holds,
+                unresolved_holds=tuple(unresolved_holds),
                 completed_operations=(),
                 reconciliation_evidence=_build_evidence(_unresolved_resolutions()),
                 old_owner_comment_id=old_owner_comment_id,
@@ -4573,6 +4734,21 @@ class V6RecoveryEngine:
                 (intent.operation_id, intent.payload_sha256)
             )
             if existing_receipt is not None:
+                if existing_receipt.writer_epoch != intent.writer_epoch:
+                    hold_blocker = hold_blocker or "ambiguous_receipt_outcome"
+                    hold_missing.append(
+                        f"receipt_writer_epoch:{existing_receipt.record_id}"
+                    )
+                    hold_head_sha = hold_head_sha or intent.pr_head_sha
+                    hold_op_id = hold_op_id or intent.operation_id
+                    intent_resolutions.append(
+                        {
+                            "operation_id": intent.operation_id,
+                            "intent_comment_id": intent_cid,
+                            "resolution": "ambiguous_hold",
+                        }
+                    )
+                    continue
                 receipt_cid = collected.comment_ids_by_record_id.get(
                     existing_receipt.record_id
                 )
@@ -4750,6 +4926,7 @@ class V6RecoveryEngine:
             completed_operations=summary.completed_operations,
             reconciliation_evidence=evidence,
             old_owner_comment_id=old_owner_comment_id,
+            prior_analysis_hold_comment_id=prior_analysis_hold_cid,
             anchor_comment_id=anchor_comment_id,
             operation_model_calls_total=op_calls_total,
             operation_model_calls_unknown=op_calls_unknown,
@@ -7473,6 +7650,19 @@ class V6RecoveryEngine:
                 and (
                     h.operation_id == request.operation_id
                     or (request.slot_key is not None and h.slot_key == request.slot_key)
+                )
+                and not (
+                    request.expected_app_id is not None
+                    and request.generation is not None
+                    and h.generation < request.generation
+                    and collected.prior_analysis_hold(
+                        h,
+                        slot_key=request.slot_key,
+                        generation=request.generation,
+                        head_sha=request.ownership_proof.pr_head_sha,
+                        operation_id=request.operation_id,
+                        fresh_pull_request_review=request.fresh_pull_request_review,
+                    )
                 )
             ]
             if unresolved_holds:

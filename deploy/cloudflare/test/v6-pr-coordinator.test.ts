@@ -613,6 +613,42 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     expect(await store.getSlot(slotKey42)).toEqual(slot);
   });
 
+  it("reserves one read-only analysis for the active run on a different live head without granting a writer", async () => {
+    const { env, engine, provider, store, slotKey42 } = createHarness();
+    await engine.handleAcquire(env, {
+      oidc_token: "oidc-run-1", pull_request: 42, head_sha: HEAD_SHA_1, capabilities: ["review_publish"],
+    });
+    const active = (await store.getSlot(slotKey42))!;
+    const claim = { oidc_token: "oidc-run-2", slot_key: slotKey42, generation: active.generation,
+      lease_epoch: active.lease_epoch, head_sha: HEAD_SHA_2 };
+    const binding = provider.prBindings.get(42)!;
+    provider.prBindings.set(42, { ...binding, head_sha: HEAD_SHA_2 });
+    const run = { run_id: "20002", run_attempt: 1, status: "in_progress", conclusion: null, head_sha: HEAD_SHA_2 };
+    provider.runAttempts.set("20002:1", run);
+    expect((await engine.handleClaimAnalysis(env, claim)).status).toBe(409);
+    const held = { ...active, state: "HOLD" as const, token_cleared: true, encrypted_escrow: null, token_expires_at_ms: null };
+    await store.putSlot(held);
+    expect((await engine.handleClaimAnalysis(env, { ...claim, generation: active.generation + 1 })).status).toBe(409);
+    for (const invalid of [{ ...run, head_sha: HEAD_SHA_1 }, { ...run, status: "completed", conclusion: "success" }]) {
+      provider.runAttempts.set("20002:1", invalid);
+      expect((await engine.handleClaimAnalysis(env, claim)).status).toBe(403);
+    }
+    expect(await store.analysisRun(slotKey42, HEAD_SHA_2)).toBeNull();
+    provider.runAttempts.set("20002:1", run);
+    const replies = await Promise.all([engine.handleClaimAnalysis(env, claim), engine.handleClaimAnalysis(env, claim)]);
+    expect(replies.map(r => r.body.claimed).sort()).toEqual([false, true]);
+    expect(replies.every(r => r.status === 200 && r.body.analysis_run_id === run.run_id && !("token" in r.body))).toBe(true);
+    expect(await store.getSlot(slotKey42)).toEqual(held);
+    await store.putSlot({ ...held, state: "IDLE" });
+    const replay = await engine.handleAcquire(env, {
+      oidc_token: "oidc-run-2", pull_request: 42, head_sha: HEAD_SHA_2, capabilities: ["review_publish"],
+      operation_id: `v6:987654321:42:${HEAD_SHA_2.slice(0, 12)}:pr_review_publish`,
+    });
+    expect(replay.body.error).toBe("v6_head_analysis_already_started");
+    expect(provider.calls.mints).toBe(1);
+    expect(provider.calls.writes).toBe(0);
+  });
+
   it("reuses active escrowed token for same owner (1 mint) and blocks contenders + separates PRs", async () => {
     const { env, engine, provider, store, auditEvents, slotKey42 } = createHarness();
 

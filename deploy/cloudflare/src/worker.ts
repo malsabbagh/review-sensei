@@ -717,6 +717,7 @@ async function setupContinue(
 }
 
 const V6_LEASE_ROUTES = new Set([
+  "/github/v6/analysis/claim",
   "/github/v6/lease/acquire",
   "/github/v6/lease/drain",
   "/github/v6/lease/complete-reconcile",

@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from collections.abc import Callable, Mapping
 from contextlib import redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError
@@ -52,12 +53,16 @@ from review_sensei_github.v6_recovery_engine import (
     RecoveryRequest,
     StaleWriterOwnershipError,
     V6RecoveryEngine,
+    _split_batch_plan_into_parts,
 )
 from review_sensei_github.v6_recovery_ledger import (
     HOLD_SCHEMA,
     MAX_MARKER_ENCODED_BYTES,
     NON_SUBMISSION_SCHEMA,
     OWNER_SCHEMA,
+    BatchAttemptRecord,
+    BatchDispatchRecord,
+    BatchPlanRecord,
     CompletionReceiptRecord,
     DurableHoldRecord,
     NonSubmissionProofRecord,
@@ -71,11 +76,13 @@ from review_sensei_github.v6_recovery_ledger import (
     format_v6_record_marker,
     parse_v6_record_marker,
     reconcile_immutable_records,
+    record_to_dict,
     redact_secrets,
     validate_owner_lineage,
     verify_app_authored_record,
 )
 from review_sensei_github.v6_transport import DualCredentialGitHubClient
+from review_sensei_github.v6_workflow_event import WorkflowOperation
 
 OWNER = "octo"
 REPO = "repo"
@@ -2386,6 +2393,148 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         self.assertTrue(summary_lines)
         self.assertEqual(pr.reviews, [])
+
+    def test_new_head_checks_old_writer_before_entering_reconciliation(self) -> None:
+        from unittest.mock import patch
+
+        for case, expected in (
+            ("missing dispatch", "unresolved_durable_hold"),
+            ("wrong prompt digest", "unresolved_durable_hold"),
+            ("conflicting dispatch", "unresolved_durable_hold"),
+            ("wrong attempt count", "unresolved_durable_hold"),
+            ("missing plan part", "unresolved_durable_hold"),
+            ("missing plan", "unresolved_durable_hold"),
+            ("owner epoch mismatch", "unresolved_durable_hold"),
+            ("uncleared writer", "v6_lease_hold"),
+        ):
+            with self.subTest(case=case):
+                now = 1_764_200_000.0
+                pr = _SimulatedPRSurface(head_sha=HEAD_B)
+                store = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr)
+                store.state = "HOLD"
+                store.last_reason_code = "v6_lease_hold"
+                store.token_cleared = case != "uncleared writer"
+                store.generation = store.lease_epoch = 1
+                store.owner_head_sha = HEAD_A
+                store.live_head_sha = HEAD_B
+                owner = _make_owner_record(slot_key=store.slot_key)
+                store.owner_comment_id = pr.add_comment(format_v6_record_marker(owner))[
+                    "id"
+                ]
+                hold = DurableHoldRecord(
+                    record_id="old-hold",
+                    operation_id=owner.operation_id,
+                    slot_key=store.slot_key,
+                    generation=1,
+                    lease_epoch=2 if case == "owner epoch mismatch" else 1,
+                    pr_head_sha=HEAD_A,
+                    held_at=owner.acquired_at,
+                    reason_code="v6_batch_incomplete_coverage",
+                    missing_evidence=(
+                        "batch_attempt:old:attempt:1:calls:1:status:partial",
+                    ),
+                )
+                pr.add_comment(format_v6_record_marker(hold))
+                plan = BatchPlanRecord(
+                    record_id="old-plan",
+                    operation_id=owner.operation_id,
+                    base_sha="0" * 40,
+                    merge_base_sha="0" * 40,
+                    pr_head_sha=HEAD_A,
+                    inventory_sha256="d" * 64,
+                    policy_digest="e" * 64,
+                    configuration_digest="f" * 64,
+                    batches=(
+                        {
+                            "batch_id": "old",
+                            "primary_hunk_ids": ["hunk"],
+                        },
+                    ),
+                    max_provider_calls=3,
+                )
+                plan_sha = canonical_sha256(record_to_dict(plan))
+                if case == "missing plan part":
+                    _, _, manifest = _split_batch_plan_into_parts(
+                        plan, input_digest="1234abcd1234"
+                    )
+                    pr.add_comment(format_v6_record_marker(manifest))
+                elif case != "missing plan":
+                    pr.add_comment(format_v6_record_marker(plan))
+                if case != "missing dispatch":
+                    dispatch = BatchDispatchRecord(
+                        record_id="old-dispatch",
+                        operation_id=owner.operation_id,
+                        generation=1,
+                        batch_id="old",
+                        attempt=1,
+                        plan_sha256=plan_sha,
+                        prompt_sha256="f" * 64
+                        if case == "wrong prompt digest"
+                        else canonical_sha256(dict(plan.batches[0])),
+                    )
+                    pr.add_comment(format_v6_record_marker(dispatch))
+                    if case == "conflicting dispatch":
+                        pr.add_comment(
+                            format_v6_record_marker(
+                                replace(dispatch, prompt_sha256="f" * 64)
+                            )
+                        )
+                attempt = BatchAttemptRecord(
+                    record_id="old-attempt",
+                    operation_id=owner.operation_id,
+                    batch_id="old",
+                    attempt=1,
+                    plan_sha256=plan_sha,
+                    status="partial",
+                    provider_calls=2 if case == "wrong attempt count" else 1,
+                    diagnostic=hold.reason_code,
+                )
+                pr.add_comment(format_v6_record_marker(attempt))
+                runner = V6PilotRunner(
+                    coordinator=V6CoordinatorClient(
+                        base_url="https://coordinator.invalid",
+                        oidc_token_provider=lambda: "fixture",
+                        opener=store.opener,
+                        clock=lambda: now,
+                    ),
+                    workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                    app_transport_factory=lambda _: self.fail(
+                        "unexpected writer acquisition"
+                    ),
+                    clock=lambda: now,
+                )
+                config = V6PilotRunConfig(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    head_sha=HEAD_B,
+                    operation_id="new-review",
+                    analyze_fresh_pr=True,
+                    workflow_operation=WorkflowOperation(
+                        HEAD_B, "review", lambda: None
+                    ),
+                )
+                with patch.object(
+                    runner,
+                    "_analyze_read_only",
+                    side_effect=lambda _config, *, held_publication: held_publication,
+                ) as analyze:
+                    out = runner.run(config)
+                analyze.assert_called_once()
+                self.assertEqual(
+                    (out.status, out.diagnostic, out.model_calls_started),
+                    ("hold", expected, 0),
+                )
+                assert out.takeover_reconciliation is not None
+                if case != "uncleared writer":
+                    self.assertIsNone(
+                        out.takeover_reconciliation.prior_analysis_hold_comment_id
+                    )
+                self.assertEqual(
+                    [path for path, _ in store.calls], ["/github/v6/lease/status"]
+                )
+                self.assertEqual(pr.reviews, [])
 
     def test_clean_exit_writes_receipt_before_release_then_gate2_clean_receipts(
         self,
