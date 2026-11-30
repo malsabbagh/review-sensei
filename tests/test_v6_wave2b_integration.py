@@ -1479,6 +1479,55 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         )
         self.assertIn(":command:420:verify", self.pr.reviews[0]["body"])
 
+    def _assert_full_review_rereads_completed_batch(self, kind: str) -> None:
+        class InterruptedAfterOutput(BaseException):
+            pass
+
+        context = self._fresh_context()
+        original = self.pr.handle_app
+
+        def interrupt_after_output(call):
+            response = original(call)
+            body = (call.get("body") or {}).get("body", "")
+            if call["method"] == "POST" and any(
+                isinstance(rec, BatchOutputRecord)
+                for rec in extract_v6_record_markers(body)
+            ):
+                raise InterruptedAfterOutput()
+            return response
+
+        with patch(
+            "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
+            return_value=context,
+        ):
+            with (
+                patch.object(self.pr, "handle_app", side_effect=interrupt_after_output),
+                self.assertRaises(InterruptedAfterOutput),
+            ):
+                self._invoke_cli("pull_request")
+            self.assertEqual(context.service.review.call_count, 1)
+            self.assertFalse(self.pr.reviews)
+            self.source_comment.update(id=425, body="@reviewsensei rescan")
+            rc, out = self._invoke_cli(kind)
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(
+                (out["status"], out["model_calls_started"]), ("completed", 1)
+            )
+            self.assertEqual(context.service.review.call_count, 2)
+            native_ids = [r["id"] for r in self.pr.reviews]
+            self.assertTrue(native_ids)
+            rc, replay = self._invoke_cli(kind)
+            self.assertEqual(rc, 0, replay)
+            self.assertEqual(replay["model_calls_started"], 0)
+            self.assertEqual(context.service.review.call_count, 2)
+            self.assertEqual([r["id"] for r in self.pr.reviews], native_ids)
+
+    def test_explicit_rescan_comment_rereads_completed_batch(self) -> None:
+        self._assert_full_review_rereads_completed_batch("issue_comment")
+
+    def test_full_manual_dispatch_rereads_completed_batch(self) -> None:
+        self._assert_full_review_rereads_completed_batch("workflow_dispatch")
+
     def test_continue_reviews_then_verify_reuses_the_same_approval_without_inference(
         self,
     ) -> None:

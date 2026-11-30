@@ -1,0 +1,645 @@
+"""Exercise partial v6 review through the runner with an offline provider and GitHub."""
+
+from __future__ import annotations
+
+import json
+import unittest
+from dataclasses import replace
+from unittest import mock
+
+from review_sensei_github.v6_coordinator_client import V6CoordinatorClient
+from review_sensei_github.v6_credential_matrix import GitHubEventKind
+from review_sensei_github.v6_fresh_analysis import (
+    V6FreshAnalysisContext,
+    V6PlannedBatch,
+)
+from review_sensei_github.v6_pilot_runner import V6PilotRunConfig, V6PilotRunner
+from review_sensei_github.v6_recovery_ledger import (
+    BatchAttemptRecord,
+    BatchOutputRecord,
+    BatchPlanRecord,
+    DurableHoldRecord,
+    OwnerMarkerRecord,
+    canonical_sha256,
+    extract_v6_record_markers,
+    format_v6_record_marker,
+    record_to_dict,
+)
+from review_sensei_github.v6_workflow_event import WorkflowOperation
+
+from review_sensei.budgets import ReviewWorkBudgets
+from review_sensei.errors import ReviewFormatError
+from review_sensei.models import ProviderResponse
+from review_sensei.service import ReviewService
+from review_sensei.stages import Stage
+from tests.test_v6_one_writer_runner import (
+    APP_ID,
+    BOT_LOGIN,
+    BOT_USER_ID,
+    HEAD_A,
+    OWNER,
+    PR_NUMBER,
+    REPO,
+    REPO_ID,
+    WORKFLOW_SHA,
+    _ScriptedTransport,
+    _SimulatedCoordinatorStore,
+    _SimulatedPRSurface,
+)
+from tests.test_v6_restartable_batching_and_delivery import BASE_SHA, _fence_verifier
+
+
+class InterruptedErrorDuringJob(BaseException):
+    """Simulate a process exiting after dispatch, before its response is retained."""
+
+
+class PartialBatchProgressTests(unittest.TestCase):
+    def setUp(self):
+        self.pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        self.store = _SimulatedCoordinatorStore(
+            clock=lambda: 1_700_000_000.0, pr=self.pr
+        )
+        self.prompts = []
+        self.invalid = False
+        self.uncertain = False
+        self.interrupt_after = None
+        self.invalid_path = "+++ b/file0"
+        self.provider_calls_budget = 7
+        self.single_stage = False
+        self.config = V6PilotRunConfig(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            operation_id="partial-review-a",
+            workflow_sha=WORKFLOW_SHA,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            policy_digest="c" * 64,
+            configuration_digest="d" * 64,
+            fresh_analysis_context_loader=lambda: self.context(self.pr.head_sha),
+        )
+
+    def context(self, head):
+        fixture = self
+
+        class Provider:
+            name = model = "fixture"
+
+            def complete(self, request):
+                fixture.prompts.append(request.prompt)
+                if fixture.interrupt_after == len(fixture.prompts):
+                    raise InterruptedErrorDuringJob()
+                if fixture.uncertain:
+                    raise ReviewFormatError(
+                        "fixture adapter could not account for the response"
+                    )
+                if fixture.invalid and fixture.invalid_path in request.prompt:
+                    return ProviderResponse("invalid fixture output", self.name)
+                comments = (
+                    [{"path": "file0", "line": 1, "body": "Retain this finding."}]
+                    if (
+                        "+++ b/file0" in request.prompt
+                        and "+++ b/file1" not in request.prompt
+                    )
+                    else []
+                )
+                return ProviderResponse(
+                    json.dumps({"summary": "Checked.", "comments": comments}), self.name
+                )
+
+        batches = []
+        paths = ("first", "file0", "file1", "file2")
+        for idx, group in enumerate((paths[:1], paths[1:])):
+            diff = "".join(
+                f"diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -1 +1 @@\n-old\n+"
+                + "a" * 700
+                + "\n"
+                for p in group
+            )
+            batches.append(
+                V6PlannedBatch(
+                    batch_id=f"batch-{idx}",
+                    diff_text=diff,
+                    diff_sha256=canonical_sha256(diff),
+                    prompt_bytes=len(diff.encode()),
+                    paths=group,
+                    primary_hunk_ids=group,
+                    parent_hunk_ids=group,
+                )
+            )
+        inventory = tuple(
+            {"path": p, "status": "modified", "disposition": "text", "hunk_ids": [p]}
+            for p in paths
+        )
+        return V6FreshAnalysisContext(
+            owner=OWNER,
+            repo=REPO,
+            pull_request=PR_NUMBER,
+            pr_title=None,
+            base_sha=BASE_SHA,
+            merge_base_sha=BASE_SHA,
+            head_sha=head,
+            inventory_sha256=canonical_sha256(inventory),
+            inventory=inventory,
+            non_text_changes=(),
+            policy_digest="c" * 64,
+            configuration_digest="d" * 64,
+            max_provider_calls=self.provider_calls_budget,
+            planned_batches=tuple(batches),
+            all_expected_hunk_ids=paths,
+            sub_hunks_by_parent={},
+            combined_diff_sha256=canonical_sha256(tuple(b.diff_text for b in batches)),
+            provider_name="fixture",
+            model_name="fixture",
+            service=ReviewService(
+                Provider(),
+                stages=(
+                    Stage("first", "Read {diff}", ("summary", "comments")),
+                    Stage(
+                        "second", "B" * 750 + " Read {diff}", ("summary", "comments")
+                    ),
+                )[: 1 if self.single_stage else 2],
+                work_budgets=ReviewWorkBudgets(mode="unified", batch_prompt_bytes=4000),
+            ),
+        )
+
+    def run_pilot(self, config):
+        return V6PilotRunner(
+            coordinator=V6CoordinatorClient(
+                base_url="https://coordinator.invalid",
+                oidc_token_provider=lambda: "fixture",
+                opener=self.store.opener,
+                clock=self.store.clock,
+            ),
+            workflow_token_transport=_ScriptedTransport(self.pr.handle_wf),
+            app_transport_factory=lambda _: _ScriptedTransport(self.pr.handle_app),
+            broker_fence_verifier=_fence_verifier,
+            clock=self.store.clock,
+            sleeper=lambda _: None,
+        ).run(config)
+
+    def checkpoints(self, record_type):
+        return [
+            (record, comment["body"].split("-->", 1)[-1].strip())
+            for comment in self.pr.comments
+            for record in extract_v6_record_markers(comment["body"])
+            if isinstance(record, record_type)
+        ]
+
+    def test_funded_remaining_scope_finishes_once_inside_the_original_budget(self):
+        out = self.run_pilot(self.config)
+        self.assertEqual(out.status, "completed", out.diagnostic)
+        self.assertEqual(out.model_calls_started, 7)
+        self.assertEqual(len(self.prompts), 7)
+        self.assertEqual(len(self.pr.reviews), 1)
+        outputs = self.checkpoints(BatchOutputRecord)
+        self.assertEqual(
+            [(r.batch_id, r.provider_calls) for r, _ in outputs],
+            [("batch-0", 2), ("batch-1", 5)],
+        )
+        self.assertIn("3 diff hunks", outputs[1][1])
+        self.assertEqual(
+            [item["body"] for item in outputs[1][0].findings], ["Retain this finding."]
+        )
+        self.assertEqual(self.pr.reviews[0]["commit_id"], HEAD_A)
+        for prompt in self.prompts[-2:]:
+            self.assertIn("+++ b/file2", prompt)
+            self.assertNotIn("+++ b/file0", prompt)
+            self.assertNotIn("+++ b/file1", prompt)
+            self.assertNotIn("+++ b/first", prompt)
+
+    def test_invalid_output_records_cause_blocks_same_head_and_new_head_starts_fresh(
+        self,
+    ):
+        self.invalid = True
+        out = self.run_pilot(self.config)
+        self.assertEqual(out.status, "hold")
+        self.assertEqual(out.diagnostic, "v6_batch_partial:invalid_provider_output")
+        self.assertEqual(self.pr.reviews, [])
+        ((attempt, caption),) = self.checkpoints(BatchAttemptRecord)
+        self.assertEqual(attempt.status, "partial")
+        self.assertEqual(
+            attempt.provider_calls
+            + sum(r.provider_calls for r, _ in self.checkpoints(BatchOutputRecord)),
+            len(self.prompts),
+        )
+        self.assertIn("provider response", caption)
+        self.assertNotIn("invalid fixture output", caption)
+        self.assertFalse(self.checkpoints(DurableHoldRecord))
+        calls_before = len(self.prompts)
+        again = self.run_pilot(replace(self.config, run_attempt=2))
+        self.assertEqual(again.status, "hold")
+        self.assertEqual(len(self.prompts), calls_before)
+        self.assertFalse(self.checkpoints(DurableHoldRecord))
+        other = self.run_pilot(
+            replace(self.config, operation_id="verify-same-head", run_id=102)
+        )
+        self.assertEqual(other.status, "hold")
+        self.assertEqual(len(self.prompts), calls_before)
+        self.invalid = False
+        self.pr.head_sha = "e" * 40
+        self.store.live_head_sha = self.pr.head_sha
+        fresh = self.run_pilot(
+            replace(
+                self.config,
+                head_sha=self.pr.head_sha,
+                operation_id="partial-review-b",
+                run_id=101,
+            )
+        )
+        self.assertEqual(fresh.status, "completed", fresh.diagnostic)
+        self.assertEqual(len(self.prompts) - calls_before, 7)
+        self.assertEqual(len(self.pr.reviews), 1)
+
+    def test_legacy_partial_marker_alone_cannot_settle_an_old_writer_hold(
+        self,
+    ):
+        for matched in (True, False):
+            with self.subTest(matched=matched):
+                self.setUp()
+                self.invalid = True
+                self.assertEqual(self.run_pilot(self.config).status, "hold")
+                ((attempt, _),) = self.checkpoints(BatchAttemptRecord)
+                ((owner, _),) = self.checkpoints(OwnerMarkerRecord)
+                historical = replace(attempt, diagnostic="v6_batch_incomplete_coverage")
+                for comment in self.pr.comments:
+                    if attempt in extract_v6_record_markers(comment["body"]):
+                        comment["body"] = format_v6_record_marker(historical)
+                hold = DurableHoldRecord(
+                    record_id=f"hold:{owner.operation_id}:{owner.generation}:{owner.lease_epoch}",
+                    operation_id=owner.operation_id,
+                    slot_key=owner.slot_key,
+                    generation=owner.generation,
+                    lease_epoch=owner.lease_epoch,
+                    pr_head_sha=owner.pr_head_sha,
+                    reason_code=historical.diagnostic,
+                    missing_evidence=(
+                        f"batch_attempt:{historical.batch_id}:attempt:{historical.attempt}:calls:{historical.provider_calls if matched else historical.provider_calls + 1}:status:partial",
+                    ),
+                    held_at=owner.acquired_at,
+                )
+                self.pr.add_comment(format_v6_record_marker(hold))
+                self.invalid = False
+                self.store.live_head_sha = self.pr.head_sha = "e" * 40
+                prior_calls = len(self.prompts)
+                out = self.run_pilot(
+                    replace(
+                        self.config,
+                        head_sha=self.pr.head_sha,
+                        operation_id="partial-review-b",
+                        run_id=101,
+                    )
+                )
+                self.assertEqual(out.status, "hold", out.diagnostic)
+                self.assertEqual(len(self.prompts) - prior_calls, 0)
+                self.assertEqual(len(self.pr.reviews), 0)
+
+    def test_terminal_analysis_partial_still_saves_untouched_outer_batch(self):
+        self.invalid = True
+        self.invalid_path = "+++ b/first"
+        self.provider_calls_budget = 10
+        initial = self.run_pilot(self.config)
+        self.assertEqual(initial.status, "hold")
+        self.assertEqual(initial.diagnostic, "v6_batch_partial:invalid_provider_output")
+        outputs = self.checkpoints(BatchOutputRecord)
+        self.assertEqual([r.batch_id for r, _ in outputs], ["batch-1"])
+        self.assertEqual(self.pr.reviews, [])
+        self.assertLessEqual(len(self.prompts), 10)
+        before = len(self.prompts)
+        self.run_pilot(replace(self.config, run_attempt=2))
+        self.assertEqual(len(self.prompts), before)
+        self.assertEqual(len(self.checkpoints(BatchOutputRecord)), 1)
+
+    def test_remaining_without_coverage_leaves_next_push_eligible_for_full_review(self):
+        empty = self.run_pilot(replace(self.config, review_remaining=True))
+        self.assertEqual(empty.diagnostic, "v6_remaining_requires_retained_coverage")
+        self.assertFalse(self.prompts)
+        self.assertFalse(self.checkpoints(DurableHoldRecord))
+        self.store.live_head_sha = self.pr.head_sha = "e" * 40
+        out = self.run_pilot(
+            replace(
+                self.config,
+                head_sha=self.pr.head_sha,
+                operation_id="next-push",
+                run_id=101,
+            )
+        )
+        self.assertEqual(
+            (out.status, out.model_calls_started), ("completed", 7), out.diagnostic
+        )
+
+    def test_one_call_short_withholds_publication_at_original_limit(self):
+        self.provider_calls_budget = 6
+        out = self.run_pilot(self.config)
+        self.assertEqual(out.status, "hold")
+        self.assertEqual(len(self.prompts), 6)
+        self.assertEqual(out.operation_model_calls_total, 6)
+        self.assertEqual(self.pr.reviews, [])
+        self.assertEqual(
+            [r.batch_id for r, _ in self.checkpoints(BatchOutputRecord)], ["batch-0"]
+        )
+
+    def test_remaining_without_a_context_or_prior_work_does_not_lock_the_pr(self):
+        out = self.run_pilot(
+            replace(
+                self.config, fresh_analysis_context_loader=None, review_remaining=True
+            )
+        )
+        self.assertEqual(out.diagnostic, "v6_remaining_requires_retained_coverage")
+        self.assertEqual(out.model_calls_started, 0)
+        self.assertFalse(self.checkpoints(DurableHoldRecord))
+
+    def test_unknown_response_accounting_keeps_writer_hold_after_a_push(self):
+        self.uncertain = True
+        out = self.run_pilot(self.config)
+        self.assertEqual(out.status, "hold")
+        self.assertTrue(self.checkpoints(DurableHoldRecord))
+        calls = len(self.prompts)
+        self.store.live_head_sha = self.pr.head_sha = "e" * 40
+        next_head = self.run_pilot(
+            replace(
+                self.config,
+                head_sha=self.pr.head_sha,
+                operation_id="next-push",
+                run_id=101,
+            )
+        )
+        self.assertEqual(next_head.status, "hold")
+        self.assertEqual(len(self.prompts), calls)
+        self.assertEqual(self.pr.reviews, [])
+
+    def test_fully_spent_plan_on_one_head_does_not_freeze_the_next_head(self):
+        self.provider_calls_budget = 1
+        self.single_stage = True
+        initial = self.run_pilot(self.config)
+        self.assertEqual(initial.diagnostic, "review_provider_call_budget_exhausted")
+        self.assertFalse(self.checkpoints(DurableHoldRecord))
+        self.assertEqual(len(self.prompts), 1)
+        repeated = self.run_pilot(
+            replace(self.config, operation_id="verify-same-head", run_id=103)
+        )
+        self.assertEqual((repeated.status, repeated.model_calls_started), ("hold", 0))
+        self.assertEqual(len(self.prompts), 1)
+        self.store.live_head_sha = self.pr.head_sha = "e" * 40
+        new = self.run_pilot(
+            replace(
+                self.config,
+                head_sha=self.pr.head_sha,
+                operation_id="new-head",
+                run_id=101,
+            )
+        )
+        self.assertEqual((new.status, new.model_calls_started), ("hold", 1))
+        self.assertEqual(len(self.prompts), 2)
+        self.assertEqual(self.pr.reviews, [])
+
+    def test_explicit_remaining_reuses_completed_batch_with_its_own_window(self):
+        self.invalid = True
+        self.assertEqual(self.run_pilot(self.config).status, "hold")
+        self.invalid = False
+        before = len(self.prompts)
+        out = self.run_pilot(
+            replace(
+                self.config,
+                operation_id="explicit-remaining",
+                run_id=103,
+                review_remaining=True,
+            )
+        )
+        self.assertEqual(out.status, "completed", out.diagnostic)
+        self.assertEqual(len(self.pr.reviews), 1)
+        self.assertGreater(len(self.prompts), before)
+        self.assertFalse(any("+++ b/first" in p for p in self.prompts[before:]))
+
+    def test_accounted_stops_in_separate_windows_leave_the_next_push_eligible(self):
+        self.invalid = True
+        stopped = self.run_pilot(self.config)
+        remaining = self.run_pilot(
+            replace(
+                self.config, operation_id="remaining", run_id=103, review_remaining=True
+            )
+        )
+        self.assertEqual(stopped.diagnostic, "v6_batch_partial:invalid_provider_output")
+        self.assertEqual(remaining.diagnostic, stopped.diagnostic)
+        attempts = [record for record, _ in self.checkpoints(BatchAttemptRecord)]
+        self.assertEqual(len({a.operation_id for a in attempts}), 2)
+        self.assertEqual({a.batch_id for a in attempts}, {"batch-1"})
+        self.assertTrue(all(a.confirmed_analysis_stop for a in attempts))
+        calls = len(self.prompts)
+        verify = self.run_pilot(replace(self.config, operation_id="verify", run_id=104))
+        self.assertEqual(
+            (verify.diagnostic, verify.model_calls_started), (stopped.diagnostic, 0)
+        )
+        self.assertEqual(len(self.prompts), calls)
+        self.assertFalse(self.checkpoints(DurableHoldRecord))
+        self.assertFalse(self.pr.reviews)
+        self.invalid = False
+        self.store.live_head_sha = self.pr.head_sha = "e" * 40
+        out = self.run_pilot(
+            replace(
+                self.config, head_sha=self.pr.head_sha, operation_id="push", run_id=105
+            )
+        )
+        self.assertEqual((out.status, out.model_calls_started), ("completed", 7))
+        self.assertEqual([r["commit_id"] for r in self.pr.reviews], [self.pr.head_sha])
+
+    def test_interrupted_sibling_stays_held_on_same_head_and_after_push(self):
+        for new_head, explicit in ((False, False), (True, False), (False, True)):
+            with self.subTest(new_head=new_head, explicit=explicit):
+                self.setUp()
+                self.invalid = True
+                self.invalid_path = "+++ b/first"
+                self.provider_calls_budget = 10
+                self.interrupt_after = 5
+                with self.assertRaises(InterruptedErrorDuringJob):
+                    self.run_pilot(self.config)
+                self.assertEqual(len(self.checkpoints(BatchAttemptRecord)), 1)
+                self.assertEqual(len(self.prompts), 5)
+                self.invalid = False
+                self.interrupt_after = None
+                if new_head:
+                    self.store.live_head_sha = self.pr.head_sha = "e" * 40
+                again = self.run_pilot(
+                    replace(
+                        self.config,
+                        operation_id="next-op",
+                        head_sha=self.pr.head_sha,
+                        run_id=101,
+                        review_remaining=explicit,
+                    )
+                )
+                self.assertEqual(again.status, "hold", again.diagnostic)
+                self.assertEqual(len(self.prompts), 5)
+                self.assertEqual(self.pr.reviews, [])
+
+    def stop_after_next_output(self, config):
+        original_handle = self.pr.handle_app
+
+        def interrupt_after_output(call):
+            response = original_handle(call)
+            payload = call.get("body") or {}
+            if call["method"] == "POST" and any(
+                isinstance(r, BatchOutputRecord)
+                for r in extract_v6_record_markers(payload.get("body", ""))
+            ):
+                raise InterruptedErrorDuringJob()
+            return response
+
+        with mock.patch.object(
+            self.pr, "handle_app", side_effect=interrupt_after_output
+        ):
+            with self.assertRaises(InterruptedErrorDuringJob):
+                self.run_pilot(config)
+
+    def test_new_operation_resumes_a_confirmed_output_before_the_next_dispatch(self):
+        self.stop_after_next_output(self.config)
+        self.assertEqual(len(self.prompts), 2)
+        out = self.run_pilot(
+            replace(self.config, operation_id="verification", run_id=102)
+        )
+        self.assertEqual(out.status, "completed", out.diagnostic)
+        self.assertEqual((out.model_calls_started, len(self.prompts)), (5, 7))
+        self.assertFalse(any("+++ b/first" in p for p in self.prompts[2:]))
+        self.assertEqual(len(self.pr.reviews), 1)
+
+    def test_completed_remaining_output_settles_an_earlier_accounted_batch(self):
+        self.invalid = True
+        self.assertEqual(self.run_pilot(self.config).status, "hold")
+        self.invalid = False
+        self.stop_after_next_output(
+            replace(
+                self.config, operation_id="remaining", run_id=103, review_remaining=True
+            )
+        )
+        self.assertFalse(self.pr.reviews)
+        self.assertEqual(
+            [r.batch_id for r, _ in self.checkpoints(BatchOutputRecord)],
+            ["batch-0", "batch-1"],
+        )
+        out = self.run_pilot(replace(self.config, operation_id="verify", run_id=104))
+        self.assertEqual((out.status, out.model_calls_started), ("completed", 0))
+        self.assertFalse(self.checkpoints(DurableHoldRecord))
+        self.assertEqual([r["commit_id"] for r in self.pr.reviews], [HEAD_A])
+
+    def test_newer_failed_rescan_supersedes_older_output_until_that_batch_completes(
+        self,
+    ):
+        self.provider_calls_budget = 10
+        self.stop_after_next_output(self.config)
+        self.invalid = True
+        self.invalid_path = "+++ b/first"
+        rescan = self.run_pilot(
+            replace(
+                self.config,
+                event=GitHubEventKind.ISSUE_COMMENT,
+                operation_id="full-rescan",
+                run_id=102,
+                workflow_operation=WorkflowOperation(
+                    HEAD_A, "review", lambda: None, 17, full_rescan=True
+                ),
+            )
+        )
+        self.assertEqual(rescan.diagnostic, "v6_batch_partial:invalid_provider_output")
+        self.assertEqual(
+            [r.batch_id for r, _ in self.checkpoints(BatchOutputRecord)],
+            ["batch-0", "batch-1"],
+        )
+        self.invalid = False
+        for cfg in (
+            replace(self.config, operation_id="verify", run_id=103),
+            replace(self.config, run_attempt=2, run_id=104),
+        ):
+            out = self.run_pilot(cfg)
+            self.assertEqual(
+                (out.diagnostic, out.model_calls_started), (rescan.diagnostic, 0)
+            )
+            self.assertFalse(self.pr.reviews)
+            self.assertFalse(self.checkpoints(DurableHoldRecord))
+        before = len(self.prompts)
+        done = self.run_pilot(
+            replace(
+                self.config, operation_id="remaining", run_id=105, review_remaining=True
+            )
+        )
+        self.assertEqual((done.status, done.model_calls_started), ("completed", 2))
+        self.assertTrue(all("+++ b/first" in p for p in self.prompts[before:]))
+        self.assertEqual([r["commit_id"] for r in self.pr.reviews], [HEAD_A])
+
+    def test_remaining_finishes_newer_rescan_after_an_earlier_published_review(self):
+        self.provider_calls_budget = 10
+        self.assertEqual(self.run_pilot(self.config).status, "completed")
+        self.assertEqual(len(self.pr.reviews), 1)
+        self.invalid = True
+        self.invalid_path = "+++ b/first"
+        rescan = self.run_pilot(
+            replace(
+                self.config,
+                event=GitHubEventKind.ISSUE_COMMENT,
+                operation_id="rescan-after-publication",
+                run_id=102,
+                workflow_operation=WorkflowOperation(
+                    HEAD_A, "review", lambda: None, 17, full_rescan=True
+                ),
+            )
+        )
+        self.assertEqual(rescan.diagnostic, "v6_batch_partial:invalid_provider_output")
+        self.invalid = False
+        remaining = replace(
+            self.config, operation_id="remaining", run_id=103, review_remaining=True
+        )
+        before = len(self.prompts)
+        done = self.run_pilot(remaining)
+        self.assertEqual(
+            (done.status, done.model_calls_started), ("completed", 2), done.diagnostic
+        )
+        self.assertTrue(all("+++ b/first" in p for p in self.prompts[before:]))
+        review_ids = [r["id"] for r in self.pr.reviews]
+        self.assertEqual(len(set(review_ids)), 2)
+        for request in (
+            replace(remaining, run_attempt=2),
+            replace(remaining, operation_id="later", run_id=104),
+        ):
+            self.assertEqual(self.run_pilot(request).model_calls_started, 0)
+            self.assertEqual([r["id"] for r in self.pr.reviews], review_ids)
+
+    def test_remaining_after_publication_uses_only_independently_accounted_plans(self):
+        self.provider_calls_budget = 10
+        self.assertEqual(self.run_pilot(self.config).status, "completed")
+        original_plan, _ = self.checkpoints(BatchPlanRecord)[0]
+        legacy = replace(original_plan, record_id="legacy-plan", operation_id="legacy")
+        original_output, _ = self.checkpoints(BatchOutputRecord)[-1]
+        legacy_output = replace(
+            original_output,
+            record_id="legacy-output",
+            operation_id=legacy.operation_id,
+            plan_sha256=canonical_sha256(record_to_dict(legacy)),
+        )
+        for record in (legacy, legacy_output):
+            self.pr.add_comment(format_v6_record_marker(record), is_app=True)
+        self.stop_after_next_output(
+            replace(
+                self.config,
+                event=GitHubEventKind.ISSUE_COMMENT,
+                operation_id="full-rescan",
+                run_id=102,
+                workflow_operation=WorkflowOperation(
+                    HEAD_A, "review", lambda: None, 17, full_rescan=True
+                ),
+            )
+        )
+        before = len(self.prompts)
+        out = self.run_pilot(
+            replace(
+                self.config, operation_id="remaining", run_id=103, review_remaining=True
+            )
+        )
+        self.assertEqual(out.status, "completed", out.diagnostic)
+        self.assertGreater(out.model_calls_started, 0)
+        new_work = "\n".join(self.prompts[before:])
+        self.assertNotIn("+++ b/first", new_work)
+        for path in ("file0", "file1", "file2"):
+            self.assertIn("+++ b/" + path, new_work)
+        self.assertEqual(len(self.pr.reviews), 2)

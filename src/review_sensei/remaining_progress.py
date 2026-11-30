@@ -79,15 +79,12 @@ def validate_execution_receipt(result):
         )
 
 
-def remaining_progress_proof(
-    parent: ReviewResult, child: ReviewResult
-) -> dict[str, object] | None:
-    """Require a strict extension of the exact finite inventory and obligations."""
+def extends_remaining_coverage(parent: ReviewResult, child: ReviewResult) -> bool:
+    """Check that the same review gained coverage without losing any obligation."""
     before, after = parent.coverage, child.coverage
     if (
-        child.bounded_work_receipt is None
-        or parent.review_status != "partial"
-        or child.review_status != "partial"
+        parent.review_status != "partial"
+        or child.review_status not in {"partial", "complete"}
         or before is None
         or after is None
         or not before.enumeration_complete
@@ -97,9 +94,8 @@ def remaining_progress_proof(
         or (parent.provider, parent.model, parent.work_policy_digest)
         != (child.provider, child.model, child.work_policy_digest)
     ):
-        return None
+        return False
 
-    validate_execution_receipt(child)
     inventory, reviewed = coverage_units(before)
     next_inventory, next_reviewed = coverage_units(after)
     if (
@@ -107,7 +103,7 @@ def remaining_progress_proof(
         or set(before.enumerated_paths) != set(after.enumerated_paths)
         or not reviewed < next_reviewed
     ):
-        return None
+        return False
     # Full canonical obligations, including classification and human proposals,
     # must survive; counts or a model's "resolved" assertion are insufficient.
     for field in ("comments", "learning_proposals", "finding_lifecycles"):
@@ -116,7 +112,21 @@ def remaining_progress_proof(
         )
         new = Counter(evidence_digest(item.to_dict()) for item in getattr(child, field))
         if old - new:
-            return None
+            return False
+    return child.review_status != "complete" or after.fully_reviewed
+
+
+def remaining_progress_proof(
+    parent: ReviewResult, child: ReviewResult
+) -> dict[str, object] | None:
+    """Require a strict, receipted extension of the exact unfinished inventory."""
+    if child.review_status != "partial" or child.bounded_work_receipt is None:
+        return None
+    validate_execution_receipt(child)
+    if not extends_remaining_coverage(parent, child):
+        return None
+    inventory, reviewed = coverage_units(parent.coverage)
+    _, next_reviewed = coverage_units(child.coverage)
     return {
         "schema_version": "1.0",
         "parent_digest": parent.content_digest(),

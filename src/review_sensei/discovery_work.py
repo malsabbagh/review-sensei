@@ -381,6 +381,7 @@ def discover(
     failed = False
     actual_failure = False
     clean_limit_stop = False
+    analysis_accounted = True
     comment_stage = False
     scope_wave_used = not allow_expansion
     context_diagnostics: list[dict[str, object]] = []
@@ -767,6 +768,10 @@ def discover(
                 exc, (ReviewFormatError, json.JSONDecodeError)
             ),
         )
+        analysis_accounted &= (
+            execution.attempt_accounting_complete
+            and execution.response_bytes_reserved == 0
+        )
         scopes = tuple(
             dict.fromkeys(
                 scope
@@ -865,12 +870,20 @@ def discover(
                         == value
                     ),
                 )
+                analysis_accounted &= (
+                    bridge.attempt_accounting_complete
+                    and bridge.response_bytes_reserved == 0
+                )
+                for _, reason in bridge.pending:
+                    refusal_reasons[reason] = refusal_reasons.get(reason, 0) + 1
                 failed_bridge_ids = set(bridge.pending_ids)
                 bridge_pending.extend(
                     scope
                     for scope in scopes
                     if "bridge:" + evidence_digest(scope.to_dict()) in failed_bridge_ids
                 )
+            if bridge_pending:
+                refusal_reasons["scope-expansion-pending"] = len(bridge_pending)
             for scope in bridge_pending:
                 actual_failure = True
                 failed = True
@@ -1186,6 +1199,8 @@ def discover(
         pull_request_number=request.pull_request_number,
         diagnostic=run_diagnostic,
         context_admission=context_admission,
+        pending_reasons=tuple(sorted(refusal_reasons)),
+        analysis_accounted=analysis_accounted and coverage.enumeration_complete,
         bounded_stop=(
             status == "partial"
             and clean_limit_stop

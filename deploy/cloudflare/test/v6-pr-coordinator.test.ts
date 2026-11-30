@@ -5477,6 +5477,10 @@ describe("v6 resumable Gate 2 reconciliation", () => {
     const validMarker = `<!-- reviewsensei:v6:record sha256=${ledgerSha} payload=${escapedLedger} -->`;
     const parsed = await parseAndVerifyPrLedgerMarker(validMarker);
     expect(parsed).toEqual({ sha256: ledgerSha, payload: ledgerPayload });
+    const captioned = validMarker + "\n\nReviewSensei saved a batch result covering 2 diff hunks.";
+    expect(await parseAndVerifyPrLedgerMarker(captioned)).toEqual(parsed);
+    expect(await parseAndVerifyPrLedgerMarker(captioned + "\n" + validMarker)).toBeNull();
+    expect(await parseAndVerifyPrLedgerMarker(captioned + "x".repeat(65536))).toBeNull();
 
     const invalidUnescapedOpen = `<!-- reviewsensei:v6:record sha256=${ledgerSha} payload={"summary":"<!-- x"} -->`;
     const invalidUnescapedClose = `<!-- reviewsensei:v6:record sha256=${ledgerSha} payload={"summary":"x -->"} -->`;

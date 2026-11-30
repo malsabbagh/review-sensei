@@ -2044,6 +2044,10 @@ class V6PilotRunner:
                         and config.workflow_operation.review_remaining
                     )
                 ),
+                full_rescan=(
+                    config.workflow_operation is not None
+                    and config.workflow_operation.full_rescan
+                ),
             )
 
             def verify_approval_write(endpoint: str, path: str) -> None:

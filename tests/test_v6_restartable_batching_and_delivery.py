@@ -69,6 +69,7 @@ from review_sensei_github.v6_recovery_ledger import (
     WriterOwnershipProof,
     canonical_sha256,
     extract_v6_record_markers,
+    format_v6_record_comment,
     format_v6_record_marker,
     parse_v6_record_marker,
     record_to_dict,
@@ -2197,6 +2198,52 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
         assert isinstance(res, RecoveryHold)
         self.assertEqual(res.blocker, "stale_detail_receipt_payload_mismatch")
 
+    def test_caption_size_counts_against_comment_limit_and_legacy_marker_stays_readable(
+        self,
+    ):
+        from review_sensei_github.v6_recovery_ledger import V6LedgerIntegrityError
+
+        output = BatchOutputRecord(
+            record_id="out",
+            operation_id="op",
+            batch_id="one",
+            plan_sha256="d" * 64,
+            hunk_ids_reviewed=("one",),
+            findings=(),
+            summary="",
+            provider="fixture",
+        )
+        headroom = MAX_MARKER_ENCODED_BYTES - len(
+            format_v6_record_comment(output).encode()
+        )
+        fitting = replace(output, summary="x" * headroom)
+        body = format_v6_record_comment(fitting)
+        self.assertEqual(len(body.encode()), MAX_MARKER_ENCODED_BYTES)
+        self.assertEqual(extract_v6_record_markers(body), (fitting,))
+        larger = replace(fitting, summary=fitting.summary + "x")
+        self.assertEqual(
+            extract_v6_record_markers(format_v6_record_marker(larger)), (larger,)
+        )
+        with self.assertRaises(V6LedgerIntegrityError) as exc:
+            format_v6_record_comment(larger)
+        self.assertEqual(exc.exception.diagnostic, "v6_marker_too_large")
+
+    def test_caption_never_displaces_a_valid_unsplittable_maintainer_state(self):
+        from review_sensei_github.v6_maintainer_commands import (
+            format_maintainer_state_comment,
+        )
+        from review_sensei_github.v6_recovery_ledger import MaintainerStateRecord
+
+        state = MaintainerStateRecord(
+            record_id="state", operation_id="op", pr_head_sha=HEAD_A
+        )
+        space = MAX_MARKER_ENCODED_BYTES - len(format_v6_record_marker(state).encode())
+        full = replace(state, record_id=state.record_id + "a" * space)
+        marker = format_v6_record_marker(full)
+        self.assertEqual(len(marker.encode()), MAX_MARKER_ENCODED_BYTES)
+        self.assertEqual(format_maintainer_state_comment(full), marker)
+        self.assertEqual(extract_v6_record_markers(marker), (full,))
+
     def test_batch_attempt_record_marker_roundtrip(self) -> None:
         from review_sensei.errors import ReviewInputError
 
@@ -2400,6 +2447,18 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
         self.assertEqual(attempt_recs[0].status, "partial")
         self.assertEqual(attempt_recs[0].diagnostic, "v6_batch_incomplete_coverage")
         self.assertFalse(any("batch-output:" in c["body"] for c in pr_a.comments))
+        captions = {
+            type(record): body.split("-->", 1)[1].strip()
+            for comment in pr_a.comments
+            for body in (comment["body"],)
+            for record in extract_v6_record_markers(body)
+        }
+        self.assertEqual(
+            captions[BatchPlanRecord],
+            "ReviewSensei planned 2 batches covering 2 diff hunks.",
+        )
+        self.assertIn("starting a batch", captions[BatchDispatchRecord])
+        self.assertIn("2 provider calls", captions[BatchAttemptRecord])
 
         # Normal cold rerun holds with 0 extra provider calls and preserves calls:2 count!
         res_a2 = eng_a1.recover_and_publish(req_a)
@@ -2856,6 +2915,16 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                 self.assertEqual(out1_p.operation_model_calls_total, 2)
                 self.assertEqual(report1_r1["model_calls_started"], 2)
                 self.assertEqual(report1_r1["operation_model_calls_total"], 2)
+                self.assertTrue(
+                    any(
+                        "on hold" in item["body"].split("-->", 1)[-1]
+                        for item in pr1_p.comments
+                        if any(
+                            isinstance(r, DurableHoldRecord)
+                            for r in extract_v6_record_markers(item["body"])
+                        )
+                    )
+                )
 
                 out1_p2 = V6PilotRunner(
                     coordinator=client1_p,
