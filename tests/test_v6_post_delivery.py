@@ -1594,6 +1594,9 @@ class V6PostDeliveryTests(unittest.TestCase):
         self.assertIsNone(out_media_nocov.approval_review_id)
 
     def test_uncertain_lifecycle_requires_each_member_disposition(self) -> None:
+        from review_sensei_github.v6_fresh_analysis import (
+            _review_result_to_unresolved_payload,
+        )
         from review_sensei_github.v6_post_delivery import _apply_maintainer_clearances
 
         first, second = (
@@ -1607,7 +1610,9 @@ class V6PostDeliveryTests(unittest.TestCase):
             provider="fixture",
             comments=(first, second),
             finding_lifecycles=(group,),
+            review_status="complete",
         )
+        payloads, _ = _review_result_to_unresolved_payload(result, diff_sha256="d" * 64)
         instances = [finding_instance_fingerprint(c) for c in result.comments]
         for disposed, expected_human, expected_state in (
             ([concern], [True, True], "uncertain"),
@@ -1624,6 +1629,49 @@ class V6PostDeliveryTests(unittest.TestCase):
                 [c.needs_human for c in effective.comments], expected_human
             )
             self.assertEqual(effective.finding_lifecycles[0].state, expected_state)
+
+            gh = _FakeGitHub()
+            decisions = tuple(
+                V6MaintainerDisposition(
+                    fingerprint=fp,
+                    head_sha=HEAD_A,
+                    actor="maintainer",
+                    action="dismiss",
+                    reason="Reviewed",
+                    recorded_at="2026-01-01T00:00:00Z",
+                )
+                for fp in disposed
+            )
+            outcome = run_v6_post_delivery(
+                dual_client=gh.client()[0],
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PUBLIC,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                capabilities=("check_publish", "review_publish"),
+                outcome_status="completed",
+                recovery_outcome=None,
+                review_published_payloads=payloads,
+                maintainer_state=V6MaintainerState(
+                    head_sha=HEAD_A, dispositions=decisions
+                ),
+                reassessed_human_fingerprints=(concern,),
+                configuration=_config_with_reviews("auto-approve"),
+                approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                expected_bot_user_id=BOT_USER_ID,
+            )
+            pending = any(expected_human)
+            self.assertEqual(
+                outcome.check_conclusion, "action_required" if pending else "success"
+            )
+            self.assertEqual("human_adjudication_open" in outcome.diagnostics, pending)
+            self.assertEqual(outcome.approval_review_id is None, pending)
         self.assertEqual(result.finding_lifecycles, (group,))
 
     def test_apply_maintainer_clearances_does_not_misalign_raw_fingerprints(

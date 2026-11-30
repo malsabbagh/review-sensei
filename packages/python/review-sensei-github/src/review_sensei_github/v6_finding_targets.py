@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from functools import cached_property
 
 from review_sensei.context import finding_lifecycle_for_comment
-from review_sensei.errors import ReviewInputError
 from review_sensei.human_assessment import finding_instance_fingerprint
 from review_sensei.models import ReviewComment
 from review_sensei.presentation import assign_finding_identifiers
@@ -54,13 +53,10 @@ class FindingTargets:
 
     @cached_property
     def _labels(self) -> dict[str, str]:
-        # Include legacy digests when extending colliding display prefixes.
-        try:
-            return assign_finding_identifiers(self.by_digest)
-        except ReviewInputError:
-            # The short-ID vocabulary has finite width. Full fingerprints are
-            # already valid targets and need no prefix assignment.
-            return {fp: fp for fp in self.by_digest}
+        # A full-digest fallback for one collision must preserve unrelated printed IDs.
+        return assign_finding_identifiers(
+            self.by_digest, full_fingerprint_on_collision=True
+        )
 
     def identifiers(self) -> dict[str, str]:
         return {fp: self._labels[fp] for fp in sorted(self.instances)}

@@ -232,8 +232,10 @@ def finding_identifier(fingerprint: str, *, hex_digits: int = _FINDING_ID_HEX) -
     return f"{FINDING_ID_PREFIX}{fingerprint[:hex_digits].upper()}"
 
 
-def assign_finding_identifiers(fingerprints: Iterable[str]) -> dict[str, str]:
-    """Assign unique stable IDs, extending only genuinely colliding prefixes."""
+def assign_finding_identifiers(
+    fingerprints: Iterable[str], *, full_fingerprint_on_collision: bool = False
+) -> dict[str, str]:
+    """Widen colliding IDs, optionally using full digests for unresolved collisions."""
 
     unique = list(dict.fromkeys(fingerprints))
     lengths = dict.fromkeys(unique, _FINDING_ID_HEX)
@@ -259,7 +261,14 @@ def assign_finding_identifiers(fingerprints: Iterable[str]) -> dict[str, str]:
                     )
                     widened = True
         if not widened:
-            raise ReviewInputError("finding identifier collision cannot be resolved")
+            if not full_fingerprint_on_collision:
+                raise ReviewInputError(
+                    "finding identifier collision cannot be resolved"
+                )
+            for group in collisions:
+                for fingerprint in group:
+                    identifiers[fingerprint] = fingerprint
+            return identifiers
 
 
 def _code_spans(line: str) -> list[tuple[str, bool]]:

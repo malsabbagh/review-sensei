@@ -1,6 +1,7 @@
 import json
 import unittest
 
+from review_sensei.errors import ReviewInputError
 from review_sensei.models import ReviewComment, ReviewResult
 from review_sensei.presentation import (
     ADVISORY_STATE,
@@ -84,6 +85,17 @@ class FindingIdentifierTests(unittest.TestCase):
         # A non-colliding fingerprint keeps the short readable form.
         single = assign_finding_identifiers([FINGERPRINT])
         self.assertEqual(single[FINGERPRINT], "RS-012345")
+
+    def test_full_digest_fallback_is_opt_in_and_local_to_the_collision(self):
+        left = "a" * 16 + "0" * 48
+        right = "a" * 16 + "1" * 48
+        digests = (left, right, FINGERPRINT)
+        with self.assertRaises(ReviewInputError):
+            assign_finding_identifiers(digests)
+        self.assertEqual(
+            assign_finding_identifiers(digests, full_fingerprint_on_collision=True),
+            {left: left, right: right, FINGERPRINT: "RS-012345"},
+        )
 
 
 class FindingRenderingTests(unittest.TestCase):

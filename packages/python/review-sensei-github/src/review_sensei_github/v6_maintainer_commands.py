@@ -1184,24 +1184,18 @@ def _resolve_disposition_targets(
         if len(prefix) < minimum or re.fullmatch("[a-f0-9]{1,64}", prefix) is None:
             return [], "v6_disposition_target_invalid", "Invalid finding target."
         matches = history.matching_prefix(prefix, displayed=token in references)
-        if len(matches) > 1:
-            choices = ", ".join(labels[fp] for fp in sorted(matches & current))
-            return (
-                [],
-                "v6_disposition_target_ambiguous",
-                f"Finding target `{token}` matches multiple findings on head `{snapshot.head_sha[:12]}`. "
-                + (
-                    f"Use an individual finding ID ({choices})."
-                    if choices
-                    else "None are current."
-                ),
-            )
-        if not matches & current:
+        current_matches = matches & current
+        if not current_matches:
             warning = snapshot.manifest_warning
             note = f"\n\n{warning}" if warning else ""
-            if not matches and earlier.matching_prefix(
-                prefix, displayed=token in references
-            ):
+            if matches:
+                return (
+                    [],
+                    "v6_disposition_target_superseded",
+                    f"Finding target `{token.strip()}` appears only in superseded review evidence on head `{snapshot.head_sha[:12]}`. "
+                    f"See review status for current findings.{note}",
+                )
+            if earlier.matching_prefix(prefix, displayed=token in references):
                 return (
                     [],
                     "v6_disposition_target_earlier_head",
@@ -1213,6 +1207,14 @@ def _resolve_disposition_targets(
                 "v6_disposition_target_not_found",
                 f"Finding `{token}` was not found among verified App-authored findings on head "
                 f"`{snapshot.head_sha[:12]}` (available: {available}).{note}",
+            )
+        if len(matches) > 1:
+            choices = ", ".join(labels[fp] for fp in sorted(current_matches))
+            return (
+                [],
+                "v6_disposition_target_ambiguous",
+                f"Finding target `{token}` matches multiple findings on head `{snapshot.head_sha[:12]}`. "
+                f"Use an individual finding ID ({choices}).",
             )
         instance = matches.pop()
         if instance not in seen:

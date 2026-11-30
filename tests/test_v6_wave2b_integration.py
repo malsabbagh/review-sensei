@@ -138,6 +138,7 @@ class _Wave2BHarness(unittest.TestCase):
         self.pr = _SimulatedPRSurface(
             head_sha=HEAD_A, enable_v6_post_delivery_graphql=True
         )
+        self._next_thread_index = 0
         self.now = 1_764_380_000.0
         self.store = _SimulatedCoordinatorStore(clock=lambda: self.now, pr=self.pr)
         self.coordinator = V6CoordinatorClient(
@@ -436,11 +437,13 @@ class _Wave2BHarness(unittest.TestCase):
             self.pr.add_comment(format_v6_record_marker(entry), is_app=True)
         fps: list[str] = []
         published = iter(env["comments"])
-        for idx, c in enumerate(comments, start=len(self.pr.review_threads)):
+        for c in comments:
             inst_fp = finding_instance_fingerprint(c)
             fps.append(inst_fp)
             if c.line is not None:
                 thread_body = next(published)["body"]
+                idx = self._next_thread_index
+                self._next_thread_index += 1
                 self.pr.review_threads.append(
                     {
                         "id": f"THREAD-{idx + 1}",
@@ -472,6 +475,24 @@ class _Wave2BHarness(unittest.TestCase):
 
 class V6Wave2BIntegrationTests(_Wave2BHarness):
     """End-to-end integration tests for Gaps #2, #3, and #9."""
+
+    def test_mixed_placement_across_review_heads_keeps_distinct_thread_ids(
+        self,
+    ) -> None:
+        file_finding = ReviewComment(
+            "report.txt", None, "Name the report.", side="FILE"
+        )
+        inline = ReviewComment("report.txt", 2, "Include the units.")
+        self._seed_review_envelope_and_thread(
+            comments=(file_finding, inline), review_head="e" * 40
+        )
+        self._seed_review_envelope_and_thread(comments=(inline,))
+        first, second = self.pr.review_threads
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertNotEqual(
+            first["comments"]["nodes"][0]["databaseId"],
+            second["comments"]["nodes"][0]["databaseId"],
+        )
 
     def _verify(self, source_id: int) -> tuple[int, dict[str, Any]]:
         self.source_comment.update(id=source_id, body="@reviewsensei verify")

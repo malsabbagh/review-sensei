@@ -1132,6 +1132,9 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         result = ReviewResult(
             summary="Updated report", provider="fixture", comments=(latest,)
         )
+        other_head = _unresolved_record(
+            head_sha=HEAD_B, op_id="other-head", findings=[earlier.to_dict()]
+        )
         for history in (
             (_unresolved_record(findings=[earlier.to_dict()]),),
             (plan, output),
@@ -1139,7 +1142,7 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         ):
             comments = [
                 _app_comment(format_v6_record_marker(r), comment_id=i)
-                for i, r in enumerate((*history, old, new_plan, saved), 1)
+                for i, r in enumerate((other_head, *history, old, new_plan, saved), 1)
             ]
             for scope in (HEAD_A, None):
                 state = load_v6_maintainer_state(
@@ -1173,12 +1176,20 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
             ambiguous = run(f"@reviewsensei override RS-{concern[:6]}")
             self.assertEqual(ambiguous.diagnostic, "v6_disposition_target_ambiguous")
             self.assertIsNone(ambiguous.state_record)
-            self.assertEqual(
-                run(
-                    f"@reviewsensei override {finding_instance_fingerprint(earlier)}"
-                ).diagnostic,
-                "v6_disposition_target_not_found",
+            superseded = run(
+                f"@reviewsensei override {finding_instance_fingerprint(latest)} "
+                f"{finding_instance_fingerprint(earlier)}"
             )
+            self.assertEqual(superseded.diagnostic, "v6_disposition_target_superseded")
+            self.assertIsNone(superseded.state_record)
+            self.assertFalse(superseded.resolved_fingerprints)
+            self.assertIn("superseded", superseded.reply_body)
+            self.assertIn(finding_instance_fingerprint(earlier), superseded.reply_body)
+            self.assertNotIn(
+                finding_instance_fingerprint(latest), superseded.reply_body
+            )
+            self.assertNotIn(earlier.body, superseded.reply_body)
+            self.assertNotIn(earlier.path, superseded.reply_body)
 
         foreign_plan = replace(plan, pr_head_sha=HEAD_B)
         for history in (
@@ -1251,15 +1262,16 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         ]
         for order in (rows, list(reversed(rows))):
 
-            def run(body: str):
+            def run(body: str, *updates: UnresolvedResultRecord):
                 return execute_v6_maintainer_command(
                     body=body,
                     actor="maintainer",
                     actor_association="OWNER",
                     head_sha=HEAD_A,
                     comments=[
-                        _app_comment(
-                            format_v6_record_marker(_unresolved_record(findings=order))
+                        _app_comment(format_v6_record_marker(r), comment_id=i)
+                        for i, r in enumerate(
+                            (_unresolved_record(findings=order), *updates), 1
                         )
                     ],
                     expected_app_id=APP_ID,
@@ -1284,6 +1296,48 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
                 run(f"@reviewsensei override {old_right}").resolved_fingerprints,
                 (right_fp,),
             )
+
+            # Introduce a 16-digit collision in a different eight-digit prefix
+            # of the same six-digit family. The previously printed left ID survives.
+            added = ReviewComment("report.txt", 3, "Include the total.", blocking=True)
+            extended_rows = [
+                *order,
+                {**added.to_dict(), "fingerprint": old_right[:16] + "f" * 48},
+            ]
+            update = _unresolved_record(op_id="next", findings=extended_rows)
+            self.assertIn(
+                f"`{longer_id}` report.txt:2 (LEFT)",
+                run("@reviewsensei review status", update).reply_body,
+            )
+            self.assertEqual(
+                run(
+                    f"@reviewsensei override {longer_id}", update
+                ).resolved_fingerprints,
+                (left_fp,),
+            )
+            collision = run(
+                f"@reviewsensei override {longer_id} RS-{old_right[:16]}", update
+            )
+            self.assertEqual(collision.diagnostic, "v6_disposition_target_ambiguous")
+            self.assertIsNone(collision.state_record)
+            unprinted = run(f"@reviewsensei override RS-{right_fp[:8]}", update)
+            self.assertEqual(unprinted.diagnostic, "v6_disposition_target_not_found")
+
+            # The old left ID itself now names two distinct instances.
+            sibling = ReviewComment("report.txt", 4, "List the units.", blocking=True)
+            collision = run(
+                f"@reviewsensei override {longer_id}",
+                update,
+                _unresolved_record(
+                    op_id="last",
+                    findings=[
+                        *extended_rows,
+                        {**sibling.to_dict(), "fingerprint": left_fp[:8] + "f" * 56},
+                    ],
+                ),
+            )
+            self.assertEqual(collision.diagnostic, "v6_disposition_target_ambiguous")
+            self.assertIsNone(collision.state_record)
 
     def test_coverage_and_media_acceptance_and_auth_checks(self) -> None:
         plan = BatchPlanRecord(
