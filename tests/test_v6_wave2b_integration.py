@@ -1479,11 +1479,10 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         )
         self.assertIn(":command:420:verify", self.pr.reviews[0]["body"])
 
-    def _assert_full_review_rereads_completed_batch(self, kind: str) -> None:
+    def _interrupt_after_batch_output(self) -> None:
         class InterruptedAfterOutput(BaseException):
             pass
 
-        context = self._fresh_context()
         original = self.pr.handle_app
 
         def interrupt_after_output(call):
@@ -1496,17 +1495,151 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
                 raise InterruptedAfterOutput()
             return response
 
+        with (
+            patch.object(self.pr, "handle_app", side_effect=interrupt_after_output),
+            self.assertRaises(InterruptedAfterOutput),
+        ):
+            self._invoke_cli("pull_request")
+        self.assertFalse(self.pr.reviews)
+
+    def test_verify_restores_completed_sibling_blocker_before_publication(self) -> None:
+        context = replace(self._fresh_context(), repository_id=REPO_ID)
+        first = context.planned_batches[0]
+        second_diff = "@@ -1 +1 @@\n-before\n+after"
+        second = replace(
+            first,
+            batch_id="batch-001",
+            diff_text=second_diff,
+            diff_sha256=canonical_sha256(second_diff),
+            prompt_bytes=len(second_diff.encode()),
+            paths=("src/b.py",),
+            primary_hunk_ids=("h1",),
+            parent_hunk_ids=("h1",),
+        )
+        inventory = (
+            *context.inventory,
+            {**context.inventory[0], "path": "src/b.py", "hunk_ids": ["h1"]},
+        )
+        context = replace(
+            context,
+            planned_batches=(first, second),
+            inventory=inventory,
+            inventory_sha256=canonical_sha256(inventory),
+            combined_diff_sha256=canonical_sha256((first.diff_text, second.diff_text)),
+            all_expected_hunk_ids=("h0", "h1"),
+        )
+        clean = context.service.review.return_value
+        blocker = ReviewComment(
+            path="src/a.py",
+            line=2,
+            body="Retain the validated value.",
+            severity="low",
+            blocking=True,
+        )
+        context.service.review.side_effect = [
+            replace(clean, comments=(blocker,)),
+            clean,
+        ]
         with patch(
             "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
             return_value=context,
         ):
-            with (
-                patch.object(self.pr, "handle_app", side_effect=interrupt_after_output),
-                self.assertRaises(InterruptedAfterOutput),
-            ):
-                self._invoke_cli("pull_request")
+            self._interrupt_after_batch_output()
             self.assertEqual(context.service.review.call_count, 1)
-            self.assertFalse(self.pr.reviews)
+            self.source_comment.update(id=421, body="@reviewsensei verify")
+            with patch.object(
+                self.pr, "handle_app", wraps=self.pr.handle_app
+            ) as writes:
+                rc, out = self._invoke_cli("issue_comment")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual((out["status"], out["model_calls_started"]), ("completed", 1))
+        self.assertEqual(
+            [call.args[0].diff for call in context.service.review.call_args_list],
+            [first.diff_text, second.diff_text],
+        )
+        self.assertEqual(
+            (out["check_conclusion"], [r["state"] for r in self.pr.reviews]),
+            ("failure", ["COMMENTED"]),
+        )
+        self.assertNotIn("approval_review_id", out)
+        (native,) = [
+            call.args[0]["body"]
+            for call in writes.call_args_list
+            if call.args[0]["method"] == "POST"
+            and call.args[0]["path"].endswith("/reviews")
+        ]
+        self.assertIn(" blocking=true -->", native["comments"][0]["body"])
+
+    def test_verify_withholds_approval_for_unclassified_completed_findings(
+        self,
+    ) -> None:
+        context = self._fresh_context()
+        result = context.service.review.return_value
+        context.service.review.return_value = replace(
+            result,
+            comments=(
+                ReviewComment(
+                    path="src/a.py", line=2, body="Retain the validated value."
+                ),
+            ),
+        )
+        with patch(
+            "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
+            return_value=context,
+        ):
+            self._interrupt_after_batch_output()
+            ((comment, output),) = [
+                (comment, record)
+                for comment in self.pr.comments
+                for record in extract_v6_record_markers(comment["body"])
+                if isinstance(record, BatchOutputRecord)
+            ]
+            current = dict(output.findings[0])
+            legacy = {k: current[k] for k in ("path", "line", "body", "side")}
+            cases = (
+                legacy,
+                {**current, "blocking": "false"},
+                {k: v for k, v in current.items() if k != "effective_blocking"},
+                {**current, "needs_human": 0},
+            )
+            for source_id, finding in enumerate(cases, start=423):
+                record = replace(output, findings=(finding,))
+                self.source_comment.update(id=source_id, body="@reviewsensei verify")
+                with (
+                    self.subTest(finding=finding),
+                    patch.dict(comment, {"body": format_v6_record_marker(record)}),
+                ):
+                    rc, out = self._invoke_cli("issue_comment")
+                    self.assertNotEqual(rc, 0, out)
+                    self.assertEqual(
+                        out["diagnostic"], "v6_batch_findings_unverified", out
+                    )
+                    self.assertEqual(out["missing_evidence"], [output.record_id])
+                    self.assertEqual(out["model_calls_started"], 0)
+                    self.assertNotEqual(out["check_conclusion"], "success")
+                    self.assertNotIn("approval_review_id", out)
+                    self.assertEqual(self.pr.reviews, [])
+            self.assertEqual(context.service.review.call_count, 1)
+
+            self.source_comment.update(id=429, body="@reviewsensei rescan")
+            with patch.dict(
+                comment,
+                {"body": format_v6_record_marker(replace(output, findings=(legacy,)))},
+            ):
+                rc, fresh = self._invoke_cli("issue_comment")
+            self.assertEqual(
+                (rc, fresh["status"], fresh["model_calls_started"]), (0, "completed", 1)
+            )
+            self.assertEqual(context.service.review.call_count, 2)
+
+    def _assert_full_review_rereads_completed_batch(self, kind: str) -> None:
+        context = self._fresh_context()
+        with patch(
+            "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
+            return_value=context,
+        ):
+            self._interrupt_after_batch_output()
+            self.assertEqual(context.service.review.call_count, 1)
             self.source_comment.update(id=425, body="@reviewsensei rescan")
             rc, out = self._invoke_cli(kind)
             self.assertEqual(rc, 0, out)

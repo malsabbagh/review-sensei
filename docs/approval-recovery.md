@@ -93,6 +93,12 @@ unknown accounting and an existing coordinator `HOLD` follow writer recovery.
 A legacy partial marker records call counts but cannot prove that a response
 was accounted for. A maintainer pause continues until a maintainer resumes the PR.
 
+Completed batches retain each finding’s proposed and effective blocking flags
+and whether it needs a human decision. If an older checkpoint omitted these
+fields or a retained value is invalid, verification reports
+`v6_batch_findings_unverified` with the affected batch output ID and withholds
+publication. A separately authorized full rescan can review that snapshot again.
+
 ## Continue a published partial text review
 
 The following operation requires core 0.8.12 / hosted 0.3.13 or a compatible later

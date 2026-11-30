@@ -23,6 +23,12 @@ ReviewSensei v6 replaces fixed recovery read and page-count ceilings with GitHub
 
 ### Incomplete analysis on a PR head
 
+Inline and multipart completed-batch outputs persist each validated finding
+with its `blocking`, `effective_blocking` and `needs_human` fields. An explicit
+null records an unset blocking flag. Restoring an older output with findings
+that lack classification evidence holds publication and retains the call
+charge. An empty findings list needs no per-finding classification.
+
 A paid batch attempt can establish incomplete coverage without leaving a
 publication in doubt. The runner records a bounded reason from the review
 service and reuses a validated coverage receipt only within its original

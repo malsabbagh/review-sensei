@@ -6107,17 +6107,13 @@ class V6RecoveryEngine:
                                 raise ReviewInputError("batch output digest mismatch")
                             loaded_summary = str(restored.get("summary") or "")
                             raw_restored_findings = restored.get("findings")
-                            if not isinstance(
-                                raw_restored_findings, Sequence
-                            ) or isinstance(
-                                raw_restored_findings, (str, bytes, bytearray)
+                            if not isinstance(raw_restored_findings, list) or not all(
+                                isinstance(f, Mapping) for f in raw_restored_findings
                             ):
                                 raise ReviewInputError(
                                     "invalid restored batch findings"
                                 )
-                            loaded_findings = tuple(
-                                dict(f) for f in raw_restored_findings
-                            )
+                            loaded_findings = raw_restored_findings
                         except (ReviewInputError, ValueError, KeyError, IndexError):
                             return (
                                 scoped_request,
@@ -6145,20 +6141,45 @@ class V6RecoveryEngine:
                                 ),
                             )
 
-                    reconstructed_comments = tuple(
-                        ReviewComment(
-                            path=str(c["path"]),
-                            line=(None if c.get("line") is None else int(c["line"])),
-                            body=str(c["body"]),
-                            side=str(c.get("side") or "RIGHT"),
-                            severity=(
-                                str(c["severity"])
-                                if isinstance(c.get("severity"), str)
-                                else None
+                    try:
+                        # Older outputs omitted the proposal and admission fields.
+                        # A recorded null distinguishes an unset flag from lost evidence.
+                        classification = {
+                            "blocking",
+                            "effective_blocking",
+                            "needs_human",
+                        }
+                        if any(not classification.issubset(c) for c in loaded_findings):
+                            raise ReviewInputError(
+                                "missing batch finding classification"
+                            )
+                        reconstructed_comments = tuple(
+                            ReviewComment(**c) for c in loaded_findings
+                        )
+                    except (ReviewInputError, TypeError):
+                        return (
+                            scoped_request,
+                            None,
+                            calls_started_this_run,
+                            owners,
+                            owner_cid,
+                            unresolved_results,
+                            result_parts,
+                            result_manifests,
+                            comment_ids_by_record_id,
+                            self._finalize_hold(
+                                request=replace(
+                                    scoped_request, emit_durable_hold_on_pr=False
+                                ),
+                                guard=guard,
+                                prior_hint=prior_hint,
+                                blocker="v6_batch_findings_unverified",
+                                missing_evidence=(existing_out.record_id,),
+                                model_calls_started=calls_started_this_run,
+                                operation_model_calls_total=known_op_calls,
+                                operation_model_calls_unknown=op_calls_unknown,
                             ),
                         )
-                        for c in loaded_findings
-                    )
                     batch_results_by_id[b.batch_id] = ReviewResult(
                         summary=loaded_summary,
                         comments=reconstructed_comments,
@@ -6571,15 +6592,12 @@ class V6RecoveryEngine:
 
                 serialized_findings = tuple(
                     {
-                        "path": c.path,
+                        **c.to_dict(),
                         "line": c.line,
                         "side": c.side,
-                        "body": c.body,
-                        **(
-                            {"severity": c.severity}
-                            if getattr(c, "severity", None) is not None
-                            else {}
-                        ),
+                        "blocking": c.blocking,
+                        "effective_blocking": c.effective_blocking,
+                        "needs_human": c.needs_human,
                     }
                     for c in batch_res.comments
                 )

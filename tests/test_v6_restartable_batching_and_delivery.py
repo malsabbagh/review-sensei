@@ -887,6 +887,9 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                             "line": 1,
                             "side": "RIGHT",
                             "body": "Cached a",
+                            "blocking": None,
+                            "effective_blocking": None,
+                            "needs_human": False,
                         },
                     ),
                     summary="Cached a summary",
@@ -1435,6 +1438,18 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
             )
             for k in range(10)
         )
+        huge_comments = (
+            replace(huge_comments[0], blocking=True, severity="low", symbol="first"),
+            replace(huge_comments[1], blocking=False, severity="high"),
+            replace(
+                huge_comments[2],
+                blocking=True,
+                effective_blocking=False,
+                needs_human=True,
+            ),
+            replace(huge_comments[3], severity="high"),
+            *huge_comments[4:],
+        )
         calls: list[str] = []
 
         class _SvcCrashOnce:
@@ -1576,6 +1591,14 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
             broker_fence_verifier=_fence_verifier,
             mutation_bound=MutationSanityBound(max_writes=64),
         )
+        with mock.patch.object(
+            pr, "comments", [c for c in pr.comments if c != bpart_comments[-1]]
+        ):
+            incomplete = eng2.recover_and_publish(req1)
+        self.assertIsInstance(incomplete, RecoveryHold)
+        self.assertEqual(incomplete.missing_evidence, ("batch_output_parts:batch-000",))
+        self.assertEqual(calls, [])
+        self.assertEqual(pr.reviews, [])
         res2 = eng2.recover_and_publish(req1)
         self.assertIsInstance(res2, RecoveryCompleted)
         assert isinstance(res2, RecoveryCompleted)
@@ -1583,6 +1606,16 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertIn("src/b.py", calls[0])
         self.assertEqual(len(pr.reviews), 1)
+        expected_findings = [c.to_dict() for c in huge_comments]
+        expected_findings[2].update(effective_blocking=False, needs_human=True)
+        self.assertEqual(
+            [
+                dict(f)
+                for f in res2.published_payloads[0]["findings"]
+                if f["path"] == "src/a.py"
+            ],
+            expected_findings,
+        )
 
     def test_ci_worker_qualification_isolates_v6_from_legacy_failures(self) -> None:
         import scripts.run_worker_qualifications as rq
@@ -1822,6 +1855,9 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                             "line": None,
                             "side": "FILE",
                             "body": "File-level finding",
+                            "blocking": None,
+                            "effective_blocking": None,
+                            "needs_human": False,
                         },
                     ),
                     summary="Summary A",
@@ -3922,7 +3958,15 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                 plan_sha256=plan_sha,
                 hunk_ids_reviewed=(hunk_a,),
                 findings=(
-                    {"path": "src/pa.py", "line": 1, "side": "RIGHT", "body": "Prior"},
+                    {
+                        "path": "src/pa.py",
+                        "line": 1,
+                        "side": "RIGHT",
+                        "body": "Prior",
+                        "blocking": None,
+                        "effective_blocking": None,
+                        "needs_human": False,
+                    },
                 ),
                 summary="Prior Batch 0",
                 provider="openai-compatible",
