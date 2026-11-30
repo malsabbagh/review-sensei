@@ -95,6 +95,10 @@ from tests.test_v6_one_writer_runner import (
 )
 
 BASE_SHA = "1" * 40
+MANY_CHANGED_LINES = (
+    "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n"
+    "@@ -1 +1,57 @@\n-old\n" + "".join(f"+value = {i}\n" for i in range(57))
+)
 SLOT_B = f"v6-pr:github.com:{APP_ID}:7777:{REPO_ID}:{PR_NUMBER}"
 SLOT_M = f"v6-pr:github.com:{APP_ID}:7778:{REPO_ID}:{PR_NUMBER}"
 SLOT_S = f"v6-pr:github.com:{APP_ID}:7779:{REPO_ID}:{PR_NUMBER}"
@@ -1257,9 +1261,10 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
         from review_sensei_github.v6_coordinator_client import V6CoordinatorClient
 
         # Build >50 inline findings + envelope so overflow MUST go into verified detail comments.
+        pr.native_review_diff = MANY_CHANGED_LINES
         many_comments = [
             {
-                "path": f"src/file_{i:02d}.py",
+                "path": "src/a.py",
                 "line": i + 1,
                 "side": "RIGHT",
                 "body": f"Finding body #{i:02d}",
@@ -2088,10 +2093,11 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
         )
         pr.add_comment(format_v6_record_marker(owner_rec), is_app=True)
         # Seed a stale/mismatched receipt for detail:1 while PR has >50 findings requiring detail:1
+        pr.native_review_diff = MANY_CHANGED_LINES
         findings = tuple(
             {
-                "path": f"src/f{i}.py",
-                "line": 1,
+                "path": "src/a.py",
+                "line": i + 1,
                 "side": "RIGHT",
                 "body": f"Finding body number {i}",
             }
@@ -4312,14 +4318,15 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
             model_name="gpt-4o-mini",
         )
         op_id = "op-detail-recheck"
+        pr.native_review_diff = MANY_CHANGED_LINES
         owner_rec = _make_owner_record(
             operation_id=op_id, pr_head_sha=HEAD_A, slot_key=SLOT_B
         )
         pr.add_comment(format_v6_record_marker(owner_rec), is_app=True)
         findings = tuple(
             {
-                "path": f"src/f{i}.py",
-                "line": 1,
+                "path": "src/a.py",
+                "line": i + 1,
                 "side": "RIGHT",
                 "body": f"Finding body number {i}",
             }

@@ -1,0 +1,310 @@
+"""Native v6 placement and rejection evidence using local PR and diff fixtures."""
+
+import unittest
+from dataclasses import replace
+
+from review_sensei_github.errors import GitHubHTTPError
+from review_sensei_github.v6_coordinator_client import build_v6_slot_key
+from review_sensei_github.v6_credential_matrix import (
+    WORKFLOW_READ_ONLY_SCOPES,
+    GitHubEventKind,
+    RepositoryVisibility,
+)
+from review_sensei_github.v6_fresh_analysis import _review_result_to_unresolved_payload
+from review_sensei_github.v6_recovery_engine import (
+    RecoveryCompleted,
+    RecoveryHold,
+    RecoveryRequest,
+    StaleWriterOwnershipError,
+    V6RecoveryEngine,
+)
+from review_sensei_github.v6_recovery_ledger import (
+    NonSubmissionProofRecord,
+    WriteIntentRecord,
+    WriterOwnershipProof,
+    extract_v6_record_markers,
+    format_v6_record_marker,
+)
+from review_sensei_github.v6_transport import DualCredentialGitHubClient
+
+from review_sensei.models import ReviewComment, ReviewResult
+from tests.test_v6_one_writer_runner import (
+    APP_ID,
+    HEAD_A,
+    HEAD_B,
+    INSTALLATION_ID,
+    OWNER,
+    PR_NUMBER,
+    REPO,
+    REPO_ID,
+    _make_unresolved,
+    _ScriptedTransport,
+    _SimulatedPRSurface,
+)
+
+
+class V6NativeReviewPlacementTests(unittest.TestCase):
+    def fixture(self, pr, app_handler=None):
+        reads = _ScriptedTransport(pr.handle_wf)
+        writes = _ScriptedTransport(app_handler or pr.handle_app)
+        engine = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=reads, broker_app_transport=writes
+            ),
+            broker_fence_verifier=lambda _: {
+                "repository_id": REPO_ID,
+                "pull_request": PR_NUMBER,
+                "pr_head_sha": pr.head_sha,
+                "active_writer_epoch": 1,
+            },
+        )
+        request = RecoveryRequest(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            operation_id="op-1",
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            ownership_proof=WriterOwnershipProof(
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                operation_id="op-1",
+                run_id=pr.run_id,
+                run_attempt=1,
+                writer_epoch=1,
+                pr_head_sha=HEAD_A,
+                verified_by_broker=True,
+            ),
+            expected_app_id=APP_ID,
+        )
+        return engine, request, reads, writes
+
+    def test_fresh_and_restored_reviews_only_publish_proven_diff_lines_inline(
+        self,
+    ) -> None:
+        diff = (
+            "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n"
+            "@@ -1,3 +1,3 @@\n-old\n keep\n tail\n+new\n"
+        )
+        findings = (
+            ReviewComment("src/a.py", 3, "Explain the added value."),
+            ReviewComment("src/a.py", 1, "Explain the removed value.", side="LEFT"),
+            ReviewComment(
+                "src/other.py",
+                3,
+                "Retain the original value.",
+                blocking=False,
+                effective_blocking=True,
+            ),
+            ReviewComment("src/a.py", 2, "Describe the context.", needs_human=True),
+            ReviewComment(
+                "src/a.py", 3, "Check the stated side.", side="LEFT", blocking=False
+            ),
+            ReviewComment(
+                "src/a.py", None, "Check the whole file.", side="FILE", blocking=True
+            ),
+        )
+        rows, digests = _review_result_to_unresolved_payload(
+            ReviewResult(
+                "Summary.", findings, provider="fixture", review_status="complete"
+            ),
+            diff_sha256="e" * 64,
+            publication_scope=(REPO_ID, PR_NUMBER, HEAD_A, HEAD_B),
+        )
+        # Older/untyped envelopes can carry prose only in the candidate itself.
+        envelope = dict(rows[0])
+        envelope["comments"] = [
+            *envelope["comments"],
+            {
+                "path": "src/a.py",
+                "line": 3,
+                "side": "OTHER",
+                "body": "Keep this note.",
+                "blocking": True,
+            },
+            {
+                "path": "src/a.py",
+                "line": True,
+                "side": "LEFT",
+                "body": "Keep this boolean line.",
+            },
+            {"path": "src/a.py", "line": 3, "body": "Keep this unspecified side."},
+            {
+                "path": "src/a.py",
+                "line": 3,
+                "side": "RIGHT",
+                "start_line": 2,
+                "body": "Keep this range.",
+            },
+        ]
+        payload = (envelope,)
+        for restored, native_diff, expected in (
+            (False, diff, [("src/a.py", 3, "RIGHT"), ("src/a.py", 1, "LEFT")]),
+            (True, diff, [("src/a.py", 3, "RIGHT"), ("src/a.py", 1, "LEFT")]),
+            (True, "", []),
+        ):
+            with self.subTest(restored=restored, diff_available=bool(native_diff)):
+                pr = _SimulatedPRSurface()
+                pr.native_review_diff = native_diff
+                if restored:
+                    pr.add_comment(
+                        format_v6_record_marker(_make_unresolved(findings=payload))
+                    )
+                engine, request, reads, writes = self.fixture(pr)
+                result = engine.recover_and_publish(
+                    replace(
+                        request,
+                        initial_result_loader=None
+                        if restored
+                        else lambda: (payload, digests),
+                    )
+                )
+                self.assertIsInstance(result, RecoveryCompleted)
+                self.assertEqual(result.model_calls_started, 0 if restored else 1)
+                self.assertEqual(result.published_payloads, payload)
+                self.assertEqual(
+                    [c["path"] for c in reads.calls if "/compare/" in c["path"]],
+                    [f"/repos/{OWNER}/{REPO}/compare/{HEAD_B}...{HEAD_A}"],
+                )
+                (native,) = [
+                    c["body"]
+                    for c in writes.calls
+                    if c["method"] == "POST" and c["path"].endswith("/reviews")
+                ]
+                self.assertEqual(native["commit_id"], HEAD_A)
+                self.assertEqual(
+                    [(c["path"], c["line"], c["side"]) for c in native["comments"]],
+                    expected,
+                )
+                self.assertIn(envelope["review_body"], native["body"])
+                self.assertIn(
+                    "[required fix]\n\nRetain the original value.", native["body"]
+                )
+                self.assertIn(
+                    "[required decision] [needs human]\n\nDescribe the context.",
+                    native["body"],
+                )
+                for finding in findings:
+                    self.assertEqual(native["body"].count(finding.body), 1)
+                self.assertIn("blocking=true\n\nKeep this note.", native["body"])
+                for prose in (
+                    "Keep this range.",
+                    "Keep this boolean line.",
+                    "Keep this unspecified side.",
+                ):
+                    self.assertIn(prose, native["body"])
+
+    def test_moved_head_cannot_supply_anchor_evidence(self):
+        pr = _SimulatedPRSurface(head_sha=HEAD_B)
+        finding = {
+            "path": "src/a.py",
+            "line": 3,
+            "side": "RIGHT",
+            "body": "Explain the value.",
+        }
+        pr.add_comment(format_v6_record_marker(_make_unresolved(findings=(finding,))))
+        engine, request, reads, writes = self.fixture(pr)
+        with self.assertRaisesRegex(StaleWriterOwnershipError, "PR head differs"):
+            engine.recover_and_publish(request)
+        self.assertFalse(any("/compare/" in c["path"] for c in reads.calls))
+        self.assertFalse(any(c["method"] == "POST" for c in writes.calls))
+
+    def test_changed_placement_cannot_reuse_original_native_write_intent(self):
+        pr = _SimulatedPRSurface()
+        finding = {
+            "path": "src/a.py",
+            "line": 3,
+            "side": "RIGHT",
+            "body": "Explain the value.",
+        }
+        saved = _make_unresolved(findings=(finding,))
+        intent = WriteIntentRecord(
+            record_id="intent:op-1:1",
+            operation_id=saved.operation_id,
+            writer_epoch=1,
+            pr_head_sha=HEAD_A,
+            effect_kind="pr_review_publish",
+            payload_sha256=saved.payload_sha256,
+            target_digest="f" * 64,
+            target_location=f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews",
+        )
+        for record in (saved, intent):
+            pr.add_comment(format_v6_record_marker(record))
+        engine, request, _, writes = self.fixture(pr)
+        outcome = engine.recover_and_publish(
+            replace(request, affirmative_non_submission=True)
+        )
+        self.assertIsInstance(outcome, RecoveryHold)
+        self.assertEqual(outcome.blocker, "native_review_differs_from_write_intent")
+        self.assertFalse(
+            any(
+                c["method"] == "POST" and c["path"].endswith("/reviews")
+                for c in writes.calls
+            )
+        )
+
+    def test_raised_422_only_reports_a_verified_proof_reference(self):
+        for confirmed in (True, False):
+            with self.subTest(confirmed=confirmed):
+                pr = _SimulatedPRSurface()
+                saved = _make_unresolved()
+                pr.add_comment(format_v6_record_marker(saved))
+
+                def handler(call):
+                    if call["method"] == "POST" and call["path"].endswith("/reviews"):
+                        raise GitHubHTTPError("Review rejected", http_status=422)
+                    status, headers, body = pr.handle_app(call)
+                    if (
+                        not confirmed
+                        and isinstance(body, dict)
+                        and any(
+                            isinstance(rec, NonSubmissionProofRecord)
+                            for rec in extract_v6_record_markers(body.get("body", ""))
+                        )
+                    ):
+                        return status, headers, {**body, "body": "unconfirmed"}
+                    return status, headers, body
+
+                engine, request, _, writes = self.fixture(pr, handler)
+                outcome = engine.recover_and_publish(
+                    replace(
+                        request,
+                        generation=1,
+                        slot_key=build_v6_slot_key(
+                            host="github.com",
+                            app_id=APP_ID,
+                            installation_id=INSTALLATION_ID,
+                            base_repo_id=REPO_ID,
+                            pr_number=PR_NUMBER,
+                        ),
+                    )
+                )
+                self.assertIsInstance(outcome, RecoveryHold)
+                self.assertEqual(outcome.blocker, "definitive_github_rejection_422")
+                (proof,) = [
+                    c
+                    for c in pr.comments
+                    if any(
+                        isinstance(rec, NonSubmissionProofRecord)
+                        for rec in extract_v6_record_markers(c["body"])
+                    )
+                ]
+                self.assertEqual(
+                    outcome.non_submission_proof_comment_id,
+                    proof["id"] if confirmed else None,
+                )
+                self.assertEqual(
+                    outcome.missing_evidence,
+                    ()
+                    if confirmed
+                    else (f"non_submission_proof:op-1:{saved.payload_sha256}",),
+                )
+                self.assertEqual(
+                    sum(
+                        c["method"] == "POST" and c["path"].endswith("/reviews")
+                        for c in writes.calls
+                    ),
+                    1,
+                )
