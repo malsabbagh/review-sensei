@@ -422,7 +422,14 @@ class PartialBatchProgressTests(unittest.TestCase):
         outputs = self.checkpoints(BatchOutputRecord)
         self.assertEqual(
             [(r.batch_id, r.provider_calls) for r, _ in outputs],
-            [("batch-0", 2), ("batch-1", 5)],
+            [("batch-0", 2), ("batch-1", 2)],
+        )
+        self.assertEqual(
+            [
+                (r.batch_id, r.provider_calls)
+                for r, _ in self.checkpoints(BatchAttemptRecord)
+            ],
+            [("batch-1", 3)],
         )
         self.assertIn("3 diff hunks", outputs[1][1])
         self.assertEqual(
@@ -488,7 +495,9 @@ class PartialBatchProgressTests(unittest.TestCase):
                 self.assertEqual(self.run_pilot(self.config).status, "hold")
                 ((attempt, _),) = self.checkpoints(BatchAttemptRecord)
                 ((owner, _),) = self.checkpoints(OwnerMarkerRecord)
-                historical = replace(attempt, diagnostic="v6_batch_incomplete_coverage")
+                historical = replace(
+                    attempt, diagnostic="v6_batch_incomplete_coverage", progress=None
+                )
                 for comment in self.pr.comments:
                     if attempt in extract_v6_record_markers(comment["body"]):
                         comment["body"] = format_v6_record_marker(historical)

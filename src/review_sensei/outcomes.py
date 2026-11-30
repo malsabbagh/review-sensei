@@ -928,6 +928,11 @@ class ResourceBudgetTracker:
         elapsed = max(0.0, self.monotonic() - self.started)
         return max(0.0, self.budget.timeout_ms / 1000 - elapsed)
 
+    @property
+    def discovery_call_limit(self) -> int:
+        """Number of calls admitted to this discovery allocation, including prior charges."""
+        return self.budget.max_provider_calls
+
     def admit_call(self, prompt: str) -> str | None:
         """Return a diagnostic token when a provider call cannot start."""
 

@@ -32,6 +32,15 @@ Legacy partial markers recorded call counts without the response accounting
 needed to classify a stop. An existing durable writer hold therefore still
 requires reconciliation even after a push.
 
+An accounted unified-discovery attempt can carry the validated partial result
+and its per-stage chunk, call, retry and byte counters. The App-authored attempt
+binds these to a dispatch and plan. The core verifies the continuation scope and
+the exact batch-local hunk inventory again on restart. The runner stores larger
+checkpoints in authenticated PR result parts and activates them with the
+attempt record after readback. A partial attempt cannot activate publication.
+The original deadline and charges apply until a separately authorized
+remaining-work request opens a new window.
+
 ## Consequences
 
 The Python runner decodes REST and GraphQL records incrementally, checks the

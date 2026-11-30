@@ -987,6 +987,7 @@ class BatchAttemptRecord:
     provider_calls: int
     diagnostic: str
     schema: str = BATCH_ATTEMPT_SCHEMA
+    progress: Mapping[str, Any] | None = None
 
     @property
     def confirmed_analysis_stop(self) -> bool:
@@ -995,6 +996,7 @@ class BatchAttemptRecord:
             self.status == "partial"
             and kind == "v6_batch_partial"
             and reason in PARTIAL_BATCH_REASONS
+            and (reason != "unknown" or self.progress is not None)
         )
 
     def __post_init__(self) -> None:
@@ -1016,6 +1018,17 @@ class BatchAttemptRecord:
             )
         _require_strict_int(self.provider_calls, name="provider_calls", minimum=0)
         _require_non_empty_str(self.diagnostic, name="diagnostic")
+        if self.progress is not None:
+            if not self.confirmed_analysis_stop or not isinstance(
+                self.progress, Mapping
+            ):
+                raise ReviewInputError(
+                    "invalid batch progress envelope",
+                    diagnostic="v6_invalid_ledger_field",
+                )
+            object.__setattr__(
+                self, "progress", MappingProxyType(_to_json_compatible(self.progress))
+            )
         if len(self.diagnostic) > 256:
             raise ReviewInputError(
                 "diagnostic exceeds maximum length (256)",
@@ -1565,6 +1578,11 @@ def record_to_dict(record: V6LedgerRecord) -> dict[str, Any]:
             "status": record.status,
             "provider_calls": record.provider_calls,
             "diagnostic": record.diagnostic,
+            **(
+                {"progress": _to_json_compatible(record.progress)}
+                if record.progress is not None
+                else {}
+            ),
         }
     if isinstance(record, BatchOutputRecord):
         return {
@@ -2210,7 +2228,9 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 "provider_calls",
                 "diagnostic",
             }
-            if set(payload.keys()) != expected_keys:
+            if set(payload) not in (expected_keys, expected_keys | {"progress"}) or (
+                "progress" in payload and not isinstance(payload["progress"], Mapping)
+            ):
                 raise V6LedgerIntegrityError(
                     "BatchAttemptRecord has unexpected or missing keys",
                     diagnostic="v6_malformed_marker",
@@ -2225,6 +2245,7 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 status=_require_mapping_str(payload, "status"),
                 provider_calls=_require_mapping_int(payload, "provider_calls"),
                 diagnostic=_require_mapping_str(payload, "diagnostic"),
+                progress=payload.get("progress"),
             )
 
         if schema == BATCH_OUTPUT_SCHEMA:
@@ -2448,6 +2469,7 @@ PARTIAL_BATCH_REASONS = {
     "discovery-chunk-limit": "The batch reached its discovery chunk limit.",
     "provider_call_limit": "The provider call budget was exhausted.",
     "no-progress": "The remaining review made no verified progress.",
+    "unknown": "The cause of the incomplete review is unknown.",
 }
 
 
@@ -2480,6 +2502,8 @@ def format_v6_record_comment(record: V6LedgerRecord) -> str:
         reason = PARTIAL_BATCH_REASONS.get(record.diagnostic.partition(":")[2])
         if reason:
             caption += f" {reason}"
+        if record.progress is not None:
+            caption += " Verified coverage is saved. A maintainer can resume unfinished work with `@reviewsensei review remaining`."
     else:
         caption = {
             BATCH_DISPATCH_SCHEMA: "ReviewSensei is starting a batch of changes.",

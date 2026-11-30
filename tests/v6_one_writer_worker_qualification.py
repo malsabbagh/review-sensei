@@ -3089,40 +3089,62 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         policy_file = policy_root / ".reviewsensei.yml"
         policy = yaml.safe_load(policy_file.read_text())
         policy["advanced"]["review_work"] = {"mode": "unified"}
+        policy["advanced"]["resources"] = {"max_provider_calls": 16}
         policy["github"]["reviews"] = "auto-approve"
         policy_file.write_text(yaml.safe_dump(policy))
 
-        paths = ("first.py", "middle.py", "third.py")
-        patch = "@@ -1 +1 @@\n-old\n+" + "a" * 25000 + "\n"
-        diff = "".join(
-            f"diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n{patch}" for p in paths
-        )
-        pr = self.gh_state.ensure_pr(42, diff=diff)
-        pr["compare_files"] = [
-            {"filename": p, "status": "modified", "patch": patch} for p in paths
-        ]
-        for revision, contents in ((BASE_SHA, "old\n"), (HEAD_SHA, "a" * 25000 + "\n")):
-            blob = self.gh_state.store_blob(contents.encode())
+        # Two files share three real planner batches. The third batch belongs
+        # to the same file as the second and has its own hunk identity.
+        diffs = []
+        compare_files = []
+        trees = {BASE_SHA: [], HEAD_SHA: []}
+        for path, numbers, width in (
+            ("first.py", range(1, 29), 1420),
+            ("shared.py", range(29, 38), 5100),
+        ):
+            before, after, hunks = [], [], []
+            for number in numbers:
+                line = len(before) + 1
+                replacement = f"unit_{number:02} " + "x" * width
+                before.extend(["old\n", "separator\n"])
+                after.extend([replacement + "\n", "separator\n"])
+                hunks.append(f"@@ -{line} +{line} @@\n-old\n+{replacement}\n")
+            patch = "".join(hunks)
+            diffs.append(
+                f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{patch}"
+            )
+            compare_files.append(
+                {"filename": path, "status": "modified", "patch": patch}
+            )
+            for revision, contents in ((BASE_SHA, before), (HEAD_SHA, after)):
+                blob = self.gh_state.store_blob("".join(contents).encode())
+                trees[revision].append(
+                    {"path": path, "type": "blob", "mode": "100644", "sha": blob}
+                )
+        pr = self.gh_state.ensure_pr(42, diff="".join(diffs))
+        pr["compare_files"] = compare_files
+        for revision, entries in trees.items():
             self.gh_state.trees[(revision, True)] = {
                 "sha": revision,
                 "truncated": False,
-                "tree": [
-                    {"path": p, "type": "blob", "mode": "100644", "sha": blob}
-                    for p in paths
-                ],
+                "tree": entries,
             }
         seen = []
         refuse_middle = True
+        stop_after_six = False
+        middle_scope = set(range(29, 37))
+        reviewed_prefix = set()
 
         def review(prompt):
-            scope = tuple(p for p in paths if f"+++ b/{p}" in prompt)
+            scope = set(map(int, re.findall(r"\+unit_(\d+) ", prompt)))
             seen.append(scope)
+            should_refuse = 36 in scope
+            if stop_after_six and scope <= middle_scope:
+                should_refuse = len(reviewed_prefix) == 6
+                if not should_refuse:
+                    reviewed_prefix.update(scope)
             # Syntactically valid and larger than the retained summary allowance.
-            summary = (
-                "x" * 32000
-                if refuse_middle and scope == ("middle.py",)
-                else "Reviewed."
-            )
+            summary = "x" * 32000 if refuse_middle and should_refuse else "Reviewed."
             return {"summary": summary, "comments": []}
 
         provider.review_for_prompt = review
@@ -3149,7 +3171,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             event_path.write_text(json.dumps(payload))
             outcome = self.tmp_path / f"outcome-{run_id}-{attempt}.json"
             command = self._runner_argv(
-                pr_number=42,
+                pr_number=pr["number"],
                 operation_id=None,
                 run_id=run_id,
                 run_attempt=attempt,
@@ -3201,21 +3223,25 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self.assertNotEqual(rc, 0, first)
         self.assertEqual(first["diagnostic"], "v6_batch_partial:output_budget", first)
         self.assertEqual(first["status"], "hold")
-        self.assertEqual(first["operation_model_calls_total"], 3)
-        self.assertEqual(seen, [(p,) for p in paths])
         (plan,) = records(BatchPlanRecord)
-        self.assertEqual([list(b["paths"]) for b in plan.batches], [[p] for p in paths])
+        self.assertEqual([len(b["primary_hunk_ids"]) for b in plan.batches], [28, 8, 1])
+        first_scope, last_scope = set(range(1, 29)), {37}
+        self.assertEqual(seen, [first_scope, middle_scope, last_scope, middle_scope])
+        self.assertEqual(first["operation_model_calls_total"], 4)
         first_id, middle_id, third_id = [b["batch_id"] for b in plan.batches]
         self.assertEqual(
             [(r.batch_id, r.provider_calls) for r in records(BatchOutputRecord)],
             [(first_id, 1), (third_id, 1)],
         )
-        (stop,) = records(BatchAttemptRecord)
-        self.assertEqual(
-            (stop.batch_id, stop.provider_calls, stop.diagnostic),
-            (middle_id, 1, first["diagnostic"]),
-        )
-        self.assertEqual(stop.status, "partial")
+        stops = records(BatchAttemptRecord)
+        self.assertEqual([s.attempt for s in stops], [1, 2])
+        for stop in stops:
+            self.assertEqual(
+                (stop.batch_id, stop.provider_calls, stop.diagnostic),
+                (middle_id, 1, first["diagnostic"]),
+            )
+            self.assertEqual(stop.status, "partial")
+            self.assertIsNotNone(stop.progress)
         self.assertIsNone(first.get("approval_review_id"))
         self.assertEqual(pr["reviews"], [])
 
@@ -3223,7 +3249,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         replay, rc = invoke(9751, 2, "pull_request", push, "refs/pull/42/merge")
         self.assertNotEqual(rc, 0, replay)
         self.assertEqual((replay["status"], replay["model_calls_started"]), ("hold", 0))
-        self.assertEqual(len(seen), 3)
+        self.assertEqual(len(seen), 4)
         self.assertEqual(pr["reviews"], [])
         self.assertNotIn(
             ("POST", f"/repos/{REPO_FULL}/pulls/42/reviews"), self.gh_state.requests_log
@@ -3240,11 +3266,38 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self.assertEqual(
             (final["status"], final["model_calls_started"]), ("completed", 1)
         )
-        self.assertEqual(seen[3:], [("middle.py",)])
+        self.assertEqual(seen[4:], [middle_scope])
         self.assertEqual(
             [(r.batch_id, r.provider_calls) for r in records(BatchOutputRecord)],
             [(first_id, 1), (third_id, 1), (middle_id, 1)],
         )
+        self.assertEqual([r["commit_id"] for r in pr["reviews"]], [HEAD_SHA])
+
+        # A smaller inner allocation finishes six hunks inside the middle
+        # batch before the failure. A clean process must carry that credit.
+        pr = self.gh_state.ensure_pr(43, diff="".join(diffs))
+        pr["compare_files"] = compare_files
+        push["pull_request"]["number"] = 43
+        remaining["inputs"]["pull_request_number"] = "43"
+        policy["advanced"]["review_work"]["batch_diff_bytes"] = 11_000
+        policy_file.write_text(yaml.safe_dump(policy))
+        seen.clear()
+        refuse_middle = True
+        stop_after_six = True
+        held, rc = invoke(9753, 1, "pull_request", push, "refs/pull/43/merge")
+        self.assertNotEqual(rc, 0, held)
+        self.assertEqual(held["status"], "hold", held)
+        self.assertIn(last_scope, seen)
+        pending = middle_scope - reviewed_prefix
+        self.assertEqual(len(pending), 2)
+        self.assertIn(pending, seen)
+        self.assertFalse(pr["reviews"])
+        count = len(seen)
+        refuse_middle = False
+        self.gh_state.maintainer_dispatch_runs.add("9754")
+        final, rc = invoke(9754, 1, "workflow_dispatch", remaining, "refs/heads/main")
+        self.assertEqual((rc, final["status"]), (0, "completed"), final)
+        self.assertEqual(seen[count:], [pending])
         self.assertEqual([r["commit_id"] for r in pr["reviews"]], [HEAD_SHA])
 
     def _push_review(

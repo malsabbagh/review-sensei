@@ -14,6 +14,7 @@ import json
 import os
 import re
 import time
+from collections import deque
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -31,6 +32,7 @@ from review_sensei.bounded_evidence import (
 )
 from review_sensei.configuration import default_configuration
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
+from review_sensei.outcomes import DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS
 
 from .errors import (
     GitHubHTTPError,
@@ -38,6 +40,8 @@ from .errors import (
     GitHubHTTPRateLimitError,
     GitHubHTTPTransientError,
 )
+from .v6_batch_checkpoint import prepare_checkpoint, read_checkpoint
+from .v6_batch_progress import BatchProgress, BatchWindow
 from .v6_credential_matrix import (
     CredentialKind,
     GitHubEventKind,
@@ -602,6 +606,21 @@ def _attempt_plan(
         )
     ):
         return None
+    # A retry can carry a paid prefix. Each prior attempt must still have its
+    # paired charge before the next authenticated dispatch in GitHub order.
+    by_key = {(r.batch_id, r.attempt): r for r in charges}
+    for dispatch in dispatches:
+        if dispatch.attempt > 1:
+            previous = by_key.get((dispatch.batch_id, dispatch.attempt - 1))
+            ids = ledger.comment_ids_by_record_id
+            if (
+                not isinstance(previous, BatchAttemptRecord)
+                or not previous.confirmed_analysis_stop
+                or not 0
+                < ids.get(previous.record_id, 0)
+                < ids.get(dispatch.record_id, 0)
+            ):
+                return None
     return plan
 
 
@@ -611,6 +630,7 @@ class _PriorBatchWindow:
 
     call_limit: int
     calls: int = 0
+    started_at: float | None = None
     remaining_operations: frozenset[str] | None = None
     latest: dict[str, BatchAttemptRecord | BatchOutputRecord] = field(
         default_factory=dict
@@ -723,6 +743,10 @@ def _retain_prior_window(
             return invalid
         settled_operations.add(op)
         if not review_remaining:
+            for owner in ledger.owners:
+                if owner.operation_id == op:
+                    acquired = datetime.fromisoformat(owner.acquired_at).timestamp()
+                    window.started_at = min(acquired, window.started_at or acquired)
             window.calls += sum(r.provider_calls for r in outcomes)
             window.call_limit = min(window.call_limit, plan.max_provider_calls)
 
@@ -5823,16 +5847,27 @@ class V6RecoveryEngine:
             attempts_by_key: dict[tuple[str, int], BatchAttemptRecord] = {
                 (a.batch_id, a.attempt): a for a in matching_attempts
             }
+            paid = matching_attempts or matching_outputs
+            settled_plan = _attempt_plan(collected, paid[0]) if paid else None
             outputs_by_id: dict[str, BatchOutputRecord] = {}
             for out_rec in matching_outputs:
                 if out_rec.batch_id in planned_by_id:
                     expected_hunks = set(
                         planned_by_id[out_rec.batch_id].primary_hunk_ids
                     )
+                    previous = attempts_by_key.get(
+                        (out_rec.batch_id, out_rec.attempt - 1)
+                    )
+                    legacy_recovery = previous is not None and previous.progress is None
                     if (
                         out_rec.batch_id in outputs_by_id
                         or out_rec.review_status != "complete"
                         or set(out_rec.hunk_ids_reviewed) != expected_hunks
+                        or (
+                            out_rec.attempt > 1
+                            and settled_plan != plan_rec
+                            and not legacy_recovery
+                        )
                     ):
                         return (
                             scoped_request,
@@ -5884,21 +5919,39 @@ class V6RecoveryEngine:
             used_provider_calls += prior_window.calls
             pause_accounting["op_calls_total"] = known_op_calls
             pause_accounting["op_calls_unknown"] = op_calls_unknown
-            for dispatch in matching_dispatches:
+            paired_stops = set()
+            for dispatch in sorted(matching_dispatches, key=lambda d: d.attempt):
                 matched_out = outputs_by_id.get(dispatch.batch_id)
                 if (
                     matched_out is None
                     or matched_out.operation_id != dispatch.operation_id
-                    or matched_out.attempt < dispatch.attempt
+                    or matched_out.attempt != dispatch.attempt
                 ):
                     att_rec = attempts_by_key.get((dispatch.batch_id, dispatch.attempt))
+                    if (
+                        matched_out is not None
+                        and matched_out.operation_id == dispatch.operation_id
+                        and matched_out.attempt > dispatch.attempt
+                        and att_rec is not None
+                        and att_rec.progress is None
+                        and not op_calls_unknown
+                    ):
+                        # Historical complete outputs can supersede a paired,
+                        # charged legacy stop. It contributes no hunk checkpoint.
+                        continue
                     if (
                         att_rec is not None
                         and att_rec.confirmed_analysis_stop
                         and not op_calls_unknown
-                        and _attempt_plan(collected, att_rec) == plan_rec
+                        and settled_plan == plan_rec
                     ):
-                        incomplete_batches[att_rec.batch_id] = att_rec
+                        if (
+                            matched_out is None
+                            or matched_out.operation_id != att_rec.operation_id
+                            or matched_out.attempt < att_rec.attempt
+                        ):
+                            incomplete_batches[att_rec.batch_id] = att_rec
+                        paired_stops.add((att_rec.batch_id, att_rec.attempt))
                         continue
                     hold_blocker = (
                         _normalize_hold_blocker(att_rec.diagnostic)
@@ -5942,7 +5995,7 @@ class V6RecoveryEngine:
                         ),
                     )
             for att_rec in matching_attempts:
-                if incomplete_batches.get(att_rec.batch_id) == att_rec:
+                if (att_rec.batch_id, att_rec.attempt) in paired_stops:
                     continue
                 matched_out = outputs_by_id.get(att_rec.batch_id)
                 if (
@@ -6017,7 +6070,8 @@ class V6RecoveryEngine:
                     for bid, record in prior_window.latest.items()
                     if isinstance(record, BatchAttemptRecord)
                     and (
-                        not scoped_request.review_remaining
+                        record.progress is not None
+                        or not scoped_request.review_remaining
                         or record.operation_id == scoped_request.operation_id
                     )
                 }
@@ -6030,9 +6084,88 @@ class V6RecoveryEngine:
 
             from review_sensei.models import ReviewComment, ReviewResult
 
-            for b in context.planned_batches:
-                if b.batch_id in incomplete_batches:
-                    continue
+            checkpoint_binding = _evidence_binding_for_request(
+                scoped_request, pr_head_sha=context.head_sha
+            )
+            checkpoints: dict[str, BatchProgress] = {}
+            try:
+                for bid, retained in incomplete_batches.items():
+                    if retained.progress is not None:
+                        checkpoints[bid] = read_checkpoint(
+                            retained, result_parts, checkpoint_binding
+                        )
+            except ReviewInputError:
+                return (
+                    scoped_request,
+                    None,
+                    calls_started_this_run,
+                    owners,
+                    owner_cid,
+                    unresolved_results,
+                    result_parts,
+                    result_manifests,
+                    comment_ids_by_record_id,
+                    self._finalize_hold(
+                        request=scoped_request,
+                        guard=guard,
+                        prior_hint=prior_hint,
+                        blocker="v6_batch_continuation_unverified",
+                        missing_evidence=(retained.record_id,),
+                        model_calls_started=calls_started_this_run,
+                        operation_model_calls_total=known_op_calls,
+                        operation_model_calls_unknown=op_calls_unknown,
+                    ),
+                )
+
+            now = self.now_fn()
+            starts = [
+                now,
+                *(
+                    datetime.fromisoformat(o.acquired_at).timestamp()
+                    for o in owners
+                    if o.operation_id == scoped_request.operation_id
+                ),
+            ]
+            if scoped_request.owner_marker is not None:
+                starts.append(
+                    datetime.fromisoformat(
+                        scoped_request.owner_marker.acquired_at
+                    ).timestamp()
+                )
+            if prior_window.started_at is not None:
+                starts.append(prior_window.started_at)
+            timeout_ms = (
+                context.review_deadline_seconds * 1000
+                if context.review_deadline_seconds is not None
+                else DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS
+            )
+            deadline_ms = int(min(starts) * 1000) + timeout_ms
+
+            def newly_funded(bid: str) -> bool:
+                return (
+                    scoped_request.review_remaining
+                    and incomplete_batches[bid].operation_id
+                    != scoped_request.operation_id
+                )
+
+            for bid, checkpoint in checkpoints.items():
+                if not newly_funded(bid):
+                    deadline_ms = min(deadline_ms, checkpoint.deadline_ms)
+            pending_batches = deque(
+                b
+                for b in context.planned_batches
+                if b.batch_id not in incomplete_batches
+            )
+            pending_batches.extend(
+                b
+                for b in context.planned_batches
+                if b.batch_id in checkpoints
+                and (
+                    newly_funded(b.batch_id) or checkpoints[b.batch_id].retry_in_window
+                )
+            )
+            while pending_batches:
+                b = pending_batches.popleft()
                 existing_out = outputs_by_id.get(b.batch_id)
                 if existing_out is not None:
                     loaded_findings: Sequence[Mapping[str, Any]] = existing_out.findings
@@ -6168,7 +6301,15 @@ class V6RecoveryEngine:
                     )
                     continue
 
-                if used_provider_calls >= prior_window.call_limit:
+                if (
+                    used_provider_calls >= prior_window.call_limit
+                    or self.now_fn() * 1000 >= deadline_ms
+                ):
+                    exhaustion = (
+                        "review_provider_call_budget_exhausted"
+                        if used_provider_calls >= prior_window.call_limit
+                        else "deadline_exceeded"
+                    )
                     if incomplete_batches:
                         break
                     if scoped_request.review_remaining:
@@ -6178,7 +6319,7 @@ class V6RecoveryEngine:
                             guard=guard,
                             prior_durable_hint=prior_hint,
                             resume_after_epoch=now_ep,
-                            reason="review_provider_call_budget_exhausted",
+                            reason=exhaustion,
                             now_epoch=now_ep,
                         )
                         raise _ThrottlePausedSignal(
@@ -6186,7 +6327,7 @@ class V6RecoveryEngine:
                                 operation_id=scoped_request.operation_id,
                                 resume_after_epoch=now_ep,
                                 checkpoint_state=checkpoint_hint,
-                                reason="review_provider_call_budget_exhausted",
+                                reason=exhaustion,
                                 rerun_command=MAINTAINER_RERUN_COMMAND,
                                 reused_prior_durable_state=reused,
                                 model_calls_started=calls_started_this_run,
@@ -6212,7 +6353,7 @@ class V6RecoveryEngine:
                             ),
                             guard=guard,
                             prior_hint=prior_hint,
-                            blocker="review_provider_call_budget_exhausted",
+                            blocker=exhaustion,
                             missing_evidence=(
                                 f"batch_budget:{used_provider_calls}/{prior_window.call_limit}",
                             ),
@@ -6222,7 +6363,13 @@ class V6RecoveryEngine:
                         ),
                     )
 
-                attempt = 1
+                prior_attempt = incomplete_batches.get(b.batch_id)
+                attempt = (
+                    prior_attempt.attempt + 1
+                    if prior_attempt
+                    and prior_attempt.operation_id == scoped_request.operation_id
+                    else 1
+                )
                 batch_prompt_sha256 = canonical_sha256(b.to_plan_dict())
                 dispatch_rec = BatchDispatchRecord(
                     record_id=(
@@ -6297,6 +6444,7 @@ class V6RecoveryEngine:
                     run_calls: int,
                     total_calls: int | None,
                     total_unknown: bool,
+                    progress: BatchProgress | None = None,
                 ) -> (
                     tuple[
                         RecoveryRequest,
@@ -6312,6 +6460,7 @@ class V6RecoveryEngine:
                     ]
                     | None
                 ):
+                    nonlocal result_parts
                     safe_diag = _sanitize_attempt_diagnostic(attempt_diag)
                     attempt_rec = BatchAttemptRecord(
                         record_id=(
@@ -6327,19 +6476,55 @@ class V6RecoveryEngine:
                         diagnostic=safe_diag,
                     )
 
+                    parts: tuple[ResultPartRecord, ...] = ()
+                    if progress is not None:
+                        attempt_rec, parts = prepare_checkpoint(
+                            attempt_rec, progress, checkpoint_binding
+                        )
+                        if (
+                            self.mutation_bound.writes_attempted + len(parts) + 1
+                            > self.mutation_bound.max_writes
+                        ):
+                            raise MutationSanityBoundError(
+                                "insufficient writes for batch checkpoint",
+                                diagnostic="v6_mutation_sanity_bound_exceeded",
+                            )
+
                     def _find_attempt_cid(
                         ledger: _CollectedLedger,
                         *,
                         expected: BatchAttemptRecord = attempt_rec,
                     ) -> int | None:
                         for cand in ledger.batch_attempts:
-                            if cand.record_id == expected.record_id:
+                            if cand == expected:
                                 return ledger.comment_ids_by_record_id.get(
                                     cand.record_id
                                 )
                         return None
 
                     try:
+                        for part in parts:
+
+                            def find_part(
+                                ledger: _CollectedLedger,
+                                expected: ResultPartRecord = part,
+                            ) -> int | None:
+                                if expected in ledger.result_parts:
+                                    return ledger.comment_ids_by_record_id.get(
+                                        expected.record_id
+                                    )
+                                return None
+
+                            cid = self._post_ledger_marker_with_rescan(
+                                request=scoped_request,
+                                guard=guard,
+                                prior_hint=prior_hint,
+                                record=part,
+                                effect_kind_label="batch_checkpoint_part",
+                                find_existing_cid=find_part,
+                            )
+                            comment_ids_by_record_id[part.record_id] = cid
+                            result_parts = (*result_parts, part)
                         acid = self._post_ledger_marker_with_rescan(
                             request=scoped_request,
                             guard=guard,
@@ -6380,9 +6565,11 @@ class V6RecoveryEngine:
                         )
 
                     if attempt_rec.confirmed_analysis_stop and not total_unknown:
-                        # Readback established an exact charge and incomplete result.
-                        # Other planned batches may proceed; this one receives no coverage.
                         incomplete_batches[b.batch_id] = attempt_rec
+                        if progress is not None:
+                            checkpoints[b.batch_id] = progress
+                            if progress.retry_in_window:
+                                pending_batches.append(b)
                         return None
                     attempt_blocker = _normalize_hold_blocker(safe_diag)
                     if (
@@ -6461,6 +6648,13 @@ class V6RecoveryEngine:
                         remaining_provider_calls=(
                             prior_window.call_limit - used_provider_calls
                         ),
+                        window=BatchWindow(
+                            deadline_ms,
+                            self.now_fn,
+                            context.max_provider_calls,
+                            checkpoints.get(b.batch_id),
+                            bool(prior_attempt and newly_funded(b.batch_id)),
+                        ),
                     )
                 except V6FreshAnalysisError as batch_exc:
                     attempt_diag = _sanitize_attempt_diagnostic(
@@ -6483,6 +6677,9 @@ class V6RecoveryEngine:
                             else "failed",
                             attempt_calls=batch_exc.provider_calls,
                             attempt_diag=attempt_diag,
+                            progress=batch_exc.progress
+                            if isinstance(batch_exc, V6PartialBatchError)
+                            else None,
                             run_calls=calls_started_this_run,
                             total_calls=known_op_calls,
                             total_unknown=op_calls_unknown,
@@ -6567,6 +6764,7 @@ class V6RecoveryEngine:
                         terminal is not None
                     )  # Untyped partials have no accounting proof.
                     return terminal
+                incomplete_batches.pop(b.batch_id, None)
                 batch_results_by_id[b.batch_id] = batch_res
 
                 serialized_findings = tuple(
