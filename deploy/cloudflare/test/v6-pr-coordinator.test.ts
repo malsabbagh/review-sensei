@@ -1,4 +1,5 @@
 import { generateOnboardingReceipt, readV6Onboarding } from "../src/v6-onboarding";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import contract from "../../../src/review_sensei/schemas/v6-coordinator-contract.json";
 import type { WorkerEnv } from "../src/env";
@@ -612,6 +613,115 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     }
     expect(await store.getSlot(slotKey42)).toEqual(slot);
   });
+
+  it.each([400, 401, 403, 404, 422, 429])(
+    "keeps the first owner generation available after pre-mint validation and a refused mint (%i)",
+    async (status) => {
+      const { env, engine, makeEngine, provider } = createHarness();
+      const request = {
+        oidc_token: "oidc-run-1", pull_request: 42, head_sha: HEAD_SHA_1,
+        capabilities: ["review_publish"],
+      };
+      const stale = await engine.handleAcquire(env, { ...request, head_sha: HEAD_SHA_2 });
+      expect(stale.body.diagnostic).toMatchObject({ code: "v6_lease_head_changed" });
+      expect(provider.calls.mints).toBe(0);
+
+      provider.mintQueue.push(async () => { throw new Error(`github_capability_issue_failed_${status}`); });
+      const refused = await makeEngine().handleAcquire(env, request);
+      expect(refused.status).toBe(status === 429 ? 429 : 403);
+      expect(refused.body.slot_state).toBe("IDLE");
+      expect(refused.body).not.toHaveProperty("token");
+
+      const retry = await makeEngine().handleAcquire(env, request);
+      expect(retry.status).toBe(200);
+      expect(retry.body).toMatchObject({ state: "ACTIVE", generation: 1, lease_epoch: 3 });
+      expect(provider.calls.mints).toBe(2);
+    },
+  );
+
+  it.each(["github_capability_issue_failed_503", "broker_upstream_timeout", "github_capability_response_invalid"])(
+    "keeps a possibly issued mint in reconciliation (%s)",
+    async (error) => {
+      const { env, engine, makeEngine, provider, store, slotKey42 } = createHarness();
+      const request = {
+        oidc_token: "oidc-run-1", pull_request: 42, head_sha: HEAD_SHA_1,
+        capabilities: ["review_publish"],
+      };
+      provider.mintQueue.push(async () => { throw new Error(error); });
+      const uncertain = await engine.handleAcquire(env, request);
+      expect(uncertain.body.diagnostic).toMatchObject({ code: "v6_lease_mint_uncertain" });
+      const blocked = await makeEngine().handleAcquire(env, request);
+      expect(blocked.status).toBe(409);
+      expect(blocked.body).not.toHaveProperty("token");
+      expect(await store.getSlot(slotKey42)).toMatchObject({
+        state: "RECONCILING", generation: 1, token_cleared: false, token_expires_at_ms: null,
+      });
+      expect(provider.calls.mints).toBe(1);
+    },
+  );
+
+  it.each(["omitted", "supplied before refusal", "supplied on retry", "legacy cached"])(
+    "preserves the issued predecessor fence across a refusal (%s)",
+    async (anchor) => {
+      const { env, engine, makeEngine, provider, store, slotKey42 } = createHarness();
+      const request = {
+        oidc_token: "oidc-run-1", pull_request: 42, head_sha: HEAD_SHA_1,
+        capabilities: ["review_publish"],
+      };
+      const grant = await engine.handleAcquire(env, request);
+      expect(grant.status).toBe(200);
+      const owner = await buildLedgerComment(new V6EscrowCrypto(SIGNING_KEY), {
+        schema: "reviewsensei:v6:owner:v1", record_id: "owner-1", operation_id: "op-1",
+        slot_key: slotKey42, generation: 1, lease_epoch: 1, reservation_id: grant.body.reservation_id,
+        run_id: "10001", run_attempt: 1, pr_head_sha: HEAD_SHA_1, workflow_sha: WORKFLOW_SHA,
+        acquired_at: "2026-11-27T00:00:00Z", expires_at: "2026-11-27T01:00:00Z",
+        coordinator_attestation_mac: grant.body.coordinator_attestation_mac,
+      });
+      if (anchor !== "omitted") provider.comments.set(owner.id, owner);
+      const release = await engine.handleRelease(env, {
+        oidc_token: request.oidc_token, slot_key: slotKey42, generation: 1, lease_epoch: 1,
+        reservation_id: grant.body.reservation_id,
+      });
+      expect(release.status).toBe(200);
+      const reconciled = await engine.handleCompleteReconcile(env, {
+        oidc_token: request.oidc_token, slot_key: slotKey42, generation: 1,
+        reconciliation_outcome: "clean_receipts",
+        reconciliation_evidence: {
+          old_generation: 1, intent_resolutions: [],
+          ...(anchor === "legacy cached" && { old_owner_comment_id: owner.id }),
+        },
+      });
+      expect(reconciled.status).toBe(200);
+      expect((await store.getSlot(slotKey42))?.owner_comment_id).toBe(anchor === "legacy cached" ? owner.id : null);
+
+      provider.prBindings.set(42, { ...provider.prBindings.get(42)!, head_sha: HEAD_SHA_2 });
+      const next = { ...request, oidc_token: "oidc-run-2", head_sha: HEAD_SHA_2 };
+      provider.mintQueue.push(async () => { throw new Error("github_capability_issue_failed_422"); });
+      const refused = await engine.handleAcquire(env, {
+        ...next, ...((anchor === "supplied before refusal" || anchor === "legacy cached") &&
+          { predecessor_anchor_comment_id: owner.id }),
+      });
+      expect(refused.status).toBe(403);
+      if (anchor === "legacy cached") {
+        // A pre-migration IDLE row with a definite refusal and a pinned owner.
+        await store.putSlot({ ...(await store.getSlot(slotKey42))!, unissued_predecessor: null });
+      }
+      if (anchor === "supplied before refusal" || anchor === "legacy cached") {
+        provider.comments.delete(owner.id);
+        const unavailable = await makeEngine().handleAcquire(env, next);
+        expect(unavailable.body.diagnostic).toMatchObject({ code: "v6_lease_slot_continuity_unproved" });
+        expect(provider.calls.mints).toBe(2);
+        provider.comments.set(owner.id, owner);
+      }
+      const retry = await makeEngine().handleAcquire(env, {
+        ...next, ...(anchor === "supplied on retry" && { predecessor_anchor_comment_id: owner.id }),
+      });
+      expect(retry.status).toBe(200);
+      expect(retry.body).toMatchObject({
+        state: "ACTIVE", generation: 2, lease_epoch: anchor === "supplied before refusal" ? 4 : 3,
+      });
+    },
+  );
 
   it("reserves one read-only analysis for the active run on a different live head without granting a writer", async () => {
     const { env, engine, provider, store, slotKey42 } = createHarness();
@@ -1968,6 +2078,38 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     expect(res.status).toBe(409);
     expect(res.body.diagnostic).toMatchObject({ code: "v6_lease_escrow_lost" });
     expect(res.body.slot_state).toBe("HOLD");
+  });
+
+  it("migrates old SQLite rows and reads a refusal fence only at its recorded epoch", async () => {
+    const { env, engine, provider, store, slotKey42 } = createHarness();
+    provider.mintQueue.push(async () => { throw new Error("github_capability_issue_failed_429"); });
+    await engine.handleAcquire(env, {
+      oidc_token: "oidc-run-1", pull_request: 42, head_sha: HEAD_SHA_1, capabilities: ["review_publish"],
+    });
+    const refused = (await store.getSlot(slotKey42))!;
+    const db = new DatabaseSync(":memory:");
+    try {
+      const sql = { exec(query: string, ...bindings: (string | number | null)[]) {
+        const rows = db.prepare(query).all(...bindings);
+        return { toArray: () => rows };
+      } } as unknown as SqlStorage;
+      await new DurableObjectSqlV6CoordinatorStore(sql).putSlot(refused);
+      db.exec("ALTER TABLE v6_pr_slot DROP COLUMN unissued_predecessor");
+      const migrated = new DurableObjectSqlV6CoordinatorStore(sql);
+      const old = await migrated.getSlot(slotKey42);
+      expect(old).toMatchObject({ state: "IDLE", generation: 1, lease_epoch: 1, last_reason_code: null });
+      expect(old?.unissued_predecessor).toBeFalsy();
+      await migrated.putSlot(refused);
+      const reopened = new DurableObjectSqlV6CoordinatorStore(sql);
+      expect((await reopened.getSlot(slotKey42))?.unissued_predecessor).toEqual({ lease_epoch: 0, head_sha: null });
+      // An older Worker could have advanced this row without knowing the new column.
+      db.exec("UPDATE v6_pr_slot SET generation = 2, lease_epoch = 2");
+      expect((await reopened.getSlot(slotKey42))?.unissued_predecessor).toBeFalsy();
+      db.exec("UPDATE v6_pr_slot SET lease_epoch = 1");
+      await expect(reopened.getSlot(slotKey42)).rejects.toThrow("v6_lease_escrow_lost");
+    } finally {
+      db.close();
+    }
   });
 
   it("rejects owner records with expires_at <= acquired_at or mismatched slot/epoch/head", async () => {
@@ -3799,6 +3941,7 @@ function createInMemorySqlStorage(): SqlStorage & {
           encrypted_escrow: bindings[16],
           last_reason_code: bindings[17],
           updated_at_ms: bindings[18],
+          unissued_predecessor: bindings[19],
         };
         rows.set(String(bindings[0]), record);
         return { toArray: () => [] };

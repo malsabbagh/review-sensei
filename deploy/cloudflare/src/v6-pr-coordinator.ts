@@ -121,6 +121,11 @@ export interface ReconcileScanCursor {
   cursor_mac: string;
 }
 
+interface OwnerFence {
+  lease_epoch: number;
+  head_sha: string | null;
+}
+
 export interface SlotRecord {
   slot_key: string;
   state: CoordinatorState;
@@ -142,6 +147,7 @@ export interface SlotRecord {
   last_reason_code: V6DiagnosticCode | null;
   updated_at_ms: number;
   reconcile_scan_cursor?: ReconcileScanCursor | null;
+  unissued_predecessor?: OwnerFence | null;
 }
 
 export interface V6CoordinatorStore {
@@ -582,6 +588,8 @@ function cloneSlot(slot: SlotRecord): SlotRecord {
     encrypted_escrow:
       slot.encrypted_escrow === null ? null : { ...slot.encrypted_escrow },
     reconcile_scan_cursor: cloneReconcileScanCursor(slot.reconcile_scan_cursor),
+    unissued_predecessor: slot.state === "IDLE" && slot.unissued_predecessor
+      ? { ...slot.unissued_predecessor } : null,
   };
 }
 
@@ -1089,7 +1097,8 @@ export class DurableObjectSqlV6CoordinatorStore implements V6CoordinatorStore {
         clock_margin_ms INTEGER NOT NULL,
         encrypted_escrow TEXT,
         last_reason_code TEXT,
-        updated_at_ms INTEGER NOT NULL
+        updated_at_ms INTEGER NOT NULL,
+        unissued_predecessor TEXT
       )
     `);
     const columns = this.sql
@@ -1102,6 +1111,9 @@ export class DurableObjectSqlV6CoordinatorStore implements V6CoordinatorStore {
       }
       if (!columns.includes("token_cleared")) {
         this.sql.exec("ALTER TABLE v6_pr_slot ADD COLUMN token_cleared INTEGER NOT NULL DEFAULT 0");
+      }
+      if (!columns.includes("unissued_predecessor")) {
+        this.sql.exec("ALTER TABLE v6_pr_slot ADD COLUMN unissued_predecessor TEXT");
       }
     }
     this.sql.exec(`
@@ -1145,7 +1157,7 @@ export class DurableObjectSqlV6CoordinatorStore implements V6CoordinatorStore {
                 owner_job, owner_comment_id, owner_record_sha256,
                 acquired_at_ms, token_expires_at_ms, token_cleared,
                 clock_margin_ms, encrypted_escrow,
-                last_reason_code, updated_at_ms
+                last_reason_code, updated_at_ms, unissued_predecessor
            FROM v6_pr_slot
           WHERE slot_key = ?`,
         slotKey,
@@ -1223,6 +1235,29 @@ export class DurableObjectSqlV6CoordinatorStore implements V6CoordinatorStore {
       },
       slotKey,
     );
+    if (validated.state === "IDLE" && row.unissued_predecessor != null) {
+      let saved: unknown;
+      try {
+        saved = JSON.parse(String(row.unissued_predecessor));
+      } catch {
+        throw new Error("v6_lease_escrow_lost");
+      }
+      if (!isObject(saved) || !isPositiveSafeInt(saved.reservation_epoch) ||
+          saved.reservation_epoch > validated.lease_epoch ||
+          !isNonNegativeSafeInt(saved.lease_epoch) || saved.lease_epoch >= saved.reservation_epoch ||
+          (saved.head_sha !== null &&
+            (typeof saved.head_sha !== "string" || !SHA1_HEX40_PATTERN.test(saved.head_sha)))) {
+        throw new Error("v6_lease_escrow_lost");
+      }
+      // An older Worker may have advanced the slot without writing this column.
+      if (saved.reservation_epoch === validated.lease_epoch) {
+        if (validated.generation < 1 || (saved.lease_epoch === 0) !== (validated.generation === 1) ||
+            (saved.lease_epoch === 0 && saved.head_sha !== null)) {
+          throw new Error("v6_lease_escrow_lost");
+        }
+        validated.unissued_predecessor = { lease_epoch: saved.lease_epoch, head_sha: saved.head_sha };
+      }
+    }
     if (validated.state === "RECONCILING") {
       const cursorRows = this.sql
         .exec<Record<string, SqlStorageValue>>(
@@ -1258,6 +1293,7 @@ export class DurableObjectSqlV6CoordinatorStore implements V6CoordinatorStore {
     this.ensureSchema();
     const escrowJson =
       record.encrypted_escrow === null ? null : JSON.stringify(record.encrypted_escrow);
+    const predecessor = record.state === "IDLE" ? record.unissued_predecessor : null;
     this.sql.exec(
       `INSERT INTO v6_pr_slot (
          slot_key, state, generation, lease_epoch, reservation_id,
@@ -1265,8 +1301,8 @@ export class DurableObjectSqlV6CoordinatorStore implements V6CoordinatorStore {
          owner_job, owner_comment_id, owner_record_sha256,
          acquired_at_ms, token_expires_at_ms, token_cleared,
          clock_margin_ms, encrypted_escrow,
-         last_reason_code, updated_at_ms
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         last_reason_code, updated_at_ms, unissued_predecessor
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(slot_key) DO UPDATE SET
          state = excluded.state,
          generation = excluded.generation,
@@ -1285,7 +1321,8 @@ export class DurableObjectSqlV6CoordinatorStore implements V6CoordinatorStore {
          clock_margin_ms = excluded.clock_margin_ms,
          encrypted_escrow = excluded.encrypted_escrow,
          last_reason_code = excluded.last_reason_code,
-         updated_at_ms = excluded.updated_at_ms`,
+         updated_at_ms = excluded.updated_at_ms,
+         unissued_predecessor = excluded.unissued_predecessor`,
       record.slot_key,
       record.state,
       record.generation,
@@ -1305,6 +1342,7 @@ export class DurableObjectSqlV6CoordinatorStore implements V6CoordinatorStore {
       escrowJson,
       record.last_reason_code,
       record.updated_at_ms,
+      predecessor ? JSON.stringify({ ...predecessor, reservation_epoch: record.lease_epoch }) : null,
     );
     if (record.state === "RECONCILING" && record.reconcile_scan_cursor != null) {
       this.sql.exec(
@@ -2197,10 +2235,8 @@ export class V6PrCoordinatorEngine {
       | {
           kind: "reserved";
           slot: SlotRecord;
-          priorSlotCommentId: number | null;
-          priorSlotRecordSha256: string | null;
-          priorSlotLeaseEpoch: number;
-          priorSlotHeadSha: string | null;
+          anchorId: number | undefined;
+          predecessor: OwnerFence;
         };
 
     let crashedReservedSlot: SlotRecord | null = null;
@@ -2217,21 +2253,59 @@ export class V6PrCoordinatorEngine {
           if (existing === null && predecessorAnchorId !== undefined) {
             return { kind: "verify_cold_start_anchor" };
           }
-          if (
-            existing !== null &&
-            existing.owner_comment_id !== null &&
-            predecessorAnchorId !== undefined &&
-            predecessorAnchorId !== existing.owner_comment_id
-          ) {
-            return {
-              kind: "error",
-              result: diagnosticResponse(409, "v6_lease_slot_continuity_unproved", {
-                slotState: existing.state,
-                rayId,
-              }),
-            };
+          const savedPredecessor = existing?.unissued_predecessor;
+          // Older IDLE rows recorded the refusal reason but lost the predecessor's fence.
+          const legacyRefusal = savedPredecessor == null && existing !== null && (
+            existing.last_reason_code === "v6_lease_head_changed" ||
+            existing.last_reason_code === "v6_lease_unauthorized_tuple" ||
+            existing.last_reason_code === "v6_lease_slot_continuity_unproved"
+          );
+          const needsLegacyAnchor = legacyRefusal && existing.generation > 1;
+          const retryUnissued = savedPredecessor != null || legacyRefusal;
+          const retainedAnchor = retryUnissued ? existing?.owner_comment_id : null;
+          const anchorMismatch = existing?.owner_comment_id != null &&
+            predecessorAnchorId !== undefined && predecessorAnchorId !== existing.owner_comment_id;
+          const refuseContinuity = () => ({
+            kind: "error" as const,
+            result: diagnosticResponse(409, "v6_lease_slot_continuity_unproved", { slotState: "IDLE", rayId }),
+          });
+          if (anchorMismatch || (legacyRefusal && existing.generation === 0)) return refuseContinuity();
+          let predecessor = savedPredecessor ?? {
+            lease_epoch: legacyRefusal ? 0 : existing?.lease_epoch ?? 0,
+            head_sha: legacyRefusal ? null : existing?.owner_head_sha ?? null,
+          };
+          if (needsLegacyAnchor) {
+            if (existing.owner_comment_id === null || existing.owner_record_sha256 === null ||
+                existing.last_reason_code === "v6_lease_slot_continuity_unproved") {
+              return refuseContinuity();
+            }
+            // Recover the old fence before consuming a reservation. A failed
+            // lookup leaves both the refusal and its original epoch intact.
+            try {
+              const { parsed } = await this.verifyLedgerComment(
+                edge, pullRequest, existing.owner_comment_id, "owner",
+              );
+              assertRecordMatchesSlot(parsed.payload, { slot_key: slotKey, generation: existing.generation - 1 });
+              const epoch = Number(parsed.payload.lease_epoch);
+              if (parsed.sha256 !== existing.owner_record_sha256 || epoch >= existing.lease_epoch) {
+                return refuseContinuity();
+              }
+              predecessor = { lease_epoch: epoch, head_sha: String(parsed.payload.pr_head_sha) };
+            } catch {
+              return refuseContinuity();
+            }
+            const current = await this.readSlot(slotKey);
+            if (current?.state !== "IDLE" || current.lease_epoch !== existing.lease_epoch ||
+                current.generation !== existing.generation || current.last_reason_code !== existing.last_reason_code ||
+                current.owner_comment_id !== existing.owner_comment_id ||
+                current.owner_record_sha256 !== existing.owner_record_sha256) {
+              return {
+                kind: "error",
+                result: diagnosticResponse(409, "v6_lease_rollback_blocked", { slotState: current?.state, rayId }),
+              };
+            }
           }
-          const generation = (existing?.generation ?? 0) + 1;
+          const generation = existing === null ? 1 : existing.generation + (retryUnissued ? 0 : 1);
           const leaseEpoch = (existing?.lease_epoch ?? 0) + 1;
           const reservationId = this.generateReservationId();
           const reserved: SlotRecord = {
@@ -2260,10 +2334,8 @@ export class V6PrCoordinatorEngine {
           return {
             kind: "reserved",
             slot: reserved,
-            priorSlotCommentId: existing?.owner_comment_id ?? null,
-            priorSlotRecordSha256: existing?.owner_record_sha256 ?? null,
-            priorSlotLeaseEpoch: existing?.lease_epoch ?? 0,
-            priorSlotHeadSha: existing?.owner_head_sha ?? null,
+            anchorId: predecessorAnchorId ?? retainedAnchor ?? undefined,
+            predecessor,
           };
         }
 
@@ -2534,10 +2606,8 @@ export class V6PrCoordinatorEngine {
         return {
           kind: "reserved",
           slot: reserved,
-          priorSlotCommentId: idle.owner_comment_id,
-          priorSlotRecordSha256: idle.owner_record_sha256,
-          priorSlotLeaseEpoch: idle.lease_epoch,
-          priorSlotHeadSha: idle.owner_head_sha,
+          anchorId: predecessorAnchorId,
+          predecessor: { lease_epoch: idle.lease_epoch, head_sha: idle.owner_head_sha },
         };
       });
     }
@@ -2634,6 +2704,8 @@ export class V6PrCoordinatorEngine {
     const reservedSlot = reservationOutcome.slot;
     const myReservationId = reservedSlot.reservation_id!;
     const myGeneration = reservedSlot.generation;
+    const predecessor = reservationOutcome.predecessor;
+    let verifiedAnchorSha256: string | null = null;
 
     const releaseActiveReservation = () => {
       this.activeReservations.delete(myReservationId);
@@ -2655,6 +2727,7 @@ export class V6PrCoordinatorEngine {
             ...current,
             state: "IDLE",
             reservation_id: null,
+            unissued_predecessor: predecessor,
             last_reason_code: code,
             updated_at_ms: this.clock.nowMs(),
           });
@@ -2708,21 +2781,22 @@ export class V6PrCoordinatorEngine {
       }
 
       // 3. Validate optional predecessor_anchor_comment_id continuity against persisted slot state.
-      if (predecessorAnchorId !== undefined) {
+      const anchorId = reservationOutcome.anchorId;
+      if (anchorId !== undefined) {
         let verifiedAnchor: ParsedPrLedgerRecord;
         try {
           const verified = await this.verifyLedgerComment(
             edge,
             pullRequest,
-            predecessorAnchorId,
+            anchorId,
             "owner",
           );
           verifiedAnchor = verified.parsed;
           assertRecordMatchesSlot(verifiedAnchor.payload, {
             slot_key: slotKey,
             generation: myGeneration - 1,
-            lease_epoch: reservationOutcome.priorSlotLeaseEpoch || undefined,
-            owner_head_sha: reservationOutcome.priorSlotHeadSha,
+            lease_epoch: predecessor.lease_epoch,
+            owner_head_sha: predecessor.head_sha,
           });
         } catch {
           return await abortReservedToIdle(409, "v6_lease_slot_continuity_unproved");
@@ -2732,12 +2806,13 @@ export class V6PrCoordinatorEngine {
         if (
           existingInStore === null ||
           (existingInStore.owner_comment_id !== null &&
-            predecessorAnchorId !== existingInStore.owner_comment_id) ||
+            anchorId !== existingInStore.owner_comment_id) ||
           (existingInStore.owner_record_sha256 !== null &&
             verifiedAnchor.sha256 !== existingInStore.owner_record_sha256)
         ) {
           return await abortReservedToIdle(409, "v6_lease_slot_continuity_unproved");
         }
+        verifiedAnchorSha256 = verifiedAnchor.sha256;
       }
 
       // 4. Persist MINTING call marker BEFORE calling GitHub POST /access_tokens.
@@ -2792,6 +2867,9 @@ export class V6PrCoordinatorEngine {
                 ...current,
                 state: "IDLE",
                 reservation_id: null,
+                owner_comment_id: anchorId ?? current.owner_comment_id,
+                owner_record_sha256: verifiedAnchorSha256 ?? current.owner_record_sha256,
+                unissued_predecessor: predecessor,
                 last_reason_code: rateLimit429 ? null : "v6_lease_unauthorized_tuple",
                 updated_at_ms: this.clock.nowMs(),
               });

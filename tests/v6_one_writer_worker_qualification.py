@@ -784,6 +784,7 @@ class _SimulatedGitHubState:
     minted_tokens_history: list[str] = field(default_factory=list)
     runner_write_tokens: list[str] = field(default_factory=list)
     runner_mint_count: int = 0
+    refuse_writer_mint: bool = False
     prs: dict[int, dict[str, Any]] = field(default_factory=dict)
     run_attempts: dict[tuple[str, int], dict[str, Any]] = field(default_factory=dict)
     private_current_run_readers: list[str] = field(default_factory=list)
@@ -1589,6 +1590,9 @@ def _make_github_handler(
                 body = self._read_json_body()
                 perms = dict(body.get("permissions") or {})
                 perms.setdefault("metadata", "read")
+                if state.refuse_writer_mint and "write" in perms.values():
+                    self._send_json(422, {"message": "Fixture mint refused"})
+                    return
                 tok = f"ghs_v6_accept_{secrets.token_hex(16)}"
                 expires_at = _iso_utc(
                     datetime.now(tz=timezone.utc) + timedelta(hours=1)
@@ -3309,6 +3313,50 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             head_sha=head,
         )
         return report
+
+    def test_writer_mint_refusal_preserves_previous_owner_on_new_head(self) -> None:
+        provider, port = self._start_mock_provider()
+        policy = self._write_trusted_policy("mint-refusal", port)
+        pr = self.gh_state.ensure_pr(61)
+        first = self._push_review(61, HEAD_SHA, 6101, policy)
+        self.assertEqual(first["status"], "completed", first["diagnostic"])
+        self.assertTrue(first["lease_released"])
+        first_calls = provider.calls
+        first_comments = len(pr["comments"])
+
+        with self.gh_state.lock:
+            pr["head_sha"] = HEAD_SHA_B
+            self.gh_state.commits[HEAD_SHA_B] = [HEAD_SHA]
+            self.gh_state.trees[(HEAD_SHA_B, True)] = {
+                **self.gh_state.trees[(HEAD_SHA, True)],
+                "sha": HEAD_SHA_B,
+            }
+            self.gh_state.refuse_writer_mint = True
+        refused = self._push_review(61, HEAD_SHA_B, 6102, policy)
+        self.assertEqual(refused["diagnostic"], "v6_lease_unauthorized_tuple")
+        self.assertEqual(self.gh_state.runner_mint_count, 1)
+        self.assertEqual(provider.calls, first_calls)
+        self.assertEqual(len(pr["comments"]), first_comments)
+        self.assertEqual(len(pr["reviews"]), 1)
+
+        self.gh_state.refuse_writer_mint = False
+        retry = self._push_review(61, HEAD_SHA_B, 6103, policy)
+        self.assertEqual(retry["status"], "completed", retry["diagnostic"])
+        self.assertTrue(retry["lease_released"])
+        owners = [
+            record
+            for comment in pr["comments"]
+            for record in extract_v6_record_markers(comment["body"], strict=True)
+            if isinstance(record, OwnerMarkerRecord)
+        ]
+        self.assertEqual(
+            [(r.generation, r.lease_epoch, r.pr_head_sha) for r in owners],
+            [(1, 1, HEAD_SHA), (2, 3, HEAD_SHA_B)],
+        )
+        self.assertEqual(self.gh_state.runner_mint_count, 2)
+        self.assertEqual(
+            [r["commit_id"] for r in pr["reviews"]], [HEAD_SHA, HEAD_SHA_B]
+        )
 
     def test_push_reviews_whole_new_head_after_partial_analysis_hold(self) -> None:
         provider, port = self._start_mock_provider()

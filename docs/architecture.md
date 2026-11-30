@@ -84,6 +84,8 @@ Explicit rescan source admission is documented in ADR 0112 in the [ADR index](ad
 
 ## Publication and recovery
 
+The v6 PR coordinator keeps owner generations contiguous across definitive token refusals. The idle slot retains the preceding owner's lease epoch and PR head. A retry gets a fresh reservation fence and validates any predecessor comment against the issued owner. An uncertain mint enters reconciliation until credential clearance is proved. [ADR 0145](adr/0145-v6-one-writer-per-pr-coordinator.md)
+
 Writers default to at most 64 findings; readers accept 250. Only trusted `github.publication_inventory: complete` enables larger emission after reader-first rollout. Preserve every identity/explanation within body/item/path/future-assessment bounds; refuse overflow without truncation. Exact replay verifies prose. Retain bound result bytes in owned PR comments before GitHub-ledger publication_pending/review/check writes despite routing/diagnostics. Never retain diffs/prompts/credentials or write when writes-disabled. Recovery binds exact trusted transaction/admission/acceptance. One budget covers reads/writes; unconfirmed writes need complete owned readback. Missing/conflicting parts refuse. Unbound gains no checkpoint authority. See ADR 0093.
 
 The packaged v5 schema validates structure; explicit rescan uses the trusted reader
