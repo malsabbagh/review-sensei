@@ -114,6 +114,13 @@ DEFAULT_STAGES = tuple(
 )
 _PROMPT_PLACEHOLDER = re.compile(r"\{([a-z][a-z0-9_]*)\}")
 _MAX_PROVIDER_OUTPUT_ATTEMPTS = 2
+_RETRYABLE_PROVIDER_OUTPUT_INPUT_MESSAGES = frozenset(
+    {
+        "provider response must be a string",
+        "provider response must be valid UTF-8",
+        "provider response must be non-empty",
+    }
+)
 _LOGGER = logging.getLogger(__name__)
 _RESULT_WORK_POLICY_DIGESTS: dict[str, str] = {}
 
@@ -1535,6 +1542,8 @@ class ReviewService:
                 )
             stage_completed = False
             for attempt in range(_MAX_PROVIDER_OUTPUT_ATTEMPTS):
+                retryable_format_error: ReviewFormatError | None = None
+                response: Any = None
                 while True:
                     diagnostic = tracker.admit_call(current_prompt)
                     if diagnostic:
@@ -1600,20 +1609,47 @@ class ReviewService:
                     except ReviewFormatError as exc:
                         tracker.record_provider_call()
                         self._provider_calls = tracker.provider_calls
-                        return self._finish_run(
-                            tracker=tracker,
-                            status="provider_failed",
-                            stage_summary=stage_summary,
-                            diagnostic="invalid_provider_output",
-                            error=exc,
-                            repository=request.repository,
-                            pull_request_number=request.pull_request_number,
-                        )
+                        if (
+                            isinstance(stage_provider, _BudgetedProvider)
+                            and stage_provider.exhausted
+                        ):
+                            return self._finish_run(
+                                tracker=tracker,
+                                status="provider_failed",
+                                stage_summary=stage_summary,
+                                diagnostic="invalid_provider_output",
+                                error=exc,
+                                repository=request.repository,
+                                pull_request_number=request.pull_request_number,
+                            )
+                        if tracker.elapsed_ms() >= tracker.budget.timeout_ms:
+                            return self._finish_run(
+                                tracker=tracker,
+                                status="budget_exhausted",
+                                stage_summary=stage_summary,
+                                diagnostic="deadline_exceeded",
+                                repository=request.repository,
+                                pull_request_number=request.pull_request_number,
+                            )
+                        retryable_format_error = exc
+                        break
                     except ReviewInputError as exc:
                         tracker.record_provider_call()
                         self._provider_calls = tracker.provider_calls
+                        if tracker.elapsed_ms() >= tracker.budget.timeout_ms:
+                            return self._finish_run(
+                                tracker=tracker,
+                                status="budget_exhausted",
+                                stage_summary=stage_summary,
+                                diagnostic="deadline_exceeded",
+                                repository=request.repository,
+                                pull_request_number=request.pull_request_number,
+                            )
                         error = ReviewFormatError("provider response failed")
                         error.__cause__ = exc
+                        if str(exc) in _RETRYABLE_PROVIDER_OUTPUT_INPUT_MESSAGES:
+                            retryable_format_error = error
+                            break
                         return self._finish_run(
                             tracker=tracker,
                             status="provider_failed",
@@ -1705,67 +1741,79 @@ class ReviewService:
                                 repository=request.repository,
                                 pull_request_number=request.pull_request_number,
                             )
-                        tracker.record_response(getattr(response, "text", "") or "")
+                        raw_text = getattr(response, "text", None)
+                        if isinstance(raw_text, str) and raw_text:
+                            try:
+                                tracker.record_response(raw_text)
+                            except ReviewInputError:
+                                pass
                         break
-                if not hasattr(response, "text") or not isinstance(response.text, str):
-                    error = ReviewFormatError(
-                        "provider response did not contain review text"
-                    )
-                    return self._finish_run(
-                        tracker=tracker,
-                        status="provider_failed",
-                        stage_summary=stage_summary,
-                        diagnostic="invalid_provider_output",
-                        error=error,
-                        repository=request.repository,
-                        pull_request_number=request.pull_request_number,
-                    )
-                try:
-                    validate_bounded_text(
-                        response.text,
-                        response_limit,
-                        label="provider response",
-                        allow_empty=False,
-                    )
-                except ReviewInputError as exc:
-                    size = utf8_size(response.text, label="provider response")
-                    if (
-                        size > response_limit
-                        and response_limit == effective_budget.max_output_bytes
+                if retryable_format_error is None:
+                    if not hasattr(response, "text") or not isinstance(
+                        response.text, str
                     ):
-                        return self._finish_run(
-                            tracker=tracker,
-                            status="budget_exhausted",
-                            stage_summary=stage_summary,
-                            diagnostic="output_budget",
-                            repository=request.repository,
-                            pull_request_number=request.pull_request_number,
+                        retryable_format_error = ReviewFormatError(
+                            "provider response did not contain review text"
                         )
-                    error = ReviewFormatError(
-                        "provider response exceeds the configured limit"
-                    )
-                    error.__cause__ = exc
-                    return self._finish_run(
-                        tracker=tracker,
-                        status="provider_failed",
-                        stage_summary=stage_summary,
-                        diagnostic="invalid_provider_output",
-                        error=error,
-                        repository=request.repository,
-                        pull_request_number=request.pull_request_number,
-                    )
-                try:
-                    stage_output = self._validated_stage_output(
-                        response.text,
-                        stage=stage,
-                        analysis=analysis,
-                        active_categories=active_categories,
-                        propose_learnings=request.propose_learnings,
-                    )
-                    stage_text = stage_output.summary
-                    stage_comments = stage_output.comments
-                    stage_proposals = stage_output.proposals
-                except ReviewFormatError as exc:
+                    else:
+                        try:
+                            validate_bounded_text(
+                                response.text,
+                                response_limit,
+                                label="provider response",
+                                allow_empty=False,
+                            )
+                        except ReviewInputError as exc:
+                            if str(exc) in _RETRYABLE_PROVIDER_OUTPUT_INPUT_MESSAGES:
+                                retryable_format_error = ReviewFormatError(
+                                    "provider response failed"
+                                )
+                                retryable_format_error.__cause__ = exc
+                            else:
+                                size = utf8_size(
+                                    response.text, label="provider response"
+                                )
+                                if (
+                                    size > response_limit
+                                    and response_limit
+                                    == effective_budget.max_output_bytes
+                                ):
+                                    return self._finish_run(
+                                        tracker=tracker,
+                                        status="budget_exhausted",
+                                        stage_summary=stage_summary,
+                                        diagnostic="output_budget",
+                                        repository=request.repository,
+                                        pull_request_number=request.pull_request_number,
+                                    )
+                                error = ReviewFormatError(
+                                    "provider response exceeds the configured limit"
+                                )
+                                error.__cause__ = exc
+                                return self._finish_run(
+                                    tracker=tracker,
+                                    status="provider_failed",
+                                    stage_summary=stage_summary,
+                                    diagnostic="invalid_provider_output",
+                                    error=error,
+                                    repository=request.repository,
+                                    pull_request_number=request.pull_request_number,
+                                )
+                if retryable_format_error is None:
+                    try:
+                        stage_output = self._validated_stage_output(
+                            response.text,
+                            stage=stage,
+                            analysis=analysis,
+                            active_categories=active_categories,
+                            propose_learnings=request.propose_learnings,
+                        )
+                        stage_text = stage_output.summary
+                        stage_comments = stage_output.comments
+                        stage_proposals = stage_output.proposals
+                    except ReviewFormatError as exc:
+                        retryable_format_error = exc
+                if retryable_format_error is not None:
                     if (
                         attempt + 1 >= _MAX_PROVIDER_OUTPUT_ATTEMPTS
                         or tracker.structural_retries
@@ -1777,7 +1825,7 @@ class ReviewService:
                             status="provider_failed",
                             stage_summary=stage_summary,
                             diagnostic="invalid_provider_output",
-                            error=exc,
+                            error=retryable_format_error,
                             repository=request.repository,
                             pull_request_number=request.pull_request_number,
                         )
