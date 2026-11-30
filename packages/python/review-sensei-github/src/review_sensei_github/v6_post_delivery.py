@@ -74,6 +74,7 @@ from .v6_recovery_engine import (
     _approval_effect_matches,
     _definitive_rejection_diagnostic,
     _effect_tag,
+    _ThrottlePausedSignal,
     verify_write_response_readback,
 )
 from .v6_recovery_ledger import (
@@ -2525,6 +2526,8 @@ def run_v6_post_delivery(
                 check_confirmed=not _has_capability(capabilities, "check_publish")
                 or check_conclusion == "success",
             )
+        except _ThrottlePausedSignal:
+            raise
         except Exception:
             # Preserve a completed review and its independent check on a finalizer failure.
             approval_diags = ("approval_evaluation_unavailable",)

@@ -28,7 +28,12 @@ from .conversation import (
     authorized_human_comment,
     has_standalone_sensei_mention,
 )
-from .errors import GitHubConversationError, GitHubHTTPError, GitHubHTTPPermissionError
+from .errors import (
+    GitHubConversationError,
+    GitHubHTTPError,
+    GitHubHTTPPermissionError,
+    GitHubHTTPRateLimitError,
+)
 from .http import GitHubHttp
 from .trigger import issue_comment_requests_remaining, resolve_issue_comment
 from .v6_credential_matrix import CredentialKind, GitHubEventKind
@@ -78,6 +83,23 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
+class _WorkflowEventHttp(GitHubHttp):
+    def _check_rate_limit(self, error: HTTPError, body: str) -> None:
+        if error.code in (403, 429):
+            try:
+                classify_github_response(
+                    error.code,
+                    error.headers,
+                    body,
+                    credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
+                    endpoint_id="workflow_event_read",
+                    is_read=True,
+                )
+            except GitHubHTTPPermissionError:
+                # A genuine permission denial remains a status for the endpoint's own check.
+                pass
+
+
 def workflow_reader(api_url: str, repository: str) -> GitHubHttp:
     """Constrain all context preparation, including pagination, to same-repo GETs."""
     prefix = api_url.rstrip("/") + "/repos/" + repository + "/"
@@ -86,29 +108,9 @@ def workflow_reader(api_url: str, repository: str) -> GitHubHttp:
     def read(req: Request, *, timeout: float, **kwargs: Any):
         if req.get_method() != "GET" or not req.full_url.startswith(prefix):
             raise refuse("v6_untrusted_context_request")
-        try:
-            return opener.open(req, timeout=timeout)
-        except HTTPError as exc:
-            if exc.code not in (403, 429) or not re.fullmatch(
-                r"pulls/[1-9][0-9]*", req.full_url[len(prefix) :]
-            ):
-                raise
-            # Classify the PR response before the generic reader discards its headers.
-            with exc:
-                error_body = GitHubHttp._read_bounded_error_body(exc)
-            try:
-                classify_github_response(
-                    exc.code,
-                    exc.headers,
-                    error_body,
-                    credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
-                    endpoint_id="pr_metadata",
-                )
-            except GitHubHTTPPermissionError:
-                pass
-            raise refuse("v6_pr_metadata_invalid") from exc
+        return opener.open(req, timeout=timeout)
 
-    return GitHubHttp(api_url=api_url, opener=read)
+    return _WorkflowEventHttp(api_url=api_url, opener=read)
 
 
 @dataclass(frozen=True)
@@ -350,6 +352,8 @@ def resolve_workflow_event(
                 expected_head_sha=head,
                 defer_evidence=defer,
             )
+        except GitHubHTTPRateLimitError:
+            raise
         except (GitHubConversationError, GitHubHTTPError) as exc:
             raise refuse("v6_mention_binding_invalid") from exc
         if not isinstance(result, PreparedConversation):

@@ -383,10 +383,7 @@ class GitHubHttp:
         except HTTPError as exc:
             self._last_request_id = _safe_request_id(exc.headers)
             error_body = self._read_bounded_error_body(exc)
-            if exc.code == 403 and _is_rate_limited_403(exc.headers, error_body):
-                raise GitHubHTTPTransientError(
-                    "GitHub request rate limited (http 403)"
-                ) from exc
+            self._check_rate_limit(exc, error_body)
             # Preserve the status as data so callers can reconcile ambiguous
             # write responses (409/422/429/5xx) without exposing the bounded
             # error body.  Network failures remain typed exceptions below.
@@ -397,6 +394,12 @@ class GitHubHttp:
             if "timed out" in str(exc).lower():
                 raise GitHubHTTPTransientError("GitHub request timed out") from exc
             raise GitHubHTTPTransientError("GitHub request failed") from exc
+
+    def _check_rate_limit(self, error: HTTPError, body: str) -> None:
+        if error.code == 403 and _is_rate_limited_403(error.headers, body):
+            raise GitHubHTTPTransientError(
+                "GitHub request rate limited (http 403)"
+            ) from error
 
     @staticmethod
     def _parse_body(raw: bytes) -> dict[str, Any] | list[Any] | None:

@@ -2678,9 +2678,11 @@ class V6RecoveryEngine:
                     self.throttle_ledger is not None
                     and response.endpoint_id
                     in {"write_intent_comment", "completion_receipt_comment"}
-                    and response.status in {200, 201}
+                    and 200 <= response.status < 300
                 ):
-                    self.throttle_ledger.observe_write(response.body)
+                    # Only an authenticated comment readback can cover this mutation.
+                    readback = response.body if response.status in {200, 201} else None
+                    self.throttle_ledger.observe_write(readback)
                 return response
             except GitHubHTTPPermissionError:
                 # Never retry 403 permission errors or fall back to App token.
@@ -3047,6 +3049,8 @@ class V6RecoveryEngine:
         plans: list[BatchPlanRecord | BatchPlanManifestRecord] = []
         plan_parts: list[BatchPlanPartRecord] = []
         output_parts: list[ResultPartRecord] = []
+        result_manifests: list[ResultManifestRecord] = []
+        final_parts: dict[str, tuple[int, ResultPartRecord]] = {}
         outputs: dict[str, list[BatchOutputRecord]] = {}
         settled: set[str] = set()
         for comment in comments:
@@ -3068,7 +3072,24 @@ class V6RecoveryEngine:
                 elif isinstance(record, BatchPlanPartRecord):
                     plan_parts.append(record)
                 elif isinstance(record, ResultPartRecord):
-                    output_parts.append(record)
+                    if record.record_id.startswith("batch-part:"):
+                        output_parts.append(record)
+                    elif (
+                        record.operation_id == request.operation_id
+                        and record.pr_head_sha == head
+                    ):
+                        located = (comment["id"], record)
+                        if final_parts.setdefault(record.record_id, located) != located:
+                            raise ReviewInputError(
+                                "ambiguous result part comment",
+                                diagnostic="v6_throttle_progress_unverified",
+                            )
+                elif (
+                    isinstance(record, ResultManifestRecord)
+                    and record.operation_id == request.operation_id
+                    and record.pr_head_sha == head
+                ):
+                    result_manifests.append(record)
                 elif isinstance(record, BatchOutputRecord):
                     if not record.findings and record.summary.startswith(
                         "__partitioned__:"
@@ -3078,6 +3099,26 @@ class V6RecoveryEngine:
                     settled.add(record.operation_id)
         live.verify(ticket)
         try:
+            if final_parts or result_manifests:
+                if (
+                    not result_manifests
+                    or any(m != result_manifests[0] for m in result_manifests)
+                    or set(final_parts) != set(result_manifests[0].part_record_ids)
+                ):
+                    raise ReviewInputError(
+                        "incomplete or ambiguous final result manifest"
+                    )
+                result = self._validate_pr_resident_result(
+                    request=request,
+                    unresolved_results=(),
+                    result_manifests=result_manifests,
+                    result_parts=[part for _, part in final_parts.values()],
+                    comment_ids_by_record_id={
+                        key: cid for key, (cid, _) in final_parts.items()
+                    },
+                )
+                if isinstance(result, RecoveryHold):
+                    raise ReviewInputError(result.blocker)
             for candidate in plans:
                 if (
                     candidate.operation_id != request.operation_id
@@ -3107,15 +3148,25 @@ class V6RecoveryEngine:
                     _read_partitioned_batch_output(
                         output, output_parts, scoped, input_digest
                     )
-        except (ReviewInputError, ValueError, KeyError, IndexError) as exc:
+        except (ReviewInputError, ValueError, TypeError, KeyError, IndexError) as exc:
             raise ReviewInputError(
-                "checkpointed multipart batch evidence is incomplete or inconsistent",
+                "checkpointed multipart evidence is incomplete or inconsistent",
                 diagnostic="v6_throttle_progress_unverified",
             ) from exc
-        if live.claimed is not None or self.now_fn() < ticket.eligible_at:
+        if live.claimed is not None:
             raise ReviewInputError(
-                "throttle resume is no longer eligible",
+                "throttle resume is already claimed",
                 diagnostic="v6_throttle_checkpoint_superseded",
+            )
+        if self.now_fn() < ticket.eligible_at:
+            raise _ThrottlePausedSignal(
+                RecoveryPaused(
+                    operation_id=ticket.operation_id,
+                    reason="v6_throttle_resume_pending",
+                    resume_after_epoch=ticket.eligible_at,
+                    checkpoint_state=ticket.progress,
+                    operation_model_calls_unknown=True,
+                )
             )
 
     def post_throttle_record(
@@ -6751,6 +6802,8 @@ class V6RecoveryEngine:
                             operation_model_calls_unknown=True,
                         ),
                     )
+                except _ThrottlePausedSignal:
+                    raise
                 except Exception:
                     pause_accounting["op_calls_total"] = None
                     pause_accounting["op_calls_unknown"] = True

@@ -1723,6 +1723,9 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             self.assertEqual(rc_disp, 0, out_disp)
             self.assertTrue(self.captured_configs[-1].review_remaining)
             self.assertEqual(out_disp["status"], "paused")
+            self.assertEqual(
+                out_disp["diagnostic"], "review_provider_call_budget_exhausted"
+            )
             self.assertNotIn("workflow_resume_attempted", out_disp)
             self.assertFalse(
                 any(

@@ -14,7 +14,7 @@ import json
 import math
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass, fields
+from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
 from typing import Any, TypeAlias
@@ -1127,6 +1127,22 @@ class AdvisoryProgressHint:
         )
 
 
+_THROTTLE_V1_FIELDS = (
+    "schema",
+    "operation_id",
+    "pr_head_sha",
+    "binding_sha256",
+    "generation",
+    "run_id",
+    "run_attempt",
+    "paused_at",
+    "eligible_at",
+    "through_comment_id",
+    "evidence_sha256",
+    "claimed",
+)
+
+
 @dataclass(frozen=True)
 class GitHubThrottleCheckpoint:
     """One workflow continuation for a verified PR ledger prefix."""
@@ -1430,7 +1446,10 @@ def record_to_dict(record: V6LedgerRecord) -> dict[str, Any]:
     """Convert a v6 ledger record dataclass into a canonical JSON-compatible dict."""
 
     if isinstance(record, GitHubThrottleCheckpoint):
-        return asdict(record)
+        return {
+            **{key: getattr(record, key) for key in _THROTTLE_V1_FIELDS},
+            "progress": record_to_dict(record.progress),
+        }
     if isinstance(record, OwnerMarkerRecord):
         return {
             "schema": record.schema,
@@ -2393,7 +2412,7 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
             )
 
         if schema == GITHUB_THROTTLE_SCHEMA:
-            if set(payload) != {f.name for f in fields(GitHubThrottleCheckpoint)}:
+            if set(payload) != {*_THROTTLE_V1_FIELDS, "progress"}:
                 raise ReviewInputError("unexpected GitHub throttle checkpoint fields")
             hint = payload["progress"]
             if (

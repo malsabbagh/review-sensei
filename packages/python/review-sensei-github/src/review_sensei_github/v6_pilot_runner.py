@@ -14,7 +14,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, BinaryIO, Literal
+from typing import Any, BinaryIO, Literal, NoReturn
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
@@ -103,6 +103,7 @@ from .v6_transport import (
     DualCredentialGitHubClient,
     DualCredentialTransport,
     evaluate_throttle_wait,
+    on_github_read_throttle,
 )
 from .v6_workflow_event import (
     WorkflowOperation,
@@ -1549,6 +1550,23 @@ class V6PilotRunner:
     ) -> V6PilotRunOutcome:
         """Execute one full v6 coordinator + PR-governed recovery lifecycle."""
 
+        if resume is None:
+            return self._run(config, resume=None)
+
+        def pause_read(error: GitHubHTTPRateLimitError) -> NoReturn:
+            raise _ThrottlePausedSignal(
+                self._pause_resumed_review(resume, error)
+            ) from error
+
+        with on_github_read_throttle(pause_read):
+            try:
+                return self._run(config, resume=resume)
+            except _ThrottlePausedSignal as paused:
+                return self._write_admission_pause(config, paused.outcome)
+
+    def _run(
+        self, config: V6PilotRunConfig, *, resume: GitHubThrottleCheckpoint | None
+    ) -> V6PilotRunOutcome:
         workflow_review = (
             config.workflow_operation is not None
             and config.workflow_operation.operation == "review"
@@ -2190,6 +2208,10 @@ class V6PilotRunner:
                     admission_comments if takeover_recon is None else None
                 )
             except ReviewSenseiError as exc:
+                if resume is not None and isinstance(exc, GitHubHTTPRateLimitError):
+                    return self._write_admission_pause(
+                        config, self._pause_resumed_review(resume, exc)
+                    )
                 diag = (
                     getattr(exc, "diagnostic", None)
                     or "v6_maintainer_state_load_failed"
@@ -2288,6 +2310,20 @@ class V6PilotRunner:
         post_review_payloads: Sequence[Mapping[str, Any]] | None = None
         post_extra_resolved_fps: tuple[str, ...] = ()
         post_inventory_sha256: str | None = None
+
+        def preserve_completed_calls(
+            paused: RecoveryPaused, prior: RecoveryOutcome | None
+        ) -> RecoveryPaused:
+            if isinstance(prior, RecoveryCompleted):
+                return replace(
+                    paused,
+                    model_calls_started=prior.model_calls_started,
+                    operation_model_calls_total=prior.operation_model_calls_total,
+                    operation_model_calls_unknown=prior.operation_model_calls_total
+                    is None,
+                )
+            return paused
+
         skip_post_delivery = False
         current_binding: V6ReviewBinding | None = None
         effective_configuration = default_configuration()
@@ -2775,7 +2811,8 @@ class V6PilotRunner:
                         and throttle_ledger is not None
                     ):
                         skip_post_delivery = (
-                            recovery_outcome.throttled_credential
+                            resume is not None
+                            or recovery_outcome.throttled_credential
                             == CredentialKind.APP_BROKER.value
                         )
                         if (
@@ -2828,6 +2865,13 @@ class V6PilotRunner:
                 else:
                     outcome_status = "hold"
                     diag_code = recovery_outcome.blocker
+        except _ThrottlePausedSignal as paused:
+            recovery_outcome = preserve_completed_calls(
+                paused.outcome, recovery_outcome
+            )
+            outcome_status = "paused"
+            diag_code = recovery_outcome.reason
+            skip_post_delivery = True
         except (ReviewSenseiError, V6CoordinatorError) as exc:
             if resume is not None and isinstance(exc, GitHubHTTPRateLimitError):
                 recovery_outcome = self._pause_resumed_review(resume, exc)
@@ -2888,6 +2932,12 @@ class V6PilotRunner:
                     post_approval_review_id = post_outcome.approval_review_id
                     post_resolved_thread_ids = post_outcome.resolved_thread_ids
                     post_delivery_diagnostics = post_outcome.diagnostics
+                except _ThrottlePausedSignal as paused:
+                    recovery_outcome = preserve_completed_calls(
+                        paused.outcome, recovery_outcome
+                    )
+                    outcome_status = "paused"
+                    diag_code = recovery_outcome.reason
                 except Exception:
                     post_delivery_diagnostics = ("post_delivery_unavailable",)
                 if post_review_payloads == () and diag_code:
@@ -2995,6 +3045,8 @@ class V6PilotRunner:
                     )
                 else:
                     operation_model_calls_total = "unknown"
+            elif resume is not None:
+                operation_model_calls_total = "unknown"
             else:
                 try:
                     ro_total, ro_unknown = (
@@ -3043,7 +3095,9 @@ class V6PilotRunner:
                     takeover_recon.operation_model_calls_unknown,
                     fallback=model_calls_started,
                 )
-            elif recovery_outcome.throttled_credential is not None:
+            elif (
+                resume is not None or recovery_outcome.throttled_credential is not None
+            ):
                 # A diagnostic scan with the just-throttled token is also a retry.
                 operation_model_calls_total = "unknown"
             else:

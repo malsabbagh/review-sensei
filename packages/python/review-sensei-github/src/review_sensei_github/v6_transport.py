@@ -13,13 +13,15 @@ import json
 import math
 import re
 import time
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from functools import partial
 from types import MappingProxyType
-from typing import Any, Protocol
+from typing import Any, NoReturn, Protocol
 
 from review_sensei.errors import ReviewInputError
 
@@ -33,6 +35,7 @@ from .http import _header_value
 from .v6_credential_matrix import (
     CredentialKind,
     GitHubEventKind,
+    OperationKind,
     RepositoryVisibility,
     authorize_v6_endpoint_credential,
     get_v6_endpoint_rule,
@@ -577,6 +580,30 @@ class CredentialQuotaTracker:
         return self.snapshot()
 
 
+_read_throttle_handler: ContextVar[
+    Callable[[GitHubHTTPRateLimitError], NoReturn] | None
+] = ContextVar("v6_read_throttle_handler", default=None)
+
+
+@contextmanager
+def on_github_read_throttle(
+    handler: Callable[[GitHubHTTPRateLimitError], NoReturn],
+) -> Iterator[None]:
+    """Let a checkpointed wake stop before a reader can retry or try another endpoint."""
+    token = _read_throttle_handler.set(handler)
+    try:
+        yield
+    finally:
+        _read_throttle_handler.reset(token)
+
+
+def _raise_rate_limit(error: GitHubHTTPRateLimitError, *, is_read: bool) -> NoReturn:
+    handler = _read_throttle_handler.get() if is_read else None
+    if handler is not None:
+        handler(error)
+    raise error
+
+
 def classify_github_response(
     status: int,
     headers: Mapping[str, str] | Any,
@@ -585,6 +612,7 @@ def classify_github_response(
     credential_kind: CredentialKind,
     endpoint_id: str,
     is_graphql: bool = False,
+    is_read: bool = False,
     now_epoch: float | None = None,
 ) -> None:
     """Classify rate-limit, GraphQL, and permission errors from a GitHub response.
@@ -619,17 +647,20 @@ def classify_github_response(
                 gql_remaining if gql_remaining is not None else remaining
             )
             effective_reset = gql_reset if gql_reset is not None else reset_epoch
-            raise GitHubHTTPRateLimitError(
-                f"GitHub GraphQL rate limit triggered for {endpoint_id!r} using "
-                f"{credential_kind.value} ({gql_reason})",
-                credential_kind=credential_kind.value,
-                rate_limit_kind="graphql_200",
-                retry_after_seconds=retry_after_seconds,
-                reset_epoch=effective_reset,
-                remaining=effective_remaining,
-                resource=resource or "graphql",
-                http_status=200,
-                endpoint_id=endpoint_id,
+            _raise_rate_limit(
+                GitHubHTTPRateLimitError(
+                    f"GitHub GraphQL rate limit triggered for {endpoint_id!r} using "
+                    f"{credential_kind.value} ({gql_reason})",
+                    credential_kind=credential_kind.value,
+                    rate_limit_kind="graphql_200",
+                    retry_after_seconds=retry_after_seconds,
+                    reset_epoch=effective_reset,
+                    remaining=effective_remaining,
+                    resource=resource or "graphql",
+                    http_status=200,
+                    endpoint_id=endpoint_id,
+                ),
+                is_read=is_read,
             )
         if isinstance(parsed_body, Mapping):
             errors = parsed_body.get("errors")
@@ -654,17 +685,20 @@ def classify_github_response(
         lower_message=lower_message,
     )
     if rate_limit_kind is not None:
-        raise GitHubHTTPRateLimitError(
-            f"GitHub {rate_limit_kind} rate limit triggered (HTTP {status}) for "
-            f"{endpoint_id!r} using {credential_kind.value}",
-            credential_kind=credential_kind.value,
-            rate_limit_kind=rate_limit_kind,
-            retry_after_seconds=retry_after_seconds,
-            reset_epoch=reset_epoch,
-            remaining=remaining,
-            resource=resource,
-            http_status=status,
-            endpoint_id=endpoint_id,
+        _raise_rate_limit(
+            GitHubHTTPRateLimitError(
+                f"GitHub {rate_limit_kind} rate limit triggered (HTTP {status}) for "
+                f"{endpoint_id!r} using {credential_kind.value}",
+                credential_kind=credential_kind.value,
+                rate_limit_kind=rate_limit_kind,
+                retry_after_seconds=retry_after_seconds,
+                reset_epoch=reset_epoch,
+                remaining=remaining,
+                resource=resource,
+                http_status=status,
+                endpoint_id=endpoint_id,
+            ),
+            is_read=is_read,
         )
 
     raise GitHubHTTPPermissionError(
@@ -977,6 +1011,10 @@ class DualCredentialGitHubClient:
             else ("graphql" if is_graphql else "core")
         )
 
+        is_read = method == "GET" or (
+            method == authorized_rule.method
+            and authorized_rule.operation_kind != OperationKind.MUTATION
+        )
         if (
             authorized_rule.credential_kind == CredentialKind.APP_BROKER
             and not allow_checkpoint_reserve_override
@@ -986,17 +1024,20 @@ class DualCredentialGitHubClient:
                 precheck_tracker.remaining is not None
                 and precheck_tracker.remaining <= self.app_checkpoint_reserve
             ):
-                raise GitHubHTTPRateLimitError(
-                    f"app_broker remaining quota ({precheck_tracker.remaining}) is "
-                    f"within checkpoint reserve ({self.app_checkpoint_reserve}); "
-                    f"refusing non-checkpoint operation {endpoint_id!r}",
-                    credential_kind=CredentialKind.APP_BROKER.value,
-                    rate_limit_kind="primary",
-                    remaining=precheck_tracker.remaining,
-                    reset_epoch=precheck_tracker.reset_epoch,
-                    resource=precheck_tracker.resource or request_bucket,
-                    http_status=None,
-                    endpoint_id=endpoint_id,
+                _raise_rate_limit(
+                    GitHubHTTPRateLimitError(
+                        f"app_broker remaining quota ({precheck_tracker.remaining}) is "
+                        f"within checkpoint reserve ({self.app_checkpoint_reserve}); "
+                        f"refusing non-checkpoint operation {endpoint_id!r}",
+                        credential_kind=CredentialKind.APP_BROKER.value,
+                        rate_limit_kind="primary",
+                        remaining=precheck_tracker.remaining,
+                        reset_epoch=precheck_tracker.reset_epoch,
+                        resource=precheck_tracker.resource or request_bucket,
+                        http_status=None,
+                        endpoint_id=endpoint_id,
+                    ),
+                    is_read=is_read,
                 )
 
         request = self.broker_app_transport.request
@@ -1008,13 +1049,16 @@ class DualCredentialGitHubClient:
             if callable(read_input) and method == authorized_rule.method:
                 request = partial(read_input, endpoint_id)
 
-        status, response_headers, response_body = request(
-            method,
-            path,
-            headers=headers,
-            body=body,
-            timeout_seconds=timeout_seconds,
-        )
+        try:
+            status, response_headers, response_body = request(
+                method,
+                path,
+                headers=headers,
+                body=body,
+                timeout_seconds=timeout_seconds,
+            )
+        except GitHubHTTPRateLimitError as error:
+            _raise_rate_limit(error, is_read=is_read)
         response_bucket = _parse_response_quota_bucket(
             response_headers, default_bucket=request_bucket
         )
@@ -1033,6 +1077,7 @@ class DualCredentialGitHubClient:
             credential_kind=authorized_rule.credential_kind,
             endpoint_id=endpoint_id,
             is_graphql=is_graphql,
+            is_read=is_read,
             now_epoch=now_epoch,
         )
         if (
