@@ -589,44 +589,41 @@ class InstalledWorkflowTests(unittest.TestCase):
             )
             self.assertEqual(self.provider.complete.call_count, 2)
 
-    def test_verify_planner_distinguishes_direct_and_app_attributed_maintainer(self):
+    def test_verify_planner_accepts_direct_and_app_attributed_user_maintainer(self):
         self.source.update(body="@reviewsensei verify", author_association="OWNER")
         output = self.tmp / "output"
+        app = {"id": 7, "slug": "fixture-app"}
         for kind in ("issue_comment", "pull_request_review_comment"):
-            with self.subTest(kind=kind):
-                payload = self.event(kind)
-                # The event alone need not identify the App. Bind the REST source.
-                del payload["comment"]["performed_via_github_app"]
-                self.assertIn("enabled=true\n", self.invoke(kind, payload, plan=True))
-                output.unlink()
-                with (
-                    patch.dict(
+            for case, payload_app, source_app in (
+                ("direct-absent", ..., None),
+                ("direct-none", None, None),
+                ("source-only-app", None, app),
+                ("payload-only-app", app, None),
+                ("both-app", app, app),
+            ):
+                with self.subTest(kind=kind, case=case):
+                    payload = self.event(kind)
+                    if payload_app is ...:
+                        payload["comment"].pop("performed_via_github_app", None)
+                    else:
+                        payload["comment"]["performed_via_github_app"] = payload_app
+                    with patch.dict(
                         self.source,
-                        {"performed_via_github_app": {"id": 7, "slug": "fixture-app"}},
-                    ),
-                    self.assertRaises(SystemExit) as failure,
-                ):
-                    self.invoke(kind, payload, plan=True)
-                self.assertTrue(
-                    str(failure.exception).startswith(
-                        "::error::v6_mention_skipped_app_attributed."
-                    )
-                )
-                self.assertIn("authorized maintainer must post", str(failure.exception))
-                self.assertNotIn("fixture-app", str(failure.exception))
-                self.assertFalse(output.exists())
+                        {"performed_via_github_app": source_app},
+                    ):
+                        self.assertIn(
+                            "enabled=true\n", self.invoke(kind, payload, plan=True)
+                        )
+                    output.unlink()
         self.registry.return_value.create.assert_not_called()
         self.assertEqual(self.writes, [])
 
-    def test_verify_planner_keeps_uncertain_and_unauthorized_sources_denied(self):
+    def test_verify_planner_keeps_unauthorized_and_tampered_sources_denied(self):
         self.source["body"] = "@reviewsensei verify"
         payload = self.event("issue_comment")
         app = {"id": 7}
         unauthorized = "v6_mention_skipped_unauthorized"
         for fields, reason in (
-            ({"performed_via_github_app": {}}, unauthorized),
-            ({"performed_via_github_app": False}, unauthorized),
-            ({"performed_via_github_app": {"id": True}}, unauthorized),
             (
                 {
                     "user": {**self.actor, "type": "Bot"},
@@ -656,17 +653,13 @@ class InstalledWorkflowTests(unittest.TestCase):
                     self.invoke("issue_comment", payload, plan=True)
                 self.assertEqual(failure.exception.diagnostic, reason)
 
-        payload["comment"]["performed_via_github_app"] = app
-        with patch.dict(self.source):
-            del self.source["performed_via_github_app"]
-            with self.assertRaisesRegex(
-                ReviewInputError, "v6_mention_skipped_unauthorized"
-            ):
-                self.invoke("issue_comment", payload, plan=True)
-        with self.assertRaisesRegex(
-            ReviewInputError, "v6_mention_skipped_unauthorized"
-        ):
-            self.invoke("issue_comment", payload, plan=True)
+        bot_payload = self.event("issue_comment")
+        bot_payload["sender"] = {**self.actor, "type": "Bot"}
+        bot_payload["comment"]["user"] = {**self.actor, "type": "Bot"}
+        bot_payload["comment"]["performed_via_github_app"] = app
+        with self.assertRaises(ReviewInputError) as failure:
+            self.invoke("issue_comment", bot_payload, plan=True)
+        self.assertEqual(failure.exception.diagnostic, "v6_mention_unauthorized")
         self.assertFalse((self.tmp / "output").exists())
         self.registry.return_value.create.assert_not_called()
         self.assertEqual(self.writes, [])
