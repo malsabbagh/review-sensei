@@ -17,7 +17,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from review_sensei.budgets import EffectiveWorkBudget
+from review_sensei.budgets import (
+    LEGACY_ASSESSMENT_PROMPT_BYTES,
+    EffectiveWorkBudget,
+    ProviderCapabilities,
+    ReviewWorkBudgets,
+)
 from review_sensei.configuration import (
     DEFAULT_CONFIG_FILENAME,
     ProductConfiguration,
@@ -1812,11 +1817,53 @@ def _pad_sizing_instructions(
     return f"{base_instructions}\n\n{filler}" if base_instructions else filler
 
 
+def _resolve_service_prompt_ceiling(service: Any) -> int:
+    """Resolve the effective per-batch prompt byte ceiling enforced by ``service``."""
+
+    work_budgets = getattr(service, "work_budgets", None)
+    budget_obj = getattr(service, "budget", None)
+    capabilities = getattr(service, "capabilities", None)
+    if isinstance(work_budgets, ReviewWorkBudgets) and isinstance(
+        budget_obj, ResourceBudget
+    ):
+        effective = work_budgets.effective(
+            limits=DEFAULT_REVIEW_LIMITS,
+            resource=budget_obj,
+            mode="discovery",
+            capabilities=(
+                capabilities if isinstance(capabilities, ProviderCapabilities) else None
+            ),
+        )
+        ceiling_bytes, _ = effective.effective_prompt_ceiling_bytes()
+        return min(ceiling_bytes, effective.batch_prompt_bytes)
+
+    service_ceiling = LEGACY_ASSESSMENT_PROMPT_BYTES
+    if work_budgets is not None and isinstance(
+        getattr(work_budgets, "batch_prompt_bytes", None), int
+    ):
+        service_ceiling = min(service_ceiling, work_budgets.batch_prompt_bytes)
+    if budget_obj is not None and isinstance(
+        getattr(budget_obj, "max_prompt_bytes", None), int
+    ):
+        service_ceiling = min(service_ceiling, budget_obj.max_prompt_bytes)
+    return service_ceiling
+
+
+def _shrink_inventory_budget(current_budget: int, excess: int) -> int:
+    """Shrink ``current_budget`` after an overflow, dropping below the minimum."""
+
+    next_budget = max(0, current_budget - excess)
+    if next_budget < _MIN_BATCH_INVENTORY_BYTES or next_budget >= current_budget:
+        return 0
+    return next_budget
+
+
 def _resolve_batch_inventory_budget(
     context: V6FreshAnalysisContext,
     batch: V6PlannedBatch,
     *,
     prior_instructions: str | None,
+    batch_index: int | None = None,
 ) -> int:
     """Resolve the byte cap for ``<pr-batch-inventory>`` during ``execute_v6_batch``."""
 
@@ -1825,32 +1872,34 @@ def _resolve_batch_inventory_budget(
     remaining_instr = max(
         0, DEFAULT_REVIEW_LIMITS.max_instructions_bytes - prior_bytes - sep_bytes
     )
-    if context.batch_inventory_max_bytes is not None:
-        return min(context.batch_inventory_max_bytes, remaining_instr)
-
     service = context.service
-    service_ceiling = 49_152
-    work_budgets = getattr(service, "work_budgets", None)
-    if work_budgets is not None and isinstance(
-        getattr(work_budgets, "batch_prompt_bytes", None), int
-    ):
-        if getattr(work_budgets, "mode", None) == "unified":
-            service_ceiling = work_budgets.batch_prompt_bytes
-        else:
-            service_ceiling = min(service_ceiling, work_budgets.batch_prompt_bytes)
-    budget_obj = getattr(service, "budget", None)
-    if budget_obj is not None and isinstance(
-        getattr(budget_obj, "max_prompt_bytes", None), int
-    ):
-        service_ceiling = min(service_ceiling, budget_obj.max_prompt_bytes)
-
+    service_ceiling = _resolve_service_prompt_ceiling(service)
     max_cap = (
         _MAX_BATCH_INVENTORY_BYTES_SMALL
         if service_ceiling <= 65_536
         else _MAX_BATCH_INVENTORY_BYTES_LARGE
     )
-    if hasattr(service, "_format_prompt") and hasattr(service, "stages"):
-        current_prompt_bytes = _measure_prompt_bytes(
+    if not (hasattr(service, "_format_prompt") and hasattr(service, "stages")):
+        if context.batch_inventory_max_bytes is not None:
+            return min(context.batch_inventory_max_bytes, remaining_instr)
+        return min(max_cap, remaining_instr)
+
+    resolved_idx = batch_index
+    if resolved_idx is None:
+        resolved_idx = next(
+            (
+                idx
+                for idx, planned_batch in enumerate(context.planned_batches)
+                if planned_batch.batch_id == batch.batch_id
+            ),
+            0,
+        )
+    metadata = build_prior_findings_metadata(
+        context.prior_findings, prior_head_sha=context.prior_head_sha
+    )
+
+    def _measure(candidate_instructions: str | None) -> int:
+        return _measure_prompt_bytes(
             service,
             owner=context.owner,
             repo=context.repo,
@@ -1859,10 +1908,8 @@ def _resolve_batch_inventory_budget(
             base_sha=context.merge_base_sha,
             head_sha=context.head_sha,
             model_name=context.model_name,
-            instructions=prior_instructions,
-            metadata=build_prior_findings_metadata(
-                context.prior_findings, prior_head_sha=context.prior_head_sha
-            ),
+            instructions=candidate_instructions,
+            metadata=metadata,
             diff_text=batch.diff_text,
             max_prompt_bytes=service_ceiling,
             learnings=context.learnings,
@@ -1873,10 +1920,44 @@ def _resolve_batch_inventory_budget(
             untrusted_head_sha=context.untrusted_head_sha,
             verified_mirrors=context.verified_mirrors,
         )
+
+    if context.batch_inventory_max_bytes is not None:
+        budget = min(context.batch_inventory_max_bytes, remaining_instr)
+    else:
+        current_prompt_bytes = _measure(prior_instructions)
         headroom = max(0, service_ceiling - current_prompt_bytes)
         budget = min(max_cap, remaining_instr, headroom // 4)
-        return budget if budget >= _MIN_BATCH_INVENTORY_BYTES else 0
-    return min(max_cap, remaining_instr)
+    if budget < _MIN_BATCH_INVENTORY_BYTES:
+        return 0
+
+    for _ in range(4):
+        if budget <= 0:
+            return 0
+        candidate_instructions = format_batch_inventory_instructions(
+            inventory=context.inventory,
+            planned_batches=context.planned_batches,
+            batch=batch,
+            batch_index=resolved_idx,
+            base_instructions=prior_instructions,
+            max_block_bytes=budget,
+        )
+        measured_bytes = _measure(candidate_instructions)
+        if measured_bytes <= service_ceiling:
+            return budget
+        budget = _shrink_inventory_budget(budget, measured_bytes - service_ceiling)
+
+    if budget > 0:
+        candidate_instructions = format_batch_inventory_instructions(
+            inventory=context.inventory,
+            planned_batches=context.planned_batches,
+            batch=batch,
+            batch_index=resolved_idx,
+            base_instructions=prior_instructions,
+            max_block_bytes=budget,
+        )
+        if _measure(candidate_instructions) > service_ceiling:
+            return 0
+    return budget
 
 
 def _split_and_group_diff_units(
@@ -3169,11 +3250,18 @@ def prepare_v6_fresh_analysis_context(
         finalized_batches, max_excess = _finalize_batch_prompt_bytes(
             inventory_budget_bytes
         )
+        for _ in range(4):
+            if max_excess <= 0 or inventory_budget_bytes <= 0:
+                break
+            inventory_budget_bytes = _shrink_inventory_budget(
+                inventory_budget_bytes, max_excess
+            )
+            finalized_batches, max_excess = _finalize_batch_prompt_bytes(
+                inventory_budget_bytes
+            )
         if max_excess > 0 and inventory_budget_bytes > 0:
-            inventory_budget_bytes = max(0, inventory_budget_bytes - max_excess)
-            if inventory_budget_bytes < _MIN_BATCH_INVENTORY_BYTES:
-                inventory_budget_bytes = 0
-            finalized_batches, _ = _finalize_batch_prompt_bytes(inventory_budget_bytes)
+            inventory_budget_bytes = 0
+            finalized_batches, _ = _finalize_batch_prompt_bytes(0)
         planned_batches = finalized_batches
 
     inventory_tuple = tuple(dict(entry) for entry in file_inventory)
@@ -3320,9 +3408,6 @@ def execute_v6_batch(
         base_instructions=context.instructions,
         batch_paths=batch.paths,
     )
-    max_inventory_bytes = _resolve_batch_inventory_budget(
-        context, batch, prior_instructions=prior_instructions
-    )
     batch_index = next(
         (
             idx
@@ -3330,6 +3415,12 @@ def execute_v6_batch(
             if planned_batch.batch_id == batch.batch_id
         ),
         0,
+    )
+    max_inventory_bytes = _resolve_batch_inventory_budget(
+        context,
+        batch,
+        prior_instructions=prior_instructions,
+        batch_index=batch_index,
     )
     batch_instructions = format_batch_inventory_instructions(
         inventory=context.inventory,
@@ -3368,6 +3459,10 @@ def execute_v6_batch(
         }
         if context.review_deadline_seconds is not None:
             budget_kwargs["timeout_ms"] = context.review_deadline_seconds * 1000
+        service_budget = getattr(context.service, "budget", None)
+        if isinstance(service_budget, ResourceBudget):
+            budget_kwargs["max_prompt_bytes"] = service_budget.max_prompt_bytes
+            budget_kwargs["max_output_bytes"] = service_budget.max_output_bytes
         budget = ResourceBudget.create(**budget_kwargs)
         budgeted_discovery = context.budgeted_discovery
         if budgeted_discovery and batch.hunk_checkpoints and window is not None:

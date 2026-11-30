@@ -23,9 +23,12 @@ from review_sensei_github.v6_credential_matrix import (
     RepositoryVisibility,
 )
 from review_sensei_github.v6_fresh_analysis import (
+    _MIN_BATCH_INVENTORY_BYTES,
+    V6FreshAnalysisContext,
     V6FreshAnalysisError,
     V6PlannedBatch,
     _merge_batch_results,
+    _resolve_batch_inventory_budget,
     _review_result_to_unresolved_payload,
     analyze_v6_context,
     build_v6_batch_instructions,
@@ -44,6 +47,7 @@ from review_sensei_github.v6_recovery_ledger import (
     canonical_sha256,
 )
 
+from review_sensei.budgets import ReviewWorkBudgets
 from review_sensei.configuration import load_configuration
 from review_sensei.convergence import resolve_review_convergence_policy
 from review_sensei.decision_provider import digest as decision_digest
@@ -75,7 +79,7 @@ from review_sensei.review_verdict import (
     comment_admission,
     comment_selection_digest,
 )
-from review_sensei.service import DEFAULT_STAGES, ReviewService
+from review_sensei.service import DEFAULT_STAGES, ReviewService, Stage
 from review_sensei.validation import DEFAULT_REVIEW_LIMITS
 
 OWNER = "octo-org"
@@ -1591,6 +1595,234 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
             diff=b0.diff_text + "--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n-1\n+2\n",
             instructions=with_hostile,
         )
+
+    def test_resolve_batch_inventory_budget_and_execute_clamp_near_ceiling(
+        self,
+    ) -> None:
+        seen_prompts: list[str] = []
+
+        class _CapturingProvider(ReviewProvider):
+            name = "openai-compatible"
+            model = "gpt-4o-mini"
+
+            def complete(self, request: ProviderRequest) -> ProviderResponse:
+                seen_prompts.append(request.prompt)
+                return ProviderResponse(
+                    json.dumps(
+                        {
+                            "summary": "Checked.",
+                            "comments": [],
+                            "learning_proposals": [],
+                        }
+                    ),
+                    self.name,
+                    self.model,
+                )
+
+        b0 = V6PlannedBatch(
+            batch_id="batch-000-111111111111",
+            diff_text="diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n-1\n+2\n",
+            diff_sha256="a" * 64,
+            prompt_bytes=2000,
+            paths=("src/a.py",),
+            primary_hunk_ids=("h0",),
+            parent_hunk_ids=("h0",),
+        )
+        b1 = V6PlannedBatch(
+            batch_id="batch-001-222222222222",
+            diff_text="diff --git a/src/b.py b/src/b.py\n--- a/src/b.py\n+++ b/src/b.py\n@@ -1 +1 @@\n-1\n+2\n",
+            diff_sha256="b" * 64,
+            prompt_bytes=2000,
+            paths=("src/b.py",),
+            primary_hunk_ids=("h1",),
+            parent_hunk_ids=("h1",),
+        )
+        inventory = (
+            {"path": "src/a.py", "status": "modified", "disposition": "text"},
+            {"path": "src/b.py", "status": "modified", "disposition": "text"},
+        )
+        service_ceiling = 15_000
+        # Duplicate {instructions} 5x in the stage template so even when headroom // 4 >= _MIN_BATCH_INVENTORY_BYTES
+        # against prior_instructions alone, adding the inventory block multiplies by 5x and overflows ceiling.
+        multi_instr_stage = Stage(
+            "amplified",
+            "Categories:{review_categories}\nI1:{instructions}\nI2:{instructions}\nI3:{instructions}\nI4:{instructions}\nI5:{instructions}\n{diff}",
+            ("summary", "comments"),
+            categories=(DEFAULT_STAGES[0].categories[0],),
+        )
+        service = ReviewService(
+            _CapturingProvider(),
+            stages=(multi_instr_stage,),
+            work_budgets=ReviewWorkBudgets(
+                mode="legacy", batch_prompt_bytes=service_ceiling
+            ),
+            budget=ResourceBudget.create(max_prompt_bytes=service_ceiling),
+        )
+        # Measure overhead with empty instructions to pick exact near-ceiling instruction sizes.
+        from review_sensei_github.v6_fresh_analysis import _measure_prompt_bytes
+
+        base_bytes = (
+            _measure_prompt_bytes(
+                service,
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                pr_title="Near ceiling",
+                base_sha="a" * 40,
+                head_sha="b" * 40,
+                model_name="gpt-4o-mini",
+                instructions="P",
+                metadata={},
+                diff_text=b0.diff_text,
+                max_prompt_bytes=service_ceiling,
+            )
+            - 5
+        )
+        # Leave ~1_200 bytes of headroom -> headroom // 4 (~300) < _MIN_BATCH_INVENTORY_BYTES (512).
+        per_copy_len = max(1, (service_ceiling - base_bytes - 1_200) // 5)
+        prior_instructions = "P" * per_copy_len
+        ctx = V6FreshAnalysisContext(
+            owner=OWNER,
+            repo=REPO,
+            pull_request=PR_NUMBER,
+            pr_title="Near ceiling",
+            base_sha="a" * 40,
+            merge_base_sha="a" * 40,
+            head_sha="b" * 40,
+            inventory_sha256=canonical_sha256(inventory),
+            inventory=inventory,
+            non_text_changes=(),
+            policy_digest="c" * 64,
+            configuration_digest="d" * 64,
+            max_provider_calls=4,
+            planned_batches=(b0, b1),
+            all_expected_hunk_ids=("h0", "h1"),
+            sub_hunks_by_parent={},
+            combined_diff_sha256="e" * 64,
+            provider_name="openai-compatible",
+            model_name="gpt-4o-mini",
+            service=service,
+            instructions=prior_instructions,
+            batch_inventory_max_bytes=None,
+        )
+
+        # Headroom // 4 < _MIN_BATCH_INVENTORY_BYTES -> returns 0 cleanly.
+        self.assertEqual(
+            _resolve_batch_inventory_budget(
+                ctx, b0, prior_instructions=prior_instructions
+            ),
+            0,
+        )
+
+        # Leave ~2_800 bytes of headroom -> headroom // 4 (~700) >= inventory overhead (~666) against
+        # prior_instructions alone, yet appending the inventory block multiplied 5x (>3_330 bytes)
+        # overflows service_ceiling. _resolve_batch_inventory_budget must re-measure with the block and drop it.
+        tight_len = max(1, (service_ceiling - base_bytes - 2_800) // 5)
+        tight_prior = "P" * tight_len
+        ctx_tight = replace(
+            ctx, instructions=tight_prior, batch_inventory_max_bytes=None
+        )
+        resolved = _resolve_batch_inventory_budget(
+            ctx_tight, b0, prior_instructions=tight_prior
+        )
+        self.assertEqual(resolved, 0)
+
+        # Even if batch_inventory_max_bytes was pre-populated to 4096, execute_v6_batch must clamp/drop
+        # so the dispatched prompt stays <= service_ceiling.
+        ctx_preset = replace(
+            ctx, instructions=tight_prior, batch_inventory_max_bytes=4096
+        )
+        execute_v6_batch(ctx_preset, b0, remaining_provider_calls=2)
+        self.assertEqual(len(seen_prompts), 1)
+        self.assertLessEqual(len(seen_prompts[0].encode("utf-8")), service_ceiling)
+        self.assertNotIn("<pr-batch-inventory", seen_prompts[0])
+
+        # Also verify the boundary where headroom // 4 == _MIN_BATCH_INVENTORY_BYTES - 1 drops cleanly
+        # while ample headroom fits within service_ceiling and includes <pr-batch-inventory>.
+        normal_service = ReviewService(
+            _CapturingProvider(),
+            stages=DEFAULT_STAGES,
+            work_budgets=ReviewWorkBudgets(
+                mode="unified", batch_prompt_bytes=service_ceiling
+            ),
+            budget=ResourceBudget.create(max_prompt_bytes=service_ceiling),
+        )
+        ctx_ample = replace(
+            ctx,
+            service=normal_service,
+            instructions="P" * 512,
+            batch_inventory_max_bytes=None,
+        )
+        ample_budget = _resolve_batch_inventory_budget(
+            ctx_ample, b0, prior_instructions="P" * 512
+        )
+        self.assertGreaterEqual(ample_budget, _MIN_BATCH_INVENTORY_BYTES)
+        execute_v6_batch(ctx_ample, b0, remaining_provider_calls=2)
+        self.assertLessEqual(len(seen_prompts[-1].encode("utf-8")), service_ceiling)
+        self.assertIn("<pr-batch-inventory", seen_prompts[-1])
+
+    def test_finalize_batch_prompt_bytes_loops_and_falls_back_on_non_monotonic_overflow(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "repo"
+            repo_dir.mkdir()
+            _git(repo_dir, "init")
+            (repo_dir / "src").mkdir()
+            for name in ("a.py", "b.py"):
+                (repo_dir / "src" / name).write_text("val = 1\n", encoding="utf-8")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "base")
+            base_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            for name in ("a.py", "b.py"):
+                (repo_dir / "src" / name).write_text("val = 2\n", encoding="utf-8")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "head")
+            head_sha = _git(repo_dir, "rev-parse", "HEAD")
+            transport = _export_repo_transport(
+                repo_dir, base_sha=base_sha, head_sha=head_sha
+            )
+
+            from review_sensei_github import v6_fresh_analysis as fa
+
+            real_measure = fa._measure_prompt_bytes
+
+            def _non_monotonic_measure(*args: Any, **kwargs: Any) -> int:
+                actual = real_measure(*args, **kwargs)
+                instr = kwargs.get("instructions") or ""
+                # Simulate a non-monotonic inventory measurement where any <pr-batch-inventory>
+                # block still overflows by 200 bytes even after one shrink step.
+                if "<pr-batch-inventory " in instr:
+                    max_prompt = int(kwargs.get("max_prompt_bytes") or 0)
+                    return max_prompt + 200
+                return actual
+
+            batch_ceiling = 16_000
+            with (
+                mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}),
+                mock.patch.object(
+                    fa, "_measure_prompt_bytes", side_effect=_non_monotonic_measure
+                ),
+            ):
+                ctx = prepare_v6_fresh_analysis_context(
+                    owner=OWNER,
+                    repo=REPO,
+                    pull_request=PR_NUMBER,
+                    head_sha=head_sha,
+                    workflow_token_transport=transport,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    allow_custom_endpoint=True,
+                    batch_max_files=1,
+                    batch_prompt_bytes=batch_ceiling,
+                )
+
+            self.assertEqual(ctx.batch_inventory_max_bytes, 0)
+            self.assertEqual(len(ctx.planned_batches), 2)
+            for b in ctx.planned_batches:
+                self.assertLessEqual(b.prompt_bytes, batch_ceiling)
 
 
 if __name__ == "__main__":
