@@ -2114,6 +2114,81 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         self.assertEqual(pr.comments, [])
         self.assertEqual([r["id"] for r in pr.reviews], [5001])
 
+    def test_cli_acquire_refusal_reports_only_a_confirmed_coordinator_state(
+        self,
+    ) -> None:
+        from email.message import Message
+        from unittest.mock import patch
+
+        from review_sensei_github import v6_pilot_runner
+
+        pr = _SimulatedPRSurface()
+        store = _SimulatedCoordinatorStore(clock=lambda: 1_764_200_000.0, pr=pr)
+        store.state = "RESERVED"
+        store.generation = store.lease_epoch = 1
+        client = V6CoordinatorClient(
+            base_url="https://coordinator.invalid",
+            oidc_token_provider=lambda: "oidc-test",
+            opener=store.opener,
+        )
+        args = [
+            "v6-run",
+            "--repository",
+            f"{OWNER}/{REPO}",
+            "--repository-id",
+            str(REPO_ID),
+            "--pull-request",
+            str(PR_NUMBER),
+            "--head-sha",
+            HEAD_A,
+        ]
+        for fields, expected in (
+            ({"slot_state": "FUTURE_STATE"}, None),
+            ({"slot_state": {"state": "FUTURE_STATE"}}, None),
+            ({"slot_state": 7}, None),
+            ({"slot_state": {"state": 7}}, None),
+            ({}, None),
+            ({"slot_state": "RECONCILING"}, "RECONCILING"),
+        ):
+            with self.subTest(fields=fields):
+                store.calls.clear()
+                reply = {"diagnostic": "v6_lease_reserved", **fields}
+                refusal = HTTPError(
+                    "https://coordinator.invalid/github/v6/lease/acquire",
+                    409,
+                    "Conflict",
+                    Message(),
+                    io.BytesIO(json.dumps(reply).encode()),
+                )
+                with (
+                    patch.dict(
+                        os.environ, {"GITHUB_TOKEN": "workflow-read"}, clear=True
+                    ),
+                    patch.object(
+                        v6_pilot_runner, "V6CoordinatorClient", return_value=client
+                    ),
+                    patch.object(
+                        v6_pilot_runner,
+                        "UrllibGitHubTransport",
+                        return_value=_ScriptedTransport(pr.handle_wf),
+                    ) as transport,
+                    patch.object(store, "_err", side_effect=refusal),
+                    redirect_stdout(io.StringIO()) as output,
+                ):
+                    self.assertEqual(github_main(args), 1)
+                report = json.loads(output.getvalue())
+                self.assertEqual(report["status"], "hold")
+                self.assertEqual(report["diagnostic"], "v6_lease_reserved")
+                self.assertEqual(report["coordinator_state"], expected)
+                transport.assert_called_once_with(
+                    token="workflow-read", api_url="https://api.github.com"
+                )
+                self.assertEqual(
+                    [route for route, _ in store.calls],
+                    ["/github/v6/lease/status", "/github/v6/lease/acquire"],
+                )
+                self.assertEqual((pr.comments, pr.reviews), ([], []))
+
     def _assert_cold_review_recovery(
         self, *, kind: str, state: str, attributed: bool
     ) -> None:
