@@ -41,6 +41,7 @@ from datetime import datetime, timedelta, timezone
 from functools import cached_property
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import yaml
 from cryptography import x509
@@ -1700,7 +1701,11 @@ def _make_github_handler(
 
             if path == f"/repos/{REPO_FULL}/check-runs":
                 with state.lock:
-                    check = {**body, "id": len(state.check_runs) + 1}
+                    check = {
+                        **body,
+                        "id": len(state.check_runs) + 1,
+                        "app": {"id": APP_ID},
+                    }
                     state.check_runs.append(check)
                 self._send_json(201, check)
                 return
@@ -1748,7 +1753,7 @@ def _make_github_handler(
                             "COMMENT": "COMMENTED",
                             "APPROVE": "APPROVED",
                             "REQUEST_CHANGES": "CHANGES_REQUESTED",
-                        }[body["event"]],
+                        }.get(str(body.get("event", "COMMENT")), "COMMENTED"),
                         "body": str(body.get("body", "")),
                         "commit_id": body["commit_id"],
                         "pull_request_url": f"https://api.github.com/repos/{OWNER}/{REPO}/pulls/{pr_num}",
@@ -1954,6 +1959,86 @@ def _make_openai_provider_handler(
             )
 
     return ProviderHandler
+
+
+def _large_file_pr(
+    state: _SimulatedGitHubState, number: int
+) -> tuple[dict[str, Any], str, dict[str, str]]:
+    path = "src/large.py"
+    header = f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+    before, after = [], []
+    hunks = {}
+    for index in range(1, 49):
+        start = len(before) + 1
+        leading = [f"# {index} before {i}\n" for i in range(3)]
+        trailing = [f"# {index} after {i}\n" for i in range(4)]
+        value = f'value_{index} = "' + "é" * 1100
+        old = value + 'a"\n'
+        new = value + ('秋"\n' if index == 1 else 'b"\n')
+        before.extend([*leading, old, *trailing])
+        after.extend([*leading, new, *trailing])
+        # The seventh unchanged line between edits forces separate 3-context hunks.
+        text = "".join(
+            [
+                f"@@ -{start},7 +{start},7 @@\n",
+                *(" " + line for line in leading),
+                "-" + old,
+                "+" + new,
+                *(" " + line for line in trailing[:3]),
+            ]
+        )
+        digest = canonical_sha256(
+            {
+                "path": path,
+                "index": index,
+                "old_start": start,
+                "old_count": 7,
+                "new_start": start,
+                "new_count": 7,
+                "text": text,
+            }
+        )
+        hunks[f"{path}#h{index}:{start},7+{start},7:{digest[:16]}"] = text
+
+    def file_entry(name, sha):
+        return {"path": name, "type": "blob", "mode": "100644", "sha": sha}
+
+    # The two extra UTF-8 bytes in the first edit put the blobs at 512 KiB ± 1.
+    base, head = "".join(before).encode(), "".join(after).encode()
+    base_size = 512 * 1024 - 1
+    padding = b"#" * (base_size - len(base) - 1) + b"\n"
+    base_blob = state.store_blob(base + padding)
+    head_blob = state.store_blob(head + padding)
+    pr = state.ensure_pr(number, diff=header + "".join(hunks.values()))
+    pr.update(
+        compare_json_oversized=True,
+        user={"type": "User", "login": "octocat", "id": 100},
+        threads=[],
+    )
+
+    # The truncated base tree needs 65 distinct directory reads. Only the
+    # last directory changes. The head's recursive listing fits in one read.
+    dirs, head_entries = [], []
+    directories = [f"dir-{i:02}" for i in range(64)] + ["src"]
+    for i, directory in enumerate(directories, 1):
+        tree_sha = f"{i:040x}"
+        dirs.append(
+            {"path": directory, "type": "tree", "mode": "040000", "sha": tree_sha}
+        )
+        if directory == "src":
+            name, old_sha, new_sha = "large.py", base_blob, head_blob
+        else:
+            name = "note"
+            old_sha = new_sha = state.store_blob(directory.encode())
+        state.trees[(tree_sha, False)] = {
+            "truncated": False,
+            "tree": [file_entry(name, old_sha)],
+        }
+        head_entries.append(file_entry(f"{directory}/{name}", new_sha))
+    state.trees[(BASE_SHA, True)] = {"truncated": True, "tree": []}
+    state.trees[(BASE_SHA, False)] = {"truncated": False, "tree": dirs}
+    state.trees[(HEAD_SHA, True)] = {"truncated": False, "tree": head_entries}
+    return pr, header, hunks
 
 
 class CrashHookTests(unittest.TestCase):
@@ -3332,6 +3417,211 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             set(self.gh_state.runner_write_tokens) <= self.gh_state.revoked_tokens
         )
 
+    def test_installed_large_file_resumes_exact_hunks_before_approval(self) -> None:
+        number = 69
+        pr, header, hunks = _large_file_pr(self.gh_state, number)
+        self.gh_state.check_runs = []
+        provider, port = self._start_mock_provider()
+        policy = self._write_trusted_policy("large-file-policy", port)
+        # Put the dispatch, output and throttle checkpoint on a later REST page.
+        for n in range(100):
+            self.gh_state.add_app_comment(number, f"Earlier conversation {n}")
+
+        def records(kind):
+            return [
+                record
+                for c in pr["comments"]
+                for record in extract_v6_record_markers(c["body"], strict=True)
+                if isinstance(record, kind)
+            ]
+
+        later_page_ids = set()
+        reads_at_call, diffs = [], []
+
+        def review(prompt):
+            reads_at_call.append(later_page_ids.copy())
+            # Capture exactly what arrived in the model request, including
+            # offsets, context, UTF-8 text and duplicate lines or hunks.
+            diffs.append(
+                prompt.partition("<pull-request-diff>\n")[2].partition(
+                    "\n</pull-request-diff>"
+                )[0]
+            )
+            return {"summary": "Reviewed.", "comments": []}
+
+        provider.review_for_prompt = review
+        send = self.gh_server.RequestHandlerClass._send_json
+        pause_after = 2
+        output_comments = []
+        outputs_at_approval = []
+        comments_path = f"/repos/{REPO_FULL}/issues/{number}/comments"
+        reviews_path = f"/repos/{REPO_FULL}/pulls/{number}/reviews"
+
+        def github_response(handler, status, payload, *, extra_headers=None):
+            url = urllib.parse.urlsplit(handler.path)
+            if url.path == comments_path and status == 201:
+                if any(
+                    isinstance(r, BatchOutputRecord)
+                    for r in extract_v6_record_markers(payload["body"])
+                ):
+                    output_comments.append(payload["id"])
+                    if len(output_comments) == pause_after:
+                        extra_headers = {
+                            "X-RateLimit-Remaining": "10",
+                            "X-RateLimit-Reset": str(int(time.time()) + 600),
+                        }
+            if url.path == comments_path and handler.command == "GET" and status == 200:
+                if int(urllib.parse.parse_qs(url.query).get("page", ["1"])[0]) > 1:
+                    later_page_ids.update(c["id"] for c in payload)
+            if (
+                url.path == reviews_path
+                and handler.command == "POST"
+                and payload.get("state") == "APPROVED"
+            ):
+                outputs_at_approval.append(
+                    [r.batch_id for r in records(BatchOutputRecord)]
+                )
+            return send(handler, status, payload, extra_headers=extra_headers)
+
+        self.enterContext(
+            patch.object(
+                self.gh_server.RequestHandlerClass, "_send_json", github_response
+            )
+        )
+
+        # End the first installed process during its wait. Start a separate
+        # process in an empty directory with only the runner clock advanced.
+        clock_fixture = textwrap.dedent("""
+            import functools, runpy, sys, time
+            from unittest.mock import patch
+            from review_sensei_github.v6_pilot_runner import run_v6_pilot
+            offset = int(sys.argv[1])
+            sys.argv = sys.argv[2:]
+            runner = functools.partial(run_v6_pilot, clock=lambda: time.time() + offset,
+                                       sleeper=lambda seconds: None)
+            with patch("review_sensei_github.v6_pilot_runner.run_v6_pilot", runner):
+                runpy.run_path(sys.argv[0], run_name="__main__")
+        """)
+
+        def invoke(run, offset):
+            work = self.tmp_path / str(run)
+            work.mkdir()
+            return self._push_review(
+                number,
+                HEAD_SHA,
+                run,
+                policy,
+                work=work,
+                runner_prefix=(
+                    str(self.venv_python),
+                    "-I",
+                    "-c",
+                    clock_fixture,
+                    str(offset),
+                ),
+            )
+
+        first = invoke(9169, 0)
+        self.assertEqual(
+            (first["status"], first["diagnostic"], first["model_calls_started"]),
+            ("paused", "rate_limit_wait_exceeds_in_job_cap", pause_after),
+            first,
+        )
+        (plan,) = records(BatchPlanRecord)
+        (ticket,) = records(GitHubThrottleCheckpoint)
+        self.assertFalse(ticket.claimed)
+        self.assertEqual(first["resume_after_epoch"], ticket.eligible_at)
+        # Check the fixture exercised acquisition through the last directory
+        # and both immutable blobs before the runner began its wait.
+        base_dirs = self.gh_state.trees[(BASE_SHA, False)]["tree"]
+        reads = {path for method, path in self.gh_state.requests_log if method == "GET"}
+        self.assertLessEqual(
+            {f"/repos/{REPO_FULL}/git/trees/{d['sha']}" for d in base_dirs}, reads
+        )
+        blob_sizes = {
+            len(self.gh_state.blobs[path.rsplit("/", 1)[1]])
+            for path in reads
+            if "/git/blobs/" in path
+        }
+        self.assertLessEqual({512 * 1024 - 1, 512 * 1024 + 1}, blob_sizes)
+        self.assertEqual(
+            (plan.base_sha, plan.merge_base_sha, plan.pr_head_sha, ticket.pr_head_sha),
+            (BASE_SHA, BASE_SHA, HEAD_SHA, HEAD_SHA),
+        )
+        batch_ids = [b["batch_id"] for b in plan.batches]
+        partition = [list(b["primary_hunk_ids"]) for b in plan.batches]
+        self.assertGreater(len(partition), pause_after)
+        self.assertCountEqual([h for group in partition for h in group], hunks.keys())
+        expected_diffs = [
+            header + "".join(hunks[h] for h in group) for group in partition
+        ]
+        self.assertEqual(
+            [b["diff_sha256"] for b in plan.batches],
+            [hashlib.sha256(diff.encode()).hexdigest() for diff in expected_diffs],
+        )
+        self.assertEqual(diffs, expected_diffs[:pause_after])
+        completed = records(BatchOutputRecord)
+        self.assertEqual(
+            [(r.batch_id, list(r.hunk_ids_reviewed)) for r in completed],
+            list(zip(batch_ids[:pause_after], partition[:pause_after], strict=True)),
+        )
+        self.assertNotIn(("POST", reviews_path), self.gh_state.requests_log)
+        self.assertEqual(pr["reviews"], [])
+        self.assertIsNone(first.get("approval_review_id"))
+
+        # Hide one completed output while leaving its sibling and the checkpoint visible.
+        # The reader must hold before spending another call or claiming the ticket.
+        prefix_comments = set(output_comments)
+        missing_output = [c for c in pr["comments"] if c["id"] != output_comments[0]]
+        with patch.dict(pr, comments=missing_output.copy()):
+            held = invoke(9170, 600)
+            self.assertEqual(
+                (held["status"], held["diagnostic"], held["model_calls_started"]),
+                ("hold", "v6_throttle_progress_unverified", 0),
+                held,
+            )
+            self.assertEqual(records(GitHubThrottleCheckpoint), [ticket])
+            self.assertEqual(pr["comments"], missing_output)
+            self.assertEqual((diffs, pr["reviews"]), (expected_diffs[:pause_after], []))
+            self.assertNotIn(("POST", reviews_path), self.gh_state.requests_log)
+
+        checkpoint_comment = next(
+            c["id"]
+            for c in pr["comments"]
+            if ticket in extract_v6_record_markers(c["body"])
+        )
+        later_page_ids.clear()
+        final = invoke(9171, 600)
+        self.assertEqual(final["status"], "completed", final)
+        self.assertEqual(
+            records(GitHubThrottleCheckpoint), [ticket, replace(ticket, claimed=True)]
+        )
+        self.assertLessEqual(
+            prefix_comments | {checkpoint_comment}, reads_at_call[pause_after]
+        )
+        self.assertEqual(diffs, expected_diffs)
+        self.assertEqual(
+            (
+                final["model_calls_started"],
+                final["operation_model_calls_total"],
+                provider.calls,
+            ),
+            (len(partition) - pause_after, len(partition), len(partition)),
+        )
+        self.assertEqual([r.batch_id for r in records(BatchDispatchRecord)], batch_ids)
+        outputs = records(BatchOutputRecord)
+        self.assertEqual([r.batch_id for r in outputs], batch_ids)
+        self.assertEqual([list(r.hunk_ids_reviewed) for r in outputs], partition)
+        self.assertEqual(
+            {r.plan_sha256 for r in outputs}, {canonical_sha256(record_to_dict(plan))}
+        )
+        self.assertEqual(outputs_at_approval, [batch_ids])
+        self.assertEqual(
+            [(r["state"], r["commit_id"]) for r in pr["reviews"]],
+            [("COMMENTED", HEAD_SHA), ("APPROVED", HEAD_SHA)],
+        )
+        self.assertEqual(final["approval_review_id"], pr["reviews"][-1]["id"])
+
     def test_workflow_fresh_pr_analysis_and_cold_rerun_recovery(self) -> None:
         """Recover a landed COMMENT from the PR after SIGKILL, with its blocker still open."""
         provider, port = self._start_mock_provider()
@@ -3910,21 +4200,33 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         return [*args, "--workflow-event-path", str(event)], env
 
     def _push_review(
-        self, number: int, head: str, run: int, policy: Path
+        self,
+        number: int,
+        head: str,
+        run: int,
+        policy: Path,
+        *,
+        runner_prefix: tuple[str, ...] = (),
+        work: Path | None = None,
     ) -> dict[str, Any]:
-        args, env = self._push_review_command(number, head, run, policy, self.tmp_path)
-        outcome = self.tmp_path / f"outcome-{run}.json"
+        work = work or self.tmp_path
+        args, env = self._push_review_command(number, head, run, policy, work)
+        outcome = work / f"outcome-{run}.json"
         result = subprocess.run(
-            args,
+            [*runner_prefix, *args],
             env=env,
-            cwd=self.tmp_path,
+            cwd=work,
             capture_output=True,
             text=True,
             timeout=45,
         )
         self.assertTrue(outcome.is_file(), result.stderr)
         report = json.loads(outcome.read_text())
-        self.assertEqual(result.returncode, 0 if report["status"] == "completed" else 1)
+        self.assertEqual(
+            result.returncode,
+            0 if report["status"] in {"completed", "paused", "skipped"} else 1,
+            report,
+        )
         self.gh_state.set_run_attempt(
             str(run),
             1,
