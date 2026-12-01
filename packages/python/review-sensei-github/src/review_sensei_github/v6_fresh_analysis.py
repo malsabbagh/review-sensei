@@ -128,6 +128,11 @@ from .v6_finding_history import (
     reconcile_prior_findings,
 )
 from .v6_finding_targets import FindingTarget, FindingTargets
+from .v6_prior_finding_verification import (
+    MAX_VERIFICATION_PROMPT_BYTES,
+    MAX_VERIFICATION_RESPONSE_BYTES,
+    verify_carried_forward_prior_findings,
+)
 from .v6_recovery_ledger import (
     PARTIAL_BATCH_REASONS,
     canonical_json_bytes,
@@ -335,6 +340,8 @@ class V6FreshAnalysisContext:
     incremental_changed_lines: Mapping[str, frozenset[int]] | None = None
     incremental_deleted_lines: Mapping[str, frozenset[int]] | None = None
     incremental_removed_paths: tuple[str, ...] = ()
+    incremental_diff_text: str = ""
+    incremental_diff_covered_paths: tuple[str, ...] | None = None
     batch_inventory_max_bytes: int | None = None
 
     @property
@@ -3517,6 +3524,8 @@ def prepare_v6_fresh_analysis_context(
         incremental_changed_lines=prior_history.incremental_changed_lines,
         incremental_deleted_lines=prior_history.incremental_deleted_lines,
         incremental_removed_paths=prior_history.incremental_removed_paths,
+        incremental_diff_text=prior_history.incremental_diff_text,
+        incremental_diff_covered_paths=prior_history.incremental_diff_covered_paths,
         batch_inventory_max_bytes=inventory_budget_bytes,
     )
 
@@ -3767,12 +3776,10 @@ def verify_expected_hunks_reviewed(
         )
 
 
-def finalize_v6_fresh_analysis_result(
+def _merge_and_admit_batch_results(
     context: V6FreshAnalysisContext,
     batch_results: Sequence[ReviewResult],
-) -> tuple[Sequence[Mapping[str, Any]], Sequence[str]]:
-    """Merge verified per-batch ``ReviewResult``s into an unresolved envelope payload."""
-
+) -> ReviewResult:
     if len(batch_results) != len(context.planned_batches):
         raise V6FreshAnalysisError(
             "v6_batch_incomplete_coverage",
@@ -3815,28 +3822,140 @@ def finalize_v6_fresh_analysis_result(
             deleted_lines=context.deleted_lines,
         )
         merged_result = bind_review_verdict(merged_result, policy=convergence_policy)
+    return merged_result
+
+
+def _unsupported_context_paths(context: V6FreshAnalysisContext) -> set[str]:
+    return {
+        str(entry["path"])
+        for entry in context.non_text_changes
+        if entry.get("disposition") in {"unsupported", "binary"}
+        and isinstance(entry.get("path"), str)
+    }
+
+
+def merge_and_admit_v6_batch_results(
+    context: V6FreshAnalysisContext,
+    batch_results: Sequence[ReviewResult],
+) -> ReviewResult:
+    """Merge verified per-batch ``ReviewResult``s and apply admission/verdict binding once."""
+
+    return _merge_and_admit_batch_results(context, batch_results)
+
+
+def verify_context_carried_forward_fixes(
+    context: V6FreshAnalysisContext,
+    *,
+    merged_result: ReviewResult,
+    remaining_provider_calls: int,
+    timeout_seconds: float | None = None,
+) -> tuple[frozenset[str], int]:
+    """Run bounded diff-grounded fix verification for carried-forward findings."""
+
+    if not context.prior_findings:
+        _LOGGER.debug(
+            "v6 carried-forward verification skipped (reason=no_prior_findings)"
+        )
+        return frozenset(), 0
+    if (
+        not context.incremental_changed_paths
+        or not context.incremental_diff_text.strip()
+    ):
+        _LOGGER.info(
+            "v6 carried-forward verification skipped (reason=missing_incremental_diff)"
+        )
+        return frozenset(), 0
+    if type(remaining_provider_calls) is not int or remaining_provider_calls < 1:
+        _LOGGER.info(
+            "v6 carried-forward verification skipped (reason=provider_budget_exhausted)"
+        )
+        return frozenset(), 0
+    provider = getattr(context.service, "provider", None)
+    if provider is None or not callable(getattr(provider, "complete", None)):
+        _LOGGER.info(
+            "v6 carried-forward verification skipped (reason=provider_unavailable)"
+        )
+        return frozenset(), 0
+
+    if merged_result.review_status != "complete":
+        _LOGGER.info(
+            "v6 carried-forward verification skipped (reason=review_incomplete)"
+        )
+        return frozenset(), 0
+
+    max_prompt_bytes = MAX_VERIFICATION_PROMPT_BYTES
+    max_response_bytes = MAX_VERIFICATION_RESPONSE_BYTES
+    effective_timeout = timeout_seconds
+    if effective_timeout is None and context.review_deadline_seconds is not None:
+        effective_timeout = float(context.review_deadline_seconds)
+
+    service_budget = getattr(context.service, "budget", None)
+    if isinstance(service_budget, ResourceBudget):
+        max_prompt_bytes = min(max_prompt_bytes, service_budget.max_prompt_bytes)
+        max_response_bytes = min(max_response_bytes, service_budget.max_output_bytes)
+        budget_timeout = service_budget.timeout_ms / 1000.0
+        effective_timeout = (
+            min(effective_timeout, budget_timeout)
+            if effective_timeout is not None
+            else budget_timeout
+        )
+
+    verified, verify_calls = verify_carried_forward_prior_findings(
+        prior_head_sha=context.prior_head_sha,
+        prior_findings=context.prior_findings,
+        merged_result=merged_result,
+        incremental_changed_paths=context.incremental_changed_paths,
+        incremental_changed_lines=context.incremental_changed_lines or {},
+        incremental_deleted_lines=context.incremental_deleted_lines or {},
+        incremental_removed_paths=context.incremental_removed_paths,
+        incremental_diff_text=context.incremental_diff_text,
+        incremental_diff_covered_paths=context.incremental_diff_covered_paths,
+        unsupported_paths=_unsupported_context_paths(context),
+        provider=provider,
+        model=context.model_name,
+        remaining_provider_calls=remaining_provider_calls,
+        timeout_seconds=effective_timeout,
+        max_prompt_bytes=max_prompt_bytes,
+        max_response_bytes=max_response_bytes,
+    )
+    if verify_calls == 0:
+        _LOGGER.info(
+            "v6 carried-forward verification skipped (reason=no_eligible_candidates)"
+        )
+    return verified, verify_calls
+
+
+def finalize_v6_fresh_analysis_result(
+    context: V6FreshAnalysisContext,
+    batch_results: Sequence[ReviewResult],
+    explicitly_fixed_fingerprints: Collection[str] = (),
+    *,
+    merged_result: ReviewResult | None = None,
+) -> tuple[Sequence[Mapping[str, Any]], Sequence[str]]:
+    """Merge verified per-batch ``ReviewResult``s into an unresolved envelope payload."""
+
+    resolved_merged = (
+        merged_result
+        if merged_result is not None
+        else _merge_and_admit_batch_results(context, batch_results)
+    )
 
     resolved_fingerprints: tuple[str, ...] = ()
     carried_forward_dicts: tuple[dict[str, Any], ...] = ()
     if context.prior_head_sha is not None or context.prior_findings:
-        unsupported_paths = {
-            str(entry["path"])
-            for entry in context.non_text_changes
-            if entry.get("disposition") in {"unsupported", "binary"}
-            and isinstance(entry.get("path"), str)
-        }
         reconciliation = reconcile_prior_findings(
             prior_head_sha=context.prior_head_sha,
             prior_findings=context.prior_findings,
-            merged_result=merged_result,
+            merged_result=resolved_merged,
             incremental_changed_paths=context.incremental_changed_paths,
             incremental_changed_lines=context.incremental_changed_lines or {},
             incremental_deleted_lines=context.incremental_deleted_lines or {},
             incremental_removed_paths=context.incremental_removed_paths,
-            unsupported_paths=unsupported_paths,
+            unsupported_paths=_unsupported_context_paths(context),
+            explicitly_fixed_fingerprints=explicitly_fixed_fingerprints,
         )
-        merged_result = replace(
-            merged_result,
+        resolved_merged = replace(
+            resolved_merged,
             finding_lifecycles=reconciliation.finding_lifecycles,
         )
         resolved_fingerprints = reconciliation.resolved_finding_fingerprints
@@ -3845,7 +3964,7 @@ def finalize_v6_fresh_analysis_result(
         )
 
     return _review_result_to_unresolved_payload(
-        merged_result,
+        resolved_merged,
         diff_sha256=context.combined_diff_sha256,
         publication_scope=(
             (
@@ -3959,5 +4078,32 @@ def analyze_v6_context(
         batch_results.append(result)
 
     verify_expected_hunks_reviewed(context, reviewed_hunk_ids)
-    findings, digests = finalize_v6_fresh_analysis_result(context, batch_results)
+    merged_result = merge_and_admit_v6_batch_results(context, batch_results)
+    remaining_for_verify = context.max_provider_calls - calls_used
+    if remaining_for_verify <= 0:
+        explicitly_fixed_fps: frozenset[str] = frozenset()
+        verify_calls = 0
+        if context.prior_findings:
+            _LOGGER.info(
+                "v6 carried-forward verification skipped (reason=provider_budget_exhausted)"
+            )
+    else:
+        explicitly_fixed_fps, verify_calls = verify_context_carried_forward_fixes(
+            context,
+            merged_result=merged_result,
+            remaining_provider_calls=remaining_for_verify,
+        )
+        if calls_used + verify_calls > context.max_provider_calls:
+            raise V6FreshAnalysisError(
+                "review_provider_call_budget_exhausted",
+                "carried-forward verification exceeded max_provider_calls budget",
+                provider_calls=calls_used + verify_calls,
+            )
+    calls_used += verify_calls
+    findings, digests = finalize_v6_fresh_analysis_result(
+        context,
+        batch_results,
+        explicitly_fixed_fingerprints=explicitly_fixed_fps,
+        merged_result=merged_result,
+    )
     return findings, digests, calls_used

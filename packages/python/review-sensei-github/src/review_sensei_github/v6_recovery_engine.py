@@ -66,11 +66,13 @@ from .v6_fresh_analysis import (
     compute_trusted_policy_and_config_digests,
     execute_v6_batch,
     finalize_v6_fresh_analysis_result,
+    merge_and_admit_v6_batch_results,
     require_saved_review_classification,
     restore_v6_finding,
     scope_v6_batch_result_to_paths,
     serialize_v6_finding,
     v6_review_envelope_from_payloads,
+    verify_context_carried_forward_fixes,
     verify_expected_hunks_reviewed,
 )
 from .v6_native_review_placement import place_review_comments
@@ -6542,6 +6544,13 @@ class V6RecoveryEngine:
             scoped_request, pr_head_sha=context.head_sha
         )
         batch_results_by_id: dict[str, Any] = {}
+        run_timeout_ms = (
+            context.review_deadline_seconds * 1000
+            if context.review_deadline_seconds is not None
+            else DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS
+        )
+        verify_deadline_ms: int = int(self.now_fn() * 1000) + run_timeout_ms
+        batch_window_calls_used: int | None = None
         if context.planned_batches:
             plan_rec, plan_hold = self._ensure_pr_batch_plan(
                 request=scoped_request,
@@ -6949,6 +6958,7 @@ class V6RecoveryEngine:
                     deadline_ms + throttle_wait_ms,
                     int(now * 1000) + timeout_ms,
                 )
+            verify_deadline_ms = deadline_ms
             pending_batches = deque(
                 b
                 for b in context.planned_batches
@@ -7734,6 +7744,7 @@ class V6RecoveryEngine:
                             operation_model_calls_unknown=op_calls_unknown,
                         ),
                     )
+            batch_window_calls_used = used_provider_calls
 
         if incomplete_batches:
             first = next(iter(incomplete_batches.values()))
@@ -7796,8 +7807,42 @@ class V6RecoveryEngine:
                     operation_model_calls_unknown=op_calls_unknown,
                 ),
             )
+        merged_result = merge_and_admit_v6_batch_results(context, ordered_batch_results)
+        explicitly_fixed_fps: frozenset[str] = frozenset()
+        verify_calls = 0
+        if not op_calls_unknown and known_op_calls is not None:
+            in_window_calls_used = known_op_calls + prior_window.calls
+            if batch_window_calls_used is not None:
+                in_window_calls_used = max(
+                    in_window_calls_used, batch_window_calls_used
+                )
+            remaining_verify_calls = max(
+                0, prior_window.call_limit - in_window_calls_used
+            )
+            verify_timeout_seconds: float | None = None
+            if remaining_verify_calls > 0:
+                remaining_ms = verify_deadline_ms - int(self.now_fn() * 1000)
+                if remaining_ms <= 0:
+                    remaining_verify_calls = 0
+                else:
+                    verify_timeout_seconds = min(3600.0, remaining_ms / 1000.0)
+            explicitly_fixed_fps, verify_calls = verify_context_carried_forward_fixes(
+                context,
+                merged_result=merged_result,
+                remaining_provider_calls=remaining_verify_calls,
+                timeout_seconds=verify_timeout_seconds,
+            )
+            if verify_calls > 0:
+                calls_started_this_run += verify_calls
+                known_op_calls += verify_calls
+                pause_accounting["run_calls"] = calls_started_this_run
+                pause_accounting["op_calls_total"] = known_op_calls
+                pause_accounting["op_calls_unknown"] = op_calls_unknown
         raw_findings, raw_digests = finalize_v6_fresh_analysis_result(
-            context, ordered_batch_results
+            context,
+            ordered_batch_results,
+            explicitly_fixed_fingerprints=explicitly_fixed_fps,
+            merged_result=merged_result,
         )
         findings_tuple = tuple(dict(entry) for entry in raw_findings)
         persisted_collected = replace(
@@ -7879,11 +7924,9 @@ class V6RecoveryEngine:
                     missing_evidence=validated.missing_evidence,
                     model_calls_started=calls_started_this_run,
                     operation_model_calls_total=(
-                        known_op_calls if context.planned_batches else 0
+                        None if op_calls_unknown else known_op_calls
                     ),
-                    operation_model_calls_unknown=(
-                        op_calls_unknown if context.planned_batches else False
-                    ),
+                    operation_model_calls_unknown=op_calls_unknown,
                 ),
             )
         return (
