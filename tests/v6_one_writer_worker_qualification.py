@@ -849,6 +849,7 @@ class _SimulatedGitHubState:
                     "state": "open",
                     "comments": [],
                     "reviews": [],
+                    "threads": [],
                 }
                 self.prs[pr_number] = pr
                 if (base_sha, True) not in self.trees and (
@@ -921,6 +922,7 @@ class _SimulatedGitHubState:
                     "state": "open",
                     "comments": [],
                     "reviews": [],
+                    "threads": [],
                 },
             )
             self.next_comment_id += 1
@@ -1343,13 +1345,43 @@ def _make_github_handler(
                 if pr is None:
                     pr = state.ensure_pr(1, head_sha=head_arg, base_sha=base_arg)
                 merge_base = str(pr.get("merge_base_sha") or base_arg)
+                with state.lock:
+                    base_tree = state.trees.get((base_arg, True))
+                    head_tree = state.trees.get((head_arg, True))
+                trees_identical = (
+                    base_arg != pr.get("base_sha")
+                    and isinstance(base_tree, dict)
+                    and isinstance(head_tree, dict)
+                    and [
+                        (e.get("path"), e.get("sha")) for e in base_tree.get("tree", [])
+                    ]
+                    == [
+                        (e.get("path"), e.get("sha")) for e in head_tree.get("tree", [])
+                    ]
+                )
                 if "application/vnd.github.v3.diff" in self.headers.get("Accept", ""):
-                    diff_bytes = str(pr.get("diff", DEFAULT_PR_DIFF)).encode("utf-8")
+                    diff_bytes = (
+                        b""
+                        if trees_identical
+                        else str(pr.get("diff", DEFAULT_PR_DIFF)).encode("utf-8")
+                    )
                     self.send_response(200)
                     self.send_header("Content-Type", "text/plain; charset=utf-8")
                     self.send_header("Content-Length", str(len(diff_bytes)))
                     self.end_headers()
                     self.wfile.write(diff_bytes)
+                    return
+                if trees_identical:
+                    self._send_json(
+                        200,
+                        {
+                            "merge_base_commit": {"sha": base_arg},
+                            "base_commit": {"sha": base_arg},
+                            "status": "identical",
+                            "commits": [],
+                            "files": [],
+                        },
+                    )
                     return
                 page = int((query.get("page") or ["1"])[0])
                 per_page = int((query.get("per_page") or ["250"])[0])
@@ -1655,32 +1687,103 @@ def _make_github_handler(
                 return
 
             if path == "/graphql":
-                query = self._read_json_body()
-                document = query.get("query", "").lstrip()
-                if re.match(r"mutation\b", document):
+                body = self._read_json_body()
+                query_text = str(body.get("query") or "")
+                document = query_text.lstrip()
+                is_mutation = bool(re.match(r"mutation\b", document))
+                if is_mutation:
                     with state.lock:
                         state.graphql_mutation_attempts += 1
-                variables = query.get("variables", {})
-                if (
-                    self._bearer_token() == WF_READ_TOKEN
-                    and query.get("operationName") == "V6PostDeliveryThreads"
+                ok, status, caller = self._authenticate_rest(write=is_mutation)
+                if not ok:
+                    self._send_json(
+                        status,
+                        {
+                            "message": "Resource not accessible by integration"
+                            if status == 403
+                            else "Bad credentials"
+                        },
+                    )
+                    return
+                raw_variables = body.get("variables")
+                variables = raw_variables if isinstance(raw_variables, dict) else {}
+                if caller == "workflow" and not (
+                    body.get("operationName") == "V6PostDeliveryThreads"
                     and document.startswith("query ")
                     and variables.get("owner") == OWNER
                     and variables.get("name") == REPO
                     and variables.get("number") in state.prs
                 ):
-                    with state.lock:
-                        pr = state.prs[variables["number"]]
-                        connection = {
-                            "nodes": list(pr.get("threads", [])),
-                            "pageInfo": {"hasNextPage": False, "endCursor": None},
-                        }
-                    pull = {"reviewThreads": connection}
-                    self._send_json(
-                        200, {"data": {"repository": {"pullRequest": pull}}}
-                    )
-                else:
                     self._send_json(403, {"message": "Unsupported workflow query"})
+                    return
+                if is_mutation and "resolveReviewThread" in query_text:
+                    input_obj = variables.get("input")
+                    thread_id = (
+                        input_obj.get("threadId")
+                        if isinstance(input_obj, dict)
+                        else None
+                    )
+                    resolved = False
+                    with state.lock:
+                        for pr in state.prs.values():
+                            for node in pr.get("threads", ()):
+                                if node.get("id") == thread_id:
+                                    node["isResolved"] = True
+                                    resolved = True
+                    if not resolved:
+                        self._send_json(
+                            200,
+                            {
+                                "data": {"resolveReviewThread": None},
+                                "errors": [{"message": "Thread not found"}],
+                            },
+                        )
+                        return
+                    self._send_json(
+                        200,
+                        {
+                            "data": {
+                                "resolveReviewThread": {
+                                    "thread": {"id": thread_id, "isResolved": True}
+                                }
+                            }
+                        },
+                    )
+                    return
+                pr_num = int(variables.get("number") or 0)
+                pr = state.ensure_pr(pr_num)
+                with state.lock:
+                    head_ref_oid = pr["head_sha"]
+                    threads = [dict(node) for node in pr.get("threads", ())]
+                first = int(variables.get("first") or 100)
+                after = variables.get("after")
+                start_idx = (
+                    int(after) if isinstance(after, str) and after.isdigit() else 0
+                )
+                page_nodes = threads[start_idx : start_idx + first]
+                next_idx = start_idx + len(page_nodes)
+                has_next = next_idx < len(threads)
+                self._send_json(
+                    200,
+                    {
+                        "data": {
+                            "repository": {
+                                "pullRequest": {
+                                    "headRefOid": head_ref_oid,
+                                    "reviewThreads": {
+                                        "nodes": page_nodes,
+                                        "pageInfo": {
+                                            "hasNextPage": has_next,
+                                            "endCursor": str(next_idx)
+                                            if has_next
+                                            else None,
+                                        },
+                                    },
+                                }
+                            }
+                        }
+                    },
+                )
                 return
 
             ok, status, _ = self._authenticate_rest(write=True)
@@ -1741,6 +1844,7 @@ def _make_github_handler(
                 with state.lock:
                     state.next_review_id += 1
                     rid = state.next_review_id
+                    commit_id = str(body.get("commit_id", HEAD_SHA))
                     review = {
                         "id": rid,
                         "user": {"id": BOT_USER_ID, "login": BOT_LOGIN, "type": "Bot"},
@@ -1750,29 +1854,31 @@ def _make_github_handler(
                             "REQUEST_CHANGES": "CHANGES_REQUESTED",
                         }[body["event"]],
                         "body": str(body.get("body", "")),
-                        "commit_id": body["commit_id"],
+                        "commit_id": commit_id,
                         "pull_request_url": f"https://api.github.com/repos/{OWNER}/{REPO}/pulls/{pr_num}",
                         "performed_via_github_app": {"id": APP_ID, "slug": APP_SLUG},
                     }
                     pr["reviews"].append(review)
-                    for inline in body.get("comments", []):
+                    for inline in body.get("comments") or ():
+                        if not isinstance(inline, dict):
+                            continue
                         state.next_comment_id += 1
                         root = {
                             "databaseId": state.next_comment_id,
-                            "body": inline["body"],
+                            "body": str(inline.get("body", "")),
                             "author": {"login": APP_SLUG, "__typename": "Bot"},
-                            "originalCommit": {"oid": review["commit_id"]},
+                            "originalCommit": {"oid": commit_id},
                             "pullRequestReview": {
                                 "databaseId": rid,
-                                "commit": {"oid": review["commit_id"]},
+                                "commit": {"oid": commit_id},
                             },
                         }
                         pr.setdefault("threads", []).append(
                             {
                                 "id": f"thread-{state.next_comment_id}",
                                 "isResolved": False,
-                                "path": inline["path"],
-                                "diffSide": inline.get("side"),
+                                "path": inline.get("path"),
+                                "diffSide": inline.get("side") or "RIGHT",
                                 "originalLine": inline.get("line"),
                                 "comments": {"nodes": [root]},
                             }
