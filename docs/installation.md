@@ -1,5 +1,42 @@
 # Installation
 
+## First review on GitHub
+
+1. Select the repository when installing the [ReviewSensei GitHub App](https://github.com/apps/reviewsensei).
+   In its setup PR, inspect `.github/workflows/review-sensei-review.yml`, the
+   uninstall workflow, and the root `.reviewsensei.yml`. The caller's
+   `uses:` line identifies the workflow channel.
+2. Provision inference. The generated local configuration uses
+   `qwen3.5:4b`. Start Ollama and run `ollama pull qwen3.5:4b` on an online
+   runner labelled `self-hosted`, `linux`, `x64`, and `ollama`. For a
+   GitHub-hosted runner, select a hosted backend in `inference.backend`.
+   Remove the generated local `inference.model` to use the selected backend's
+   default, or set a compatible model. Set its Actions secret
+   (`OLLAMA_API_KEY`, `OPENROUTER_API_KEY`, or `OPENAI_API_KEY`).
+   The repository owner supplies runner capacity and pays for inference.
+3. Apply the settings for the caller below to the default branch. For a v6
+   setup PR, confirm the operator has admitted the installation and completed
+   the drain before merging. Then open a **new, non-draft PR from a branch in
+   the same repository** with a small text change.
+
+| Reusable workflow in the caller | Settings for a first review | Where to look |
+| --- | --- | --- |
+| `review-sensei-v6.yml@v6` | Keep the generated `github.automatic_reviews: true` and `github.writes: false`. The coordinator admits read-only analysis for the PR head. | Open the **ReviewSensei review** Actions run. Its job summary shows **ReviewSensei read-only review** with the head SHA and review text. The PR receives no review or check in this mode. |
+| `review-sensei-run.yml@v5` | The public v5 workflow gates its review jobs on `github.writes: true`. Choose `github.reviews: advisory` for a first App-authored review without automatic approval. Keep automatic reviews on. | Look for the review on the PR. The caller handles OIDC and the broker-attested PR session ledger. With writes off, bootstrap can finish while the review jobs are skipped. |
+
+For manual Actions setup on v5, take the **complete caller** from
+[this workflow revision](https://github.com/malsabbagh/review-sensei/blob/40b4f52face3402fc3a9cd51387bde7cf53c3951/examples/github-actions/review-sensei-review.yml).
+It supplies the event filters, required inputs, token permissions and named
+secrets. The caller follows the managed `@v5` tag. Publication requires the
+App installation and its broker. A v6 proposal carries a repository-specific
+enrollment receipt. Its installation and cleanup follow the
+[v6 onboarding procedure](v6-new-install-onboarding.md#rollout-sequence).
+
+If the run waits for a runner, check its labels and online status. If the
+planner skips the review, check the caller channel, event, and policy on the
+default branch. If the coordinator holds admission, ask the App operator to
+check enrollment for this repository and PR head.
+
 ## From npm (launcher)
 
 Node.js 22+ is required. The launcher introduced by this change is a thin, shell-free
@@ -43,16 +80,16 @@ Repair actions:
 | `package` action | Reinstall the exact `review-sensei` version; do not mix checkout `src/` with a wheel. |
 | `packaged-assets` action | Reinstall the package so default stages/categories are present. |
 | `stages`/`categories` action | Point `--stages-dir`/`--categories-dir` at trusted-base directories that contain valid JSON, not a PR-head copy. |
-| `provider-mode` action | Select `inference.backend` in `.reviewsensei.yml` (`local-ollama` or `cloud-ollama`; Ollama only, not OpenRouter). |
-| `endpoint` action | Start a local Ollama runner on loopback, or correct `OLLAMA_BASE_URL`. |
+| `provider-mode` action | Select `inference.backend` in `.reviewsensei.yml` (`local-ollama`, `cloud-ollama`, `openrouter`, or `openai-compatible`). |
+| `endpoint` action | Start local Ollama, or check the configured `advanced.endpoint.base_url` against the selected backend. |
 | `model` action | `ollama pull` the configured model. |
 | `repository-metadata` action | Use a read-only `GITHUB_TOKEN` you already have; doctor never mints a broker token. |
 | `compatibility` action | Supply a validated compatibility manifest path. |
 
-Optional `--network` probes are read-only GETs. Example output from a bare
-directory with only the packaged defaults — no repository, session ledger, or
-network probe — so the automated-review admission check reports `action` and
-doctor exits `2`:
+Optional `--network` probes are read-only GETs. In a bare directory
+`package` and `packaged-assets` can pass while `automation-admission`
+reports `action` and doctor exits `2`. A one-shot local review can still
+run. The following historical output is from core 0.6.16.
 
 ```text
 status: action
@@ -81,8 +118,7 @@ that branch protection is configured. See
 Preview a review without provider or GitHub writes:
 
 ```bash
-review-sensei plan --diff pr.patch --repository owner/repo --pull-request 42 \
-  --base-sha <base> --head-sha <head> --json
+review-sensei plan --diff pr.patch --json
 ```
 
 The plan always reports `provider_calls=0` and `github_writes=0`. See
@@ -97,6 +133,41 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install .
 ```
+
+This installs the core CLI from the checked-out revision. Follow
+[Review a local branch](../README.md#review-a-local-branch) to prepare the
+diff and produce `review.json`. A published pip or npm install uses the
+release version. For the GitHub V6 runner, the callable builds both
+`review-sensei` and `review-sensei-github` from the same executing workflow
+commit and installs the resulting wheels into its own virtual environment.
+
+### Try the V6 source wheels locally
+
+From a ReviewSensei checkout at the desired commit, use Bash and Python 3.11
+to build the same two projects. `git archive` selects committed files even if
+the checkout has other edits. Pip can fetch build tools and third-party
+dependencies. Both ReviewSensei packages come from the selected source.
+
+```bash
+source_sha=$(git rev-parse HEAD)
+work=$(mktemp -d)
+mkdir -p "$work/source" "$work/wheels"
+git archive "$source_sha" | tar -x -C "$work/source"
+python3.11 -m venv "$work/consumer"
+python_bin="$work/consumer/bin/python"
+"$python_bin" -m pip wheel --no-deps --wheel-dir "$work/wheels" \
+  "$work/source" "$work/source/packages/python/review-sensei-github"
+"$python_bin" -m pip install "$work"/wheels/*.whl
+"$python_bin" -m pip check
+```
+
+Use `"$work/consumer/bin/review-sensei"` for a local branch review. On GitHub,
+the v6 caller supplies a verified PR event, trusted default-branch policy,
+and Actions OIDC to the installed planner and `review-sensei-github v6-run`.
+The [installed first-review test](../tests/v6_one_writer_worker_qualification.py)
+exercises those entry points with a local Worker, simulated GitHub and
+scripted provider. A hosted first review also needs the App proposal,
+repository enrollment, runner and model described above.
 
 ## Distribution test contract
 
@@ -406,10 +477,9 @@ than weakening managed-file recognition, and configure behavior in
 `.reviewsensei.yml`. The App requests no Variables permission, does not create
 a placeholder secret, and never creates the customer-owned provider secrets.
 
-Every hosted review requires a trusted session ledger for admission
-and duplicate suppression: it runs through the reusable workflow,
-which invokes `review-sensei github review` with the broker-attested
-`--github-session-ledger`. A default setup-v5 installation therefore completes
+The v5 hosted review uses a trusted session ledger for admission
+and duplicate suppression. Its workflow passes the broker-attested
+`--github-session-ledger` option. A configured setup-v5 installation completes
 reviews without any additional ledger provisioning. The analysis job and the
 publication job of one run resolve the same broker-attested comment ledger, so
 rounds, baselines, and dispositions recorded by one job are visible to the next
@@ -425,9 +495,9 @@ downgraded. See [`docs/diagnostics.md`](diagnostics.md) and
 
 To enable automatic same-repository analysis, set
 `github.automatic_reviews: true` (the default). Draft pull requests skip that
-automatic run until they are marked ready for review. Set
-`github.writes: true` separately when the validated result may publish to
-GitHub; analysis remains provider-only while writes are disabled. Model-
+automatic run until they are marked ready for review. The v5 review jobs also
+require `github.writes: true` for the durable PR session. An admitted v6
+caller can run read-only analysis with writes disabled. Model-
 generated learning proposals require `github.learning: proposals`, and
 `github.learning: pull-requests` additionally publishes those proposals as
 draft PRs. `github.writes: true` also exposes the maintainer command

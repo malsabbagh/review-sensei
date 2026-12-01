@@ -7,7 +7,7 @@
 <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg" />
 <link rel="canonical" href="https://reviewsensei.dev/providers/" />
 <title>ReviewSensei providers</title>
-<meta name="description" content="Conservative provider matrix for Ollama local, Ollama Cloud, OpenAI-compatible, and planned OpenRouter support." />
+<meta name="description" content="CLI and workflow configuration, endpoints and credentials for local Ollama, Ollama Cloud, OpenAI-compatible and OpenRouter backends." />
 <style>
 :root{
   --ink:#090a0c;--paper:#f2efe7;--muted:#8f928f;--line:#262a2f;
@@ -167,17 +167,17 @@ h2{font-size:clamp(28px,3vw,40px);line-height:1.08;letter-spacing:-.04em;margin:
   <ul style="margin-top:12px;padding-left:18px"><li>Requires a provisioned Ollama Cloud account and OLLAMA_API_KEY.</li><li>Cloud egress is explicit opt-in; local runs cannot silently fail over to Ollama Cloud.</li></ul>
 </article>
 <article class="card">
-  <h3>OpenAI-compatible (Python boundary)</h3>
-  <div class="label-row"><span class="label positive">implemented on main</span><span class="label positive">available in distribution</span></div>
+  <h3>OpenAI-compatible</h3>
+  <div class="label-row"><span class="label positive">implemented on main</span><span class="label positive">available in distribution</span><span class="label positive">supported</span></div>
   <ul class="meta-list">
     <li><strong>Provider</strong><span>openai-compatible</span></li>
     <li><strong>Profile</strong><span>fast-triage</span></li>
     <li><strong>Destination</strong><span>https://api.openai.com/v1 (remote)</span></li>
     <li><strong>Model</strong><span>gpt-4o-mini</span></li>
     <li><strong>Credential</strong><span>OPENAI_API_KEY</span></li>
-    <li><strong>Workflow</strong><span>not applicable · reusable workflow no</span></li>
+    <li><strong>Workflow</strong><span>inference.backend: openai-compatible · reusable workflow yes</span></li>
   </ul>
-  <p>Installed GitHub workflows do not pass --profile; fast-triage is an explicit CLI/evaluate path only.</p>
+  <p>Select inference.backend: openai-compatible in .reviewsensei.yml and set the repository OPENAI_API_KEY secret. The named fast-triage preset is a CLI/evaluate option.</p>
   <ul class="meta-list">
     <li><strong>CLI</strong><span>yes</span></li>
     <li><strong>evaluate</strong><span>yes</span></li>

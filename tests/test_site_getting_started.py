@@ -1,11 +1,25 @@
-"""Static site checks for the getting-started onboarding page."""
+"""Check the getting-started page and execute its one-shot CLI instructions."""
 
 from __future__ import annotations
 
+import io
 import json
+import os
 import re
+import shlex
+import subprocess
+import tempfile
 import unittest
+from contextlib import chdir, redirect_stderr, redirect_stdout
+from html import unescape
 from pathlib import Path
+from unittest.mock import patch
+
+from review_sensei.cli import main
+from review_sensei.models import ProviderResponse
+from review_sensei.providers.ollama import OllamaProvider
+from review_sensei.schemas import validate_public_document
+from tests.test_local_cli_contract import clean_host_environment
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 GETTING_STARTED = REPO_ROOT / "docs" / "site" / "getting-started" / "index.html"
@@ -79,6 +93,71 @@ class GettingStartedSiteTests(unittest.TestCase):
             matched,
             f"page must reference the source site's release version {SITE_VERSION}",
         )
+
+    def test_displayed_cli_commands_produce_a_review_on_a_fresh_branch(self) -> None:
+        def commands(block_id):
+            block = re.search(
+                rf'<pre [^>]*id="{block_id}">(.*?)</pre>', self.html, re.S
+            )
+            self.assertIsNotNone(block, block_id)
+            return unescape(block[1]).strip().splitlines()
+
+        preview = commands("cmd-cli-plan")
+        review = commands("cmd-cli-review")
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        for line in preview + review:
+            self.assertIn(line, readme)
+
+        def execute(lines):
+            for line in lines:
+                command, *arguments = shlex.split(line)
+                self.assertEqual(command, "review-sensei")
+                errors = io.StringIO()
+                with redirect_stdout(io.StringIO()), redirect_stderr(errors):
+                    self.assertEqual(main(arguments), 0, f"{line}\n{errors.getvalue()}")
+
+        response = ProviderResponse(
+            text=json.dumps({"summary": "Adds greeting text.", "comments": []}),
+            provider="ollama",
+            model="qwen3.5:4b",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with (
+                chdir(work),
+                patch.dict(os.environ, clean_host_environment(work), clear=True),
+                patch.object(
+                    OllamaProvider, "complete", return_value=response
+                ) as generate,
+            ):
+
+                def git(*args):
+                    subprocess.run(
+                        [
+                            "git",
+                            "-c",
+                            "user.name=Fixture",
+                            "-c",
+                            "user.email=fixture@example.invalid",
+                            *args,
+                        ],
+                        check=True,
+                        capture_output=True,
+                    )
+
+                git("init", "--initial-branch=main")
+                git("commit", "--allow-empty", "-m", "Initial commit")
+                git("checkout", "-b", "first-review")
+                Path("greeting.txt").write_text("Hello!\n", encoding="utf-8")
+                git("add", "greeting.txt")
+                git("commit", "-m", "Add a greeting")
+                execute(preview)
+                generate.assert_not_called()
+                execute(review)
+                self.assertIn("greeting.txt", generate.call_args.args[0].prompt)
+                result = json.loads(Path("review.json").read_text(encoding="utf-8"))
+                validate_public_document(result, "review-result")
+                self.assertIn("Adds greeting text.", result["summary"])
 
     def test_no_credential_values(self) -> None:
         for pattern in CREDENTIAL_VALUE_PATTERNS:

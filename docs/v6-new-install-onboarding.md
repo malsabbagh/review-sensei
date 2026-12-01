@@ -9,6 +9,10 @@ while the v5 bridge is serving installations.
 
 ## Installation selection
 
+For repository administrators, the [first-review instructions](installation.md#first-review-on-github)
+cover the generated settings, runner and model, eligible PR and expected
+Actions summary. The setup PR's caller identifies the selected channel.
+
 The Worker matches the installation ID and creation time to the live GitHub
 installation and the initial selection to stable repository IDs. A signed
 continuation carries the original selection and release identity. A repository
@@ -54,15 +58,15 @@ recovery ledger.
 
 ## Workflow compatibility
 
-The public v5 cut is `40b4f52face3402fc3a9cd51387bde7cf53c3951`. The locally
-prepared v6 cut at `b8bf8668407263e9ceff67572c7ea271c90e5d73` lacks the
-entry points below. This candidate includes changes to both the hosted
-`review-sensei-v6.yml` callable and its Worker.
+This rollout comparison records the v5 cut at
+`40b4f52face3402fc3a9cd51387bde7cf53c3951` and the v6 onboarding baseline at
+`af327bda6242548b71dc0391b1aa446f963b3977`. Check the executing workflow
+revision and repository enrollment for the features of a later hosted run.
 
 | Entry point | v5 onboarding | Candidate v6 |
 | --- | --- | --- |
 | Automatic | Opened, reopened, synchronize and ready-for-review on an eligible PR. | Same events. A read-only plan verifies the live head, open non-draft PR and base/head repository identities. `automatic_reviews=false` skips the run. |
-| Writes off | Review with a read-only GitHub token. | The coordinator checks admission for the exact head. The runner analyzes the immutable diff or verified conversation and writes its result to the Actions step summary. No reservation, writer credential, PR ledger entry, check, review or reply is produced. |
+| Writes off | Bootstrap plans the run. The hosted and local review jobs both require writes. | The coordinator checks admission for the exact head. The runner analyzes the immutable diff or verified conversation and writes its result to the Actions step summary. No reservation, writer credential, PR ledger entry, check, review or reply is produced. |
 | Provider and runner | Hosted providers or local Ollama on the configured labeled runner. | Trusted default-branch configuration selects the same backend and labels. The plan and runner bind the same policy commit and provider settings. Local Ollama requires an available `self-hosted, linux, x64, ollama` runner and its configured model. Check availability for each cohort. |
 | Manual | Dispatch a review on a selected PR, including full rescan or bounded review remaining. | Full review verifies the current maintainer, original event, default branch and live PR. It runs even if automatic reviews are disabled. A rerun reuses its operation ID. Remaining-only requests stop before inference because v6 lacks the retained coverage contract. |
 | Top-level mention | Authorized PR comments can request a reply, full rescan, bounded remaining review or maintainer command. | The runner rereads the comment and verifies its author, association, PR, body digest and update time. A discussion gets one issue-comment reply. An explicit unedited full rescan additionally requires current maintainer permission. Remaining-only and recognized maintainer commands stop with a diagnostic. |

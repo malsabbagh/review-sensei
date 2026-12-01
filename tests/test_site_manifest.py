@@ -114,6 +114,7 @@ class SiteManifestValidationTests(unittest.TestCase):
         schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
         for entry in document["providers"]:
             if entry["id"] == "openai-compatible":
+                entry["workflow_support"]["reusable_workflow"] = False
                 entry["status_labels"] = ["implemented-on-main", "supported"]
         with self.assertRaises(validate_module.SiteManifestError):
             validate_module.validate_site_manifest(document, root=ROOT, schema=schema)

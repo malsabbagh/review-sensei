@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "last_updated": "2026-11-28",
+  "last_updated": "2026-12-01",
   "release_facts": {
     "version": "0.9.0",
     "tag": "v0.9.0",
@@ -24,7 +24,7 @@
         "name": "Example caller",
         "path": "examples/github-actions/review-sensei-review.yml",
         "ref": "v5",
-        "notes": "Documents PyPI-first install with executing-commit fallback and compatibility manifest proof."
+        "notes": "The complete v5 caller supplies event inputs, read permissions and OIDC for the App broker. The tagged workflow pins both packages and requires its exact core on PyPI."
       }
     ],
     "documentation": [
@@ -109,7 +109,7 @@
     },
     {
       "id": "openai-compatible",
-      "title": "OpenAI-compatible (Python boundary)",
+      "title": "OpenAI-compatible",
       "provider": "openai-compatible",
       "profile": "fast-triage",
       "inference_destination": {
@@ -124,13 +124,14 @@
         "npx_launcher": true
       },
       "workflow_support": {
-        "reusable_workflow": false,
-        "provider_mode": null,
-        "notes": "Installed GitHub workflows do not pass --profile; fast-triage is an explicit CLI/evaluate path only."
+        "reusable_workflow": true,
+        "provider_mode": "openai-compatible",
+        "notes": "Select inference.backend: openai-compatible in .reviewsensei.yml and set the repository OPENAI_API_KEY secret. The named fast-triage preset is a CLI/evaluate option."
       },
       "status_labels": [
         "implemented-on-main",
-        "available-in-distribution"
+        "available-in-distribution",
+        "supported"
       ],
       "evidence": [
         "src/review_sensei/providers/registry.py",
