@@ -19,6 +19,12 @@ from .v6_finding_history import PriorFinding
 # the inline display format to reproduce when verifying a receipted review.
 GITHUB_OVERVIEW_V1 = "github_overview_v1"
 
+_REVIEW_STATUS_HEADINGS = {
+    "partial": "◐ Partial review",
+    "incomplete": "⏸️ Incomplete review",
+    "summary-only": "ℹ️ Summary only",
+}
+
 
 def github_review_body(overview: str, review_body: str, guidance: str = "") -> str:
     sections = [overview]
@@ -60,19 +66,17 @@ def render_review_overview(
     prior_decisions = sum(f.needs_human and not f.blocks_approval for f in carried)
     verdict = result.review_verdict
     outside_selection = []
-    if verdict and verdict.unselected_blocking_defect:
+    if verdict and getattr(verdict, "unselected_blocking_defect", False):
         outside_selection.append("required fixes")
-    if verdict and verdict.unselected_human_decision:
+    if verdict and getattr(verdict, "unselected_human_decision", False):
         outside_selection.append("required decisions")
     uncertain = any(f.state == "uncertain" for f in result.finding_lifecycles)
     if result.persistence_status == "capacity-exceeded":
         status = "⏸️ Approval withheld"
     elif result.review_status != "complete":
-        status = {
-            "partial": "◐ Partial review",
-            "incomplete": "⏸️ Incomplete review",
-            "summary-only": "ℹ️ Summary only",
-        }[result.review_status]
+        status = _REVIEW_STATUS_HEADINGS.get(
+            result.review_status, "⏸️ Incomplete review"
+        )
     elif advisory:
         status = "ℹ️ Advisory review"
     elif (
@@ -146,6 +150,7 @@ def render_inline_finding(comment: ReviewComment, suffix: str, *, styled: bool) 
     else:
         # Promote a short plain opening paragraph. Keep lists, code and other
         # Markdown intact when the author has already structured the finding.
+        # `.isalpha()` covers Unicode letters while skipping numbered lists ("1. ...").
         first, separator, rest = detail.partition("\n\n")
         if (
             first[:1].isalpha()

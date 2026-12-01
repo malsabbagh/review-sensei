@@ -232,7 +232,7 @@ def place_review_comments(
     saved_findings: object,
     load_diff_files: Callable[[], Mapping[str, DiffFileRecord]] | None,
     max_inline: int,
-    styled: bool = False,
+    styled: bool,
 ) -> tuple[str, list[dict[str, Any]], list[tuple[int, dict[str, Any]]]]:
     """Separate proven single-line comments from body findings and bounded overflow."""
     inline_kept: list[dict[str, Any]] = []

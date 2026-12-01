@@ -75,11 +75,14 @@ GitHub sets `performed_via_github_app` on a user-authorized comment.
 
 ## Read a v6 GitHub review
 
-The analysis review opens with its status. **Reported here** counts the findings
-in this review, grouped into required fixes, required decisions and optional
-findings. **Carried forward** lists outstanding fixes and decisions from
-earlier reviews. Review notes follow the findings. A partial review can report
-zero findings and still have unreviewed changes.
+The analysis review opens with its status (such as **Action needed**,
+**Analysis complete**, or **Partial review**). **Reported here** counts the
+findings in this review, grouped into required fixes, required decisions and
+optional findings. **Carried forward** lists outstanding fixes and decisions
+from earlier reviews, and **Coverage** reports how many files have unreviewed
+changes when any remain. Review notes follow the findings. A **Partial review**
+status or **Coverage** line indicates unreviewed changes even when
+**Reported here** reports zero findings.
 
 Inline findings show their classification beside the icon. A finding can include
 its severity, an evidence reference or a suggested next step when the review

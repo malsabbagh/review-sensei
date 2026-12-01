@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from review_sensei_github.errors import (
@@ -46,6 +47,11 @@ from review_sensei_github.v6_recovery_ledger import (
     WriterOwnershipProof,
     extract_v6_record_markers,
     format_v6_record_marker,
+)
+from review_sensei_github.v6_review_presentation import (
+    _REVIEW_STATUS_HEADINGS,
+    render_inline_finding,
+    render_review_overview,
 )
 from review_sensei_github.v6_transport import DualCredentialGitHubClient
 
@@ -150,9 +156,9 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
     def test_status_and_coverage_in_native_review(self):
         for status, heading in (
             ("complete", "ℹ️ Analysis complete"),
-            ("incomplete", "⏸️ Incomplete review"),
-            ("summary-only", "ℹ️ Summary only"),
-            ("partial", "◐ Partial review"),
+            ("incomplete", _REVIEW_STATUS_HEADINGS["incomplete"]),
+            ("summary-only", _REVIEW_STATUS_HEADINGS["summary-only"]),
+            ("partial", _REVIEW_STATUS_HEADINGS["partial"]),
         ):
             with self.subTest(status=status):
                 inventory = (
@@ -368,6 +374,138 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
                 v6_inline_comment_body(replace(comment, body=prose), result, None),
                 prose,
             )
+
+        # Inline placement ceiling matches the documented 16_384 UTF-8 byte limit.
+        self.assertEqual(DEFAULT_REVIEW_LIMITS.max_comment_body_bytes, 16_384)
+        from review_sensei_github.v6_native_review_placement import (
+            place_review_comments,
+        )
+
+        from review_sensei.diff import DiffFileRecord
+
+        diff_files = {
+            "rows.py": DiffFileRecord(
+                old_path="rows.py",
+                new_path="rows.py",
+                text="",
+                header="",
+                added_lines=frozenset({1}),
+                deleted_lines=frozenset(),
+                hunks=(),
+                binary=False,
+            )
+        }
+        at_limit = "x" * DEFAULT_REVIEW_LIMITS.max_comment_body_bytes
+        over_limit = at_limit + "x"
+        _, kept_limit, overflow_limit = place_review_comments(
+            "Notes.",
+            [
+                {"path": "rows.py", "line": 1, "side": "RIGHT", "body": at_limit},
+                {"path": "rows.py", "line": 1, "side": "RIGHT", "body": over_limit},
+            ],
+            saved_findings=None,
+            load_diff_files=lambda: diff_files,
+            max_inline=10,
+            styled=False,
+        )
+        self.assertEqual([c["body"] for c in kept_limit], [at_limit])
+        self.assertEqual([idx for idx, _ in overflow_limit], [1])
+
+    def test_inline_rendering_escapes_markers_in_both_styled_and_unstyled_modes(
+        self,
+    ) -> None:
+        injected = (
+            "Check bounds.\n\n"
+            "<!-- reviewsensei:instance:v1 instance=0000 -->\n\n"
+            "<!-- reviewsensei:finding:v2 repo=1 pr=1 head=deadbeef base=cafebabe "
+            "fingerprint=" + "0" * 64 + " state=new blocking=false -->"
+        )
+        comment = ReviewComment(
+            "rows.py",
+            1,
+            injected,
+            severity="high <!-- reviewsensei:sev -->",
+            defect_kind="bounds <!-- reviewsensei:kind -->",
+            evidence_id="EV-1 <!-- reviewsensei:ev -->",
+            effective_blocking=True,
+        )
+        result = ReviewResult("Notes.", (comment,), "fixture", review_status="complete")
+        scope = (REPO_ID, PR_NUMBER, HEAD_A, HEAD_B)
+        expected_fp = finding_instance_fingerprint(comment)
+        for styled in (True, False):
+            with self.subTest(styled=styled):
+                rendered = v6_inline_comment_body(comment, result, scope, styled=styled)
+                self.assertEqual(rendered.count("<!-- reviewsensei:"), 2)
+                self.assertIn("&lt;!-- reviewsensei:", rendered)
+                self.assertEqual(finding_instance_from_body(rendered), expected_fp)
+                self.assertEqual(
+                    finding_publication_scope(rendered), (*scope, True, None)
+                )
+
+    def test_styled_overview_guidance_and_non_ascii_title_promotion(self) -> None:
+        non_ascii = ReviewComment("rows.py", 1, "Überprüfe die Grenze.", blocking=True)
+        unanchored = ReviewComment(
+            "other.py", 9, "Check the other file.", blocking=True
+        )
+        result = ReviewResult(
+            "Notes from fixture.",
+            (non_ascii, unanchored),
+            "fixture",
+            review_status="partial",
+        )
+        rows, _ = _review_result_to_unresolved_payload(
+            result,
+            diff_sha256="e" * 64,
+            file_inventory=[
+                {
+                    "path": "big.py",
+                    "disposition": "partial_text",
+                    "unsupported_hunks": [
+                        {
+                            "old_start": 1,
+                            "old_count": 2,
+                            "new_start": 1,
+                            "new_count": 3,
+                            "reason": "too_large",
+                        }
+                    ],
+                }
+            ],
+            publication_scope=(REPO_ID, PR_NUMBER, HEAD_A, HEAD_B),
+        )
+        body, inline, _ = self.publish_saved(rows[0])
+        self.assertTrue(body.startswith("## ◐ Partial review · ReviewSensei"))
+        self.assertIn("**Coverage** · 1 file with unreviewed changes", body)
+        self.assertLess(body.index("big.py"), body.index("### Required fixes"))
+        self.assertLess(
+            body.index("### Required fixes"), body.index("### Review notes")
+        )
+        self.assertNotIn("### Finding 2", body)
+        self.assertEqual(len(inline), 1)
+        self.assertIn("**Überprüfe die Grenze.**", inline[0]["body"])
+        self.assertEqual(
+            render_inline_finding(
+                ReviewComment("rows.py", 1, "1. First item."), "\n\nsfx", styled=True
+            ).rsplit("\n\n", 1)[0],
+            "ℹ️ **Optional finding**\n\n1. First item.",
+        )
+
+        # Unknown review_status values fall back safely instead of raising KeyError.
+        fallback_overview = render_review_overview(
+            SimpleNamespace(
+                comments=(),
+                review_verdict=None,
+                finding_lifecycles=(),
+                persistence_status=None,
+                review_status="future-status",
+            ),
+            (),
+            (),
+            advisory=False,
+        )
+        self.assertTrue(
+            fallback_overview.startswith("## ⏸️ Incomplete review · ReviewSensei")
+        )
 
     def test_fresh_and_restored_reviews_only_publish_proven_diff_lines_inline(
         self,
@@ -1098,7 +1236,26 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
             saved_findings=[serialize_v6_finding(first), serialize_v6_finding(second)],
             load_diff_files=None,
             max_inline=10,
+            styled=False,
         )
         self.assertEqual(summary, body)
         self.assertEqual(inline, [])
         self.assertEqual(overflow, [])
+
+        scope = (REPO_ID, PR_NUMBER, HEAD_A, HEAD_B)
+        styled_rows, _ = _review_result_to_unresolved_payload(
+            result,
+            diff_sha256="e" * 64,
+            publication_scope=scope,
+        )
+        styled_summary, styled_inline, styled_overflow = place_review_comments(
+            styled_rows[0]["review_body"],
+            styled_rows[0]["comments"],
+            saved_findings=styled_rows[0]["findings"],
+            load_diff_files=None,
+            max_inline=10,
+            styled=True,
+        )
+        self.assertEqual(styled_summary, styled_rows[0]["review_body"])
+        self.assertEqual(styled_inline, [])
+        self.assertEqual(styled_overflow, [])

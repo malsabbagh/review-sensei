@@ -1429,7 +1429,11 @@ def _receipted_review_proof(
             native_anchors=frozenset(native_anchors),
         )
     from_findings: dict[_InlineAnchor, ReviewComment | None] = {}
-    styled = isinstance(record.findings_payload[0].get(GITHUB_OVERVIEW_V1), str)
+    styled = (
+        bool(record.findings_payload)
+        and isinstance(record.findings_payload[0], Mapping)
+        and isinstance(record.findings_payload[0].get(GITHUB_OVERVIEW_V1), str)
+    )
     for comment in result.comments:
         if comment.line is not None and comment.side in {"LEFT", "RIGHT"}:
             expected_body = v6_inline_comment_body(
@@ -2077,6 +2081,10 @@ def _approval_payload(
 ) -> tuple[str, dict[str, str]]:
     # Approval can follow an explicit acceptance of partial coverage. Only
     # attest to the native approval of this commit in a newly issued review.
+    # `digest` hashes the untagged payload because `_effect_tag` embeds `digest`
+    # itself; receipt/readback checks compare `payload_sha256` against the tag
+    # and compare `target_digest` (`canonical_sha256(returned_payload)`) against
+    # the full published approval body.
     text = (
         f"ReviewSensei approved `{head_sha[:12]}`: review complete with no "
         "blocking findings or unresolved blocking threads."
