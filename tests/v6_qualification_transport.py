@@ -1,0 +1,437 @@
+"""Run the signed workflow review step with installed packages and local transport fixtures."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import importlib.metadata
+import json
+import os
+import runpy
+import subprocess
+import sys
+import tempfile
+import textwrap
+from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import unquote, urlsplit
+from zipfile import ZipFile
+
+
+def _git(repo, *args):
+    return subprocess.check_output(
+        ["git", "-C", str(repo), *args],
+        stderr=subprocess.PIPE,
+        env={
+            "PATH": os.defpath,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+        },
+    )
+
+
+def _changed_files(repo, base, head):
+    files = []
+    for entry in (
+        _git(repo, "diff", "--name-status", "-M", base, head).decode().splitlines()
+    ):
+        code, *names = entry.split("\t")
+        path = names[-1]
+        diff = _git(
+            repo, "diff", "--no-ext-diff", "--no-color", "-M", base, head, "--", *names
+        ).decode()
+        lines = diff.splitlines()
+        start = next(
+            (i for i, line in enumerate(lines) if line.startswith("@@ ")), len(lines)
+        )
+        item = {
+            "filename": path,
+            "status": {"A": "added", "M": "modified", "D": "removed", "R": "renamed"}[
+                code[0]
+            ],
+            "patch": "\n".join(lines[start:]),
+        }
+        if len(names) == 2:
+            item["previous_filename"] = names[0]
+        files.append(item)
+    return files
+
+
+def _git_reader(repo, original):
+    def read(call):
+        path = urlsplit(call["path"]).path
+        oid = path.rsplit("/", 1)[-1]
+        if "/compare/" in path:
+            old, new = oid.split("...")
+            merge_base = _git(repo, "merge-base", old, new).decode().strip()
+            if "diff" in call["headers"].get("Accept", ""):
+                return (
+                    200,
+                    {},
+                    _git(
+                        repo,
+                        "diff",
+                        "--no-ext-diff",
+                        "--no-color",
+                        "-M",
+                        merge_base,
+                        new,
+                    ).decode(),
+                )
+            return (
+                200,
+                {},
+                {
+                    "merge_base_commit": {"sha": merge_base},
+                    "status": "identical" if old == new else "ahead",
+                    "files": _changed_files(repo, merge_base, new),
+                },
+            )
+        if "/git/trees/" in path:
+            tree = []
+            for entry in _git(repo, "ls-tree", "-r", oid).decode().splitlines():
+                mode_type_sha, filename = entry.split("\t", 1)
+                mode, object_type, sha = mode_type_sha.split()
+                tree.append(
+                    {"mode": mode, "type": object_type, "sha": sha, "path": filename}
+                )
+            return 200, {}, {"sha": oid, "tree": tree, "truncated": False}
+        if "/git/blobs/" in path:
+            blob = _git(repo, "cat-file", "blob", oid)
+            return (
+                200,
+                {},
+                {
+                    "sha": oid,
+                    "size": len(blob),
+                    "encoding": "base64",
+                    "content": base64.b64encode(blob).decode(),
+                },
+            )
+        return original(call)
+
+    return read
+
+
+def _app_writer(pr, original, events):
+    def write(call):
+        method = call["method"]
+        path = urlsplit(call["path"]).path
+        body = call["body"] or {}
+        if method == "GET":
+            return original(call)
+        event = {"kind": "other", "method": method, "status": None, "path": path}
+        events.append(event)
+        status, headers, result = original(call)
+        event["status"] = status
+        if status >= 400:
+            return status, headers, result
+        if path.endswith("/reviews"):
+            event.update(
+                kind="review",
+                event=body["event"],
+                id=result["id"],
+                commit_id=body["commit_id"],
+            )
+            for inline in body.get("comments", []):
+                comment_id = pr._next_id
+                pr._next_id += 1
+                thread_id = f"thread-{comment_id}"
+                root = {
+                    "databaseId": comment_id,
+                    "body": inline["body"],
+                    "author": {"login": "reviewsensei", "__typename": "Bot"},
+                    "originalCommit": {"oid": body["commit_id"]},
+                    "pullRequestReview": {
+                        "databaseId": result["id"],
+                        "commit": {"oid": body["commit_id"]},
+                    },
+                }
+                pr.review_threads.append(
+                    {
+                        "id": thread_id,
+                        "isResolved": False,
+                        "path": inline["path"],
+                        "diffSide": inline["side"],
+                        "originalLine": inline["line"],
+                        "comments": {"nodes": [root]},
+                    }
+                )
+                pr.review_comments.append(
+                    {
+                        **inline,
+                        "id": comment_id,
+                        "pull_request_review_id": result["id"],
+                        "commit_id": body["commit_id"],
+                        "original_commit_id": body["commit_id"],
+                        "user": result["user"],
+                        "performed_via_github_app": result["performed_via_github_app"],
+                    }
+                )
+                events.append(
+                    {
+                        "kind": "inline_comment",
+                        "id": comment_id,
+                        "thread_id": thread_id,
+                        "path": inline["path"],
+                        "line": inline["line"],
+                    }
+                )
+        elif path.endswith("/check-runs"):
+            event.update(kind="check", id=result["id"], conclusion=body["conclusion"])
+        elif "/issues/" in path and path.endswith("/comments"):
+            event.update(kind="issue_comment", id=result["id"])
+        elif path == "/graphql" and body["operationName"] == "ResolveReviewThread":
+            event.update(
+                kind="resolve_thread", thread_id=body["variables"]["input"]["threadId"]
+            )
+        return status, headers, result
+
+    return write
+
+
+def _qualification_artifacts():
+    from tests.published_cli.v6_workflow_smoke import installed_digest
+
+    # The signed workflow builds its own wheels. Pin every uncompressed member of
+    # the public wheels so ZIP timestamps from a rebuild do not change the oracle.
+    expected_members = {
+        "review-sensei": "762a9ab0f81be3e45b458e000c91b7a03c29658fb1d9389a2ebb4967a1749332",
+        "review-sensei-github": "180a6356c6772d43290871fdcdc5f3dc6ed00bf81893edc39406510f2267e319",
+    }
+    artifacts = {}
+    for name, expected in expected_members.items():
+        dist = importlib.metadata.distribution(name)
+        direct = urlsplit(
+            json.loads(dist.read_text("direct_url.json") or "{}").get("url", "")
+        )
+        if direct.scheme != "file" or direct.netloc or not direct.path.endswith(".whl"):
+            raise ValueError(f"install {name} from the selected local wheel")
+        wheel = Path(unquote(direct.path))
+        archive_digest = installed_digest(name, wheel)
+        with ZipFile(wheel) as archive:
+            digest = hashlib.sha256()
+            for member in sorted(archive.namelist()):
+                digest.update(member.encode() + b"\0")
+                digest.update(hashlib.sha256(archive.read(member)).digest())
+            if digest.hexdigest() != expected:
+                raise ValueError(f"{name} differs from the qualified release")
+            for member in archive.namelist():
+                # Pip rewrites RECORD to include the installed console scripts.
+                if member.endswith(".dist-info/RECORD"):
+                    continue
+                if dist.locate_file(member).read_bytes() != archive.read(member):
+                    raise ValueError(f"installed wheel member differs: {name}/{member}")
+        artifacts[name] = {"version": dist.version, "sha256": archive_digest}
+    return artifacts
+
+
+def _worker(request_file, mode, argv):
+    # Import both installed distributions before making checkout-only test helpers available.
+    import review_sensei_github
+    from review_sensei_github.v6_workflow_event import plan_workflow
+
+    import review_sensei
+
+    imports = [
+        str(Path(pkg.__file__).resolve())
+        for pkg in (review_sensei, review_sensei_github)
+    ]
+    if not all(
+        Path(path).is_relative_to(Path(sys.prefix).resolve()) for path in imports
+    ):
+        raise AssertionError(
+            "runner imported product code from outside the installed environment"
+        )
+    sys.path.append(str(Path(__file__).resolve().parents[1]))
+    from tests.test_v6_wave2b_integration import _Wave2BHarness
+
+    artifacts = _qualification_artifacts()
+    request = json.loads(request_file.read_text())
+    run_env = dict(os.environ)
+    repo, state_dir = Path(request["repo"]), Path(request["state_dir"])
+    ledger = state_dir / "host.json"
+    h = _Wave2BHarness()
+    h.setUp()
+    try:
+        h.sandbox.enter_context(patch.dict(os.environ, run_env))
+        h.sandbox.enter_context(
+            patch(
+                "socket.socket.connect", side_effect=AssertionError("network disabled")
+            )
+        )
+        if ledger.is_file():
+            state = json.loads(ledger.read_text())
+            vars(h.pr).update(state["pr"])
+            vars(h.store).update(state["coordinator"])
+        head, base = request["head"], request["base"]
+        h.store.workflow_sha = request["workflow_sha"]
+        h.pr.head_sha = h.store.live_head_sha = h.pull["head"]["sha"] = head
+        h.pr.base_sha = h.pull["base"]["sha"] = base
+        h.pr.run_id = request["run_id"]
+        h.files = _changed_files(repo, base, head)
+        if mode == "plan":
+            event = h._event("pull_request")
+            event["action"] = request["event_action"]
+            Path(os.environ["GITHUB_EVENT_PATH"]).write_text(json.dumps(event))
+            plan_workflow()
+            return
+        from tests.v6_qualification_provider import install
+
+        events = []
+        h.sandbox.enter_context(
+            patch.object(h.pr, "handle_wf", _git_reader(repo, h.pr.handle_wf))
+        )
+        h.sandbox.enter_context(
+            patch.object(h.pr, "handle_app", _app_writer(h.pr, h.pr.handle_app, events))
+        )
+        install(h.sandbox, request["scenario"], events)
+        sys.argv = [request["launcher"], *argv]
+        try:
+            runpy.run_path(request["launcher"], run_name="__main__")
+        except SystemExit as exc:
+            rc = int(exc.code or 0)
+        else:
+            rc = 0
+        # Only the two simulated remote services survive this process. Never save headers,
+        # transient bearer material, provider inputs or the runner's own memory.
+        pr = {
+            k: v for k, v in vars(h.pr).items() if k not in {"handle_wf", "handle_app"}
+        }
+        ignored = {"pr", "clock", "calls", "active_token"}
+        coordinator = {k: v for k, v in vars(h.store).items() if k not in ignored}
+        if h.store.active_token is not None:
+            raise AssertionError("qualification cannot checkpoint an active writer")
+        temp = ledger.with_suffix(".tmp")
+        temp.write_text(json.dumps({"pr": pr, "coordinator": coordinator}))
+        temp.replace(ledger)
+        Path(request["report"]).write_text(
+            json.dumps(
+                {
+                    "rc": rc,
+                    "events": events,
+                    "pid": os.getpid(),
+                    "imports": imports,
+                    "artifacts": artifacts,
+                    "coordinator_calls": [path for path, _ in h.store.calls],
+                }
+            )
+        )
+        return rc
+    finally:
+        h.doCleanups()
+
+
+def run_installed(
+    *,
+    launcher: Path,
+    repo: Path,
+    state_dir: Path,
+    head: str,
+    base: str,
+    run_id: int,
+    scenario: dict,
+    workflow_sha: str,
+    event_action: str = "synchronize",
+) -> dict:
+    """Execute a planner and a runner process; keep the synthetic PR and coordinator between jobs."""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    launcher = launcher.absolute()
+    # An actual workflow invocation selects its own Bash argv. The local shim installs
+    # only the fixture transports before passing those exact arguments to the installed script.
+    source = Path(__file__).resolve().parents[1]
+    workflow = _git(
+        source, "show", f"{workflow_sha}:.github/workflows/review-sensei-v6.yml"
+    ).decode()
+    _, step = workflow.split("      - name: Run ReviewSensei v6 review\n", 1)
+    block = step.split("        run: |\n", 1)[1].split("\n      - name:", 1)[0]
+    with tempfile.TemporaryDirectory() as scratch:
+        job = Path(scratch)
+        policy = job / "trusted-policy"
+        policy.mkdir()
+        (policy / ".reviewsensei.yml").write_bytes(
+            _git(repo, "show", f"{base}:.reviewsensei.yml")
+        )
+        request = job / "request.json"
+        report = job / "report.json"
+        request.write_text(
+            json.dumps(
+                {
+                    "repo": str(repo.absolute()),
+                    "state_dir": str(state_dir.absolute()),
+                    "head": head,
+                    "base": base,
+                    "run_id": run_id,
+                    "scenario": scenario,
+                    "workflow_sha": workflow_sha,
+                    "event_action": event_action,
+                    "launcher": str(launcher),
+                    "report": str(report),
+                }
+            )
+        )
+        shim = job / "review-sensei-v6-venv/bin/review-sensei-github"
+        shim.parent.mkdir(parents=True)
+        shim.write_text(
+            '#!/bin/sh\nexec "$FIXTURE_PYTHON" -I "$FIXTURE_DRIVER" "$FIXTURE_REQUEST" run "$@"\n'
+        )
+        shim.chmod(0o700)
+        env = {
+            "PATH": os.defpath,
+            "HOME": scratch,
+            "RUNNER_TEMP": scratch,
+            "GITHUB_WORKSPACE": scratch,
+            "FIXTURE_PYTHON": str(launcher.with_name("python")),
+            "FIXTURE_DRIVER": str(Path(__file__).resolve()),
+            "FIXTURE_REQUEST": str(request),
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_EVENT_PATH": str(job / "event.json"),
+            "GITHUB_REF": "refs/pull/12/merge",
+            "GITHUB_RUN_ID": str(run_id),
+            "GITHUB_OUTPUT": str(job / "outputs"),
+            "GITHUB_STEP_SUMMARY": str(job / "summary"),
+            "POLICY_ROOT": str(policy),
+            "REPOSITORY": "octo/repo",
+            "REPOSITORY_ID": "101",
+            "PULL_REQUEST": "12",
+            "HEAD_SHA": head,
+            "REVIEW_SENSEI_WORKFLOW_SHA": workflow_sha,
+            "EVENT_KIND": "pull_request",
+            "EFFECT_KIND": "pr_review_publish",
+            "OPERATION_ID": "",
+        }
+        subprocess.run(
+            [env["FIXTURE_PYTHON"], "-I", env["FIXTURE_DRIVER"], str(request), "plan"],
+            cwd=repo,
+            env=env,
+            check=True,
+            timeout=60,
+        )
+        plan = dict(
+            row.split("=", 1) for row in (job / "outputs").read_text().splitlines()
+        )
+        if plan["head_sha"] != head or plan["enabled"] != "true":
+            raise AssertionError(f"workflow did not enable this exact head: {plan}")
+        env["V6_EXPECTED_PLAN_SHA"] = plan["plan_sha"]
+        completed = subprocess.run(
+            ["bash", "-c", textwrap.dedent(block)],
+            cwd=repo,
+            env=env,
+            timeout=90,
+            stdout=subprocess.DEVNULL,
+        )
+        if not report.is_file():
+            completed.check_returncode()
+        reported = json.loads(report.read_text())
+        if reported["rc"] != completed.returncode:
+            raise AssertionError("workflow step and installed CLI exit codes differ")
+        return {
+            **reported,
+            "plan": plan,
+            "outcome": json.loads((job / "v6-outcome.json").read_text()),
+            "pr": json.loads((state_dir / "host.json").read_text())["pr"],
+        }
+
+
+if __name__ == "__main__":
+    raise SystemExit(_worker(Path(sys.argv[1]), sys.argv[2], sys.argv[3:]))
