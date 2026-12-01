@@ -619,13 +619,18 @@ class ReviewDecisionAdapterTests(unittest.TestCase):
                     "Transfer-Encoding: chunked\r\n",
                     f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n\r\n",
                 ),
+                (
+                    "missing_final_chunk",
+                    "Transfer-Encoding: chunked\r\n",
+                    f"{len(body):x}\r\n".encode() + body + b"\r\n",
+                ),
             ):
                 with self.subTest(provider=provider, framing=framing):
                     wire = f"HTTP/1.1 200 OK\r\n{headers}\r\n".encode() + content
                     opener = Mock(return_value=http_response(io.BytesIO(wire)))
                     adapter = self.adapter(configuration, opener)
                     execution = self.execution(configuration)
-                    if framing == "premature_eof":
+                    if framing in {"premature_eof", "missing_final_chunk"}:
                         with self.assertRaises(ProviderError):
                             adapter.evaluate(request_for(configuration), execution)
                         self.assertEqual(execution.output_reserved, 8192)

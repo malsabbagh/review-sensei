@@ -59,6 +59,13 @@ OTHER = ReviewComment(
     "remove_item does not validate the item before deletion.",
     blocking=True,
 )
+MISSING_ERROR = ReviewComment(
+    "src/store.py",
+    2,
+    "save_item fails to report a missing value.",
+    symbol="save_item",
+    blocking=True,
+)
 MOVED = ReviewComment(
     "src/store.py", 2, "An empty item can be persisted here.", blocking=False
 )
@@ -101,7 +108,7 @@ decision:
         self.renamed_from = None
         self.new_findings = ()
         self.same = set()
-        self.unmatched_choice = "distinct_operations"
+        self.uncertain_pairs = set()
         self.verify_inputs = []
         self.decisions = []
         self.checked_diff = []
@@ -255,7 +262,12 @@ decision:
         answers = {}
         for key, prior in state["prior_findings"].items():
             pair = (prior["id"], state["new_finding"]["id"])
-            answers[key] = witness if pair in self.same else self.unmatched_choice
+            if pair in self.same:
+                answers[key] = witness
+            elif pair in self.uncertain_pairs:
+                answers[key] = "uncertain"
+            else:
+                answers[key] = "distinct_operations"
         if self.invalid_decision:
             answers["unknown_old_id"] = witness
         return answers
@@ -588,39 +600,50 @@ class _FindingEquivalenceScenarios:
         self.assertEqual(out["check_conclusion"], "failure")
         self.assertFalse(self.pr.review_threads[0]["isResolved"])
 
-    def test_conflicting_decision_targets_and_stale_verification_preserve_originals(
+    def test_conflicting_targets_preserve_originals_and_allow_a_distinct_verified_fix(
         self,
     ):
         self._seed_review_envelope_and_thread(comments=(ORIGINAL,), review_head=FIRST)
-        self._seed_review_envelope_and_thread(comments=(OTHER,), review_head=SECOND)
+        self._seed_review_envelope_and_thread(
+            comments=(OTHER, MISSING_ERROR), review_head=SECOND
+        )
         self.new_findings = (MOVED,)
+        self.fixed = [ORIGINAL, MISSING_ERROR]
         self.same = {
             (_fp(c), finding_instance_fingerprint(MOVED)) for c in (ORIGINAL, OTHER)
         }
-        self.response_head = FIRST
         out, env = self._run()
         (packet,) = self.decisions
-        self.assertEqual(len(packet["prior_findings"]), 2)
+        self.assertEqual(len(packet["prior_findings"]), 3)
         self.assertEqual(
             {r["thread_id"]: r["status"] for r in env["prior_finding_dispositions"]},
-            {"THREAD-1": "uncertain", "THREAD-2": "uncertain"},
+            {"THREAD-1": "uncertain", "THREAD-2": "uncertain", "THREAD-3": "fixed"},
         )
+        self.assertEqual(out["resolved_thread_ids"], ["THREAD-3"])
+        self.assertEqual(env["resolved_finding_fingerprints"], [_fp(MISSING_ERROR)])
         self.assertEqual(len(env["comments"]), 1)
-        self.assertFalse(any(n["isResolved"] for n in self.pr.review_threads))
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+        self.assertFalse(self.pr.review_threads[1]["isResolved"])
         self.assertNotIn("approval_review_id", out)
 
-    def test_unknown_decision_target_and_fabricated_code_preserve_the_thread(self):
+    def test_unknown_decision_target_preserves_the_thread_despite_fix_assessment(self):
         self._seed_review_envelope_and_thread(comments=(ORIGINAL,), review_head=FIRST)
         self.new_findings = (MOVED,)
         self.same = {(_fp(ORIGINAL), finding_instance_fingerprint(MOVED))}
         self.invalid_decision = True
+        self._assert_failed_decision()
+
+    def test_distinct_decision_with_fabricated_fix_evidence_preserves_the_thread(self):
+        self._seed_review_envelope_and_thread(comments=(ORIGINAL,), review_head=FIRST)
+        self.new_findings = (MOVED,)
         self.evidence_excerpt = "+    raise UnimplementedGuard(value)"
-        out, env = self._run()
-        self.assertTrue(self.decisions)
-        self.assertEqual(env["prior_finding_dispositions"][0]["status"], "uncertain")
-        self.assertEqual(len(env["comments"]), 1)
-        self.assertFalse(self.pr.review_threads[0]["isResolved"])
-        self.assertEqual(out["check_conclusion"], "failure")
+        self._assert_failed_decision()
+
+    def test_distinct_decision_with_stale_verification_preserves_the_thread(self):
+        self._seed_review_envelope_and_thread(comments=(ORIGINAL,), review_head=FIRST)
+        self.new_findings = (MOVED,)
+        self.response_head = FIRST
+        self._assert_failed_decision()
 
     def test_broken_decision_response_retains_thread_despite_fix_assessment(self):
         self._seed_review_envelope_and_thread(comments=(ORIGINAL,), review_head=FIRST)
@@ -629,21 +652,34 @@ class _FindingEquivalenceScenarios:
         self._assert_failed_decision()
 
     def test_uncertain_choice_keeps_both_findings_despite_fix_assessment(self):
-        self._seed_review_envelope_and_thread(comments=(ORIGINAL,), review_head=FIRST)
+        self._seed_review_envelope_and_thread(
+            comments=(ORIGINAL, MISSING_ERROR), review_head=FIRST
+        )
+        self.fixed = [ORIGINAL, MISSING_ERROR]
         self.new_findings = (MOVED,)
-        self.unmatched_choice = "uncertain"
+        moved_id = finding_instance_fingerprint(MOVED)
+        self.uncertain_pairs = {(_fp(ORIGINAL), moved_id)}
         out, env = self._run()
         (verification,) = self.verify_inputs
-        (candidate,) = verification["candidates"]
-        self.assertEqual(candidate["fingerprint"], _fp(ORIGINAL))
-        (packet,) = self.decisions
         self.assertEqual(
-            packet["new_finding"]["id"], finding_instance_fingerprint(MOVED)
+            {c["fingerprint"] for c in verification["candidates"]},
+            {_fp(ORIGINAL), _fp(MISSING_ERROR)},
         )
-        self.assertEqual(packet["prior_findings"]["old0"]["id"], _fp(ORIGINAL))
-        (row,) = env["prior_finding_dispositions"]
-        self.assertEqual((row["status"], row["new_finding_id"]), ("uncertain", None))
-        self.assertEqual(env["resolved_finding_fingerprints"], [])
+        (packet,) = self.decisions
+        self.assertEqual(packet["new_finding"]["id"], moved_id)
+        self.assertEqual(
+            {p["id"] for p in packet["prior_findings"].values()},
+            {_fp(ORIGINAL), _fp(MISSING_ERROR)},
+        )
+        # The distinct sibling can use its verified fix only if this mixed
+        # decision response was accepted. Rejecting the batch would retain both.
+        rows = {r["fingerprint"]: r for r in env["prior_finding_dispositions"]}
+        self.assertEqual(rows[_fp(ORIGINAL)]["status"], "uncertain")
+        self.assertIsNone(rows[_fp(ORIGINAL)]["new_finding_id"])
+        self.assertEqual(rows[_fp(MISSING_ERROR)]["status"], "fixed")
+        self.assertEqual(rows[_fp(MISSING_ERROR)]["evidence_excerpt"], FIX_LINE)
+        self.assertEqual(env["resolved_finding_fingerprints"], [_fp(MISSING_ERROR)])
+        self.assertEqual(out["resolved_thread_ids"], ["THREAD-2"])
         (comment,) = env["comments"]
         self.assertIn(MOVED.body, comment["body"])
         self.assertFalse(self.pr.review_threads[0]["isResolved"])

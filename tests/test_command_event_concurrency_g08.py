@@ -91,12 +91,14 @@ class BarrierCoordinator:
         for event in self.released.values():
             event.set()
 
-    def arrive(self, actor: str, barrier_name: str) -> None:
+    def arrive(
+        self, actor: str, barrier_name: str, *, timeout: float | None = 5
+    ) -> None:
         assert barrier_name in LIFECYCLE_BARRIERS
         with self._lock:
             self.timeline.append((actor, barrier_name))
         self.entered[barrier_name].set()
-        if not self.released[barrier_name].wait(timeout=5):
+        if not self.released[barrier_name].wait(timeout=timeout):
             raise TimeoutError(f"{actor} timed out at barrier {barrier_name}")
 
     def enter_writer(self, writer_id: str) -> None:
@@ -818,7 +820,11 @@ class CommandEventConcurrencyG08Tests(unittest.TestCase):
 
         def cancelled_worker() -> None:
             try:
-                self.coordinator.arrive("cancelled-epoch1", "terminal_write")
+                # The controller releases this worker in finally, after the
+                # successor's durable write. Its speed cannot establish fencing.
+                self.coordinator.arrive(
+                    "cancelled-epoch1", "terminal_write", timeout=None
+                )
                 stale = initial.evolve(
                     generation=2, operator_paused=True, now=FIXED_NOW
                 )

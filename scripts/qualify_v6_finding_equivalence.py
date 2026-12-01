@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import importlib.util
+import os
 import runpy
 import sys
 import sysconfig
@@ -16,6 +17,10 @@ from unittest.mock import patch
 def main() -> None:
     if not sys.flags.isolated:
         raise SystemExit("Use the wheel venv's python -I to isolate the qualification.")
+    if os.name != "posix":
+        raise SystemExit("This qualification runs the POSIX wheel console script.")
+    if sys.prefix == sys.base_prefix:
+        raise SystemExit("Run qualification with the candidate wheel venv's Python.")
 
     site_packages = Path(sysconfig.get_path("purelib")).resolve()
     script = Path(sysconfig.get_path("scripts")) / "review-sensei-github"
