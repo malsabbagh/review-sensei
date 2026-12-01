@@ -30,7 +30,6 @@ from .v6_fresh_analysis import (
     v6_inline_comment_body,
 )
 from .v6_maintainer_commands import load_v6_maintainer_state
-from .v6_native_review_placement import _RENDERED_SECTION_BREAK
 from .v6_post_delivery import (
     _completed_effect_id,
     _completed_review_id,
@@ -53,7 +52,12 @@ from .v6_recovery_ledger import (
     format_v6_record_marker,
     verify_app_authored_record,
 )
-from .v6_review_presentation import GITHUB_OVERVIEW_V1
+from .v6_review_presentation import (
+    ICON_SECTION_BREAK,
+    PLAIN_SECTION_BREAK,
+    ReviewStyle,
+    github_markdown_finding,
+)
 from .v6_transport import DualCredentialGitHubClient
 
 _DETAIL_HEADER = re.compile(r"## ReviewSensei Detail \(([1-9]\d*)/([1-9]\d*)\)\n\n")
@@ -170,7 +174,7 @@ def _in_overflow(
     pull_request: int,
     origin: str,
     *,
-    styled: bool = False,
+    style: ReviewStyle = ReviewStyle.PLAIN,
 ) -> bool:
     for index, raw in enumerate(native_rows):
         if not isinstance(raw, Mapping) or (
@@ -183,7 +187,7 @@ def _in_overflow(
         if scope and scope[:3] != (repository_id, pull_request, origin):
             continue
         if raw.get("body") == v6_inline_comment_body(
-            comment, review, scope[:4] if scope else None, styled=styled
+            comment, review, scope[:4] if scope else None, style=style
         ):
             if _format_overflow_finding_section(index, raw).rstrip() in sections:
                 return True
@@ -339,11 +343,15 @@ def published_prior_findings(
             else ""
         )
         published_text = [*details, native_text]
+        style = ReviewStyle.from_envelope(env)
+        section_break = (
+            ICON_SECTION_BREAK if style is ReviewStyle.METADATA else PLAIN_SECTION_BREAK
+        )
         sections = {
             section.rstrip()
             for body in published_text
             for part in body.split("\n\n---\n\n")
-            for section in _RENDERED_SECTION_BREAK.split(part)
+            for section in section_break.split(part)
         }
         threads: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
         if native is not None and env.get("comments"):
@@ -385,6 +393,11 @@ def published_prior_findings(
                 and row.get("reason")
             ):
                 associations[row["new_finding_id"]].append(row)
+        render_row = (
+            github_markdown_finding
+            if style is ReviewStyle.METADATA
+            else render_markdown_finding
+        )
         for comment in review.comments:
             instance = finding_instance_fingerprint(comment)
             pf = PriorFinding.from_mapping(
@@ -404,7 +417,7 @@ def published_prior_findings(
                         active[origin, instance, node["id"]] = replace(
                             pf, thread_id=node["id"]
                         )
-            elif render_markdown_finding(comment).rstrip() in sections or _in_overflow(
+            elif render_row(comment).rstrip() in sections or _in_overflow(
                 comment,
                 review,
                 native_rows,
@@ -412,7 +425,7 @@ def published_prior_findings(
                 repository_id,
                 pull_request,
                 origin,
-                styled=isinstance(env.get(GITHUB_OVERVIEW_V1), str),
+                style=style,
             ):
                 active[origin, instance, None] = pf
                 if len(associations[instance]) == 1 and native is not None:
