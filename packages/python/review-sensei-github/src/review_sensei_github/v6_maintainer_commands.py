@@ -26,10 +26,15 @@ from review_sensei.presentation import escape_markdown_text, sanitize_finding_ma
 from .review_guidance import unsupported_hunk_guidance
 from .v6_credential_matrix import (
     WORKFLOW_READ_ONLY_SCOPES,
+    CredentialKind,
     GitHubEventKind,
     RepositoryVisibility,
 )
-from .v6_finding_history import _reconstruct_partitioned_unresolved_record
+from .v6_finding_history import (
+    _reconstruct_partitioned_unresolved_record,
+    paths_with_rename_sources,
+    verified_diff_renames,
+)
 from .v6_finding_targets import FindingTarget, FindingTargets
 from .v6_pagination import NoProgressGuard, StabilityVerifiedPaginator
 from .v6_recovery_ledger import (
@@ -1153,6 +1158,11 @@ def _collect_ledger_snapshot(
     repo: str | None = None,
     pull_request: int | None = None,
     allow_in_memory_binding: bool = False,
+    dual_client: DualCredentialGitHubClient | None = None,
+    event: GitHubEventKind = GitHubEventKind.ISSUE_COMMENT,
+    visibility: RepositoryVisibility = RepositoryVisibility.PUBLIC,
+    granted_scopes: Collection[str] = WORKFLOW_READ_ONLY_SCOPES,
+    now_epoch: float | None = None,
     reviews: Sequence[Mapping[str, Any]] = (),
     expected_app_id: int | None = None,
     expected_bot_login: str | None = None,
@@ -1177,8 +1187,49 @@ def _collect_ledger_snapshot(
     latest_plan = plans[0] if plans else None
     # Checkpoints have no head field. Bind each to its own verified plan,
     # including superseded operations that never wrote a final result.
+    rename_memo: dict[str, Mapping[str, str]] = {}
+
+    def comparison_renames(merge_base: str) -> Mapping[str, str]:
+        # Older and current plan payloads store canonical paths. Read the exact
+        # comparison only when a retained row uses another spelling. Only cache
+        # verified 200 responses so transient failures are not memoized.
+        if merge_base in rename_memo:
+            return rename_memo[merge_base]
+        if dual_client is None or owner is None or repo is None:
+            return {}
+        try:
+            response = dual_client.execute(
+                "pr_compare",
+                method="GET",
+                path=f"/repos/{owner}/{repo}/compare/{merge_base}...{head_sha}",
+                headers={"Accept": "application/vnd.github.v3.diff"},
+                event=event,
+                visibility=visibility,
+                granted_scopes=granted_scopes,
+                credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
+                now_epoch=now_epoch,
+            )
+        except (OSError, ReviewSenseiError) as exc:
+            _LOGGER.warning(
+                "v6 maintainer snapshot failed to fetch compare diff for merge_base=%s: %s",
+                merge_base,
+                redact_secrets(str(exc)),
+            )
+            return {}
+        if response.status != 200 or not isinstance(response.body, str):
+            _LOGGER.warning(
+                "v6 maintainer snapshot compare diff returned status=%s for merge_base=%s",
+                response.status,
+                merge_base,
+            )
+            return {}
+        renames = verified_diff_renames(response.body)
+        rename_memo[merge_base] = renames
+        return renames
+
     planned_hunks = {}
     batch_paths_by_key: dict[tuple[str, str, str], frozenset[str]] = {}
+    merge_base_by_key: dict[tuple[str, str, str], str] = {}
     for plan in plans:
         digest = canonical_sha256(record_to_dict(plan))
         for batch in plan.batches:
@@ -1188,6 +1239,7 @@ def _collect_ledger_snapshot(
             planned_hunks[plan.operation_id, digest, bid] = frozenset(
                 batch["primary_hunk_ids"]
             )
+            merge_base_by_key[plan.operation_id, digest, bid] = plan.merge_base_sha
             raw_paths = batch.get("paths")
             if isinstance(raw_paths, Sequence) and not isinstance(
                 raw_paths, (str, bytes, bytearray)
@@ -1270,12 +1322,21 @@ def _collect_ledger_snapshot(
 
     latest_result = unresolved_for_latest[-1] if unresolved_for_latest else None
     for out in checkpoint_history:
-        allowed_paths = batch_paths_by_key.get(
-            (out.operation_id, out.plan_sha256, out.batch_id)
-        )
+        key = (out.operation_id, out.plan_sha256, out.batch_id)
+        allowed_paths = batch_paths_by_key.get(key)
         if allowed_paths is None:
             # Fail closed when a BatchOutputRecord lacks an active plan path scope
             # so stale or out-of-batch findings are never surfaced unfiltered.
+            # If the plan and paid hunk set matched a legacy pathless plan, retain
+            # historical identity only to detect collisions.
+            if key in planned_hunks:
+                for item in out.findings:
+                    if not isinstance(item, Mapping):
+                        continue
+                    parsed = _finding_from_mapping(item, head_sha=head_sha)
+                    if parsed is not None:
+                        legacy_target = replace(parsed.target, aliases_verified=False)
+                        target_history[legacy_target] = None
             _LOGGER.warning(
                 "v6 maintainer snapshot skipping batch output %s for unknown or unscoped batch_id=%r",
                 out.record_id,
@@ -1285,6 +1346,17 @@ def _collect_ledger_snapshot(
         is_current = (
             latest_result is None and current_checkpoints.get(out.batch_id) is out
         )
+        if any(
+            isinstance(item, Mapping) and item.get("path") not in allowed_paths
+            for item in out.findings
+        ):
+            merge_base = merge_base_by_key.get(key)
+            if merge_base:
+                allowed_paths = frozenset(
+                    paths_with_rename_sources(
+                        allowed_paths, comparison_renames(merge_base)
+                    )
+                )
         for item in out.findings:
             if not isinstance(item, Mapping):
                 continue
@@ -1845,6 +1917,11 @@ def execute_v6_maintainer_command(
     snapshot = _collect_ledger_snapshot(
         verified_records,
         head_sha=head_sha,
+        dual_client=dual_client,
+        event=event,
+        visibility=visibility,
+        granted_scopes=granted_scopes,
+        now_epoch=now_epoch,
         reviews=reviews,
         owner=coord_owner,
         repo=coord_repo,

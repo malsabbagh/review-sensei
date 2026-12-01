@@ -1252,7 +1252,53 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         )
         self.assertEqual(empty_ref_diag, "v6_disposition_target_invalid")
 
+    def test_unscoped_legacy_output_cannot_supply_a_current_finding_or_alias(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_finding_targets import FindingTargets
+        from review_sensei_github.v6_maintainer_commands import _collect_ledger_snapshot
+
+        plan = _one_batch_plan("current")
+        finding = ReviewComment("units.txt", 2, "Include the units.", blocking=True)
+        alias = "3" * 64
+        output = BatchOutputRecord(
+            record_id="old-output",
+            operation_id=plan.operation_id,
+            batch_id="batch-1",
+            plan_sha256=canonical_sha256(record_to_dict(plan)),
+            hunk_ids_reviewed=("h1",),
+            findings=({**finding.to_dict(), "concern": alias},),
+            summary="Earlier report",
+            provider="fixture",
+        )
+        records = [(1, APP_ID, plan), (2, APP_ID, output)]
+        saved = _unresolved_record(
+            op_id=plan.operation_id, findings=[finding.to_dict()]
+        )
+        with self.assertLogs("review_sensei_github.v6_maintainer_commands"):
+            legacy = _collect_ledger_snapshot(records, head_sha=HEAD_A)
+            current = _collect_ledger_snapshot(
+                [*records, (3, APP_ID, saved)], head_sha=HEAD_A
+            )
+        self.assertFalse(legacy.findings_on_head)
+        self.assertEqual(legacy.completed_batch_ids, {"batch-1"})
+        self.assertEqual(len(current.findings_on_head), 1)
+        targets = FindingTargets(current.target_history)
+        self.assertFalse(targets.matching_prefix(alias, displayed=False))
+        self.assertIsNone(targets.unique_instance(alias))
+        instance = finding_instance_fingerprint(finding)
+        self.assertEqual(targets.unique_instance(instance), instance)
+
     def test_old_decision_does_not_move_to_a_replacement_on_the_same_head(self) -> None:
+        plan = _one_batch_plan("op-old")
+        self._assert_old_decision_keeps_its_target(
+            replace(plan, batches=({**plan.batches[0], "paths": ["report.txt"]},))
+        )
+
+    def test_old_decision_with_a_pathless_checkpoint_keeps_its_target(self) -> None:
+        self._assert_old_decision_keeps_its_target(_one_batch_plan("op-old"))
+
+    def _assert_old_decision_keeps_its_target(self, plan: BatchPlanRecord) -> None:
         from review_sensei_github.v6_post_delivery import (
             _apply_maintainer_clearances,
             _review_finding_targets,
@@ -1278,16 +1324,6 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
                     "actor": "owner",
                     "head_sha": HEAD_A,
                     "recorded_at": "2026-01-01T00:00:00Z",
-                },
-            ),
-        )
-        plan = replace(
-            _one_batch_plan("op-old"),
-            batches=(
-                {
-                    "batch_id": "batch-1",
-                    "primary_hunk_ids": ["h1"],
-                    "paths": ["report.txt"],
                 },
             ),
         )
@@ -2669,6 +2705,77 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         self.assertEqual(res_cross.action, "status")
         self.assertIn("Open blocking findings**: 0", res_cross.reply_body)
         self.assertTrue(any("out:unscoped-batch" in msg for msg in cross_logs.output))
+
+    def test_comparison_renames_logs_and_does_not_cache_transient_error(self) -> None:
+        from types import SimpleNamespace
+
+        from review_sensei_github.errors import GitHubHTTPError
+        from review_sensei_github.v6_maintainer_commands import _collect_ledger_snapshot
+
+        plan = replace(
+            _one_batch_plan("op-cmp"),
+            batches=(
+                {
+                    "batch_id": "batch-1",
+                    "primary_hunk_ids": ["h1"],
+                    "paths": ["src/new.py"],
+                },
+            ),
+        )
+        plan_sha = canonical_sha256(record_to_dict(plan))
+        out1 = BatchOutputRecord(
+            record_id="out:cmp-1",
+            operation_id="op-cmp",
+            batch_id="batch-1",
+            plan_sha256=plan_sha,
+            hunk_ids_reviewed=("h1",),
+            findings=(
+                {
+                    "path": "src/old.py",
+                    "line": 1,
+                    "side": "LEFT",
+                    "body": "Renamed finding",
+                    "blocking": True,
+                    "effective_blocking": True,
+                    "needs_human": False,
+                },
+            ),
+            summary="Batch 1",
+            provider="openai-compatible",
+        )
+        out2 = replace(out1, record_id="out:cmp-2", attempt=2)
+
+        calls = 0
+
+        class _FakeClient:
+            def execute(self, *args: Any, **kwargs: Any) -> Any:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise GitHubHTTPError("transient 502", http_status=502)
+                return SimpleNamespace(
+                    status=200,
+                    body=(
+                        "diff --git a/src/old.py b/src/new.py\n"
+                        "rename from src/old.py\nrename to src/new.py\n"
+                    ),
+                )
+
+        with self.assertLogs(
+            "review_sensei_github.v6_maintainer_commands", level="WARNING"
+        ) as logs:
+            snap = _collect_ledger_snapshot(
+                [(1, APP_ID, plan), (2, APP_ID, out1), (3, APP_ID, out2)],
+                head_sha=HEAD_A,
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                dual_client=_FakeClient(),  # type: ignore[arg-type]
+                expected_app_id=APP_ID,
+            )
+        self.assertEqual(calls, 2)
+        self.assertTrue(any("compare diff" in msg for msg in logs.output))
+        self.assertEqual([f.path for f in snap.findings_on_head], ["src/old.py"])
 
 
 if __name__ == "__main__":

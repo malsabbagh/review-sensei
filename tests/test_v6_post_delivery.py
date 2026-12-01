@@ -2729,6 +2729,125 @@ class V6PostDeliveryTests(unittest.TestCase):
         self.assertEqual(len(gh.reviews), 1)
         self.assertEqual(gh.reviews[0]["body"], expected_body)
 
+    def test_completed_unverified_batch_findings_appends_rescan_hint_only_when_not_held_or_clean(
+        self,
+    ) -> None:
+        # 1. Completed run whose saved review envelope lacks finding_classification
+        #    triggers v6_batch_findings_unverified and appends @reviewsensei rescan hint.
+        legacy_envelope = {
+            k: v
+            for k, v in _review_envelope(review_status="complete").items()
+            if k != "finding_classification"
+        }
+        gh_unverified = _FakeGitHub()
+        client_unverified, _, _ = gh_unverified.client()
+        out_unverified = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            dual_client=client_unverified,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-legacy-unverified",
+                pr_head_sha=HEAD_A,
+                receipt=_receipt("op-legacy-unverified"),
+                github_effect_id=7001,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                model_calls_started=1,
+                published_payloads=(legacy_envelope,),
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual(out_unverified.check_conclusion, "action_required")
+        self.assertIsNone(out_unverified.approval_review_id)
+        self.assertIn("v6_batch_findings_unverified", out_unverified.diagnostics)
+        summary_unverified = gh_unverified.check_runs[-1]["output"]["summary"]
+        self.assertIn("v6_batch_findings_unverified", summary_unverified)
+        self.assertIn("`@reviewsensei rescan`", summary_unverified)
+
+        # 2. Hold outcome does NOT append @reviewsensei rescan guidance.
+        gh_hold = _FakeGitHub()
+        client_hold, _, _ = gh_hold.client()
+        out_hold = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            dual_client=client_hold,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("check_publish",),
+            outcome_status="hold",
+            recovery_outcome=RecoveryHold(
+                operation_id="op-hold-unverified",
+                blocker="v6_batch_findings_unverified",
+                missing_evidence=("finding_classification",),
+                model_calls_started=0,
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual(out_hold.check_conclusion, "action_required")
+        self.assertNotIn(
+            "`@reviewsensei rescan`",
+            gh_hold.check_runs[-1]["output"]["summary"],
+        )
+
+        # 3. Clean verified completed run does NOT append @reviewsensei rescan guidance.
+        clean_envelope = _review_envelope(review_status="complete")
+        gh_clean = _FakeGitHub()
+        client_clean, _, _ = gh_clean.client()
+        out_clean = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            dual_client=client_clean,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-clean-verified",
+                pr_head_sha=HEAD_A,
+                receipt=_receipt("op-clean-verified"),
+                github_effect_id=7001,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                model_calls_started=1,
+                published_payloads=(clean_envelope,),
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual(out_clean.check_conclusion, "success")
+        self.assertIsNotNone(out_clean.approval_review_id)
+        self.assertNotIn(
+            "`@reviewsensei rescan`",
+            gh_clean.check_runs[-1]["output"]["summary"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

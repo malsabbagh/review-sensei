@@ -54,10 +54,10 @@ from .v6_credential_matrix import (
 )
 from .v6_finding_history import (
     PriorFinding,
-    carried_forward_target,
     merge_carried_forward_into_review_body,
+    parse_carried_forward_findings,
 )
-from .v6_finding_targets import FindingTarget
+from .v6_finding_targets import FindingTarget, FindingTargets
 from .v6_fresh_analysis import (
     V6_FINDING_CLASSIFICATION,
     V6FreshAnalysisContext,
@@ -2486,16 +2486,19 @@ def _extract_review_components(
                 raw_current, (str, bytes, bytearray)
             ):
                 raw_current = raw_comments
-            current_targets: list[FindingTarget] = []
+            targets = [
+                FindingTarget.for_comment(pf.comment, item)
+                for pf, item in parse_carried_forward_findings(raw_carried)
+            ]
             for item in raw_current:
                 if isinstance(item, Mapping):
                     pf = PriorFinding.from_mapping(item, prior_head_sha="")
                     if pf is not None:
-                        current_targets.append(carried_forward_target(pf, item))
+                        targets.append(FindingTarget.for_comment(pf.comment, item))
             review_body = merge_carried_forward_into_review_body(
                 review_body,
                 [item for item in raw_carried if isinstance(item, Mapping)],
-                current_targets=current_targets,
+                identifiers=FindingTargets(targets).identifiers(),
             ).rstrip()
         return review_body, [dict(c) for c in raw_comments], envelope
 

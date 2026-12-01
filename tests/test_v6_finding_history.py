@@ -55,6 +55,7 @@ from review_sensei_github.v6_recovery_ledger import (
 
 from review_sensei.bounded_evidence import evidence_manifest, partition_evidence
 from review_sensei.context import finding_lifecycle_for_comment
+from review_sensei.human_assessment import finding_instance_fingerprint
 from review_sensei.models import (
     FindingLifecycleRecord,
     ReviewComment,
@@ -62,7 +63,7 @@ from review_sensei.models import (
     ReviewResult,
 )
 from review_sensei.outcomes import ResourceBudget, RunOutcome
-from review_sensei.presentation import escape_markdown_label
+from review_sensei.presentation import escape_markdown_label, finding_identifier
 
 OWNER = "octo-org"
 REPO = "widget"
@@ -312,6 +313,198 @@ def _unresolved_record_for_comment(
 
 class V6FindingHistoryTests(unittest.TestCase):
     """Tests covering all Gap #8 invariants and cross-push reconciliation paths."""
+
+    def test_legacy_ledger_group_keeps_distinct_instances_in_both_orders(self) -> None:
+        head = "1" * 40
+        first = ReviewComment(
+            "report.txt", None, "Include the date.", side="FILE", blocking=True
+        )
+        advisory = replace(first, body="Shorten the title.", blocking=False)
+        human = replace(advisory, body="Confirm the unit.", needs_human=True)
+        fp = finding_lifecycle_for_comment(first).fingerprint
+        for rows in ((advisory, first, human), (human, first, advisory)):
+            payloads, _ = _review_result_to_unresolved_payload(
+                ReviewResult("Prior", rows, "fixture", review_status="complete"),
+                diff_sha256="0" * 64,
+            )
+            # Older ledgers can publish a group-level resolution with several
+            # distinct rows. None of the rows is identified by that decision.
+            payloads = ({**payloads[0], "resolved_finding_fingerprints": [fp]},)
+            rec = UnresolvedResultRecord(
+                record_id="prior",
+                operation_id="prior",
+                pr_head_sha=head,
+                payload_sha256=canonical_sha256(payloads),
+                findings_payload=payloads,
+                required_evidence_digests=(),
+            )
+            transport = _HistoryGitTransport(
+                commits={},
+                trees={},
+                blobs={},
+                pr_base_sha=head,
+                pr_head_sha="2" * 40,
+                issue_comments=[_app_issue_comment(comment_id=1, record=rec)],
+            )
+            history = load_prior_finding_history(
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                repository_id=REPO_ID,
+                current_head_sha="2" * 40,
+                workflow_token_transport=transport,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                expected_app_id=APP_ID,
+            )
+            self.assertEqual(history.source, "ledger")
+            self.assertEqual(
+                [p.body for p in history.prior_findings], [r.body for r in rows]
+            )
+            reviewed = ReviewResult(
+                "Current",
+                (advisory,),
+                "fixture",
+                review_status="complete",
+                finding_lifecycles=(FindingLifecycleRecord(fp, "fixed"),),
+            )
+            reconciliation = reconcile_prior_findings(
+                prior_head_sha=head,
+                prior_findings=history.prior_findings,
+                merged_result=reviewed,
+            )
+            self.assertEqual(
+                {p.body for p in reconciliation.carried_forward_findings},
+                {first.body, human.body},
+            )
+            self.assertEqual(reconciliation.resolved_finding_fingerprints, ())
+            self.assertEqual(
+                reconciliation.finding_lifecycles,
+                (FindingLifecycleRecord(fp, "still-present"),),
+            )
+
+    def test_legacy_rendered_section_updates_ids_and_adds_missing_sibling_once(
+        self,
+    ) -> None:
+        fp = "a" * 64
+        rows = [
+            {
+                "path": "report.txt",
+                "side": "FILE",
+                "body": body,
+                "blocking": True,
+                "fingerprint": fp,
+            }
+            for body in ("Include the date.", "Include the unit.")
+        ]
+        body = merge_carried_forward_into_review_body("Overview", rows[:1])
+        instance = finding_instance_fingerprint(
+            ReviewComment("report.txt", None, rows[0]["body"], side="FILE")
+        )
+        body = (
+            body.replace(finding_identifier(instance), finding_identifier(fp))
+            + "\n\n### Optional findings\n\nKeep this note."
+        )
+        refreshed = merge_carried_forward_into_review_body(body, rows)
+        self.assertEqual(
+            merge_carried_forward_into_review_body(refreshed, rows), refreshed
+        )
+        self.assertNotIn(finding_identifier(fp), refreshed)
+        for row in rows:
+            self.assertEqual(refreshed.count(row["body"]), 1)
+        self.assertTrue(refreshed.endswith("Keep this note."))
+
+        # Partial identifiers mapping falls back cleanly without KeyError.
+        partial_refreshed = merge_carried_forward_into_review_body(
+            "Overview", rows, identifiers={instance: finding_identifier(instance)}
+        )
+        self.assertIn(finding_identifier(instance), partial_refreshed)
+        second_instance = finding_instance_fingerprint(
+            ReviewComment("report.txt", None, rows[1]["body"], side="FILE")
+        )
+        self.assertIn(finding_identifier(second_instance), partial_refreshed)
+
+    def test_verified_rename_only_does_not_resolve_a_file_finding(self) -> None:
+        prior = PriorFinding(
+            "a" * 64, "old.txt", None, "FILE", "Include the date.", blocking=True
+        )
+        for proof in (
+            {"incremental_renames": {"old.txt": "new.txt"}},
+            {
+                "review_renames": {"old.txt": "new.txt"},
+                "incremental_removed_paths": ("old.txt",),
+                "incremental_changed_lines": {"new.txt": frozenset({1})},
+            },
+        ):
+            with self.subTest(proof=proof):
+                result = reconcile_prior_findings(
+                    prior_head_sha="1" * 40,
+                    prior_findings=(prior,),
+                    merged_result=ReviewResult(
+                        "Clean", (), "fixture", review_status="complete"
+                    ),
+                    incremental_changed_paths=("old.txt", "new.txt"),
+                    **proof,
+                )
+                self.assertEqual(result.resolved_finding_fingerprints, ())
+                self.assertEqual(
+                    [p.path for p in result.carried_forward_findings], ["new.txt"]
+                )
+
+    def test_reconcile_matches_file_side_finding_emitted_on_old_rename_path(
+        self,
+    ) -> None:
+        prior = PriorFinding(
+            "a" * 64, "old.py", None, "FILE", "Check invariants.", blocking=True
+        )
+        re_reported_old_path = ReviewComment(
+            "old.py", None, "Check invariants.", side="FILE", blocking=True
+        )
+        result = reconcile_prior_findings(
+            prior_head_sha="1" * 40,
+            prior_findings=(prior,),
+            merged_result=ReviewResult(
+                "Re-reported",
+                (re_reported_old_path,),
+                "fixture",
+                review_status="complete",
+            ),
+            incremental_changed_paths=("old.py", "new.py"),
+            incremental_renames={"old.py": "new.py"},
+        )
+        self.assertEqual(result.carried_forward_findings, ())
+        self.assertEqual(result.resolved_finding_fingerprints, ())
+        self.assertEqual(len(result.resolutions), 1)
+        self.assertEqual(result.resolutions[0].status, "still-present")
+        self.assertEqual(result.resolutions[0].reason, "re_reported")
+
+    def test_finding_targets_aliases_verified_false_preserves_collision_only(
+        self,
+    ) -> None:
+        shared_alias = "c" * 64
+        verified_comment = ReviewComment(
+            "src/a.py", 10, "Verified finding", blocking=True
+        )
+        verified_target = FindingTarget(
+            finding_instance_fingerprint(verified_comment),
+            frozenset({shared_alias}),
+            aliases_verified=True,
+        )
+        unscoped_only_alias = "d" * 64
+        unverified_target = FindingTarget(
+            "e" * 64,
+            frozenset({shared_alias, unscoped_only_alias}),
+            aliases_verified=False,
+        )
+        targets = FindingTargets((verified_target, unverified_target))
+        self.assertIsNone(targets.unique_instance(unscoped_only_alias))
+        self.assertEqual(
+            targets.matching_prefix(unscoped_only_alias, displayed=False), set()
+        )
+        self.assertEqual(
+            targets.matching_prefix(shared_alias, displayed=False),
+            {verified_target.instance, unverified_target.instance},
+        )
+        self.assertIsNone(targets.unique_instance(shared_alias))
 
     def test_first_push_pr_no_prior_history_behaves_identically(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

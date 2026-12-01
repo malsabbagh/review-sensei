@@ -125,7 +125,9 @@ from .v6_finding_history import (
     load_prior_finding_history,
     merge_carried_forward_into_review_body,
     parse_carried_forward_findings,
+    paths_with_rename_sources,
     reconcile_prior_findings,
+    verified_diff_renames,
 )
 from .v6_finding_targets import FindingTarget, FindingTargets
 from .v6_prior_finding_verification import (
@@ -347,6 +349,7 @@ class V6FreshAnalysisContext:
     incremental_removed_paths: tuple[str, ...] = ()
     incremental_diff_text: str = ""
     incremental_diff_covered_paths: tuple[str, ...] | None = None
+    incremental_renames: Mapping[str, str] | None = None
     batch_inventory_max_bytes: int | None = None
 
     @property
@@ -1777,6 +1780,21 @@ def format_batch_inventory_instructions(
     return block
 
 
+def _batch_prior_findings(
+    prior: Sequence[PriorFinding],
+    batch: V6PlannedBatch,
+    incremental_renames: Mapping[str, str],
+) -> tuple[PriorFinding, ...]:
+    if not prior:
+        return ()
+    allowed = paths_with_rename_sources(
+        (*batch.paths, *batch.alias_paths), verified_diff_renames(batch.diff_text)
+    )
+    return tuple(
+        pf for pf in prior if incremental_renames.get(pf.path, pf.path) in allowed
+    )
+
+
 def build_v6_batch_instructions(
     *,
     context_instructions: str | None,
@@ -1786,16 +1804,16 @@ def build_v6_batch_instructions(
     planned_batches: Sequence[V6PlannedBatch],
     batch: V6PlannedBatch,
     batch_index: int | None = None,
+    incremental_renames: Mapping[str, str] | None = None,
     max_inventory_bytes: int = _MAX_BATCH_INVENTORY_BYTES_SMALL,
     max_total_bytes: int = DEFAULT_REVIEW_LIMITS.max_instructions_bytes,
 ) -> str | None:
     """Build bounded per-batch ``ReviewRequest.instructions`` with prior history and PR inventory."""
 
     with_prior = format_prior_findings_instructions(
-        prior_findings,
+        _batch_prior_findings(prior_findings, batch, incremental_renames or {}),
         prior_head_sha=prior_head_sha,
         base_instructions=context_instructions,
-        batch_paths=batch.paths,
         max_total_bytes=max_total_bytes,
     )
     return format_batch_inventory_instructions(
@@ -2365,16 +2383,7 @@ def scope_v6_batch_result_to_paths(
 ) -> ReviewResult:
     """Filter out findings targeting files outside a batch's assigned ``paths``."""
 
-    allowed = set(batch_paths)
-    if diff_text:
-        try:
-            batch_analysis = analyze_diff(diff_text)
-        except ReviewSenseiError:
-            batch_analysis = None
-        if batch_analysis is not None:
-            for old_path, new_path in batch_analysis.renamed_paths:
-                if new_path in allowed and old_path:
-                    allowed.add(old_path)
+    allowed = paths_with_rename_sources(batch_paths, verified_diff_renames(diff_text))
 
     kept_indices = [
         idx for idx, comment in enumerate(result.comments) if comment.path in allowed
@@ -2398,12 +2407,11 @@ def scope_v6_batch_result_to_paths(
     if _LOGGER.isEnabledFor(logging.DEBUG):
         for comment in dropped_comments:
             _LOGGER.debug(
-                "v6 batch %s dropped finding path=%s line=%s side=%s body=%r",
+                "v6 batch %s dropped finding path=%s line=%s side=%s",
                 batch_id or "<unknown>",
                 comment.path,
                 comment.line,
                 comment.side,
-                comment.body,
             )
 
     kept_comments = tuple(result.comments[idx] for idx in kept_indices)
@@ -2807,7 +2815,7 @@ def _review_result_to_unresolved_payload(
         review_body = merge_carried_forward_into_review_body(
             review_body,
             carried_forward_findings,
-            current_targets=targets.values(),
+            identifiers=ids,
         ).strip()
     inline_comments: list[dict[str, Any]] = []
     for comment in result.comments:
@@ -3297,6 +3305,7 @@ def prepare_v6_fresh_analysis_context(
         repo=repo,
         pull_request=pull_request,
         current_head_sha=head_sha,
+        repository_id=repository_id,
         workflow_token_transport=workflow_token_transport,
         event=event,
         visibility=visibility,
@@ -3452,6 +3461,7 @@ def prepare_v6_fresh_analysis_context(
                 context_instructions=instructions,
                 prior_findings=prior_history.prior_findings,
                 prior_head_sha=prior_history.prior_head_sha,
+                incremental_renames=prior_history.incremental_renames,
                 inventory=file_inventory,
                 planned_batches=planned_batches,
                 batch=batch,
@@ -3539,6 +3549,7 @@ def prepare_v6_fresh_analysis_context(
         incremental_removed_paths=prior_history.incremental_removed_paths,
         incremental_diff_text=prior_history.incremental_diff_text,
         incremental_diff_covered_paths=prior_history.incremental_diff_covered_paths,
+        incremental_renames=prior_history.incremental_renames,
         batch_inventory_max_bytes=inventory_budget_bytes,
     )
 
@@ -3624,11 +3635,13 @@ def execute_v6_batch(
             "review-wide provider call budget exhausted before batch dispatch",
             provider_calls=0,
         )
+    batch_prior = _batch_prior_findings(
+        context.prior_findings, batch, context.incremental_renames or {}
+    )
     prior_instructions = format_prior_findings_instructions(
-        context.prior_findings,
+        batch_prior,
         prior_head_sha=context.prior_head_sha,
         base_instructions=context.instructions,
-        batch_paths=batch.paths,
     )
     batch_index = next(
         (
@@ -3653,7 +3666,7 @@ def execute_v6_batch(
         max_block_bytes=max_inventory_bytes,
     )
     batch_metadata = build_prior_findings_metadata(
-        context.prior_findings,
+        batch_prior,
         prior_head_sha=context.prior_head_sha,
     )
     req = ReviewRequest(
@@ -3966,6 +3979,13 @@ def finalize_v6_fresh_analysis_result(
             incremental_removed_paths=context.incremental_removed_paths,
             unsupported_paths=_unsupported_context_paths(context),
             explicitly_fixed_fingerprints=explicitly_fixed_fingerprints,
+            incremental_renames=context.incremental_renames or {},
+            review_renames={
+                row["previous_path"]: row["path"]
+                for row in context.inventory
+                if isinstance(row.get("previous_path"), str)
+                and isinstance(row.get("path"), str)
+            },
         )
         resolved_merged = replace(
             resolved_merged,

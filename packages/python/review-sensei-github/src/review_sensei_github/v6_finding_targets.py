@@ -26,6 +26,7 @@ def recorded_finding_aliases(row: Mapping[str, object]) -> frozenset[str]:
 class FindingTarget:
     instance: str
     aliases: frozenset[str]
+    aliases_verified: bool = True
 
     @classmethod
     def for_comment(
@@ -46,10 +47,21 @@ class FindingTargets:
     def __init__(self, targets: Iterable[FindingTarget]) -> None:
         self.instances: set[str] = set()
         self.by_digest: dict[str, set[str]] = {}
+        unscoped: list[FindingTarget] = []
         for target in targets:
             self.instances.add(target.instance)
-            for digest in (*target.aliases, target.instance):
+            self.by_digest.setdefault(target.instance, set()).add(target.instance)
+            if not target.aliases_verified:
+                unscoped.append(target)
+                continue
+            for digest in target.aliases:
                 self.by_digest.setdefault(digest, set()).add(target.instance)
+        # A pathless checkpoint can show that an independently established
+        # digest named another finding. Preserve ambiguity in old dispositions.
+        for target in unscoped:
+            for alias in target.aliases:
+                if alias in self.by_digest:
+                    self.by_digest[alias].add(target.instance)
 
     @cached_property
     def _labels(self) -> dict[str, str]:
