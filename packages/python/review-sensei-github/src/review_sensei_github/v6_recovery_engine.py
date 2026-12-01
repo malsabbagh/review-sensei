@@ -7037,6 +7037,8 @@ class V6RecoveryEngine:
                                 operation_model_calls_unknown=op_calls_unknown,
                             ),
                         )
+                    # Uses the same (*b.paths, *b.alias_paths) + diff_text scope as
+                    # finalize_v6_fresh_analysis_result so idempotent re-scoping matches.
                     batch_results_by_id[b.batch_id] = scope_v6_batch_result_to_paths(
                         ReviewResult(
                             summary=loaded_summary,
@@ -7045,7 +7047,7 @@ class V6RecoveryEngine:
                             model=existing_out.model,
                             review_status=existing_out.review_status,
                         ),
-                        b.paths,
+                        (*b.paths, *b.alias_paths),
                         batch_id=b.batch_id,
                         diff_text=b.diff_text,
                     )
@@ -7518,7 +7520,7 @@ class V6RecoveryEngine:
                     return terminal
                 batch_res = scope_v6_batch_result_to_paths(
                     batch_res,
-                    b.paths,
+                    (*b.paths, *b.alias_paths),
                     batch_id=b.batch_id,
                     diff_text=b.diff_text,
                 )

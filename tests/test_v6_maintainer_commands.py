@@ -2576,6 +2576,100 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         self.assertIn("Open blocking findings**: 0", res_unscoped.reply_body)
         self.assertTrue(any("batch-1" in msg for msg in logs.output))
 
+        # Rename alias_paths on a batch are honored alongside paths while unrelated paths stay dropped.
+        rename_plan = replace(
+            plan,
+            record_id="plan:rename",
+            operation_id="op-rename",
+            batches=(
+                {
+                    "batch_id": "batch-1",
+                    "primary_hunk_ids": ["h1"],
+                    "paths": ["src/new_a.py"],
+                    "alias_paths": ["src/old_a.py"],
+                },
+            ),
+        )
+        rename_out = BatchOutputRecord(
+            record_id="out:rename",
+            operation_id="op-rename",
+            batch_id="batch-1",
+            plan_sha256=canonical_sha256(record_to_dict(rename_plan)),
+            hunk_ids_reviewed=("h1",),
+            findings=(
+                {
+                    "path": "src/old_a.py",
+                    "line": 1,
+                    "side": "LEFT",
+                    "body": "In-batch finding on renamed old path",
+                    "blocking": True,
+                    "effective_blocking": True,
+                    "needs_human": False,
+                },
+                {
+                    "path": "src/other.py",
+                    "line": None,
+                    "side": "FILE",
+                    "body": "Out-of-batch finding on unrelated path",
+                    "blocking": True,
+                    "effective_blocking": True,
+                    "needs_human": False,
+                },
+            ),
+            summary="Rename batch",
+            provider="openai-compatible",
+        )
+        res_rename = execute_v6_maintainer_command(
+            body="@reviewsensei review status",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=[
+                _app_comment(format_v6_record_marker(rename_plan), comment_id=6),
+                _app_comment(format_v6_record_marker(rename_out), comment_id=7),
+            ],
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual(res_rename.action, "status")
+        self.assertIn("Open blocking findings**: 1", res_rename.reply_body)
+        rename_snap = _collect_ledger_snapshot(
+            [(6, APP_ID, rename_plan), (7, APP_ID, rename_out)],
+            head_sha=HEAD_A,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual(
+            [f.path for f in rename_snap.findings_on_head], ["src/old_a.py"]
+        )
+
+        # Cross-plan miss: an output bound to a superseded unscoped plan fails closed
+        # even when a newer scoped plan defines the same batch_id.
+        with self.assertLogs(
+            "review_sensei_github.v6_maintainer_commands", level="WARNING"
+        ) as cross_logs:
+            res_cross = execute_v6_maintainer_command(
+                body="@reviewsensei review status",
+                actor="alice",
+                actor_association="OWNER",
+                actor_user_type="User",
+                head_sha=HEAD_A,
+                comments=[
+                    _app_comment(format_v6_record_marker(unscoped_plan), comment_id=8),
+                    _app_comment(format_v6_record_marker(unscoped_out), comment_id=9),
+                    _app_comment(format_v6_record_marker(plan), comment_id=10),
+                ],
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                expected_bot_user_id=BOT_USER_ID,
+            )
+        self.assertEqual(res_cross.action, "status")
+        self.assertIn("Open blocking findings**: 0", res_cross.reply_body)
+        self.assertTrue(any("out:unscoped-batch" in msg for msg in cross_logs.output))
+
 
 if __name__ == "__main__":
     unittest.main()

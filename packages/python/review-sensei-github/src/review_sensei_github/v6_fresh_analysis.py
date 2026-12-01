@@ -272,6 +272,7 @@ class V6PlannedBatch:
     paths: tuple[str, ...]
     primary_hunk_ids: tuple[str, ...]
     parent_hunk_ids: tuple[str, ...]
+    alias_paths: tuple[str, ...] = ()
     hunk_checkpoints: bool = False
 
     def to_plan_dict(self) -> dict[str, Any]:
@@ -283,6 +284,7 @@ class V6PlannedBatch:
             "primary_hunk_ids": list(self.primary_hunk_ids),
             "parent_hunk_ids": list(self.parent_hunk_ids),
             "paths": list(self.paths),
+            **({"alias_paths": list(self.alias_paths)} if self.alias_paths else {}),
             "diff_sha256": self.diff_sha256,
             "prompt_bytes": self.prompt_bytes,
         }
@@ -2175,6 +2177,17 @@ def _pack_units_into_planned_batches(
         prompt_bytes = measure_prompt_fn(diff_text)
         diff_sha = hashlib.sha256(diff_text.encode("utf-8")).hexdigest()
         paths = tuple(dict.fromkeys(u.file_path for u in cur_units))
+        path_set = set(paths)
+        alias_list: list[str] = []
+        try:
+            batch_analysis = analyze_diff(diff_text)
+        except ReviewSenseiError:
+            batch_analysis = None
+        if batch_analysis is not None:
+            for old_path, new_path in batch_analysis.renamed_paths:
+                if new_path in path_set and old_path and old_path not in path_set:
+                    alias_list.append(old_path)
+        alias_paths = tuple(dict.fromkeys(alias_list))
         primary_hunk_ids = tuple(u.hunk_id for u in cur_units)
         parent_hunk_ids = tuple(dict.fromkeys(u.parent_hunk_id for u in cur_units))
         planned.append(
@@ -2186,6 +2199,7 @@ def _pack_units_into_planned_batches(
                 paths=paths,
                 primary_hunk_ids=primary_hunk_ids,
                 parent_hunk_ids=parent_hunk_ids,
+                alias_paths=alias_paths,
             )
         )
 
@@ -3715,7 +3729,7 @@ def execute_v6_batch(
                 )
         scoped_result = scope_v6_batch_result_to_paths(
             run.result,
-            batch.paths,
+            (*batch.paths, *batch.alias_paths),
             batch_id=batch.batch_id,
             diff_text=batch.diff_text,
         )
@@ -3724,7 +3738,7 @@ def execute_v6_batch(
     res = context.service.review(req)
     scoped_res = scope_v6_batch_result_to_paths(
         res,
-        batch.paths,
+        (*batch.paths, *batch.alias_paths),
         batch_id=batch.batch_id,
         diff_text=batch.diff_text,
     )
@@ -3767,7 +3781,7 @@ def finalize_v6_fresh_analysis_result(
     scoped_batch_results: Sequence[ReviewResult] = tuple(
         scope_v6_batch_result_to_paths(
             res,
-            batch.paths,
+            (*batch.paths, *batch.alias_paths),
             batch_id=batch.batch_id,
             diff_text=batch.diff_text,
         )

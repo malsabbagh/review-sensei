@@ -2251,6 +2251,90 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
             )
         self.assertEqual(scoped_bad_diff.comments, (in_scope,))
 
+    def test_prepare_v6_context_populates_alias_paths_for_renames_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "repo"
+            repo_dir.mkdir()
+            _git(repo_dir, "init")
+            (repo_dir / "src").mkdir()
+            (repo_dir / "src" / "old_name.py").write_text(
+                "\n".join(f"line_{i} = {i}" for i in range(10)) + "\n",
+                encoding="utf-8",
+            )
+            (repo_dir / "src" / "plain.py").write_text("p = 1\n", encoding="utf-8")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "base")
+            base_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            _git(repo_dir, "mv", "src/old_name.py", "src/new_name.py")
+            (repo_dir / "src" / "new_name.py").write_text(
+                "\n".join(f"line_{i} = {i}" for i in range(9)) + "\nline_9 = 99\n",
+                encoding="utf-8",
+            )
+            (repo_dir / "src" / "plain.py").write_text("p = 2\n", encoding="utf-8")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "rename")
+            head_sha = _git(repo_dir, "rev-parse", "HEAD")
+            base_transport = _export_repo_transport(
+                repo_dir, base_sha=base_sha, head_sha=head_sha
+            )
+
+            class _RenameCompareTransport:
+                def request(
+                    self,
+                    method: str,
+                    path: str,
+                    *,
+                    headers: Mapping[str, str] | None = None,
+                    body: dict[str, Any] | None = None,
+                    timeout_seconds: float | None = None,
+                ) -> tuple[int, Mapping[str, str], Any]:
+                    code, resp_headers, payload = base_transport.request(
+                        method,
+                        path,
+                        headers=headers,
+                        body=body,
+                        timeout_seconds=timeout_seconds,
+                    )
+                    if path.startswith(
+                        f"/repos/{OWNER}/{REPO}/compare/"
+                    ) and isinstance(payload, dict):
+                        payload = {
+                            **payload,
+                            "files": [
+                                {
+                                    "filename": "src/new_name.py",
+                                    "previous_filename": "src/old_name.py",
+                                    "status": "renamed",
+                                }
+                            ],
+                        }
+                    return code, resp_headers, payload
+
+            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
+                ctx = prepare_v6_fresh_analysis_context(
+                    owner=OWNER,
+                    repo=REPO,
+                    pull_request=PR_NUMBER,
+                    head_sha=head_sha,
+                    workflow_token_transport=_RenameCompareTransport(),
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    allow_custom_endpoint=True,
+                    batch_max_files=1,
+                )
+
+        by_path = {b.paths: b for b in ctx.planned_batches}
+        rename_batch = by_path[("src/new_name.py",)]
+        plain_batch = by_path[("src/plain.py",)]
+        self.assertEqual(rename_batch.alias_paths, ("src/old_name.py",))
+        self.assertEqual(
+            rename_batch.to_plan_dict()["alias_paths"], ["src/old_name.py"]
+        )
+        self.assertEqual(plain_batch.alias_paths, ())
+        self.assertNotIn("alias_paths", plain_batch.to_plan_dict())
+
 
 if __name__ == "__main__":
     unittest.main()

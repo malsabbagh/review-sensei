@@ -6405,6 +6405,217 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
         self.assertEqual(len(restored_env["comments"]), 1)
         self.assertEqual(restored_env["comments"][0]["path"], "tests/test_target.py")
 
+    def test_rename_alias_paths_persist_and_survive_recovery_and_maintainer_status(
+        self,
+    ) -> None:
+        from types import SimpleNamespace
+
+        from review_sensei_github.v6_fresh_analysis import (
+            V6FreshAnalysisError,
+            V6PlannedBatch,
+            finalize_v6_fresh_analysis_result,
+        )
+        from review_sensei_github.v6_maintainer_commands import (
+            execute_v6_maintainer_command,
+        )
+
+        from review_sensei.configuration import default_configuration
+        from review_sensei.models import ReviewComment, ReviewResult
+
+        # Plain batch without renames must omit alias_paths to preserve digests.
+        plain_batch = V6PlannedBatch(
+            batch_id="batch-plain",
+            diff_text="diff --git a/src/a.py b/src/a.py\n",
+            diff_sha256="a" * 64,
+            prompt_bytes=100,
+            paths=("src/a.py",),
+            primary_hunk_ids=("h-plain",),
+            parent_hunk_ids=("h-plain",),
+        )
+        self.assertNotIn("alias_paths", plain_batch.to_plan_dict())
+
+        rename_diff = (
+            "diff --git a/src/old_name.py b/src/new_name.py\n"
+            "similarity index 80%\n"
+            "rename from src/old_name.py\n"
+            "rename to src/new_name.py\n"
+            "--- a/src/old_name.py\n"
+            "+++ b/src/new_name.py\n"
+            "@@ -1 +1 @@\n"
+            "-x = 1\n"
+            "+x = 2\n"
+        )
+        hunk_rename = "src/new_name.py#h0:1,1+1,1:" + ("c" * 16)
+        rename_batch = V6PlannedBatch(
+            batch_id="batch-000",
+            diff_text=rename_diff,
+            diff_sha256=canonical_sha256(rename_diff),
+            prompt_bytes=200,
+            paths=("src/new_name.py",),
+            primary_hunk_ids=(hunk_rename,),
+            parent_hunk_ids=(hunk_rename,),
+            alias_paths=("src/old_name.py",),
+        )
+        self.assertEqual(
+            rename_batch.to_plan_dict()["alias_paths"], ["src/old_name.py"]
+        )
+
+        policy_digest, config_digest = compute_trusted_policy_and_config_digests(
+            default_configuration(),
+            provider_name="openai-compatible",
+            model_name="gpt-4o-mini",
+        )
+        inv = (
+            {
+                "path": "src/new_name.py",
+                "status": "renamed",
+                "disposition": "text",
+                "hunk_ids": [hunk_rename],
+            },
+        )
+        inv_sha = canonical_sha256(inv)
+        old_left_blocker = ReviewComment(
+            path="src/old_name.py",
+            line=1,
+            side="LEFT",
+            body="Old renamed line blocker",
+            blocking=True,
+            severity="high",
+            effective_blocking=True,
+            needs_human=False,
+        )
+
+        class _RenameSvc:
+            def run(self, req: Any, budget: Any = None) -> Any:
+                del req, budget
+                return SimpleNamespace(
+                    outcome=SimpleNamespace(status="reviewed", provider_calls=1),
+                    result=ReviewResult(
+                        summary="Rename review",
+                        comments=(old_left_blocker,),
+                        provider="openai-compatible",
+                        model="gpt-4o-mini",
+                        review_status="complete",
+                    ),
+                )
+
+        b_extra = V6PlannedBatch(
+            batch_id="batch-001",
+            diff_text="",
+            diff_sha256="d" * 64,
+            prompt_bytes=50,
+            paths=("src/other.py",),
+            primary_hunk_ids=("h-other",),
+            parent_hunk_ids=("h-other",),
+        )
+        ctx_two = V6FreshAnalysisContext(
+            owner=OWNER,
+            repo=REPO,
+            pull_request=PR_NUMBER,
+            pr_title="Rename alias test",
+            base_sha=BASE_SHA,
+            merge_base_sha=BASE_SHA,
+            head_sha=HEAD_A,
+            inventory_sha256=inv_sha,
+            inventory=inv,
+            non_text_changes=(),
+            policy_digest=policy_digest,
+            configuration_digest=config_digest,
+            max_provider_calls=4,
+            planned_batches=(rename_batch, b_extra),
+            all_expected_hunk_ids=(hunk_rename, "h-other"),
+            sub_hunks_by_parent={},
+            combined_diff_sha256=canonical_sha256(rename_diff),
+            provider_name="openai-compatible",
+            model_name="gpt-4o-mini",
+            service=_RenameSvc(),
+            review_quality="high-signal",
+            changed_lines={"src/new_name.py": frozenset({1})},
+            deleted_lines={"src/old_name.py": frozenset({1})},
+        )
+        # Mismatched batch result count fails closed with v6_batch_incomplete_coverage.
+        with self.assertRaises(V6FreshAnalysisError) as mismatch_exc:
+            finalize_v6_fresh_analysis_result(
+                ctx_two,
+                (
+                    ReviewResult(
+                        summary="Only one batch",
+                        comments=(),
+                        provider="openai-compatible",
+                        model="gpt-4o-mini",
+                        review_status="complete",
+                    ),
+                ),
+            )
+        self.assertEqual(
+            mismatch_exc.exception.diagnostic, "v6_batch_incomplete_coverage"
+        )
+
+        ctx_one = replace(
+            ctx_two,
+            planned_batches=(rename_batch,),
+            all_expected_hunk_ids=(hunk_rename,),
+        )
+        pr_ren = _SimulatedPRSurface(head_sha=HEAD_A)
+        owner_ren = _make_owner_record(
+            operation_id="op-rename-alias",
+            pr_head_sha=HEAD_A,
+            slot_key=SLOT_B,
+        )
+        pr_ren.add_comment(format_v6_record_marker(owner_ren), is_app=True)
+        req_ren = RecoveryRequest(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            operation_id="op-rename-alias",
+            ownership_proof=WriterOwnershipProof(
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                operation_id="op-rename-alias",
+                run_id=102,
+                run_attempt=1,
+                writer_epoch=1,
+                pr_head_sha=HEAD_A,
+                verified_by_broker=True,
+            ),
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            slot_key=SLOT_B,
+            generation=1,
+            owner_marker=owner_ren,
+            fresh_analysis_context_loader=lambda: ctx_one,
+        )
+        eng_ren = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(pr_ren.handle_wf),
+                broker_app_transport=_ScriptedTransport(pr_ren.handle_app),
+            ),
+            now_fn=lambda: 1_700_000_000.0,
+            sleeper=lambda _s: None,
+            broker_fence_verifier=_fence_verifier,
+            mutation_bound=MutationSanityBound(max_writes=32),
+        )
+        res_ren = eng_ren.recover_and_publish(req_ren)
+        self.assertIsInstance(res_ren, RecoveryCompleted)
+        status_res = execute_v6_maintainer_command(
+            body="@reviewsensei review status",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=pr_ren.comments,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertIn("Open human-decision findings**: 1", status_res.reply_body)
+        self.assertIn("src/old_name.py:1 (LEFT)", status_res.reply_body)
+
 
 if __name__ == "__main__":
     unittest.main()

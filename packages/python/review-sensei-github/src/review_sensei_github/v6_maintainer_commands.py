@@ -1192,9 +1192,13 @@ def _collect_ledger_snapshot(
             if isinstance(raw_paths, Sequence) and not isinstance(
                 raw_paths, (str, bytes, bytearray)
             ):
-                batch_paths_by_key[plan.operation_id, digest, bid] = frozenset(
-                    p for p in raw_paths if isinstance(p, str)
-                )
+                allowed = [p for p in raw_paths if isinstance(p, str)]
+                raw_aliases = batch.get("alias_paths")
+                if isinstance(raw_aliases, Sequence) and not isinstance(
+                    raw_aliases, (str, bytes, bytearray)
+                ):
+                    allowed.extend(p for p in raw_aliases if isinstance(p, str))
+                batch_paths_by_key[plan.operation_id, digest, bid] = frozenset(allowed)
     checkpoint_history = [
         rec
         for rec in all_records
