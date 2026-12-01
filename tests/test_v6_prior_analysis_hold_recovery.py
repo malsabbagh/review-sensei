@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import copy
+import tempfile
 import unittest
+from dataclasses import replace
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -458,7 +461,7 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
                 self.assertEqual(recon.prior_analysis_hold_comment_id, hold_cid)
                 self.assertEqual(recon.unresolved_holds, ())
 
-    def test_prior_completed_and_checkpointed_batches_can_precede_deadline_hold(
+    def test_deadline_hold_requires_prior_completed_output_from_the_same_plan(
         self,
     ) -> None:
         batches = ("batch-one", "batch-two", "batch-three")
@@ -483,18 +486,26 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
             provider_calls=2,
             diagnostic="v6_batch_partial:deadline_exceeded",
         )
-        pr, slot, cid, _, _ = self._setup_prior_hold_pr(
-            batch_ids=batches,
-            target_batch_id=batches[2],
-            attempt_status="partial",
-            attempt_calls=1,
-            attempt_diagnostic="v6_batch_unverified:deadline_exceeded",
-            hold_reason_code="v6_batch_unverified:deadline_exceeded",
-            extra_records=(completed, checkpoint),
-        )
-        recon = self._reconcile_takeover(pr, slot_key=slot)
-        self.assertIsNone(recon.blocker)
-        self.assertEqual(recon.prior_analysis_hold_comment_id, cid)
+        for output, blocker in (
+            (completed, None),
+            (replace(completed, plan_sha256="0" * 64), "unresolved_durable_hold"),
+        ):
+            with self.subTest(output_plan=output.plan_sha256):
+                pr, slot, cid, _, _ = self._setup_prior_hold_pr(
+                    batch_ids=batches,
+                    target_batch_id=batches[2],
+                    attempt_status="partial",
+                    attempt_calls=1,
+                    attempt_diagnostic="v6_batch_unverified:deadline_exceeded",
+                    hold_reason_code="v6_batch_unverified:deadline_exceeded",
+                    extra_records=(output, checkpoint),
+                )
+                recon = self._reconcile_takeover(pr, slot_key=slot)
+                self.assertEqual(recon.blocker, blocker)
+                self.assertEqual(
+                    recon.prior_analysis_hold_comment_id,
+                    cid if blocker is None else None,
+                )
 
     def test_deadline_hold_requires_a_paired_partial_on_a_different_head(self) -> None:
         deadline = "v6_batch_unverified:deadline_exceeded"
@@ -754,9 +765,8 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
     """Drive consecutive pull_request events against the same PR and coordinator."""
 
     def setUp(self):
-        super().setUp()
-        checkout = self.tmp / "git-fixture"
-        checkout.mkdir()
+        # Build the Git history before the workflow harness clears the process PATH.
+        checkout = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _git(checkout, "init", "-q")
 
         def commit(filename, content):
@@ -772,6 +782,7 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
         git_transport = _load_real_repo_into_transport(
             checkout, base_sha=base, head_sha=self.new_head
         )
+        super().setUp()
         pr_read = self.pr.handle_wf
 
         def read(call):
