@@ -2026,6 +2026,59 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         self.assertEqual(mixed_rejected.diagnostic, "v6_disposition_target_not_found")
         self.assertIn("Excluded 2 saved result manifests", mixed_rejected.reply_body)
 
+        # Conflicting issue_url / html_url across comments or mismatched hosts fail closed.
+        conflicting_url_comments = [
+            {
+                **comments[0],
+                "issue_url": f"https://api.github.com/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}",
+            },
+            {
+                **comments[1],
+                "issue_url": f"https://api.github.com/repos/{OWNER}/{REPO}/issues/{PR_NUMBER + 1}",
+            },
+            *comments[2:],
+        ]
+        mismatched_host_comments = [
+            {
+                **c,
+                "issue_url": f"https://api.github.com/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}",
+                "html_url": f"https://evil.example/{OWNER}/{REPO}/pull/{PR_NUMBER}#issuecomment-1",
+            }
+            for c in comments
+        ]
+        other_head_parts, other_head_manifest = self._build_multipart_result_records(
+            operation_id="op-multipart-head-b",
+            head_sha=HEAD_B,
+            findings=[finding_b.to_dict()],
+            pull_request=PR_NUMBER + 5,
+        )
+        cross_head_mixed = [
+            *comments,
+            *(
+                _app_comment(format_v6_record_marker(rec), comment_id=40 + idx)
+                for idx, rec in enumerate((*other_head_parts, other_head_manifest), 1)
+            ),
+        ]
+        for bad_comments in (
+            conflicting_url_comments,
+            mismatched_host_comments,
+            cross_head_mixed,
+        ):
+            bad_res = execute_v6_maintainer_command(
+                body=f"@reviewsensei override {ids[fp_a]} acceptable risk",
+                actor="alice",
+                actor_association="OWNER",
+                actor_user_type="User",
+                head_sha=HEAD_A,
+                comments=bad_comments,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                expected_bot_user_id=BOT_USER_ID,
+            )
+            self.assertFalse(bad_res.applied)
+            self.assertEqual(bad_res.diagnostic, "v6_disposition_target_not_found")
+            self.assertIn("Excluded 1 saved result manifest", bad_res.reply_body)
+
     def test_review_remaining_adopted_batches_allow_override_and_preserve_scoping(
         self,
     ) -> None:

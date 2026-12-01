@@ -68,10 +68,10 @@ _SHA1_40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX_16_64_RE = re.compile(r"^[0-9a-f]{16,64}$")
 _HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
 _ISSUE_URL_PR_RE = re.compile(
-    r"^https?://[^/]+(?:/api/v3)?/repos/(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)/issues/(?P<pr>[1-9][0-9]*)(?:[/?#].*)?$"
+    r"^https?://(?P<host>[A-Za-z0-9.-]+(?::[0-9]+)?)(?:/api/v3)?/repos/(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)/issues/(?P<pr>[1-9][0-9]*)(?:[/?#].*)?$"
 )
 _HTML_URL_PR_RE = re.compile(
-    r"^https?://[^/]+/(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)/pull/(?P<pr>[1-9][0-9]*)(?:[/?#].*)?$"
+    r"^https?://(?P<host>[A-Za-z0-9.-]+(?::[0-9]+)?)/(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)/pull/(?P<pr>[1-9][0-9]*)(?:[/?#].*)?$"
 )
 _FINDING_DISPOSITION_ACTIONS = frozenset(FINDING_ACTIONS)
 _ALL_V6_DISPOSITION_ACTIONS = frozenset(DISPOSITION_ACTIONS | {"approve-media"})
@@ -714,14 +714,16 @@ def _extract_comment_pr_coordinates(
 ) -> tuple[tuple[str, str, int] | None, bool]:
     """Extract uniform ``(owner, repo, pull_request)`` from GitHub comment URLs if present."""
     found: set[tuple[str, str, int]] = set()
+    issue_hosts: set[str] = set()
+    html_hosts: set[str] = set()
     saw_url = False
     for raw_item in comments:
         payload = getattr(raw_item, "payload", raw_item)
         if not isinstance(payload, Mapping):
             continue
-        for key, pattern in (
-            ("issue_url", _ISSUE_URL_PR_RE),
-            ("html_url", _HTML_URL_PR_RE),
+        for key, pattern, host_bucket in (
+            ("issue_url", _ISSUE_URL_PR_RE, issue_hosts),
+            ("html_url", _HTML_URL_PR_RE, html_hosts),
         ):
             raw_url = payload.get(key)
             if raw_url is None:
@@ -732,13 +734,22 @@ def _extract_comment_pr_coordinates(
             match = pattern.fullmatch(raw_url.strip())
             if match is None:
                 return None, True
+            host_bucket.add(match.group("host").lower())
             found.add(
                 (match.group("owner"), match.group("repo"), int(match.group("pr")))
             )
     if not saw_url:
         return None, False
-    if len(found) != 1:
+    if len(found) != 1 or len(issue_hosts) > 1 or len(html_hosts) > 1:
         return None, True
+    if issue_hosts and html_hosts:
+        issue_host = next(iter(issue_hosts))
+        html_host = next(iter(html_hosts))
+        if not (
+            (issue_host == "api.github.com" and html_host == "github.com")
+            or issue_host == html_host
+        ):
+            return None, True
     return next(iter(found)), True
 
 
@@ -882,11 +893,7 @@ def _ordered_results(
     if eff_allow_in_memory and (owner is None or repo is None or pull_request is None):
         seen_bindings: set[tuple[Any, Any]] = set()
         for man in records:
-            if (
-                isinstance(man, ResultManifestRecord)
-                and man.pr_head_sha == head_sha
-                and "binding" in man.manifest
-            ):
+            if isinstance(man, ResultManifestRecord) and "binding" in man.manifest:
                 binding = man.manifest.get("binding")
                 if isinstance(binding, Mapping):
                     seen_bindings.add(
