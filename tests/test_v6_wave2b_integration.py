@@ -990,10 +990,7 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             incremental_changed_lines={note.path: frozenset({2})},
         )
         fresh = self._rescan_above_original_thread(context)
-        self.assertIn(
-            "thread_resolution_classification_unverified",
-            fresh["post_delivery_diagnostics"],
-        )
+        self.assertEqual(fresh.get("resolved_thread_ids", []), [])
         self.assertIn(
             "approval_thread_classification_unverified",
             fresh["post_delivery_diagnostics"],

@@ -24,6 +24,7 @@ from review_sensei_github.v6_credential_matrix import (
 from review_sensei_github.v6_finding_history import (
     MAX_PRIOR_VERIFICATION_DIFF_BYTES,
     PriorFinding,
+    PriorFindingResolution,
     _bound_incremental_diff_with_paths,
     _format_fallback_unified_diff,
     load_prior_finding_history,
@@ -84,6 +85,7 @@ from tests.test_v6_finding_history import (
     _app_issue_comment,
     _export_transport,
     _git,
+    _publication,
     _unresolved_record_for_comment,
 )
 from tests.test_v6_one_writer_runner import (
@@ -260,6 +262,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                 ProviderResponse(
                     text=json.dumps(
                         {
+                            "head_sha": HEAD_A,
                             "assessments": [
                                 {
                                     "fingerprint": prior.fingerprint,
@@ -268,7 +271,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                                     "evidence_excerpt": excerpt,
                                     "rationale": "Added explicit max_items length guard inside _flush helper.",
                                 }
-                            ]
+                            ],
                         }
                     ),
                     provider="openai-compatible",
@@ -279,11 +282,11 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
 
         merged = _clean_complete_result()
         verified_fps, calls_used = verify_carried_forward_prior_findings(
+            head_sha=HEAD_A,
             prior_head_sha=PRIOR_HEAD_SHA,
             prior_findings=(prior,),
             merged_result=merged,
             incremental_changed_paths=("src/flush.py",),
-            incremental_changed_lines={"src/flush.py": frozenset({12, 13})},
             incremental_diff_text=inc_diff,
             provider=provider,
             model="gpt-4o-mini",
@@ -291,7 +294,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
         )
 
         self.assertEqual(calls_used, 1)
-        self.assertEqual(verified_fps, frozenset({prior.fingerprint}))
+        self.assertEqual(set(verified_fps), frozenset({prior.fingerprint}))
         self.assertEqual(len(provider.requests), 1)
         prompt = provider.requests[0].prompt
         self.assertIn("<untrusted-candidate-findings>", prompt)
@@ -300,8 +303,10 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
         self.assertIn("</untrusted-incremental-diff>", prompt)
 
         reconciled = reconcile_prior_findings(
+            head_sha=HEAD_A,
             prior_head_sha=PRIOR_HEAD_SHA,
             prior_findings=(prior,),
+            assessments=verified_fps,
             merged_result=replace(
                 merged,
                 finding_lifecycles=tuple(
@@ -309,15 +314,14 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                     for fp in sorted(verified_fps)
                 ),
             ),
-            incremental_changed_paths=("src/flush.py",),
-            incremental_changed_lines={"src/flush.py": frozenset({12, 13})},
         )
         self.assertEqual(reconciled.resolved_finding_fingerprints, (prior.fingerprint,))
         self.assertEqual(reconciled.carried_forward_findings, ())
         self.assertEqual(len(reconciled.resolutions), 1)
-        self.assertEqual(reconciled.resolutions[0].reason, "explicit_verification")
-        self.assertEqual(reconciled.resolutions[0].status, "resolved")
-        self.assertEqual(reconciled.resolutions[0].lifecycle_state, "fixed")
+        self.assertEqual(
+            reconciled.resolutions[0].reason, verified_fps[prior.fingerprint].reason
+        )
+        self.assertEqual(reconciled.resolutions[0].status, "fixed")
 
     def test_cross_file_fix_verified_and_reconciled_end_to_end(self) -> None:
         prior = _make_prior_finding(
@@ -342,6 +346,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                 ProviderResponse(
                     text=json.dumps(
                         {
+                            "head_sha": HEAD_A,
                             "assessments": [
                                 {
                                     "fingerprint": prior.fingerprint,
@@ -350,7 +355,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                                     "evidence_excerpt": excerpt,
                                     "rationale": "Validation was added directly inside src/helper.py load_helper.",
                                 }
-                            ]
+                            ],
                         }
                     ),
                     provider="openai-compatible",
@@ -361,33 +366,34 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
 
         merged = _clean_complete_result()
         verified_fps, calls_used = verify_carried_forward_prior_findings(
+            head_sha=HEAD_A,
             prior_head_sha=PRIOR_HEAD_SHA,
             prior_findings=(prior,),
             merged_result=merged,
             incremental_changed_paths=("src/helper.py",),
-            incremental_changed_lines={"src/helper.py": frozenset({2, 3})},
             incremental_diff_text=inc_diff,
             provider=provider,
             remaining_provider_calls=1,
         )
         self.assertEqual(calls_used, 1)
-        self.assertEqual(verified_fps, frozenset({prior.fingerprint}))
+        self.assertEqual(set(verified_fps), frozenset({prior.fingerprint}))
         self.assertIn("src/caller.py", provider.requests[0].prompt)
         self.assertIn("unsafe path", provider.requests[0].prompt)
 
         reconciled = reconcile_prior_findings(
+            head_sha=HEAD_A,
             prior_head_sha=PRIOR_HEAD_SHA,
             prior_findings=(prior,),
             merged_result=merged,
-            incremental_changed_paths=("src/helper.py",),
-            incremental_changed_lines={"src/helper.py": frozenset({2, 3})},
-            explicitly_fixed_fingerprints=verified_fps,
+            assessments=verified_fps,
         )
         self.assertEqual(reconciled.resolved_finding_fingerprints, (prior.fingerprint,))
         self.assertEqual(reconciled.carried_forward_findings, ())
         self.assertEqual(len(reconciled.resolutions), 1)
-        self.assertEqual(reconciled.resolutions[0].reason, "explicit_verification")
-        self.assertEqual(reconciled.resolutions[0].status, "resolved")
+        self.assertEqual(
+            reconciled.resolutions[0].reason, verified_fps[prior.fingerprint].reason
+        )
+        self.assertEqual(reconciled.resolutions[0].status, "fixed")
 
     def test_spoofed_and_cross_file_excerpts_rejected(self) -> None:
         prior = _make_prior_finding(path="src/mod.py", line=5)
@@ -408,6 +414,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                     ProviderResponse(
                         text=json.dumps(
                             {
+                                "head_sha": HEAD_A,
                                 "assessments": [
                                     {
                                         "fingerprint": prior.fingerprint,
@@ -416,7 +423,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                                         "evidence_excerpt": excerpt,
                                         "rationale": f"Rejection check for {label} must fail closed.",
                                     }
-                                ]
+                                ],
                             }
                         ),
                         provider="openai-compatible",
@@ -425,31 +432,24 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                 ]
             )
             verified, calls = verify_carried_forward_prior_findings(
+                head_sha=HEAD_A,
                 prior_head_sha=PRIOR_HEAD_SHA,
                 prior_findings=(prior,),
                 merged_result=_clean_complete_result(),
                 incremental_changed_paths=("src/other.py", "src/mod.py"),
-                incremental_changed_lines={
-                    "src/other.py": frozenset({2}),
-                    "src/mod.py": frozenset({91}),
-                },
                 incremental_diff_text=_TWO_FILE_INC_DIFF,
                 provider=provider,
                 remaining_provider_calls=1,
             )
             self.assertEqual(calls, 1, msg=label)
-            self.assertEqual(verified, frozenset(), msg=label)
+            self.assertEqual(set(verified), frozenset(), msg=label)
             self.assertIn("single @@", provider.requests[0].prompt)
             reconciled_neg = reconcile_prior_findings(
+                head_sha=HEAD_A,
                 prior_head_sha=PRIOR_HEAD_SHA,
                 prior_findings=(prior,),
                 merged_result=_clean_complete_result(),
-                incremental_changed_paths=("src/other.py", "src/mod.py"),
-                incremental_changed_lines={
-                    "src/other.py": frozenset({2}),
-                    "src/mod.py": frozenset({91}),
-                },
-                explicitly_fixed_fingerprints=verified,
+                assessments=verified,
             )
             self.assertEqual(
                 reconciled_neg.resolved_finding_fingerprints, (), msg=label
@@ -459,7 +459,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             )
             self.assertEqual(len(reconciled_neg.resolutions), 1, msg=label)
             self.assertEqual(
-                reconciled_neg.resolutions[0].status, "still-present", msg=label
+                reconciled_neg.resolutions[0].status, "uncertain", msg=label
             )
             self.assertNotEqual(
                 reconciled_neg.resolutions[0].reason, "explicit_verification", msg=label
@@ -487,6 +487,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                 ProviderResponse(
                     text=json.dumps(
                         {
+                            "head_sha": HEAD_A,
                             "assessments": [
                                 {
                                     "fingerprint": weak_prior.fingerprint,
@@ -495,7 +496,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                                     "evidence_excerpt": "+    return val + 1",
                                     "rationale": "Generic short word overlap without specific cross-file anchor must fail closed.",
                                 }
-                            ]
+                            ],
                         }
                     ),
                     provider="openai-compatible",
@@ -504,17 +505,17 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             ]
         )
         verified_weak, calls_weak = verify_carried_forward_prior_findings(
+            head_sha=HEAD_A,
             prior_head_sha=PRIOR_HEAD_SHA,
             prior_findings=(weak_prior,),
             merged_result=_clean_complete_result(),
             incremental_changed_paths=("src/other.py",),
-            incremental_changed_lines={"src/other.py": frozenset({2})},
             incremental_diff_text=weak_diff,
             provider=weak_provider,
             remaining_provider_calls=1,
         )
         self.assertEqual(calls_weak, 1)
-        self.assertEqual(verified_weak, frozenset())
+        self.assertEqual(set(verified_weak), frozenset())
 
         # Symmetric positive case: matching excerpt from another changed file with anchor overlap succeeds.
         cross_prior = _make_prior_finding(
@@ -528,6 +529,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                 ProviderResponse(
                     text=json.dumps(
                         {
+                            "head_sha": HEAD_A,
                             "assessments": [
                                 {
                                     "fingerprint": cross_prior.fingerprint,
@@ -536,7 +538,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                                     "evidence_excerpt": _OTHER_EXCERPT,
                                     "rationale": "Added validate_timeout_and_bounds directly inside src/other.py helper.",
                                 }
-                            ]
+                            ],
                         }
                     ),
                     provider="openai-compatible",
@@ -545,20 +547,17 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             ]
         )
         verified_pos, calls_pos = verify_carried_forward_prior_findings(
+            head_sha=HEAD_A,
             prior_head_sha=PRIOR_HEAD_SHA,
             prior_findings=(cross_prior,),
             merged_result=_clean_complete_result(),
             incremental_changed_paths=("src/other.py", "src/mod.py"),
-            incremental_changed_lines={
-                "src/other.py": frozenset({2}),
-                "src/mod.py": frozenset({91}),
-            },
             incremental_diff_text=_TWO_FILE_INC_DIFF,
             provider=cross_provider,
             remaining_provider_calls=1,
         )
         self.assertEqual(calls_pos, 1)
-        self.assertEqual(verified_pos, frozenset({cross_prior.fingerprint}))
+        self.assertEqual(set(verified_pos), frozenset({cross_prior.fingerprint}))
 
     def test_cross_hunk_straddling_and_boilerplate_excerpts_rejected(self) -> None:
         prior = _make_prior_finding(
@@ -621,6 +620,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                     ProviderResponse(
                         text=json.dumps(
                             {
+                                "head_sha": HEAD_A,
                                 "assessments": [
                                     {
                                         "fingerprint": prior.fingerprint,
@@ -629,7 +629,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                                         "evidence_excerpt": ev_excerpt,
                                         "rationale": f"Rejected case {label} must fail closed.",
                                     }
-                                ]
+                                ],
                             }
                         ),
                         provider="openai-compatible",
@@ -638,6 +638,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                 ]
             )
             verified, calls = verify_carried_forward_prior_findings(
+                head_sha=HEAD_A,
                 prior_head_sha=PRIOR_HEAD_SHA,
                 prior_findings=(prior,),
                 merged_result=_clean_complete_result(),
@@ -647,20 +648,18 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                 remaining_provider_calls=1,
             )
             self.assertEqual(calls, 1, msg=label)
-            self.assertEqual(verified, frozenset(), msg=label)
+            self.assertEqual(set(verified), frozenset(), msg=label)
             reconciled = reconcile_prior_findings(
+                head_sha=HEAD_A,
                 prior_head_sha=PRIOR_HEAD_SHA,
                 prior_findings=(prior,),
                 merged_result=_clean_complete_result(),
-                incremental_changed_paths=("src/auth.py", "src/unrelated.py"),
-                explicitly_fixed_fingerprints=verified,
+                assessments=verified,
             )
             self.assertEqual(reconciled.resolved_finding_fingerprints, (), msg=label)
             self.assertEqual(reconciled.carried_forward_findings, (prior,), msg=label)
             self.assertEqual(len(reconciled.resolutions), 1, msg=label)
-            self.assertEqual(
-                reconciled.resolutions[0].status, "still-present", msg=label
-            )
+            self.assertEqual(reconciled.resolutions[0].status, "uncertain", msg=label)
             self.assertNotEqual(
                 reconciled.resolutions[0].reason, "explicit_verification", msg=label
             )
@@ -683,6 +682,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             (
                 "path_outside_incremental_changed_paths",
                 {
+                    "head_sha": HEAD_A,
                     "assessments": [
                         {
                             "fingerprint": prior.fingerprint,
@@ -691,12 +691,13 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                             "evidence_excerpt": _OTHER_EXCERPT,
                             "rationale": "Path outside incremental_changed_paths must be rejected.",
                         }
-                    ]
+                    ],
                 },
             ),
             (
                 "traversal_path_rejected",
                 {
+                    "head_sha": HEAD_A,
                     "assessments": [
                         {
                             "fingerprint": prior.fingerprint,
@@ -705,12 +706,13 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                             "evidence_excerpt": _OTHER_EXCERPT,
                             "rationale": "Traversal path must fail validate_repository_path.",
                         }
-                    ]
+                    ],
                 },
             ),
             (
                 "short_excerpt_below_threshold",
                 {
+                    "head_sha": HEAD_A,
                     "assessments": [
                         {
                             "fingerprint": prior.fingerprint,
@@ -719,12 +721,13 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                             "evidence_excerpt": short_excerpt,
                             "rationale": "Excerpt shorter than MIN_EVIDENCE_EXCERPT_CHARS must fail.",
                         }
-                    ]
+                    ],
                 },
             ),
             (
                 "short_rationale",
                 {
+                    "head_sha": HEAD_A,
                     "assessments": [
                         {
                             "fingerprint": prior.fingerprint,
@@ -733,12 +736,13 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                             "evidence_excerpt": _OTHER_EXCERPT,
                             "rationale": "Fixed in other.py.",
                         }
-                    ]
+                    ],
                 },
             ),
             (
                 "non_fixed_statuses",
                 {
+                    "head_sha": HEAD_A,
                     "assessments": [
                         {
                             "fingerprint": prior.fingerprint,
@@ -754,12 +758,13 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                             "evidence_excerpt": _OTHER_EXCERPT,
                             "rationale": "Insufficient evidence in diff to confirm fix.",
                         },
-                    ]
+                    ],
                 },
             ),
             (
                 "duplicate_fingerprint",
                 {
+                    "head_sha": HEAD_A,
                     "assessments": [
                         {
                             "fingerprint": prior.fingerprint,
@@ -775,7 +780,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                             "evidence_excerpt": _OTHER_EXCERPT,
                             "rationale": "Second entry creates conflict for same fingerprint.",
                         },
-                    ]
+                    ],
                 },
             ),
         ]
@@ -791,33 +796,28 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                 ]
             )
             verified, calls = verify_carried_forward_prior_findings(
+                head_sha=HEAD_A,
                 prior_head_sha=PRIOR_HEAD_SHA,
                 prior_findings=(prior, prior_2),
                 merged_result=_clean_complete_result(),
                 incremental_changed_paths=("src/other.py", "src/mod.py"),
-                incremental_changed_lines={
-                    "src/other.py": frozenset({2}),
-                    "src/mod.py": frozenset({91}),
-                },
                 incremental_diff_text=_TWO_FILE_INC_DIFF,
                 provider=provider,
                 remaining_provider_calls=1,
             )
             self.assertEqual(calls, 1, msg=label)
-            self.assertEqual(verified, frozenset(), msg=label)
+            self.assertEqual(set(verified), frozenset(), msg=label)
             reconciled = reconcile_prior_findings(
+                head_sha=HEAD_A,
                 prior_head_sha=PRIOR_HEAD_SHA,
                 prior_findings=(prior,),
                 merged_result=_clean_complete_result(),
-                incremental_changed_paths=("src/other.py", "src/mod.py"),
-                explicitly_fixed_fingerprints=verified,
+                assessments=verified,
             )
             self.assertEqual(reconciled.resolved_finding_fingerprints, (), msg=label)
             self.assertEqual(reconciled.carried_forward_findings, (prior,), msg=label)
             self.assertEqual(len(reconciled.resolutions), 1, msg=label)
-            self.assertEqual(
-                reconciled.resolutions[0].status, "still-present", msg=label
-            )
+            self.assertEqual(reconciled.resolutions[0].status, "uncertain", msg=label)
             self.assertNotEqual(
                 reconciled.resolutions[0].reason, "explicit_verification", msg=label
             )
@@ -830,7 +830,10 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             ),
             ProviderResponse(
                 text=json.dumps(
-                    {"assessments": "x" * (MAX_VERIFICATION_RESPONSE_BYTES + 100)}
+                    {
+                        "head_sha": HEAD_A,
+                        "assessments": "x" * (MAX_VERIFICATION_RESPONSE_BYTES + 100),
+                    }
                 ),
                 provider="openai-compatible",
                 model="gpt-4o-mini",
@@ -840,20 +843,17 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
         ):
             provider = _RecordingProvider([bad_outcome])
             verified, calls = verify_carried_forward_prior_findings(
+                head_sha=HEAD_A,
                 prior_head_sha=PRIOR_HEAD_SHA,
                 prior_findings=(prior,),
                 merged_result=_clean_complete_result(),
                 incremental_changed_paths=("src/other.py", "src/mod.py"),
-                incremental_changed_lines={
-                    "src/other.py": frozenset({2}),
-                    "src/mod.py": frozenset({91}),
-                },
                 incremental_diff_text=_TWO_FILE_INC_DIFF,
                 provider=provider,
                 remaining_provider_calls=1,
             )
             self.assertEqual(calls, 1)
-            self.assertEqual(verified, frozenset())
+            self.assertEqual(set(verified), frozenset())
 
         # Unexpected programming bugs (AttributeError, TypeError) are not swallowed.
         for bug_exc in (
@@ -863,14 +863,11 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             buggy_provider = _RecordingProvider([bug_exc])
             with self.assertRaises(type(bug_exc)):
                 verify_carried_forward_prior_findings(
+                    head_sha=HEAD_A,
                     prior_head_sha=PRIOR_HEAD_SHA,
                     prior_findings=(prior,),
                     merged_result=_clean_complete_result(),
                     incremental_changed_paths=("src/other.py", "src/mod.py"),
-                    incremental_changed_lines={
-                        "src/other.py": frozenset({2}),
-                        "src/mod.py": frozenset({91}),
-                    },
                     incremental_diff_text=_TWO_FILE_INC_DIFF,
                     provider=buggy_provider,
                     remaining_provider_calls=1,
@@ -881,6 +878,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             "review_sensei_github.v6_prior_finding_verification", level="INFO"
         ) as unmatched_log:
             v_unmatched, c_unmatched = verify_carried_forward_prior_findings(
+                head_sha=HEAD_A,
                 prior_head_sha=PRIOR_HEAD_SHA,
                 prior_findings=(prior,),
                 merged_result=_clean_complete_result(),
@@ -889,7 +887,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                 provider=_RecordingProvider([]),
                 remaining_provider_calls=1,
             )
-        self.assertEqual((v_unmatched, c_unmatched), (frozenset(), 0))
+        self.assertEqual((v_unmatched, c_unmatched), ({}, 0))
         self.assertTrue(
             any("reason=no_matching_diff_paths" in m for m in unmatched_log.output)
         )
@@ -898,6 +896,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             "review_sensei_github.v6_prior_finding_verification", level="INFO"
         ) as cap_log:
             v_cap, c_cap = verify_carried_forward_prior_findings(
+                head_sha=HEAD_A,
                 prior_head_sha=PRIOR_HEAD_SHA,
                 prior_findings=(prior,),
                 merged_result=_clean_complete_result(),
@@ -907,7 +906,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                 remaining_provider_calls=1,
                 max_prompt_bytes=32,
             )
-        self.assertEqual((v_cap, c_cap), (frozenset(), 0))
+        self.assertEqual((v_cap, c_cap), ({}, 0))
         self.assertTrue(
             any("reason=prompt_budget_insufficient" in m for m in cap_log.output)
         )
@@ -930,6 +929,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                 ProviderResponse(
                     text=json.dumps(
                         {
+                            "head_sha": HEAD_A,
                             "assessments": [
                                 {
                                     "fingerprint": prior.fingerprint,
@@ -945,7 +945,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                                     "evidence_excerpt": "+bogus()",
                                     "rationale": "Fabricated second entry must be ignored.",
                                 },
-                            ]
+                            ],
                         }
                     ),
                     provider="openai-compatible",
@@ -954,27 +954,21 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             ]
         )
         verified_mixed, calls_mixed = verify_carried_forward_prior_findings(
+            head_sha=HEAD_A,
             prior_head_sha=PRIOR_HEAD_SHA,
             prior_findings=(prior, prior_2),
             merged_result=_clean_complete_result(),
             incremental_changed_paths=("src/other.py", "src/mod.py"),
-            incremental_changed_lines={
-                "src/other.py": frozenset({2}),
-                "src/mod.py": frozenset({91}),
-            },
             incremental_diff_text=_TWO_FILE_INC_DIFF,
             provider=mixed_provider,
             remaining_provider_calls=1,
         )
         self.assertEqual(calls_mixed, 1)
-        self.assertEqual(verified_mixed, frozenset({prior.fingerprint}))
+        self.assertEqual(set(verified_mixed), frozenset({prior.fingerprint}))
 
     def test_zero_call_preconditions_skip_provider(self) -> None:
         prior = _make_prior_finding(path="src/mod.py", line=5)
         human_only = _make_prior_finding(path="src/mod.py", line=5, needs_human=True)
-        non_blocking = _make_prior_finding(
-            path="src/mod.py", line=6, blocking=False, severity="low"
-        )
         unsupported_pf = _make_prior_finding(path="src/unsupported.bin", line=None)
 
         zero_call_cases: list[tuple[str, dict[str, Any]]] = [
@@ -982,16 +976,6 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                 "needs_human_excluded",
                 dict(
                     prior_findings=(human_only,),
-                    merged_result=_clean_complete_result(),
-                    incremental_changed_paths=("src/other.py",),
-                    incremental_diff_text=_TWO_FILE_INC_DIFF,
-                    remaining_provider_calls=1,
-                ),
-            ),
-            (
-                "non_blocking_excluded",
-                dict(
-                    prior_findings=(non_blocking,),
                     merged_result=_clean_complete_result(),
                     incremental_changed_paths=("src/other.py",),
                     incremental_diff_text=_TWO_FILE_INC_DIFF,
@@ -1053,12 +1037,13 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
         for label, kwargs in zero_call_cases:
             provider = _RecordingProvider([])
             verified_z, calls_z = verify_carried_forward_prior_findings(
+                head_sha=HEAD_A,
                 prior_head_sha=PRIOR_HEAD_SHA,
                 provider=provider,
                 **kwargs,
             )
             self.assertEqual(calls_z, 0, msg=label)
-            self.assertEqual(verified_z, frozenset(), msg=label)
+            self.assertEqual(set(verified_z), frozenset(), msg=label)
             self.assertEqual(len(provider.requests), 0, msg=label)
 
     def test_prompt_shrinking_excludes_omitted_diff_from_prompt_and_validation(
@@ -1094,6 +1079,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
 
         # Compute tight_cap using BOTH paths already included in metadata so headroom is exact.
         baseline_rendered = _render_verification_prompt(
+            head_sha=HEAD_A,
             prior_head_sha=PRIOR_HEAD_SHA,
             candidates=(prior,),
             incremental_changed_paths=("src/kept.py", "src/omitted.py"),
@@ -1110,6 +1096,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                 ProviderResponse(
                     text=json.dumps(
                         {
+                            "head_sha": HEAD_A,
                             "assessments": [
                                 {
                                     "fingerprint": prior.fingerprint,
@@ -1118,7 +1105,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                                     "evidence_excerpt": omitted_excerpt,
                                     "rationale": "Citing omitted.py content shrunk out of the prompt must fail.",
                                 }
-                            ]
+                            ],
                         }
                     ),
                     provider="openai-compatible",
@@ -1127,6 +1114,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             ]
         )
         verified_omitted, calls_omitted = verify_carried_forward_prior_findings(
+            head_sha=HEAD_A,
             prior_head_sha=PRIOR_HEAD_SHA,
             prior_findings=(prior,),
             merged_result=_clean_complete_result(),
@@ -1137,7 +1125,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             max_prompt_bytes=tight_cap,
         )
         self.assertEqual(calls_omitted, 1)
-        self.assertEqual(verified_omitted, frozenset())
+        self.assertEqual(set(verified_omitted), frozenset())
         prompt = spoof_shrunk_provider.requests[0].prompt
         self.assertLessEqual(len(prompt.encode("utf-8")), tight_cap)
         self.assertIn("src/kept.py", prompt)
@@ -1149,6 +1137,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                 ProviderResponse(
                     text=json.dumps(
                         {
+                            "head_sha": HEAD_A,
                             "assessments": [
                                 {
                                     "fingerprint": prior.fingerprint,
@@ -1157,7 +1146,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                                     "evidence_excerpt": "+    validate_kept_bounds()",
                                     "rationale": "Citing kept_bounds present in the shrunk diff succeeds.",
                                 }
-                            ]
+                            ],
                         }
                     ),
                     provider="openai-compatible",
@@ -1166,6 +1155,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             ]
         )
         verified_kept, calls_kept = verify_carried_forward_prior_findings(
+            head_sha=HEAD_A,
             prior_head_sha=PRIOR_HEAD_SHA,
             prior_findings=(prior,),
             merged_result=_clean_complete_result(),
@@ -1176,7 +1166,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             max_prompt_bytes=tight_cap,
         )
         self.assertEqual(calls_kept, 1)
-        self.assertEqual(verified_kept, frozenset({prior.fingerprint}))
+        self.assertEqual(set(verified_kept), frozenset({prior.fingerprint}))
 
     def test_fallback_truncated_diff_gates_omitted_files_from_verification(
         self,
@@ -1265,6 +1255,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                 base_sha=base_sha,
                 head_sha=head2_sha,
                 issue_comments=[_app_issue_comment(comment_id=501, record=prior_rec)],
+                confirmed=(prior_rec,),
             )
             history = load_prior_finding_history(
                 owner=OWNER,
@@ -1278,9 +1269,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
 
             self.assertIn("src/aaa_big.py", history.incremental_changed_paths)
             self.assertIn("src/zzz_fix.py", history.incremental_changed_paths)
-            self.assertEqual(
-                history.incremental_diff_covered_paths, ("src/aaa_big.py",)
-            )
+            self.assertEqual(history.incremental_diff_covered_paths, ())
             self.assertNotIn("src/zzz_fix.py", history.incremental_diff_text)
             parsed_fallback = analyze_diff(history.incremental_diff_text)
             self.assertEqual(len(parsed_fallback.hunk_records), 1)
@@ -1292,6 +1281,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                     ProviderResponse(
                         text=json.dumps(
                             {
+                                "head_sha": head2_sha,
                                 "assessments": [
                                     {
                                         "fingerprint": history.prior_findings[
@@ -1302,7 +1292,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                                         "evidence_excerpt": "+    if v is None:",
                                         "rationale": "Omitted file must not be accepted when truncated out.",
                                     }
-                                ]
+                                ],
                             }
                         ),
                         provider="openai-compatible",
@@ -1311,21 +1301,19 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                 ]
             )
             verified, calls = verify_carried_forward_prior_findings(
+                head_sha=head2_sha,
                 prior_head_sha=history.prior_head_sha,
                 prior_findings=history.prior_findings,
                 merged_result=_clean_complete_result(),
                 incremental_changed_paths=history.incremental_changed_paths,
-                incremental_changed_lines=history.incremental_changed_lines,
-                incremental_deleted_lines=history.incremental_deleted_lines,
-                incremental_removed_paths=history.incremental_removed_paths,
                 incremental_diff_text=history.incremental_diff_text,
                 incremental_diff_covered_paths=history.incremental_diff_covered_paths,
                 provider=provider,
                 remaining_provider_calls=1,
             )
-            self.assertEqual(calls, 1)
-            self.assertEqual(verified, frozenset())
-            self.assertNotIn("src/zzz_fix.py", provider.requests[0].prompt)
+            self.assertEqual(calls, 0)
+            self.assertEqual(verified, {})
+            self.assertEqual(provider.requests, [])
 
             # Untruncated diff ending with a mode-only / empty-hunk file header preserves valid earlier hunks.
             mode_tail_diff = (
@@ -1394,6 +1382,8 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
         seen_paths: list[str] = []
 
         class _CompareTransport:
+            review = {}
+
             def request(
                 self,
                 method: str,
@@ -1418,7 +1408,33 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                             severity="high",
                         ),
                     )
-                    return 200, {}, [_app_issue_comment(comment_id=1, record=rec)]
+                    markers, self.review = _publication(rec, 10)
+                    return (
+                        200,
+                        {},
+                        [_app_issue_comment(comment_id=1, record=rec), *markers],
+                    )
+                if url_path.endswith("/reviews"):
+                    return 200, {}, [self.review]
+                if url_path == "/graphql":
+                    return (
+                        200,
+                        {},
+                        {
+                            "data": {
+                                "repository": {
+                                    "pullRequest": {
+                                        "headRefOid": HEAD_A,
+                                        "reviewThreads": {
+                                            "nodes": [],
+                                            "pageInfo": {"hasNextPage": False},
+                                        },
+                                    }
+                                }
+                            }
+                        },
+                    )
+
                 if url_path in {
                     f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews",
                     f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/comments",
@@ -1454,7 +1470,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
         self.assertTrue(any("/compare/" in p for p in seen_paths))
         self.assertEqual(history.prior_head_sha, PRIOR_HEAD_SHA)
         self.assertEqual(history.incremental_changed_paths, ("src/big.py",))
-        self.assertEqual(history.incremental_diff_covered_paths, ("src/big.py",))
+        self.assertEqual(history.incremental_diff_covered_paths, ())
         self.assertIn("@@ -1,1 +1,3 @@", history.incremental_diff_text)
         self.assertIn("+line_0000 = 'ok'", history.incremental_diff_text)
         self.assertNotIn("@@ -50,1 +52,600 @@", history.incremental_diff_text)
@@ -1575,13 +1591,22 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
         payloads, _ = finalize_v6_fresh_analysis_result(
             ctx,
             (batch_res,),
-            explicitly_fixed_fingerprints=(
-                prior_fixed.fingerprint,
-                prior_cross_fixed.fingerprint,
-                prior_rereported.fingerprint,
-                prior_needs_human.fingerprint,
-                unknown_fp,
-            ),
+            assessments={
+                fp: PriorFindingResolution(
+                    fp,
+                    ctx.head_sha,
+                    "fixed",
+                    "The added guard handles the missing validation.",
+                    "src/a.py",
+                    "+validate_input(value)",
+                )
+                for fp in (
+                    prior_fixed.fingerprint,
+                    prior_cross_fixed.fingerprint,
+                    prior_needs_human.fingerprint,
+                    unknown_fp,
+                )
+            },
         )
         env = payloads[0]
         self.assertEqual([f["path"] for f in env["findings"]], ["src/b.py"])
@@ -1601,7 +1626,11 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
         )
         self.assertEqual(
             {cf["fingerprint"] for cf in env.get("carried_forward_findings", [])},
-            {prior_untouched.fingerprint, prior_needs_human.fingerprint},
+            {
+                prior_untouched.fingerprint,
+                prior_needs_human.fingerprint,
+                prior_rereported.fingerprint,
+            },
         )
 
     def test_analyze_v6_context_end_to_end_cross_hunk_and_budget_and_error(
@@ -1662,6 +1691,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                 base_sha=base_sha,
                 head_sha=head2_sha,
                 issue_comments=[_app_issue_comment(comment_id=101, record=prior_rec)],
+                confirmed=(prior_rec,),
             )
             with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
                 ctx = prepare_v6_fresh_analysis_context(
@@ -1699,6 +1729,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                     ProviderResponse(
                         text=json.dumps(
                             {
+                                "head_sha": head2_sha,
                                 "assessments": [
                                     {
                                         "fingerprint": prior_fp,
@@ -1707,7 +1738,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                                         "evidence_excerpt": "+def guard_input(x):\n+    if x is None:",
                                         "rationale": "Added guard_input None check in upper hunk of mod.py.",
                                     }
-                                ]
+                                ],
                             }
                         ),
                         provider="openai-compatible",
@@ -1732,6 +1763,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                     ProviderResponse(
                         text=json.dumps(
                             {
+                                "head_sha": head2_sha,
                                 "assessments": [
                                     {
                                         "fingerprint": prior_fp,
@@ -1740,7 +1772,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                                         "evidence_excerpt": "+def guard_input(x):\n+    if x is None:",
                                         "rationale": "Added guard_input None check in upper hunk of mod.py.",
                                     }
-                                ]
+                                ],
                             }
                         ),
                         provider="openai-compatible",
@@ -1765,7 +1797,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                     )
                 )
             self.assertEqual(reused_calls, 1)
-            self.assertEqual(reused_fixed, frozenset({prior_fp}))
+            self.assertEqual(set(reused_fixed), frozenset({prior_fp}))
             self.assertEqual(calls, 2)
             self.assertEqual(len(svc_good.requests), 1)
             self.assertEqual(len(good_provider.requests), 1)
@@ -1969,6 +2001,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                 ProviderResponse(
                     text=json.dumps(
                         {
+                            "head_sha": HEAD_A,
                             "assessments": [
                                 {
                                     "fingerprint": prior.fingerprint,
@@ -1977,7 +2010,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                                     "evidence_excerpt": excerpt,
                                     "rationale": "Bounds check added in src/helper.py alloc_helper.",
                                 }
-                            ]
+                            ],
                         }
                     ),
                     provider="openai-compatible",
@@ -2294,6 +2327,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                 ProviderResponse(
                     text=json.dumps(
                         {
+                            "head_sha": HEAD_A,
                             "assessments": [
                                 {
                                     "fingerprint": prior.fingerprint,
@@ -2302,7 +2336,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                                     "evidence_excerpt": excerpt,
                                     "rationale": "Bounds check added in src/helper.py alloc_helper.",
                                 }
-                            ]
+                            ],
                         }
                     ),
                     provider="openai-compatible",
@@ -2327,6 +2361,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                 ProviderResponse(
                     text=json.dumps(
                         {
+                            "head_sha": HEAD_A,
                             "assessments": [
                                 {
                                     "fingerprint": prior.fingerprint,
@@ -2335,7 +2370,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                                     "evidence_excerpt": excerpt,
                                     "rationale": "Bounds check added in src/helper.py alloc_helper.",
                                 }
-                            ]
+                            ],
                         }
                     ),
                     provider="openai-compatible",
@@ -2503,6 +2538,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                 ProviderResponse(
                     text=json.dumps(
                         {
+                            "head_sha": HEAD_A,
                             "assessments": [
                                 {
                                     "fingerprint": prior.fingerprint,
@@ -2511,7 +2547,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                                     "evidence_excerpt": excerpt,
                                     "rationale": "Bounds check added in src/helper.py alloc_helper.",
                                 }
-                            ]
+                            ],
                         }
                     ),
                     provider="openai-compatible",
@@ -2543,6 +2579,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                 ProviderResponse(
                     text=json.dumps(
                         {
+                            "head_sha": HEAD_A,
                             "assessments": [
                                 {
                                     "fingerprint": prior.fingerprint,
@@ -2551,7 +2588,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                                     "evidence_excerpt": excerpt,
                                     "rationale": "Bounds check added in src/helper.py alloc_helper.",
                                 }
-                            ]
+                            ],
                         }
                     ),
                     provider="openai-compatible",
@@ -2654,6 +2691,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                 ProviderResponse(
                     text=json.dumps(
                         {
+                            "head_sha": HEAD_A,
                             "assessments": [
                                 {
                                     "fingerprint": prior.fingerprint,
@@ -2662,7 +2700,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                                     "evidence_excerpt": excerpt,
                                     "rationale": "Bounds check added in src/helper.py alloc_helper.",
                                 }
-                            ]
+                            ],
                         }
                     ),
                     provider="openai-compatible",

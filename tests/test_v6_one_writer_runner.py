@@ -245,6 +245,7 @@ class _SimulatedCoordinatorStore:
         self.last_reason_code: str | None = None
         self.active_token: str | None = None
         self.rollback_blocked = False
+        self.analysis_run_by_head: dict[str, str] = {}
         self.live_head_sha = HEAD_A
         self.predecessor_terminal = True
         self.drain_revocation_outcome = "204"
@@ -458,6 +459,12 @@ class _SimulatedCoordinatorStore:
 
         if route == "/github/v6/lease/status":
             active_run = {}
+            if "analysis_head_sha" in payload:
+                if payload["analysis_head_sha"] != self.live_head_sha:
+                    return self._err(
+                        409, "v6_lease_head_changed", "analysis head changed"
+                    )
+                active_run["analysis_head_sha"] = self.live_head_sha
             if payload.get("verify_active_run") is True:
                 if (
                     self.pr is None
@@ -471,7 +478,7 @@ class _SimulatedCoordinatorStore:
                         "v6_lease_unauthorized_tuple",
                         "v6_lease_unauthorized_tuple",
                     )
-                active_run = {"active_run_status": self.pr.run_status}
+                active_run["active_run_status"] = self.pr.run_status
             return self._json(
                 200,
                 {
@@ -493,6 +500,32 @@ class _SimulatedCoordinatorStore:
                     "token_cleared": self.token_cleared,
                     "last_reason_code": self.last_reason_code,
                     "updated_at_ms": int(self.clock() * 1000),
+                },
+            )
+
+        if route == "/github/v6/analysis/claim":
+            if (
+                self.state not in {"HOLD", "RECONCILING"}
+                or self.pr is None
+                or payload["slot_key"] != self.slot_key
+                or payload["generation"] != self.generation
+                or payload["lease_epoch"] != self.lease_epoch
+                or payload["head_sha"] != self.live_head_sha
+            ):
+                return self._err(
+                    409, "v6_lease_head_changed", "analysis reservation changed"
+                )
+            claimed = self.live_head_sha not in self.analysis_run_by_head
+            run = self.analysis_run_by_head.setdefault(
+                self.live_head_sha, str(self.pr.run_id)
+            )
+            return self._json(
+                200,
+                {
+                    "slot_key": self.slot_key,
+                    "head_sha": self.live_head_sha,
+                    "claimed": claimed,
+                    "analysis_run_id": run,
                 },
             )
 
@@ -845,13 +878,14 @@ class _SimulatedPRSurface:
                         "data": {
                             "repository": {
                                 "pullRequest": {
+                                    "headRefOid": self.head_sha,
                                     "reviewThreads": {
                                         "nodes": [dict(t) for t in self.review_threads],
                                         "pageInfo": {
                                             "hasNextPage": False,
                                             "endCursor": None,
                                         },
-                                    }
+                                    },
                                 }
                             }
                         }

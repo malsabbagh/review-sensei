@@ -62,6 +62,24 @@ hunk inventory before resuming. A partial attempt cannot activate publication.
 The original deadline and charges apply until a separately authorized
 remaining-work request opens a new window.
 
+### Verifying open findings across pushes
+
+The runner reconstructs open findings from publication on the same PR. A native
+review needs an App-authored result, write intent, completion receipt and the
+matching GitHub review. An overflow detail has its own intent and receipt. Its
+published rows remain eligible when the parent write fails or goes on hold.
+A held writer retains the existing read-only admission rules for a later head.
+
+The classified review envelope records one `prior_finding_dispositions` row for
+each open finding. Each row identifies the original fingerprint, instance,
+publication head and thread (when present), the assessed head, status and reason.
+A `fixed` row also records the path and a bounded current-code or test excerpt.
+The writer checks the current PR head and the original receipted thread before
+resolving it. Legacy resolved-fingerprint lists lack this evidence. Missing
+claims, conflicting identities, incomplete coverage and human-clearance
+requirements retain the finding and its policy effect. Publication replay uses
+the saved result and the thread's current resolved state.
+
 ## Consequences
 
 The Python runner decodes REST and GraphQL records incrementally, checks the

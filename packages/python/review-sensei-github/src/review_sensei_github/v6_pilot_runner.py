@@ -225,6 +225,10 @@ def _build_initial_result_loader(
                 provider_base_url=config.provider_base_url,
                 allow_custom_endpoint=config.allow_custom_endpoint,
                 is_ghec=is_ghec,
+                expected_app_id=config.expected_app_id
+                or _app_id_from_slot_key(config.slot_key or ""),
+                expected_bot_login=config.expected_bot_login,
+                expected_bot_user_id=config.expected_bot_user_id,
                 clock=clock,
             )
 
@@ -281,6 +285,10 @@ def _build_fresh_analysis_context_loader(
             provider_base_url=config.provider_base_url,
             allow_custom_endpoint=config.allow_custom_endpoint,
             is_ghec=is_ghec,
+            expected_app_id=config.expected_app_id
+            or _app_id_from_slot_key(config.slot_key or ""),
+            expected_bot_login=config.expected_bot_login,
+            expected_bot_user_id=config.expected_bot_user_id,
             clock=clock,
         )
 
@@ -1412,7 +1420,11 @@ class V6PilotRunner:
                 body = reply[0]["body"]
             else:
                 prepare = _build_fresh_analysis_context_loader(
-                    config,
+                    replace(
+                        config,
+                        expected_app_id=config.expected_app_id
+                        or _app_id_from_slot_key(status.slot_key),
+                    ),
                     workflow_token_transport=self.workflow_token_transport,
                     is_ghec=self.is_ghec,
                     clock=self.clock,
@@ -2370,8 +2382,11 @@ class V6PilotRunner:
                     )
                 ),
             )
+            analysis_config = replace(
+                config, expected_app_id=effective_expected_app_id or grant.app_id
+            )
             fresh_context_loader = _build_fresh_analysis_context_loader(
-                config,
+                analysis_config,
                 workflow_token_transport=self.workflow_token_transport,
                 is_ghec=self.is_ghec,
                 clock=self.clock,
@@ -2472,7 +2487,7 @@ class V6PilotRunner:
                     None
                     if fresh_context_loader is not None
                     else _build_initial_result_loader(
-                        config,
+                        analysis_config,
                         workflow_token_transport=self.workflow_token_transport,
                         is_ghec=self.is_ghec,
                         clock=self.clock,

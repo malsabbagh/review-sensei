@@ -307,13 +307,14 @@ class _FakeGitHub:
                     "data": {
                         "repository": {
                             "pullRequest": {
+                                "headRefOid": self.head_sha,
                                 "reviewThreads": {
                                     "nodes": [dict(t) for t in self.threads],
                                     "pageInfo": {
                                         "hasNextPage": False,
                                         "endCursor": None,
                                     },
-                                }
+                                },
                             }
                         }
                     }
@@ -1007,11 +1008,14 @@ class V6PostDeliveryTests(unittest.TestCase):
         # 2. PR review resolved_finding_fingerprints resolves matching App thread BEFORE auto-approval live scan!
         gh_fp = _FakeGitHub()
         fp_target = finding_lifecycle_for_comment(blocker).fingerprint
+        prior_head = "e" * 40
+        gh_fp.head_sha = prior_head
         gh_fp.add_receipted_thread(blocker, thread_id="THREAD-FP-1", root_id=50)
+        gh_fp.head_sha = HEAD_A
         c_fp, _, _ = gh_fp.client()
 
         def publish_reconciliation(
-            review, *, result_head=HEAD_A, supplied_payloads=None
+            review, *, result_head=HEAD_A, supplied_payloads=None, receipt_digest=None
         ):
             return run_v6_post_delivery(
                 approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
@@ -1030,7 +1034,11 @@ class V6PostDeliveryTests(unittest.TestCase):
                 recovery_outcome=RecoveryCompleted(
                     operation_id="op-fp",
                     pr_head_sha=result_head,
-                    receipt=_receipt("op-fp"),
+                    receipt=replace(
+                        _receipt("op-fp"),
+                        github_effect_id=7020,
+                        payload_sha256=receipt_digest or canonical_sha256((review,)),
+                    ),
                     github_effect_id=7020,
                     reconciled_from_existing_effect=False,
                     used_pr_resident_result=False,
@@ -1045,6 +1053,23 @@ class V6PostDeliveryTests(unittest.TestCase):
         qualified = _review_envelope(
             review_status="complete", resolved_fingerprints=[f" {fp_target.upper()} "]
         )
+        bare = publish_reconciliation(qualified)
+        self.assertEqual(bare.resolved_thread_ids, ())
+        self.assertIsNone(bare.approval_review_id)
+        qualified["resolved_finding_fingerprints"] = [fp_target]
+        qualified["prior_finding_dispositions"] = [
+            {
+                "fingerprint": fp_target,
+                "instance": finding_instance_fingerprint(blocker),
+                "head_sha": HEAD_A,
+                "prior_head_sha": prior_head,
+                "thread_id": "THREAD-FP-1",
+                "status": "fixed",
+                "reason": "The current check rejects the missing input.",
+                "evidence_path": "src/a.py",
+                "evidence_excerpt": "+validate_input(value)",
+            }
+        ]
         old = dict(qualified)
         old.pop("finding_classification")
         held = publish_reconciliation(old)
@@ -1069,6 +1094,22 @@ class V6PostDeliveryTests(unittest.TestCase):
                 self.assertEqual(stale.check_conclusion, "action_required")
                 self.assertIsNone(stale.approval_review_id)
                 self.assertEqual([r["state"] for r in gh_fp.reviews], ["COMMENTED"])
+
+        for altered in ("short evidence", "stale receipt"):
+            bad = dict(qualified)
+            if altered == "short evidence":
+                bad["prior_finding_dispositions"] = [
+                    {
+                        **qualified["prior_finding_dispositions"][0],
+                        "evidence_excerpt": "x",
+                    }
+                ]
+            out = publish_reconciliation(
+                bad, receipt_digest="3" * 64 if altered == "stale receipt" else None
+            )
+            self.assertEqual(out.resolved_thread_ids, ())
+            self.assertFalse(gh_fp.threads[0]["isResolved"])
+            self.assertIsNone(out.approval_review_id)
 
         out_fp = publish_reconciliation(qualified)
         self.assertEqual(out_fp.resolved_thread_ids, ("THREAD-FP-1",))

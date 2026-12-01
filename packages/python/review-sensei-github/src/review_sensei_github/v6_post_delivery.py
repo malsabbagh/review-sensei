@@ -66,6 +66,7 @@ from .v6_credential_matrix import (
 )
 from .v6_finding_history import (
     PriorFinding,
+    fixed_prior_rows,
     parse_carried_forward_findings,
 )
 from .v6_finding_targets import FindingTarget, FindingTargets, recorded_finding_aliases
@@ -123,6 +124,7 @@ _MAX_SCAN_PAGES = 10
 _THREADS_QUERY = """query V6PostDeliveryThreads($owner: String!, $name: String!, $number: Int!, $after: String, $first: Int!) {
  repository(owner: $owner, name: $name) {
   pullRequest(number: $number) {
+   headRefOid
    reviewThreads(first: $first, after: $after) {
     nodes {
      id
@@ -416,30 +418,9 @@ def _carried_forward_gate_flags(
 ) -> tuple[bool, bool]:
     """Apply only unambiguous decisions to retained instances on the reviewed head."""
 
-    resolved_fps: set[str] = set()
-    raw_resolved = envelope.get("resolved_finding_fingerprints")
-    if isinstance(raw_resolved, Sequence) and not isinstance(
-        raw_resolved, (str, bytes, bytearray)
-    ):
-        for fp in raw_resolved:
-            if isinstance(fp, str) and fp.strip():
-                resolved_fps.add(fp.strip().lower())
-    raw_lifecycles = envelope.get("finding_lifecycles")
-    if isinstance(raw_lifecycles, Sequence) and not isinstance(
-        raw_lifecycles, (str, bytes, bytearray)
-    ):
-        for lc in raw_lifecycles:
-            if (
-                isinstance(lc, Mapping)
-                and lc.get("state") in {"fixed", "outdated"}
-                and isinstance(lc.get("fingerprint"), str)
-                and lc["fingerprint"].strip()
-            ):
-                resolved_fps.add(lc["fingerprint"].strip().lower())
-
     has_blocking = False
     has_needs_human = False
-    cleared = targets.cleared_instances(disposed_fps | resolved_fps)
+    cleared = targets.cleared_instances(disposed_fps)
     reassessed = targets.cleared_instances(cleared_human_fps)
     for pf, row in carried:
         target_instance = FindingTarget.for_comment(pf.comment, row).instance
@@ -627,11 +608,13 @@ def _scan_review_threads(
     visibility: RepositoryVisibility,
     granted_scopes: Collection[str],
     now_epoch: float | None,
+    expected_head: str | None = None,
 ) -> list[Mapping[str, Any]] | None:
     """Paginate PR review threads via read-only workflow token. Returns None on failure."""
 
     after: str | None = None
     seen_cursors: set[str] = set()
+    seen_threads: set[str] = set()
     all_nodes: list[Mapping[str, Any]] = []
     for _ in range(_MAX_SCAN_PAGES):
         resp = dual_client.execute(
@@ -667,7 +650,9 @@ def _scan_review_threads(
         if not isinstance(repository_data, Mapping):
             return None
         pr_data = repository_data.get("pullRequest")
-        if not isinstance(pr_data, Mapping):
+        if not isinstance(pr_data, Mapping) or (
+            expected_head is not None and pr_data.get("headRefOid") != expected_head
+        ):
             return None
         threads_conn = pr_data.get("reviewThreads")
         if not isinstance(threads_conn, Mapping):
@@ -680,8 +665,12 @@ def _scan_review_threads(
             if (
                 not isinstance(node, Mapping)
                 or type(node.get("isResolved")) is not bool
+                or not isinstance(thread_id := node.get("id"), str)
+                or not thread_id
+                or thread_id in seen_threads
             ):
                 return None
+            seen_threads.add(thread_id)
             all_nodes.append(node)
         has_next = page_info.get("hasNextPage")
         if type(has_next) is not bool:
@@ -721,6 +710,7 @@ def _resolve_threads(
     effect_kind: str,
     effect_endpoint_id: str,
     published_payloads: Sequence[Mapping[str, Any]],
+    prior_fixes_confirmed: bool,
     app_slug: str,
     now_epoch: float | None,
     disposed_fps: frozenset[str] = frozenset(),
@@ -735,6 +725,7 @@ def _resolve_threads(
     # the authorized disposition for this head.
     command_fps = _normalized_fingerprints(extra_resolved_fingerprints) & disposed_fps
     reply_human_fps: set[str] = set()
+    fixed: dict[str, Mapping[str, Any]] = {}
     review_resolved_fps: set[str] = set()
     diagnostics: list[str] = []
 
@@ -768,7 +759,16 @@ def _resolve_threads(
             except ReviewInputError:
                 diagnostics.append("thread_resolution_classification_unverified")
             else:
-                review_resolved_fps.update(fps)
+                fixed = (
+                    fixed_prior_rows(item, evidence.head_sha)
+                    if prior_fixes_confirmed
+                    else {}
+                )
+                if fps - fixed.keys():
+                    diagnostics.append("prior_finding_verification_unconfirmed")
+                review_resolved_fps.update(
+                    fp for fp, row in fixed.items() if row.get("thread_id")
+                )
 
     command_instances = targets.cleared_instances(command_fps)
     reply_instances = targets.cleared_instances(reply_human_fps)
@@ -788,6 +788,7 @@ def _resolve_threads(
             visibility=visibility,
             granted_scopes=granted_scopes,
             now_epoch=now_epoch,
+            expected_head=evidence.head_sha if review_resolved_fps else None,
         )
     except (GitHubHTTPError, ReviewSenseiError):
         return (), (*diagnostics, "thread_resolution_lookup_failed")
@@ -795,6 +796,9 @@ def _resolve_threads(
         return (), (*diagnostics, "thread_resolution_lookup_failed")
 
     candidate_ids: list[str] = []
+    verified_targets: dict[str, str] = {}
+    ambiguous: set[str] = set()
+    seen_review_fps: set[str] = set()
     for node in nodes:
         if node.get("isResolved") is not False:
             continue
@@ -855,7 +859,23 @@ def _resolve_threads(
             and finding.instance is not None
             and finding.instance in thread_targeted
         )
-        review_resolved = bool(finding.fingerprints & review_resolved_fps)
+        matches = finding.fingerprints & review_resolved_fps
+        ambiguous.update(matches & seen_review_fps)
+        seen_review_fps.update(matches)
+        original_commit = root.get("originalCommit")
+        review_resolved = False
+        if len(matches) == 1 and finding.classified and finding.receipted:
+            fp = next(iter(matches))
+            row = fixed[fp]
+            review_resolved = (
+                row["thread_id"] == thread_id
+                and row["instance"] == finding.instance
+                and isinstance(original_commit, Mapping)
+                and original_commit.get("oid") == row["prior_head_sha"]
+                and not finding.current_head
+            )
+            if review_resolved:
+                verified_targets[thread_id] = fp
 
         if finding.instance_unverified:
             if (
@@ -909,7 +929,9 @@ def _resolve_threads(
         ):
             candidate_ids.append(thread_id)
 
-    for thread_id in candidate_ids:
+    for thread_id in dict.fromkeys(candidate_ids):
+        if verified_targets.get(thread_id) in ambiguous:
+            continue
         try:
             mut_resp = dual_client.execute(
                 "review_thread_mutation",
@@ -1298,20 +1320,36 @@ def _proved_unsubmitted(
 def _completed_review_id(
     records: Sequence[V6LedgerRecord], result: UnresolvedResultRecord, review_path: str
 ) -> int | None:
-    matching = [
-        r for r in records if getattr(r, "operation_id", None) == result.operation_id
-    ]
+    return _completed_effect_id(
+        records,
+        result.operation_id,
+        result.pr_head_sha,
+        result.payload_sha256,
+        "pr_review_publish",
+        review_path,
+    )
+
+
+def _completed_effect_id(
+    records: Sequence[V6LedgerRecord],
+    operation_id: str,
+    head_sha: str,
+    payload_sha256: str,
+    effect_kind: str,
+    target_path: str,
+) -> int | None:
+    matching = [r for r in records if getattr(r, "operation_id", None) == operation_id]
     intents = [r for r in matching if isinstance(r, WriteIntentRecord)]
     receipts = [r for r in matching if isinstance(r, CompletionReceiptRecord)]
-    if len(receipts) != 1 or receipts[0].payload_sha256 != result.payload_sha256:
+    if len(receipts) != 1 or receipts[0].payload_sha256 != payload_sha256:
         return None
     receipt = receipts[0]
     completed = [i for i in intents if i.writer_epoch == receipt.writer_epoch]
     if len(completed) != 1 or any(
-        i.payload_sha256 != result.payload_sha256
-        or i.pr_head_sha != result.pr_head_sha
-        or i.effect_kind != "pr_review_publish"
-        or i.target_location != review_path
+        i.payload_sha256 != payload_sha256
+        or i.pr_head_sha != head_sha
+        or i.effect_kind != effect_kind
+        or i.target_location != target_path
         or (i != completed[0] and not _proved_unsubmitted(records, i))
         for i in intents
     ):
@@ -2995,6 +3033,7 @@ def run_v6_post_delivery(
             effective_review_payloads = ()
 
     prepared: _PreparedReview | None = None
+    prior_fixes_confirmed = False
     if outcome_status == "completed":
         result, has_envelope, rows, envelope_inventory = (
             _reconstruct_review_envelope_details(effective_review_payloads or ())
@@ -3029,6 +3068,33 @@ def run_v6_post_delivery(
             disposed_fps=disposed_fps,
             cleared_human_fps=cleared_human_fps,
         )
+        if has_envelope and effective_review_payloads:
+            envelope = effective_review_payloads[0]
+            requested = envelope.get("resolved_finding_fingerprints", [])
+            if requested and not reply_effect and effective_review_outcome is not None:
+                receipt = effective_review_outcome.receipt
+                prior_fixes_confirmed = (
+                    approval_evidence_diagnostic is None
+                    and not head_mismatch
+                    and receipt.operation_id == effective_review_outcome.operation_id
+                    and receipt.github_effect_id
+                    == effective_review_outcome.github_effect_id
+                    and receipt.payload_sha256
+                    == canonical_sha256(effective_review_payloads)
+                    and (
+                        not delivered_payloads
+                        or receipt.payload_sha256
+                        == canonical_sha256(delivered_payloads)
+                    )
+                )
+            confirmed = (
+                fixed_prior_rows(envelope, head_sha) if prior_fixes_confirmed else {}
+            )
+            if not isinstance(requested, (list, tuple)) or any(
+                not isinstance(fp, str) or fp not in confirmed for fp in requested
+            ):
+                cf_blocking = True
+                diagnostics.append("prior_finding_verification_unconfirmed")
         prepared = _PreparedReview(
             cleared,
             targets,
@@ -3061,7 +3127,9 @@ def run_v6_post_delivery(
             granted_scopes=granted_scopes,
             effect_kind=effect_kind,
             effect_endpoint_id=effect_endpoint_id,
-            published_payloads=delivered_payloads or (),
+            published_payloads=delivered_payloads
+            or (() if reply_effect else effective_review_payloads or ()),
+            prior_fixes_confirmed=prior_fixes_confirmed,
             app_slug=app_slug,
             now_epoch=now_epoch,
             disposed_fps=disposed_fps,

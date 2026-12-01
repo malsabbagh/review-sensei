@@ -42,13 +42,16 @@ from review_sensei_github.v6_recovery_engine import (
     RecoveryRequest,
     WriterOwnershipProof,
     _build_review_effect_payload,
+    _effect_tag,
     _evidence_binding_for_request,
     _plan_review_and_detail_comments,
 )
 from review_sensei_github.v6_recovery_ledger import (
+    CompletionReceiptRecord,
     ResultManifestRecord,
     ResultPartRecord,
     UnresolvedResultRecord,
+    WriteIntentRecord,
     canonical_sha256,
     format_v6_record_marker,
 )
@@ -182,6 +185,24 @@ class _HistoryGitTransport:
                 },
             )
 
+        if parsed.path == "/graphql":
+            return (
+                200,
+                {},
+                {
+                    "data": {
+                        "repository": {
+                            "pullRequest": {
+                                "headRefOid": self.pr_head_sha,
+                                "reviewThreads": {
+                                    "nodes": [],
+                                    "pageInfo": {"hasNextPage": False},
+                                },
+                            }
+                        }
+                    }
+                },
+            )
         if parsed.path == f"/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}/comments":
             return 200, {}, list(self.issue_comments)
 
@@ -201,6 +222,7 @@ def _export_transport(
     head_sha: str,
     issue_comments: list[dict[str, Any]] | None = None,
     pr_reviews: list[dict[str, Any]] | None = None,
+    confirmed: tuple[UnresolvedResultRecord, ...] = (),
     pr_review_comments: list[dict[str, Any]] | None = None,
 ) -> _HistoryGitTransport:
     commits: dict[str, dict[str, Any]] = {}
@@ -240,6 +262,12 @@ def _export_transport(
         }
         trees[(tree_sha, True)] = tree_payload
         trees[(sha, True)] = tree_payload
+    issue_comments = list(issue_comments or [])
+    pr_reviews = list(pr_reviews or [])
+    for index, record in enumerate(confirmed):
+        markers, review = _publication(record, 10000 + 10 * index)
+        issue_comments.extend(markers)
+        pr_reviews.append(review)
     return _HistoryGitTransport(
         commits=commits,
         trees=trees,
@@ -268,6 +296,51 @@ def _app_issue_comment(
     }
 
 
+def _publication(
+    record: UnresolvedResultRecord, effect_id: int
+) -> tuple[list[dict], dict]:
+    intent = WriteIntentRecord(
+        record_id=f"intent-{effect_id}",
+        operation_id=record.operation_id,
+        writer_epoch=0,
+        pr_head_sha=record.pr_head_sha,
+        effect_kind="pr_review_publish",
+        payload_sha256=record.payload_sha256,
+        target_digest=record.payload_sha256,
+        target_location=f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews",
+    )
+    receipt = CompletionReceiptRecord(
+        record_id=f"receipt-{effect_id}",
+        operation_id=record.operation_id,
+        writer_epoch=0,
+        github_effect_id=effect_id,
+        payload_sha256=record.payload_sha256,
+        completed_at="2026-01-01T00:00:00Z",
+    )
+    markers = [
+        _app_issue_comment(comment_id=effect_id + i, record=r)
+        for i, r in enumerate((intent, receipt))
+    ]
+    review = {
+        **markers[0],
+        "id": effect_id,
+        "state": "COMMENTED",
+        "commit_id": record.pr_head_sha,
+        "body": record.findings_payload[0]["review_body"].rstrip()
+        + "\n\n"
+        + _effect_tag(record.operation_id, record.payload_sha256),
+    }
+    return markers, review
+
+
+def _published_envelope(*comments: ReviewComment) -> dict[str, Any]:
+    payloads, _ = _review_result_to_unresolved_payload(
+        ReviewResult(summary="Prior review", comments=comments, provider="fixture"),
+        diff_sha256="a" * 64,
+    )
+    return dict(payloads[0])
+
+
 def _unresolved_record_for_comment(
     *,
     head_sha: str,
@@ -276,28 +349,7 @@ def _unresolved_record_for_comment(
     operation_id: str = "op-1",
     carried_forward: tuple[PriorFinding, ...] = (),
 ) -> UnresolvedResultRecord:
-    finding_dict = dict(comment.to_dict())
-    if comment.effective_blocking is not None:
-        finding_dict["effective_blocking"] = comment.effective_blocking
-    if comment.needs_human:
-        finding_dict["needs_human"] = True
-    envelope: dict[str, Any] = {
-        "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
-        "review_body": "Prior review",
-        "event": "COMMENT",
-        "comments": [
-            {
-                "path": comment.path,
-                "line": comment.line,
-                "side": comment.side,
-                "body": comment.body,
-            }
-        ]
-        if comment.line is not None
-        else [],
-        "findings": [finding_dict],
-        "review_status": "complete",
-    }
+    envelope = _published_envelope(comment)
     if carried_forward:
         envelope["carried_forward_findings"] = [pf.to_dict() for pf in carried_forward]
     findings_payload = (envelope,)
@@ -1136,7 +1188,7 @@ class V6FindingHistoryTests(unittest.TestCase):
             self.assertEqual(envelope["resolved_finding_fingerprints"], [])
             self.assertEqual(envelope["finding_lifecycles"][0]["state"], "new")
 
-    def test_second_push_touching_finding_lines_with_clean_complete_review_resolves_finding(
+    def test_omitted_finding_survives_clean_complete_review_after_anchor_edit(
         self,
     ) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1189,6 +1241,7 @@ class V6FindingHistoryTests(unittest.TestCase):
                 base_sha=base_sha,
                 head_sha=head2_sha,
                 issue_comments=[_app_issue_comment(comment_id=101, record=prior_rec)],
+                confirmed=(prior_rec,),
             )
             with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
                 ctx = prepare_v6_fresh_analysis_context(
@@ -1241,10 +1294,10 @@ class V6FindingHistoryTests(unittest.TestCase):
 
             envelope = payloads[0]
             self.assertEqual(envelope["prior_head_sha"], head1_sha)
-            self.assertEqual(envelope["resolved_finding_fingerprints"], [prior_fp])
+            self.assertEqual(envelope["resolved_finding_fingerprints"], [])
             self.assertEqual(
                 envelope["finding_lifecycles"],
-                [{"fingerprint": prior_fp, "state": "fixed"}],
+                [{"fingerprint": prior_fp, "state": "still-present"}],
             )
 
     def test_second_push_not_touching_finding_file_never_marks_fixed_on_omission(
@@ -1298,6 +1351,7 @@ class V6FindingHistoryTests(unittest.TestCase):
                 base_sha=base_sha,
                 head_sha=head2_sha,
                 issue_comments=[_app_issue_comment(comment_id=102, record=prior_rec)],
+                confirmed=(prior_rec,),
             )
             with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
                 ctx = prepare_v6_fresh_analysis_context(
@@ -1387,6 +1441,7 @@ class V6FindingHistoryTests(unittest.TestCase):
                 base_sha=base_sha,
                 head_sha=head2_sha,
                 issue_comments=[_app_issue_comment(comment_id=103, record=prior_rec)],
+                confirmed=(prior_rec,),
             )
             with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
                 ctx = prepare_v6_fresh_analysis_context(
@@ -1457,6 +1512,7 @@ class V6FindingHistoryTests(unittest.TestCase):
                 base_sha=base_sha,
                 head_sha=head2_sha,
                 issue_comments=[_app_issue_comment(comment_id=104, record=prior_rec)],
+                confirmed=(prior_rec,),
             )
             with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
                 ctx = prepare_v6_fresh_analysis_context(
@@ -1599,7 +1655,7 @@ class V6FindingHistoryTests(unittest.TestCase):
             self.assertIsNone(ctx.prior_head_sha)
             self.assertEqual(ctx.prior_findings, ())
 
-    def test_reraised_finding_on_second_push_is_still_present_not_new_or_duplicated(
+    def test_rewording_requires_an_explicit_association(
         self,
     ) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1650,6 +1706,7 @@ class V6FindingHistoryTests(unittest.TestCase):
                 base_sha=base_sha,
                 head_sha=head2_sha,
                 issue_comments=[_app_issue_comment(comment_id=105, record=prior_rec)],
+                confirmed=(prior_rec,),
             )
             with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
                 ctx = prepare_v6_fresh_analysis_context(
@@ -1748,7 +1805,10 @@ class V6FindingHistoryTests(unittest.TestCase):
             self.assertEqual(env_reworded["resolved_finding_fingerprints"], [])
             self.assertEqual(
                 env_reworded["finding_lifecycles"],
-                [{"fingerprint": reworded_fp, "state": "still-present"}],
+                [
+                    {"fingerprint": reworded_fp, "state": "new"},
+                    {"fingerprint": prior_fp, "state": "still-present"},
+                ],
             )
 
     def test_published_reviews_partitioned_manifests_explicit_fix_and_push3_carry_forward(
@@ -1776,7 +1836,7 @@ class V6FindingHistoryTests(unittest.TestCase):
             _git(repo_dir, "commit", "-m", "push 2")
             head2_sha = _git(repo_dir, "rev-parse", "HEAD")
 
-            # 1. Fallback to App-authored published reviews when no ledger markers exist.
+            # A review without its original publication receipt has no ledger confirmation.
             app_review = {
                 "id": 501,
                 "commit_id": head1_sha,
@@ -1819,10 +1879,8 @@ class V6FindingHistoryTests(unittest.TestCase):
                 expected_bot_login=BOT_LOGIN,
                 expected_bot_user_id=BOT_USER_ID,
             )
-            self.assertEqual(hist_rev.source, "published_review")
-            self.assertEqual(hist_rev.prior_head_sha, head1_sha)
-            self.assertEqual(len(hist_rev.prior_findings), 1)
-            self.assertEqual(hist_rev.prior_findings[0].path, "src/b.py")
+            self.assertIsNone(hist_rev.prior_head_sha)
+            self.assertEqual(hist_rev.prior_findings, ())
 
             # 2. Partitioned ResultManifestRecord + ResultPartRecord reconstruction.
             finding_a = ReviewComment(
@@ -1841,27 +1899,7 @@ class V6FindingHistoryTests(unittest.TestCase):
                 blocking=True,
                 severity="high",
             )
-            envelope_p1 = {
-                "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
-                "review_body": "Partitioned review " + ("x" * 2048),
-                "event": "COMMENT",
-                "comments": [
-                    {
-                        "path": "src/a.py",
-                        "line": 1,
-                        "side": "RIGHT",
-                        "body": finding_a.body,
-                    },
-                    {
-                        "path": "src/b.py",
-                        "line": 1,
-                        "side": "RIGHT",
-                        "body": finding_b.body,
-                    },
-                ],
-                "findings": [finding_a.to_dict(), finding_b.to_dict()],
-                "review_status": "complete",
-            }
+            envelope_p1 = _published_envelope(finding_a, finding_b)
             findings_tuple = (envelope_p1,)
             payload_sha = canonical_sha256(findings_tuple)
             binding = _evidence_binding_for_request(
@@ -1928,11 +1966,20 @@ class V6FindingHistoryTests(unittest.TestCase):
                 _app_issue_comment(comment_id=799, record=manifest_rec)
             )
 
+            published_record = UnresolvedResultRecord(
+                record_id="partition-fixture",
+                operation_id=manifest_rec.operation_id,
+                pr_head_sha=head1_sha,
+                payload_sha256=payload_sha,
+                findings_payload=findings_tuple,
+                required_evidence_digests=manifest_rec.required_evidence_digests,
+            )
             transport_part = _export_transport(
                 repo_dir,
                 base_sha=base_sha,
                 head_sha=head2_sha,
                 issue_comments=issue_comments,
+                confirmed=(published_record,),
             )
             with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
                 ctx_p2 = prepare_v6_fresh_analysis_context(
@@ -1954,7 +2001,7 @@ class V6FindingHistoryTests(unittest.TestCase):
             fp_a = finding_lifecycle_for_comment(finding_a).fingerprint
             fp_b = finding_lifecycle_for_comment(finding_b).fingerprint
 
-            # Push 2 touched src/b.py (resolved), left src/a.py untouched (still-present).
+            # Push 2 edits src/b.py and omits both previous findings.
             payloads_p2, _ = finalize_v6_fresh_analysis_result(
                 ctx_p2,
                 (
@@ -1968,15 +2015,15 @@ class V6FindingHistoryTests(unittest.TestCase):
                 ),
             )
             env_p2 = payloads_p2[0]
-            self.assertEqual(env_p2["resolved_finding_fingerprints"], [fp_b])
+            self.assertEqual(env_p2["resolved_finding_fingerprints"], [])
             self.assertEqual(
                 {
                     item["fingerprint"]: item["state"]
                     for item in env_p2["finding_lifecycles"]
                 },
-                {fp_a: "still-present", fp_b: "fixed"},
+                {fp_a: "still-present", fp_b: "still-present"},
             )
-            self.assertEqual(len(env_p2["carried_forward_findings"]), 1)
+            self.assertEqual(len(env_p2["carried_forward_findings"]), 2)
             self.assertEqual(env_p2["carried_forward_findings"][0]["fingerprint"], fp_a)
 
             # 3. Push 3 reads Push 2's UnresolvedResultRecord and still preserves carried-forward finding A,
@@ -2002,6 +2049,7 @@ class V6FindingHistoryTests(unittest.TestCase):
                 base_sha=base_sha,
                 head_sha=head3_sha,
                 issue_comments=issue_comments,
+                confirmed=(published_record,),
             )
             hist_p3 = load_prior_finding_history(
                 owner=OWNER,
@@ -2012,11 +2060,13 @@ class V6FindingHistoryTests(unittest.TestCase):
                 granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
                 expected_app_id=APP_ID,
             )
-            self.assertEqual(hist_p3.prior_head_sha, head2_sha)
-            # Only fp_a remains open (fp_b was already resolved in Push 2!).
-            self.assertEqual([pf.fingerprint for pf in hist_p3.prior_findings], [fp_a])
+            self.assertEqual(hist_p3.prior_head_sha, head1_sha)
+            # The unreceipted Push 2 result changes neither original obligation.
+            self.assertEqual(
+                [pf.fingerprint for pf in hist_p3.prior_findings], [fp_a, fp_b]
+            )
 
-            # Explicit lifecycle "fixed" evidence marks fp_a resolved even if untouched.
+            # A lifecycle label without a dedicated assessment carries no fix evidence.
             reconciled_explicit = reconcile_prior_findings(
                 prior_head_sha=head2_sha,
                 prior_findings=hist_p3.prior_findings,
@@ -2028,12 +2078,10 @@ class V6FindingHistoryTests(unittest.TestCase):
                     review_status="complete",
                     finding_lifecycles=(FindingLifecycleRecord(fp_a, "fixed"),),
                 ),
-                incremental_changed_paths=(),
+                head_sha=head3_sha,
             )
-            self.assertEqual(reconciled_explicit.resolved_finding_fingerprints, (fp_a,))
-            self.assertEqual(
-                reconciled_explicit.resolutions[0].reason, "explicit_verification"
-            )
+            self.assertEqual(reconciled_explicit.resolved_finding_fingerprints, ())
+            self.assertEqual(len(reconciled_explicit.carried_forward_findings), 2)
 
     def test_out_of_batch_findings_dropped_without_breaking_carried_forward_reconciliation(
         self,
@@ -2079,32 +2127,7 @@ class V6FindingHistoryTests(unittest.TestCase):
             fp_a = finding_lifecycle_for_comment(finding_a).fingerprint
             fp_b = finding_lifecycle_for_comment(finding_b).fingerprint
 
-            prior_envelope = {
-                "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
-                "review_body": "Prior review",
-                "event": "COMMENT",
-                "comments": [],
-                "findings": [
-                    {
-                        **finding_a.to_dict(),
-                        "line": 1,
-                        "side": "RIGHT",
-                        "blocking": True,
-                        "effective_blocking": True,
-                        "needs_human": False,
-                    },
-                    {
-                        **finding_b.to_dict(),
-                        "line": 1,
-                        "side": "RIGHT",
-                        "blocking": True,
-                        "effective_blocking": True,
-                        "needs_human": False,
-                    },
-                ],
-                "review_status": "complete",
-                "finding_classification": "validated-inputs-v1",
-            }
+            prior_envelope = _published_envelope(finding_a, finding_b)
             prior_rec = UnresolvedResultRecord(
                 record_id="res-p1",
                 operation_id="op-p1",
@@ -2118,6 +2141,7 @@ class V6FindingHistoryTests(unittest.TestCase):
                 base_sha=base_sha,
                 head_sha=head2_sha,
                 issue_comments=[_app_issue_comment(comment_id=901, record=prior_rec)],
+                confirmed=(prior_rec,),
             )
             with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
                 ctx = prepare_v6_fresh_analysis_context(
@@ -2169,15 +2193,15 @@ class V6FindingHistoryTests(unittest.TestCase):
             payloads, _ = finalize_v6_fresh_analysis_result(ctx, batch_results)
             envelope = payloads[0]
             self.assertEqual(envelope["findings"], [])
-            self.assertEqual(envelope["resolved_finding_fingerprints"], [fp_b])
+            self.assertEqual(envelope["resolved_finding_fingerprints"], [])
             self.assertEqual(
                 {
                     item["fingerprint"]: item["state"]
                     for item in envelope["finding_lifecycles"]
                 },
-                {fp_a: "still-present", fp_b: "fixed"},
+                {fp_a: "still-present", fp_b: "still-present"},
             )
-            self.assertEqual(len(envelope["carried_forward_findings"]), 1)
+            self.assertEqual(len(envelope["carried_forward_findings"]), 2)
             self.assertEqual(
                 envelope["carried_forward_findings"][0]["fingerprint"], fp_a
             )
@@ -2305,27 +2329,7 @@ class V6FindingHistoryTests(unittest.TestCase):
             fp_alpha = finding_lifecycle_for_comment(comment_alpha).fingerprint
             fp_beta = finding_lifecycle_for_comment(comment_beta).fingerprint
 
-            envelope_p1 = {
-                "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
-                "review_body": "Prior review",
-                "event": "COMMENT",
-                "comments": [
-                    {
-                        "path": "src/alpha.py",
-                        "line": 1,
-                        "side": "RIGHT",
-                        "body": comment_alpha.body,
-                    },
-                    {
-                        "path": "src/beta.py",
-                        "line": 1,
-                        "side": "RIGHT",
-                        "body": comment_beta.body,
-                    },
-                ],
-                "findings": [comment_alpha.to_dict(), comment_beta.to_dict()],
-                "review_status": "complete",
-            }
+            envelope_p1 = _published_envelope(comment_alpha, comment_beta)
             payload_p1 = (envelope_p1,)
             rec_p1 = UnresolvedResultRecord(
                 record_id="res-multi-1",
@@ -2353,6 +2357,7 @@ class V6FindingHistoryTests(unittest.TestCase):
                 base_sha=base_sha,
                 head_sha=head2_sha,
                 issue_comments=[_app_issue_comment(comment_id=901, record=rec_p1)],
+                confirmed=(rec_p1,),
             )
             with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
                 ctx = prepare_v6_fresh_analysis_context(
@@ -2426,17 +2431,17 @@ class V6FindingHistoryTests(unittest.TestCase):
 
             # Reconciliation still accounts for all prior findings across batches.
             envelope = payloads[0]
-            self.assertEqual(envelope["resolved_finding_fingerprints"], [fp_alpha])
+            self.assertEqual(envelope["resolved_finding_fingerprints"], [])
             self.assertEqual(
                 {
                     item["fingerprint"]: item["state"]
                     for item in envelope["finding_lifecycles"]
                 },
-                {fp_alpha: "fixed", fp_beta: "still-present"},
+                {fp_alpha: "still-present", fp_beta: "still-present"},
             )
-            self.assertEqual(len(envelope["carried_forward_findings"]), 1)
+            self.assertEqual(len(envelope["carried_forward_findings"]), 2)
             self.assertEqual(
-                envelope["carried_forward_findings"][0]["fingerprint"], fp_beta
+                envelope["carried_forward_findings"][1]["fingerprint"], fp_beta
             )
 
     def test_carried_forward_blockers_and_decisions_surfaced_in_review_body(

@@ -1,0 +1,263 @@
+"""Bind closed-choice Decision API associations to original threads and current code."""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from typing import TYPE_CHECKING
+
+from review_sensei.decision_configuration import DecisionConfiguration
+from review_sensei.decision_execution import DecisionExecution
+from review_sensei.decision_provider import canonical
+from review_sensei.diff import analyze_diff
+from review_sensei.errors import ReviewSenseiError
+from review_sensei.human_assessment import finding_instance_fingerprint
+from review_sensei.models import ReviewComment, ReviewResult
+from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
+from review_sensei.review_decision_contract import (
+    ReviewDecisionQuestion,
+    ReviewDecisionRequest,
+)
+
+from .v6_finding_history import PriorFindingResolution
+
+if TYPE_CHECKING:
+    from .v6_fresh_analysis import V6FreshAnalysisContext, V6PlannedBatch
+
+_BATCH_SIZE = 6
+
+
+def _current_excerpt(comment: ReviewComment, batches: Sequence[V6PlannedBatch]) -> str:
+    """A line can locate current code. Only the decision model judges equivalence."""
+    if comment.side == "LEFT":
+        return ""
+    for batch in batches:
+        if comment.path not in batch.paths:
+            continue
+        for hunk in analyze_diff(batch.diff_text, allow_incomplete=True).hunk_records:
+            if hunk.new_path != comment.path:
+                continue
+            line = comment.line or hunk.new_start
+            if not hunk.new_start <= line < hunk.new_start + hunk.new_count:
+                continue
+            current = [
+                row[1:]
+                for row in hunk.text.splitlines()[1:]
+                if row.startswith((" ", "+"))
+            ]
+            index = line - hunk.new_start
+            excerpt = "\n".join(current[max(0, index - 2) : index + 3]).strip()
+            if (
+                10 <= len(excerpt.encode()) <= 512
+                and "<!-- reviewsensei:" not in excerpt
+                and any(
+                    row.strip()
+                    and not row.strip().startswith(
+                        ("#", "//", "/*", "*", "import ", "from ")
+                    )
+                    for row in excerpt.splitlines()
+                )
+            ):
+                return excerpt
+    return ""
+
+
+def assess_associations(
+    context: V6FreshAnalysisContext,
+    result: ReviewResult,
+    verified: Mapping[str, PriorFindingResolution],
+    *,
+    remaining_calls: int,
+    timeout_seconds: float,
+) -> tuple[dict[str, PriorFindingResolution], int]:
+    prior = context.prior_findings
+    if not prior or not result.comments:
+        return dict(verified), 0
+    # An unresolved comparison can contradict a proposed fix. It never hides
+    # either original obligation or a new finding from the review.
+    retained = {
+        pf.fingerprint: PriorFindingResolution(
+            pf.fingerprint,
+            context.head_sha,
+            "uncertain",
+            "Equivalence to the new findings could not be established uniquely.",
+        )
+        for pf in prior
+    }
+    settings = getattr(context.service, "decision_configuration", None)
+    provider = getattr(context.service, "decision_provider", None)
+    if (
+        result.review_status != "complete"
+        or not isinstance(settings, DecisionConfiguration)
+        or not settings.enabled
+        or provider is None
+        or not settings.model
+        or (provider.name, provider.model) != (settings.provider, settings.model)
+        or settings.model == context.model_name
+        or remaining_calls <= 0
+        or timeout_seconds <= 0
+    ):
+        return retained, 0
+    budget = getattr(context.service, "budget", None)
+    if not isinstance(budget, ResourceBudget):
+        return retained, 0
+    if timeout_seconds < 0.001:
+        return retained, 0
+    work = DecisionExecution(
+        ResourceBudgetTracker(
+            replace(
+                budget, timeout_ms=min(budget.timeout_ms, int(timeout_seconds * 1000))
+            )
+        ),
+        settings,
+        min(remaining_calls, budget.max_provider_calls),
+    )
+    previous = result.decision_pass or {}
+    counters = {
+        key: previous.get(key, 0)
+        for key in (
+            "calls",
+            "input_bytes",
+            "output_bytes",
+            "output_reserved",
+            "elapsed_ms",
+        )
+    }
+    for key, value in counters.items():
+        if type(value) is not int or value < 0:
+            return retained, 0
+        if key == "elapsed_ms":
+            work.started_ms -= value
+        else:
+            setattr(work, key, value)
+    initial_calls = work.calls
+    old_counts = Counter(p.fingerprint for p in prior)
+    new_counts = Counter(finding_instance_fingerprint(c) for c in result.comments)
+    thread_counts = Counter(p.thread_id for p in prior if p.thread_id)
+    candidates = [pf for pf in prior if old_counts[pf.fingerprint] == 1]
+    # A missing comparison cannot make a competing assignment unique.
+    distinct = Counter[str]()
+    assessed_old = Counter[str]()
+    assessed_new = Counter[str]()
+    links: dict[str, list[PriorFindingResolution]] = defaultdict(list)
+    claimed = Counter[str]()
+    for comment in result.comments:
+        if (
+            work.calls >= settings.max_calls
+            or work.tracker.provider_calls >= work.total_call_limit
+        ):
+            break
+        new_id = finding_instance_fingerprint(comment)
+        if new_counts[new_id] != 1:
+            continue
+        try:
+            excerpt = _current_excerpt(comment, context.planned_batches)
+        except ReviewSenseiError:
+            continue
+        # The closed choices bind a positive decision to one concrete line of the
+        # supplied current code. A model cannot invent a witness or a target ID.
+        witnesses = {
+            f"same_at_{index}": line.strip()
+            for index, line in enumerate(excerpt.splitlines(), 1)
+            if len(line.strip()) >= 10
+            and not line.strip().startswith(("#", "//", "/*", "*", "import ", "from "))
+        }
+        if not witnesses:
+            continue
+        for i in range(0, len(candidates), _BATCH_SIZE):
+            if (
+                work.calls >= settings.max_calls
+                or work.tracker.provider_calls >= work.total_call_limit
+                or work.remaining_seconds() <= 0
+            ):
+                break
+            group = candidates[i : i + _BATCH_SIZE]
+            subjects = {f"old{j}": pf for j, pf in enumerate(group)}
+            state = {
+                "repository": f"{context.owner}/{context.repo}",
+                "pull_request": context.pull_request,
+                "head_sha": context.head_sha,
+                "new_finding": {
+                    "id": new_id,
+                    "path": comment.path,
+                    "line": comment.line,
+                    "claim": comment.body,
+                    "current_code": excerpt,
+                    "witnesses": witnesses,
+                },
+                "prior_findings": {
+                    key: {
+                        "id": pf.fingerprint,
+                        "instance": pf.instance,
+                        "claim": pf.body,
+                        "path": pf.path,
+                        "line": pf.line,
+                        "thread_id": pf.thread_id,
+                        "prior_head_sha": pf.prior_head_sha,
+                    }
+                    for key, pf in subjects.items()
+                },
+            }
+            before = work.calls
+            try:
+                request = ReviewDecisionRequest(
+                    canonical(state),
+                    tuple(
+                        ReviewDecisionQuestion(
+                            key,
+                            key,
+                            f"Do new_finding and {key} concern the same operation, failure condition and consequence? Select its code witness from new_finding.witnesses only if it demonstrates that shared failure. Select distinct_operations for different defects or uncertain otherwise.",
+                            (*witnesses, "distinct_operations", "uncertain"),
+                        )
+                        for key in subjects
+                    ),
+                    settings.provider or "",
+                    settings.model,
+                )
+                response = provider.evaluate(request, work)
+                response.validate(request)
+                if (
+                    work.calls != before + 1
+                    or response.actual_model == context.model_name
+                ):
+                    break
+            except (ReviewSenseiError, OSError, TypeError, ValueError):
+                continue
+            for answer in response.answers:
+                pf = subjects[answer.name]
+                if answer.choice == "uncertain":
+                    continue
+                assessed_old[pf.fingerprint] += 1
+                assessed_new[new_id] += 1
+                if answer.choice == "distinct_operations":
+                    distinct[pf.fingerprint] += 1
+                else:
+                    claimed[new_id] += 1
+                    links[pf.fingerprint].append(
+                        PriorFindingResolution(
+                            pf.fingerprint,
+                            context.head_sha,
+                            "still_present",
+                            f"The current operation {witnesses[answer.choice]!r} exhibits the reported failure: {comment.body}",
+                            comment.path,
+                            excerpt,
+                            new_id,
+                        )
+                    )
+    for pf in candidates:
+        fp = pf.fingerprint
+        if distinct[fp] == len(result.comments) and fp in verified:
+            retained[fp] = verified[fp]
+        elif len(links[fp]) == 1 and assessed_old[fp] == len(result.comments):
+            association = links[fp][0]
+            linked_id = association.new_finding_id
+            if (
+                pf.thread_id
+                and thread_counts[pf.thread_id] == 1
+                and linked_id is not None
+                and claimed[linked_id] == 1
+                and assessed_new[linked_id] == len(prior)
+            ):
+                retained[fp] = association
+    return retained, work.calls - initial_calls
