@@ -2194,6 +2194,27 @@ class InstalledFindingEquivalenceQualificationTests(unittest.TestCase):
             for backend in ("Ollama", "SystemOne"):
                 self.assertIn(f"{backend}FindingEquivalenceTests.test_", result.stderr)
 
+            # The ordinary test file also runs cases outside the wheel qualifier.
+            # -E excludes PYTHONPATH while preserving normal script imports.
+            selected = "test_unsupported_file_preserves_published_blocker"
+            ordinary = subprocess.run(
+                [
+                    str(venv / "bin/python"),
+                    "-E",
+                    str(ROOT / "tests/test_v6_prior_disposition_delivery.py"),
+                    "-v",
+                    "-k",
+                    selected,
+                ],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(ordinary.returncode, 0, ordinary.stderr)
+            self.assertIn(f"PriorDispositionDeliveryTests.{selected}", ordinary.stderr)
+            self.assertIn("Ran 1 test ", ordinary.stderr)
+
 
 class V6OneWriterWorkerQualificationTests(unittest.TestCase):
     """End-to-end acceptance checks for ReviewSensei v6 coordinator + wheel runner."""
@@ -4381,6 +4402,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         pr = self.gh_state.ensure_pr(number)
         self.gh_state.trees[(BASE_SHA, True)]["tree"] = []
         decision_requests = []
+        verification_heads = []
         review_comment = {}
 
         def answer_decision(state):
@@ -4407,6 +4429,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                     result = answer_decision(state)
                 elif wire["model"] == "fixture-review":
                     if "<untrusted-candidate-findings>" in wire["prompt"]:
+                        verification_heads.append(pr["head_sha"])
                         result = {"head_sha": pr["head_sha"], "assessments": []}
                     else:
                         result = {
@@ -4541,6 +4564,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self.assertCountEqual(
             [state["head_sha"] for state in triages], [HEAD_SHA, HEAD_SHA_B]
         )
+        self.assertEqual(verification_heads, [HEAD_SHA_B])
         first_triage = next(state for state in triages if state["head_sha"] == HEAD_SHA)
         ((association, association_schema),) = associations
         self.assertEqual(association["head_sha"], HEAD_SHA_B)

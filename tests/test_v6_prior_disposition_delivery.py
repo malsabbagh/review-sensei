@@ -8,11 +8,18 @@ import hashlib
 import io
 import json
 import os
+import sys
+import unittest
 from dataclasses import replace
 from http.client import IncompleteRead
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
+
+if __name__ == "__main__" and not __package__:
+    # Direct file execution puts tests/ on sys.path. Sibling fixtures use tests.*.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from review_sensei_github.v6_credential_matrix import WORKFLOW_READ_ONLY_SCOPES
 from review_sensei_github.v6_finding_history import load_prior_finding_history
@@ -905,14 +912,4 @@ decision:
 
 
 if __name__ == "__main__":
-    import subprocess
-    import sys
-    from pathlib import Path
-
-    runner = (
-        Path(__file__).resolve().parents[1]
-        / "scripts/qualify_v6_finding_equivalence.py"
-    )
-    raise SystemExit(
-        subprocess.call([sys.executable, "-I", str(runner), *sys.argv[1:]])
-    )
+    unittest.main()
