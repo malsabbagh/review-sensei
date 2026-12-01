@@ -18,6 +18,7 @@ import re
 import threading
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from importlib.resources import files as package_files
 from typing import Any, Protocol, runtime_checkable
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
@@ -2106,7 +2107,12 @@ class SetupPlanBuilder:
             raise GitHubSetupError("Setup branch name is invalid")
         if not title.strip():
             raise GitHubSetupError("Setup pull request title must be non-empty")
-        self.public_workflow_tag = _validate_public_workflow_tag(public_workflow_tag)
+        validated_tag = _validate_public_workflow_tag(public_workflow_tag)
+        if not legacy_v3 and validated_tag == "v6":
+            raise GitHubSetupError(
+                "use the v6 Worker or the v6 migration CLI for a v6 setup proposal"
+            )
+        self.public_workflow_tag = validated_tag
         self._legacy_v3 = legacy_v3
         self.public_workflow_sha: str | None
         if legacy_v3:
@@ -3034,12 +3040,13 @@ class CallerDriftReport:
     stale_sections: tuple[str, ...]
     recovery_inputs_enabled: bool
     customizations: dict[str, object]
+    target_contract_version: str = CALLER_CONTRACT_VERSION
 
     def to_dict(self) -> dict[str, object]:
         return {
             "setup_version": self.setup_version,
             "contract_version": self.contract_version,
-            "target_contract_version": CALLER_CONTRACT_VERSION,
+            "target_contract_version": self.target_contract_version,
             "is_current": self.is_current,
             "stale_sections": list(self.stale_sections),
             "recovery_inputs_enabled": self.recovery_inputs_enabled,
@@ -3223,6 +3230,59 @@ def _extract_caller_customizations(content: str) -> dict[str, object]:
     return customizations
 
 
+_V6_CALLER_REF = f"{PUBLIC_REPOSITORY}/.github/workflows/review-sensei-v6.yml@"
+_V6_CALLER_USES_RE = re.compile(
+    rf"^[ \t]*(?:-[ \t]*)?uses:[ \t]*{re.escape(_V6_CALLER_REF)}",
+    re.MULTILINE,
+)
+_V6_RECEIPT_HEADER = re.compile(
+    r"\A# ReviewSensei v6 installation ID: [1-9][0-9]*\n"
+    r"# ReviewSensei v6 repository ID: [1-9][0-9]*\n"
+    r"# ReviewSensei v6 enrollment receipt: [A-Za-z0-9_-]{43}\n"
+)
+
+
+def _v6_caller() -> str:
+    # Offline setup runs in third-party checkouts where review-sensei-v6.yml is absent;
+    # workflow_sha256 against the signed v6 tag is verified by the Worker and migrate CLI,
+    # while tests.test_v6_setup_contract verifies both digests against the repo source.
+    fixtures = package_files("review_sensei_github").joinpath("fixtures")
+    contract = json.loads(fixtures.joinpath("v6-setup-contract.json").read_bytes())
+    if not isinstance(contract, dict):
+        raise GitHubSetupError("v6_setup_caller_contract_mismatch")
+    workflow_path = contract.get("workflow_path")
+    workflow_sha256 = contract.get("workflow_sha256")
+    caller_sha256 = contract.get("caller_sha256")
+    if (
+        not isinstance(workflow_path, str)
+        or not workflow_path
+        or workflow_path.startswith("/")
+        or ".." in workflow_path.split("/")
+        or not workflow_path.endswith((".yml", ".yaml"))
+        or not isinstance(workflow_sha256, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", workflow_sha256)
+        or not isinstance(caller_sha256, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", caller_sha256)
+    ):
+        raise GitHubSetupError("v6_setup_caller_contract_mismatch")
+    caller = fixtures.joinpath("v6-caller.yml").read_bytes()
+    if hashlib.sha256(caller).hexdigest() != caller_sha256:
+        raise GitHubSetupError("v6_setup_caller_contract_mismatch")
+    caller_text = caller.decode("utf-8")
+    if f"    uses: {PUBLIC_REPOSITORY}/{workflow_path}@v6\n" not in caller_text:
+        raise GitHubSetupError("v6_setup_caller_contract_mismatch")
+    return caller_text
+
+
+def _is_managed_v6_predecessor(content: str) -> bool:
+    return (
+        _looks_like_managed_v5_setup(WORKFLOW_PATH, content)
+        or _looks_like_managed_v4_setup(WORKFLOW_PATH, content)
+        or _looks_like_managed_v3_setup(WORKFLOW_PATH, content)
+        or _looks_like_legacy_setup(WORKFLOW_PATH, content)
+    )
+
+
 def inspect_installed_caller_drift(
     content: str,
     *,
@@ -3232,6 +3292,29 @@ def inspect_installed_caller_drift(
 
     _validate_public_workflow_tag(public_workflow_tag)
     setup_version = _setup_marker_version(content)
+    if _V6_RECEIPT_HEADER.sub("", content, count=1) == _v6_caller():
+        return CallerDriftReport(
+            setup_version=setup_version,
+            contract_version="v6",
+            target_contract_version="v6",
+            is_current=True,
+            stale_sections=(),
+            recovery_inputs_enabled=False,
+            customizations={},
+        )
+    if (
+        _V6_CALLER_USES_RE.search(content) is not None
+        or _V6_RECEIPT_HEADER.match(content) is not None
+    ):
+        return CallerDriftReport(
+            setup_version=setup_version,
+            contract_version="unknown",
+            target_contract_version="v6",
+            is_current=False,
+            stale_sections=("v6_caller",),
+            recovery_inputs_enabled=False,
+            customizations={},
+        )
     stale: list[str] = []
 
     if (
@@ -3301,10 +3384,23 @@ def inspect_installed_caller_drift(
     else:
         contract_version = "5.1"
 
+    if public_workflow_tag == "v6" and _is_managed_v6_predecessor(content):
+        return CallerDriftReport(
+            setup_version=setup_version,
+            contract_version=contract_version,
+            target_contract_version="v6",
+            is_current=False,
+            stale_sections=tuple(stale) if stale else ("v6_caller",),
+            recovery_inputs_enabled=recovery_inputs_enabled,
+            customizations=customizations,
+        )
+
     return CallerDriftReport(
         setup_version=setup_version,
         contract_version=contract_version,
-        is_current=(setup_version == SETUP_VERSION and not stale),
+        is_current=(
+            setup_version == SETUP_VERSION and not stale and public_workflow_tag != "v6"
+        ),
         stale_sections=tuple(stale),
         recovery_inputs_enabled=recovery_inputs_enabled,
         customizations=customizations,
@@ -3319,11 +3415,18 @@ def migrate_caller_preserving_customizations(
 ) -> tuple[str, str]:
     """Migrate an installed caller while preserving runner, checkout, and secret pins."""
 
-    import difflib
-
     drift = inspect_installed_caller_drift(
         content, public_workflow_tag=public_workflow_tag
     )
+    if public_workflow_tag == "v6" or drift.target_contract_version == "v6":
+        if drift.target_contract_version == "v6" and drift.is_current:
+            return content, ""
+        if public_workflow_tag != "v6" or not _is_managed_v6_predecessor(content):
+            raise GitHubSetupError(
+                "unrecognized caller; v6 migration requires an exact managed workflow"
+            )
+        target = _v6_caller()
+        return target, _caller_diff(content, target)
     if _caller_job_setting_bounds(content.splitlines(), setting="with") is None:
         raise GitHubSetupError(
             "caller has no supported with mapping; refusing migration"
@@ -3383,7 +3486,13 @@ def migrate_caller_preserving_customizations(
         ]
         target = "\n".join(target_lines) + "\n"
 
-    diff = "".join(
+    return target, _caller_diff(content, target)
+
+
+def _caller_diff(content: str, target: str) -> str:
+    import difflib
+
+    return "".join(
         difflib.unified_diff(
             content.splitlines(keepends=True),
             target.splitlines(keepends=True),
@@ -3391,7 +3500,6 @@ def migrate_caller_preserving_customizations(
             tofile=f"b/{WORKFLOW_PATH}",
         )
     )
-    return target, diff
 
 
 def inspect_local_trigger_override(content: str) -> TriggerOverrideDriftReport:

@@ -1,3 +1,4 @@
+import v6Contract from "../../../packages/python/review-sensei-github/src/review_sensei_github/fixtures/v6-setup-contract.json";
 import {
   V6_ONBOARDING_PAUSED_CODE,
   V6_ONBOARDING_TAG,
@@ -15,12 +16,14 @@ import {
   GitHubApi,
   type GitHubApiResponse,
   type InstallationToken,
+  type PublicWorkflowRuntimeShas,
   type JsonObject,
 } from "./github-api";
 import {
   CONFIG_PATH,
   DEFAULT_PUBLIC_WORKFLOW_TAG,
   LEGACY_CONFIG_PATH,
+  PUBLIC_REPOSITORY,
   SETUP_FILE_PATHS,
   SETUP_PULL_REQUEST_TITLE,
   SETUP_UNINSTALL_WORKFLOW_PATH,
@@ -641,7 +644,7 @@ function decodeRepositoryFile(data: unknown): string {
     throw new GitHubSetupError("GitHub setup file exceeded the configured size limit");
   }
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch {
     throw new GitHubSetupError("GitHub setup file was not valid UTF-8");
   }
@@ -754,14 +757,19 @@ export class GitHubSetupService {
       onboarding === null && v6EnabledRepositories(this.env).size === 0 && configuredV6Tag !== null
         ? validatePublicWorkflowTag(configuredV6Tag)
         : undefined;
-    // Validate that the tag exists before creating a caller that follows it.
-    // The tag itself is the release channel; the broker resolves it again when
-    // a workflow requests a capability.
-    await this.resolvePublicWorkflowSha(defaultV6Tag ?? publicWorkflowTag);
+    if (defaultV6Tag === undefined && publicWorkflowTag === "v6") {
+      throw new GitHubSetupError("v6_setup_caller_contract_mismatch");
+    }
     const setupFiles =
       defaultV6Tag !== undefined
         ? buildV6SetupFiles(defaultV6Tag)
         : buildSetupFiles(publicWorkflowTag);
+    if (defaultV6Tag !== undefined) {
+      const runtime = await this.github.publicWorkflowRuntimeShas(defaultV6Tag);
+      await this.requireV6CallerContract(defaultV6Tag, setupFiles[0].content, runtime);
+    } else {
+      await this.resolvePublicWorkflowSha(publicWorkflowTag);
+    }
     const results: SetupResult[] = [];
     const requestedPermissions: Record<string, string> = {
       contents: "write",
@@ -853,6 +861,34 @@ export class GitHubSetupService {
     }
   }
 
+  private async requireV6CallerContract(tag: string, caller: string, runtime: PublicWorkflowRuntimeShas): Promise<void> {
+    const source = validatePublicWorkflowSha(runtime.commitSha);
+    const tagObject = validatePublicWorkflowSha(runtime.refSha);
+    const uses = `    uses: ${PUBLIC_REPOSITORY}/${v6Contract.workflow_path}@`;
+    const binding = uses + tag + "\n";
+    // The receipt variant adds exactly three comment lines to the same callable.
+    const invocation = caller.replace(/^# ReviewSensei v6 installation ID: [1-9][0-9]*\n# ReviewSensei v6 repository ID: [1-9][0-9]*\n# ReviewSensei v6 enrollment receipt: [A-Za-z0-9_-]{43}\n/, "");
+    if (!invocation.includes(binding) || await sha256Hex(invocation.replace(binding, uses + "v6\n")) !== v6Contract.caller_sha256) {
+      throw new GitHubSetupError("v6_setup_caller_contract_mismatch");
+    }
+    if (tagObject === source) throw new GitHubSetupError("v6_setup_runner_identity_unverified");
+    // Read public release data with the public-read credential only. The downstream
+    // installation's setup token has no role in identifying the called source.
+    const token = this.env.PUBLIC_WORKFLOW_READ_TOKEN?.trim() || undefined;
+    const repo = `/repos/${PUBLIC_REPOSITORY}`;
+    const record = requireSuccessful(await this.request("GET", `${repo}/git/tags/${tagObject}`, token));
+    if (!isObject(record) || record.sha !== tagObject || record.tag !== tag ||
+        !isObject(record.object) || record.object.type !== "commit" || record.object.sha !== source ||
+        !isObject(record.verification) || record.verification.verified !== true) {
+      throw new GitHubSetupError("v6_setup_runner_identity_unverified");
+    }
+    const response = await this.request("GET", `${repo}/contents/${v6Contract.workflow_path}?ref=${source}`, token);
+    const workflow = decodeRepositoryFile(requireSuccessful(response));
+    if (await sha256Hex(workflow) !== v6Contract.workflow_sha256) {
+      throw new GitHubSetupError("v6_setup_runner_contract_mismatch");
+    }
+  }
+
   private async ensureSetupPullRequest(
     repository: string,
     installationToken: string,
@@ -907,6 +943,7 @@ export class GitHubSetupService {
         const receipt = await generateOnboardingReceipt(this.env, policy, { installationId, repositoryId, repository: slug });
         setupFiles = buildV6NewInstallSetupFiles(receipt, installationId, repositoryId);
         v6Caller = setupFiles[0];
+        await this.requireV6CallerContract(V6_ONBOARDING_TAG, v6Caller.content, runtime);
         publicWorkflowTag = V6_ONBOARDING_TAG;
         branch = installBranch;
         // Pin both inspection and the proposed change to one default-branch commit.
@@ -931,10 +968,11 @@ export class GitHubSetupService {
         setupFiles = [v6Caller];
       }
     } else if (defaultV6Tag !== undefined) {
-      const v6SetupFiles = buildV6SetupFiles(defaultV6Tag);
+      const v6SetupFiles = setupFiles;
       v6Caller = v6SetupFiles[0];
       publicWorkflowTag = defaultV6Tag;
-      const files = await this.readSetupFiles(repository, installationToken, baseBranch);
+      baseSha = await this.defaultHeadSha(repository, installationToken, baseBranch);
+      const files = await this.readSetupFiles(repository, installationToken, baseSha);
       const caller = files[SETUP_WORKFLOW_PATH];
       if (caller === v6Caller.content) return { repository, status: "skipped_current" };
       if (!Object.values(files).every((content) => content === null)) {
@@ -1418,7 +1456,7 @@ export class GitHubSetupService {
   private async request(
     method: string,
     path: string,
-    token: string,
+    token: string | undefined,
     body?: JsonObject,
   ): Promise<GitHubApiResponse> {
     try {

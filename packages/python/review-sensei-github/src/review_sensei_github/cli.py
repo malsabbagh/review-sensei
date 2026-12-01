@@ -210,7 +210,7 @@ def _setup(arguments: list[str]) -> int:
     parser.add_argument(
         "--public-workflow-tag",
         default=DEFAULT_PUBLIC_WORKFLOW_TAG,
-        help="Reusable workflow tag (default: v5).",
+        help="Use v6 to upgrade an exact managed caller to the v6 workflow (default for older callers: v5).",
     )
     parser.add_argument("--json", action="store_true", dest="as_json")
     parsed = parser.parse_args(arguments)
@@ -222,7 +222,11 @@ def _setup(arguments: list[str]) -> int:
             if parsed.workflow_file is not None
             else (parsed.context_root / WORKFLOW_PATH)
         )
-        content = workflow_path.read_text(encoding="utf-8")
+        content = (
+            workflow_path.read_bytes().decode("utf-8")
+            if parsed.public_workflow_tag == "v6"
+            else workflow_path.read_text(encoding="utf-8")
+        )
         drift = inspect_installed_caller_drift(
             content, public_workflow_tag=parsed.public_workflow_tag
         )
@@ -230,8 +234,12 @@ def _setup(arguments: list[str]) -> int:
             migrated, diff_text = migrate_caller_preserving_customizations(
                 content, public_workflow_tag=parsed.public_workflow_tag
             )
-            if parsed.write:
-                workflow_path.write_text(migrated, encoding="utf-8")
+            written = bool(parsed.write and diff_text)
+            if written:
+                if drift.target_contract_version == "v6":
+                    workflow_path.write_bytes(migrated.encode("utf-8"))
+                else:
+                    workflow_path.write_text(migrated, encoding="utf-8")
             if parsed.as_json:
                 sys.stdout.write(
                     json.dumps(
@@ -239,7 +247,7 @@ def _setup(arguments: list[str]) -> int:
                             "drift": drift.to_dict(),
                             "diff": diff_text,
                             "migrated": migrated,
-                            "written": bool(parsed.write),
+                            "written": written,
                         },
                         indent=2,
                         sort_keys=True,

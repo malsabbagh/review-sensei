@@ -11,3 +11,11 @@ evaluation/v1/** text eol=lf
 tests/fixtures/standalone-smoke/blocking-review.patch text eol=lf
 # Keep the reviewed registry-only workflow bytes stable on every checkout.
 .github/workflows/review-sensei-run.yml text eol=lf
+# Contract fixtures and official v6 callers are compared as UTF-8 bytes.
+.github/workflows/review-sensei-review.yml text eol=lf
+.github/workflows/review-sensei-v6.yml text eol=lf
+.agents/skills/migrate-reviewsensei-v6/resources/review-sensei-review-v6.yml text eol=lf
+packages/python/review-sensei-github/src/review_sensei_github/fixtures/v6-caller.yml text eol=lf
+deploy/cloudflare/fixtures/*caller.yml text eol=lf
+deploy/cloudflare/fixtures/released-v4-resolve-trigger-runner-switch.yml text eol=lf
+examples/github-actions/review-sensei-review.yml text eol=lf
