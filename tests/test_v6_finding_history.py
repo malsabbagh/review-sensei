@@ -25,6 +25,7 @@ from review_sensei_github.v6_finding_history import (
     MAX_EVIDENCE_EXCERPT_BYTES,
     MAX_RATIONALE_BYTES,
     PriorFinding,
+    PriorFindingResolution,
     _bound_incremental_diff_with_paths,
     carried_forward_target,
     fixed_prior_rows,
@@ -395,13 +396,15 @@ class V6FindingHistoryTests(unittest.TestCase):
                 findings_payload=payloads,
                 required_evidence_digests=(),
             )
+            markers, review = _publication(rec, 10000)
             transport = _HistoryGitTransport(
                 commits={},
                 trees={},
                 blobs={},
                 pr_base_sha=head,
                 pr_head_sha="2" * 40,
-                issue_comments=[_app_issue_comment(comment_id=1, record=rec)],
+                issue_comments=[_app_issue_comment(comment_id=1, record=rec), *markers],
+                pr_reviews=[review],
             )
             history = load_prior_finding_history(
                 owner=OWNER,
@@ -431,7 +434,7 @@ class V6FindingHistoryTests(unittest.TestCase):
             )
             self.assertEqual(
                 {p.body for p in reconciliation.carried_forward_findings},
-                {first.body, human.body},
+                {first.body, advisory.body, human.body},
             )
             self.assertEqual(reconciliation.resolved_finding_fingerprints, ())
             self.assertEqual(
@@ -849,16 +852,20 @@ class V6FindingHistoryTests(unittest.TestCase):
                 finding_lifecycles=(FindingLifecycleRecord(fp, "fixed"),),
             ),
         )
-        # Sibling 1 matched via exact instance, sibling 2 via exact prose across a
-        # line shift, and sibling 3 was neither heuristically absorbed nor resolved.
+        # Sibling group cannot be implicitly absorbed or group-resolved; all
+        # three prior findings stay carried forward until verified individually.
         self.assertEqual(
             [pf.body for pf in result.carried_forward_findings],
-            [sib_unmatched.body],
+            [sib_exact.body, sib_shifted.body, sib_unmatched.body],
         )
         self.assertEqual(result.resolved_finding_fingerprints, ())
         self.assertEqual(
-            [r.reason for r in result.resolutions],
-            ["re_reported", "re_reported", "untouched"],
+            [r.status for r in result.resolutions],
+            ["uncertain", "uncertain", "uncertain"],
+        )
+        self.assertIn(
+            FindingLifecycleRecord(fp, "still-present"),
+            result.finding_lifecycles,
         )
 
     def test_reconcile_resolves_conflicting_review_and_incremental_renames(
@@ -873,9 +880,6 @@ class V6FindingHistoryTests(unittest.TestCase):
             merged_result=ReviewResult(
                 "Clean", (), "fixture", review_status="complete"
             ),
-            incremental_changed_paths=("src/a.py", "src/c.py"),
-            incremental_changed_lines={"src/c.py": frozenset({20})},
-            incremental_removed_paths=("src/a.py",),
             incremental_renames={"src/a.py": "src/c.py"},
             review_renames={"src/a.py": "src/b.py"},
         )
@@ -888,25 +892,73 @@ class V6FindingHistoryTests(unittest.TestCase):
         prior = PriorFinding(
             "a" * 64, "src/old.py", 10, "RIGHT", "Fix line 10.", blocking=True
         )
-        result = reconcile_prior_findings(
+        unverified = reconcile_prior_findings(
             prior_head_sha="1" * 40,
+            head_sha="2" * 40,
             prior_findings=(prior,),
             merged_result=ReviewResult(
                 "Clean", (), "fixture", review_status="complete"
             ),
-            incremental_changed_paths=("src/old.py", "src/new.py"),
-            incremental_deleted_lines={"src/old.py": frozenset({10})},
             review_renames={"src/old.py": "src/new.py"},
         )
-        self.assertEqual(result.carried_forward_findings, ())
-        self.assertEqual(result.resolved_finding_fingerprints, ("a" * 64,))
+        self.assertEqual(
+            [p.path for p in unverified.carried_forward_findings], ["src/new.py"]
+        )
+        self.assertEqual(unverified.resolved_finding_fingerprints, ())
+
+        # Unsupported new path still blocks explicit fix resolution after rename.
+        blocked_renamed = reconcile_prior_findings(
+            prior_head_sha="1" * 40,
+            head_sha="2" * 40,
+            prior_findings=(prior,),
+            merged_result=ReviewResult(
+                "Clean", (), "fixture", review_status="complete"
+            ),
+            assessments={
+                "a" * 64: PriorFindingResolution(
+                    fingerprint="a" * 64,
+                    head_sha="2" * 40,
+                    status="fixed",
+                    reason="Added validation check on renamed path.",
+                    evidence_path="src/new.py",
+                    evidence_excerpt="+if value is None:\n+    raise ValueError('bad')",
+                )
+            },
+            unsupported_paths=("src/new.py",),
+            review_renames={"src/old.py": "src/new.py"},
+        )
+        self.assertEqual(
+            [p.path for p in blocked_renamed.carried_forward_findings], ["src/new.py"]
+        )
+        self.assertEqual(blocked_renamed.resolved_finding_fingerprints, ())
+
+        verified = reconcile_prior_findings(
+            prior_head_sha="1" * 40,
+            head_sha="2" * 40,
+            prior_findings=(prior,),
+            merged_result=ReviewResult(
+                "Clean", (), "fixture", review_status="complete"
+            ),
+            assessments={
+                "a" * 64: PriorFindingResolution(
+                    fingerprint="a" * 64,
+                    head_sha="2" * 40,
+                    status="fixed",
+                    reason="Added validation check on renamed path.",
+                    evidence_path="src/new.py",
+                    evidence_excerpt="+if value is None:\n+    raise ValueError('bad')",
+                )
+            },
+            review_renames={"src/old.py": "src/new.py"},
+        )
+        self.assertEqual(verified.carried_forward_findings, ())
+        self.assertEqual(verified.resolved_finding_fingerprints, ("a" * 64,))
 
     def test_reconcile_review_renames_only_with_changed_lines_on_other_lines(
         self,
     ) -> None:
         # A PR-wide review_renames-only FILE finding with no changed/deleted lines
-        # and a line finding whose new path only modified unrelated lines must both
-        # carry forward cleanly (never falsely marked fixed).
+        # and a line finding on a renamed path both carry forward cleanly.
         file_prior = PriorFinding(
             "a" * 64, "old.txt", None, "FILE", "Include the date.", blocking=True
         )
@@ -919,8 +971,6 @@ class V6FindingHistoryTests(unittest.TestCase):
             merged_result=ReviewResult(
                 "Clean", (), "fixture", review_status="complete"
             ),
-            incremental_changed_paths=("new.txt", "src/new.py"),
-            incremental_changed_lines={"src/new.py": frozenset({50})},
             review_renames={"old.txt": "new.txt", "src/old.py": "src/new.py"},
         )
         self.assertEqual(result.resolved_finding_fingerprints, ())
@@ -975,6 +1025,7 @@ class V6FindingHistoryTests(unittest.TestCase):
                 base_sha=head1_sha,
                 head_sha=head2_sha,
                 issue_comments=[_app_issue_comment(comment_id=1, record=rec)],
+                confirmed=(rec,),
             )
 
             class _CompareFailTransport:
@@ -999,6 +1050,7 @@ class V6FindingHistoryTests(unittest.TestCase):
             self.assertIn("src/dup_a.py", history.incremental_removed_paths)
             reconciled = reconcile_prior_findings(
                 prior_head_sha=head1_sha,
+                head_sha=head2_sha,
                 prior_findings=(
                     *history.prior_findings,
                     PriorFinding(
@@ -1013,20 +1065,13 @@ class V6FindingHistoryTests(unittest.TestCase):
                 merged_result=ReviewResult(
                     "Clean", (), "fixture", review_status="complete"
                 ),
-                incremental_changed_paths=history.incremental_changed_paths,
-                incremental_changed_lines=history.incremental_changed_lines,
-                incremental_deleted_lines=history.incremental_deleted_lines,
-                incremental_removed_paths=history.incremental_removed_paths,
                 incremental_renames=history.incremental_renames,
             )
             self.assertEqual(
                 [pf.path for pf in reconciled.carried_forward_findings],
-                ["src/unique_new.py"],
+                ["src/unique_new.py", "src/dup_a.py"],
             )
-            self.assertEqual(
-                reconciled.resolved_finding_fingerprints,
-                (finding_lifecycle_for_comment(prior_dup).fingerprint,),
-            )
+            self.assertEqual(reconciled.resolved_finding_fingerprints, ())
 
     def test_verified_rename_only_does_not_resolve_a_file_finding(self) -> None:
         prior = PriorFinding(
@@ -1034,11 +1079,7 @@ class V6FindingHistoryTests(unittest.TestCase):
         )
         for proof in (
             {"incremental_renames": {"old.txt": "new.txt"}},
-            {
-                "review_renames": {"old.txt": "new.txt"},
-                "incremental_removed_paths": ("old.txt",),
-                "incremental_changed_lines": {"new.txt": frozenset({1})},
-            },
+            {"review_renames": {"old.txt": "new.txt"}},
         ):
             with self.subTest(proof=proof):
                 result = reconcile_prior_findings(
@@ -1047,7 +1088,6 @@ class V6FindingHistoryTests(unittest.TestCase):
                     merged_result=ReviewResult(
                         "Clean", (), "fixture", review_status="complete"
                     ),
-                    incremental_changed_paths=("old.txt", "new.txt"),
                     **proof,
                 )
                 self.assertEqual(result.resolved_finding_fingerprints, ())
@@ -1073,14 +1113,19 @@ class V6FindingHistoryTests(unittest.TestCase):
                 "fixture",
                 review_status="complete",
             ),
-            incremental_changed_paths=("old.py", "new.py"),
             incremental_renames={"old.py": "new.py"},
         )
-        self.assertEqual(result.carried_forward_findings, ())
+        self.assertEqual(
+            [(pf.path, pf.body) for pf in result.carried_forward_findings],
+            [("new.py", "Check invariants.")],
+        )
         self.assertEqual(result.resolved_finding_fingerprints, ())
         self.assertEqual(len(result.resolutions), 1)
-        self.assertEqual(result.resolutions[0].status, "still-present")
-        self.assertEqual(result.resolutions[0].reason, "re_reported")
+        self.assertEqual(result.resolutions[0].status, "uncertain")
+        self.assertIn(
+            FindingLifecycleRecord("a" * 64, "still-present"),
+            result.finding_lifecycles,
+        )
 
     def test_finding_targets_aliases_verified_false_preserves_collision_only(
         self,
