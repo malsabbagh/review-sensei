@@ -1302,6 +1302,7 @@ def _published_prior_finding(
                 return replace(finding, needs_human=human == "true")
         # A legacy formatter may have wrapped the explanation. Its scoped
         # classification is still evidence, but never reuse an unverified ID.
+        fields.pop("fingerprint", None)
         fields["body"] = explanation
     return PriorFinding.from_mapping(fields, prior_head_sha=head)
 
@@ -1773,14 +1774,20 @@ def reconcile_prior_findings(
     changed_paths_set = set(incremental_changed_paths)
     removed_paths_set = set(incremental_removed_paths)
 
-    # Carry the current spelling into the next head. The original lifecycle
-    # digest and prior-head provenance remain available as historical aliases.
-    renames = {**review_renames, **incremental_renames}
+    # Prefer verified incremental renames when both maps conflict on the same
+    # source or target path; derive unverified_moves from the resolved map.
+    incremental_targets = set(incremental_renames.values())
+    renames = {
+        old: new
+        for old, new in review_renames.items()
+        if old not in incremental_renames and new not in incremental_targets
+    }
+    renames.update(incremental_renames)
     # A PR-wide rename can bind the old finding to a current path. A whole-file
     # delete/add from a fallback comparison does not prove that its lines changed.
     unverified_moves = {
         new
-        for old, new in review_renames.items()
+        for old, new in renames.items()
         if old in removed_paths_set and old not in incremental_renames
     }
     prior_findings = _distinct_prior_findings(
@@ -1796,7 +1803,7 @@ def reconcile_prior_findings(
         for c in merged_result.comments
     ]
     exact_instances = {finding_instance_fingerprint(c) for c in normalized_comments}
-    available = prior_by_instance.keys() - exact_instances
+    available = set(prior_by_instance.keys() - exact_instances)
     matched_instances: set[str] = set()
     active_groups: set[str] = set()
     renamed_from = {new: old for old, new in incremental_renames.items()}

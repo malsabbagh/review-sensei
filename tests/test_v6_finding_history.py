@@ -400,9 +400,17 @@ class V6FindingHistoryTests(unittest.TestCase):
         instance = finding_instance_fingerprint(
             ReviewComment("report.txt", None, rows[0]["body"], side="FILE")
         )
+        # Hand-written legacy rendered body using the lifecycle RS-id instead of
+        # the instance RS-id, followed by an Optional findings section.
         body = (
-            body.replace(finding_identifier(instance), finding_identifier(fp))
-            + "\n\n### Optional findings\n\nKeep this note."
+            "Overview\n\n"
+            "### Carried-forward required fixes\n\n"
+            "Unresolved blocking findings carried forward from prior review(s):\n\n"
+            f"**{finding_identifier(fp)} — report.txt**\n\n"
+            "[required fix] [carried forward]\n\n"
+            "Include the date.\n\n"
+            "### Optional findings\n\n"
+            "Keep this note."
         )
         refreshed = merge_carried_forward_into_review_body(body, rows)
         self.assertEqual(
@@ -422,6 +430,92 @@ class V6FindingHistoryTests(unittest.TestCase):
             ReviewComment("report.txt", None, rows[1]["body"], side="FILE")
         )
         self.assertIn(finding_identifier(second_instance), partial_refreshed)
+
+        # Duplicate carried + current targets produce identical, deterministic IDs.
+        carried_target = FindingTarget.for_comment(
+            ReviewComment("report.txt", None, rows[0]["body"], side="FILE"), rows[0]
+        )
+        deduped_ids = FindingTargets((carried_target, carried_target)).identifiers()
+        self.assertEqual(deduped_ids, FindingTargets((carried_target,)).identifiers())
+
+    def test_published_prior_finding_clears_unverified_fingerprint_on_instance_mismatch(
+        self,
+    ) -> None:
+        from review_sensei_github.publication import (
+            finding_instance_marker,
+            finding_marker,
+        )
+        from review_sensei_github.v6_finding_history import _published_prior_finding
+
+        head = "1" * 40
+        base = "2" * 40
+        actual_comment = ReviewComment(
+            "src/app.py", 12, "Check bounds before indexing.", effective_blocking=True
+        )
+        spoofed_fp = "f" * 64
+        marker = finding_marker(
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=head,
+            base_sha=base,
+            result="0" * 64,
+            blocking=True,
+            fingerprint=spoofed_fp,
+            state="new",
+            needs_human=False,
+        )
+        inst_marker = finding_instance_marker(actual_comment).replace(
+            finding_lifecycle_for_comment(actual_comment).fingerprint, spoofed_fp
+        )
+        # Wrapped/altered explanation breaks the instance digest verification.
+        wrapped_body = f"Wrapped: {actual_comment.body}\n\n{inst_marker}\n\n{marker}"
+        parsed = _published_prior_finding(
+            {
+                "path": "src/app.py",
+                "side": "RIGHT",
+                "original_line": 12,
+                "body": wrapped_body,
+            },
+            head=head,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+        )
+        assert parsed is not None
+        self.assertNotEqual(parsed.fingerprint, spoofed_fp)
+        expected_fp = finding_lifecycle_for_comment(
+            ReviewComment(
+                "src/app.py",
+                12,
+                f"Wrapped: {actual_comment.body}",
+                side="RIGHT",
+                effective_blocking=True,
+                needs_human=True,
+            )
+        ).fingerprint
+        self.assertEqual(parsed.fingerprint, expected_fp)
+
+    def test_reconcile_resolves_conflicting_review_and_incremental_renames(
+        self,
+    ) -> None:
+        prior = PriorFinding(
+            "a" * 64, "src/a.py", 5, "RIGHT", "Handle null input.", blocking=True
+        )
+        result = reconcile_prior_findings(
+            prior_head_sha="1" * 40,
+            prior_findings=(prior,),
+            merged_result=ReviewResult(
+                "Clean", (), "fixture", review_status="complete"
+            ),
+            incremental_changed_paths=("src/a.py", "src/c.py"),
+            incremental_changed_lines={"src/c.py": frozenset({20})},
+            incremental_removed_paths=("src/a.py",),
+            incremental_renames={"src/a.py": "src/c.py"},
+            review_renames={"src/a.py": "src/b.py"},
+        )
+        self.assertEqual(
+            [p.path for p in result.carried_forward_findings], ["src/c.py"]
+        )
+        self.assertEqual(result.resolved_finding_fingerprints, ())
 
     def test_verified_rename_only_does_not_resolve_a_file_finding(self) -> None:
         prior = PriorFinding(

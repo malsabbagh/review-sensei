@@ -2776,6 +2776,93 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         self.assertEqual(calls, 2)
         self.assertTrue(any("compare diff" in msg for msg in logs.output))
         self.assertEqual([f.path for f in snap.findings_on_head], ["src/old.py"])
+        self.assertTrue(snap.rename_lookup_failed)
+
+        # When compare keeps failing on current out-of-scope checkpoints, verify/status
+        # fail closed: status warns + reports v6_rename_lookup_unverified and verify skips approval.
+        class _AlwaysFailClient:
+            def execute(self, *args: Any, **kwargs: Any) -> Any:
+                raise GitHubHTTPError("compare unavailable", http_status=503)
+
+        comments = [
+            _app_comment(format_v6_record_marker(plan), comment_id=1),
+            _app_comment(format_v6_record_marker(out1), comment_id=2),
+        ]
+        with self.assertLogs(
+            "review_sensei_github.v6_maintainer_commands", level="WARNING"
+        ):
+            status_failed = execute_v6_maintainer_command(
+                body="@reviewsensei review status",
+                actor="alice",
+                actor_association="OWNER",
+                actor_user_type="User",
+                head_sha=HEAD_A,
+                comments=comments,
+                dual_client=_AlwaysFailClient(),  # type: ignore[arg-type]
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                expected_app_id=APP_ID,
+            )
+            verify_failed = execute_v6_maintainer_command(
+                body="@reviewsensei verify",
+                actor="alice",
+                actor_association="OWNER",
+                actor_user_type="User",
+                head_sha=HEAD_A,
+                comments=comments,
+                dual_client=_AlwaysFailClient(),  # type: ignore[arg-type]
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                expected_app_id=APP_ID,
+            )
+        self.assertEqual(status_failed.diagnostic, "v6_rename_lookup_unverified")
+        self.assertIn("rename_lookup_failed", status_failed.reply_body)
+        self.assertEqual(verify_failed.diagnostic, "v6_rename_lookup_unverified")
+        self.assertFalse(verify_failed.should_recheck_approval)
+        self.assertTrue(verify_failed.should_trigger_review)
+
+        # Current pathless legacy plan checkpoints also fail closed (no auto-approval).
+        pathless_plan = _one_batch_plan("op-pathless-cur")
+        pathless_out = BatchOutputRecord(
+            record_id="out:pathless-cur",
+            operation_id="op-pathless-cur",
+            batch_id="batch-1",
+            plan_sha256=canonical_sha256(record_to_dict(pathless_plan)),
+            hunk_ids_reviewed=("h1",),
+            findings=(
+                {
+                    "path": "src/a.py",
+                    "line": 1,
+                    "side": "RIGHT",
+                    "body": "Pathless current finding",
+                    "blocking": True,
+                    "effective_blocking": True,
+                    "needs_human": False,
+                },
+            ),
+            summary="Pathless batch",
+            provider="openai-compatible",
+        )
+        with self.assertLogs(
+            "review_sensei_github.v6_maintainer_commands", level="WARNING"
+        ):
+            verify_pathless = execute_v6_maintainer_command(
+                body="@reviewsensei verify",
+                actor="alice",
+                actor_association="OWNER",
+                actor_user_type="User",
+                head_sha=HEAD_A,
+                comments=[
+                    _app_comment(format_v6_record_marker(pathless_plan), comment_id=10),
+                    _app_comment(format_v6_record_marker(pathless_out), comment_id=11),
+                ],
+                expected_app_id=APP_ID,
+            )
+        self.assertEqual(verify_pathless.diagnostic, "v6_batch_scope_unverified")
+        self.assertFalse(verify_pathless.should_recheck_approval)
+        self.assertTrue(verify_pathless.should_trigger_review)
 
 
 if __name__ == "__main__":
