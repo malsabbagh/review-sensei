@@ -692,6 +692,17 @@ class _FindingEquivalenceScenarios:
         self.evidence_excerpt = "+    raise UnimplementedGuard(value)"
         self._assert_failed_decision()
 
+    def test_unknown_decision_target_and_fabricated_code_preserve_the_thread(self):
+        self._seed_review_envelope_and_thread(comments=(ORIGINAL,), review_head=FIRST)
+        self.new_findings = (MOVED,)
+        self.invalid_answers = {"unknown_old_id": "same_at_999"}
+        self.evidence_excerpt = "+    raise UnimplementedGuard(value)"
+        self._assert_failed_decision()
+        (packet,) = self.decisions
+        self.assertNotIn("unknown_old_id", packet["prior_findings"])
+        self.assertNotIn("same_at_999", packet["new_finding"]["witnesses"])
+        self.assertNotIn("UnimplementedGuard", self.current)
+
     def test_distinct_decision_with_stale_verification_preserves_the_thread(self):
         self._seed_review_envelope_and_thread(comments=(ORIGINAL,), review_head=FIRST)
         self.new_findings = (MOVED,)
@@ -788,8 +799,13 @@ class _FindingEquivalenceScenarios:
         out, env = self._run()
         self.assertEqual(len(self.decisions), 1)
         self.assertEqual(len(self.verify_inputs), 1)
-        self.assertEqual(env["prior_finding_dispositions"][0]["status"], "uncertain")
+        (row,) = env["prior_finding_dispositions"]
+        self.assertEqual(
+            (row["thread_id"], row["status"], row["new_finding_id"]),
+            ("THREAD-1", "uncertain", None),
+        )
         self.assertEqual(env["resolved_finding_fingerprints"], [])
+        self.assertEqual(out.get("resolved_thread_ids", []), [])
         (comment,) = env["comments"]
         self.assertIn(MOVED.body, comment["body"])
         self.assertFalse(self.pr.review_threads[0]["isResolved"])
