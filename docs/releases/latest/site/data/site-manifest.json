@@ -1,9 +1,9 @@
 {
   "schema_version": "1.0",
-  "last_updated": "2026-11-28",
+  "last_updated": "2026-12-01",
   "release_facts": {
-    "version": "0.9.0",
-    "tag": "v0.9.0",
+    "version": "0.9.1",
+    "tag": "v0.9.1",
     "python_package": "review-sensei",
     "npm_launcher": "@reviewsensei/cli",
     "npm_platform_packages": [
@@ -21,10 +21,16 @@
         "notes": "Public setup-v5 callers pin this reusable workflow through the operator-managed v5 tag."
       },
       {
+        "name": "Reusable v6 runner",
+        "path": ".github/workflows/review-sensei-v6.yml",
+        "ref": "v6",
+        "notes": "Operator-gated v6 channel for admitted App installations; see docs/installation.md#first-review-on-github and docs/v6-new-install-onboarding.md."
+      },
+      {
         "name": "Example caller",
         "path": "examples/github-actions/review-sensei-review.yml",
         "ref": "v5",
-        "notes": "Documents PyPI-first install with executing-commit fallback and compatibility manifest proof."
+        "notes": "The complete v5 caller supplies event inputs, read permissions and OIDC for the App broker. The tagged workflow pins both packages and requires its exact core on PyPI."
       }
     ],
     "documentation": [
@@ -109,9 +115,9 @@
     },
     {
       "id": "openai-compatible",
-      "title": "OpenAI-compatible (Python boundary)",
+      "title": "OpenAI-compatible",
       "provider": "openai-compatible",
-      "profile": "fast-triage",
+      "profile": "fast-triage (CLI profile)",
       "inference_destination": {
         "endpoint_scope": "remote",
         "base_url": "https://api.openai.com/v1",
@@ -124,24 +130,30 @@
         "npx_launcher": true
       },
       "workflow_support": {
-        "reusable_workflow": false,
-        "provider_mode": null,
-        "notes": "Installed GitHub workflows do not pass --profile; fast-triage is an explicit CLI/evaluate path only."
+        "reusable_workflow": true,
+        "provider_mode": "openai-compatible",
+        "notes": "Installed workflows opt in with inference.backend: openai-compatible in .reviewsensei.yml and the repository OPENAI_API_KEY secret."
       },
       "status_labels": [
         "implemented-on-main",
-        "available-in-distribution"
+        "available-in-distribution",
+        "supported"
       ],
       "evidence": [
         "src/review_sensei/providers/registry.py",
         "src/review_sensei/providers/openai_compatible.py",
+        ".github/workflows/review-sensei-run.yml",
+        ".github/workflows/review-sensei-v6.yml",
+        "tests/test_openai_configuration.py",
+        "tests/test_v6_one_writer_runner.py",
+        "docs/installation.md",
         "docs/public-contracts.md",
         "docs/adr/0041-production-provider-adapters-and-per-stage-profiles.md"
       ],
       "limitations": [
-        "Named profiles are immutable presets; custom endpoints require unprofiled openai-compatible use.",
+        "Named fast-triage profile is an immutable CLI/evaluate preset; installed workflows select inference.backend: openai-compatible rather than --profile, and custom endpoints require unprofiled openai-compatible configuration.",
         "The reusable workflow supports canonical openai-compatible settings with OPENAI_API_KEY; custom HTTPS endpoints require permission from the frozen trusted policy commit.",
-        "The npx launcher forwards argv to the Python CLI; reaching openai-compatible still requires explicit --profile fast-triage (or unprofiled flags) plus OPENAI_API_KEY."
+        "The npx launcher forwards argv to the Python CLI; local/CLI runs select it with --provider openai-compatible (or --profile fast-triage) plus OPENAI_API_KEY, whereas installed workflows select inference.backend: openai-compatible."
       ]
     },
     {

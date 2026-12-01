@@ -37,7 +37,7 @@ j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
   "operatingSystem": "Cross-platform",
   "url": "https://reviewsensei.dev/",
   "downloadUrl": "https://github.com/malsabbagh/review-sensei",
-  "license": "https://github.com/malsabbagh/review-sensei/blob/b8bf8668407263e9ceff67572c7ea271c90e5d73/LICENSE",
+  "license": "https://github.com/malsabbagh/review-sensei/blob/e959963efeeb1893235e4169455d24a5e1c86af6/LICENSE",
   "description": "Open-source AI code review with repository-owned knowledge, configurable stages, explicit coverage, and customer-controlled execution.",
   "author": { "@type": "Person", "name": "Mohamad Alsabbagh", "url": "https://github.com/malsabbagh" },
   "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
@@ -653,7 +653,7 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
     <div class="section-head reveal">
       <div class="kicker">Start small</div>
       <h2>Install it where your code already lives.</h2>
-      <p>ReviewSensei supports customer-owned cloud and local execution with the same reviews, learning proposals, artifacts, and multi-turn PR conversations.</p>
+      <p>Run a one-shot review on your workstation, or install a caller that reviews pull requests in your repository's GitHub Actions.</p>
     </div>
 
     <div class="install reveal">
@@ -662,7 +662,7 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
       <button class="tab" data-command="action" role="tab" aria-selected="false" aria-controls="command" id="tab-action" tabindex="-1">GitHub Action</button>
       <button class="tab" data-command="cli" role="tab" aria-selected="false" aria-controls="command" id="tab-cli" tabindex="-1">CLI</button>
     </div>
-      <div class="command" id="command" role="tabpanel" aria-labelledby="tab-gh"><span class="accent"># Install the ReviewSensei GitHub App</span><br/><a href="https://github.com/apps/reviewsensei">Open the ReviewSensei GitHub App on GitHub →</a><br/>Need a custom or self-hosted App? Read the <a href="https://github.com/malsabbagh/review-sensei/blob/b8bf8668407263e9ceff67572c7ea271c90e5d73/docs/github-app-registration.md">GitHub App registration guide</a>.<button class="copy" type="button" id="copyBtn" aria-label="Copy install command">Copy</button></div>
+      <div class="command" id="command" role="tabpanel" aria-labelledby="tab-gh"><a href="https://github.com/apps/reviewsensei">Install the ReviewSensei GitHub App →</a><br/>Inspect the caller in its setup PR and follow the <a href="/getting-started/">first-review steps for its channel</a>.</div>
       <div class="install-grid">
         <div class="mini"><b>Your model credentials stay yours</b><p>Configure your provider in your own execution environment. ReviewSensei should not need to become the owner of your model account.</p></div>
         <div class="mini"><b>Your review memory stays portable</b><p>Repository-specific learnings can live in Git so they remain reviewable, versioned, and independent from any individual LLM vendor.</p></div>
@@ -675,9 +675,9 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
       <p>Installation, configuration, data handling, security, and architecture docs live in the public repository.</p>
     </div>
     <div class="feature-grid">
-      <article class="feature"><span class="tag">Setup</span><div class="ficon">⌁</div><h3>Installation guide</h3><p>Install from source, configure your provider, and run your first review. Covers local Ollama, Ollama Cloud, and OpenRouter.</p><p style="margin-top:12px"><a href="https://github.com/malsabbagh/review-sensei/blob/b8bf8668407263e9ceff67572c7ea271c90e5d73/docs/installation.md" style="color:var(--red-soft);font-weight:700">Read the install guide →</a> · <a href="/providers/" style="color:var(--red-soft);font-weight:700">Provider matrix →</a></p></article>
-      <article class="feature"><span class="tag">Trust</span><div class="ficon">◇</div><h3>Security & data handling</h3><p>The core does not persist raw prompts or provider responses. Published comments, artifacts, approved learnings, and your model provider have separate retention boundaries.</p><p style="margin-top:12px"><a href="/security/" style="color:var(--red-soft);font-weight:700">Security &amp; data flow →</a> · <a href="https://github.com/malsabbagh/review-sensei/blob/b8bf8668407263e9ceff67572c7ea271c90e5d73/docs/data-handling.md" style="color:var(--red-soft);font-weight:700">Data handling →</a></p></article>
-      <article class="feature"><span class="tag">Architecture</span><div class="ficon">⌘</div><h3>Architecture & contracts</h3><p>Provider-neutral review engine, structured stages, versioned JSON schemas, and public compatibility guarantees.</p><p style="margin-top:12px"><a href="https://github.com/malsabbagh/review-sensei/blob/b8bf8668407263e9ceff67572c7ea271c90e5d73/docs/architecture.md" style="color:var(--red-soft);font-weight:700">Architecture docs →</a> · <a href="https://github.com/malsabbagh/review-sensei/blob/b8bf8668407263e9ceff67572c7ea271c90e5d73/docs/public-contracts.md" style="color:var(--red-soft);font-weight:700">Public contracts →</a></p></article>
+      <article class="feature"><span class="tag">Setup</span><div class="ficon">⌁</div><h3>Installation guide</h3><p>Install from source, configure your provider, and run your first review. Covers local Ollama, Ollama Cloud, and OpenRouter.</p><p style="margin-top:12px"><a href="https://github.com/malsabbagh/review-sensei/blob/e959963efeeb1893235e4169455d24a5e1c86af6/docs/installation.md" style="color:var(--red-soft);font-weight:700">Read the install guide →</a> · <a href="/providers/" style="color:var(--red-soft);font-weight:700">Provider matrix →</a></p></article>
+      <article class="feature"><span class="tag">Trust</span><div class="ficon">◇</div><h3>Security & data handling</h3><p>The core does not persist raw prompts or provider responses. Published comments, artifacts, approved learnings, and your model provider have separate retention boundaries.</p><p style="margin-top:12px"><a href="/security/" style="color:var(--red-soft);font-weight:700">Security &amp; data flow →</a> · <a href="https://github.com/malsabbagh/review-sensei/blob/e959963efeeb1893235e4169455d24a5e1c86af6/docs/data-handling.md" style="color:var(--red-soft);font-weight:700">Data handling →</a></p></article>
+      <article class="feature"><span class="tag">Architecture</span><div class="ficon">⌘</div><h3>Architecture & contracts</h3><p>Provider-neutral review engine, structured stages, versioned JSON schemas, and public compatibility guarantees.</p><p style="margin-top:12px"><a href="https://github.com/malsabbagh/review-sensei/blob/e959963efeeb1893235e4169455d24a5e1c86af6/docs/architecture.md" style="color:var(--red-soft);font-weight:700">Architecture docs →</a> · <a href="https://github.com/malsabbagh/review-sensei/blob/e959963efeeb1893235e4169455d24a5e1c86af6/docs/public-contracts.md" style="color:var(--red-soft);font-weight:700">Public contracts →</a></p></article>
     </div>
   </div>
 </section>
@@ -695,7 +695,7 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
     </div>
   </div>
 </section>
-<p class="release-provenance" style="padding:12px;text-align:center">Released docs: <a href="https://github.com/malsabbagh/review-sensei/releases/tag/v0.9.0">v0.9.0</a> · <a href="https://github.com/malsabbagh/review-sensei/tree/b8bf8668407263e9ceff67572c7ea271c90e5d73">source b8bf86684072</a> · <a href="/data/release-provenance.json">build provenance</a></p></main>
+<p class="release-provenance" style="padding:12px;text-align:center">Released docs: <a href="https://github.com/malsabbagh/review-sensei/releases/tag/v0.9.1">v0.9.1</a> · <a href="https://github.com/malsabbagh/review-sensei/tree/e959963efeeb1893235e4169455d24a5e1c86af6">source e959963efeeb</a> · <a href="/data/release-provenance.json">build provenance</a></p></main>
 
 <footer class="footer">
   <div class="container footer-inner">
@@ -703,13 +703,13 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
     <div class="footer-links">
       <a href="/examples/">Examples</a>
       <a href="https://github.com/malsabbagh/review-sensei">GitHub</a>
-      <a href="https://github.com/malsabbagh/review-sensei/blob/b8bf8668407263e9ceff67572c7ea271c90e5d73/docs/installation.md">Docs</a>
-      <a href="https://github.com/malsabbagh/review-sensei/blob/b8bf8668407263e9ceff67572c7ea271c90e5d73/LICENSE">License</a>
-      <a href="https://github.com/malsabbagh/review-sensei/blob/b8bf8668407263e9ceff67572c7ea271c90e5d73/TRADEMARKS.md">Trademarks</a>
-      <a href="https://github.com/malsabbagh/review-sensei/blob/b8bf8668407263e9ceff67572c7ea271c90e5d73/docs/ownership-and-licensing.md">Ownership</a>
+      <a href="https://github.com/malsabbagh/review-sensei/blob/e959963efeeb1893235e4169455d24a5e1c86af6/docs/installation.md">Docs</a>
+      <a href="https://github.com/malsabbagh/review-sensei/blob/e959963efeeb1893235e4169455d24a5e1c86af6/LICENSE">License</a>
+      <a href="https://github.com/malsabbagh/review-sensei/blob/e959963efeeb1893235e4169455d24a5e1c86af6/TRADEMARKS.md">Trademarks</a>
+      <a href="https://github.com/malsabbagh/review-sensei/blob/e959963efeeb1893235e4169455d24a5e1c86af6/docs/ownership-and-licensing.md">Ownership</a>
       <a href="/security/">Security</a>
-      <a href="https://github.com/malsabbagh/review-sensei/blob/b8bf8668407263e9ceff67572c7ea271c90e5d73/SECURITY.md">Report a vulnerability</a>
-      <a href="https://github.com/malsabbagh/review-sensei/blob/b8bf8668407263e9ceff67572c7ea271c90e5d73/CONTRIBUTING.md">Contributing</a>
+      <a href="https://github.com/malsabbagh/review-sensei/blob/e959963efeeb1893235e4169455d24a5e1c86af6/SECURITY.md">Report a vulnerability</a>
+      <a href="https://github.com/malsabbagh/review-sensei/blob/e959963efeeb1893235e4169455d24a5e1c86af6/CONTRIBUTING.md">Contributing</a>
       <a href="https://github.com/malsabbagh/review-sensei/issues">Issues</a>
     </div>
   </div>
@@ -717,9 +717,9 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
 
 <script>
 const commands = {
-  gh: '<span class="accent"># Install the ReviewSensei GitHub App</span><br><a href="https://github.com/apps/reviewsensei">Open the ReviewSensei GitHub App on GitHub →</a><br>Need a custom or self-hosted App? Read the <a href="https://github.com/malsabbagh/review-sensei/blob/b8bf8668407263e9ceff67572c7ea271c90e5d73/docs/github-app-registration.md">GitHub App registration guide</a>.',
-  action: '<span class="accent"># Add ReviewSensei to a GitHub Actions workflow</span><br># See the example workflow:<br>https://github.com/malsabbagh/review-sensei/blob/b8bf8668407263e9ceff67572c7ea271c90e5d73/examples/github-actions/review-sensei-review.yml',
-  cli: '<span class="accent"># Install and run locally</span><br><!-- release-installation:home-cli:start -->pip install review-sensei==0.9.0<!-- release-installation:home-cli:end --><br>review-sensei prepare-diff --repository . --base-ref main --head-ref feature --output pr.patch<br>review-sensei --diff pr.patch --format json --output review.json'
+  gh: '<a href="https://github.com/apps/reviewsensei">Install the ReviewSensei GitHub App →</a><br>Inspect the caller in its setup PR and follow the <a href="/getting-started/">first-review steps for its channel</a>.',
+  action: '<a href="/getting-started/#panel-actions">Manual Actions setup →</a><br>Use the complete v5 caller with the App installation and broker. An admitted v6 installation uses its generated setup PR.',
+  cli: '<span class="accent"># In a Python virtual environment on a feature branch based on main</span><br><!-- release-installation:home-cli:start -->pip install review-sensei==0.9.1<!-- release-installation:home-cli:end --><br># With local Ollama running:<br>ollama pull qwen3.5:4b<br>review-sensei prepare-diff --repository . --base-ref main --head-ref HEAD --output pr.patch<br>review-sensei --diff pr.patch --format json --output review.json'
 };
 const tabs = Array.from(document.querySelectorAll(".tab"));
 function selectTab(tab){
@@ -728,7 +728,8 @@ function selectTab(tab){
   tab.setAttribute("aria-selected","true");
   tab.setAttribute("tabindex","0");
   tab.focus();
-  document.querySelector("#command").innerHTML = commands[tab.dataset.command] + '<button class="copy" type="button" id="copyBtn" aria-label="Copy install command">Copy</button>';
+  const copyButton = tab.dataset.command === "cli" ? '<button class="copy" type="button" id="copyBtn" aria-label="Copy CLI commands">Copy</button>' : '';
+  document.querySelector("#command").innerHTML = commands[tab.dataset.command] + copyButton;
   document.querySelector("#command").setAttribute("aria-labelledby", tab.id);
   bindCopy();
 }
