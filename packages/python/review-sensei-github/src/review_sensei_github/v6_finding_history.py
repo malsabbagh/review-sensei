@@ -1064,7 +1064,7 @@ def _fetch_incremental_diff_changes(
     deleted_lines.clear()
     removed_paths.clear()
     renames.clear()
-    # Keep only explicit rename evidence from the immutable comparison on fallback.
+    # Reset partial compare state before running the immutable tree/blob fallback.
     prior_blobs = _fetch_tree_blobs(
         read_client=read_client,
         owner=owner,
@@ -1256,7 +1256,7 @@ def _published_prior_finding(
     body = row.get("body")
     if not isinstance(body, str):
         return None
-    fields = {
+    fields: dict[str, Any] = {
         "path": row.get("path"),
         "side": row.get("side"),
         "line": line,
@@ -1264,6 +1264,12 @@ def _published_prior_finding(
         "needs_human": True,
         "effective_blocking": False,
     }
+    # GitHub PR review comment payloads carry path/line/side/body and HTML markers;
+    # forward optional metadata if a caller/fixture supplies it. Instance identity
+    # (finding_instance_fingerprint) depends solely on (path, line, side, body).
+    for key in ("severity", "category", "symbol", "defect_kind", "evidence_id"):
+        if key in row:
+            fields[key] = row[key]
     prose, _, tail = body.rstrip().rpartition("\n\n")
     marker = _FINDING_MARKER_V2_RE.fullmatch(tail) or _FINDING_MARKER_RE.fullmatch(tail)
     if marker is None:
@@ -1812,7 +1818,9 @@ def reconcile_prior_findings(
     available = set(prior_by_instance.keys() - exact_instances)
     matched_instances: set[str] = set()
     active_groups: set[str] = set()
-    renamed_from = {new: old for old, new in incremental_renames.items()}
+    # Merge deleted lines and derive rename targets from the combined map so both
+    # incremental and PR-wide renames keep line/FILE modification checks consistent.
+    renamed_from = {new: old for old, new in renames.items()}
     deleted_lines = dict(incremental_deleted_lines)
     for old, new in renames.items():
         deleted_lines[new] = deleted_lines.get(new, frozenset()) | deleted_lines.get(
@@ -2236,8 +2244,6 @@ def _find_carried_section_bounds(
     pattern = re.compile(rf"(?m)^{re.escape(prefix)}(?=\n|\Z)")
     for match in pattern.finditer(review_body):
         before = review_body[: match.start()]
-        if before and not before.endswith("\n\n"):
-            continue
         if len(re.findall(r"(?m)^```", before)) % 2 == 1:
             continue
         content_start = match.end()

@@ -390,11 +390,11 @@ class V6FindingHistoryTests(unittest.TestCase):
             {
                 "path": "report.txt",
                 "side": "FILE",
-                "body": body,
+                "body": text,
                 "blocking": True,
                 "fingerprint": fp,
             }
-            for body in ("Include the date.", "Include the unit.")
+            for text in ("Include the date.", "Include the unit.")
         ]
         instance = finding_instance_fingerprint(
             ReviewComment("report.txt", None, rows[0]["body"], side="FILE")
@@ -533,6 +533,29 @@ class V6FindingHistoryTests(unittest.TestCase):
         self.assertTrue(
             both_refreshed.endswith("### Optional findings\n\nKeep optional intact.")
         )
+        both_again = merge_carried_forward_into_review_body(both_refreshed, mixed_rows)
+        self.assertEqual(both_again.count(rows[0]["body"]), 1)
+        self.assertEqual(both_again.count(decision_row["body"]), 1)
+        self.assertTrue(
+            both_again.endswith("### Optional findings\n\nKeep optional intact.")
+        )
+
+        # Single-newline heading separation is still recognized in-place (not duplicated).
+        single_nl_heading = (
+            "Overview\n"
+            "### Carried-forward required fixes\n\n"
+            "Unresolved blocking findings carried forward from prior review(s):\n\n"
+            f"**{finding_identifier(fp)} — report.txt**\n\n"
+            "[required fix] [carried forward]\n\n"
+            "Include the date."
+        )
+        single_nl_refreshed = merge_carried_forward_into_review_body(
+            single_nl_heading, rows[:1]
+        )
+        self.assertEqual(
+            single_nl_refreshed.count("### Carried-forward required fixes"), 1
+        )
+        self.assertNotIn(finding_identifier(fp), single_nl_refreshed)
 
         # Appending to an existing terminal section preserves existing order and
         # separates appended rows cleanly with double newlines.
@@ -761,6 +784,34 @@ class V6FindingHistoryTests(unittest.TestCase):
         )
         self.assertEqual(result.carried_forward_findings, ())
         self.assertEqual(result.resolved_finding_fingerprints, ("a" * 64,))
+
+    def test_reconcile_review_renames_only_with_changed_lines_on_other_lines(
+        self,
+    ) -> None:
+        # A PR-wide review_renames-only FILE finding with no changed/deleted lines
+        # and a line finding whose new path only modified unrelated lines must both
+        # carry forward cleanly (never falsely marked fixed).
+        file_prior = PriorFinding(
+            "a" * 64, "old.txt", None, "FILE", "Include the date.", blocking=True
+        )
+        line_prior = PriorFinding(
+            "b" * 64, "src/old.py", 10, "RIGHT", "Check line 10.", blocking=True
+        )
+        result = reconcile_prior_findings(
+            prior_head_sha="1" * 40,
+            prior_findings=(file_prior, line_prior),
+            merged_result=ReviewResult(
+                "Clean", (), "fixture", review_status="complete"
+            ),
+            incremental_changed_paths=("new.txt", "src/new.py"),
+            incremental_changed_lines={"src/new.py": frozenset({50})},
+            review_renames={"old.txt": "new.txt", "src/old.py": "src/new.py"},
+        )
+        self.assertEqual(result.resolved_finding_fingerprints, ())
+        self.assertEqual(
+            [(pf.path, pf.body) for pf in result.carried_forward_findings],
+            [("new.txt", "Include the date."), ("src/new.py", "Check line 10.")],
+        )
 
     def test_fallback_blob_comparison_rename_and_duplicate_blob_copy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2779,6 +2830,43 @@ class V6FindingHistoryTests(unittest.TestCase):
         self.assertIn(carried_first[colliding_cf_instance], published["body"])
         self.assertGreater(
             len(carried_first[colliding_cf_instance].removeprefix("RS-")), 6
+        )
+
+        # Identical derived instance between carried and current targets yields the
+        # exact same identifier through both carried_forward_target and FindingTarget.for_comment.
+        identical_row = {
+            "fingerprint": "c" * 64,
+            "path": current.path,
+            "line": current.line,
+            "side": current.side,
+            "body": current.body,
+            "blocking": True,
+            "severity": "high",
+            "prior_head_sha": prior_head,
+        }
+        id_pf, id_raw = parse_carried_forward_findings((identical_row,))[0]
+        self.assertEqual(
+            carried_forward_target(id_pf, id_raw).instance,
+            FindingTarget.for_comment(current).instance,
+        )
+        identical_env = {
+            **envelope,
+            "carried_forward_findings": [identical_row],
+        }
+        identical_rec = UnresolvedResultRecord(
+            record_id="res-identical",
+            operation_id=req.operation_id,
+            pr_head_sha=current_head,
+            payload_sha256=canonical_sha256((identical_env,)),
+            findings_payload=(identical_env,),
+            required_evidence_digests=req.observed_evidence_digests,
+        )
+        identical_pub = _build_review_effect_payload(
+            req, pr_result=identical_rec, payload_sha256=identical_rec.payload_sha256
+        )
+        self.assertIn(
+            finding_identifier(FindingTarget.for_comment(current).instance),
+            identical_pub["body"],
         )
 
 

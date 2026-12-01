@@ -1052,7 +1052,7 @@ def _publish_check_run(
             )
         if (
             review.approval_evidence_diagnostic == "v6_batch_findings_unverified"
-            and check_outcome.conclusion != "success"
+            and check_outcome.conclusion in {"failure", "action_required"}
         ):
             rescan_hint = (
                 " Saved review evidence could not be verified "
