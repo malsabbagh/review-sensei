@@ -254,12 +254,14 @@ class V6SetupContractTests(unittest.TestCase):
     def test_unmanaged_and_incompatible_caller_bytes_never_get_replaced(self):
         current = (ROOT / CALLER).read_text()
         mutated_id = current.replace("repository_id:", "model:")
-        mutated_secret = current.replace("secrets.OPENAI_API_KEY", "secrets.OTHER")
+        mutated_provider_ref = current.replace(
+            "secrets.OPENAI_API_KEY", "secrets.OTHER"
+        )
         mutated_runner = current.replace(
             "      event: ${{ github.event_name }}\n",
             "      event: ${{ github.event_name }}\n      hosted_runner: self-hosted\n",
         )
-        for mutated in (mutated_id, mutated_secret, mutated_runner):
+        for mutated in (mutated_id, mutated_provider_ref, mutated_runner):
             self.assertNotEqual(mutated, current)
         unrelated = "name: CI\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n"
         for content in (
@@ -267,7 +269,7 @@ class V6SetupContractTests(unittest.TestCase):
             "name: future\n",
             unrelated,
             mutated_id,
-            mutated_secret,
+            mutated_provider_ref,
             mutated_runner,
         ):
             with self.subTest(content=content[:35]), redirect_stderr(io.StringIO()):
