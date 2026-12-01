@@ -71,6 +71,10 @@ class V6SetupContractTests(unittest.TestCase):
         self.assertEqual(
             json.loads((package / "v6-setup-contract.json").read_bytes()), contract
         )
+        self.assertEqual(
+            hashlib.sha256((package / "v6-caller.yml").read_bytes()).hexdigest(),
+            contract["caller_sha256"],
+        )
         worker = ROOT / "deploy/cloudflare/fixtures"
         self.assertEqual(contract["workflow_path"], CALLEE)
         self.assertEqual(
@@ -249,16 +253,122 @@ class V6SetupContractTests(unittest.TestCase):
 
     def test_unmanaged_and_incompatible_caller_bytes_never_get_replaced(self):
         current = (ROOT / CALLER).read_text()
+        mutated_id = current.replace("repository_id:", "model:")
+        mutated_secret = current.replace("secrets.OPENAI_API_KEY", "secrets.OTHER")
+        mutated_runner = current.replace(
+            "      event: ${{ github.event_name }}\n",
+            "      event: ${{ github.event_name }}\n      hosted_runner: self-hosted\n",
+        )
+        for mutated in (mutated_id, mutated_secret, mutated_runner):
+            self.assertNotEqual(mutated, current)
+        unrelated = "name: CI\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n"
         for content in (
             PREDECESSOR.read_text() + "# customization\n",
             "name: future\n",
-            current.replace("repository_id:", "model:"),
-            current.replace("secrets.OPENAI_API_KEY", "secrets.OTHER"),
+            unrelated,
+            mutated_id,
+            mutated_secret,
+            mutated_runner,
         ):
             with self.subTest(content=content[:35]), redirect_stderr(io.StringIO()):
                 self.caller.write_text(content)
                 self.assertNotEqual(self.migrate(), 0)
                 self.assertEqual(self.caller.read_text(), content)
+
+    def test_v6_drift_and_cli_written_flag_boundaries(self):
+        from review_sensei_github.setup import (
+            _v6_caller,
+            inspect_installed_caller_drift,
+            migrate_caller_preserving_customizations,
+        )
+
+        unrelated = "name: CI\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n"
+        unrelated_drift = inspect_installed_caller_drift(
+            unrelated, public_workflow_tag="v6"
+        )
+        self.assertNotEqual(unrelated_drift.target_contract_version, "v6")
+        self.assertNotIn("v6_caller", unrelated_drift.stale_sections)
+        with self.assertRaisesRegex(GitHubSetupError, "unrecognized caller"):
+            migrate_caller_preserving_customizations(
+                unrelated, public_workflow_tag="v6"
+            )
+
+        current = (ROOT / CALLER).read_bytes().decode("utf-8")
+        customized_v6 = current.replace(
+            "secrets.OPENAI_API_KEY", "secrets.CUSTOM_PINNED_SECRET"
+        ).replace(
+            "      event: ${{ github.event_name }}\n",
+            "      event: ${{ github.event_name }}\n      hosted_runner: self-hosted\n",
+        )
+        custom_drift = inspect_installed_caller_drift(
+            customized_v6, public_workflow_tag="v6"
+        )
+        self.assertEqual(custom_drift.target_contract_version, "v6")
+        self.assertFalse(custom_drift.is_current)
+        with self.assertRaisesRegex(GitHubSetupError, "unrecognized caller"):
+            migrate_caller_preserving_customizations(
+                customized_v6, public_workflow_tag="v6"
+            )
+
+        # CLI --write --json reports written=True on upgrade and written=False when already current.
+        self.caller.write_bytes(PREDECESSOR.read_bytes())
+        first_out = io.StringIO()
+        with redirect_stdout(first_out):
+            self.assertEqual(
+                cli(
+                    [
+                        "setup",
+                        "--context-root",
+                        str(self.repo),
+                        "--public-workflow-tag",
+                        "v6",
+                        "--migrate",
+                        "--write",
+                        "--json",
+                    ]
+                ),
+                0,
+            )
+        self.assertTrue(json.loads(first_out.getvalue())["written"])
+        second_out = io.StringIO()
+        with redirect_stdout(second_out):
+            self.assertEqual(
+                cli(
+                    [
+                        "setup",
+                        "--context-root",
+                        str(self.repo),
+                        "--public-workflow-tag",
+                        "v6",
+                        "--migrate",
+                        "--write",
+                        "--json",
+                    ]
+                ),
+                0,
+            )
+        second_payload = json.loads(second_out.getvalue())
+        self.assertFalse(second_payload["written"])
+        self.assertTrue(second_payload["drift"]["is_current"])
+
+        # Tampered bundled v6-caller.yml or contract fails closed in _v6_caller().
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_pkg = Path(tmp)
+            fixtures_dir = fake_pkg / "fixtures"
+            fixtures_dir.mkdir()
+            contract_bytes = (
+                ROOT
+                / "packages/python/review-sensei-github/src/review_sensei_github/fixtures/v6-setup-contract.json"
+            ).read_bytes()
+            (fixtures_dir / "v6-setup-contract.json").write_bytes(contract_bytes)
+            (fixtures_dir / "v6-caller.yml").write_bytes(b"tampered\n")
+            with patch(
+                "review_sensei_github.setup.package_files", return_value=fake_pkg
+            ):
+                with self.assertRaisesRegex(
+                    GitHubSetupError, "v6_setup_caller_contract_mismatch"
+                ):
+                    _v6_caller()
 
     def test_legacy_setup_service_cannot_retag_its_v5_caller_as_v6(self):
         with self.assertRaisesRegex(GitHubSetupError, "v6 migration CLI"):

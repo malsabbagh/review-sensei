@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -548,6 +548,78 @@ class MigrateRepoToV6Tests(unittest.TestCase):
                 ready, branch="chore/v6", caller_text=canonical
             )
         self.assertEqual(res.status, "unmanaged_workflow")
+
+    def test_non_v6_and_customized_v6_workflows_never_overwrite_and_cli_written_flag(
+        self,
+    ) -> None:
+        from review_sensei_github.cli import main as setup_cli
+        from review_sensei_github.errors import GitHubSetupError
+        from review_sensei_github.setup import (
+            inspect_installed_caller_drift,
+            migrate_caller_preserving_customizations,
+        )
+
+        # (a) Unrelated non-V6 workflow inspected with tag v6 must not be marked migratable to v6.
+        unrelated = "name: CI\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
+        unrelated_drift = inspect_installed_caller_drift(
+            unrelated, public_workflow_tag="v6"
+        )
+        self.assertNotEqual(unrelated_drift.target_contract_version, "v6")
+        self.assertNotIn("v6_caller", unrelated_drift.stale_sections)
+        with self.assertRaisesRegex(GitHubSetupError, "unrecognized caller"):
+            migrate_caller_preserving_customizations(
+                unrelated, public_workflow_tag="v6"
+            )
+
+        # (b) Customized V6 caller with pinned secrets / runner labels must not be overwritten.
+        canonical = self.mod.RESOURCE_CALLER.read_bytes().decode("utf-8")
+        customized_v6 = canonical.replace(
+            "secrets.OPENAI_API_KEY", "secrets.CUSTOM_PINNED_KEY"
+        ).replace(
+            "      event: ${{ github.event_name }}\n",
+            "      event: ${{ github.event_name }}\n      hosted_runner: custom-runner\n",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            wf = repo / self.mod.WORKFLOW_PATH
+            wf.parent.mkdir(parents=True)
+            wf.write_bytes(customized_v6.encode("utf-8"))
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                rc = setup_cli(
+                    [
+                        "setup",
+                        "--context-root",
+                        str(repo),
+                        "--public-workflow-tag",
+                        "v6",
+                        "--migrate",
+                        "--write",
+                    ]
+                )
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(wf.read_bytes(), customized_v6.encode("utf-8"))
+
+            # (c) cli --write --json against an already-current v6 caller reports written=False.
+            wf.write_bytes(canonical.encode("utf-8"))
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc_current = setup_cli(
+                    [
+                        "setup",
+                        "--context-root",
+                        str(repo),
+                        "--public-workflow-tag",
+                        "v6",
+                        "--migrate",
+                        "--write",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc_current, 0)
+            payload = json.loads(out.getvalue())
+            self.assertFalse(payload["written"])
+            self.assertEqual(payload["diff"], "")
+            self.assertTrue(payload["drift"]["is_current"])
 
 
 if __name__ == "__main__":

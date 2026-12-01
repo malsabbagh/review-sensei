@@ -142,7 +142,7 @@ class FakeGitHub {
     branchReady: boolean;
   } | null = null;
 
-  async request(method: string, path: string, _token: string, requestBody?: Record<string, unknown>) {
+  async request(method: string, path: string, _token: string | undefined, requestBody?: Record<string, unknown>) {
     this.requests.push({ method, path, body: requestBody });
     if (method === "GET" && path === "/repos/malsabbagh/review-sensei/git/tags/" + "e".repeat(40)) {
       return { status: 200, data: { sha: "e".repeat(40), tag: "v6", object: { type: "commit", sha: "f".repeat(40) },
@@ -1608,6 +1608,22 @@ describe("v6 onboarding for post-cutover installation events", () => {
       expect(await service.process(delivery())).toMatchObject([{ status: "skipped_current" }]);
       expect(fake.requests.filter(request => request.method !== "GET")).toEqual([]);
     }
+
+    const race = new FakeGitHub();
+    race.files[SETUP_FILE_PATHS[0]] = buildSetupFiles("v5")[0].content;
+    const origRequest = race.request.bind(race);
+    let flipped = false;
+    race.request = async (method, path, token, body) => {
+      const response = await origRequest(method, path, token, body);
+      if (!flipped && method === "GET" && path.includes("/contents/")) {
+        flipped = true;
+        race.files[SETUP_FILE_PATHS[0]] = buildV6SetupFiles("v6")[0].content;
+      }
+      return response;
+    };
+    const raceService = new GitHubSetupService(envV6, race);
+    await expect(raceService.process(delivery())).resolves.toMatchObject([{ status: "skipped_current" }]);
+    expect(race.requests.filter(request => request.method !== "GET")).toEqual([]);
   });
 
   it("refuses an unverified source or incompatible callable before any setup writes", async () => {

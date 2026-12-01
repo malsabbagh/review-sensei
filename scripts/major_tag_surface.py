@@ -106,11 +106,14 @@ def _validate_managed_v6_invocation(caller, inputs, secrets):
         "effect_kind": "pr_review_publish",
         "hosted_runner": "ubuntu-latest",
     }
+    missing = object()
     if set(inputs) != required | defaults.keys() or any(
         not isinstance(spec, dict)
         or spec.get("type") != "string"
-        or spec.get("required") is not (name in required)
-        or spec.get("default") != defaults.get(name)
+        or not isinstance(spec.get("required"), bool)
+        or spec.get("required") != (name in required)
+        or (name in required and "default" in spec)
+        or (name not in required and spec.get("default", missing) != defaults[name])
         for name, spec in inputs.items()
     ):
         raise ValueError(

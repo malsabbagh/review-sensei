@@ -81,7 +81,7 @@ def _run(
         capture_output=True,
         text=True,
         encoding="utf-8",
-        errors="replace",
+        errors="strict",
     )
 
 
@@ -473,6 +473,7 @@ def apply_migration(
             existing_text = existing_bytes.decode("utf-8", errors="strict")
         except UnicodeDecodeError:
             return replace(info, status="unmanaged_workflow")
+        # Short-circuit if the branch already transitioned to the exact v6 caller.
         if (
             existing_bytes == target_bytes
             or _RECEIPT_HEADER.sub("", existing_text, count=1) == caller_text

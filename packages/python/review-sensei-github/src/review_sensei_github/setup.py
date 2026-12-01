@@ -3243,12 +3243,29 @@ _V6_RECEIPT_HEADER = re.compile(
 
 
 def _v6_caller() -> str:
+    # Offline setup runs in third-party checkouts where review-sensei-v6.yml is absent;
+    # workflow_sha256 against the signed v6 tag is verified by the Worker and migrate CLI,
+    # while tests.test_v6_setup_contract verifies both digests against the repo source.
     fixtures = package_files("review_sensei_github").joinpath("fixtures")
     contract = json.loads(fixtures.joinpath("v6-setup-contract.json").read_bytes())
+    workflow_sha256 = contract.get("workflow_sha256")
+    if not isinstance(workflow_sha256, str) or not re.fullmatch(
+        r"[0-9a-f]{64}", workflow_sha256
+    ):
+        raise GitHubSetupError("v6_setup_caller_contract_mismatch")
     caller = fixtures.joinpath("v6-caller.yml").read_bytes()
     if hashlib.sha256(caller).hexdigest() != contract["caller_sha256"]:
         raise GitHubSetupError("v6_setup_caller_contract_mismatch")
     return caller.decode("utf-8")
+
+
+def _is_managed_v6_predecessor(content: str) -> bool:
+    return (
+        _looks_like_managed_v5_setup(WORKFLOW_PATH, content)
+        or _looks_like_managed_v4_setup(WORKFLOW_PATH, content)
+        or _looks_like_managed_v3_setup(WORKFLOW_PATH, content)
+        or _looks_like_legacy_setup(WORKFLOW_PATH, content)
+    )
 
 
 def inspect_installed_caller_drift(
@@ -3270,7 +3287,10 @@ def inspect_installed_caller_drift(
             recovery_inputs_enabled=False,
             customizations={},
         )
-    if public_workflow_tag == "v6" or _V6_CALLER_USES_RE.search(content):
+    if (
+        _V6_CALLER_USES_RE.search(content) is not None
+        or _V6_RECEIPT_HEADER.match(content) is not None
+    ):
         return CallerDriftReport(
             setup_version=setup_version,
             contract_version="unknown",
@@ -3349,10 +3369,23 @@ def inspect_installed_caller_drift(
     else:
         contract_version = "5.1"
 
+    if public_workflow_tag == "v6" and _is_managed_v6_predecessor(content):
+        return CallerDriftReport(
+            setup_version=setup_version,
+            contract_version=contract_version,
+            target_contract_version="v6",
+            is_current=False,
+            stale_sections=tuple(stale) if stale else ("v6_caller",),
+            recovery_inputs_enabled=recovery_inputs_enabled,
+            customizations=customizations,
+        )
+
     return CallerDriftReport(
         setup_version=setup_version,
         contract_version=contract_version,
-        is_current=(setup_version == SETUP_VERSION and not stale),
+        is_current=(
+            setup_version == SETUP_VERSION and not stale and public_workflow_tag != "v6"
+        ),
         stale_sections=tuple(stale),
         recovery_inputs_enabled=recovery_inputs_enabled,
         customizations=customizations,
@@ -3370,15 +3403,10 @@ def migrate_caller_preserving_customizations(
     drift = inspect_installed_caller_drift(
         content, public_workflow_tag=public_workflow_tag
     )
-    if drift.target_contract_version == "v6":
-        if drift.is_current:
+    if public_workflow_tag == "v6" or drift.target_contract_version == "v6":
+        if drift.target_contract_version == "v6" and drift.is_current:
             return content, ""
-        if public_workflow_tag != "v6" or not (
-            _looks_like_managed_v5_setup(WORKFLOW_PATH, content)
-            or _looks_like_managed_v4_setup(WORKFLOW_PATH, content)
-            or _looks_like_managed_v3_setup(WORKFLOW_PATH, content)
-            or _looks_like_legacy_setup(WORKFLOW_PATH, content)
-        ):
+        if public_workflow_tag != "v6" or not _is_managed_v6_predecessor(content):
             raise GitHubSetupError(
                 "unrecognized caller; v6 migration requires an exact managed workflow"
             )
