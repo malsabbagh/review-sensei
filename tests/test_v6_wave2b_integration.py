@@ -26,7 +26,10 @@ from review_sensei_github.v6_credential_matrix import (
     GitHubEventKind,
     RepositoryVisibility,
 )
-from review_sensei_github.v6_finding_history import PriorFinding
+from review_sensei_github.v6_finding_history import (
+    PriorFinding,
+    load_prior_finding_history,
+)
 from review_sensei_github.v6_fresh_analysis import (
     V6FreshAnalysisContext,
     V6PlannedBatch,
@@ -34,6 +37,7 @@ from review_sensei_github.v6_fresh_analysis import (
     _review_result_to_unresolved_payload,
     compute_trusted_policy_and_config_digests,
     filtered_hosted_environ,
+    v6_inline_comment_body,
 )
 from review_sensei_github.v6_maintainer_commands import (
     V6MaintainerDisposition,
@@ -1632,6 +1636,204 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             [r["state"] for r in self.pr.reviews], ["COMMENTED", "PENDING"]
         )
 
+    def test_published_siblings_survive_rename_and_individual_commands(self) -> None:
+        old_head = "e" * 40
+        old, new = "src/old.py", "src/new.py"
+        advisory, required, decision = comments = (
+            ReviewComment(old, 2, "Use a shorter heading.", effective_blocking=False),
+            ReviewComment(old, 2, "Include the date.", effective_blocking=True),
+            ReviewComment(
+                old, 2, "Confirm the unit.", effective_blocking=False, needs_human=True
+            ),
+        )
+        lifecycle = finding_lifecycle_for_comment(required).fingerprint
+        self.assertEqual(
+            {finding_lifecycle_for_comment(c).fingerprint for c in comments},
+            {lifecycle},
+        )
+        native = self.pr.add_review("Earlier review", commit_id=old_head)
+        prior_result = ReviewResult("Earlier review", comments, "fixture")
+        for idx, c in enumerate((*comments, advisory)):
+            self.pr.review_comments.append(
+                {
+                    "id": 810 + idx,
+                    "user": native["user"],
+                    "performed_via_github_app": native["performed_via_github_app"],
+                    "pull_request_review_id": native["id"],
+                    "path": old,
+                    "side": c.side,
+                    "original_line": 2,
+                    "line": 9,
+                    "body": v6_inline_comment_body(
+                        c, prior_result, (REPO_ID, PR_NUMBER, old_head, BASE_SHA)
+                    ),
+                }
+            )
+        self.pr.review_comments.append(
+            {
+                **self.pr.review_comments[-1],
+                "id": 815,
+                "body": v6_inline_comment_body(
+                    advisory, prior_result, (REPO_ID, PR_NUMBER + 1, old_head, BASE_SHA)
+                ),
+            }
+        )
+        patch_text = "@@ -40 +40 @@\n-old heading\n+new heading\n"
+        diff = f"diff --git a/{old} b/{new}\nrename from {old}\nrename to {new}\n--- a/{old}\n+++ b/{new}\n{patch_text}"
+        self.pr.native_review_diff = diff
+
+        def read(call):
+            if call["path"] == f"/repos/{self.slug}/compare/{old_head}...{HEAD_A}":
+                return (
+                    200,
+                    {},
+                    {
+                        "status": "ahead",
+                        "merge_base_commit": {"sha": old_head},
+                        "files": [
+                            {
+                                "filename": new,
+                                "previous_filename": old,
+                                "status": "renamed",
+                                "patch": patch_text,
+                            }
+                        ],
+                    },
+                )
+            return self.pr.handle_wf(call)
+
+        history = load_prior_finding_history(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            current_head_sha=HEAD_A,
+            workflow_token_transport=_ScriptedTransport(read),
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            expected_app_id=APP_ID,
+            expected_bot_user_id=native["user"]["id"],
+        )
+        self.assertEqual(history.source, "published_review")
+        self.assertEqual(history.incremental_renames, {old: new})
+        self.assertEqual(
+            [
+                (f.body, f.blocks_approval, f.needs_human, f.line)
+                for f in history.prior_findings
+            ],
+            [(c.body, c.blocks_approval, c.needs_human, c.line) for c in comments],
+        )
+        ctx = self._fresh_context()
+        batch = replace(ctx.planned_batches[0], paths=(new,), diff_text=diff)
+        ctx = replace(
+            ctx,
+            planned_batches=(batch,),
+            prior_head_sha=old_head,
+            prior_findings=history.prior_findings,
+            incremental_renames=history.incremental_renames,
+            incremental_changed_paths=history.incremental_changed_paths,
+            incremental_changed_lines=history.incremental_changed_lines,
+            incremental_deleted_lines=history.incremental_deleted_lines,
+            incremental_removed_paths=history.incremental_removed_paths,
+        )
+        ctx.service.review.return_value = ReviewResult(
+            "Current review",
+            (replace(advisory, path=new),),
+            "fixture",
+            review_status="complete",
+        )
+        with patch(
+            "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
+            return_value=ctx,
+        ):
+            rc, fresh = self._invoke_cli("pull_request")
+        self.assertEqual((rc, fresh["check_conclusion"]), (0, "failure"), fresh)
+        self.assertNotIn("approval_review_id", fresh)
+        request = ctx.service.review.call_args.args[0]
+        for c in comments:
+            self.assertIn(c.body, request.instructions)
+        envelope = next(
+            r.findings_payload[0]
+            for row in self.pr.comments
+            for r in extract_v6_record_markers(row["body"])
+            if isinstance(r, UnresolvedResultRecord)
+        )
+        self.assertEqual(
+            [(r["path"], r["body"]) for r in envelope["carried_forward_findings"]],
+            [(new, required.body), (new, decision.body)],
+        )
+        ids = assign_finding_identifiers(
+            finding_instance_fingerprint(replace(c, path=new)) for c in comments
+        )
+        required_id, decision_id = [
+            ids[finding_instance_fingerprint(replace(c, path=new))]
+            for c in (required, decision)
+        ]
+        body = self.pr.reviews[-1]["body"]
+        fixes, decisions = body.split("### Carried-forward required decisions")
+        self.assertIn(required_id, fixes.split("### Carried-forward required fixes")[1])
+        self.assertIn(decision_id, decisions)
+        self.source_comment.update(
+            id=820, body=f"@reviewsensei override RS-{lifecycle[:6]}"
+        )
+        rc, ambiguous = self._invoke_cli("issue_comment")
+        self.assertEqual(
+            (rc, ambiguous["diagnostic"]), (0, "v6_disposition_target_ambiguous")
+        )
+        self.source_comment.update(id=821, body=f"@reviewsensei override {required_id}")
+        rc, cleared = self._invoke_cli("issue_comment")
+        self.assertEqual(
+            (rc, cleared["check_conclusion"]), (0, "action_required"), cleared
+        )
+        self.assertNotIn("approval_review_id", cleared)
+        rc, replay = self._verify(822)
+        self.assertEqual(
+            (rc, replay["model_calls_started"], replay["check_conclusion"]),
+            (0, 0, "action_required"),
+        )
+
+    def test_status_uses_verified_old_path_for_historical_batch_output(self) -> None:
+        old, new = "src/previous.py", "src/a.py"
+        self.pr.native_review_diff = f"diff --git a/{old} b/{new}\nrename from {old}\nrename to {new}\n--- a/{old}\n+++ b/{new}\n@@ -2 +2 @@\n-old\n+new\n"
+        plan = self._initial_review_plan()
+        batch = plan.batches[0]
+        saved = BatchOutputRecord(
+            record_id="saved:rename",
+            operation_id=plan.operation_id,
+            batch_id=batch["batch_id"],
+            plan_sha256=canonical_sha256(record_to_dict(plan)),
+            hunk_ids_reviewed=tuple(batch["primary_hunk_ids"]),
+            summary="Checked heading",
+            provider="fixture",
+            findings=tuple(
+                {
+                    "path": p,
+                    "line": 2,
+                    "side": "LEFT",
+                    "body": text,
+                    "blocking": True,
+                    "effective_blocking": True,
+                    "needs_human": False,
+                }
+                for p, text in (
+                    (old, "Keep the original unit."),
+                    ("src/unrelated.py", "Outside this batch."),
+                )
+            ),
+        )
+        for r in (plan, saved):
+            self.pr.add_comment(format_v6_record_marker(r))
+        rc, status = self._invoke_cli("issue_comment")
+        self.assertEqual(rc, 0, status)
+        body = next(
+            row["body"]
+            for row in reversed(self.pr.comments)
+            if "Open blocking findings" in row["body"]
+        )
+        self.assertIn("**Open blocking findings**: 1", body)
+        self.assertIn(old, body)
+        self.assertIn("Keep the original unit.", body)
+        self.assertNotIn("Outside this batch.", body)
+
     def test_independent_body_targets_survive_partitioned_command_readback(
         self,
     ) -> None:
@@ -2793,11 +2995,21 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
     def test_first_reassessment_uses_the_same_checkpoint_history_as_readback(
         self,
     ) -> None:
+        self._assert_reassessment_consults_checkpoint_history(earlier_line=1)
+
+    def test_first_reassessment_preserves_distinct_findings_on_the_same_line(
+        self,
+    ) -> None:
+        self._assert_reassessment_consults_checkpoint_history(earlier_line=2)
+
+    def _assert_reassessment_consults_checkpoint_history(
+        self, *, earlier_line: int
+    ) -> None:
         current = ReviewComment(
             "src/a.py", 2, "Confirm the input length.", needs_human=True
         )
         earlier = ReviewComment(
-            "src/a.py", 1, "Confirm the displayed units.", needs_human=True
+            "src/a.py", earlier_line, "Confirm the displayed units.", needs_human=True
         )
         instance = finding_instance_fingerprint(current)
         self.assertNotEqual(finding_instance_fingerprint(earlier), instance)

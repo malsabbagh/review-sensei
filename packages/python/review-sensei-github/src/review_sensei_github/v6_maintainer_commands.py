@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Any
 
+from review_sensei.diff import analyze_diff
 from review_sensei.disposition import (
     AUTHORIZED_ASSOCIATIONS,
     DISPOSITION_ACTIONS,
@@ -20,16 +21,20 @@ from review_sensei.disposition import (
     parse_maintainer_command,
 )
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
-from review_sensei.models import ReviewComment
+from review_sensei.models import DEFAULT_REVIEW_LIMITS, ReviewComment
 from review_sensei.presentation import escape_markdown_text, sanitize_finding_markdown
 
 from .review_guidance import unsupported_hunk_guidance
 from .v6_credential_matrix import (
     WORKFLOW_READ_ONLY_SCOPES,
+    CredentialKind,
     GitHubEventKind,
     RepositoryVisibility,
 )
-from .v6_finding_history import _reconstruct_partitioned_unresolved_record
+from .v6_finding_history import (
+    _reconstruct_partitioned_unresolved_record,
+    paths_with_rename_sources,
+)
 from .v6_finding_targets import FindingTarget, FindingTargets
 from .v6_pagination import NoProgressGuard, StabilityVerifiedPaginator
 from .v6_recovery_ledger import (
@@ -984,6 +989,8 @@ class _LedgerHeadSnapshot:
     review_statuses: tuple[str, ...]
     excluded_manifests: int
     excluded_plan_manifests: int
+    rename_lookup_failed: bool = False
+    unverified_current_batch_scope: bool = False
 
     @property
     def manifest_warning(self) -> str:
@@ -1153,6 +1160,11 @@ def _collect_ledger_snapshot(
     repo: str | None = None,
     pull_request: int | None = None,
     allow_in_memory_binding: bool = False,
+    dual_client: DualCredentialGitHubClient | None = None,
+    event: GitHubEventKind = GitHubEventKind.ISSUE_COMMENT,
+    visibility: RepositoryVisibility = RepositoryVisibility.PUBLIC,
+    granted_scopes: Collection[str] = WORKFLOW_READ_ONLY_SCOPES,
+    now_epoch: float | None = None,
     reviews: Sequence[Mapping[str, Any]] = (),
     expected_app_id: int | None = None,
     expected_bot_login: str | None = None,
@@ -1177,8 +1189,79 @@ def _collect_ledger_snapshot(
     latest_plan = plans[0] if plans else None
     # Checkpoints have no head field. Bind each to its own verified plan,
     # including superseded operations that never wrote a final result.
+    rename_memo: dict[str, Mapping[str, str]] = {}
+
+    def comparison_renames(merge_base: str) -> tuple[Mapping[str, str], bool]:
+        # Older and current plan payloads store canonical paths. Read the exact
+        # comparison only when a retained row uses another spelling. Only cache
+        # verified 200 responses so transient failures are not memoized.
+        if merge_base in rename_memo:
+            return rename_memo[merge_base], True
+        if dual_client is None or owner is None or repo is None:
+            return {}, False
+        try:
+            response = dual_client.execute(
+                "pr_compare",
+                method="GET",
+                path=f"/repos/{owner}/{repo}/compare/{merge_base}...{head_sha}",
+                headers={"Accept": "application/vnd.github.v3.diff"},
+                event=event,
+                visibility=visibility,
+                granted_scopes=granted_scopes,
+                credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
+                now_epoch=now_epoch,
+            )
+        except (OSError, ReviewSenseiError) as exc:
+            _LOGGER.warning(
+                "v6 maintainer snapshot failed to fetch compare diff for merge_base=%s: %s",
+                merge_base,
+                redact_secrets(str(exc)),
+            )
+            return {}, False
+        if response.status != 200 or not isinstance(response.body, str):
+            _LOGGER.warning(
+                "v6 maintainer snapshot compare diff returned status=%s for merge_base=%s",
+                response.status,
+                merge_base,
+            )
+            return {}, False
+        if not response.body.strip():
+            rename_memo[merge_base] = {}
+            return {}, True
+        if (
+            len(response.body) > DEFAULT_REVIEW_LIMITS.max_diff_bytes
+            or len(response.body.encode("utf-8")) > DEFAULT_REVIEW_LIMITS.max_diff_bytes
+        ):
+            _LOGGER.warning(
+                "v6 maintainer snapshot compare diff exceeds byte cap for merge_base=%s",
+                merge_base,
+            )
+            return {}, False
+        try:
+            analysis = analyze_diff(
+                response.body,
+                limits=DEFAULT_REVIEW_LIMITS,
+            )
+        except ReviewSenseiError as exc:
+            _LOGGER.warning(
+                "v6 maintainer snapshot failed to parse compare diff for merge_base=%s: %s",
+                merge_base,
+                redact_secrets(str(exc)),
+            )
+            return {}, False
+        if not analysis.enumeration_complete:
+            _LOGGER.warning(
+                "v6 maintainer snapshot compare diff truncated for merge_base=%s",
+                merge_base,
+            )
+            return {}, False
+        renames = dict(analysis.renamed_paths)
+        rename_memo[merge_base] = renames
+        return renames, True
+
     planned_hunks = {}
     batch_paths_by_key: dict[tuple[str, str, str], frozenset[str]] = {}
+    merge_base_by_key: dict[tuple[str, str, str], str] = {}
     for plan in plans:
         digest = canonical_sha256(record_to_dict(plan))
         for batch in plan.batches:
@@ -1188,6 +1271,7 @@ def _collect_ledger_snapshot(
             planned_hunks[plan.operation_id, digest, bid] = frozenset(
                 batch["primary_hunk_ids"]
             )
+            merge_base_by_key[plan.operation_id, digest, bid] = plan.merge_base_sha
             raw_paths = batch.get("paths")
             if isinstance(raw_paths, Sequence) and not isinstance(
                 raw_paths, (str, bytes, bytearray)
@@ -1269,22 +1353,54 @@ def _collect_ledger_snapshot(
             other_targets[parsed.target] = None
 
     latest_result = unresolved_for_latest[-1] if unresolved_for_latest else None
+    rename_lookup_failed = False
+    unverified_current_batch_scope = False
     for out in checkpoint_history:
-        allowed_paths = batch_paths_by_key.get(
-            (out.operation_id, out.plan_sha256, out.batch_id)
+        key = (out.operation_id, out.plan_sha256, out.batch_id)
+        allowed_paths = batch_paths_by_key.get(key)
+        is_current = (
+            latest_result is None and current_checkpoints.get(out.batch_id) is out
         )
         if allowed_paths is None:
             # Fail closed when a BatchOutputRecord lacks an active plan path scope
             # so stale or out-of-batch findings are never surfaced unfiltered.
+            # If the plan and paid hunk set matched a legacy pathless plan, retain
+            # historical identity only to detect collisions.
+            if key in planned_hunks:
+                if is_current:
+                    unverified_current_batch_scope = True
+                for item in out.findings:
+                    if not isinstance(item, Mapping):
+                        continue
+                    parsed = _finding_from_mapping(item, head_sha=head_sha)
+                    if parsed is not None:
+                        legacy_target = replace(parsed.target, aliases_verified=False)
+                        target_history[legacy_target] = None
             _LOGGER.warning(
                 "v6 maintainer snapshot skipping batch output %s for unknown or unscoped batch_id=%r",
                 out.record_id,
                 out.batch_id,
             )
             continue
-        is_current = (
-            latest_result is None and current_checkpoints.get(out.batch_id) is out
-        )
+        if any(
+            isinstance(item, Mapping) and item.get("path") not in allowed_paths
+            for item in out.findings
+        ):
+            merge_base = merge_base_by_key.get(key)
+            if merge_base:
+                renames, verified = comparison_renames(merge_base)
+                if verified:
+                    allowed_paths = frozenset(
+                        paths_with_rename_sources(allowed_paths, renames)
+                    )
+                else:
+                    rename_lookup_failed = True
+                    if is_current:
+                        unverified_current_batch_scope = True
+            else:
+                rename_lookup_failed = True
+                if is_current:
+                    unverified_current_batch_scope = True
         for item in out.findings:
             if not isinstance(item, Mapping):
                 continue
@@ -1387,6 +1503,8 @@ def _collect_ledger_snapshot(
             if isinstance(b, Mapping) and isinstance(b.get("batch_id"), str)
         }
         has_complete_review = bool(planned_ids) and planned_ids.issubset(completed_ids)
+    if unverified_current_batch_scope:
+        has_complete_review = False
 
     return _LedgerHeadSnapshot(
         head_sha=head_sha,
@@ -1404,6 +1522,8 @@ def _collect_ledger_snapshot(
         review_statuses=tuple(review_statuses),
         excluded_manifests=excluded_manifests,
         excluded_plan_manifests=plan_history.count(None),
+        rename_lookup_failed=rename_lookup_failed,
+        unverified_current_batch_scope=unverified_current_batch_scope,
     )
 
 
@@ -1497,6 +1617,10 @@ def _format_status_reply(
     ]
     if snapshot.manifest_warning:
         lines.append(f"- {snapshot.manifest_warning}")
+    if snapshot.rename_lookup_failed:
+        lines.append(
+            "- **Rename scope warning**: PR rename comparison could not be verified (`rename_lookup_failed`); out-of-scope batch paths remain excluded."
+        )
     ambiguous = [
         d
         for d in active_disps
@@ -1845,6 +1969,11 @@ def execute_v6_maintainer_command(
     snapshot = _collect_ledger_snapshot(
         verified_records,
         head_sha=head_sha,
+        dual_client=dual_client,
+        event=event,
+        visibility=visibility,
+        granted_scopes=granted_scopes,
+        now_epoch=now_epoch,
         reviews=reviews,
         owner=coord_owner,
         repo=coord_repo,
@@ -1870,6 +1999,19 @@ def execute_v6_maintainer_command(
     )
     effective_op_id = operation_id or f"v6:cmd:{head_sha[:12]}:{command.action}"
     now_iso = _utc_iso(now_epoch)
+    scope_diag: str | None = (
+        "v6_rename_lookup_unverified"
+        if snapshot.rename_lookup_failed
+        else (
+            "v6_batch_scope_unverified"
+            if snapshot.unverified_current_batch_scope
+            else None
+        )
+    )
+    allow_approval_recheck = (
+        not snapshot.unverified_current_batch_scope
+        and not snapshot.rename_lookup_failed
+    )
 
     if command.action == "status":
         reply = _format_status_reply(snapshot=snapshot, state=current_state)
@@ -1879,6 +2021,7 @@ def execute_v6_maintainer_command(
             paused=current_state.paused,
             reply_body=reply,
             updated_state=current_state,
+            diagnostic=scope_diag if snapshot.rename_lookup_failed else None,
         )
 
     if command.action == "pause":
@@ -1970,7 +2113,8 @@ def execute_v6_maintainer_command(
             updated_state=current_state,
             should_trigger_review=not effective_complete_review,
             should_refresh_check=True,
-            should_recheck_approval=True,
+            should_recheck_approval=allow_approval_recheck,
+            diagnostic=scope_diag if not allow_approval_recheck else None,
         )
 
     if command.action == "reenroll":
@@ -2064,9 +2208,10 @@ def execute_v6_maintainer_command(
                 state_comment_body=None,
                 updated_state=current_state,
                 should_refresh_check=True,
-                should_recheck_approval=True,
+                should_recheck_approval=allow_approval_recheck,
                 resolved_fingerprints=resolved_fps,
                 dispositions=already_disps,
+                diagnostic=scope_diag if not allow_approval_recheck else None,
             )
         reply = (
             f"Recorded human disposition (`{command.action}`) for {target_labels} "
@@ -2091,9 +2236,10 @@ def execute_v6_maintainer_command(
             state_comment_body=format_maintainer_state_comment(record, summary=reply),
             updated_state=next_state,
             should_refresh_check=True,
-            should_recheck_approval=True,
+            should_recheck_approval=allow_approval_recheck,
             resolved_fingerprints=resolved_fps,
             dispositions=new_disps,
+            diagnostic=scope_diag if not allow_approval_recheck else None,
         )
 
     if command.action == "accept-coverage-uncertainty":
@@ -2138,8 +2284,9 @@ def execute_v6_maintainer_command(
             state_comment_body=format_maintainer_state_comment(record, summary=reply),
             updated_state=next_state,
             should_refresh_check=True,
-            should_recheck_approval=True,
+            should_recheck_approval=allow_approval_recheck,
             dispositions=(cov_disp,),
+            diagnostic=scope_diag if not allow_approval_recheck else None,
         )
 
     if command.action == "approve-media":
@@ -2184,8 +2331,9 @@ def execute_v6_maintainer_command(
             state_comment_body=format_maintainer_state_comment(record, summary=reply),
             updated_state=next_state,
             should_refresh_check=True,
-            should_recheck_approval=True,
+            should_recheck_approval=allow_approval_recheck,
             dispositions=(media_disp,),
+            diagnostic=scope_diag if not allow_approval_recheck else None,
         )
 
     raise ReviewInputError(

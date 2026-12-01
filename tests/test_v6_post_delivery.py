@@ -2729,6 +2729,355 @@ class V6PostDeliveryTests(unittest.TestCase):
         self.assertEqual(len(gh.reviews), 1)
         self.assertEqual(gh.reviews[0]["body"], expected_body)
 
+    def test_completed_unverified_batch_findings_appends_rescan_hint_only_when_not_held_or_clean(
+        self,
+    ) -> None:
+        # 1. Completed run whose saved review envelope lacks finding_classification
+        #    triggers v6_batch_findings_unverified and appends @reviewsensei rescan hint.
+        legacy_envelope = {
+            k: v
+            for k, v in _review_envelope(review_status="complete").items()
+            if k != "finding_classification"
+        }
+        gh_unverified = _FakeGitHub()
+        client_unverified, _, _ = gh_unverified.client()
+        out_unverified = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            dual_client=client_unverified,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-legacy-unverified",
+                pr_head_sha=HEAD_A,
+                receipt=_receipt("op-legacy-unverified"),
+                github_effect_id=7001,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                model_calls_started=1,
+                published_payloads=(legacy_envelope,),
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual(out_unverified.check_conclusion, "action_required")
+        self.assertIsNone(out_unverified.approval_review_id)
+        self.assertIn("v6_batch_findings_unverified", out_unverified.diagnostics)
+        summary_unverified = gh_unverified.check_runs[-1]["output"]["summary"]
+        self.assertIn("v6_batch_findings_unverified", summary_unverified)
+        self.assertIn("`@reviewsensei rescan`", summary_unverified)
+
+        # 2. Hold outcome does NOT append @reviewsensei rescan guidance.
+        gh_hold = _FakeGitHub()
+        client_hold, _, _ = gh_hold.client()
+        out_hold = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            dual_client=client_hold,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("check_publish",),
+            outcome_status="hold",
+            recovery_outcome=RecoveryHold(
+                operation_id="op-hold-unverified",
+                blocker="v6_batch_findings_unverified",
+                missing_evidence=("finding_classification",),
+                model_calls_started=0,
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual(out_hold.check_conclusion, "action_required")
+        self.assertNotIn(
+            "`@reviewsensei rescan`",
+            gh_hold.check_runs[-1]["output"]["summary"],
+        )
+
+        # 3. Clean verified completed run does NOT append @reviewsensei rescan guidance.
+        clean_envelope = _review_envelope(review_status="complete")
+        gh_clean = _FakeGitHub()
+        client_clean, _, _ = gh_clean.client()
+        out_clean = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            dual_client=client_clean,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-clean-verified",
+                pr_head_sha=HEAD_A,
+                receipt=_receipt("op-clean-verified"),
+                github_effect_id=7001,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                model_calls_started=1,
+                published_payloads=(clean_envelope,),
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual(out_clean.check_conclusion, "success")
+        self.assertIsNotNone(out_clean.approval_review_id)
+        self.assertNotIn(
+            "`@reviewsensei rescan`",
+            gh_clean.check_runs[-1]["output"]["summary"],
+        )
+
+        # 4. Unverified envelope combined with carried-forward findings fails closed
+        #    with action_required and still appends the @reviewsensei rescan hint.
+        for label, cf_row in (
+            (
+                "carried blocking",
+                {
+                    "fingerprint": "e" * 64,
+                    "path": "src/a.py",
+                    "line": 9,
+                    "side": "RIGHT",
+                    "body": "Carried blocker on unverified envelope",
+                    "blocking": True,
+                    "severity": "high",
+                    "prior_head_sha": "9" * 40,
+                },
+            ),
+            (
+                "carried needs_human",
+                {
+                    "fingerprint": "f" * 64,
+                    "path": "src/a.py",
+                    "line": 10,
+                    "side": "RIGHT",
+                    "body": "Carried human decision on unverified envelope",
+                    "blocking": False,
+                    "needs_human": True,
+                    "severity": "low",
+                    "prior_head_sha": "9" * 40,
+                },
+            ),
+        ):
+            with self.subTest(label=label):
+                gh_cf = _FakeGitHub()
+                client_cf, _, _ = gh_cf.client()
+                out_cf = run_v6_post_delivery(
+                    approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+                    dual_client=client_cf,
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    head_sha=HEAD_A,
+                    event=GitHubEventKind.PULL_REQUEST,
+                    visibility=RepositoryVisibility.PUBLIC,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    capabilities=("review_publish", "check_publish"),
+                    outcome_status="completed",
+                    recovery_outcome=RecoveryCompleted(
+                        operation_id=f"op-cf-unverified-{label}",
+                        pr_head_sha=HEAD_A,
+                        receipt=_receipt(f"op-cf-unverified-{label}"),
+                        github_effect_id=7002,
+                        reconciled_from_existing_effect=False,
+                        used_pr_resident_result=False,
+                        model_calls_started=1,
+                        published_payloads=(
+                            {**legacy_envelope, "carried_forward_findings": [cf_row]},
+                        ),
+                    ),
+                    configuration=_config_with_reviews("auto-approve"),
+                    expected_app_id=APP_ID,
+                    expected_bot_login=BOT_LOGIN,
+                    expected_bot_user_id=BOT_USER_ID,
+                )
+                self.assertEqual(out_cf.check_conclusion, "action_required")
+                self.assertIsNone(out_cf.approval_review_id)
+                self.assertIn("v6_batch_findings_unverified", out_cf.diagnostics)
+                self.assertIn(
+                    "`@reviewsensei rescan`", gh_cf.check_runs[-1]["output"]["summary"]
+                )
+
+        # 5. Verified envelope (finding_classification present) with a carried
+        #    blocking finding fails the gate without appending @reviewsensei rescan.
+        gh_ver_cf = _FakeGitHub()
+        client_ver_cf, _, _ = gh_ver_cf.client()
+        out_ver_cf = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            dual_client=client_ver_cf,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-cf-verified",
+                pr_head_sha=HEAD_A,
+                receipt=_receipt("op-cf-verified"),
+                github_effect_id=7003,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                model_calls_started=1,
+                published_payloads=(
+                    {
+                        **_review_envelope(review_status="complete"),
+                        "carried_forward_findings": [
+                            {
+                                "fingerprint": "e" * 64,
+                                "path": "src/a.py",
+                                "line": 9,
+                                "side": "RIGHT",
+                                "body": "Carried blocker on verified envelope",
+                                "blocking": True,
+                                "severity": "high",
+                                "prior_head_sha": "9" * 40,
+                            }
+                        ],
+                    },
+                ),
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual(out_ver_cf.check_conclusion, "failure")
+        self.assertIsNone(out_ver_cf.approval_review_id)
+        self.assertNotIn("v6_batch_findings_unverified", out_ver_cf.diagnostics)
+        self.assertNotIn(
+            "`@reviewsensei rescan`", gh_ver_cf.check_runs[-1]["output"]["summary"]
+        )
+
+        # 6. Advisory mode (neutral conclusion) with v6_batch_findings_unverified
+        #    does NOT append @reviewsensei rescan guidance.
+        gh_adv = _FakeGitHub()
+        client_adv, _, _ = gh_adv.client()
+        out_adv = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            dual_client=client_adv,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-adv-unverified",
+                pr_head_sha=HEAD_A,
+                receipt=_receipt("op-adv-unverified"),
+                github_effect_id=7004,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                model_calls_started=1,
+                published_payloads=(legacy_envelope,),
+            ),
+            configuration=_config_with_reviews("advisory"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual(out_adv.check_conclusion, "neutral")
+        self.assertNotIn(
+            "`@reviewsensei rescan`", gh_adv.check_runs[-1]["output"]["summary"]
+        )
+
+    def test_carried_forward_clearance_covers_unique_aliases_and_rejects_shared_aliases(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_finding_history import (
+            parse_carried_forward_findings,
+        )
+        from review_sensei_github.v6_post_delivery import (
+            _carried_forward_gate_flags,
+            _review_finding_targets,
+        )
+
+        concern_alias = "a" * 64
+        concern_fp_alias = "b" * 64
+        shared_alias = "c" * 64
+        row_unique = {
+            "fingerprint": "1" * 64,
+            "concern": concern_alias,
+            "concern_fingerprint": concern_fp_alias,
+            "path": "src/a.py",
+            "line": 12,
+            "side": "RIGHT",
+            "body": "Unique carried blocker",
+            "blocking": True,
+            "prior_head_sha": "9" * 40,
+        }
+        row_shared_1 = {
+            "fingerprint": shared_alias,
+            "path": "src/b.py",
+            "line": 1,
+            "side": "RIGHT",
+            "body": "Sibling one",
+            "blocking": True,
+            "prior_head_sha": "9" * 40,
+        }
+        row_shared_2 = {
+            "fingerprint": shared_alias,
+            "path": "src/b.py",
+            "line": 2,
+            "side": "RIGHT",
+            "body": "Sibling two",
+            "blocking": True,
+            "prior_head_sha": "9" * 40,
+        }
+        empty_res = ReviewResult("Clean", (), "fixture", review_status="complete")
+        carried_unique = parse_carried_forward_findings((row_unique,))
+        targets_unique = _review_finding_targets(empty_res, (), carried=carried_unique)
+        for alias in (concern_alias, concern_fp_alias):
+            with self.subTest(alias=alias):
+                blk, hum = _carried_forward_gate_flags(
+                    {},
+                    carried_unique,
+                    targets_unique,
+                    disposed_fps=frozenset({alias}),
+                )
+                self.assertFalse(blk)
+                self.assertFalse(hum)
+
+        carried_shared = parse_carried_forward_findings((row_shared_1, row_shared_2))
+        targets_shared = _review_finding_targets(empty_res, (), carried=carried_shared)
+        blk_shared, _ = _carried_forward_gate_flags(
+            {},
+            carried_shared,
+            targets_shared,
+            disposed_fps=frozenset({shared_alias}),
+        )
+        self.assertTrue(blk_shared)
+
 
 if __name__ == "__main__":
     unittest.main()

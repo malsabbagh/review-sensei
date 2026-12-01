@@ -65,7 +65,7 @@ from .v6_credential_matrix import (
     RepositoryVisibility,
 )
 from .v6_finding_history import (
-    carried_forward_candidate_fingerprints,
+    PriorFinding,
     parse_carried_forward_findings,
 )
 from .v6_finding_targets import FindingTarget, FindingTargets, recorded_finding_aliases
@@ -173,6 +173,7 @@ class _PreparedReview:
     inventory_sha256: str | None
     cf_blocking: bool = False
     cf_needs_human: bool = False
+    approval_evidence_diagnostic: str | None = None
 
 
 @dataclass
@@ -406,18 +407,14 @@ def _reconstruct_review_result(
 
 
 def _carried_forward_gate_flags(
-    published_payloads: Sequence[Mapping[str, Any]],
+    envelope: Mapping[str, Any],
+    carried: Sequence[tuple[PriorFinding, Mapping[str, Any]]],
+    targets: FindingTargets,
     *,
     disposed_fps: frozenset[str] = frozenset(),
     cleared_human_fps: frozenset[str] = frozenset(),
 ) -> tuple[bool, bool]:
-    """Return ``(has_blocking, has_needs_human)`` for active carried-forward findings."""
-
-    if len(published_payloads) != 1 or not isinstance(published_payloads[0], Mapping):
-        return False, False
-    envelope = published_payloads[0]
-    if envelope.get("_v6_review_envelope") != V6_REVIEW_ENVELOPE_VERSION:
-        return False, False
+    """Apply only unambiguous decisions to retained instances on the reviewed head."""
 
     resolved_fps: set[str] = set()
     raw_resolved = envelope.get("resolved_finding_fingerprints")
@@ -442,15 +439,19 @@ def _carried_forward_gate_flags(
 
     has_blocking = False
     has_needs_human = False
-    for pf, raw_cf in parse_carried_forward_findings(
-        envelope.get("carried_forward_findings")
-    ):
-        candidates = carried_forward_candidate_fingerprints(raw_cf, pf)
-        if candidates & (disposed_fps | resolved_fps):
+    cleared = targets.cleared_instances(disposed_fps | resolved_fps)
+    reassessed = targets.cleared_instances(cleared_human_fps)
+    for pf, row in carried:
+        target_instance = FindingTarget.for_comment(pf.comment, row).instance
+        if pf.instance in cleared or target_instance in cleared:
             continue
         if pf.blocks_approval:
             has_blocking = True
-        if pf.needs_human and not (candidates & cleared_human_fps):
+        if (
+            pf.needs_human
+            and pf.instance not in reassessed
+            and target_instance not in reassessed
+        ):
             has_needs_human = True
     return has_blocking, has_needs_human
 
@@ -462,6 +463,7 @@ def _review_finding_targets(
     head_sha: str | None = None,
     *,
     diagnostics: list[str] | None = None,
+    carried: Sequence[tuple[PriorFinding, Mapping[str, Any]]] = (),
 ) -> FindingTargets:
     # Only attach a historical alias to the exact retained row, even if raw
     # rows were reordered or several findings share an anchor.
@@ -499,6 +501,7 @@ def _review_finding_targets(
                 continue
         if diagnostics is not None and "v6_finding_alias_unmatched" not in diagnostics:
             diagnostics.append("v6_finding_alias_unmatched")
+    targets.extend(FindingTarget.for_comment(pf.comment, row) for pf, row in carried)
     return FindingTargets(targets)
 
 
@@ -1046,6 +1049,30 @@ def _publish_check_run(
                 required_fixes=required_fixes,
                 required_decisions=required_decisions,
                 mixed_coverage_satisfied=mixed_satisfied,
+            )
+        if (
+            review.approval_evidence_diagnostic == "v6_batch_findings_unverified"
+            and check_outcome.conclusion in {"failure", "action_required"}
+        ):
+            rescan_hint = (
+                " Saved review evidence could not be verified "
+                "(`v6_batch_findings_unverified`, for example from an older workflow version). "
+                "Comment `@reviewsensei rescan` to run a fresh verified review on this head."
+            )
+            summary = check_outcome.summary
+            if not summary:
+                summary = rescan_hint.lstrip()
+            elif len(summary) + len(rescan_hint) <= MAX_CHECK_SUMMARY_CHARS:
+                summary = f"{summary}{rescan_hint}"
+            else:
+                avail = max(0, MAX_CHECK_SUMMARY_CHARS - len(rescan_hint))
+                summary = (
+                    f"{summary[:avail].rstrip()}{rescan_hint}"
+                    if avail
+                    else rescan_hint.lstrip()
+                )
+            check_outcome = replace(
+                check_outcome, summary=summary[:MAX_CHECK_SUMMARY_CHARS]
             )
     elif outcome_status == "paused" and isinstance(recovery_outcome, RecoveryPaused):
         check_outcome = _paused_check_outcome(recovery_outcome, policy=policy)
@@ -2972,8 +2999,21 @@ def run_v6_post_delivery(
         result, has_envelope, rows, envelope_inventory = (
             _reconstruct_review_envelope_details(effective_review_payloads or ())
         )
+        envelope = (
+            effective_review_payloads[0]
+            if has_envelope and effective_review_payloads
+            else {}
+        )
+        carried = parse_carried_forward_findings(
+            envelope.get("carried_forward_findings")
+        )
         targets = _review_finding_targets(
-            result, rows, maintainer_state, head_sha, diagnostics=diagnostics
+            result,
+            rows,
+            maintainer_state,
+            head_sha,
+            diagnostics=diagnostics,
+            carried=carried,
         )
         cleared = _apply_maintainer_clearances(
             result,
@@ -2983,7 +3023,9 @@ def run_v6_post_delivery(
             targets=targets,
         )
         cf_blocking, cf_needs_human = _carried_forward_gate_flags(
-            effective_review_payloads or (),
+            envelope,
+            carried,
+            targets,
             disposed_fps=disposed_fps,
             cleared_human_fps=cleared_human_fps,
         )
@@ -2994,6 +3036,7 @@ def run_v6_post_delivery(
             inventory_sha256 or envelope_inventory,
             cf_blocking=cf_blocking,
             cf_needs_human=cf_needs_human,
+            approval_evidence_diagnostic=approval_evidence_diagnostic,
         )
 
     if (

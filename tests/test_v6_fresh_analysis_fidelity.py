@@ -2335,6 +2335,146 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
         self.assertEqual(plain_batch.alias_paths, ())
         self.assertNotIn("alias_paths", plain_batch.to_plan_dict())
 
+    def test_batch_prior_findings_filters_to_batch_paths_aliases_and_verified_renames(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_finding_history import PriorFinding
+        from review_sensei_github.v6_fresh_analysis import _batch_prior_findings
+
+        target_diff = (
+            "diff --git a/src/diff_old.py b/src/diff_new.py\n"
+            "similarity index 90%\n"
+            "rename from src/diff_old.py\n"
+            "rename to src/diff_new.py\n"
+            "--- a/src/diff_old.py\n"
+            "+++ b/src/diff_new.py\n"
+            "@@ -1 +1 @@\n"
+            "-x = 1\n"
+            "+x = 2\n"
+        )
+        other_diff = (
+            "diff --git a/src/other.py b/src/other.py\n"
+            "--- a/src/other.py\n"
+            "+++ b/src/other.py\n"
+            "@@ -1 +1 @@\n"
+            "-a = 1\n"
+            "+a = 2\n"
+        )
+        target_batch = V6PlannedBatch(
+            batch_id="batch-target",
+            diff_text=target_diff,
+            diff_sha256=hashlib.sha256(target_diff.encode("utf-8")).hexdigest(),
+            prompt_bytes=512,
+            paths=("src/diff_new.py", "src/inc_new.py"),
+            alias_paths=("src/aliased_old.py",),
+            primary_hunk_ids=("h1",),
+            parent_hunk_ids=("h1",),
+        )
+        unrelated_batch = V6PlannedBatch(
+            batch_id="batch-other",
+            diff_text=other_diff,
+            diff_sha256=hashlib.sha256(other_diff.encode("utf-8")).hexdigest(),
+            prompt_bytes=256,
+            paths=("src/other.py",),
+            alias_paths=(),
+            primary_hunk_ids=("h2",),
+            parent_hunk_ids=("h2",),
+        )
+        pf_current = PriorFinding(
+            "1" * 64,
+            "src/diff_new.py",
+            1,
+            "RIGHT",
+            "Direct batch finding",
+            blocking=True,
+        )
+        pf_alias = PriorFinding(
+            "2" * 64,
+            "src/aliased_old.py",
+            1,
+            "LEFT",
+            "Alias path finding",
+            blocking=True,
+        )
+        pf_diff_rename = PriorFinding(
+            "3" * 64,
+            "src/diff_old.py",
+            1,
+            "LEFT",
+            "Verified diff rename finding",
+            blocking=True,
+        )
+        pf_inc_rename = PriorFinding(
+            "4" * 64,
+            "src/inc_old.py",
+            1,
+            "LEFT",
+            "Incremental rename finding",
+            blocking=True,
+        )
+        pf_unrelated = PriorFinding(
+            "5" * 64,
+            "src/outside.py",
+            1,
+            "RIGHT",
+            "Unrelated path finding",
+            blocking=True,
+        )
+        all_prior = (
+            pf_current,
+            pf_alias,
+            pf_diff_rename,
+            pf_inc_rename,
+            pf_unrelated,
+        )
+        inc_renames = {"src/inc_old.py": "src/inc_new.py"}
+
+        target_filtered = _batch_prior_findings(all_prior, target_batch, inc_renames)
+        self.assertEqual(
+            [pf.body for pf in target_filtered],
+            [
+                "Direct batch finding",
+                "Alias path finding",
+                "Verified diff rename finding",
+                "Incremental rename finding",
+            ],
+        )
+        other_filtered = _batch_prior_findings(all_prior, unrelated_batch, inc_renames)
+        self.assertEqual(other_filtered, ())
+
+        target_instructions = build_v6_batch_instructions(
+            context_instructions="Review instructions.",
+            prior_findings=all_prior,
+            prior_head_sha="a" * 40,
+            inventory=(),
+            planned_batches=(target_batch, unrelated_batch),
+            batch=target_batch,
+            batch_index=0,
+            incremental_renames=inc_renames,
+        )
+        assert target_instructions is not None
+        for expected in (
+            "Direct batch finding",
+            "Alias path finding",
+            "Verified diff rename finding",
+            "Incremental rename finding",
+        ):
+            self.assertIn(expected, target_instructions)
+        self.assertNotIn("Unrelated path finding", target_instructions)
+
+        other_instructions = build_v6_batch_instructions(
+            context_instructions="Review instructions.",
+            prior_findings=all_prior,
+            prior_head_sha="a" * 40,
+            inventory=(),
+            planned_batches=(target_batch, unrelated_batch),
+            batch=unrelated_batch,
+            batch_index=1,
+            incremental_renames=inc_renames,
+        )
+        assert other_instructions is not None
+        self.assertNotIn("<prior-finding-history", other_instructions)
+
 
 if __name__ == "__main__":
     unittest.main()

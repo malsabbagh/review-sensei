@@ -1252,7 +1252,53 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         )
         self.assertEqual(empty_ref_diag, "v6_disposition_target_invalid")
 
+    def test_unscoped_legacy_output_cannot_supply_a_current_finding_or_alias(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_finding_targets import FindingTargets
+        from review_sensei_github.v6_maintainer_commands import _collect_ledger_snapshot
+
+        plan = _one_batch_plan("current")
+        finding = ReviewComment("units.txt", 2, "Include the units.", blocking=True)
+        alias = "3" * 64
+        output = BatchOutputRecord(
+            record_id="old-output",
+            operation_id=plan.operation_id,
+            batch_id="batch-1",
+            plan_sha256=canonical_sha256(record_to_dict(plan)),
+            hunk_ids_reviewed=("h1",),
+            findings=({**finding.to_dict(), "concern": alias},),
+            summary="Earlier report",
+            provider="fixture",
+        )
+        records = [(1, APP_ID, plan), (2, APP_ID, output)]
+        saved = _unresolved_record(
+            op_id=plan.operation_id, findings=[finding.to_dict()]
+        )
+        with self.assertLogs("review_sensei_github.v6_maintainer_commands"):
+            legacy = _collect_ledger_snapshot(records, head_sha=HEAD_A)
+            current = _collect_ledger_snapshot(
+                [*records, (3, APP_ID, saved)], head_sha=HEAD_A
+            )
+        self.assertFalse(legacy.findings_on_head)
+        self.assertEqual(legacy.completed_batch_ids, {"batch-1"})
+        self.assertEqual(len(current.findings_on_head), 1)
+        targets = FindingTargets(current.target_history)
+        self.assertFalse(targets.matching_prefix(alias, displayed=False))
+        self.assertIsNone(targets.unique_instance(alias))
+        instance = finding_instance_fingerprint(finding)
+        self.assertEqual(targets.unique_instance(instance), instance)
+
     def test_old_decision_does_not_move_to_a_replacement_on_the_same_head(self) -> None:
+        plan = _one_batch_plan("op-old")
+        self._assert_old_decision_keeps_its_target(
+            replace(plan, batches=({**plan.batches[0], "paths": ["report.txt"]},))
+        )
+
+    def test_old_decision_with_a_pathless_checkpoint_keeps_its_target(self) -> None:
+        self._assert_old_decision_keeps_its_target(_one_batch_plan("op-old"))
+
+    def _assert_old_decision_keeps_its_target(self, plan: BatchPlanRecord) -> None:
         from review_sensei_github.v6_post_delivery import (
             _apply_maintainer_clearances,
             _review_finding_targets,
@@ -1278,16 +1324,6 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
                     "actor": "owner",
                     "head_sha": HEAD_A,
                     "recorded_at": "2026-01-01T00:00:00Z",
-                },
-            ),
-        )
-        plan = replace(
-            _one_batch_plan("op-old"),
-            batches=(
-                {
-                    "batch_id": "batch-1",
-                    "primary_hunk_ids": ["h1"],
-                    "paths": ["report.txt"],
                 },
             ),
         )
@@ -2669,6 +2705,418 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         self.assertEqual(res_cross.action, "status")
         self.assertIn("Open blocking findings**: 0", res_cross.reply_body)
         self.assertTrue(any("out:unscoped-batch" in msg for msg in cross_logs.output))
+
+    def test_comparison_renames_logs_and_does_not_cache_transient_error(self) -> None:
+        from types import SimpleNamespace
+
+        from review_sensei_github.errors import GitHubHTTPError
+        from review_sensei_github.v6_maintainer_commands import _collect_ledger_snapshot
+
+        plan = replace(
+            _one_batch_plan("op-cmp"),
+            batches=(
+                {
+                    "batch_id": "batch-1",
+                    "primary_hunk_ids": ["h1"],
+                    "paths": ["src/new.py"],
+                },
+            ),
+        )
+        plan_sha = canonical_sha256(record_to_dict(plan))
+        out1 = BatchOutputRecord(
+            record_id="out:cmp-1",
+            operation_id="op-cmp",
+            batch_id="batch-1",
+            plan_sha256=plan_sha,
+            hunk_ids_reviewed=("h1",),
+            findings=(
+                {
+                    "path": "src/old.py",
+                    "line": 1,
+                    "side": "LEFT",
+                    "body": "Renamed finding",
+                    "blocking": True,
+                    "effective_blocking": True,
+                    "needs_human": False,
+                },
+            ),
+            summary="Batch 1",
+            provider="openai-compatible",
+        )
+        out2 = replace(out1, record_id="out:cmp-2", attempt=2)
+
+        calls = 0
+
+        class _FakeClient:
+            def execute(self, *args: Any, **kwargs: Any) -> Any:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise GitHubHTTPError("transient 502", http_status=502)
+                return SimpleNamespace(
+                    status=200,
+                    body=(
+                        "diff --git a/src/old.py b/src/new.py\n"
+                        "rename from src/old.py\nrename to src/new.py\n"
+                    ),
+                )
+
+        with self.assertLogs(
+            "review_sensei_github.v6_maintainer_commands", level="WARNING"
+        ) as logs:
+            snap = _collect_ledger_snapshot(
+                [(1, APP_ID, plan), (2, APP_ID, out1), (3, APP_ID, out2)],
+                head_sha=HEAD_A,
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                dual_client=_FakeClient(),  # type: ignore[arg-type]
+                expected_app_id=APP_ID,
+            )
+        self.assertEqual(calls, 2)
+        self.assertTrue(any("compare diff" in msg for msg in logs.output))
+        self.assertEqual([f.path for f in snap.findings_on_head], ["src/old.py"])
+        self.assertTrue(snap.rename_lookup_failed)
+
+        # When compare keeps failing on current out-of-scope checkpoints, verify/status
+        # fail closed: status warns + reports v6_rename_lookup_unverified and verify skips approval.
+        class _AlwaysFailClient:
+            def execute(self, *args: Any, **kwargs: Any) -> Any:
+                raise GitHubHTTPError("compare unavailable", http_status=503)
+
+        comments = [
+            _app_comment(format_v6_record_marker(plan), comment_id=1),
+            _app_comment(format_v6_record_marker(out1), comment_id=2),
+        ]
+        with self.assertLogs(
+            "review_sensei_github.v6_maintainer_commands", level="WARNING"
+        ):
+            status_failed = execute_v6_maintainer_command(
+                body="@reviewsensei review status",
+                actor="alice",
+                actor_association="OWNER",
+                actor_user_type="User",
+                head_sha=HEAD_A,
+                comments=comments,
+                dual_client=_AlwaysFailClient(),  # type: ignore[arg-type]
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                expected_app_id=APP_ID,
+            )
+            verify_failed = execute_v6_maintainer_command(
+                body="@reviewsensei verify",
+                actor="alice",
+                actor_association="OWNER",
+                actor_user_type="User",
+                head_sha=HEAD_A,
+                comments=comments,
+                dual_client=_AlwaysFailClient(),  # type: ignore[arg-type]
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                expected_app_id=APP_ID,
+            )
+        self.assertEqual(status_failed.diagnostic, "v6_rename_lookup_unverified")
+        self.assertIn("rename_lookup_failed", status_failed.reply_body)
+        self.assertEqual(verify_failed.diagnostic, "v6_rename_lookup_unverified")
+        self.assertFalse(verify_failed.should_recheck_approval)
+        self.assertTrue(verify_failed.should_trigger_review)
+
+        # Current pathless legacy plan checkpoints also fail closed (no auto-approval).
+        pathless_plan = _one_batch_plan("op-pathless-cur")
+        pathless_out = BatchOutputRecord(
+            record_id="out:pathless-cur",
+            operation_id="op-pathless-cur",
+            batch_id="batch-1",
+            plan_sha256=canonical_sha256(record_to_dict(pathless_plan)),
+            hunk_ids_reviewed=("h1",),
+            findings=(
+                {
+                    "path": "src/a.py",
+                    "line": 1,
+                    "side": "RIGHT",
+                    "body": "Pathless current finding",
+                    "blocking": True,
+                    "effective_blocking": True,
+                    "needs_human": False,
+                },
+            ),
+            summary="Pathless batch",
+            provider="openai-compatible",
+        )
+        with self.assertLogs(
+            "review_sensei_github.v6_maintainer_commands", level="WARNING"
+        ):
+            verify_pathless = execute_v6_maintainer_command(
+                body="@reviewsensei verify",
+                actor="alice",
+                actor_association="OWNER",
+                actor_user_type="User",
+                head_sha=HEAD_A,
+                comments=[
+                    _app_comment(format_v6_record_marker(pathless_plan), comment_id=10),
+                    _app_comment(format_v6_record_marker(pathless_out), comment_id=11),
+                ],
+                expected_app_id=APP_ID,
+            )
+        self.assertEqual(verify_pathless.diagnostic, "v6_batch_scope_unverified")
+        self.assertFalse(verify_pathless.should_recheck_approval)
+        self.assertTrue(verify_pathless.should_trigger_review)
+
+        # Compare returning 200 with a valid no-renames diff drops out-of-batch
+        # findings without setting rename_lookup_failed; malformed 200 diff fails closed.
+        class _NoRenameDiffClient:
+            def execute(self, *args: Any, **kwargs: Any) -> Any:
+                return SimpleNamespace(
+                    status=200,
+                    body=(
+                        "diff --git a/src/new.py b/src/new.py\n"
+                        "--- a/src/new.py\n+++ b/src/new.py\n@@ -1 +1 @@\n-a\n+b\n"
+                    ),
+                )
+
+        no_rename_snap = _collect_ledger_snapshot(
+            [(1, APP_ID, plan), (2, APP_ID, out1)],
+            head_sha=HEAD_A,
+            owner=OWNER,
+            repo=REPO,
+            pull_request=PR_NUMBER,
+            dual_client=_NoRenameDiffClient(),  # type: ignore[arg-type]
+            expected_app_id=APP_ID,
+        )
+        self.assertFalse(no_rename_snap.rename_lookup_failed)
+        self.assertEqual(no_rename_snap.findings_on_head, ())
+
+        class _InvalidDiffClient:
+            def execute(self, *args: Any, **kwargs: Any) -> Any:
+                return SimpleNamespace(status=200, body="not a unified diff")
+
+        with self.assertLogs(
+            "review_sensei_github.v6_maintainer_commands", level="WARNING"
+        ):
+            invalid_snap = _collect_ledger_snapshot(
+                [(1, APP_ID, plan), (2, APP_ID, out1)],
+                head_sha=HEAD_A,
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                dual_client=_InvalidDiffClient(),  # type: ignore[arg-type]
+                expected_app_id=APP_ID,
+            )
+        self.assertTrue(invalid_snap.rename_lookup_failed)
+        self.assertTrue(invalid_snap.unverified_current_batch_scope)
+
+        # Oversized compare diff exceeds the fixed byte cap and fails closed.
+        class _OversizedDiffClient:
+            def execute(self, *args: Any, **kwargs: Any) -> Any:
+                return SimpleNamespace(
+                    status=200,
+                    body=(
+                        "diff --git a/src/old.py b/src/new.py\n"
+                        "rename from src/old.py\nrename to src/new.py\n"
+                        + ("+x = 1\n" * 200_000)
+                    ),
+                )
+
+        with self.assertLogs(
+            "review_sensei_github.v6_maintainer_commands", level="WARNING"
+        ) as cap_logs:
+            oversized_snap = _collect_ledger_snapshot(
+                [(1, APP_ID, plan), (2, APP_ID, out1)],
+                head_sha=HEAD_A,
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                dual_client=_OversizedDiffClient(),  # type: ignore[arg-type]
+                expected_app_id=APP_ID,
+            )
+        self.assertTrue(oversized_snap.rename_lookup_failed)
+        self.assertTrue(oversized_snap.unverified_current_batch_scope)
+        self.assertTrue(any("exceeds byte cap" in msg for msg in cap_logs.output))
+
+        # Stale-batch compare failure (latest_result already finalized) must still
+        # block approval recheck when rename comparison fails.
+        clean_latest = _unresolved_record(op_id="op-clean-latest", findings=[])
+        with self.assertLogs(
+            "review_sensei_github.v6_maintainer_commands", level="WARNING"
+        ):
+            stale_verify = execute_v6_maintainer_command(
+                body="@reviewsensei verify",
+                actor="alice",
+                actor_association="OWNER",
+                actor_user_type="User",
+                head_sha=HEAD_A,
+                comments=[
+                    _app_comment(format_v6_record_marker(plan), comment_id=20),
+                    _app_comment(format_v6_record_marker(out1), comment_id=21),
+                    _app_comment(format_v6_record_marker(clean_latest), comment_id=22),
+                ],
+                dual_client=_AlwaysFailClient(),  # type: ignore[arg-type]
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                expected_app_id=APP_ID,
+            )
+        self.assertEqual(stale_verify.diagnostic, "v6_rename_lookup_unverified")
+        self.assertFalse(stale_verify.should_recheck_approval)
+
+    def test_cleared_carried_forward_disposition_survives_previous_path_rename(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_finding_history import (
+            PriorFinding,
+            reconcile_prior_findings,
+        )
+        from review_sensei_github.v6_post_delivery import (
+            _carried_forward_gate_flags,
+            _review_finding_targets,
+        )
+
+        old_comment = ReviewComment(
+            "src/old_name.py",
+            10,
+            "Validate non-empty token.",
+            side="RIGHT",
+            blocking=True,
+            effective_blocking=True,
+        )
+        prior_fp = finding_lifecycle_for_comment(old_comment).fingerprint
+        prior = PriorFinding(
+            fingerprint=prior_fp,
+            path="src/old_name.py",
+            line=10,
+            side="RIGHT",
+            body="Validate non-empty token.",
+            blocking=True,
+            effective_blocking=True,
+            prior_head_sha=HEAD_A,
+        )
+        reconciled = reconcile_prior_findings(
+            prior_head_sha=HEAD_A,
+            prior_findings=(prior,),
+            merged_result=ReviewResult(
+                "Clean", (), "fixture", review_status="complete"
+            ),
+            review_renames={"src/old_name.py": "src/new_name.py"},
+        )
+        self.assertEqual(len(reconciled.carried_forward_findings), 1)
+        carried_pf = reconciled.carried_forward_findings[0]
+        self.assertEqual(carried_pf.path, "src/new_name.py")
+        self.assertEqual(carried_pf.fingerprint, prior_fp)
+
+        carried_row = carried_pf.to_dict()
+        env = {
+            "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
+            "review_body": "Summary",
+            "event": "COMMENT",
+            "comments": [],
+            "findings": [],
+            "carried_forward_findings": [carried_row],
+            "provider": "openai-compatible",
+            "model": "gpt-4o-mini",
+            "review_status": "complete",
+            "content_digest": "d" * 64,
+        }
+        rec = UnresolvedResultRecord(
+            record_id="res-cf-rename",
+            operation_id="op-cf-rename",
+            pr_head_sha=HEAD_B,
+            payload_sha256=canonical_sha256([env]),
+            findings_payload=(env,),
+            required_evidence_digests=(),
+        )
+        override_res = execute_v6_maintainer_command(
+            body=f"@reviewsensei accept-risk {prior_fp} --reason verified safe",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_B,
+            comments=[_app_comment(format_v6_record_marker(rec), comment_id=1)],
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertTrue(override_res.applied)
+        self.assertEqual(override_res.resolved_fingerprints, (carried_pf.instance,))
+        assert override_res.state_comment_body is not None
+        assert override_res.updated_state is not None
+
+        # Displayed RS-id under the renamed path also resolves directly to carried_pf.instance.
+        displayed_rs = f"RS-{carried_pf.instance[:6].upper()}"
+        override_by_rs = execute_v6_maintainer_command(
+            body=f"@reviewsensei override {displayed_rs} acceptable risk",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_B,
+            comments=[_app_comment(format_v6_record_marker(rec), comment_id=1)],
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertTrue(override_by_rs.applied)
+        self.assertEqual(override_by_rs.resolved_fingerprints, (carried_pf.instance,))
+
+        status_res = execute_v6_maintainer_command(
+            body="@reviewsensei review status",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_B,
+            comments=[
+                _app_comment(format_v6_record_marker(rec), comment_id=1),
+                _app_comment(override_res.state_comment_body, comment_id=2),
+            ],
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertIn("Open blocking findings**: 0", status_res.reply_body)
+
+        targets = _review_finding_targets(
+            ReviewResult("Clean", (), "fixture", review_status="complete"),
+            (),
+            maintainer_state=override_res.updated_state,
+            head_sha=HEAD_B,
+            carried=((carried_pf, carried_row),),
+        )
+        cf_blk, cf_hum = _carried_forward_gate_flags(
+            env,
+            ((carried_pf, carried_row),),
+            targets,
+            disposed_fps=override_res.updated_state.disposed_fingerprints_for_head(
+                HEAD_B
+            ),
+        )
+        self.assertFalse(cf_blk)
+        self.assertFalse(cf_hum)
+
+        # Even when a displayed target instance differs from pf.instance, clearing
+        # the displayed target instance clears the carried-forward gate.
+        from unittest import mock
+
+        from review_sensei_github.v6_finding_targets import FindingTarget
+
+        displayed_inst = "f" * 64
+        self.assertNotEqual(displayed_inst, carried_pf.instance)
+        with mock.patch(
+            "review_sensei_github.v6_post_delivery.FindingTarget.for_comment",
+            return_value=FindingTarget(displayed_inst, frozenset({prior_fp})),
+        ):
+            aliased_targets = _review_finding_targets(
+                ReviewResult("Clean", (), "fixture", review_status="complete"),
+                (),
+                carried=((carried_pf, carried_row),),
+            )
+            alias_blk, alias_hum = _carried_forward_gate_flags(
+                env,
+                ((carried_pf, carried_row),),
+                aliased_targets,
+                disposed_fps=frozenset({displayed_inst}),
+            )
+        self.assertFalse(alias_blk)
+        self.assertFalse(alias_hum)
 
 
 if __name__ == "__main__":

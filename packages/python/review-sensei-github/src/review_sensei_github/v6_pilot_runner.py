@@ -1040,6 +1040,10 @@ class V6PilotRunner:
                     existing_owners.append(rec)
 
         cmd_result = execute_v6_maintainer_command(
+            dual_client=dual_client,
+            event=config.event,
+            visibility=config.visibility,
+            granted_scopes=config.granted_scopes,
             body=cmd_body,
             actor=cmd_actor,
             owner=config.owner,
