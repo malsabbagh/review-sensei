@@ -114,7 +114,7 @@ Broker failures use the closed diagnostic catalog.
 Native media approval follows the review endpoint's HTTP 200 contract; audit
 comments use HTTP 201. Existing owned readback and current snapshot fences
 stay in place. Protocol failures expose fixed operation/status fields without raw bodies.
-Fresh source, permission, root, request, thread, qualification and full PR facts gate approval. Current finding facts require an exact-result index and positive resolution proof; never infer resolution from false flags. Never complete AI coverage/result/baseline/cache or carry across heads. Unknown writes need exact owned readback; unproven entered actions refuse replay. See Proposed ADR 0103 and ADR 0077.
+Fresh source, permission, root, request, thread, qualification and full PR facts gate approval. Current finding facts require an exact-result index and positive resolution proof; never infer resolution from false flags. Never complete AI coverage/result/baseline/cache or carry across heads. Unknown writes need exact owned readback; unproven entered actions refuse replay (Proposed ADR 0103; ADR 0077).
 
 Reference: [Proposed ADR 0103](adr/0103-bounded-hosted-media-confirmation.md); [ADR 0077](adr/0077-explicit-human-file-review.md).
 
@@ -178,7 +178,7 @@ Linux arm64/x64, and Windows x64. Package assembly and independent tarball
 validation are confined to ignored build/dist staging. Release publication is
 version-serialized and platform-first through npm Trusted Publishing, with
 launcher-last after exact registry version/integrity readback; PyPI remains an
-independent lane. A partial or compromised release is handled version-forward, never by moving a tag or replacing a tarball. See ADR 0031.
+independent lane. A partial or compromised release is handled version-forward, never by moving a tag or replacing a tarball (ADR 0031).
 
 Reference: [ADR 0031](adr/0031-npm-launcher-and-standalone-platform-packages.md).
 
@@ -244,7 +244,7 @@ ReviewBaseline -------------> IncrementalReviewPlan + late classification
                                (C4 verification scope; C2 admits)
 ```
 
-ReviewService.run emits versioned RunOutcome. Hard budgets cap provider calls, transport retries, prompt/output bytes and elapsed time. One structural-correction retry differs from transport retry. Opt-in RecoveryArtifact republishes validated results without models or trusted learnings/configuration changes. See ADR 0043.
+ReviewService.run emits versioned RunOutcome. Hard budgets cap provider calls, transport retries, prompt/output bytes and elapsed time. One structural-correction retry differs from transport retry. Opt-in RecoveryArtifact republishes validated results without models or trusted learnings/configuration changes (ADR 0043).
 
 Reference: [ADR 0043](adr/0043-structured-run-outcomes-budgets-and-publication-recovery.md).
 
@@ -252,7 +252,7 @@ An operator-ledger analysis checkpoint commits the logical review round before
 GitHub publication. An identical retry whose publication is pending or failed
 reports `publication_recovery_required` without another provider call or ledger
 charge. It requires the original validated result and trusted admission contexts;
-ledger baseline/digests cannot reconstruct them. Reusable runners publish new or independently validated retained results. Opt-in publication-failure diagnostics retain reviewed diff and trusted configuration/admission contexts up to seven days, disabled by `artifacts: none`. Local analysis-only duplicates remain unchanged. PR223 amendment to
+ledger baseline/digests cannot reconstruct them. Reusable runners publish new or independently validated retained results. Opt-in publication-failure diagnostics retain reviewed diff and trusted configuration/admission contexts up to 7 days, disabled by `artifacts: none`. Local analysis-only duplicates remain unchanged. PR223 amendment to
 [ADR 0052](adr/0052-logical-review-transaction-across-analysis-and-publication.md).
 
 Opt-in recovery binds original trusted policy, exact base/head diff and authenticated prior baseline. Configuration/evidence/policy/reservation must match committed transaction. Missing admission/ordinary retries refuse. Both lanes skip provider credentials/inference; retain one read budget, broker/accepted-result/ledger/head guards and writer slot.
@@ -274,7 +274,7 @@ Snapshot previews use only the ledger-owned snapshot_preview_parts cached-graph 
 
 ## Quality and supply-chain boundary
 
-Deterministic, provider-independent CI gates Ruff format/lint, mypy, compileall, branch coverage, three packaged Draft 2020-12 contracts and immutable Action pins. Build both distributions/SHA-256s; run unpacked-sdist dist-safe/downstream against installed wheels outside checkout. CodeQL Python/JS/TS findings use deterministic SARIF. Checkout-only scripts/.github/packages/deploy tests stay in compatibility/quality jobs. All workflow permissions default to
+Deterministic, provider-independent CI gates Ruff format/lint, mypy, compileall, branch coverage, 3 packaged Draft 2020-12 contracts and immutable Action pins. Build both distributions/SHA-256s; run unpacked-sdist dist-safe/downstream against installed wheels outside checkout. CodeQL Python/JS/TS findings use deterministic SARIF. Checkout-only scripts/.github/packages/deploy tests stay in compatibility/quality jobs. All workflow permissions default to
 `contents: read`, and the `required-checks` aggregate publishes the stable
 `Required checks` status used by branch protection. The optional downstream
 canary workflow is operator-gated and is excluded from that aggregate.
@@ -308,7 +308,7 @@ Reference: [ADR 0136](adr/0136-event-routing-convergence-and-queue-boundaries.md
 
 ## Portable workflow boundary
 
-src/review_sensei/workflow.py owns portable manual GitHub Actions. Before git it validates untrusted base_ref/head_ref/head_repository/review_sensei_version/ diff limits. It fetches explicit refs with list argv, resolves verified base/head commit OIDs, checks merge base and writes bounded triple-dot diffs without head checkout/execution. Installed `review-sensei prepare-diff` exposes it without consumer Code Sensei source.
+src/review_sensei/workflow.py owns portable manual GitHub Actions. Before git it validates untrusted base_ref/head_ref/head_repository/review_sensei_version/diff limits. It fetches explicit refs with list argv, resolves verified base/head commit OIDs, checks merge base and writes bounded triple-dot diffs without head checkout/execution. Installed `review-sensei prepare-diff` exposes it without consumer Code Sensei source.
 
 The generated caller is a read-only bootstrap, granting only `contents: read`, `pull-requests: read`, `issues: read` and `id-token: write`. It routes only on event shape and sends event context to the configured public reusable tag. Backend, model, endpoint, credential reference, runner and GitHub policy come only from its resolved trusted configuration commit, never caller inputs. The reusable workflow resolves one plan from the package, then runs the backend on the runner kind that plan requires: cloud backends on GitHub-hosted compute, local backends on the operator's self-hosted runner (labelled ollama in the example), which must have Ollama and the selected model provisioned before dispatch. Provider egress is explicit
 opt-in through the canonical `inference.backend` field (or the optional
@@ -327,7 +327,7 @@ install step verifies the package metadata and dependency set before review.
 
 The installation bootstrap is a narrow deployment adapter, not a repository
 configuration owner. Generated setup files carry a `ReviewSensei setup version`
-marker. Before creating a setup pull request, the Cloudflare Worker or Python adapter reads only the three known generated paths from the trusted default branch, with a 128 KiB per-file limit and strict UTF-8 decoding. Older
+marker. Before creating a setup PR, the Cloudflare Worker or Python adapter reads only the 3 known generated paths from the trusted default branch, with a 128 KiB per-file limit and strict UTF-8 decoding. Older
 generated files, partial current setups, byte-exact managed v3 workflows, and
 managed v4 workflows following another valid public tag produce a reviewable
 migration PR; all current files are a no-op. A custom, malformed,
@@ -365,16 +365,16 @@ same validated result.
 
 - ReviewRequest contains a unified diff and optional repository metadata.
 - ReviewRequest.learnings contains approved LearningEntry values from the target branch/commit only. Optional lifecycle metadata cannot relax this boundary: retired/superseded entries and finding feedback never enter prompts. LearningStore.selection_digest is the canonical SHA-256 of review-time selection used by incremental cache keys; its scope-agnostic primitive learning_digest hashes exactly the supplied entries.
-- `review-sensei learnings diagnose` reports stale, conflicting, missing superseder, and supersession-cycle signals for a human decision and never   mutates approved files.
-- ReviewRequest.active_category_ids records the configured lenses whose applies_to patterns match the changed paths. The default pattern is `**`;   `*` matches within one segment and `**` spans zero or more segments.
+- `review-sensei learnings diagnose` reports stale, conflicting, missing superseder, and supersession-cycle signals for a human decision and never mutates approved files.
+- ReviewRequest.active_category_ids records the configured lenses whose applies_to patterns match the changed paths. The default pattern is `**`; `*` matches within one segment and `**` spans zero or more segments.
 - ReviewRequest.lens_contexts contains the approved learnings and bounded ReviewDocument values selected for each active lens.
-- RepositoryContextStore resolves only explicitly configured sources inside a trusted target/base checkout. It never defaults to scanning the process's   working directory.
+- RepositoryContextStore resolves only explicitly configured sources inside a trusted target/base checkout. It never defaults to scanning the process's working directory.
 - ProviderRequest is the provider-facing prompt contract.
 - ProviderResponse normalizes provider text without retaining raw request context.
-  OpenRouter separates requested model, observed model/upstream and reported fingerprint. Optional ProviderTokenUsage has only three bounded reported counters; invalid optional metadata stays unknown. Aggregate only counters every attempt reports; failures/cancellation are attempted work. Retain full bounded family/variant/region/ tier prefixes through canonical YAML/resolver/CLI/hosted plan; published mappings require the same upstream family. Trusted ProviderSettings forbids ambient policy replacement; named profiles retain exact binding; prefixes enter policy digests. DeepSeek/Morph evidence eligibility is not qualification/approval. See proposed ADR 0081.
+  OpenRouter separates requested model, observed model/upstream and reported fingerprint. Optional ProviderTokenUsage has only 3 bounded reported counters; invalid optional metadata stays unknown. Aggregate only counters every attempt reports; failures/cancellation are attempted work. Retain full bounded family/variant/region/tier prefixes through canonical YAML/resolver/CLI/hosted plan; published mappings require the same upstream family. Trusted ProviderSettings forbids ambient policy replacement; named profiles retain exact binding; prefixes enter policy digests. DeepSeek/Morph evidence eligibility is not qualification/approval (proposed ADR 0081).
 
 Live quality and exact fixture conformance differ. Bounded controls keep complete fixture inventory/identity and unchanged thresholds; promotion verifies both and all attempted live work. Exclude fixture usage; recall counts misses. Old unbound reports parse but cannot newly authorize support. Composite controls reject missing live engine/prompt identity with bounded diagnostics. Strict adapter OpenRouter endpoint-metadata allowlisting precedes live dispatch/report construction (proposed ADR 0082).
-- Stage declares one provider invocation, its expected output sections, optional structured ReviewCategory values, and an optional canonical   provider_profile. Per-stage profiles cannot expand a local/private run onto   a remote endpoint.
+- Stage declares one provider invocation, its expected output sections, optional structured ReviewCategory values, and an optional canonical provider_profile. Per-stage profiles cannot expand a local/private run onto a remote endpoint.
 - ReviewCategory defines stable lowercase id, human-readable title, one or more concrete focus items, path applicability and optional learning/document selectors. Serialize active categories into `{review_categories}` without rescanning inserted diff/instructions for template placeholders.
 - ReviewCategoryCatalog owns reusable category identity and resolves the category_ids declared by stages. Unknown and duplicate ids fail before a provider request.
 - ReviewResult is the publisher-facing, validated result.
@@ -429,12 +429,12 @@ and an explicit unsupported-language outcome. Selection is static: files are nev
 recorded on the review result as `source_context` without changing GitHub
 write, egress, or approval defaults. Bounded relationship expansion reports directory-truncated or relations-truncated so a capped graph cannot be read as a complete one, and only Python sources count toward the caller-directory cap. Default enablement requires evaluation under issue #33.
 
-Custom stage and category directories are operator-selected configuration. They must come from a trusted checkout or deployment bundle, not the pull-request head. The loaders reject empty directories, symlinked or non-regular JSON files,
+Custom stage/category directories are operator-selected configuration. They must come from a trusted checkout or deployment bundle, not pull-request head. Loaders reject empty directories, symlinked or non-regular JSON files,
 duplicate stage names or category ids, unknown category references, oversized
 files, excessive file counts, malformed categories, unknown configuration
 fields, and unknown template placeholders before any provider request is made.
 
-The context loader rejects traversal, symlinks, secret-like names, unsupported text formats, unreadable or empty files, excessive file counts, and per-file or aggregate size violations. Selection and serialization are deterministic.
+Context loader rejects traversal, symlinks, secret-like names, unsupported text formats, unreadable or empty files, excessive file counts, and per-file or aggregate size violations; selection and serialization are deterministic.
 
 ## Failure behavior
 
@@ -484,7 +484,7 @@ No automatic-review allowance exists: legitimate changed-head updates remain rev
 
 ## Open-source integration
 
-The open-source package/CLI is primary. Repositories run it in GitHub Actions: check out trusted base; fetch head only to compute a bounded diff via `review-sensei prepare-diff`; install the exact requested PyPI package, falling back only on package-not-found to the public repository at the executing workflow SHA; run provider; upload validated result and installed version. Other PyPI failures are fatal. No hosted backend, GitHub App installation token, durable queue, database or deployment infrastructure is required. Default local Ollama does not export private source.
+The open-source package/CLI is primary. Repositories run it in GitHub Actions: check out trusted base; fetch head only to compute a bounded diff via `review-sensei prepare-diff`; install the exact requested PyPI package, falling back only on package-not-found to the public repository at the executing workflow SHA; run provider; upload validated result and installed version. Other PyPI failures are fatal. No hosted backend, GitHub App installation token, durable queue, database or deployment infra is required. Default local Ollama does not export private source.
 
 Optional GitHub App identity: a GitHub App registration can provide ReviewSensei
 branding, name, and icon. If App-identity comments or reviews are needed, the
@@ -611,7 +611,7 @@ prepared-source CI still precedes signing and owner publisher approval. See
 
 Supported release combinations are bound by a versioned compatibility
 manifest: workflow commit, Python distribution digest, npm artifact digests,
-public schema version, and Worker identity. Build output is valid only when every named artifact is present with an exact SHA-256 digest and an explicit trusted provenance mechanism. Missing or extra artifacts fail closed. The PyPI-primary and executing-commit install paths prove that identity in review_sensei.release_manifest; live disposable-repository canary and v5 tag movement remain operator-only. See ADR 0038.
+public schema version, and Worker identity. Build output is valid only when every named artifact is present with an exact SHA-256 digest and an explicit trusted provenance mechanism. Missing or extra artifacts fail closed. The PyPI-primary and executing-commit install paths prove that identity in review_sensei.release_manifest; live disposable-repository canary and v5 tag movement remain operator-only (ADR 0038).
 
 Reference: [ADR 0038](adr/0038-release-compatibility-manifest.md).
 
@@ -745,14 +745,14 @@ the evidence authority. See [the runtime boundary](openrouter-qualification.md#r
 and [ADR 0083](adr/0083-trusted-runtime-openrouter-qualification.md) for scope,
 independent inputs and legacy recovery limits.
 
-Live reports must bind actual requested routing-policy digest/base URL to selected target; missing bindings or changed suffix/endpoint refuse support creation/loading. Old reports parse but cannot newly authorize unbound live support; historical targets remain eligible. Runtime approval binding remains missing. See ADR 0081.
+Live reports must bind actual requested routing-policy digest/base URL to selected target; missing bindings or changed suffix/endpoint refuse support creation/loading. Old reports parse but cannot newly authorize unbound live support; historical targets remain eligible. Runtime approval binding remains missing (ADR 0081).
 
 The reusable workflow's `authoritative-preflight` job checks routing input
 syntax: a positive pull-request number, repository name and positive numeric
 repository ID. Its step is labeled **Check pull-request routing inputs (live
 validation runs in lifecycle)**. The legacy job and step IDs remain unchanged
 for check and output compatibility.
-This job makes no live PR request and exports only the pull-request number; success does not authenticate title, draft state, current base/head or repository ownership.
+This job makes no live PR request and exports only the PR number; success does not authenticate title, draft state, current base/head or repository ownership.
 
 The selected metered lifecycle subsequently authenticates live PR metadata,
 source, policy and Actions writer before business mutation or provider work.
@@ -783,7 +783,7 @@ A shared deterministic finalizer then emits APPROVE only when an eligible exact-
 remain open. Blocking or unclassified ReviewSensei roots, draft/closed/stale/
 fork targets, App-authored PRs, and malformed or unavailable thread state
 withhold approval or fail closed, and the withheld decision carries a bounded
-diagnostic. The classification sweep asks only for bounded root data, is capped at ten pages, and runs before a final PR preflight. The finalizer runs after
+diagnostic. The classification sweep asks only for bounded root data, is capped at 10 pages, and runs before a final PR preflight. The finalizer runs after
 review publication and after the AI resolves a blocking root, and it re-reads
 the persisted eligibility document instead of trusting a caller boolean. The existing `pull_requests: write` capability and per-head approval marker/idempotency boundary are shared, so approval adds no credential or persistence boundary; ReviewSensei never calls a merge endpoint or enables auto-merge.
 
@@ -842,7 +842,7 @@ capability while preserving the normal approval gates.
 
 Maintainer finding lookup distinguishes empty App `COMMENTED` review containers
 from genuine legacy finding authority through bounded review-specific reads.
-Only confirmed owned replies or a complete empty comment list permit fallback. Genuine top-level legacy findings retain their exact-head inventory authority. Unknown, malformed, conflicting or unreadable roots refuse fallback. The metadata walk retains one shared ten-request, sixty-second bound.
+Only confirmed owned replies or a complete empty comment list permit fallback. Genuine top-level legacy findings retain their exact-head inventory authority. Unknown, malformed, conflicting or unreadable roots refuse fallback. The metadata walk retains one shared 10-request, 60-second bound.
 Fetched candidate inventory is reused rather than read twice. Nonempty newer
 records and other review states keep their existing fail-closed behavior; see the
 amendment to [ADR 0050](adr/0050-maintainer-disposition-and-handoff-status.md).
@@ -927,7 +927,7 @@ or `deploy/cloudflare/`.
 
 ### Learning publication lifecycle (Issue #97)
 
-Learning publication reconciles hosting state. Before every mutation, reread the source PR's numeric repository id, PR number, head SHA and default base head. Discover open PRs by stable `(repository id, PR number)` marker; prove generated trees from immutable Git objects. Batch digests identify pending content only. Refresh with a provenance-bearing commit parented by H (also R if the default advanced), then update with `force: false`. Create a new generation only after its predecessor merged; create its branch at the final commit, leaving bounded recoverable orphans on interruption. Metadata is limited to source link, one sanitized source-title line, reviewed head, proposal summaries, approval warning and exact marker. Title/body hashes and the commit-bound source-title rendering prevent overwriting manual edits. Accept source-title changes only after a bounded authoritative GitHub issue-timeline read proves the old-to-current rename chain: strictly chronological created_at values after the candidate draft's immutable created_at. Self-consistent PR title/body cannot prove ownership. Revalidate candidate state after discovery and before every Git-object/ref mutation; close/merge races write nothing. Historical discovery caps at 1,000 PRs, initially 20 complete PRs/page. On typed response-size failure, retry at the same item offset with 10, then 5, then 1 PR/page, without duplicates/skips or exceeding the unchanged 512 KiB response cap. Oversized single-item, overfull or pagination-incomplete pages fail closed. ADR 0026 and the learning publisher implementation specify complete candidate precedence/recovery rules.
+Learning publication reconciles hosting state. Before every mutation, reread the source PR's numeric repository id, PR number, head SHA and default base head. Discover open PRs by stable `(repository id, PR number)` marker; prove generated trees from immutable Git objects. Batch digests identify pending content only. Refresh with a provenance-bearing commit parented by H (also R if the default advanced), then update with `force: false`. Create a new generation only after its predecessor merged; create its branch at the final commit, leaving bounded recoverable orphans on interruption. Metadata is limited to source link, one sanitized source-title line, reviewed head, proposal summaries, approval warning and exact marker. Title/body hashes and commit-bound source-title rendering prevent overwriting manual edits. Accept source-title changes only after a bounded authoritative GitHub issue-timeline read proves the old-to-current rename chain: strictly chronological created_at values after the candidate draft's immutable created_at. Self-consistent PR title/body cannot prove ownership. Revalidate candidate state after discovery and before every Git-object/ref mutation; close/merge races write nothing. Historical discovery caps at 1,000 PRs, initially 20 complete PRs/page. On typed response-size failure, retry at the same item offset with 10, then 5, then 1 PR/page, without duplicates/skips or exceeding the 512 KiB response cap. Oversized single-item, overfull or pagination-incomplete pages fail closed. ADR 0026 and learning publisher specify complete candidate precedence/recovery.
 
 ## Ownership, licensing, and commercial boundary
 
@@ -993,9 +993,9 @@ fix the selected fence size before activation. The retry rules and finite
 qualification matrix are in [ADR 0096](adr/0096-bounded-hosted-history-readers.md)
 and [hosted history acceptance](validation/hosted-history-readers.md).
 
-Same-operation inventory handoff must retain budget/transport/token/scope, fresh complete intent/parts reads and fresh ledger/Bot/PR/root/index/full-prose fences. Canonical admission is evidence only; see ADR 0098.
+Same-operation inventory handoff must retain budget/transport/token/scope, fresh complete intent/parts reads and fresh ledger/Bot/PR/root/index/full-prose fences. Canonical admission is evidence only (ADR 0098).
 
-Restored handles bind operation/inventory/source, original clock/charges and time/generation/ expiry/rollback limits. No replay reexecution, unknown-work publication, CLI/grant activation or broker funding (ADR 0086).
+Restored handles bind operation/inventory/source, original clock/charges and time/generation/expiry/rollback limits. No replay reexecution, unknown-work publication, CLI/grant activation or broker funding (ADR 0086).
 
 The explicit `ConversationPublisher.prepare_selected_assessment_context` API
 routes selectors into the existing complete finding/evidence/source composition

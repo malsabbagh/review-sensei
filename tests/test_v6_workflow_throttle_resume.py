@@ -2256,3 +2256,90 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
             (self._records(GitHubThrottleCheckpoint), self.waits, self.calls),
             ([], [], []),
         )
+
+    def test_expired_deadline_before_throttle_pause_still_holds_on_wake(self):
+        self.context = replace(self.context, review_deadline_seconds=100)
+        self._reserve_after_first_output()
+        post_marker = V6RecoveryEngine._post_ledger_marker_with_rescan
+        recover = V6RecoveryEngine.recover_and_publish
+
+        def advance_before_second_dispatch(
+            engine, *, request, guard, prior_hint, record, effect_kind_label, **kwargs
+        ):
+            if isinstance(record, BatchDispatchRecord) and record.batch_id == "batch-2":
+                # Reach exact deadline boundary (paused_at * 1000 == deadline_ms)
+                # right as the second batch dispatch hits the App reserve pause.
+                self.now = self.start + 100
+            return post_marker(
+                engine,
+                request=request,
+                guard=guard,
+                prior_hint=prior_hint,
+                record=record,
+                effect_kind_label=effect_kind_label,
+                **kwargs,
+            )
+
+        def skew_recovery_clock(engine, request, **kwargs):
+            if request.required_throttle_checkpoint is not None:
+                # Even if recovery sees a clock slightly before eligible_at,
+                # an already-expired deadline (paused_at * 1000 >= deadline_ms)
+                # must never be resurrected.
+                engine.now_fn = lambda: self.start + 599.0
+            return recover(engine, request, **kwargs)
+
+        with (
+            patch.object(
+                V6RecoveryEngine,
+                "_post_ledger_marker_with_rescan",
+                advance_before_second_dispatch,
+            ),
+            patch.object(V6RecoveryEngine, "recover_and_publish", skew_recovery_clock),
+        ):
+            rc, outcome = self._invoke_cli("pull_request")
+
+        self.assertEqual(
+            (rc, outcome["status"], outcome["diagnostic"]),
+            (1, "hold", "deadline_exceeded"),
+            outcome,
+        )
+        self.assertEqual(self.waits, [500])
+        self.assertEqual(
+            [diff for diff, _ in self.calls],
+            [self.context.planned_batches[0].diff_text],
+        )
+        waiting, claim = self._records(GitHubThrottleCheckpoint)
+        self.assertEqual(waiting.paused_at, int(self.start) + 100)
+        self.assertEqual(claim, replace(waiting, claimed=True))
+        self.assertEqual(self.pr.reviews, [])
+
+    def test_unverified_throttle_checkpoint_without_ledger_does_not_extend_deadline(
+        self,
+    ):
+        self.context = replace(self.context, review_deadline_seconds=100)
+        self._reserve_after_first_output()
+        recover = V6RecoveryEngine.recover_and_publish
+        seen_checkpoints = []
+
+        def drop_ledger_on_wake(engine, request, **kwargs):
+            seen_checkpoints.append(request.required_throttle_checkpoint)
+            if request.required_throttle_checkpoint is not None:
+                engine.client.throttle_ledger = None
+            return recover(engine, request, **kwargs)
+
+        with patch.object(V6RecoveryEngine, "recover_and_publish", drop_ledger_on_wake):
+            rc, outcome = self._invoke_cli("pull_request")
+
+        self.assertEqual(
+            (rc, outcome["status"], outcome["diagnostic"]),
+            (1, "hold", "deadline_exceeded"),
+            outcome,
+        )
+        self.assertEqual(self.waits, [600])
+        self.assertEqual(len(seen_checkpoints), 2)
+        self.assertIsNotNone(seen_checkpoints[1])
+        self.assertEqual(
+            [diff for diff, _ in self.calls],
+            [self.context.planned_batches[0].diff_text],
+        )
+        self.assertEqual(self.pr.reviews, [])
