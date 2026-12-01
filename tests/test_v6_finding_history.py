@@ -1498,15 +1498,27 @@ class V6FindingHistoryTests(unittest.TestCase):
             req_beta = captured_by_path[("src/beta.py",)]
             req_gamma = captured_by_path[("tests/test_gamma.py",)]
 
+            def _prior_history_block(text: str | None) -> str:
+                assert text is not None
+                start = text.index("<prior-finding-history")
+                end = text.index("</prior-finding-history>", start)
+                return text[start:end]
+
+            alpha_prior = _prior_history_block(req_alpha.instructions)
+            self.assertIn("src/alpha.py:1", alpha_prior)
+            self.assertNotIn("src/beta.py", alpha_prior)
             assert req_alpha.instructions is not None
-            self.assertIn("src/alpha.py:1", req_alpha.instructions)
-            self.assertNotIn("src/beta.py", req_alpha.instructions)
+            self.assertIn("<pr-batch-inventory ", req_alpha.instructions)
 
+            beta_prior = _prior_history_block(req_beta.instructions)
+            self.assertIn("src/beta.py:1", beta_prior)
+            self.assertNotIn("src/alpha.py", beta_prior)
             assert req_beta.instructions is not None
-            self.assertIn("src/beta.py:1", req_beta.instructions)
-            self.assertNotIn("src/alpha.py", req_beta.instructions)
+            self.assertIn("<pr-batch-inventory ", req_beta.instructions)
 
-            self.assertIsNone(req_gamma.instructions)
+            assert req_gamma.instructions is not None
+            self.assertNotIn("<prior-finding-history", req_gamma.instructions)
+            self.assertIn("<pr-batch-inventory ", req_gamma.instructions)
 
             # Reconciliation still accounts for all prior findings across batches.
             envelope = payloads[0]

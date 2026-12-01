@@ -3548,8 +3548,8 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         compare_files = []
         trees = {BASE_SHA: [], HEAD_SHA: []}
         for path, numbers, width in (
-            ("first.py", range(1, 29), 1420),
-            ("shared.py", range(29, 38), 5100),
+            ("first.py", range(1, 29), 1250),
+            ("shared.py", range(29, 38), 4550),
         ):
             before, after, hunks = [], [], []
             for number in numbers:
