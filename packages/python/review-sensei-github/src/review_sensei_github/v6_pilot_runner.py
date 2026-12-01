@@ -1417,7 +1417,7 @@ class V6PilotRunner:
             operation = config.workflow_operation
             if operation is not None and operation.conversation is not None:
                 calls = "unknown"
-                stage = "mention_analysis"
+                record_stage("mention_analysis")
                 reply, _ = analyze_mention(
                     operation,
                     _load_trusted_configuration(config.policy_root),
@@ -1429,7 +1429,7 @@ class V6PilotRunner:
                 calls = reply[0]["provider_calls"]
                 body = reply[0]["body"]
             else:
-                stage = "context_preparation"
+                record_stage("context_preparation")
                 prepare = _build_fresh_analysis_context_loader(
                     replace(
                         config,
@@ -1449,7 +1449,7 @@ class V6PilotRunner:
                 context = prepare()
                 if held_publication is not None:
                     verify()
-                    stage = "analysis_reservation"
+                    record_stage("analysis_reservation")
                     claimed, prior_run = self.coordinator.claim_read_only_analysis(
                         slot_key=status.slot_key,
                         generation=status.generation,
@@ -1475,14 +1475,14 @@ class V6PilotRunner:
                             ),
                         )
                 calls = "unknown"
-                stage = "batch_analysis"
+                record_stage("batch_analysis")
                 findings, _, calls = analyze_v6_context(context)
                 body = str(findings[0]["review_body"])
                 if isinstance(overview := findings[0].get(GITHUB_OVERVIEW_V1), str):
                     body = github_review_body(overview, body)
                 review_status = str(findings[0]["review_status"])
             verify()
-            stage = "summary"
+            record_stage("summary")
             data = body.encode("utf-8")
             if len(data) > 768 * 1024:
                 body = (

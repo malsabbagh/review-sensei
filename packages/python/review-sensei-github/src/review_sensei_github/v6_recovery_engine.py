@@ -748,13 +748,16 @@ class _CollectedLedger:
             if r.operation_id == hold.operation_id
         }
         ids = self.comment_ids_by_record_id
+        hold_id = ids.get(hold.record_id, 0)
         for dispatch in self.batch_dispatches:
             if dispatch.operation_id != hold.operation_id:
                 continue
-            outcome = outcomes[dispatch.batch_id, dispatch.attempt]
-            if dispatch.generation != hold.generation or not 0 < ids.get(
-                dispatch.record_id, 0
-            ) < ids.get(outcome.record_id, 0) < ids.get(hold.record_id, 0):
+            outcome = outcomes.get((dispatch.batch_id, dispatch.attempt))
+            if outcome is None or dispatch.generation != hold.generation:
+                return False
+            dispatch_id = ids.get(dispatch.record_id, 0)
+            outcome_id = ids.get(outcome.record_id, 0)
+            if not 0 < dispatch_id < outcome_id < hold_id:
                 return False
             if isinstance(outcome, BatchOutputRecord):
                 if outcome.review_status != "complete":

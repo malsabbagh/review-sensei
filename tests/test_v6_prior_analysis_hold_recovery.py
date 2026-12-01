@@ -111,6 +111,7 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         attempt_status: str = "failed",
         attempt_calls: int = 0,
         attempt_diagnostic: str = "v6_batch_continuation_unverified",
+        include_attempt: bool = True,
         hold_reason_code: str = "v6_batch_continuation_unverified",
         hold_missing_evidence: tuple[str, ...] | None = None,
         extra_records: tuple[Any, ...] = (),
@@ -158,7 +159,8 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
             provider_calls=attempt_calls,
             diagnostic=attempt_diagnostic,
         )
-        pr.add_comment(format_v6_record_marker(attempt), is_app=True)
+        if include_attempt:
+            pr.add_comment(format_v6_record_marker(attempt), is_app=True)
         for extra in extra_records:
             pr.add_comment(format_v6_record_marker(extra), is_app=True)
         hold = DurableHoldRecord(
@@ -507,11 +509,32 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
                     cid if blocker is None else None,
                 )
 
+    def test_deadline_hold_stays_unresolved_for_dispatch_without_attempt_or_output(
+        self,
+    ) -> None:
+        deadline = "v6_batch_unverified:deadline_exceeded"
+        for missing_batch, batches in (
+            ("held", ("held",)),
+            ("sibling", ("sibling", "held")),
+        ):
+            with self.subTest(missing_batch=missing_batch):
+                pr, slot, _, _, _ = self._setup_prior_hold_pr(
+                    batch_ids=batches,
+                    target_batch_id="held",
+                    include_attempt=missing_batch != "held",
+                    attempt_status="partial",
+                    attempt_calls=1,
+                    attempt_diagnostic=deadline,
+                    hold_reason_code=deadline,
+                )
+                recon = self._reconcile_takeover(pr, slot_key=slot)
+                self.assertEqual(recon.blocker, "unresolved_durable_hold")
+                self.assertIsNone(recon.prior_analysis_hold_comment_id)
+
     def test_deadline_hold_requires_a_paired_partial_on_a_different_head(self) -> None:
         deadline = "v6_batch_unverified:deadline_exceeded"
         batch = "batch-001-de3a16b316e9"
         for label, overrides, head in (
-            ("unmatched dispatch", {"batch_ids": ("batch-000", batch)}, HEAD_B),
             ("charge exceeds plan", {"attempt_calls": 5}, HEAD_B),
             ("failed instead of partial", {"attempt_status": "failed"}, HEAD_B),
             ("mismatched reason", {"attempt_diagnostic": "deadline_exceeded"}, HEAD_B),
