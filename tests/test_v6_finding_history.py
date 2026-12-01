@@ -412,9 +412,6 @@ class V6FindingHistoryTests(unittest.TestCase):
             "Keep this note."
         )
         refreshed = merge_carried_forward_into_review_body(body, rows)
-        self.assertEqual(
-            merge_carried_forward_into_review_body(refreshed, rows), refreshed
-        )
         self.assertNotIn(finding_identifier(fp), refreshed)
         for row in rows:
             self.assertEqual(refreshed.count(row["body"]), 1)
@@ -422,6 +419,120 @@ class V6FindingHistoryTests(unittest.TestCase):
             refreshed.index(rows[0]["body"]), refreshed.index(rows[1]["body"])
         )
         self.assertTrue(refreshed.endswith("Keep this note."))
+        self.assertEqual(
+            merge_carried_forward_into_review_body(refreshed, rows), refreshed
+        )
+
+        # Single-newline boundary before ### Optional findings exercises len(trailing) < 2,
+        # and terminal sections ending in a single newline still match old_id.
+        tight_before_opt = (
+            "Overview\n\n"
+            "### Carried-forward required fixes\n\n"
+            "Unresolved blocking findings carried forward from prior review(s):\n\n"
+            f"**{finding_identifier(fp)} — report.txt**\n\n"
+            "[required fix] [carried forward]\n\n"
+            "Include the date.\n"
+            "### Optional findings\n\n"
+            "Keep this note."
+        )
+        tight_refreshed = merge_carried_forward_into_review_body(tight_before_opt, rows)
+        self.assertNotIn(finding_identifier(fp), tight_refreshed)
+        self.assertIn("Include the unit.\n\n### Optional findings", tight_refreshed)
+        terminal_single_nl = (
+            "Overview\n\n"
+            "### Carried-forward required fixes\n\n"
+            "Unresolved blocking findings carried forward from prior review(s):\n\n"
+            f"**{finding_identifier(fp)} — report.txt**\n\n"
+            "[required fix] [carried forward]\n\n"
+            "Include the date.\n"
+        )
+        terminal_refreshed = merge_carried_forward_into_review_body(
+            terminal_single_nl, rows[:1]
+        )
+        self.assertEqual(terminal_refreshed.count(rows[0]["body"]), 1)
+        self.assertNotIn(finding_identifier(fp), terminal_refreshed)
+
+        # Prose and fenced code blocks containing the heading text are never rewritten.
+        prose_and_fence = (
+            "Overview mentions `### Carried-forward required fixes` inline.\n\n"
+            "```markdown\n"
+            "### Carried-forward required fixes\n\n"
+            "Unresolved blocking findings carried forward from prior review(s):\n\n"
+            "**RS-DEADBEEF — report.txt**\n"
+            "```"
+        )
+        fenced_merged = merge_carried_forward_into_review_body(
+            prose_and_fence, rows[:1]
+        )
+        self.assertIn("**RS-DEADBEEF — report.txt**", fenced_merged)
+        self.assertEqual(fenced_merged.count("Include the date."), 1)
+
+        # Invalid caller-supplied identifiers fall back to canonical RS-IDs.
+        sanitized = merge_carried_forward_into_review_body(
+            "Overview", rows[:1], identifiers={instance: "not-valid-**markdown**"}
+        )
+        self.assertNotIn("not-valid", sanitized)
+        self.assertIn(finding_identifier(instance), sanitized)
+
+        # parse_carried_forward_findings preserves distinct siblings sharing a fingerprint.
+        parsed_siblings = parse_carried_forward_findings(rows)
+        self.assertEqual(len(parsed_siblings), 2)
+        self.assertEqual(
+            [pf.body for pf, _ in parsed_siblings],
+            ["Include the date.", "Include the unit."],
+        )
+
+        # Required present with stale IDs + decisions missing + Optional findings preserved,
+        # followed by in-place refresh of both sections preserving Optional findings order.
+        decision_row = {
+            "path": "report.txt",
+            "side": "FILE",
+            "body": "Confirm report period.",
+            "blocking": False,
+            "needs_human": True,
+            "fingerprint": "b" * 64,
+        }
+        mixed_rows = [rows[0], decision_row]
+        req_only_stale = (
+            "Overview\n\n"
+            "### Carried-forward required fixes\n\n"
+            "Unresolved blocking findings carried forward from prior review(s):\n\n"
+            f"**{finding_identifier(fp)} — report.txt**\n\n"
+            "[required fix] [carried forward]\n\n"
+            "Include the date.\n\n"
+            "### Optional findings\n\n"
+            "Keep optional intact."
+        )
+        mixed_once = merge_carried_forward_into_review_body(req_only_stale, mixed_rows)
+        self.assertNotIn(finding_identifier(fp), mixed_once)
+        self.assertIn("### Carried-forward required decisions", mixed_once)
+        self.assertLess(
+            mixed_once.index("### Carried-forward required fixes"),
+            mixed_once.index("### Carried-forward required decisions"),
+        )
+        self.assertLess(
+            mixed_once.index("### Carried-forward required decisions"),
+            mixed_once.index("### Optional findings\n\nKeep optional intact."),
+        )
+        both_stale = mixed_once.replace(
+            finding_identifier(
+                finding_instance_fingerprint(
+                    ReviewComment(
+                        "report.txt",
+                        None,
+                        decision_row["body"],
+                        side="FILE",
+                        needs_human=True,
+                    )
+                )
+            ),
+            finding_identifier("b" * 64),
+        )
+        both_refreshed = merge_carried_forward_into_review_body(both_stale, mixed_rows)
+        self.assertNotIn(finding_identifier("b" * 64), both_refreshed)
+        self.assertTrue(
+            both_refreshed.endswith("### Optional findings\n\nKeep optional intact.")
+        )
 
         # Appending to an existing terminal section preserves existing order and
         # separates appended rows cleanly with double newlines.
@@ -633,6 +744,122 @@ class V6FindingHistoryTests(unittest.TestCase):
             [p.path for p in result.carried_forward_findings], ["src/c.py"]
         )
         self.assertEqual(result.resolved_finding_fingerprints, ())
+
+    def test_reconcile_merges_deleted_lines_for_review_renames(self) -> None:
+        prior = PriorFinding(
+            "a" * 64, "src/old.py", 10, "RIGHT", "Fix line 10.", blocking=True
+        )
+        result = reconcile_prior_findings(
+            prior_head_sha="1" * 40,
+            prior_findings=(prior,),
+            merged_result=ReviewResult(
+                "Clean", (), "fixture", review_status="complete"
+            ),
+            incremental_changed_paths=("src/old.py", "src/new.py"),
+            incremental_deleted_lines={"src/old.py": frozenset({10})},
+            review_renames={"src/old.py": "src/new.py"},
+        )
+        self.assertEqual(result.carried_forward_findings, ())
+        self.assertEqual(result.resolved_finding_fingerprints, ("a" * 64,))
+
+    def test_fallback_blob_comparison_rename_and_duplicate_blob_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "repo"
+            repo_dir.mkdir()
+            _git(repo_dir, "init")
+            (repo_dir / "src").mkdir()
+            (repo_dir / "src" / "unique_old.py").write_text(
+                "x = 1\ny = 2\n", encoding="utf-8"
+            )
+            (repo_dir / "src" / "dup_a.py").write_text("same = 1\n", encoding="utf-8")
+            (repo_dir / "src" / "dup_b.py").write_text("same = 1\n", encoding="utf-8")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "head1")
+            head1_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            _git(repo_dir, "mv", "src/unique_old.py", "src/unique_new.py")
+            _git(repo_dir, "rm", "src/dup_a.py")
+            (repo_dir / "src" / "dup_copy.py").write_text(
+                "same = 1\n", encoding="utf-8"
+            )
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "head2")
+            head2_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            prior_unique = ReviewComment(
+                "src/unique_old.py",
+                None,
+                "Check module invariants.",
+                side="FILE",
+                blocking=True,
+            )
+            prior_dup = ReviewComment(
+                "src/dup_a.py",
+                1,
+                "Check dup_a.",
+                side="RIGHT",
+                blocking=True,
+            )
+            rec = _unresolved_record_for_comment(
+                head_sha=head1_sha, comment=prior_unique
+            )
+            base_transport = _export_transport(
+                repo_dir,
+                base_sha=head1_sha,
+                head_sha=head2_sha,
+                issue_comments=[_app_issue_comment(comment_id=1, record=rec)],
+            )
+
+            class _CompareFailTransport:
+                def request(self, method: str, path: str, **kwargs: Any) -> Any:
+                    if "/compare/" in path:
+                        return 500, {}, {"message": "compare unavailable"}
+                    return base_transport.request(method, path, **kwargs)
+
+            history = load_prior_finding_history(
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                current_head_sha=head2_sha,
+                workflow_token_transport=_CompareFailTransport(),  # type: ignore[arg-type]
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                expected_app_id=APP_ID,
+            )
+            # Unique moved blob is paired as a verified rename; duplicate blob is not.
+            self.assertEqual(
+                history.incremental_renames, {"src/unique_old.py": "src/unique_new.py"}
+            )
+            self.assertIn("src/dup_a.py", history.incremental_removed_paths)
+            reconciled = reconcile_prior_findings(
+                prior_head_sha=head1_sha,
+                prior_findings=(
+                    *history.prior_findings,
+                    PriorFinding(
+                        finding_lifecycle_for_comment(prior_dup).fingerprint,
+                        prior_dup.path,
+                        prior_dup.line,
+                        prior_dup.side,
+                        prior_dup.body,
+                        blocking=True,
+                    ),
+                ),
+                merged_result=ReviewResult(
+                    "Clean", (), "fixture", review_status="complete"
+                ),
+                incremental_changed_paths=history.incremental_changed_paths,
+                incremental_changed_lines=history.incremental_changed_lines,
+                incremental_deleted_lines=history.incremental_deleted_lines,
+                incremental_removed_paths=history.incremental_removed_paths,
+                incremental_renames=history.incremental_renames,
+            )
+            self.assertEqual(
+                [pf.path for pf in reconciled.carried_forward_findings],
+                ["src/unique_new.py"],
+            )
+            self.assertEqual(
+                reconciled.resolved_finding_fingerprints,
+                (finding_lifecycle_for_comment(prior_dup).fingerprint,),
+            )
 
     def test_verified_rename_only_does_not_resolve_a_file_finding(self) -> None:
         prior = PriorFinding(

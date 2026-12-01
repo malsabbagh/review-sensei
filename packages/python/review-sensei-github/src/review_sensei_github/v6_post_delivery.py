@@ -441,12 +441,17 @@ def _carried_forward_gate_flags(
     has_needs_human = False
     cleared = targets.cleared_instances(disposed_fps | resolved_fps)
     reassessed = targets.cleared_instances(cleared_human_fps)
-    for pf, _ in carried:
-        if pf.instance in cleared:
+    for pf, row in carried:
+        target_instance = FindingTarget.for_comment(pf.comment, row).instance
+        if pf.instance in cleared or target_instance in cleared:
             continue
         if pf.blocks_approval:
             has_blocking = True
-        if pf.needs_human and pf.instance not in reassessed:
+        if (
+            pf.needs_human
+            and pf.instance not in reassessed
+            and target_instance not in reassessed
+        ):
             has_needs_human = True
     return has_blocking, has_needs_human
 

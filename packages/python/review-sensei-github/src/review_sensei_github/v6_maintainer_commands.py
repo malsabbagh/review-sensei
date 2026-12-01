@@ -1228,19 +1228,19 @@ def _collect_ledger_snapshot(
         if not response.body.strip():
             rename_memo[merge_base] = {}
             return {}, True
+        if (
+            len(response.body) > DEFAULT_REVIEW_LIMITS.max_diff_bytes
+            or len(response.body.encode("utf-8")) > DEFAULT_REVIEW_LIMITS.max_diff_bytes
+        ):
+            _LOGGER.warning(
+                "v6 maintainer snapshot compare diff exceeds byte cap for merge_base=%s",
+                merge_base,
+            )
+            return {}, False
         try:
             analysis = analyze_diff(
                 response.body,
                 limits=DEFAULT_REVIEW_LIMITS,
-                allow_incomplete=True,
-                max_bytes=max(
-                    DEFAULT_REVIEW_LIMITS.max_diff_bytes,
-                    len(response.body.encode("utf-8")),
-                ),
-                max_lines=max(
-                    DEFAULT_REVIEW_LIMITS.max_diff_lines,
-                    response.body.count("\n") + 1,
-                ),
             )
         except ReviewSenseiError as exc:
             _LOGGER.warning(

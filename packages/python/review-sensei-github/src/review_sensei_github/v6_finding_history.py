@@ -1814,7 +1814,7 @@ def reconcile_prior_findings(
     active_groups: set[str] = set()
     renamed_from = {new: old for old, new in incremental_renames.items()}
     deleted_lines = dict(incremental_deleted_lines)
-    for new, old in renamed_from.items():
+    for old, new in renames.items():
         deleted_lines[new] = deleted_lines.get(new, frozenset()) | deleted_lines.get(
             old, frozenset()
         )
@@ -2121,6 +2121,7 @@ _CARRIED_REQUIRED_HEADING = "### Carried-forward required fixes"
 _CARRIED_DECISIONS_HEADING = "### Carried-forward required decisions"
 _OPTIONAL_FINDINGS_HEADING = "### Optional findings"
 _HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
+_RS_ID_RE = re.compile(r"^RS-[0-9A-F]{6,64}$")
 
 
 def parse_carried_forward_findings(
@@ -2227,6 +2228,27 @@ def _insert_before_optional_findings(review_body: str, extra_section: str) -> st
     return f"{cleaned_body}\n\n{cleaned_extra}"
 
 
+def _find_carried_section_bounds(
+    review_body: str, prefix: str
+) -> tuple[int, int, bool] | None:
+    """Return ``(content_start, end, has_following)`` for a section heading at line boundary."""
+
+    pattern = re.compile(rf"(?m)^{re.escape(prefix)}(?=\n|\Z)")
+    for match in pattern.finditer(review_body):
+        before = review_body[: match.start()]
+        if before and not before.endswith("\n\n"):
+            continue
+        if len(re.findall(r"(?m)^```", before)) % 2 == 1:
+            continue
+        content_start = match.end()
+        tail = review_body[content_start:]
+        for heading in re.finditer(r"(?m)^#{1,3} ", tail):
+            if len(re.findall(r"(?m)^```", tail[: heading.start()])) % 2 == 0:
+                return content_start, content_start + heading.start(), True
+        return content_start, len(review_body), False
+    return None
+
+
 def merge_carried_forward_into_review_body(
     review_body: str,
     carried_forward_findings: Sequence[Mapping[str, Any]],
@@ -2282,22 +2304,26 @@ def merge_carried_forward_into_review_body(
         prefix = f"{heading}\n\n{intro}"
         # Re-render older IDs and add omitted siblings in an already published
         # section. Only touch rows whose location, labels and full prose agree.
-        start = review_body.find(prefix)
+        bounds = _find_carried_section_bounds(review_body, prefix)
         section = ""
-        following: re.Match[str] | None = None
-        if start >= 0:
-            content_start = start + len(prefix)
-            following = re.search(r"(?m)^#{1,3} ", review_body[content_start:])
-            end = content_start + following.start() if following else len(review_body)
+        has_following = False
+        if bounds is not None:
+            content_start, end, has_following = bounds
             section = review_body[content_start:end]
         missing = []
         for pf, raw_cf in items:
             target_id = FindingTarget.for_comment(pf.comment, raw_cf).instance
-            identifier = identifiers.get(target_id) or finding_identifier(target_id)
+            raw_identifier = identifiers.get(target_id)
+            identifier = (
+                raw_identifier
+                if isinstance(raw_identifier, str)
+                and _RS_ID_RE.fullmatch(raw_identifier) is not None
+                else finding_identifier(target_id)
+            )
             location = escape_markdown_label(_carried_forward_location(pf))
             tail = f" — {location}**\n\n{_carried_forward_labels(pf)}\n\n{escape_markdown_text(pf.body)}"
             old_id = re.search(
-                r"(?m)^\*\*RS-[0-9A-F]{6,64}(?=" + re.escape(tail) + r"(?:\n\n|\Z))",
+                r"(?m)^\*\*RS-[0-9A-F]{6,64}(?=" + re.escape(tail) + r"(?:\n\n|\n?\Z))",
                 section,
             )
             if old_id is None:
@@ -2309,13 +2335,13 @@ def merge_carried_forward_into_review_body(
                     + section[old_id.end() :]
                 )
         additions = "".join(f"\n\n{row}" for row in missing)
-        if start < 0:
+        if bounds is None:
             new_sections.append(prefix + additions)
         else:
             if missing:
                 body_part = section.rstrip("\n")
                 trailing = section[len(body_part) :]
-                if following is not None and len(trailing) < 2:
+                if has_following and len(trailing) < 2:
                     trailing = "\n\n"
                 section = f"{body_part}{additions}{trailing}"
             review_body = review_body[:content_start] + section + review_body[end:]

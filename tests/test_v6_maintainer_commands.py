@@ -2907,6 +2907,34 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         self.assertTrue(invalid_snap.rename_lookup_failed)
         self.assertTrue(invalid_snap.unverified_current_batch_scope)
 
+        # Oversized compare diff exceeds the fixed byte cap and fails closed.
+        class _OversizedDiffClient:
+            def execute(self, *args: Any, **kwargs: Any) -> Any:
+                return SimpleNamespace(
+                    status=200,
+                    body=(
+                        "diff --git a/src/old.py b/src/new.py\n"
+                        "rename from src/old.py\nrename to src/new.py\n"
+                        + ("+x = 1\n" * 200_000)
+                    ),
+                )
+
+        with self.assertLogs(
+            "review_sensei_github.v6_maintainer_commands", level="WARNING"
+        ) as cap_logs:
+            oversized_snap = _collect_ledger_snapshot(
+                [(1, APP_ID, plan), (2, APP_ID, out1)],
+                head_sha=HEAD_A,
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                dual_client=_OversizedDiffClient(),  # type: ignore[arg-type]
+                expected_app_id=APP_ID,
+            )
+        self.assertTrue(oversized_snap.rename_lookup_failed)
+        self.assertTrue(oversized_snap.unverified_current_batch_scope)
+        self.assertTrue(any("exceeds byte cap" in msg for msg in cap_logs.output))
+
         # Stale-batch compare failure (latest_result already finalized) must still
         # block approval recheck when rename comparison fails.
         clean_latest = _unresolved_record(op_id="op-clean-latest", findings=[])
@@ -3010,8 +3038,25 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
             expected_bot_user_id=BOT_USER_ID,
         )
         self.assertTrue(override_res.applied)
+        self.assertEqual(override_res.resolved_fingerprints, (carried_pf.instance,))
         assert override_res.state_comment_body is not None
         assert override_res.updated_state is not None
+
+        # Displayed RS-id under the renamed path also resolves directly to carried_pf.instance.
+        displayed_rs = f"RS-{carried_pf.instance[:6].upper()}"
+        override_by_rs = execute_v6_maintainer_command(
+            body=f"@reviewsensei override {displayed_rs} acceptable risk",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_B,
+            comments=[_app_comment(format_v6_record_marker(rec), comment_id=1)],
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertTrue(override_by_rs.applied)
+        self.assertEqual(override_by_rs.resolved_fingerprints, (carried_pf.instance,))
 
         status_res = execute_v6_maintainer_command(
             body="@reviewsensei review status",
@@ -3046,6 +3091,32 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         )
         self.assertFalse(cf_blk)
         self.assertFalse(cf_hum)
+
+        # Even when a displayed target instance differs from pf.instance, clearing
+        # the displayed target instance clears the carried-forward gate.
+        from unittest import mock
+
+        from review_sensei_github.v6_finding_targets import FindingTarget
+
+        displayed_inst = "f" * 64
+        self.assertNotEqual(displayed_inst, carried_pf.instance)
+        with mock.patch(
+            "review_sensei_github.v6_post_delivery.FindingTarget.for_comment",
+            return_value=FindingTarget(displayed_inst, frozenset({prior_fp})),
+        ):
+            aliased_targets = _review_finding_targets(
+                ReviewResult("Clean", (), "fixture", review_status="complete"),
+                (),
+                carried=((carried_pf, carried_row),),
+            )
+            alias_blk, alias_hum = _carried_forward_gate_flags(
+                env,
+                ((carried_pf, carried_row),),
+                aliased_targets,
+                disposed_fps=frozenset({displayed_inst}),
+            )
+        self.assertFalse(alias_blk)
+        self.assertFalse(alias_hum)
 
 
 if __name__ == "__main__":
