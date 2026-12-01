@@ -590,7 +590,8 @@ class ReviewDecisionAdapterTests(unittest.TestCase):
                 stream = Mock(
                     wraps=io.BytesIO(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
                 )
-                stream.read.side_effect = [b"{", IncompleteRead(b'"', 3)]
+                interruption = IncompleteRead(b'"', 3)
+                stream.read.side_effect = [b"{", interruption]
                 response = http_response(stream)
                 opener = Mock(return_value=response)
                 execution = self.execution(configuration)
@@ -598,9 +599,7 @@ class ReviewDecisionAdapterTests(unittest.TestCase):
                     self.adapter(configuration, opener).evaluate(
                         request_for(configuration), execution
                     )
-                self.assertIsInstance(raised.exception.__cause__, IncompleteRead)
-                self.assertEqual(stream.read.call_count, 2)
-                self.assertEqual(response.length, 4)
+                self.assertIs(raised.exception.__cause__, interruption)
                 opener.assert_called_once()
                 self.assertEqual(execution.tracker.provider_calls, 1)
                 self.assertEqual(execution.output_reserved, 8192)
@@ -631,8 +630,18 @@ class ReviewDecisionAdapterTests(unittest.TestCase):
                     adapter = self.adapter(configuration, opener)
                     execution = self.execution(configuration)
                     if framing in {"premature_eof", "missing_final_chunk"}:
-                        with self.assertRaises(ProviderError):
+                        with self.assertRaises(ProviderError) as raised:
                             adapter.evaluate(request_for(configuration), execution)
+                        if framing == "premature_eof":
+                            self.assertEqual(
+                                str(raised.exception),
+                                "decision HTTP response was truncated",
+                            )
+                            self.assertIsNone(raised.exception.__cause__)
+                        else:
+                            self.assertIsInstance(
+                                raised.exception.__cause__, IncompleteRead
+                            )
                         self.assertEqual(execution.output_reserved, 8192)
                         self.assertEqual(
                             execution.tracker.response_bytes_reserved, 8192

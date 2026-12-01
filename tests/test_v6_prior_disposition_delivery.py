@@ -112,7 +112,7 @@ decision:
         self.response_head = HEAD_A
         self.fixed = [ORIGINAL]
         self.evidence_excerpt = FIX_LINE
-        self.invalid_decision = False
+        self.invalid_answers = {}
         self.truncated_response = False
         self.renamed_from = None
         self.new_findings = ()
@@ -277,8 +277,7 @@ decision:
                 answers[key] = "uncertain"
             else:
                 answers[key] = "distinct_operations"
-        if self.invalid_decision:
-            answers["unknown_old_id"] = witness
+        answers.update(self.invalid_answers)
         return answers
 
     def _decision_transport(self, request, *, timeout):
@@ -675,8 +674,17 @@ class _FindingEquivalenceScenarios:
         self._seed_review_envelope_and_thread(comments=(ORIGINAL,), review_head=FIRST)
         self.new_findings = (MOVED,)
         self.same = {(_fp(ORIGINAL), finding_instance_fingerprint(MOVED))}
-        self.invalid_decision = True
+        self.invalid_answers = {"unknown_old_id": "distinct_operations"}
         self._assert_failed_decision()
+
+    def test_invalid_witness_for_known_prior_preserves_the_thread(self):
+        self._seed_review_envelope_and_thread(comments=(ORIGINAL,), review_head=FIRST)
+        self.new_findings = (MOVED,)
+        self.invalid_answers = {"old0": "same_at_999"}
+        self._assert_failed_decision()
+        (packet,) = self.decisions
+        self.assertEqual(set(packet["prior_findings"]), {"old0"})
+        self.assertNotIn("same_at_999", packet["new_finding"]["witnesses"])
 
     def test_distinct_decision_with_fabricated_fix_evidence_preserves_the_thread(self):
         self._seed_review_envelope_and_thread(comments=(ORIGINAL,), review_head=FIRST)
@@ -729,6 +737,51 @@ class _FindingEquivalenceScenarios:
         self.assertIn(MOVED.body, comment["body"])
         self.assertFalse(self.pr.review_threads[0]["isResolved"])
         self.assertEqual(out["check_conclusion"], "failure")
+        self.assertNotIn("approval_review_id", out)
+
+    def test_abstention_after_rename_keeps_reworded_and_distinct_findings(self):
+        self._seed_review_envelope_and_thread(comments=(ORIGINAL,), review_head=FIRST)
+        self._seed_review_envelope_and_thread(
+            comments=(MISSING_ERROR,), review_head=SECOND
+        )
+        self.renamed_from = ORIGINAL.path
+        self.fixed = [MISSING_ERROR]
+        repeated = ReviewComment(
+            MOVED.path,
+            3,
+            "write_item still persists the unchecked value.",
+            blocking=True,
+        )
+        deletion = ReviewComment(
+            MOVED.path, 5, "An empty item can be deleted here.", blocking=True
+        )
+        self.new_findings = (MOVED, repeated, deletion)
+        self.uncertain_pairs = {(_fp(ORIGINAL), finding_instance_fingerprint(MOVED))}
+        # This witness would link to the original if abstention were treated as distinct.
+        self.same = {(_fp(ORIGINAL), finding_instance_fingerprint(repeated))}
+        out, env = self._run()
+        self.assertCountEqual(
+            [packet["new_finding"]["id"] for packet in self.decisions],
+            [finding_instance_fingerprint(c) for c in self.new_findings],
+        )
+        for packet in self.decisions:
+            self.assertEqual(packet["head_sha"], HEAD_A)
+            self.assertEqual(packet["new_finding"]["path"], MOVED.path)
+            prior_paths = {
+                p["id"]: p["path"] for p in packet["prior_findings"].values()
+            }
+            self.assertEqual(prior_paths[_fp(ORIGINAL)], ORIGINAL.path)
+        rows = {r["fingerprint"]: r for r in env["prior_finding_dispositions"]}
+        self.assertEqual(rows[_fp(ORIGINAL)]["status"], "uncertain")
+        self.assertIsNone(rows[_fp(ORIGINAL)]["new_finding_id"])
+        # The distinct sibling can use its verified fix only after every comparison succeeds.
+        self.assertEqual(rows[_fp(MISSING_ERROR)]["status"], "fixed")
+        self.assertEqual(env["resolved_finding_fingerprints"], [_fp(MISSING_ERROR)])
+        self.assertEqual(out["resolved_thread_ids"], ["THREAD-2"])
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+        self.assertCountEqual(
+            [c["line"] for c in env["comments"]], [c.line for c in self.new_findings]
+        )
         self.assertNotIn("approval_review_id", out)
 
     def _assert_failed_decision(self):
