@@ -20,7 +20,8 @@
    operator that the receipt is recorded in `V6_NEW_INSTALL_ONBOARDING.activations`,
    the v5 writer fence is active, and the 1-hour post-`fenced_at` drain window
    has completed (verified via `/github/v6/lease/status` and v5 write refusal in
-   the [v6 onboarding procedure](v6-new-install-onboarding.md#rollout-sequence))
+   [installation selection](v6-new-install-onboarding.md#installation-selection)
+   and the [v6 onboarding procedure](v6-new-install-onboarding.md#rollout-sequence))
    before merging. If merged before admission and drain complete, the runner
    refuses coordinator access with `v6_lease_unauthorized_tuple`. Once merged,
    open a **new, non-draft PR from a branch in the same repository** with a

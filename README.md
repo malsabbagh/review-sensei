@@ -72,7 +72,8 @@ Open `review.json` for the summary and findings. Exit `0` means the review
 completed with no required fixes or required decisions, `1` means it completed
 with required fixes remaining, and `2` means it could not complete or requires
 a human decision (see the [CLI exit contract](docs/public-contracts.md#cli-contract),
-verified in `tests/test_local_cli_contract.py`). This one-shot review uses the
+verified in `tests/test_local_cli_contract.py` and
+`tests/test_phase0_lifecycle_contract.py`). This one-shot review uses the
 local model and needs no GitHub identity or session ledger. Before creating a
 session ledger, `review-sensei doctor --json` is expected to report
 `package: pass` and exit `2` for `automation-admission` because that check

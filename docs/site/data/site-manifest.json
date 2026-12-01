@@ -144,6 +144,8 @@
         "src/review_sensei/providers/openai_compatible.py",
         ".github/workflows/review-sensei-run.yml",
         ".github/workflows/review-sensei-v6.yml",
+        "tests/test_openai_configuration.py",
+        "tests/test_v6_one_writer_runner.py",
         "docs/installation.md",
         "docs/public-contracts.md",
         "docs/adr/0041-production-provider-adapters-and-per-stage-profiles.md"
@@ -151,7 +153,7 @@
       "limitations": [
         "Named fast-triage profile is an immutable CLI/evaluate preset; installed workflows select inference.backend: openai-compatible rather than --profile, and custom endpoints require unprofiled openai-compatible configuration.",
         "The reusable workflow supports canonical openai-compatible settings with OPENAI_API_KEY; custom HTTPS endpoints require permission from the frozen trusted policy commit.",
-        "The npx launcher forwards argv to the Python CLI; reaching openai-compatible still requires explicit --profile fast-triage (or unprofiled flags) plus OPENAI_API_KEY."
+        "The npx launcher forwards argv to the Python CLI; local/CLI runs select it with --provider openai-compatible (or --profile fast-triage) plus OPENAI_API_KEY, whereas installed workflows select inference.backend: openai-compatible."
       ]
     },
     {
