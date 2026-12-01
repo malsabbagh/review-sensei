@@ -36,6 +36,8 @@ from review_sensei_github.v6_fresh_analysis import (
     finalize_v6_fresh_analysis_result,
     format_batch_inventory_instructions,
     prepare_v6_fresh_analysis_context,
+    require_classified_review_findings,
+    scope_v6_batch_result_to_paths,
 )
 from review_sensei_github.v6_recovery_engine import (
     RecoveryRequest,
@@ -49,9 +51,11 @@ from review_sensei_github.v6_recovery_ledger import (
 
 from review_sensei.budgets import ReviewWorkBudgets
 from review_sensei.configuration import load_configuration
+from review_sensei.context import finding_lifecycle_for_comment
 from review_sensei.convergence import resolve_review_convergence_policy
 from review_sensei.decision_provider import digest as decision_digest
 from review_sensei.diff import analyze_diff
+from review_sensei.errors import ReviewInputError
 from review_sensei.models import (
     FindingLifecycleRecord,
     LearningProposal,
@@ -1823,6 +1827,429 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
             self.assertEqual(len(ctx.planned_batches), 2)
             for b in ctx.planned_batches:
                 self.assertLessEqual(b.prompt_bytes, batch_ceiling)
+
+    def test_out_of_batch_findings_dropped_with_diagnostics_and_consistent_verdict(
+        self,
+    ) -> None:
+        policy = resolve_review_convergence_policy(quality="high-signal")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy_root = root / "policy"
+            policy_root.mkdir()
+            (policy_root / ".reviewsensei.yml").write_text(
+                "\n".join(
+                    [
+                        "schema: 1",
+                        "inference:",
+                        "  backend: openai-compatible",
+                        "  model: gpt-4o-mini",
+                        "review:",
+                        "  quality: high-signal",
+                        "advanced:",
+                        "  endpoint:",
+                        "    base_url: https://api.openai.com/v1",
+                        "    allow_custom_endpoint: true",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            repo_dir = root / "repo"
+            repo_dir.mkdir()
+            _git(repo_dir, "init")
+            (repo_dir / "src").mkdir()
+            (repo_dir / "tests").mkdir()
+            (repo_dir / "src" / "target.py").write_text("x = 1\n", encoding="utf-8")
+            (repo_dir / "tests" / "test_target.py").write_text(
+                "def test_ok():\n    assert True\n", encoding="utf-8"
+            )
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "base")
+            base_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            (repo_dir / "src" / "target.py").write_text("x = 2\n", encoding="utf-8")
+            (repo_dir / "tests" / "test_target.py").write_text(
+                "def test_ok():\n    assert 1 == 1\n", encoding="utf-8"
+            )
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "head")
+            head_sha = _git(repo_dir, "rev-parse", "HEAD")
+            transport = _export_repo_transport(
+                repo_dir, base_sha=base_sha, head_sha=head_sha
+            )
+
+            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
+                ctx = prepare_v6_fresh_analysis_context(
+                    owner=OWNER,
+                    repo=REPO,
+                    pull_request=PR_NUMBER,
+                    head_sha=head_sha,
+                    workflow_token_transport=transport,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    policy_root=policy_root,
+                    batch_max_files=1,
+                )
+
+            self.assertEqual(len(ctx.planned_batches), 2)
+            batch_paths = [b.paths for b in ctx.planned_batches]
+            self.assertIn(("src/target.py",), batch_paths)
+            self.assertIn(("tests/test_target.py",), batch_paths)
+
+            in_batch_comment = ReviewComment(
+                path="tests/test_target.py",
+                line=2,
+                side="RIGHT",
+                body="Assert actual function output instead of tautology",
+                blocking=False,
+                severity="low",
+                category="testing",
+                effective_blocking=False,
+                needs_human=False,
+            )
+            out_of_batch_comment = ReviewComment(
+                path="src/target.py",
+                line=None,
+                side="FILE",
+                body="False positive out-of-batch blocker",
+                blocking=True,
+                severity="high",
+                category="correctness",
+                effective_blocking=True,
+                needs_human=False,
+            )
+            in_fp = finding_lifecycle_for_comment(in_batch_comment).fingerprint
+            out_fp = finding_lifecycle_for_comment(out_of_batch_comment).fingerprint
+
+            class _OutOfBatchSvc:
+                def run(
+                    self, req: ReviewRequest, budget: ResourceBudget | None = None
+                ) -> SimpleNamespace:
+                    del budget
+                    if "tests/test_target.py" in req.diff:
+                        comments = (out_of_batch_comment, in_batch_comment)
+                        dp = _sample_decision_pass(
+                            comments=comments, summary="Test batch"
+                        )
+                        verdict = ReviewVerdict(
+                            policy_digest=policy.digest(),
+                            selected_comments_sha256=comment_selection_digest(comments),
+                            unselected_blocking_defect=False,
+                            unselected_human_decision=False,
+                            selected_admission=comment_admission(comments),
+                        )
+                        res = ReviewResult(
+                            summary="Test batch",
+                            comments=comments,
+                            provider="openai-compatible",
+                            model="gpt-4o-mini",
+                            review_status="complete",
+                            finding_lifecycles=(
+                                FindingLifecycleRecord(out_fp, "new"),
+                                FindingLifecycleRecord(in_fp, "new"),
+                            ),
+                            decision_pass=dp,
+                            review_verdict=verdict,
+                        )
+                    else:
+                        dp = _sample_decision_pass(comments=(), summary="Source batch")
+                        verdict = ReviewVerdict(
+                            policy_digest=policy.digest(),
+                            selected_comments_sha256=comment_selection_digest(()),
+                            unselected_blocking_defect=False,
+                            unselected_human_decision=False,
+                            selected_admission="",
+                        )
+                        res = ReviewResult(
+                            summary="Source batch",
+                            comments=(),
+                            provider="openai-compatible",
+                            model="gpt-4o-mini",
+                            review_status="complete",
+                            decision_pass=dp,
+                            review_verdict=verdict,
+                        )
+                    return SimpleNamespace(
+                        outcome=RunOutcome("reviewed", provider_calls=1),
+                        result=res,
+                    )
+
+            scoped_ctx = replace(ctx, service=_OutOfBatchSvc())
+            with self.assertLogs(
+                "review_sensei_github.v6_fresh_analysis", level="WARNING"
+            ) as logs:
+                payloads, _digests, calls_used = analyze_v6_context(scoped_ctx)
+
+            self.assertEqual(calls_used, 2)
+            self.assertTrue(
+                any(
+                    "out-of-batch finding(s)" in msg and "src/target.py" in msg
+                    for msg in logs.output
+                )
+            )
+            envelope = payloads[0]
+            require_classified_review_findings(envelope)
+            validate_decision_receipt(envelope["decision_pass"])
+            self.assertEqual(len(envelope["findings"]), 1)
+            self.assertEqual(envelope["findings"][0]["path"], "tests/test_target.py")
+            self.assertEqual(
+                [lc["fingerprint"] for lc in envelope["finding_lifecycles"]],
+                [in_fp],
+            )
+            self.assertNotIn("Required fixes", envelope["review_body"])
+            self.assertNotIn(
+                "False positive out-of-batch blocker", envelope["review_body"]
+            )
+
+    def test_scope_v6_batch_result_to_paths_allows_rename_old_path_only_in_batch(
+        self,
+    ) -> None:
+        rename_diff = (
+            "diff --git a/src/old_name.py b/src/new_name.py\n"
+            "similarity index 80%\n"
+            "rename from src/old_name.py\n"
+            "rename to src/new_name.py\n"
+            "--- a/src/old_name.py\n"
+            "+++ b/src/new_name.py\n"
+            "@@ -1 +1 @@\n"
+            "-x = 1\n"
+            "+x = 2\n"
+        )
+        old_left = ReviewComment(
+            path="src/old_name.py",
+            line=1,
+            side="LEFT",
+            body="Old line note",
+            blocking=False,
+        )
+        new_right = ReviewComment(
+            path="src/new_name.py",
+            line=1,
+            side="RIGHT",
+            body="New line note",
+            blocking=False,
+        )
+        unrelated = ReviewComment(
+            path="src/other.py",
+            line=None,
+            side="FILE",
+            body="Out-of-batch note",
+            blocking=True,
+        )
+        res = ReviewResult(
+            summary="Rename batch",
+            comments=(old_left, new_right, unrelated),
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="complete",
+        )
+        scoped = scope_v6_batch_result_to_paths(
+            res,
+            ("src/new_name.py",),
+            batch_id="batch-000",
+            diff_text=rename_diff,
+        )
+        self.assertEqual(scoped.comments, (old_left, new_right))
+
+    def test_scope_v6_batch_result_to_paths_drops_mismatched_decision_pass_and_logs_truncated_paths(
+        self,
+    ) -> None:
+        in_scope = ReviewComment(
+            path="src/keep.py",
+            line=1,
+            side="RIGHT",
+            body="Keep me",
+            blocking=False,
+        )
+        extra_comments = tuple(
+            ReviewComment(
+                path=f"src/extra_{idx:02d}.py",
+                line=1,
+                side="RIGHT",
+                body=f"Extra {idx}",
+                blocking=False,
+            )
+            for idx in range(12)
+        )
+        comments = (in_scope,) + extra_comments
+        dp_mismatch = _sample_decision_pass(comments=(in_scope,), summary="Batch")
+        res = ReviewResult(
+            summary="Batch",
+            comments=comments,
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="complete",
+            decision_pass=dp_mismatch,
+        )
+        with self.assertLogs(
+            "review_sensei_github.v6_fresh_analysis", level="DEBUG"
+        ) as logs:
+            scoped = scope_v6_batch_result_to_paths(
+                res,
+                ("src/keep.py",),
+                batch_id="batch-mismatch",
+            )
+        self.assertEqual(scoped.comments, (in_scope,))
+        self.assertIsNone(scoped.decision_pass)
+        self.assertTrue(any("(+2 more)" in msg for msg in logs.output))
+        self.assertTrue(
+            any("dropping decision_pass after scoping" in msg for msg in logs.output)
+        )
+        self.assertTrue(
+            any("dropped finding path=src/extra_11.py" in msg for msg in logs.output)
+        )
+
+    def test_scope_v6_batch_result_to_paths_drops_inconsistent_verdict(self) -> None:
+        policy = resolve_review_convergence_policy(quality="high-signal")
+        in_scope = ReviewComment(
+            path="src/keep.py",
+            line=1,
+            side="RIGHT",
+            body="Keep me",
+            blocking=False,
+        )
+        out_of_scope = ReviewComment(
+            path="src/other.py",
+            line=1,
+            side="RIGHT",
+            body="Drop me",
+            blocking=False,
+        )
+        res = ReviewResult(
+            summary="Batch",
+            comments=(in_scope, out_of_scope),
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="complete",
+        )
+        mismatched_verdict = ReviewVerdict(
+            policy_digest=policy.digest(),
+            selected_comments_sha256=comment_selection_digest(()),
+            unselected_blocking_defect=False,
+            unselected_human_decision=False,
+            selected_admission="A",
+        )
+        object.__setattr__(res, "review_verdict", mismatched_verdict)
+        with self.assertLogs(
+            "review_sensei_github.v6_fresh_analysis", level="WARNING"
+        ) as logs:
+            scoped = scope_v6_batch_result_to_paths(
+                res,
+                ("src/keep.py",),
+                batch_id="batch-verdict-mismatch",
+            )
+        self.assertEqual(scoped.comments, (in_scope,))
+        self.assertIsNone(scoped.review_verdict)
+        self.assertTrue(
+            any("dropping review_verdict after scoping" in msg for msg in logs.output)
+        )
+
+    def test_finalize_v6_fresh_analysis_result_rejects_batch_count_mismatch(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "repo"
+            repo_dir.mkdir()
+            _git(repo_dir, "init")
+            (repo_dir / "src").mkdir()
+            (repo_dir / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            (repo_dir / "src" / "b.py").write_text("b = 1\n", encoding="utf-8")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "base")
+            base_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            (repo_dir / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+            (repo_dir / "src" / "b.py").write_text("b = 2\n", encoding="utf-8")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "head")
+            head_sha = _git(repo_dir, "rev-parse", "HEAD")
+            transport = _export_repo_transport(
+                repo_dir, base_sha=base_sha, head_sha=head_sha
+            )
+
+            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
+                ctx = prepare_v6_fresh_analysis_context(
+                    owner=OWNER,
+                    repo=REPO,
+                    pull_request=PR_NUMBER,
+                    head_sha=head_sha,
+                    workflow_token_transport=transport,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    allow_custom_endpoint=True,
+                    batch_max_files=1,
+                )
+
+            self.assertEqual(len(ctx.planned_batches), 2)
+            single = ReviewResult(
+                summary="Only one batch result",
+                comments=(),
+                provider="openai-compatible",
+                model="gpt-4o-mini",
+                review_status="complete",
+            )
+            with self.assertRaises(V6FreshAnalysisError) as exc_ctx:
+                finalize_v6_fresh_analysis_result(ctx, (single,))
+            self.assertEqual(
+                exc_ctx.exception.diagnostic, "v6_batch_incomplete_coverage"
+            )
+
+    def test_scope_v6_batch_result_to_paths_defensive_branches(self) -> None:
+        in_scope = ReviewComment(
+            path="src/keep.py",
+            line=1,
+            side="RIGHT",
+            body="Keep me",
+            blocking=False,
+        )
+        out_of_scope = ReviewComment(
+            path="src/other.py",
+            line=1,
+            side="RIGHT",
+            body="Drop me",
+            blocking=False,
+        )
+
+        # Malformed (non-Mapping) candidate entry drops decision_pass cleanly.
+        dp_valid = _sample_decision_pass(
+            comments=(in_scope, out_of_scope), summary="Batch"
+        )
+        dp_malformed = dict(dp_valid)
+        dp_malformed["candidates"] = ["not-a-mapping", dp_valid["candidates"][1]]
+        res_malformed = ReviewResult(
+            summary="Batch",
+            comments=(in_scope, out_of_scope),
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="complete",
+        )
+        object.__setattr__(res_malformed, "decision_pass", dp_malformed)
+        with self.assertLogs(
+            "review_sensei_github.v6_fresh_analysis", level="WARNING"
+        ) as logs_malformed:
+            scoped_malformed = scope_v6_batch_result_to_paths(
+                res_malformed, ("src/keep.py",), batch_id="batch-malformed"
+            )
+        self.assertIsNone(scoped_malformed.decision_pass)
+        self.assertTrue(
+            any(
+                "candidate entries are malformed" in msg
+                for msg in logs_malformed.output
+            )
+        )
+
+        # analyze_diff failure safely skips rename expansion without failing scoping.
+        with mock.patch(
+            "review_sensei_github.v6_fresh_analysis.analyze_diff",
+            side_effect=ReviewInputError("invalid diff"),
+        ):
+            scoped_bad_diff = scope_v6_batch_result_to_paths(
+                res_malformed,
+                ("src/keep.py",),
+                batch_id="batch-bad-diff",
+                diff_text="not a valid diff",
+            )
+        self.assertEqual(scoped_bad_diff.comments, (in_scope,))
 
 
 if __name__ == "__main__":

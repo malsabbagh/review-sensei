@@ -68,6 +68,7 @@ from .v6_fresh_analysis import (
     finalize_v6_fresh_analysis_result,
     require_saved_review_classification,
     restore_v6_finding,
+    scope_v6_batch_result_to_paths,
     serialize_v6_finding,
     v6_review_envelope_from_payloads,
     verify_expected_hunks_reviewed,
@@ -7036,12 +7037,17 @@ class V6RecoveryEngine:
                                 operation_model_calls_unknown=op_calls_unknown,
                             ),
                         )
-                    batch_results_by_id[b.batch_id] = ReviewResult(
-                        summary=loaded_summary,
-                        comments=reconstructed_comments,
-                        provider=existing_out.provider,
-                        model=existing_out.model,
-                        review_status=existing_out.review_status,
+                    batch_results_by_id[b.batch_id] = scope_v6_batch_result_to_paths(
+                        ReviewResult(
+                            summary=loaded_summary,
+                            comments=reconstructed_comments,
+                            provider=existing_out.provider,
+                            model=existing_out.model,
+                            review_status=existing_out.review_status,
+                        ),
+                        b.paths,
+                        batch_id=b.batch_id,
+                        diff_text=b.diff_text,
                     )
                     continue
 
@@ -7510,6 +7516,12 @@ class V6RecoveryEngine:
                         terminal is not None
                     )  # Untyped partials have no accounting proof.
                     return terminal
+                batch_res = scope_v6_batch_result_to_paths(
+                    batch_res,
+                    b.paths,
+                    batch_id=b.batch_id,
+                    diff_text=b.diff_text,
+                )
                 incomplete_batches.pop(b.batch_id, None)
                 batch_results_by_id[b.batch_id] = batch_res
 

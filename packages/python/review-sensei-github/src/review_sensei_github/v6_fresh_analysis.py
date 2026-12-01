@@ -6,6 +6,7 @@ import base64
 import difflib
 import hashlib
 import heapq
+import logging
 import os
 import subprocess
 import time
@@ -45,7 +46,7 @@ from review_sensei.convergence import (
 from review_sensei.decision_provider import digest as decision_digest
 from review_sensei.diff import DiffFileRecord, DiffHunk, analyze_diff
 from review_sensei.document_context import SupplementalDocumentPolicy
-from review_sensei.errors import ReviewInputError
+from review_sensei.errors import ReviewInputError, ReviewSenseiError
 from review_sensei.evidence import EvidenceSnapshot
 from review_sensei.generated_mirrors import (
     VerifiedMirrorAttestation,
@@ -136,6 +137,7 @@ from .v6_review_reads import RAW_BLOB_MEDIA, GitBlob, complete_tree_entries
 from .v6_transport import DualCredentialGitHubClient, DualCredentialTransport
 
 _REAL_REVIEW_SERVICE = ReviewService
+_LOGGER = logging.getLogger(__name__)
 
 _BACKEND_ADAPTERS: Mapping[str, str] = {
     "local-ollama": "ollama",
@@ -2328,6 +2330,162 @@ def _merge_decision_passes(
     }
 
 
+def scope_v6_batch_result_to_paths(
+    result: ReviewResult,
+    batch_paths: Collection[str],
+    *,
+    batch_id: str | None = None,
+    diff_text: str | None = None,
+) -> ReviewResult:
+    """Filter out findings targeting files outside a batch's assigned ``paths``."""
+
+    allowed = set(batch_paths)
+    if diff_text:
+        try:
+            batch_analysis = analyze_diff(diff_text)
+        except ReviewSenseiError:
+            batch_analysis = None
+        if batch_analysis is not None:
+            for old_path, new_path in batch_analysis.renamed_paths:
+                if new_path in allowed and old_path:
+                    allowed.add(old_path)
+
+    kept_indices = [
+        idx for idx, comment in enumerate(result.comments) if comment.path in allowed
+    ]
+    if len(kept_indices) == len(result.comments):
+        return result
+
+    dropped_comments = [
+        comment for comment in result.comments if comment.path not in allowed
+    ]
+    dropped_paths = sorted({comment.path for comment in dropped_comments})
+    path_preview = ", ".join(dropped_paths[:10])
+    if len(dropped_paths) > 10:
+        path_preview = f"{path_preview} (+{len(dropped_paths) - 10} more)"
+    _LOGGER.warning(
+        "v6 batch %s dropped %d out-of-batch finding(s) targeting path(s) outside batch scope: %s",
+        batch_id or "<unknown>",
+        len(dropped_comments),
+        path_preview,
+    )
+    if _LOGGER.isEnabledFor(logging.DEBUG):
+        for comment in dropped_comments:
+            _LOGGER.debug(
+                "v6 batch %s dropped finding path=%s line=%s side=%s body=%r",
+                batch_id or "<unknown>",
+                comment.path,
+                comment.line,
+                comment.side,
+                comment.body,
+            )
+
+    kept_comments = tuple(result.comments[idx] for idx in kept_indices)
+    # FindingLifecycleRecord is keyed solely by fingerprint, so preserve any
+    # lifecycle whose fingerprint is still backed by a kept finding.
+    kept_fps = {
+        finding_lifecycle_for_comment(comment).fingerprint for comment in kept_comments
+    }
+    dropped_fps = {
+        finding_lifecycle_for_comment(comment).fingerprint
+        for comment in dropped_comments
+    }
+    omitted_fps = dropped_fps - kept_fps
+    filtered_lifecycles = tuple(
+        rec for rec in result.finding_lifecycles if rec.fingerprint not in omitted_fps
+    )
+
+    filtered_decision_pass = result.decision_pass
+    if isinstance(result.decision_pass, Mapping):
+        raw_candidates = result.decision_pass.get("candidates")
+        if isinstance(raw_candidates, list) and len(raw_candidates) == len(
+            result.comments
+        ):
+            kept_dp_candidates: list[dict[str, object]] = []
+            candidates_valid = True
+            for new_idx, orig_idx in enumerate(kept_indices):
+                cand = raw_candidates[orig_idx]
+                if not isinstance(cand, Mapping):
+                    candidates_valid = False
+                    break
+                copied = dict(cand)
+                # extract_decision_proposals binds candidates positionally by c{index:04d}.
+                copied["candidate_id"] = f"c{new_idx:04d}"
+                kept_dp_candidates.append(copied)
+            if candidates_valid:
+                dp_copy = dict(result.decision_pass)
+                dp_copy["candidates"] = kept_dp_candidates
+                dp_copy["input_sha256"] = decision_digest(
+                    {
+                        "summary": result.summary.strip() or "Review completed.",
+                        "comments": [c.to_dict() for c in kept_comments],
+                    }
+                )
+                dp_copy["inventory_sha256"] = decision_digest(
+                    [c.to_dict() for c in kept_comments]
+                )
+                if dp_copy.get("status") == "complete" and not all(
+                    c.get("status") == "assessed"
+                    and c.get("action") in {"continue", "optional_suggestion"}
+                    for c in kept_dp_candidates
+                ):
+                    dp_copy["status"] = "incomplete"
+                filtered_decision_pass = dp_copy
+            else:
+                _LOGGER.warning(
+                    "v6 batch %s dropping decision_pass after scoping because candidate entries are malformed",
+                    batch_id or "<unknown>",
+                )
+                filtered_decision_pass = None
+        else:
+            _LOGGER.warning(
+                "v6 batch %s dropping decision_pass after scoping because candidate count (%s) does not match comments (%d)",
+                batch_id or "<unknown>",
+                len(raw_candidates) if isinstance(raw_candidates, list) else "invalid",
+                len(result.comments),
+            )
+            filtered_decision_pass = None
+
+    filtered_verdict = result.review_verdict
+    if result.review_verdict is not None:
+        if all(
+            type(c.effective_blocking) is bool
+            and type(c.needs_human) is bool
+            and not (c.effective_blocking and c.needs_human)
+            for c in kept_comments
+        ):
+            filtered_verdict = replace(
+                result.review_verdict,
+                selected_comments_sha256=comment_selection_digest(kept_comments),
+                selected_admission=comment_admission(kept_comments),
+            )
+        elif len(result.review_verdict.selected_admission) == len(result.comments):
+            kept_admission = "".join(
+                result.review_verdict.selected_admission[idx] for idx in kept_indices
+            )
+            filtered_verdict = replace(
+                result.review_verdict,
+                selected_comments_sha256=comment_selection_digest(kept_comments),
+                selected_admission=kept_admission,
+            )
+        else:
+            _LOGGER.warning(
+                "v6 batch %s dropping review_verdict after scoping because selected_admission length (%d) does not match comments (%d)",
+                batch_id or "<unknown>",
+                len(result.review_verdict.selected_admission),
+                len(result.comments),
+            )
+            filtered_verdict = None
+
+    return replace(
+        result,
+        comments=kept_comments,
+        finding_lifecycles=filtered_lifecycles,
+        decision_pass=filtered_decision_pass,
+        review_verdict=filtered_verdict,
+    )
+
+
 def _merge_batch_results(
     batch_results: Sequence[ReviewResult],
     *,
@@ -3555,10 +3713,22 @@ def execute_v6_batch(
                 raise V6PartialBatchError(
                     f"{prefix}:{reason}", provider_calls=calls_made
                 )
-        return run.result, calls_made
+        scoped_result = scope_v6_batch_result_to_paths(
+            run.result,
+            batch.paths,
+            batch_id=batch.batch_id,
+            diff_text=batch.diff_text,
+        )
+        return scoped_result, calls_made
 
     res = context.service.review(req)
-    return res, 1
+    scoped_res = scope_v6_batch_result_to_paths(
+        res,
+        batch.paths,
+        batch_id=batch.batch_id,
+        diff_text=batch.diff_text,
+    )
+    return scoped_res, 1
 
 
 def verify_expected_hunks_reviewed(
@@ -3589,8 +3759,23 @@ def finalize_v6_fresh_analysis_result(
 ) -> tuple[Sequence[Mapping[str, Any]], Sequence[str]]:
     """Merge verified per-batch ``ReviewResult``s into an unresolved envelope payload."""
 
+    if len(batch_results) != len(context.planned_batches):
+        raise V6FreshAnalysisError(
+            "v6_batch_incomplete_coverage",
+            f"expected {len(context.planned_batches)} batch result(s), got {len(batch_results)}",
+        )
+    scoped_batch_results: Sequence[ReviewResult] = tuple(
+        scope_v6_batch_result_to_paths(
+            res,
+            batch.paths,
+            batch_id=batch.batch_id,
+            diff_text=batch.diff_text,
+        )
+        for batch, res in zip(context.planned_batches, batch_results, strict=True)
+    )
+
     merged_result = _merge_batch_results(
-        batch_results,
+        scoped_batch_results,
         provider_name=context.provider_name,
         model_name=context.model_name,
         has_unsupported=context.has_unsupported,

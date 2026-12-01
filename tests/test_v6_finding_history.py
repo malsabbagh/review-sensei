@@ -1294,6 +1294,153 @@ class V6FindingHistoryTests(unittest.TestCase):
                 reconciled_explicit.resolutions[0].reason, "explicit_verification"
             )
 
+    def test_out_of_batch_findings_dropped_without_breaking_carried_forward_reconciliation(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "repo"
+            repo_dir.mkdir()
+            _git(repo_dir, "init")
+            (repo_dir / "src").mkdir()
+            (repo_dir / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            (repo_dir / "src" / "b.py").write_text("b = 1\n", encoding="utf-8")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "base")
+            base_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            (repo_dir / "src" / "a.py").write_text("a = 1 / 0\n", encoding="utf-8")
+            (repo_dir / "src" / "b.py").write_text("b = 2 / 0\n", encoding="utf-8")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "push 1")
+            head1_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            (repo_dir / "src" / "b.py").write_text("b = 2 / 1\n", encoding="utf-8")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "push 2")
+            head2_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            finding_a = ReviewComment(
+                path="src/a.py",
+                line=1,
+                side="RIGHT",
+                body="Division by zero in a.py",
+                blocking=True,
+                severity="high",
+            )
+            finding_b = ReviewComment(
+                path="src/b.py",
+                line=1,
+                side="RIGHT",
+                body="Division by zero in b.py",
+                blocking=True,
+                severity="high",
+            )
+            fp_a = finding_lifecycle_for_comment(finding_a).fingerprint
+            fp_b = finding_lifecycle_for_comment(finding_b).fingerprint
+
+            prior_envelope = {
+                "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
+                "review_body": "Prior review",
+                "event": "COMMENT",
+                "comments": [],
+                "findings": [
+                    {
+                        **finding_a.to_dict(),
+                        "line": 1,
+                        "side": "RIGHT",
+                        "blocking": True,
+                        "effective_blocking": True,
+                        "needs_human": False,
+                    },
+                    {
+                        **finding_b.to_dict(),
+                        "line": 1,
+                        "side": "RIGHT",
+                        "blocking": True,
+                        "effective_blocking": True,
+                        "needs_human": False,
+                    },
+                ],
+                "review_status": "complete",
+                "finding_classification": "validated-inputs-v1",
+            }
+            prior_rec = UnresolvedResultRecord(
+                record_id="res-p1",
+                operation_id="op-p1",
+                pr_head_sha=head1_sha,
+                payload_sha256=canonical_sha256((prior_envelope,)),
+                findings_payload=(prior_envelope,),
+                required_evidence_digests=("diff:sha256:" + ("a" * 64),),
+            )
+            transport = _export_transport(
+                repo_dir,
+                base_sha=base_sha,
+                head_sha=head2_sha,
+                issue_comments=[_app_issue_comment(comment_id=901, record=prior_rec)],
+            )
+            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
+                ctx = prepare_v6_fresh_analysis_context(
+                    owner=OWNER,
+                    repo=REPO,
+                    pull_request=PR_NUMBER,
+                    head_sha=head2_sha,
+                    workflow_token_transport=transport,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    allow_custom_endpoint=True,
+                    expected_app_id=APP_ID,
+                    batch_max_files=1,
+                )
+
+            self.assertEqual(len(ctx.planned_batches), 2)
+            hallucinated_out_of_batch = ReviewComment(
+                path="src/a.py",
+                line=None,
+                side="FILE",
+                body="Duplicate out-of-batch FILE blocker for a.py",
+                blocking=True,
+                severity="high",
+            )
+            batch_results = []
+            for batch in ctx.planned_batches:
+                if batch.paths == ("src/b.py",):
+                    batch_results.append(
+                        ReviewResult(
+                            summary="Clean on b.py",
+                            comments=(hallucinated_out_of_batch,),
+                            provider="openai-compatible",
+                            model="gpt-4o-mini",
+                            review_status="complete",
+                        )
+                    )
+                else:
+                    batch_results.append(
+                        ReviewResult(
+                            summary="Clean on a.py",
+                            comments=(),
+                            provider="openai-compatible",
+                            model="gpt-4o-mini",
+                            review_status="complete",
+                        )
+                    )
+
+            payloads, _ = finalize_v6_fresh_analysis_result(ctx, batch_results)
+            envelope = payloads[0]
+            self.assertEqual(envelope["findings"], [])
+            self.assertEqual(envelope["resolved_finding_fingerprints"], [fp_b])
+            self.assertEqual(
+                {
+                    item["fingerprint"]: item["state"]
+                    for item in envelope["finding_lifecycles"]
+                },
+                {fp_a: "still-present", fp_b: "fixed"},
+            )
+            self.assertEqual(len(envelope["carried_forward_findings"]), 1)
+            self.assertEqual(
+                envelope["carried_forward_findings"][0]["fingerprint"], fp_a
+            )
+
     def test_format_prior_findings_instructions_scopes_to_batch_paths(self) -> None:
         pf_ledger = PriorFinding(
             fingerprint="a" * 64,

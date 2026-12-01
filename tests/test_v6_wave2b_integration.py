@@ -2788,7 +2788,7 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             "src/a.py", 2, "Confirm the input length.", needs_human=True
         )
         earlier = ReviewComment(
-            "src/b.py", 2, "Confirm the displayed units.", needs_human=True
+            "src/a.py", 1, "Confirm the displayed units.", needs_human=True
         )
         instance = finding_instance_fingerprint(current)
         plan = self._initial_review_plan()

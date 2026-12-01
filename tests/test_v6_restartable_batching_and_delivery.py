@@ -6019,6 +6019,392 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
         self.assertEqual(len(intents), 1)
         self.assertEqual(intents[0].payload_sha256, receipts[0].payload_sha256)
 
+    def test_batch_output_persistence_and_restoration_drop_out_of_batch_findings(
+        self,
+    ) -> None:
+        from types import SimpleNamespace
+
+        from review_sensei_github.v6_fresh_analysis import V6PlannedBatch
+
+        from review_sensei.configuration import default_configuration
+        from review_sensei.models import ReviewComment, ReviewResult
+
+        diff_test = (
+            "diff --git a/tests/test_target.py b/tests/test_target.py\n"
+            "--- a/tests/test_target.py\n"
+            "+++ b/tests/test_target.py\n"
+            "@@ -1 +1 @@\n"
+            "-assert True\n"
+            "+assert 1 == 1\n"
+        )
+        diff_src = (
+            "diff --git a/src/target.py b/src/target.py\n"
+            "--- a/src/target.py\n"
+            "+++ b/src/target.py\n"
+            "@@ -1 +1 @@\n"
+            "-x = 1\n"
+            "+x = 2\n"
+        )
+        hunk_test = "tests/test_target.py#h0:1,1+1,1:" + ("a" * 16)
+        hunk_src = "src/target.py#h0:1,1+1,1:" + ("b" * 16)
+        policy_digest, config_digest = compute_trusted_policy_and_config_digests(
+            default_configuration(),
+            provider_name="openai-compatible",
+            model_name="gpt-4o-mini",
+        )
+        inv = (
+            {
+                "path": "tests/test_target.py",
+                "status": "modified",
+                "disposition": "text",
+                "hunk_ids": [hunk_test],
+            },
+            {
+                "path": "src/target.py",
+                "status": "modified",
+                "disposition": "text",
+                "hunk_ids": [hunk_src],
+            },
+        )
+        inv_sha = canonical_sha256(inv)
+        b0 = V6PlannedBatch(
+            batch_id="batch-000",
+            diff_text=diff_test,
+            diff_sha256=canonical_sha256(diff_test),
+            prompt_bytes=200,
+            paths=("tests/test_target.py",),
+            primary_hunk_ids=(hunk_test,),
+            parent_hunk_ids=(hunk_test,),
+        )
+        b1 = V6PlannedBatch(
+            batch_id="batch-001",
+            diff_text=diff_src,
+            diff_sha256=canonical_sha256(diff_src),
+            prompt_bytes=200,
+            paths=("src/target.py",),
+            primary_hunk_ids=(hunk_src,),
+            parent_hunk_ids=(hunk_src,),
+        )
+
+        # 1. Live batch execution: batch-000 (tests/test_target.py) emits an out-of-batch
+        #    FILE blocker for src/target.py alongside an optional in-batch finding.
+        #    Persisted BatchOutputRecord must exclude the out-of-batch finding, and the
+        #    published review must not contain a body-only Required fixes blocker.
+        in_batch_note = ReviewComment(
+            path="tests/test_target.py",
+            line=1,
+            side="RIGHT",
+            body="In-batch test assertion note",
+            blocking=False,
+        )
+        out_of_batch_blocker = ReviewComment(
+            path="src/target.py",
+            line=None,
+            side="FILE",
+            body="False positive out-of-batch FILE blocker",
+            blocking=True,
+        )
+
+        class _OutOfBatchEngineSvc:
+            def run(self, req: Any, budget: Any = None) -> Any:
+                del budget
+                if "tests/test_target.py" in req.diff:
+                    return SimpleNamespace(
+                        outcome=SimpleNamespace(status="reviewed", provider_calls=1),
+                        result=ReviewResult(
+                            summary="Test batch summary",
+                            comments=(out_of_batch_blocker, in_batch_note),
+                            provider="openai-compatible",
+                            model="gpt-4o-mini",
+                            review_status="complete",
+                        ),
+                    )
+                return SimpleNamespace(
+                    outcome=SimpleNamespace(status="reviewed", provider_calls=1),
+                    result=ReviewResult(
+                        summary="Source batch clean",
+                        comments=(),
+                        provider="openai-compatible",
+                        model="gpt-4o-mini",
+                        review_status="complete",
+                    ),
+                )
+
+        def _make_ctx(svc: Any) -> V6FreshAnalysisContext:
+            return V6FreshAnalysisContext(
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                pr_title="Out-of-batch scope test",
+                base_sha=BASE_SHA,
+                merge_base_sha=BASE_SHA,
+                head_sha=HEAD_A,
+                inventory_sha256=inv_sha,
+                inventory=inv,
+                non_text_changes=(),
+                policy_digest=policy_digest,
+                configuration_digest=config_digest,
+                max_provider_calls=4,
+                planned_batches=(b0, b1),
+                all_expected_hunk_ids=(hunk_test, hunk_src),
+                sub_hunks_by_parent={},
+                combined_diff_sha256=canonical_sha256(diff_test + diff_src),
+                provider_name="openai-compatible",
+                model_name="gpt-4o-mini",
+                service=svc,
+                review_quality="high-signal",
+                changed_lines={
+                    "tests/test_target.py": frozenset({1}),
+                    "src/target.py": frozenset({1}),
+                },
+                deleted_lines={
+                    "tests/test_target.py": frozenset({1}),
+                    "src/target.py": frozenset({1}),
+                },
+            )
+
+        pr_live = _SimulatedPRSurface(head_sha=HEAD_A)
+        owner_live = _make_owner_record(
+            operation_id="op-oob-live",
+            pr_head_sha=HEAD_A,
+            slot_key=SLOT_B,
+        )
+        pr_live.add_comment(format_v6_record_marker(owner_live), is_app=True)
+        proof_live = WriterOwnershipProof(
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            operation_id="op-oob-live",
+            run_id=101,
+            run_attempt=1,
+            writer_epoch=1,
+            pr_head_sha=HEAD_A,
+            verified_by_broker=True,
+        )
+        req_live = RecoveryRequest(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            operation_id="op-oob-live",
+            ownership_proof=proof_live,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            slot_key=SLOT_B,
+            generation=1,
+            owner_marker=owner_live,
+            fresh_analysis_context_loader=lambda: _make_ctx(_OutOfBatchEngineSvc()),
+        )
+        eng_live = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(pr_live.handle_wf),
+                broker_app_transport=_ScriptedTransport(pr_live.handle_app),
+            ),
+            now_fn=lambda: 1_700_000_000.0,
+            sleeper=lambda _s: None,
+            broker_fence_verifier=_fence_verifier,
+            mutation_bound=MutationSanityBound(max_writes=32),
+        )
+        res_live = eng_live.recover_and_publish(req_live)
+        self.assertIsInstance(res_live, RecoveryCompleted)
+        persisted_outputs = [
+            rec
+            for c in pr_live.comments
+            for rec in extract_v6_record_markers(c["body"], strict=True)
+            if isinstance(rec, BatchOutputRecord)
+        ]
+        b0_out = next(o for o in persisted_outputs if o.batch_id == "batch-000")
+        self.assertEqual([f["path"] for f in b0_out.findings], ["tests/test_target.py"])
+        self.assertEqual(len(b0_out.findings), 1)
+        self.assertEqual(b0_out.findings[0]["body"], "In-batch test assertion note")
+        self.assertEqual(len(pr_live.reviews), 1)
+        self.assertNotIn("Required fixes", pr_live.reviews[0]["body"])
+        self.assertNotIn(
+            "False positive out-of-batch FILE blocker", pr_live.reviews[0]["body"]
+        )
+
+        # Re-restoring from the persisted plan + batch outputs (without any prior
+        # UnresolvedResultRecord) must produce the exact same scoped findings payload.
+        live_unresolved = next(
+            rec
+            for c in pr_live.comments
+            for rec in extract_v6_record_markers(c["body"], strict=True)
+            if isinstance(rec, UnresolvedResultRecord)
+        )
+        pr_replay = _SimulatedPRSurface(head_sha=HEAD_A)
+        owner_replay = _make_owner_record(
+            operation_id="op-oob-live",
+            pr_head_sha=HEAD_A,
+            slot_key=SLOT_B,
+        )
+        pr_replay.add_comment(format_v6_record_marker(owner_replay), is_app=True)
+        for rec in (
+            rec
+            for c in pr_live.comments
+            for rec in extract_v6_record_markers(c["body"], strict=True)
+            if isinstance(rec, (BatchPlanRecord, BatchOutputRecord))
+        ):
+            pr_replay.add_comment(format_v6_record_marker(rec), is_app=True)
+        eng_replay = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(pr_replay.handle_wf),
+                broker_app_transport=_ScriptedTransport(pr_replay.handle_app),
+            ),
+            now_fn=lambda: 1_700_000_000.0,
+            sleeper=lambda _s: None,
+            broker_fence_verifier=_fence_verifier,
+            mutation_bound=MutationSanityBound(max_writes=32),
+        )
+        res_replay = eng_replay.recover_and_publish(
+            replace(req_live, owner_marker=owner_replay)
+        )
+        self.assertIsInstance(res_replay, RecoveryCompleted)
+        replay_unresolved = next(
+            rec
+            for c in pr_replay.comments
+            for rec in extract_v6_record_markers(c["body"], strict=True)
+            if isinstance(rec, UnresolvedResultRecord)
+        )
+        self.assertEqual(
+            replay_unresolved.findings_payload,
+            live_unresolved.findings_payload,
+        )
+
+        # 2. Pre-existing BatchOutputRecord restoration: if an earlier BatchOutputRecord on the PR
+        #    already recorded an out-of-batch finding, restoring it must drop the out-of-batch
+        #    finding cleanly without holding or emitting a false-positive Required fixes blocker.
+        pr_restore = _SimulatedPRSurface(head_sha=HEAD_A)
+        in_dig = canonical_sha256(
+            {
+                "base_sha": BASE_SHA,
+                "merge_base_sha": BASE_SHA,
+                "head_sha": HEAD_A,
+                "inventory_sha256": inv_sha,
+                "policy_digest": policy_digest,
+                "configuration_digest": config_digest,
+            }
+        )[:12]
+        plan_restore = BatchPlanRecord(
+            record_id=f"batch-plan:op-oob-restore:{HEAD_A[:12]}:{in_dig}",
+            operation_id="op-oob-restore",
+            base_sha=BASE_SHA,
+            merge_base_sha=BASE_SHA,
+            pr_head_sha=HEAD_A,
+            inventory_sha256=inv_sha,
+            policy_digest=policy_digest,
+            configuration_digest=config_digest,
+            max_provider_calls=4,
+            batches=(b0.to_plan_dict(), b1.to_plan_dict()),
+        )
+        plan_restore_sha = canonical_sha256(record_to_dict(plan_restore))
+        owner_restore = _make_owner_record(
+            operation_id="op-oob-restore",
+            pr_head_sha=HEAD_A,
+            slot_key=SLOT_B,
+        )
+        pr_restore.add_comment(format_v6_record_marker(owner_restore), is_app=True)
+        pr_restore.add_comment(format_v6_record_marker(plan_restore), is_app=True)
+        pr_restore.add_comment(
+            format_v6_record_marker(
+                BatchOutputRecord(
+                    record_id=f"batch-output:op-oob-restore:{HEAD_A[:12]}:{in_dig}:batch-000:1",
+                    operation_id="op-oob-restore",
+                    batch_id="batch-000",
+                    plan_sha256=plan_restore_sha,
+                    hunk_ids_reviewed=(hunk_test,),
+                    findings=(
+                        {
+                            "path": "src/target.py",
+                            "line": None,
+                            "side": "FILE",
+                            "body": "Stale out-of-batch FILE blocker",
+                            "blocking": True,
+                            "effective_blocking": True,
+                            "needs_human": False,
+                        },
+                        {
+                            "path": "src/target.py",
+                            "line": 1,
+                            "side": "RIGHT",
+                            "body": "Stale out-of-batch non-blocking note",
+                            "blocking": False,
+                            "effective_blocking": False,
+                            "needs_human": False,
+                        },
+                        {
+                            "path": "tests/test_target.py",
+                            "line": 1,
+                            "side": "RIGHT",
+                            "body": "Valid restored in-batch finding",
+                            "blocking": False,
+                            "effective_blocking": False,
+                            "needs_human": False,
+                        },
+                    ),
+                    summary="Restored batch-000",
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    review_status="complete",
+                    attempt=1,
+                    provider_calls=1,
+                )
+            ),
+            is_app=True,
+        )
+        req_restore = RecoveryRequest(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            operation_id="op-oob-restore",
+            ownership_proof=replace(proof_live, operation_id="op-oob-restore"),
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            slot_key=SLOT_B,
+            generation=1,
+            owner_marker=owner_restore,
+            fresh_analysis_context_loader=lambda: _make_ctx(_OutOfBatchEngineSvc()),
+        )
+        eng_restore = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(pr_restore.handle_wf),
+                broker_app_transport=_ScriptedTransport(pr_restore.handle_app),
+            ),
+            now_fn=lambda: 1_700_000_000.0,
+            sleeper=lambda _s: None,
+            broker_fence_verifier=_fence_verifier,
+            mutation_bound=MutationSanityBound(max_writes=32),
+        )
+        res_restore = eng_restore.recover_and_publish(req_restore)
+        self.assertIsInstance(res_restore, RecoveryCompleted)
+        self.assertEqual(len(pr_restore.reviews), 1)
+        self.assertNotIn("Required fixes", pr_restore.reviews[0]["body"])
+        self.assertNotIn(
+            "Stale out-of-batch FILE blocker", pr_restore.reviews[0]["body"]
+        )
+        self.assertNotIn(
+            "Stale out-of-batch non-blocking note", pr_restore.reviews[0]["body"]
+        )
+        self.assertIn("Valid restored in-batch finding", pr_restore.reviews[0]["body"])
+        restored_unresolved = next(
+            rec
+            for c in pr_restore.comments
+            for rec in extract_v6_record_markers(c["body"], strict=True)
+            if isinstance(rec, UnresolvedResultRecord)
+        )
+        restored_env = restored_unresolved.findings_payload[0]
+        self.assertEqual(len(restored_env["findings"]), 1)
+        self.assertEqual(restored_env["findings"][0]["path"], "tests/test_target.py")
+        self.assertEqual(len(restored_env["comments"]), 1)
+        self.assertEqual(restored_env["comments"][0]["path"], "tests/test_target.py")
+
 
 if __name__ == "__main__":
     unittest.main()
