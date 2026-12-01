@@ -2864,6 +2864,189 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         self.assertFalse(verify_pathless.should_recheck_approval)
         self.assertTrue(verify_pathless.should_trigger_review)
 
+        # Compare returning 200 with a valid no-renames diff drops out-of-batch
+        # findings without setting rename_lookup_failed; malformed 200 diff fails closed.
+        class _NoRenameDiffClient:
+            def execute(self, *args: Any, **kwargs: Any) -> Any:
+                return SimpleNamespace(
+                    status=200,
+                    body=(
+                        "diff --git a/src/new.py b/src/new.py\n"
+                        "--- a/src/new.py\n+++ b/src/new.py\n@@ -1 +1 @@\n-a\n+b\n"
+                    ),
+                )
+
+        no_rename_snap = _collect_ledger_snapshot(
+            [(1, APP_ID, plan), (2, APP_ID, out1)],
+            head_sha=HEAD_A,
+            owner=OWNER,
+            repo=REPO,
+            pull_request=PR_NUMBER,
+            dual_client=_NoRenameDiffClient(),  # type: ignore[arg-type]
+            expected_app_id=APP_ID,
+        )
+        self.assertFalse(no_rename_snap.rename_lookup_failed)
+        self.assertEqual(no_rename_snap.findings_on_head, ())
+
+        class _InvalidDiffClient:
+            def execute(self, *args: Any, **kwargs: Any) -> Any:
+                return SimpleNamespace(status=200, body="not a unified diff")
+
+        with self.assertLogs(
+            "review_sensei_github.v6_maintainer_commands", level="WARNING"
+        ):
+            invalid_snap = _collect_ledger_snapshot(
+                [(1, APP_ID, plan), (2, APP_ID, out1)],
+                head_sha=HEAD_A,
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                dual_client=_InvalidDiffClient(),  # type: ignore[arg-type]
+                expected_app_id=APP_ID,
+            )
+        self.assertTrue(invalid_snap.rename_lookup_failed)
+        self.assertTrue(invalid_snap.unverified_current_batch_scope)
+
+        # Stale-batch compare failure (latest_result already finalized) must still
+        # block approval recheck when rename comparison fails.
+        clean_latest = _unresolved_record(op_id="op-clean-latest", findings=[])
+        with self.assertLogs(
+            "review_sensei_github.v6_maintainer_commands", level="WARNING"
+        ):
+            stale_verify = execute_v6_maintainer_command(
+                body="@reviewsensei verify",
+                actor="alice",
+                actor_association="OWNER",
+                actor_user_type="User",
+                head_sha=HEAD_A,
+                comments=[
+                    _app_comment(format_v6_record_marker(plan), comment_id=20),
+                    _app_comment(format_v6_record_marker(out1), comment_id=21),
+                    _app_comment(format_v6_record_marker(clean_latest), comment_id=22),
+                ],
+                dual_client=_AlwaysFailClient(),  # type: ignore[arg-type]
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                expected_app_id=APP_ID,
+            )
+        self.assertEqual(stale_verify.diagnostic, "v6_rename_lookup_unverified")
+        self.assertFalse(stale_verify.should_recheck_approval)
+
+    def test_cleared_carried_forward_disposition_survives_previous_path_rename(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_finding_history import (
+            PriorFinding,
+            reconcile_prior_findings,
+        )
+        from review_sensei_github.v6_post_delivery import (
+            _carried_forward_gate_flags,
+            _review_finding_targets,
+        )
+
+        old_comment = ReviewComment(
+            "src/old_name.py",
+            10,
+            "Validate non-empty token.",
+            side="RIGHT",
+            blocking=True,
+            effective_blocking=True,
+        )
+        prior_fp = finding_lifecycle_for_comment(old_comment).fingerprint
+        prior = PriorFinding(
+            fingerprint=prior_fp,
+            path="src/old_name.py",
+            line=10,
+            side="RIGHT",
+            body="Validate non-empty token.",
+            blocking=True,
+            effective_blocking=True,
+            prior_head_sha=HEAD_A,
+        )
+        reconciled = reconcile_prior_findings(
+            prior_head_sha=HEAD_A,
+            prior_findings=(prior,),
+            merged_result=ReviewResult(
+                "Clean", (), "fixture", review_status="complete"
+            ),
+            review_renames={"src/old_name.py": "src/new_name.py"},
+        )
+        self.assertEqual(len(reconciled.carried_forward_findings), 1)
+        carried_pf = reconciled.carried_forward_findings[0]
+        self.assertEqual(carried_pf.path, "src/new_name.py")
+        self.assertEqual(carried_pf.fingerprint, prior_fp)
+
+        carried_row = carried_pf.to_dict()
+        env = {
+            "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
+            "review_body": "Summary",
+            "event": "COMMENT",
+            "comments": [],
+            "findings": [],
+            "carried_forward_findings": [carried_row],
+            "provider": "openai-compatible",
+            "model": "gpt-4o-mini",
+            "review_status": "complete",
+            "content_digest": "d" * 64,
+        }
+        rec = UnresolvedResultRecord(
+            record_id="res-cf-rename",
+            operation_id="op-cf-rename",
+            pr_head_sha=HEAD_B,
+            payload_sha256=canonical_sha256([env]),
+            findings_payload=(env,),
+            required_evidence_digests=(),
+        )
+        override_res = execute_v6_maintainer_command(
+            body=f"@reviewsensei accept-risk {prior_fp} --reason verified safe",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_B,
+            comments=[_app_comment(format_v6_record_marker(rec), comment_id=1)],
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertTrue(override_res.applied)
+        assert override_res.state_comment_body is not None
+        assert override_res.updated_state is not None
+
+        status_res = execute_v6_maintainer_command(
+            body="@reviewsensei review status",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_B,
+            comments=[
+                _app_comment(format_v6_record_marker(rec), comment_id=1),
+                _app_comment(override_res.state_comment_body, comment_id=2),
+            ],
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertIn("Open blocking findings**: 0", status_res.reply_body)
+
+        targets = _review_finding_targets(
+            ReviewResult("Clean", (), "fixture", review_status="complete"),
+            (),
+            maintainer_state=override_res.updated_state,
+            head_sha=HEAD_B,
+            carried=((carried_pf, carried_row),),
+        )
+        cf_blk, cf_hum = _carried_forward_gate_flags(
+            env,
+            ((carried_pf, carried_row),),
+            targets,
+            disposed_fps=override_res.updated_state.disposed_fingerprints_for_head(
+                HEAD_B
+            ),
+        )
+        self.assertFalse(cf_blk)
+        self.assertFalse(cf_hum)
+
 
 if __name__ == "__main__":
     unittest.main()

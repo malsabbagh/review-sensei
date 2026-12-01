@@ -26,6 +26,8 @@ def recorded_finding_aliases(row: Mapping[str, object]) -> frozenset[str]:
 class FindingTarget:
     instance: str
     aliases: frozenset[str]
+    # Unscoped checkpoints register their instance only; their aliases only
+    # participate in collision detection when already claimed by a verified row.
     aliases_verified: bool = True
 
     @classmethod

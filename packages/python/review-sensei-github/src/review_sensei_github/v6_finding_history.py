@@ -1276,16 +1276,16 @@ def _published_prior_finding(
         return None
     blocking = marker["blocking"] == "true"
     human = marker.groupdict().get("human")
+    marker_fp = marker.groupdict().get("fingerprint")
     fields.update(
         body=prose,
         effective_blocking=blocking,
         needs_human=not blocking and human != "false",
-        fingerprint=marker.groupdict().get("fingerprint"),
     )
     explanation, _, instance_line = prose.rpartition("\n\n")
     instance_marker = _FINDING_INSTANCE_RE.fullmatch(instance_line)
     if instance_marker is not None:
-        if instance_marker["concern"] != fields["fingerprint"]:
+        if instance_marker["concern"] != marker_fp:
             return None
         # The publisher escaped reserved prefixes in prose. Recover the exact
         # bytes only when they reproduce the persisted instance digest.
@@ -1294,7 +1294,8 @@ def _published_prior_finding(
             explanation.replace("&lt;!-- reviewsensei:", "<!-- reviewsensei:"),
         ):
             finding = PriorFinding.from_mapping(
-                {**fields, "body": candidate}, prior_head_sha=head
+                {**fields, "fingerprint": marker_fp, "body": candidate},
+                prior_head_sha=head,
             )
             if finding is not None and finding.instance == instance_marker["instance"]:
                 # The v6 publisher emits human=true only for an adjudication.
@@ -1302,8 +1303,8 @@ def _published_prior_finding(
                 return replace(finding, needs_human=human == "true")
         # A legacy formatter may have wrapped the explanation. Its scoped
         # classification is still evidence, but never reuse an unverified ID.
-        fields.pop("fingerprint", None)
         fields["body"] = explanation
+    fields.pop("fingerprint", None)
     return PriorFinding.from_mapping(fields, prior_head_sha=head)
 
 
@@ -1657,13 +1658,18 @@ def _match_prior_finding(
         for pf in prior_findings
         if pf.instance in available and pf.path == comment.path
     ]
+    if not candidates:
+        return None
+    # Exact (path, side, body) uniqueness identifies a single shifted sibling
+    # even inside a multi-instance lifecycle group.
     exact_prose = [
         pf for pf in candidates if pf.body == comment.body and pf.side == comment.side
     ]
     if len(exact_prose) == 1:
         return exact_prose[0]
-    # A lifecycle is a grouping key. It cannot identify one of several sibling
-    # explanations, even after some siblings have already matched.
+    # Below this point only lifecycle/heuristic keys remain; a lifecycle is a
+    # grouping key and cannot identify one of several sibling explanations,
+    # even after some siblings have already matched.
     candidates = [
         pf
         for pf in candidates
@@ -2278,6 +2284,7 @@ def merge_carried_forward_into_review_body(
         # section. Only touch rows whose location, labels and full prose agree.
         start = review_body.find(prefix)
         section = ""
+        following: re.Match[str] | None = None
         if start >= 0:
             content_start = start + len(prefix)
             following = re.search(r"(?m)^#{1,3} ", review_body[content_start:])
@@ -2305,9 +2312,13 @@ def merge_carried_forward_into_review_body(
         if start < 0:
             new_sections.append(prefix + additions)
         else:
-            review_body = (
-                review_body[:content_start] + additions + section + review_body[end:]
-            )
+            if missing:
+                body_part = section.rstrip("\n")
+                trailing = section[len(body_part) :]
+                if following is not None and len(trailing) < 2:
+                    trailing = "\n\n"
+                section = f"{body_part}{additions}{trailing}"
+            review_body = review_body[:content_start] + section + review_body[end:]
     if not new_sections:
         return review_body
     return _insert_before_optional_findings(review_body, "\n\n".join(new_sections))

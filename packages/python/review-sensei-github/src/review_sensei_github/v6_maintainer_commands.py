@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Any
 
+from review_sensei.diff import analyze_diff
 from review_sensei.disposition import (
     AUTHORIZED_ASSOCIATIONS,
     DISPOSITION_ACTIONS,
@@ -20,7 +21,7 @@ from review_sensei.disposition import (
     parse_maintainer_command,
 )
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
-from review_sensei.models import ReviewComment
+from review_sensei.models import DEFAULT_REVIEW_LIMITS, ReviewComment
 from review_sensei.presentation import escape_markdown_text, sanitize_finding_markdown
 
 from .review_guidance import unsupported_hunk_guidance
@@ -33,7 +34,6 @@ from .v6_credential_matrix import (
 from .v6_finding_history import (
     _reconstruct_partitioned_unresolved_record,
     paths_with_rename_sources,
-    verified_diff_renames,
 )
 from .v6_finding_targets import FindingTarget, FindingTargets
 from .v6_pagination import NoProgressGuard, StabilityVerifiedPaginator
@@ -1225,7 +1225,37 @@ def _collect_ledger_snapshot(
                 merge_base,
             )
             return {}, False
-        renames = verified_diff_renames(response.body)
+        if not response.body.strip():
+            rename_memo[merge_base] = {}
+            return {}, True
+        try:
+            analysis = analyze_diff(
+                response.body,
+                limits=DEFAULT_REVIEW_LIMITS,
+                allow_incomplete=True,
+                max_bytes=max(
+                    DEFAULT_REVIEW_LIMITS.max_diff_bytes,
+                    len(response.body.encode("utf-8")),
+                ),
+                max_lines=max(
+                    DEFAULT_REVIEW_LIMITS.max_diff_lines,
+                    response.body.count("\n") + 1,
+                ),
+            )
+        except ReviewSenseiError as exc:
+            _LOGGER.warning(
+                "v6 maintainer snapshot failed to parse compare diff for merge_base=%s: %s",
+                merge_base,
+                redact_secrets(str(exc)),
+            )
+            return {}, False
+        if not analysis.enumeration_complete:
+            _LOGGER.warning(
+                "v6 maintainer snapshot compare diff truncated for merge_base=%s",
+                merge_base,
+            )
+            return {}, False
+        renames = dict(analysis.renamed_paths)
         rename_memo[merge_base] = renames
         return renames, True
 
@@ -1978,7 +2008,10 @@ def execute_v6_maintainer_command(
             else None
         )
     )
-    allow_approval_recheck = not snapshot.unverified_current_batch_scope
+    allow_approval_recheck = (
+        not snapshot.unverified_current_batch_scope
+        and not snapshot.rename_lookup_failed
+    )
 
     if command.action == "status":
         reply = _format_status_reply(snapshot=snapshot, state=current_state)
