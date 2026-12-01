@@ -874,7 +874,7 @@ def _resolve_threads(
                 and original_commit.get("oid") == row["prior_head_sha"]
                 and not finding.current_head
             )
-            if review_resolved:
+            if review_resolved and not (root_targeted or instance_targeted):
                 verified_targets[thread_id] = fp
 
         if finding.instance_unverified:

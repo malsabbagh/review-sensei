@@ -30,7 +30,7 @@ _BATCH_SIZE = 6
 
 def _current_excerpt(comment: ReviewComment, batches: Sequence[V6PlannedBatch]) -> str:
     """A line can locate current code. Only the decision model judges equivalence."""
-    if comment.side == "LEFT":
+    if comment.line is None or comment.side != "RIGHT":
         return ""
     for batch in batches:
         if comment.path not in batch.paths:
@@ -38,7 +38,7 @@ def _current_excerpt(comment: ReviewComment, batches: Sequence[V6PlannedBatch]) 
         for hunk in analyze_diff(batch.diff_text, allow_incomplete=True).hunk_records:
             if hunk.new_path != comment.path:
                 continue
-            line = comment.line or hunk.new_start
+            line = comment.line
             if not hunk.new_start <= line < hunk.new_start + hunk.new_count:
                 continue
             current = [
@@ -137,9 +137,9 @@ def assess_associations(
     thread_counts = Counter(p.thread_id for p in prior if p.thread_id)
     candidates = [pf for pf in prior if old_counts[pf.fingerprint] == 1]
     # A missing comparison cannot make a competing assignment unique.
-    distinct = Counter[str]()
-    assessed_old = Counter[str]()
-    assessed_new = Counter[str]()
+    distinct: dict[str, set[str]] = defaultdict(set)
+    assessed_old: dict[str, set[str]] = defaultdict(set)
+    assessed_new: dict[str, set[str]] = defaultdict(set)
     links: dict[str, list[PriorFindingResolution]] = defaultdict(list)
     claimed = Counter[str]()
     for comment in result.comments:
@@ -228,10 +228,10 @@ def assess_associations(
                 pf = subjects[answer.name]
                 if answer.choice == "uncertain":
                     continue
-                assessed_old[pf.fingerprint] += 1
-                assessed_new[new_id] += 1
+                assessed_old[pf.fingerprint].add(new_id)
+                assessed_new[new_id].add(pf.fingerprint)
                 if answer.choice == "distinct_operations":
-                    distinct[pf.fingerprint] += 1
+                    distinct[pf.fingerprint].add(new_id)
                 else:
                     claimed[new_id] += 1
                     links[pf.fingerprint].append(
@@ -247,9 +247,9 @@ def assess_associations(
                     )
     for pf in candidates:
         fp = pf.fingerprint
-        if distinct[fp] == len(result.comments) and fp in verified:
+        if len(distinct[fp]) == len(result.comments) and fp in verified:
             retained[fp] = verified[fp]
-        elif len(links[fp]) == 1 and assessed_old[fp] == len(result.comments):
+        elif len(links[fp]) == 1 and len(assessed_old[fp]) == len(result.comments):
             association = links[fp][0]
             linked_id = association.new_finding_id
             if (
@@ -257,7 +257,7 @@ def assess_associations(
                 and thread_counts[pf.thread_id] == 1
                 and linked_id is not None
                 and claimed[linked_id] == 1
-                and assessed_new[linked_id] == len(prior)
+                and len(assessed_new[linked_id]) == len(candidates)
             ):
                 retained[fp] = association
     return retained, work.calls - initial_calls

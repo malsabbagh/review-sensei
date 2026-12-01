@@ -22,12 +22,17 @@ from review_sensei_github.v6_credential_matrix import (
     RepositoryVisibility,
 )
 from review_sensei_github.v6_finding_history import (
+    MAX_EVIDENCE_EXCERPT_BYTES,
+    MAX_RATIONALE_BYTES,
     PriorFinding,
+    _bound_incremental_diff_with_paths,
     carried_forward_target,
+    fixed_prior_rows,
     format_prior_findings_instructions,
     load_prior_finding_history,
     merge_carried_forward_into_review_body,
     parse_carried_forward_findings,
+    read_prior_evidence,
     reconcile_prior_findings,
 )
 from review_sensei_github.v6_finding_targets import FindingTarget, FindingTargets
@@ -1298,6 +1303,13 @@ class V6FindingHistoryTests(unittest.TestCase):
             self.assertEqual(
                 envelope["finding_lifecycles"],
                 [{"fingerprint": prior_fp, "state": "still-present"}],
+            )
+            self.assertEqual(len(envelope["carried_forward_findings"]), 1)
+            self.assertEqual(
+                envelope["carried_forward_findings"][0]["fingerprint"], prior_fp
+            )
+            self.assertEqual(
+                envelope["prior_finding_dispositions"][0]["status"], "uncertain"
             )
 
     def test_second_push_not_touching_finding_file_never_marks_fixed_on_omission(
@@ -2932,6 +2944,153 @@ class V6FindingHistoryTests(unittest.TestCase):
             finding_identifier(FindingTarget.for_comment(current).instance),
             identical_pub["body"],
         )
+
+    def test_fixed_prior_rows_and_read_prior_evidence_reject_invalid_proofs(
+        self,
+    ) -> None:
+        head = "a" * 40
+        prior_head = "b" * 40
+        comment = ReviewComment(
+            path="src/auth.py",
+            line=10,
+            body="Missing null guard in login",
+            blocking=True,
+        )
+        fp = finding_lifecycle_for_comment(comment).fingerprint
+        inst = finding_instance_fingerprint(comment)
+        # Legacy resolved_finding_fingerprints without prior_finding_dispositions is rejected.
+        legacy_env = {
+            "review_status": "complete",
+            "resolved_finding_fingerprints": [fp],
+        }
+        self.assertEqual(fixed_prior_rows(legacy_env, head), {})
+
+        valid_reason = "Added explicit null guard before dereferencing user."
+        valid_excerpt = (
+            "+    if user is None:\n+        raise ValueError('missing user')"
+        )
+        self.assertIsNotNone(
+            read_prior_evidence("src/auth.py", valid_excerpt, f"  {valid_reason}  ")
+        )
+        # Boilerplate, short/oversized excerpts, marker injections, short/oversized reasons, bad paths
+        self.assertIsNone(
+            read_prior_evidence(
+                "src/auth.py", "+import os\n+# just a comment", valid_reason
+            )
+        )
+        self.assertIsNone(read_prior_evidence("src/auth.py", "+x=1", valid_reason))
+        self.assertIsNone(
+            read_prior_evidence(
+                "src/auth.py",
+                "+x = '" + ("a" * (MAX_EVIDENCE_EXCERPT_BYTES + 10)) + "'",
+                valid_reason,
+            )
+        )
+        self.assertIsNone(
+            read_prior_evidence(
+                "src/auth.py",
+                "+<!-- reviewsensei:v6:record -->\n+return True",
+                valid_reason,
+            )
+        )
+        self.assertIsNone(
+            read_prior_evidence(
+                "src/auth.py",
+                valid_excerpt,
+                valid_reason + " <!-- reviewsensei:inject -->",
+            )
+        )
+        self.assertIsNone(
+            read_prior_evidence("src/auth.py", valid_excerpt, "too short")
+        )
+        self.assertIsNone(
+            read_prior_evidence(
+                "src/auth.py", valid_excerpt, "r" * (MAX_RATIONALE_BYTES + 1)
+            )
+        )
+        self.assertIsNone(
+            read_prior_evidence("../secret.py", valid_excerpt, valid_reason)
+        )
+        self.assertIsNone(
+            read_prior_evidence("/abs/path.py", valid_excerpt, valid_reason)
+        )
+
+        # fixed_prior_rows admits only corroborated rows and rejects bad evidence
+        valid_env = {
+            "review_status": "complete",
+            "resolved_finding_fingerprints": [fp],
+            "prior_finding_dispositions": [
+                {
+                    "fingerprint": fp,
+                    "instance": inst,
+                    "head_sha": head,
+                    "prior_head_sha": prior_head,
+                    "thread_id": "PRRT_1",
+                    "status": "fixed",
+                    "new_finding_id": None,
+                    "evidence_path": "src/auth.py",
+                    "evidence_excerpt": valid_excerpt,
+                    "reason": valid_reason,
+                }
+            ],
+        }
+        self.assertIn(fp, fixed_prior_rows(valid_env, head))
+
+    def test_bound_incremental_diff_with_paths_drops_partially_covered_trailing_file(
+        self,
+    ) -> None:
+        first_file = (
+            "diff --git a/src/first.py b/src/first.py\n"
+            "--- a/src/first.py\n"
+            "+++ b/src/first.py\n"
+            "@@ -1,2 +1,3 @@\n"
+            " def first():\n"
+            "+    validate_first()\n"
+            "     return 1\n"
+        )
+        second_file = (
+            "diff --git a/src/second.py b/src/second.py\n"
+            "--- a/src/second.py\n"
+            "+++ b/src/second.py\n"
+            "@@ -1,2 +1,3 @@\n"
+            " def second_a():\n"
+            "+    validate_second_a()\n"
+            "     return 2\n"
+            "@@ -10,2 +11,3 @@\n"
+            " def second_b():\n"
+            "+    validate_second_b()\n"
+            "     return 3\n"
+        )
+        # Allow first file + first hunk of second file, cutting off second hunk of second file.
+        hunk2_marker = "@@ -10,2 +11,3 @@"
+        max_bytes = len((first_file + second_file.split(hunk2_marker)[0]).encode()) + 10
+        bounded, covered = _bound_incremental_diff_with_paths(
+            first_file + second_file, max_bytes=max_bytes
+        )
+        self.assertIn("src/first.py", bounded)
+        self.assertEqual(covered, ("src/first.py",))
+
+    def test_parse_carried_forward_findings_preserves_distinct_fingerprints_without_thread_id(
+        self,
+    ) -> None:
+        prior_head = "a" * 40
+        item_a = {
+            "fingerprint": "1" * 64,
+            "path": "src/app.py",
+            "line": 5,
+            "side": "RIGHT",
+            "body": "Unchecked input",
+            "symbol": "alpha",
+            "prior_head_sha": prior_head,
+        }
+        item_b = {
+            **item_a,
+            "fingerprint": "2" * 64,
+            "symbol": "beta",
+        }
+        item_a_dup = dict(item_a)
+        parsed = parse_carried_forward_findings((item_a, item_b, item_a_dup))
+        self.assertEqual([pf.fingerprint for pf, _ in parsed], ["1" * 64, "2" * 64])
 
 
 if __name__ == "__main__":

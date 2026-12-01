@@ -2829,10 +2829,11 @@ def _review_result_to_unresolved_payload(
     }
     inline_comments: list[dict[str, Any]] = []
     for comment in result.comments:
+        target = targets.get(comment)
         if (
             comment.line is not None
             and comment.side in {"LEFT", "RIGHT"}
-            and targets[comment].instance not in linked
+            and (target is None or target.instance not in linked)
         ):
             inline_comments.append(
                 {
@@ -3921,6 +3922,8 @@ def verify_context_carried_forward_fixes(
             if effective_timeout is not None
             else budget_timeout
         )
+    if effective_timeout is not None and effective_timeout <= 0:
+        return {}, 0
 
     verified, verify_calls = verify_carried_forward_prior_findings(
         head_sha=context.head_sha,

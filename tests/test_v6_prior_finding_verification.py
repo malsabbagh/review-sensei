@@ -21,6 +21,10 @@ from review_sensei_github.v6_credential_matrix import (
     GitHubEventKind,
     RepositoryVisibility,
 )
+from review_sensei_github.v6_finding_equivalence import (
+    _current_excerpt,
+    assess_associations,
+)
 from review_sensei_github.v6_finding_history import (
     MAX_PRIOR_VERIFICATION_DIFF_BYTES,
     PriorFinding,
@@ -67,8 +71,10 @@ from review_sensei_github.v6_transport import DualCredentialGitHubClient
 
 from review_sensei.configuration import default_configuration
 from review_sensei.context import finding_lifecycle_for_comment
+from review_sensei.decision_configuration import DecisionConfiguration
 from review_sensei.diff import analyze_diff
 from review_sensei.errors import ProviderError
+from review_sensei.human_assessment import finding_instance_fingerprint
 from review_sensei.models import (
     FindingLifecycleRecord,
     ProviderRequest,
@@ -76,7 +82,12 @@ from review_sensei.models import (
     ReviewComment,
     ReviewResult,
 )
-from review_sensei.outcomes import RunOutcome
+from review_sensei.outcomes import ResourceBudget, RunOutcome
+from review_sensei.review_decision_contract import (
+    ReviewDecisionAnswer,
+    ReviewDecisionRequest,
+    ReviewDecisionResponse,
+)
 from tests.test_v6_finding_history import (
     APP_ID,
     OWNER,
@@ -2722,3 +2733,322 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
         self.assertEqual(dl_spy.call_args.kwargs.get("timeout_seconds"), 45.0)
         self.assertEqual(nb_dl.model_calls_started, 1)
         self.assertEqual(nb_dl.operation_model_calls_total, 1)
+
+    def test_verify_context_carried_forward_fixes_guards_and_finalize_empty_vs_none(
+        self,
+    ) -> None:
+        prior = _make_prior_finding(path="src/mod.py", line=5)
+        batch_diff = (
+            "diff --git a/src/mod.py b/src/mod.py\n"
+            "--- a/src/mod.py\n"
+            "+++ b/src/mod.py\n"
+            "@@ -1,2 +1,4 @@\n"
+            " def work(x):\n"
+            "+    if x is None:\n"
+            "+        raise ValueError('x required')\n"
+            "     return x\n"
+        )
+        hunk_id = canonical_sha256({"path": "src/mod.py", "idx": 0})[:16]
+        batch = V6PlannedBatch(
+            batch_id="batch-000",
+            diff_text=batch_diff,
+            diff_sha256=canonical_sha256(batch_diff),
+            prompt_bytes=512,
+            paths=("src/mod.py",),
+            primary_hunk_ids=(hunk_id,),
+            parent_hunk_ids=(hunk_id,),
+        )
+        provider = _RecordingProvider([])
+        svc = SimpleNamespace(
+            provider=provider,
+            budget=ResourceBudget(max_provider_calls=4, timeout_ms=30_000),
+        )
+        ctx = V6FreshAnalysisContext(
+            owner=OWNER,
+            repo=REPO,
+            pull_request=PR_NUMBER,
+            pr_title=None,
+            base_sha=BASE_SHA,
+            merge_base_sha=BASE_SHA,
+            head_sha=HEAD_A,
+            inventory_sha256=canonical_sha256(["src/mod.py"]),
+            inventory=({"path": "src/mod.py", "status": "modified"},),
+            non_text_changes=(),
+            policy_digest="a" * 64,
+            configuration_digest="b" * 64,
+            max_provider_calls=4,
+            planned_batches=(batch,),
+            all_expected_hunk_ids=(hunk_id,),
+            sub_hunks_by_parent={hunk_id: (hunk_id,)},
+            combined_diff_sha256=canonical_sha256(batch_diff),
+            provider_name="openai-compatible",
+            model_name="gpt-4o-mini",
+            service=svc,
+            repository_id=OW_REPO_ID,
+            prior_head_sha=PRIOR_HEAD_SHA,
+            prior_findings=(prior,),
+            incremental_changed_paths=("src/mod.py",),
+            incremental_diff_text=batch_diff,
+            incremental_diff_covered_paths=("src/mod.py",),
+        )
+        partial = ReviewResult(
+            summary="Partial",
+            comments=(),
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="partial",
+        )
+        self.assertEqual(
+            _v6_fresh_mod.verify_context_carried_forward_fixes(
+                ctx, merged_result=partial, remaining_provider_calls=2
+            ),
+            ({}, 0),
+        )
+        complete = ReviewResult(
+            summary="Clean",
+            comments=(),
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="complete",
+        )
+        self.assertEqual(
+            _v6_fresh_mod.verify_context_carried_forward_fixes(
+                ctx, merged_result=complete, remaining_provider_calls=0
+            ),
+            ({}, 0),
+        )
+        self.assertEqual(
+            _v6_fresh_mod.verify_context_carried_forward_fixes(
+                ctx,
+                merged_result=complete,
+                remaining_provider_calls=2,
+                timeout_seconds=0.0,
+            ),
+            ({}, 0),
+        )
+        self.assertEqual(
+            _v6_fresh_mod.verify_context_carried_forward_fixes(
+                ctx,
+                merged_result=complete,
+                remaining_provider_calls=2,
+                timeout_seconds=-1.0,
+            ),
+            ({}, 0),
+        )
+        self.assertEqual(
+            _v6_fresh_mod.verify_context_carried_forward_fixes(
+                replace(ctx, incremental_diff_text="", incremental_changed_paths=()),
+                merged_result=complete,
+                remaining_provider_calls=2,
+            ),
+            ({}, 0),
+        )
+        self.assertEqual(provider.requests, [])
+
+        payloads_none, _ = finalize_v6_fresh_analysis_result(
+            ctx, (), assessments=None, merged_result=complete
+        )
+        payloads_empty, _ = finalize_v6_fresh_analysis_result(
+            ctx, (), assessments={}, merged_result=complete
+        )
+        self.assertEqual(payloads_none, payloads_empty)
+        self.assertEqual(
+            payloads_empty[0]["prior_finding_dispositions"][0]["status"], "uncertain"
+        )
+
+    def test_assess_associations_handles_duplicate_prior_fps_file_comments_and_budget(
+        self,
+    ) -> None:
+        batch_diff = (
+            "diff --git a/src/mod.py b/src/mod.py\n"
+            "--- a/src/mod.py\n"
+            "+++ b/src/mod.py\n"
+            "@@ -1,3 +1,4 @@\n"
+            " def save(item):\n"
+            "+    validate_record(item)\n"
+            "     write_record(item)\n"
+            "     return item\n"
+        )
+        hunk_id = canonical_sha256({"path": "src/mod.py", "idx": 0})[:16]
+        batch = V6PlannedBatch(
+            batch_id="batch-000",
+            diff_text=batch_diff,
+            diff_sha256=canonical_sha256(batch_diff),
+            prompt_bytes=512,
+            paths=("src/mod.py",),
+            primary_hunk_ids=(hunk_id,),
+            parent_hunk_ids=(hunk_id,),
+        )
+        # File-level comment (line=None) must never fabricate an excerpt from hunk.new_start.
+        file_comment = ReviewComment(
+            path="src/mod.py", line=None, side="FILE", body="Module warning"
+        )
+        self.assertEqual(_current_excerpt(file_comment, (batch,)), "")
+
+        prior_unique = replace(
+            _make_prior_finding(
+                path="src/mod.py",
+                line=3,
+                body="write_record persists unchecked items",
+                symbol="save",
+            ),
+            thread_id="PRRT_UNIQUE",
+        )
+        dup_a = replace(
+            _make_prior_finding(
+                path="src/other.py",
+                line=10,
+                body="Duplicate finding A",
+                symbol="dup_fn",
+            ),
+            thread_id="PRRT_DUP_A",
+        )
+        dup_b = replace(
+            dup_a, line=20, body="Duplicate finding B", thread_id="PRRT_DUP_B"
+        )
+        self.assertEqual(dup_a.fingerprint, dup_b.fingerprint)
+
+        new_comment = ReviewComment(
+            path="src/mod.py",
+            line=3,
+            side="RIGHT",
+            body="Unchecked item still reaches write_record",
+            blocking=True,
+        )
+        merged = ReviewResult(
+            summary="Found 1 issue",
+            comments=(new_comment,),
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="complete",
+        )
+        decision_cfg = DecisionConfiguration(
+            enabled=True,
+            provider="ollama",
+            model="decision-model",
+            max_calls=4,
+        )
+
+        class _StubDecisionProvider:
+            name = "ollama"
+            model = "decision-model"
+
+            def __init__(self, choice_fn: Any) -> None:
+                self._choice_fn = choice_fn
+                self.calls = 0
+
+            def evaluate(
+                self, request: ReviewDecisionRequest, execution: Any
+            ) -> ReviewDecisionResponse:
+                self.calls += 1
+                execution.calls += 1
+                answers = tuple(
+                    ReviewDecisionAnswer(q.name, self._choice_fn(q, request))
+                    for q in request.questions
+                )
+                return ReviewDecisionResponse(
+                    request_sha256=request.digest(),
+                    provider=request.provider,
+                    requested_model=request.model,
+                    actual_model=request.model,
+                    answers=answers,
+                )
+
+        def _make_ctx(
+            prior: tuple[PriorFinding, ...], decision_provider: Any
+        ) -> V6FreshAnalysisContext:
+            return V6FreshAnalysisContext(
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                pr_title=None,
+                base_sha=BASE_SHA,
+                merge_base_sha=BASE_SHA,
+                head_sha=HEAD_A,
+                inventory_sha256=canonical_sha256(["src/mod.py"]),
+                inventory=({"path": "src/mod.py", "status": "modified"},),
+                non_text_changes=(),
+                policy_digest="a" * 64,
+                configuration_digest="b" * 64,
+                max_provider_calls=4,
+                planned_batches=(batch,),
+                all_expected_hunk_ids=(hunk_id,),
+                sub_hunks_by_parent={hunk_id: (hunk_id,)},
+                combined_diff_sha256=canonical_sha256(batch_diff),
+                provider_name="openai-compatible",
+                model_name="gpt-4o-mini",
+                service=SimpleNamespace(
+                    decision_configuration=decision_cfg,
+                    decision_provider=decision_provider,
+                    budget=ResourceBudget(max_provider_calls=4, timeout_ms=30_000),
+                ),
+                repository_id=OW_REPO_ID,
+                prior_head_sha=PRIOR_HEAD_SHA,
+                prior_findings=prior,
+            )
+
+        def _same_witness(q: Any, req: ReviewDecisionRequest) -> str:
+            return next(c for c in q.choices if c.startswith("same_at_"))
+
+        # Even when prior includes duplicate fingerprints (len(candidates) < len(prior)),
+        # the unique candidate still links cleanly to the matching new finding.
+        dp_dup = _StubDecisionProvider(_same_witness)
+        res_dup, calls_dup = assess_associations(
+            _make_ctx((prior_unique, dup_a, dup_b), dp_dup),
+            merged,
+            {},
+            remaining_calls=4,
+            timeout_seconds=10.0,
+        )
+        self.assertEqual(calls_dup, 1)
+        self.assertEqual(res_dup[prior_unique.fingerprint].status, "still_present")
+        self.assertEqual(
+            res_dup[prior_unique.fingerprint].new_finding_id,
+            finding_instance_fingerprint(new_comment),
+        )
+        self.assertEqual(res_dup[dup_a.fingerprint].status, "uncertain")
+
+        # "uncertain" choice keeps finding open as uncertain.
+        dp_unc = _StubDecisionProvider(lambda q, req: "uncertain")
+        res_unc, _ = assess_associations(
+            _make_ctx((prior_unique,), dp_unc),
+            merged,
+            {},
+            remaining_calls=4,
+            timeout_seconds=10.0,
+        )
+        self.assertEqual(res_unc[prior_unique.fingerprint].status, "uncertain")
+
+        # Ambiguous (two prior findings claim the same new finding) keeps both uncertain.
+        other_prior = replace(
+            _make_prior_finding(
+                path="src/mod.py",
+                line=4,
+                body="Another claim on save",
+                symbol="save_other",
+            ),
+            thread_id="PRRT_OTHER",
+        )
+        dp_ambig = _StubDecisionProvider(_same_witness)
+        res_ambig, _ = assess_associations(
+            _make_ctx((prior_unique, other_prior), dp_ambig),
+            merged,
+            {},
+            remaining_calls=4,
+            timeout_seconds=10.0,
+        )
+        self.assertEqual(res_ambig[prior_unique.fingerprint].status, "uncertain")
+        self.assertEqual(res_ambig[other_prior.fingerprint].status, "uncertain")
+
+        # Exhausted remaining_calls skips provider calls and retains uncertain.
+        dp_zero = _StubDecisionProvider(_same_witness)
+        res_zero, calls_zero = assess_associations(
+            _make_ctx((prior_unique,), dp_zero),
+            merged,
+            {},
+            remaining_calls=0,
+            timeout_seconds=10.0,
+        )
+        self.assertEqual(calls_zero, 0)
+        self.assertEqual(dp_zero.calls, 0)
+        self.assertEqual(res_zero[prior_unique.fingerprint].status, "uncertain")
