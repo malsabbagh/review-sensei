@@ -125,7 +125,7 @@ from .v6_remaining_review import (
     reconstruct_split_batch_plan,
     require_retained_coverage,
 )
-from .v6_review_presentation import GITHUB_OVERVIEW_V1, github_review_body
+from .v6_review_presentation import ReviewStyle, github_review_body
 from .v6_throttle_resume import ThrottleLedger, within_workflow_window
 from .v6_transport import (
     DEFAULT_MAX_IN_JOB_SLEEP_SECONDS,
@@ -2817,9 +2817,9 @@ def _plan_review_and_detail_comments(
     max_review_bytes = _native_review_body_limit(request)
     max_inline = max(0, request.max_native_review_inline_comments)
     raw_review_body, raw_comments, envelope = _extract_review_components(pr_result)
-    overview = envelope.get(GITHUB_OVERVIEW_V1)
+    style = ReviewStyle.from_envelope(envelope)
     guidance = unsupported_hunk_guidance(envelope.get("file_inventory"))
-    if not isinstance(overview, str) and guidance:
+    if style is ReviewStyle.PLAIN and guidance:
         # Older persisted reviews already included this prefix during placement.
         raw_review_body = f"{guidance}\n\n{raw_review_body}"
     raw_review_body, inline_kept, overflow_comments = place_review_comments(
@@ -2830,10 +2830,9 @@ def _plan_review_and_detail_comments(
         if pr_result.pr_head_sha == request.ownership_proof.pr_head_sha
         else None,
         max_inline=max_inline,
-        styled=isinstance(overview, str),
+        style=style,
     )
-    if isinstance(overview, str):
-        raw_review_body = github_review_body(overview, raw_review_body, guidance)
+    raw_review_body = github_review_body(envelope, raw_review_body, guidance)
 
     effect_tag = _effect_tag(request.operation_id, payload_sha256)
     effect_tag_bytes = len(effect_tag.encode("utf-8"))

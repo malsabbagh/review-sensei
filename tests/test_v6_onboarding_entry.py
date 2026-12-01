@@ -43,7 +43,7 @@ from review_sensei_github.v6_workflow_event import workflow_plan_digest
 
 from review_sensei.errors import ReviewInputError
 from review_sensei.hosted import plan_hosted_execution
-from review_sensei.models import ProviderResponse, ReviewResult
+from review_sensei.models import ProviderResponse, ReviewComment, ReviewResult
 from tests.test_v6_one_writer_runner import (
     APP_ID,
     HEAD_A,
@@ -449,6 +449,21 @@ class InstalledWorkflowTests(unittest.TestCase):
         self.assertEqual(self.provider.complete.call_count, 1)
 
     def test_manual_review_and_explicit_rescan_each_have_one_writer(self):
+        self.pr.native_review_diff = (
+            "diff --git a/file.py b/file.py\n--- a/file.py\n+++ b/file.py\n"
+            "@@ -1 +1 @@\n-old\n+new\n"
+        )
+        anchored = ReviewComment(
+            "file.py",
+            1,
+            "Cover the changed return.",
+            severity="medium",
+            category="tests",
+            fix_effort="small",
+        )
+        file_finding = replace(
+            anchored, line=None, side="FILE", body="Cover the file's return contract."
+        )
         batch = V6PlannedBatch(
             "batch-000",
             "@@ -1 +1 @@\n-old\n+new",
@@ -462,7 +477,7 @@ class InstalledWorkflowTests(unittest.TestCase):
             review=Mock(
                 return_value=ReviewResult(
                     summary="Check this return",
-                    comments=(),
+                    comments=(anchored, file_finding),
                     provider="fixture",
                     model="fixture",
                     review_status="complete",
@@ -475,6 +490,7 @@ class InstalledWorkflowTests(unittest.TestCase):
         context = V6FreshAnalysisContext(
             owner=OWNER,
             repo=REPO,
+            repository_id=REPO_ID,
             pull_request=PR_NUMBER,
             pr_title="Change",
             base_sha="b" * 40,
@@ -509,6 +525,7 @@ class InstalledWorkflowTests(unittest.TestCase):
                 with (
                     self.subTest(kind=kind),
                     patch.dict(self.source, {"body": "@sensei rescan"}),
+                    patch.object(self, "app", wraps=self.app) as app,
                 ):
                     before = len(self.pr.reviews)
                     result = self.invoke(kind)
@@ -516,6 +533,28 @@ class InstalledWorkflowTests(unittest.TestCase):
                     self.assertEqual(result["coordinator_state"], "IDLE")
                     self.assertEqual(self.invoke(kind)["model_calls_started"], 0)
                     self.assertEqual(len(self.pr.reviews), before + 1)
+                    (native,) = [
+                        call.args[0]["body"]
+                        for call in app.call_args_list
+                        if call.args[0]["method"] == "POST"
+                        and call.args[0]["path"].endswith("/reviews")
+                    ]
+                    self.assertIn(
+                        "**file.py**\n\n[ℹ️ optional] [🟡 severity: medium] "
+                        "[🧪 lens: Tests] [🔹 effort: small]\n\n"
+                        "Cover the file's return contract.",
+                        native["body"],
+                    )
+                    (inline,) = native["comments"]
+                    self.assertEqual(
+                        (inline["path"], inline["line"], inline["side"]),
+                        ("file.py", 1, "RIGHT"),
+                    )
+                    self.assertEqual(
+                        inline["body"].partition("\n\n<!-- reviewsensei:")[0],
+                        "ℹ️ **Optional finding** · 🟡 medium severity · 🧪 lens: Tests "
+                        "· 🔹 effort: small\n\n**Cover the changed return.**",
+                    )
         self.assertEqual(service.review.call_count, 2)
 
         # A repository can require a context from one specific GitHub App.

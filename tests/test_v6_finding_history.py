@@ -61,6 +61,7 @@ from review_sensei_github.v6_recovery_ledger import (
     canonical_sha256,
     format_v6_record_marker,
 )
+from review_sensei_github.v6_review_presentation import github_review_body
 
 from review_sensei.bounded_evidence import evidence_manifest, partition_evidence
 from review_sensei.context import finding_lifecycle_for_comment
@@ -327,12 +328,13 @@ def _publication(
         _app_issue_comment(comment_id=effect_id + i, record=r)
         for i, r in enumerate((intent, receipt))
     ]
+    envelope = record.findings_payload[0]
     review = {
         **markers[0],
         "id": effect_id,
         "state": "COMMENTED",
         "commit_id": record.pr_head_sha,
-        "body": record.findings_payload[0]["review_body"].rstrip()
+        "body": github_review_body(envelope, envelope["review_body"]).rstrip()
         + "\n\n"
         + _effect_tag(record.operation_id, record.payload_sha256),
     }
@@ -739,7 +741,7 @@ class V6FindingHistoryTests(unittest.TestCase):
         result = ReviewResult("Prior", cases, "fixture", review_status="complete")
         for comment in cases:
             rendered = v6_inline_comment_body(
-                comment, result, (REPO_ID, PR_NUMBER, head, base), styled=True
+                comment, result, (REPO_ID, PR_NUMBER, head, base)
             )
             parsed = _published_prior_finding(
                 {

@@ -2,22 +2,59 @@
 
 from __future__ import annotations
 
+import re
+from collections import defaultdict, deque
 from collections.abc import Mapping, Sequence
+from enum import Enum
 from typing import Any
 
+from review_sensei.errors import ReviewInputError
 from review_sensei.models import ReviewComment, ReviewResult
 from review_sensei.presentation import (
     escape_markdown_label,
     humanize_lens,
+    render_markdown_finding,
     sanitize_finding_markdown,
 )
 from review_sensei.validation import DEFAULT_REVIEW_LIMITS
 
-from .v6_finding_history import PriorFinding
+from .v6_finding_history import (
+    PriorFinding,
+    carried_forward_labels,
+    carried_forward_origin,
+    parse_carried_forward_findings,
+)
 
-# An optional field on new envelopes. The stored overview also identifies
-# the inline display format to reproduce when verifying a receipted review.
-GITHUB_OVERVIEW_V1 = "github_overview_v1"
+
+class ReviewStyle(Enum):
+    """The saved overview selects the exact native format for publication and replay."""
+
+    PLAIN = ""
+    OVERVIEW = "github_overview_v1"
+    METADATA = "github_overview_v2"
+
+    @classmethod
+    def from_envelope(cls, envelope: Mapping[str, Any]) -> ReviewStyle:
+        for style in (cls.METADATA, cls.OVERVIEW):
+            if isinstance(envelope.get(style.value), str):
+                return style
+        return cls.PLAIN
+
+
+# The renderer escapes heading and label syntax in prose, but preserves bold
+# paragraphs. Only a full bold location followed by the writer's classification
+# paragraph starts a finding. Section headings can also separate saved content.
+_SECTION_BREAK = (
+    r"\n\n(?=#{3,4} [^\n]+(?:\n\n|\Z)|"
+    r"\*\*[^\n]+\*\*\n\n\[(?:%s)\](?: \[[^\n]*\])?\n\n)"
+)
+PLAIN_SECTION_BREAK = re.compile(
+    _SECTION_BREAK % "required fix|required decision|optional"
+)
+ICON_SECTION_BREAK = re.compile(
+    _SECTION_BREAK % "🔧 required fix|💬 required decision|ℹ️ optional"
+)
+
 
 _REVIEW_STATUS_HEADINGS = {
     "partial": "◐ Partial review",
@@ -26,7 +63,114 @@ _REVIEW_STATUS_HEADINGS = {
 }
 
 
-def github_review_body(overview: str, review_body: str, guidance: str = "") -> str:
+_SEVERITY_ICONS = {"critical": "🚨", "high": "🟠", "medium": "🟡", "low": "🔵"}
+_LENS_ICONS = {
+    "correctness": "🎯",
+    "security": "🛡️",
+    "architecture": "🏛️",
+    "maintainability": "🧰",
+    "tests": "🧪",
+}
+_EFFORT_ICONS = {
+    "trivial": "🪶",
+    "small": "🔹",
+    "moderate": "🔶",
+    "large": "🏗️",
+    "unknown": "❔",
+}
+
+
+def _disposition(comment: ReviewComment, *, inline: bool) -> str:
+    if comment.blocks_approval:
+        return "🔧 **Required fix**" if inline else "🔧 required fix"
+    if comment.needs_human:
+        return "💬 **Required decision**" if inline else "💬 required decision"
+    return "ℹ️ **Optional finding**" if inline else "ℹ️ optional"
+
+
+def _metadata(comment: ReviewComment, *, inline: bool = False) -> str:
+    parts = [_disposition(comment, inline=inline)]
+    if comment.severity:
+        severity = comment.severity.lower()
+        value = _inline_label(severity)
+        label = f"{value} severity" if inline else f"severity: {value}"
+        parts.append(f"{_SEVERITY_ICONS.get(severity, '📊')} {label}")
+    if comment.category:
+        lens = humanize_lens(comment.category) or comment.category
+        parts.append(
+            f"{_LENS_ICONS.get(comment.category.lower(), '🔍')} lens: {_inline_label(lens)}"
+        )
+    if comment.fix_effort:
+        effort = comment.fix_effort.lower()
+        parts.append(
+            f"{_EFFORT_ICONS.get(effort, '📐')} effort: {_inline_label(effort)}"
+        )
+    if comment.blocks_approval and comment.needs_human:
+        parts.append("💬 Needs a human decision" if inline else "💬 needs human")
+    return " · ".join(parts) if inline else " ".join(f"[{part}]" for part in parts)
+
+
+def _with_labels(row: str, labels: str) -> str:
+    location, _, detail = row.split("\n\n", 2)
+    return f"{location}\n\n{labels}\n\n{detail}"
+
+
+def github_markdown_finding(comment: ReviewComment) -> str:
+    return _with_labels(render_markdown_finding(comment), _metadata(comment))
+
+
+_CARRIED_ID = re.compile(r"^\*\*RS-[0-9A-F]{6,64} — ")
+
+
+def _decorate_saved_rows(review_body: str, envelope: Mapping[str, Any]) -> str:
+    # Placement and verdict reconstruction consume the original, byte-bounded
+    # analysis Markdown. Decorate whole writer rows only at the GitHub sink.
+    current_labels: dict[str, deque[str]] = defaultdict(deque)
+    findings = envelope.get("findings")
+    if isinstance(findings, (list, tuple)):
+        for data in findings:
+            if not isinstance(data, Mapping):
+                continue
+            try:
+                finding = ReviewComment(**data)
+            except (ReviewInputError, TypeError):
+                continue
+            current_labels[render_markdown_finding(finding).rstrip()].append(
+                _metadata(finding)
+            )
+
+    carried_labels = {}
+    for prior, _ in parse_carried_forward_findings(
+        envelope.get("carried_forward_findings")
+    ):
+        row = _with_labels(
+            render_markdown_finding(prior.comment), carried_forward_labels(prior)
+        )
+        carried_labels[row.rstrip()] = (
+            f"{_metadata(prior.comment)} [↪️ {carried_forward_origin(prior)}]"
+        )
+
+    sections = PLAIN_SECTION_BREAK.split(review_body)
+    for i, section in enumerate(sections):
+        key = section.rstrip()
+        if candidates := current_labels.get(key):
+            sections[i] = _with_labels(section, candidates.popleft())
+        elif _CARRIED_ID.match(key):
+            # The carried writer includes the RS-id inside its bold location.
+            if labels := carried_labels.get(_CARRIED_ID.sub("**", key, count=1)):
+                sections[i] = _with_labels(section, labels)
+    return "\n\n".join(sections)
+
+
+def github_review_body(
+    envelope: Mapping[str, Any], review_body: str, guidance: str = ""
+) -> str:
+    style = ReviewStyle.from_envelope(envelope)
+    if style is ReviewStyle.PLAIN:
+        return review_body
+    overview = envelope[style.value]
+    if style is ReviewStyle.METADATA:
+        review_body = _decorate_saved_rows(review_body, envelope)
     sections = [overview]
     if guidance:
         sections.append(guidance)
@@ -123,25 +267,26 @@ def _inline_label(value: str) -> str:
     return sanitize_finding_markdown(escape_markdown_label(value))
 
 
-def render_inline_finding(comment: ReviewComment, suffix: str, *, styled: bool) -> str:
+def render_inline_finding(
+    comment: ReviewComment, suffix: str, *, style: ReviewStyle
+) -> str:
     """Keep the original marker bytes and placement at the native UTF-8 limit."""
     body = comment.body.replace("<!-- reviewsensei:", "&lt;!-- reviewsensei:")
     original = body + suffix
     if (
-        not styled
+        style is ReviewStyle.PLAIN
         or len(original.encode("utf-8")) > DEFAULT_REVIEW_LIMITS.max_comment_body_bytes
     ):
         return original
-    if comment.blocks_approval:
-        label = "🔧 **Required fix**"
-    elif comment.needs_human:
-        label = "💬 **Required decision**"
+    if style is ReviewStyle.METADATA:
+        label = _metadata(comment, inline=True)
     else:
-        label = "ℹ️ **Optional finding**"
-    if comment.severity:
-        label += f" · {_inline_label(comment.severity)} severity"
-    if comment.blocks_approval and comment.needs_human:
-        label += " · Needs a human decision"
+        # Reproduce the original overview renderer byte-for-byte for old receipts.
+        label = _disposition(comment, inline=True)
+        if comment.severity:
+            label += f" · {_inline_label(comment.severity)} severity"
+        if comment.blocks_approval and comment.needs_human:
+            label += " · Needs a human decision"
     detail = sanitize_finding_markdown(body, literal_malformed_fences=True)
     parts = [label]
     title = humanize_lens(comment.defect_kind or "")
