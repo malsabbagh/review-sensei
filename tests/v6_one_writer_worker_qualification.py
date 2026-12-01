@@ -4342,6 +4342,202 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         )
         return report
 
+    def test_installed_ollama_equivalence_preserves_original_blocking_thread(
+        self,
+    ) -> None:
+        number = 71
+        policy = self.tmp_path / "equivalence-policy"
+        policy.mkdir()
+        pr = self.gh_state.ensure_pr(number)
+        self.gh_state.trees[(BASE_SHA, True)]["tree"] = []
+        received = []
+        review_comment = {}
+
+        def answer_decision(state):
+            if "prior_findings" in state:
+                return {"old0": "same_at_2"}
+            return {
+                "c0000_kind": "behavioral_defect",
+                "c0000_evidence": "supported",
+                "c0000_next": "continue",
+                "c0000_duplicate": "different_concern",
+            }
+
+        class OllamaFixture(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                wire = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if wire["model"] == "fixture-decider":
+                    state = json.loads(json.loads(wire["prompt"])["untrusted_state"])
+                    received.append(
+                        (self.path, self.headers.get("Authorization"), wire, state)
+                    )
+                    result = answer_decision(state)
+                elif wire["model"] == "fixture-review":
+                    if "<untrusted-candidate-findings>" in wire["prompt"]:
+                        result = {"head_sha": pr["head_sha"], "assessments": []}
+                    else:
+                        result = {
+                            "summary": "Unchecked index",
+                            "comments": [review_comment],
+                        }
+                else:
+                    self.send_error(404)
+                    return
+                body = json.dumps(
+                    {
+                        "model": wire["model"],
+                        "done": True,
+                        "done_reason": "stop",
+                        "eval_count": 20,
+                        "response": json.dumps(result),
+                    }
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = self.enterContext(
+            _QuietThreadingHTTPServer(("127.0.0.1", 0), OllamaFixture)
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.shutdown)
+        endpoint = f"http://127.0.0.1:{server.server_port}/api"
+        (policy / ".reviewsensei.yml").write_text(
+            yaml.safe_dump(
+                {
+                    "schema": 1,
+                    "github": {"writes": True},
+                    "inference": {"backend": "local-ollama", "model": "fixture-review"},
+                    "advanced": {
+                        "endpoint": {
+                            "base_url": endpoint,
+                            "allow_custom_endpoint": True,
+                        }
+                    },
+                    "decision": {
+                        "enabled": True,
+                        "provider": "ollama",
+                        "model": "fixture-decider",
+                        "base_url": endpoint,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        def push(head, parent, path, function, claim, run):
+            # Relative to the common empty base, each head adds a module. Relative
+            # to the published first head the module and function have been renamed.
+            source = f"def {function}(values, index):\n    return values[index]\n"
+            hunk = f"@@ -0,0 +1,2 @@\n+def {function}(values, index):\n+    return values[index]\n"
+            pr.update(
+                head_sha=head,
+                compare_files=[{"filename": path, "status": "added", "patch": hunk}],
+                diff=f"diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n{hunk}",
+            )
+            self.gh_state.trees[(head, True)] = {
+                "sha": head,
+                "truncated": False,
+                "tree": [
+                    {
+                        "path": path,
+                        "type": "blob",
+                        "mode": "100644",
+                        "sha": self.gh_state.store_blob(source.encode()),
+                    }
+                ],
+            }
+            self.gh_state.commits[head] = [parent]
+
+            review_comment.update(
+                path=path,
+                line=2,
+                body=claim,
+                blocking=True,
+                severity="high",
+                fix_effort="small",
+                category="correctness",
+            )
+            outcome = self._push_review(number, head, run, policy)
+            self.assertEqual(outcome["status"], "completed", outcome)
+            self.assertEqual(outcome["check_conclusion"], "failure", outcome)
+            self.assertNotIn("approval_review_id", outcome)
+            return next(
+                record.findings_payload[0]
+                for comment in pr["comments"]
+                for record in extract_v6_record_markers(comment["body"], strict=True)
+                if isinstance(record, UnresolvedResultRecord)
+                and record.pr_head_sha == head
+            )
+
+        first = push(
+            HEAD_SHA,
+            BASE_SHA,
+            "src/select.py",
+            "select",
+            "An out-of-range index raises before select can return.",
+            7101,
+        )
+        (original_thread,) = pr["threads"]
+        self.assertEqual(first["findings"][0]["path"], "src/select.py")
+        second = push(
+            HEAD_SHA_B,
+            HEAD_SHA,
+            "src/lookup.py",
+            "lookup",
+            "Lookup aborts when index reaches the list length.",
+            7102,
+        )
+        self.assertEqual(
+            [
+                (path, auth, wire["model"], wire["stream"])
+                for path, auth, wire, _ in received
+            ],
+            [("/api/generate", None, "fixture-decider", False)] * 3,
+        )
+        triage1, triage2, association = [state for _, _, _, state in received]
+        self.assertEqual(
+            [state["head_sha"] for state in (triage1, triage2, association)],
+            [HEAD_SHA, HEAD_SHA_B, HEAD_SHA_B],
+        )
+        self.assertTrue(all("candidates" in state for state in (triage1, triage2)))
+        self.assertEqual(
+            association["prior_findings"]["old0"]["thread_id"], original_thread["id"]
+        )
+        self.assertEqual(association["new_finding"]["path"], "src/lookup.py")
+        self.assertEqual(
+            association["new_finding"]["witnesses"]["same_at_2"], "return values[index]"
+        )
+        self.assertIn(
+            "same_at_2", received[-1][2]["format"]["properties"]["old0"]["enum"]
+        )
+        (row,) = second["prior_finding_dispositions"]
+        self.assertEqual(
+            (row["fingerprint"], row["new_finding_id"], row["thread_id"]),
+            (
+                triage1["candidates"][0]["fingerprint"],
+                association["new_finding"]["id"],
+                original_thread["id"],
+            ),
+        )
+        self.assertEqual(
+            (row["status"], row["head_sha"], row["evidence_path"]),
+            ("still_present", HEAD_SHA_B, "src/lookup.py"),
+        )
+        self.assertIn("return values[index]", row["evidence_excerpt"])
+        self.assertEqual(second["comments"], [])
+        self.assertEqual(
+            [(t["id"], t["isResolved"]) for t in pr["threads"]],
+            [(original_thread["id"], False)],
+        )
+        self.assertEqual(self.gh_state.graphql_mutation_attempts, 0)
+
     def test_writer_mint_refusal_preserves_previous_owner_on_new_head(self) -> None:
         slot_key = build_v6_slot_key(
             host="github.com",

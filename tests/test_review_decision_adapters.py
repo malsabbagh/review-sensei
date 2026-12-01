@@ -5,8 +5,9 @@ import json
 import socket
 import unittest
 from dataclasses import replace
+from http.client import HTTPResponse
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler
 
@@ -254,20 +255,42 @@ class ReviewDecisionAdapterTests(unittest.TestCase):
                 if provider == "ollama":
                     del document["prompt_eval_count"]
                     del document["eval_count"]
+                    expected_usage = (None, None)
                 else:
                     document["answers"]["concern"] = {
                         "type": "choice",
                         "choice": "uncertain",
                     }
-                    document["usage"] = {}
+                    document["usage"] = {"input_tokens": 0, "output_tokens": 0}
+                    expected_usage = (0, 0)
                     del document["provider"]
                 result = self.adapter(configuration, Wire(document)).evaluate(
                     request_for(configuration), self.execution(configuration)
                 )
-                self.assertIsNone(result.input_tokens)
-                self.assertIsNone(result.output_tokens)
+                self.assertEqual(
+                    (result.input_tokens, result.output_tokens), expected_usage
+                )
                 self.assertIsNone(result.answers[0].probabilities)
                 self.assertIsNone(result.answers[0].confidence)
+
+    def test_systemone_requires_both_native_usage_counts(self):
+        configuration = settings("openrouter")
+        for key in ("input_tokens", "output_tokens"):
+            for present in (False, True):
+                with self.subTest(key=key, present=present):
+                    document = response_for(configuration)
+                    if present:
+                        document["usage"][key] = None
+                    else:
+                        del document["usage"][key]
+                    wire = Wire(document)
+                    execution = self.execution(configuration)
+                    with self.assertRaises(ReviewInputError):
+                        self.adapter(configuration, wire).evaluate(
+                            request_for(configuration), execution
+                        )
+                    self.assertEqual(len(wire.requests), 1)
+                    self.assertEqual(execution.tracker.provider_calls, 1)
 
     def test_request_binding_refuses_before_dispatch(self):
         for provider in ("ollama", "openrouter"):
@@ -534,6 +557,25 @@ class ReviewDecisionAdapterTests(unittest.TestCase):
                 self.assertEqual(len(wire.requests), 1)
                 self.assertEqual(execution.tracker.provider_calls, 1)
                 self.assertEqual(execution.tracker.transport_retries, 0)
+
+    def test_truncated_chunked_body_is_a_single_charged_transport_failure(self):
+        for provider in ("ollama", "openrouter"):
+            with self.subTest(provider=provider):
+                configuration = settings(provider)
+                wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nf\r\n{}"
+                sock = Mock()
+                sock.makefile.return_value = io.BytesIO(wire)
+                response = HTTPResponse(sock)
+                response.begin()
+                opener = Mock(return_value=response)
+                execution = self.execution(configuration)
+                with self.assertRaises(ProviderError):
+                    self.adapter(configuration, opener).evaluate(
+                        request_for(configuration), execution
+                    )
+                opener.assert_called_once()
+                self.assertEqual(execution.tracker.provider_calls, 1)
+                self.assertEqual(execution.output_reserved, 8192)
 
     def test_response_byte_limit_accepts_exact_and_rejects_one_extra(self):
         configuration = settings()

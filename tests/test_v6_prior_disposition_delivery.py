@@ -7,6 +7,8 @@ import difflib
 import hashlib
 import io
 import json
+import os
+from http.client import IncompleteRead
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
@@ -32,6 +34,7 @@ from review_sensei.context import finding_lifecycle_for_comment
 from review_sensei.human_assessment import finding_instance_fingerprint
 from review_sensei.models import ProviderResponse, ReviewComment, ReviewResult
 from review_sensei.presentation import render_markdown_finding
+from review_sensei.service import ReviewService
 from tests.test_v6_one_writer_runner import (
     APP_ID,
     HEAD_A,
@@ -71,7 +74,17 @@ def _fp(finding):
     return finding_lifecycle_for_comment(finding).fingerprint
 
 
-class PriorDispositionDeliveryTests(_Wave2BHarness):
+class _PriorDispositionHarness(_Wave2BHarness):
+    inference_policy = """\
+inference:
+  backend: local-ollama
+  model: fixture-review
+decision:
+  enabled: true
+  provider: ollama
+  model: fixture-decisions
+"""
+
     def setUp(self):
         super().setUp()
         self.sandbox.enter_context(
@@ -84,34 +97,39 @@ class PriorDispositionDeliveryTests(_Wave2BHarness):
         self.fixed = [ORIGINAL]
         self.evidence_excerpt = FIX_LINE
         self.invalid_decision = False
+        self.truncated_response = False
+        self.renamed_from = None
         self.new_findings = ()
         self.same = set()
-        self.ambiguous = set()
         self.verify_inputs = []
         self.decisions = []
         self.checked_diff = []
         self.current = FIXED
         self.result_status = "complete"
         config = self.tmp / ".reviewsensei.yml"
-        config.write_text(
-            config.read_text()
-            + "inference:\n  backend: local-ollama\n  model: fixture-review\ndecision:\n  enabled: true\n  provider: ollama\n  model: fixture-decisions\n  max_calls: 4\n"
-        )
+        config.write_text(config.read_text() + self.inference_policy)
         wf = self.pr.handle_wf
 
         def read(call):
             path = urlsplit(call["path"]).path
             path_name = "src/store.py"
+            old_path = self.renamed_from or path_name
             patch_lines = "".join(
                 difflib.unified_diff(
                     CURRENT.splitlines(True),
                     self.current.splitlines(True),
-                    fromfile="a/" + path_name,
+                    fromfile="a/" + old_path,
                     tofile="b/" + path_name,
                 )
             )
             self.pr.native_review_diff = (
-                f"diff --git a/{path_name} b/{path_name}\n" + patch_lines
+                f"diff --git a/{old_path} b/{path_name}\n"
+                + (
+                    f"rename from {old_path}\nrename to {path_name}\n"
+                    if self.renamed_from
+                    else ""
+                )
+                + patch_lines
             )
             blob_by_id = {
                 hashlib.sha1(f"blob {len(t)}\0{t}".encode()).hexdigest(): t
@@ -131,7 +149,11 @@ class PriorDispositionDeliveryTests(_Wave2BHarness):
                         "files": [
                             {
                                 "filename": path_name,
-                                "status": "modified",
+                                **(
+                                    {"status": "renamed", "previous_filename": old_path}
+                                    if self.renamed_from
+                                    else {"status": "modified"}
+                                ),
                                 "patch": "\n".join(patch_lines.splitlines()[2:]),
                             }
                         ],
@@ -149,7 +171,7 @@ class PriorDispositionDeliveryTests(_Wave2BHarness):
                         "truncated": False,
                         "tree": [
                             {
-                                "path": path_name,
+                                "path": path_name if oid == HEAD_A else old_path,
                                 "mode": "100644",
                                 "type": "blob",
                                 "sha": sha,
@@ -201,43 +223,9 @@ class PriorDispositionDeliveryTests(_Wave2BHarness):
                 model="fixture-review",
             )
 
-        def decide(request, **kwargs):
-            sent = json.loads(request.data)
-            prompt = json.loads(sent["prompt"])
-            state = json.loads(prompt["untrusted_state"])
-            self.decisions.append((sent["model"], state))
-            witness = next(
-                (
-                    key
-                    for key, line in state["new_finding"]["witnesses"].items()
-                    if "write_item" in line
-                ),
-                "uncertain",
-            )
-            answers = {}
-            for key, prior in state["prior_findings"].items():
-                pair = (prior["id"], state["new_finding"]["id"])
-                answers[key] = (
-                    "uncertain"
-                    if pair in self.ambiguous
-                    else (witness if pair in self.same else "distinct_operations")
-                )
-            if self.invalid_decision:
-                answers["unknown_old_id"] = "same_at_999"
-            return io.BytesIO(
-                json.dumps(
-                    {
-                        "model": sent["model"],
-                        "done": True,
-                        "done_reason": "stop",
-                        "response": json.dumps(answers),
-                    }
-                ).encode()
-            )
-
         def service(provider, **kwargs):
             decisions = kwargs["decision_provider"]
-            decisions._opener = decide
+            decisions._opener = self._decision_transport
             return SimpleNamespace(
                 provider=SimpleNamespace(complete=assess),
                 decision_provider=decisions,
@@ -252,6 +240,64 @@ class PriorDispositionDeliveryTests(_Wave2BHarness):
                 side_effect=service,
             )
         )
+
+    def _choices(self, state):
+        self.decisions.append(state)
+        witness = next(
+            (
+                key
+                for key, line in state["new_finding"]["witnesses"].items()
+                if "write_item" in line
+            ),
+            "uncertain",
+        )
+        answers = {}
+        for key, prior in state["prior_findings"].items():
+            pair = (prior["id"], state["new_finding"]["id"])
+            answers[key] = witness if pair in self.same else "distinct_operations"
+        if self.invalid_decision:
+            answers["unknown_old_id"] = witness
+        return answers
+
+    def _decision_transport(self, request, *, timeout):
+        sent = json.loads(request.data)
+        self.assertEqual(request.full_url, "http://127.0.0.1:11434/api/generate")
+        self.assertEqual(sent["model"], "fixture-decisions")
+        self.assertIsNone(request.get_header("Authorization"))
+        self.assertIs(sent["stream"], False)
+        state = json.loads(json.loads(sent["prompt"])["untrusted_state"])
+        labels = [
+            *state["new_finding"]["witnesses"],
+            "distinct_operations",
+            "uncertain",
+        ]
+        names = list(state["prior_findings"])
+        schema = sent["format"]
+        self.assertFalse(schema["additionalProperties"])
+        self.assertCountEqual(schema["required"], names)
+        self.assertEqual(
+            schema["properties"],
+            {name: {"type": "string", "enum": labels} for name in names},
+        )
+        choices = self._choices(state)
+        return self._wire_response(
+            {
+                "model": sent["model"],
+                "done": True,
+                "done_reason": "stop",
+                "response": json.dumps(choices),
+            }
+        )
+
+    def _wire_response(self, envelope):
+        if self.truncated_response:
+
+            class BrokenResponse(io.BytesIO):
+                def read(self, size=-1):
+                    raise IncompleteRead(b"{", 12)
+
+            return BrokenResponse()
+        return io.BytesIO(json.dumps(envelope).encode())
 
     def _new_review(self, request):
         self.checked_diff.append(request.diff)
@@ -275,6 +321,8 @@ class PriorDispositionDeliveryTests(_Wave2BHarness):
         self.assertEqual(len(results), 1)
         return out, results[0].findings_payload[0]
 
+
+class PriorDispositionDeliveryTests(_PriorDispositionHarness):
     def test_only_explicit_fix_resolves_across_two_published_heads_and_retry_is_inert(
         self,
     ):
@@ -306,31 +354,6 @@ class PriorDispositionDeliveryTests(_Wave2BHarness):
             (1, 1, reviews),
         )
 
-    def test_moved_reworded_finding_links_original_thread_and_distinct_operation_stays_separate(
-        self,
-    ):
-        self._seed_review_envelope_and_thread(comments=(ORIGINAL,), review_head=FIRST)
-        self.current = CURRENT.replace(
-            "return write_item(value)", "return write_item(value.strip())"
-        ).replace("delete_item(value)", "delete_item(value.strip())")
-        remove = ReviewComment(
-            "src/store.py", 4, "An empty item can be deleted here.", blocking=True
-        )
-        self.new_findings = (MOVED, remove)
-        self.same = {(_fp(ORIGINAL), finding_instance_fingerprint(MOVED))}
-        self.fixed = []
-        out, env = self._run()
-        row = env["prior_finding_dispositions"][0]
-        self.assertEqual(
-            (row["status"], row["new_finding_id"], row["thread_id"]),
-            ("still_present", finding_instance_fingerprint(MOVED), "THREAD-1"),
-        )
-        self.assertIn("write_item(value.strip())", row["evidence_excerpt"])
-        self.assertEqual({m for m, _ in self.decisions}, {"fixture-decisions"})
-        self.assertEqual([c["line"] for c in env["comments"]], [4])
-        self.assertEqual(out["check_conclusion"], "failure")
-        self.assertFalse(self.pr.review_threads[0]["isResolved"])
-
     def test_resolved_original_excludes_its_linked_summary_on_a_later_push(self):
         self._seed_review_envelope_and_thread(comments=(ORIGINAL,), review_head=FIRST)
         self.new_findings = (MOVED,)
@@ -349,24 +372,6 @@ class PriorDispositionDeliveryTests(_Wave2BHarness):
             granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
         )
         self.assertEqual(history.prior_findings, ())
-
-    def test_conflicting_decision_targets_and_stale_verification_preserve_originals(
-        self,
-    ):
-        self._seed_review_envelope_and_thread(comments=(ORIGINAL,), review_head=FIRST)
-        self._seed_review_envelope_and_thread(comments=(OTHER,), review_head=SECOND)
-        self.new_findings = (MOVED,)
-        self.same = {
-            (_fp(c), finding_instance_fingerprint(MOVED)) for c in (ORIGINAL, OTHER)
-        }
-        self.response_head = FIRST
-        out, env = self._run()
-        self.assertTrue(
-            all(r["status"] == "uncertain" for r in env["prior_finding_dispositions"])
-        )
-        self.assertEqual(len(env["comments"]), 1)
-        self.assertFalse(any(n["isResolved"] for n in self.pr.review_threads))
-        self.assertNotIn("approval_review_id", out)
 
     def test_stale_verdict_and_missing_human_clearance_preserve_policy(
         self,
@@ -411,18 +416,6 @@ class PriorDispositionDeliveryTests(_Wave2BHarness):
             {row["fingerprint"] for row in env["prior_finding_dispositions"]},
             {_fp(c) for c in findings},
         )
-        self.assertEqual(out["check_conclusion"], "failure")
-
-    def test_unknown_decision_target_and_fabricated_code_preserve_the_thread(self):
-        self._seed_review_envelope_and_thread(comments=(ORIGINAL,), review_head=FIRST)
-        self.new_findings = (MOVED,)
-        self.invalid_decision = True
-        self.evidence_excerpt = "+    raise UnimplementedGuard(value)"
-        out, env = self._run()
-        self.assertTrue(self.decisions)
-        self.assertEqual(env["prior_finding_dispositions"][0]["status"], "uncertain")
-        self.assertEqual(len(env["comments"]), 1)
-        self.assertFalse(self.pr.review_threads[0]["isResolved"])
         self.assertEqual(out["check_conclusion"], "failure")
 
     def test_unsupported_file_preserves_published_blocker(self):
@@ -550,3 +543,298 @@ class PriorDispositionDeliveryTests(_Wave2BHarness):
         )
         self.assertGreater(out["model_calls_started"], 0)
         self.assertEqual(self.pr.reviews, [])
+
+
+class OllamaFindingEquivalenceTests(_PriorDispositionHarness):
+    def test_moved_reworded_finding_links_original_thread_and_distinct_operation_stays_separate(
+        self,
+    ):
+        self._seed_review_envelope_and_thread(comments=(ORIGINAL,), review_head=FIRST)
+        self.renamed_from = ORIGINAL.path
+        self.current = CURRENT.replace(
+            "return write_item(value)", "return write_item(value.strip())"
+        ).replace("delete_item(value)", "delete_item(value.strip())")
+        remove = ReviewComment(
+            "src/store.py", 4, "An empty item can be deleted here.", blocking=True
+        )
+        self.new_findings = (MOVED, remove)
+        self.same = {(_fp(ORIGINAL), finding_instance_fingerprint(MOVED))}
+        # The verifier cites an actual changed line. A witnessed match must
+        # still keep the original thread open even if the verifier calls it fixed.
+        self.evidence_excerpt = "+    return write_item(value.strip())"
+        out, env = self._run()
+        self.assertTrue(self.verify_inputs)
+        row = env["prior_finding_dispositions"][0]
+        self.assertEqual(
+            (row["status"], row["new_finding_id"], row["thread_id"]),
+            ("still_present", finding_instance_fingerprint(MOVED), "THREAD-1"),
+        )
+        self.assertIn("write_item(value.strip())", row["evidence_excerpt"])
+        self.assertEqual(len(self.decisions), 2)
+        for state in self.decisions:
+            self.assertEqual(state["head_sha"], HEAD_A)
+            self.assertEqual(state["prior_findings"]["old0"]["prior_head_sha"], FIRST)
+            self.assertEqual(state["prior_findings"]["old0"]["path"], ORIGINAL.path)
+            self.assertEqual(state["new_finding"]["path"], MOVED.path)
+            self.assertIn(
+                "write_item(value.strip())", state["new_finding"]["current_code"]
+            )
+        self.assertEqual(row["head_sha"], HEAD_A)
+        self.assertEqual(env["resolved_finding_fingerprints"], [])
+        self.assertEqual(out.get("resolved_thread_ids", []), [])
+        self.assertNotIn("approval_review_id", out)
+        self.assertEqual([c["line"] for c in env["comments"]], [4])
+        self.assertEqual(out["check_conclusion"], "failure")
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+
+    def test_conflicting_decision_targets_and_stale_verification_preserve_originals(
+        self,
+    ):
+        self._seed_review_envelope_and_thread(comments=(ORIGINAL,), review_head=FIRST)
+        self._seed_review_envelope_and_thread(comments=(OTHER,), review_head=SECOND)
+        self.new_findings = (MOVED,)
+        self.same = {
+            (_fp(c), finding_instance_fingerprint(MOVED)) for c in (ORIGINAL, OTHER)
+        }
+        self.response_head = FIRST
+        out, env = self._run()
+        (packet,) = self.decisions
+        self.assertEqual(len(packet["prior_findings"]), 2)
+        self.assertEqual(
+            {r["thread_id"]: r["status"] for r in env["prior_finding_dispositions"]},
+            {"THREAD-1": "uncertain", "THREAD-2": "uncertain"},
+        )
+        self.assertEqual(len(env["comments"]), 1)
+        self.assertFalse(any(n["isResolved"] for n in self.pr.review_threads))
+        self.assertNotIn("approval_review_id", out)
+
+    def test_unknown_decision_target_and_fabricated_code_preserve_the_thread(self):
+        self._seed_review_envelope_and_thread(comments=(ORIGINAL,), review_head=FIRST)
+        self.new_findings = (MOVED,)
+        self.same = {(_fp(ORIGINAL), finding_instance_fingerprint(MOVED))}
+        self.invalid_decision = True
+        self.evidence_excerpt = "+    raise UnimplementedGuard(value)"
+        out, env = self._run()
+        self.assertTrue(self.decisions)
+        self.assertEqual(env["prior_finding_dispositions"][0]["status"], "uncertain")
+        self.assertEqual(len(env["comments"]), 1)
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+        self.assertEqual(out["check_conclusion"], "failure")
+
+    def test_broken_decision_response_retains_thread_despite_fix_assessment(self):
+        self._seed_review_envelope_and_thread(comments=(ORIGINAL,), review_head=FIRST)
+        self.new_findings = (MOVED,)
+        self.truncated_response = True
+        self._assert_failed_decision()
+
+    def _assert_failed_decision(self):
+        out, env = self._run()
+        self.assertEqual(len(self.decisions), 1)
+        self.assertEqual(len(self.verify_inputs), 1)
+        self.assertEqual(env["prior_finding_dispositions"][0]["status"], "uncertain")
+        self.assertEqual(env["resolved_finding_fingerprints"], [])
+        (comment,) = env["comments"]
+        self.assertIn(MOVED.body, comment["body"])
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+        self.assertEqual(out["check_conclusion"], "failure")
+        self.assertNotIn("approval_review_id", out)
+
+
+class SystemOneFindingEquivalenceTests(OllamaFindingEquivalenceTests):
+    inference_policy = """\
+inference:
+  backend: openrouter
+  model: fixture/review
+advanced:
+  routing:
+    upstream_provider: fixture-review-upstream
+decision:
+  enabled: true
+  provider: openrouter
+  model: typesafe/jev-1.13
+  upstream_provider: typesafe
+  api_key_env: OPENROUTER_API_KEY
+  allow_remote: true
+"""
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.dict(os.environ, {"OPENROUTER_API_KEY": "fixture"}))
+        self.usage = {"input_tokens": 24, "output_tokens": 3}
+
+    def _decision_transport(self, request, *, timeout):
+        sent = json.loads(request.data)
+        self.assertEqual(request.full_url, "https://openrouter.ai/api/v1/systemone")
+        self.assertEqual(sent["model"], "typesafe/jev-1.13")
+        self.assertEqual(
+            sent["provider"],
+            {
+                "order": ["typesafe"],
+                "allow_fallbacks": False,
+                "require_parameters": True,
+                "data_collection": "deny",
+                "zdr": True,
+            },
+        )
+        state = sent["state"]
+        if "candidates" in state:
+            self.assertEqual(state["head_sha"], HEAD_A)
+            choices = {
+                "c0000_kind": "behavioral_defect",
+                "c0000_evidence": "supported",
+                "c0000_next": "continue",
+                "c0000_duplicate": "different_concern",
+            }
+            self.assertEqual(set(sent["questions"]), set(choices))
+            return self._systemone_response(choices)
+
+        labels = {
+            *state["new_finding"]["witnesses"],
+            "distinct_operations",
+            "uncertain",
+        }
+        self.assertEqual(set(sent["questions"]), set(state["prior_findings"]))
+        for question in sent["questions"].values():
+            self.assertEqual(question["type"], "choice")
+            self.assertEqual(set(question["criteria"]), labels)
+        return self._systemone_response(self._choices(state))
+
+    def _systemone_response(self, choices):
+        return self._wire_response(
+            {
+                "model": "typesafe/jev-1.13-20260917",
+                "provider": "TypeSafe",
+                "answers": {
+                    name: {"type": "choice", "choice": choice}
+                    for name, choice in choices.items()
+                },
+                "usage": self.usage,
+            }
+        )
+
+    def test_review_service_triages_and_links_through_systemone(self):
+        self._seed_review_envelope_and_thread(comments=(ORIGINAL,), review_head=FIRST)
+        self.renamed_from = ORIGINAL.path
+        self.current = CURRENT.replace("write_item(value)", "write_item(value.strip())")
+        moved_id = finding_instance_fingerprint(MOVED)
+        self.same = {(_fp(ORIGINAL), moved_id)}
+        review_steps = []
+
+        def review_wire(request, *, timeout):
+            sent = json.loads(request.data)
+            self.assertEqual(
+                request.full_url, "https://openrouter.ai/api/v1/chat/completions"
+            )
+            self.assertEqual(sent["model"], "fixture/review")
+            self.assertEqual(sent["provider"]["order"], ["fixture-review-upstream"])
+            if "<untrusted-candidate-findings>" in sent["messages"][0]["content"]:
+                review_steps.append("verify")
+                result = {"head_sha": HEAD_A, "assessments": []}
+            else:
+                review_steps.append("review")
+                result = {
+                    "summary": "Synthetic finding",
+                    "comments": [
+                        {
+                            "path": MOVED.path,
+                            "line": MOVED.line,
+                            "body": MOVED.body,
+                            "blocking": True,
+                            "severity": "high",
+                            "fix_effort": "small",
+                            "category": "correctness",
+                        }
+                    ],
+                }
+            return self._wire_response(
+                {
+                    "model": sent["model"],
+                    "choices": [
+                        {
+                            "message": {"content": json.dumps(result)},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                }
+            )
+
+        with (
+            patch(
+                "review_sensei_github.v6_fresh_analysis.ReviewService", ReviewService
+            ),
+            patch(
+                "review_sensei.providers.openrouter.build_opener",
+                return_value=SimpleNamespace(open=review_wire),
+            ),
+            patch(
+                "review_sensei.providers.decision.build_opener",
+                return_value=SimpleNamespace(open=self._decision_transport),
+            ),
+        ):
+            out, env = self._run()
+        self.assertEqual(review_steps, ["review", "verify"])
+        triage = env["decision_pass"]
+        self.assertEqual(
+            (triage["status"], triage["calls"], triage["model"]),
+            ("complete", 1, "typesafe/jev-1.13"),
+        )
+        self.assertEqual(len(self.decisions), 1)
+        (row,) = env["prior_finding_dispositions"]
+        self.assertEqual(
+            (row["status"], row["thread_id"], row["new_finding_id"]),
+            ("still_present", "THREAD-1", moved_id),
+        )
+        self.assertIn("write_item(value.strip())", row["evidence_excerpt"])
+        self.assertEqual(env["resolved_finding_fingerprints"], [])
+        self.assertEqual(env["comments"], [])
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+        self.assertEqual(out["check_conclusion"], "failure")
+        self.assertNotIn("approval_review_id", out)
+
+    def test_incomplete_systemone_usage_cannot_link_or_release_the_thread(self):
+        self._seed_review_envelope_and_thread(comments=(ORIGINAL,), review_head=FIRST)
+        self.new_findings = (MOVED,)
+        self.same = {(_fp(ORIGINAL), finding_instance_fingerprint(MOVED))}
+        self.usage = {"input_tokens": 24}
+        self._assert_failed_decision()
+
+
+def _run_installed_equivalence_tests():
+    """Run just the equivalence fixtures against the console script in this venv."""
+    import runpy
+    import sys
+    import sysconfig
+    import unittest
+    from pathlib import Path
+
+    import review_sensei_github
+
+    import review_sensei
+
+    site_packages = Path(sysconfig.get_path("purelib")).resolve()
+    for module in (review_sensei, review_sensei_github):
+        if not Path(module.__file__).resolve().is_relative_to(site_packages):
+            raise RuntimeError(
+                "Install both wheels in the test venv before qualification"
+            )
+    script = Path(sysconfig.get_path("scripts")) / "review-sensei-github"
+
+    def console(argv):
+        with patch.object(sys, "argv", [str(script), *argv]):
+            try:
+                runpy.run_path(str(script), run_name="__main__")
+            except SystemExit as exc:
+                return exc.code
+        return 0
+
+    with patch("tests.test_v6_wave2b_integration.github_cli", console):
+        unittest.main(
+            defaultTest=(
+                "OllamaFindingEquivalenceTests",
+                "SystemOneFindingEquivalenceTests",
+            )
+        )
+
+
+if __name__ == "__main__":
+    _run_installed_equivalence_tests()
