@@ -132,11 +132,19 @@ budget exhaustion and ambiguous groups keep the original obligations open.
 The persisted fields and publication checks are described in
 [ADR 0144](adr/0144-github-governed-recovery.md#verifying-open-findings-across-pushes).
 
-To reproduce the cross-push fixtures on macOS or Linux, install the core and GitHub wheels in a
-fresh virtual environment and run `python -m tests.test_v6_prior_disposition_delivery -v`
-from the checkout. The fixtures invoke the installed `review-sensei-github v6-run`
-command with two separate model identities. They supply synthetic review findings,
-GitHub state and HTTP responses. They exercise Ollama's loopback
+On macOS or Linux, install both candidate wheels in a fresh virtual environment.
+From any working directory, run the checkout's qualification script with that
+environment's Python.
+
+```sh
+/path/to/venv/bin/python -I /path/to/checkout/scripts/qualify_v6_finding_equivalence.py -v
+```
+
+Python isolated mode excludes the working directory and `PYTHONPATH`. The script
+checks that both product packages and the GitHub console script belong to their
+installed distributions, then loads the checkout's `tests` package explicitly.
+The fixtures drive the installed `review-sensei-github v6-run` command with
+synthetic review findings, GitHub state and HTTP responses. They exercise Ollama's loopback
 `/api/generate` route and the OpenRouter `/api/v1/systemone` route with
 `typesafe/jev-1.13`. For the hosted Jev fixture, both models use OpenRouter
 and the decision policy names the credential variable forwarded by that runner.

@@ -2165,6 +2165,36 @@ class CrashHookTests(unittest.TestCase):
             self.assertEqual(runner.returncode, 0)
 
 
+class InstalledFindingEquivalenceQualificationTests(unittest.TestCase):
+    def test_wheel_runner_loads_checkout_fixtures_from_an_unrelated_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            venv, _, _ = _build_offline_venv_and_install(root)
+            cwd = root / "unrelated"
+            cwd.mkdir()
+            for name in ("tests", "review_sensei", "review_sensei_github"):
+                # An ambient import would select the wrong harness or product.
+                (cwd / f"{name}.py").write_text(
+                    "raise AssertionError('ambient import')"
+                )
+            result = subprocess.run(
+                [
+                    str(venv / "bin/python"),
+                    "-I",
+                    str(ROOT / "scripts/qualify_v6_finding_equivalence.py"),
+                    "-v",
+                ],
+                cwd=cwd,
+                env={**os.environ, "PYTHONPATH": str(cwd)},
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for backend in ("Ollama", "SystemOne"):
+                self.assertIn(f"{backend}FindingEquivalenceTests.test_", result.stderr)
+
+
 class V6OneWriterWorkerQualificationTests(unittest.TestCase):
     """End-to-end acceptance checks for ReviewSensei v6 coordinator + wheel runner."""
 
@@ -4350,7 +4380,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         policy.mkdir()
         pr = self.gh_state.ensure_pr(number)
         self.gh_state.trees[(BASE_SHA, True)]["tree"] = []
-        received = []
+        decision_requests = []
         review_comment = {}
 
         def answer_decision(state):
@@ -4371,8 +4401,8 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                 wire = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 if wire["model"] == "fixture-decider":
                     state = json.loads(json.loads(wire["prompt"])["untrusted_state"])
-                    received.append(
-                        (self.path, self.headers.get("Authorization"), wire, state)
+                    decision_requests.append(
+                        (self.path, "Authorization" in self.headers, wire, state)
                     )
                     result = answer_decision(state)
                 elif wire["model"] == "fixture-review":
@@ -4494,19 +4524,26 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             "Lookup aborts when index reaches the list length.",
             7102,
         )
-        self.assertEqual(
-            [
-                (path, auth, wire["model"], wire["stream"])
-                for path, auth, wire, _ in received
-            ],
-            [("/api/generate", None, "fixture-decider", False)] * 3,
+        triages = []
+        associations = []
+        for path, has_authorization, wire, state in decision_requests:
+            self.assertEqual(path, "/api/generate")
+            self.assertFalse(has_authorization)
+            self.assertIs(wire["stream"], False)
+            if "prior_findings" in state:
+                associations.append((state, wire["format"]))
+            else:
+                self.assertIn("candidates", state)
+                triages.append(state)
+
+        # Each single-candidate head needs one triage; only the second has a
+        # published finding to compare. A repeated dispatch would consume budget.
+        self.assertCountEqual(
+            [state["head_sha"] for state in triages], [HEAD_SHA, HEAD_SHA_B]
         )
-        triage1, triage2, association = [state for _, _, _, state in received]
-        self.assertEqual(
-            [state["head_sha"] for state in (triage1, triage2, association)],
-            [HEAD_SHA, HEAD_SHA_B, HEAD_SHA_B],
-        )
-        self.assertTrue(all("candidates" in state for state in (triage1, triage2)))
+        first_triage = next(state for state in triages if state["head_sha"] == HEAD_SHA)
+        ((association, association_schema),) = associations
+        self.assertEqual(association["head_sha"], HEAD_SHA_B)
         self.assertEqual(
             association["prior_findings"]["old0"]["thread_id"], original_thread["id"]
         )
@@ -4514,14 +4551,12 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self.assertEqual(
             association["new_finding"]["witnesses"]["same_at_2"], "return values[index]"
         )
-        self.assertIn(
-            "same_at_2", received[-1][2]["format"]["properties"]["old0"]["enum"]
-        )
+        self.assertIn("same_at_2", association_schema["properties"]["old0"]["enum"])
         (row,) = second["prior_finding_dispositions"]
         self.assertEqual(
             (row["fingerprint"], row["new_finding_id"], row["thread_id"]),
             (
-                triage1["candidates"][0]["fingerprint"],
+                first_triage["candidates"][0]["fingerprint"],
                 association["new_finding"]["id"],
                 original_thread["id"],
             ),

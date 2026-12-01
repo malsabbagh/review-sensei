@@ -101,6 +101,7 @@ decision:
         self.renamed_from = None
         self.new_findings = ()
         self.same = set()
+        self.unmatched_choice = "distinct_operations"
         self.verify_inputs = []
         self.decisions = []
         self.checked_diff = []
@@ -254,7 +255,7 @@ decision:
         answers = {}
         for key, prior in state["prior_findings"].items():
             pair = (prior["id"], state["new_finding"]["id"])
-            answers[key] = witness if pair in self.same else "distinct_operations"
+            answers[key] = witness if pair in self.same else self.unmatched_choice
         if self.invalid_decision:
             answers["unknown_old_id"] = witness
         return answers
@@ -545,7 +546,7 @@ class PriorDispositionDeliveryTests(_PriorDispositionHarness):
         self.assertEqual(self.pr.reviews, [])
 
 
-class OllamaFindingEquivalenceTests(_PriorDispositionHarness):
+class _FindingEquivalenceScenarios:
     def test_moved_reworded_finding_links_original_thread_and_distinct_operation_stays_separate(
         self,
     ):
@@ -627,6 +628,28 @@ class OllamaFindingEquivalenceTests(_PriorDispositionHarness):
         self.truncated_response = True
         self._assert_failed_decision()
 
+    def test_uncertain_choice_keeps_both_findings_despite_fix_assessment(self):
+        self._seed_review_envelope_and_thread(comments=(ORIGINAL,), review_head=FIRST)
+        self.new_findings = (MOVED,)
+        self.unmatched_choice = "uncertain"
+        out, env = self._run()
+        (verification,) = self.verify_inputs
+        (candidate,) = verification["candidates"]
+        self.assertEqual(candidate["fingerprint"], _fp(ORIGINAL))
+        (packet,) = self.decisions
+        self.assertEqual(
+            packet["new_finding"]["id"], finding_instance_fingerprint(MOVED)
+        )
+        self.assertEqual(packet["prior_findings"]["old0"]["id"], _fp(ORIGINAL))
+        (row,) = env["prior_finding_dispositions"]
+        self.assertEqual((row["status"], row["new_finding_id"]), ("uncertain", None))
+        self.assertEqual(env["resolved_finding_fingerprints"], [])
+        (comment,) = env["comments"]
+        self.assertIn(MOVED.body, comment["body"])
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+        self.assertEqual(out["check_conclusion"], "failure")
+        self.assertNotIn("approval_review_id", out)
+
     def _assert_failed_decision(self):
         out, env = self._run()
         self.assertEqual(len(self.decisions), 1)
@@ -640,7 +663,15 @@ class OllamaFindingEquivalenceTests(_PriorDispositionHarness):
         self.assertNotIn("approval_review_id", out)
 
 
-class SystemOneFindingEquivalenceTests(OllamaFindingEquivalenceTests):
+class OllamaFindingEquivalenceTests(
+    _FindingEquivalenceScenarios, _PriorDispositionHarness
+):
+    """Exercise the shared scenarios with the loopback Ollama configuration."""
+
+
+class SystemOneFindingEquivalenceTests(
+    _FindingEquivalenceScenarios, _PriorDispositionHarness
+):
     inference_policy = """\
 inference:
   backend: openrouter
@@ -799,42 +830,15 @@ decision:
         self._assert_failed_decision()
 
 
-def _run_installed_equivalence_tests():
-    """Run just the equivalence fixtures against the console script in this venv."""
-    import runpy
+if __name__ == "__main__":
+    import subprocess
     import sys
-    import sysconfig
-    import unittest
     from pathlib import Path
 
-    import review_sensei_github
-
-    import review_sensei
-
-    site_packages = Path(sysconfig.get_path("purelib")).resolve()
-    for module in (review_sensei, review_sensei_github):
-        if not Path(module.__file__).resolve().is_relative_to(site_packages):
-            raise RuntimeError(
-                "Install both wheels in the test venv before qualification"
-            )
-    script = Path(sysconfig.get_path("scripts")) / "review-sensei-github"
-
-    def console(argv):
-        with patch.object(sys, "argv", [str(script), *argv]):
-            try:
-                runpy.run_path(str(script), run_name="__main__")
-            except SystemExit as exc:
-                return exc.code
-        return 0
-
-    with patch("tests.test_v6_wave2b_integration.github_cli", console):
-        unittest.main(
-            defaultTest=(
-                "OllamaFindingEquivalenceTests",
-                "SystemOneFindingEquivalenceTests",
-            )
-        )
-
-
-if __name__ == "__main__":
-    _run_installed_equivalence_tests()
+    runner = (
+        Path(__file__).resolve().parents[1]
+        / "scripts/qualify_v6_finding_equivalence.py"
+    )
+    raise SystemExit(
+        subprocess.call([sys.executable, "-I", str(runner), *sys.argv[1:]])
+    )

@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import ssl
 from collections.abc import Callable, Mapping
-from http.client import HTTPException
+from http.client import HTTPException, HTTPResponse
 from typing import Any
 from urllib.error import URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -100,9 +100,13 @@ class _DecisionHTTP:
                 ) as response:
                     if getattr(response, "status", 200) != 200:
                         raise ProviderError("decision HTTP response was unsuccessful")
-                    return read_bounded_body(
+                    raw = read_bounded_body(
                         response, maximum, label="decision response"
-                    ).decode("utf-8", errors="strict")
+                    )
+                    # Sized HTTPResponse reads can return EOF with declared bytes outstanding.
+                    if isinstance(response, HTTPResponse) and response.length:
+                        raise ProviderError("decision HTTP response was truncated")
+                    return raw.decode("utf-8", errors="strict")
             except (URLError, OSError, UnicodeError, HTTPException) as exc:
                 raise ProviderError("decision transport unavailable") from exc
 
