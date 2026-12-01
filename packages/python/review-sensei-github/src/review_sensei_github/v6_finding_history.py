@@ -1245,6 +1245,66 @@ def _fetch_incremental_diff_changes(
     )
 
 
+_STYLED_INLINE_PREFIXES = (
+    "🔧 **Required fix**",
+    "💬 **Required decision**",
+    "ℹ️ **Optional finding**",
+)
+
+
+def _published_body_candidates(explanation: str) -> tuple[str, ...]:
+    """Return exact-prose candidates reversing styled inline framing for digest checks."""
+
+    seeds = [explanation]
+    if explanation.startswith(_STYLED_INLINE_PREFIXES):
+        _, sep, body = explanation.partition("\n\n")
+        if sep and body:
+            bodies = [body]
+            head_part, ev_sep, last_part = body.rpartition("\n\n")
+            if ev_sep and last_part.startswith("**Evidence** · "):
+                bodies.append(head_part)
+            for item in bodies:
+                seeds.append(item)
+                first, first_sep, rest = item.partition("\n\n")
+                if (
+                    first.startswith("**")
+                    and first.endswith("**")
+                    and len(first) >= 4
+                    and "\n" not in first
+                ):
+                    if first_sep and rest:
+                        # Either ``first`` was a humanized defect_kind heading...
+                        seeds.append(rest)
+                        r_first, r_sep, r_rest = rest.partition("\n\n")
+                        if (
+                            r_first.startswith("**")
+                            and r_first.endswith("**")
+                            and len(r_first) >= 4
+                            and "\n" not in r_first
+                        ):
+                            seeds.append(
+                                f"{r_first[2:-2]}{r_sep}{r_rest}"
+                                if r_sep
+                                else r_first[2:-2]
+                            )
+                    # ...or ``first`` was the promoted plain opening paragraph.
+                    seeds.append(
+                        f"{first[2:-2]}{first_sep}{rest}" if first_sep else first[2:-2]
+                    )
+
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for text in seeds:
+        for variant in (
+            text,
+            text.replace("&lt;!-- reviewsensei:", "<!-- reviewsensei:"),
+        ):
+            if variant not in seen:
+                seen.add(variant)
+                candidates.append(variant)
+    return tuple(candidates)
+
+
 def _published_prior_finding(
     row: Mapping[str, Any], *, head: str, repository_id: int | None, pull_request: int
 ) -> PriorFinding | None:
@@ -1293,12 +1353,9 @@ def _published_prior_finding(
     if instance_marker is not None:
         if instance_marker["concern"] != marker_fp:
             return None
-        # The publisher escaped reserved prefixes in prose. Recover the exact
-        # bytes only when they reproduce the persisted instance digest.
-        for candidate in (
-            explanation,
-            explanation.replace("&lt;!-- reviewsensei:", "<!-- reviewsensei:"),
-        ):
+        # The publisher escaped reserved prefixes and may have applied styled
+        # framing. Recover the exact bytes only when they reproduce the digest.
+        for candidate in _published_body_candidates(explanation):
             finding = PriorFinding.from_mapping(
                 {**fields, "fingerprint": marker_fp, "body": candidate},
                 prior_head_sha=head,

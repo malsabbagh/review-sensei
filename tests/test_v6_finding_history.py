@@ -642,6 +642,65 @@ class V6FindingHistoryTests(unittest.TestCase):
         ).fingerprint
         self.assertEqual(parsed.fingerprint, expected_fp)
 
+    def test_published_prior_finding_recovers_styled_inline_comments(self) -> None:
+        from review_sensei_github.v6_finding_history import _published_prior_finding
+        from review_sensei_github.v6_fresh_analysis import v6_inline_comment_body
+
+        head = "1" * 40
+        base = "2" * 40
+        cases = (
+            ReviewComment(
+                "src/app.py",
+                10,
+                "Check bounds before indexing.",
+                side="RIGHT",
+                effective_blocking=True,
+                severity="high",
+            ),
+            ReviewComment(
+                "src/app.py",
+                11,
+                "Confirm the retry backoff.\n\nEnsure jitter is applied.",
+                side="RIGHT",
+                effective_blocking=False,
+                needs_human=True,
+                defect_kind="retry_logic",
+                evidence_id="ev-42",
+            ),
+            ReviewComment(
+                "src/app.py",
+                12,
+                "Use a shorter heading.",
+                side="RIGHT",
+                effective_blocking=False,
+                needs_human=False,
+            ),
+        )
+        result = ReviewResult("Prior", cases, "fixture", review_status="complete")
+        for comment in cases:
+            rendered = v6_inline_comment_body(
+                comment, result, (REPO_ID, PR_NUMBER, head, base), styled=True
+            )
+            parsed = _published_prior_finding(
+                {
+                    "path": comment.path,
+                    "side": comment.side,
+                    "original_line": comment.line,
+                    "body": rendered,
+                },
+                head=head,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+            )
+            assert parsed is not None
+            self.assertEqual(parsed.body, comment.body)
+            self.assertEqual(parsed.blocks_approval, comment.blocks_approval)
+            self.assertEqual(parsed.needs_human, comment.needs_human)
+            self.assertEqual(parsed.instance, finding_instance_fingerprint(comment))
+            self.assertEqual(
+                parsed.fingerprint, finding_lifecycle_for_comment(comment).fingerprint
+            )
+
     def test_published_prior_finding_clears_unverified_fingerprint_when_instance_marker_missing(
         self,
     ) -> None:
