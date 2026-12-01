@@ -3845,11 +3845,10 @@ def merge_and_admit_v6_batch_results(
 
 def verify_context_carried_forward_fixes(
     context: V6FreshAnalysisContext,
-    batch_results: Sequence[ReviewResult],
     *,
+    merged_result: ReviewResult,
     remaining_provider_calls: int,
     timeout_seconds: float | None = None,
-    merged_result: ReviewResult | None = None,
 ) -> tuple[frozenset[str], int]:
     """Run bounded diff-grounded fix verification for carried-forward findings."""
 
@@ -3878,8 +3877,6 @@ def verify_context_carried_forward_fixes(
         )
         return frozenset(), 0
 
-    if merged_result is None:
-        merged_result = _merge_and_admit_batch_results(context, batch_results)
     if merged_result.review_status != "complete":
         _LOGGER.info(
             "v6 carried-forward verification skipped (reason=review_incomplete)"
@@ -4093,9 +4090,8 @@ def analyze_v6_context(
     else:
         explicitly_fixed_fps, verify_calls = verify_context_carried_forward_fixes(
             context,
-            batch_results,
-            remaining_provider_calls=remaining_for_verify,
             merged_result=merged_result,
+            remaining_provider_calls=remaining_for_verify,
         )
         if calls_used + verify_calls > context.max_provider_calls:
             raise V6FreshAnalysisError(

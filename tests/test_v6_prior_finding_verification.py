@@ -604,6 +604,16 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                 "src/unrelated.py",
                 "+CONST_UNRELATED = 12345",
             ),
+            (
+                "same_hunk_skipped_line_newline_stitch",
+                "src/auth.py",
+                "def second_hunk():\n     return False",
+            ),
+            (
+                "same_hunk_skipped_line_space_stitch",
+                "src/auth.py",
+                "def first_hunk(): +    end_hunk_one(user_token)",
+            ),
         )
         for label, ev_path, ev_excerpt in bad_cases:
             provider = _RecordingProvider(
@@ -845,22 +855,62 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             self.assertEqual(calls, 1)
             self.assertEqual(verified, frozenset())
 
-        # Unexpected programming bugs are not swallowed.
-        buggy_provider = _RecordingProvider([AttributeError("unexpected internal bug")])
-        with self.assertRaises(AttributeError):
-            verify_carried_forward_prior_findings(
+        # Unexpected programming bugs (AttributeError, TypeError) are not swallowed.
+        for bug_exc in (
+            AttributeError("unexpected internal bug"),
+            TypeError("internal signature bug"),
+        ):
+            buggy_provider = _RecordingProvider([bug_exc])
+            with self.assertRaises(type(bug_exc)):
+                verify_carried_forward_prior_findings(
+                    prior_head_sha=PRIOR_HEAD_SHA,
+                    prior_findings=(prior,),
+                    merged_result=_clean_complete_result(),
+                    incremental_changed_paths=("src/other.py", "src/mod.py"),
+                    incremental_changed_lines={
+                        "src/other.py": frozenset({2}),
+                        "src/mod.py": frozenset({91}),
+                    },
+                    incremental_diff_text=_TWO_FILE_INC_DIFF,
+                    provider=buggy_provider,
+                    remaining_provider_calls=1,
+                )
+
+        # Missing matching diff paths and tight prompt caps emit explicit skip reasons.
+        with self.assertLogs(
+            "review_sensei_github.v6_prior_finding_verification", level="INFO"
+        ) as unmatched_log:
+            v_unmatched, c_unmatched = verify_carried_forward_prior_findings(
                 prior_head_sha=PRIOR_HEAD_SHA,
                 prior_findings=(prior,),
                 merged_result=_clean_complete_result(),
-                incremental_changed_paths=("src/other.py", "src/mod.py"),
-                incremental_changed_lines={
-                    "src/other.py": frozenset({2}),
-                    "src/mod.py": frozenset({91}),
-                },
+                incremental_changed_paths=("src/never_parsed.py",),
                 incremental_diff_text=_TWO_FILE_INC_DIFF,
-                provider=buggy_provider,
+                provider=_RecordingProvider([]),
                 remaining_provider_calls=1,
             )
+        self.assertEqual((v_unmatched, c_unmatched), (frozenset(), 0))
+        self.assertTrue(
+            any("reason=no_matching_diff_paths" in m for m in unmatched_log.output)
+        )
+
+        with self.assertLogs(
+            "review_sensei_github.v6_prior_finding_verification", level="INFO"
+        ) as cap_log:
+            v_cap, c_cap = verify_carried_forward_prior_findings(
+                prior_head_sha=PRIOR_HEAD_SHA,
+                prior_findings=(prior,),
+                merged_result=_clean_complete_result(),
+                incremental_changed_paths=("src/other.py",),
+                incremental_diff_text=_TWO_FILE_INC_DIFF,
+                provider=_RecordingProvider([]),
+                remaining_provider_calls=1,
+                max_prompt_bytes=32,
+            )
+        self.assertEqual((v_cap, c_cap), (frozenset(), 0))
+        self.assertTrue(
+            any("reason=prompt_budget_insufficient" in m for m in cap_log.output)
+        )
 
     def test_mixed_assessments_accept_only_valid_entries(self) -> None:
         prior = _make_prior_finding(
@@ -1675,6 +1725,47 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                     replace(ctx, max_provider_calls=4, service=svc_good)
                 )
             self.assertEqual(merge_spy.call_count, 1)
+
+            # verify_context_carried_forward_fixes itself never re-merges when merged_result is provided.
+            reused_provider = _RecordingProvider(
+                [
+                    ProviderResponse(
+                        text=json.dumps(
+                            {
+                                "assessments": [
+                                    {
+                                        "fingerprint": prior_fp,
+                                        "status": "fixed",
+                                        "evidence_path": "mod.py",
+                                        "evidence_excerpt": "+def guard_input(x):\n+    if x is None:",
+                                        "rationale": "Added guard_input None check in upper hunk of mod.py.",
+                                    }
+                                ]
+                            }
+                        ),
+                        provider="openai-compatible",
+                        model="gpt-4o-mini",
+                    )
+                ]
+            )
+            with mock.patch.object(
+                _v6_fresh_mod,
+                "_merge_and_admit_batch_results",
+                side_effect=AssertionError("must not re-merge batch results"),
+            ):
+                reused_fixed, reused_calls = (
+                    _v6_fresh_mod.verify_context_carried_forward_fixes(
+                        replace(
+                            ctx,
+                            max_provider_calls=4,
+                            service=_SvcWithProvider(reused_provider),
+                        ),
+                        merged_result=_clean_complete_result(),
+                        remaining_provider_calls=1,
+                    )
+                )
+            self.assertEqual(reused_calls, 1)
+            self.assertEqual(reused_fixed, frozenset({prior_fp}))
             self.assertEqual(calls, 2)
             self.assertEqual(len(svc_good.requests), 1)
             self.assertEqual(len(good_provider.requests), 1)
@@ -2277,6 +2368,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             verify_provider: _RecordingProvider | None,
             orphan_dispatch: bool = False,
             empty_persist_result: bool = False,
+            review_deadline_seconds: int | None = None,
         ) -> RecoveryCompleted | RecoveryHold:
             pr = _SimulatedPRSurface(head_sha=HEAD_A)
             owner_rec = _make_owner_record(
@@ -2341,6 +2433,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                     incremental_changed_paths=("src/helper.py",),
                     incremental_changed_lines={"src/helper.py": frozenset({2, 3})},
                     incremental_diff_text=diff_b1,
+                    review_deadline_seconds=review_deadline_seconds,
                 )
 
             client = DualCredentialGitHubClient(
@@ -2554,3 +2647,40 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
         self.assertEqual(len(vp_none.requests), 0)
         self.assertEqual(nb_none.model_calls_started, 0)
         self.assertIsNone(nb_none.operation_model_calls_total)
+
+        # (g) Zero-batch run uses context.review_deadline_seconds for verification timeout
+        vp_dl_zero = _RecordingProvider(
+            [
+                ProviderResponse(
+                    text=json.dumps(
+                        {
+                            "assessments": [
+                                {
+                                    "fingerprint": prior.fingerprint,
+                                    "status": "fixed",
+                                    "evidence_path": "src/helper.py",
+                                    "evidence_excerpt": excerpt,
+                                    "rationale": "Bounds check added in src/helper.py alloc_helper.",
+                                }
+                            ]
+                        }
+                    ),
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                )
+            ]
+        )
+        with mock.patch(
+            "review_sensei_github.v6_recovery_engine.verify_context_carried_forward_fixes",
+            wraps=_v6_fresh_mod.verify_context_carried_forward_fixes,
+        ) as dl_spy:
+            nb_dl = _run_no_batches(
+                op_id="op-nb-custom-dl",
+                verify_provider=vp_dl_zero,
+                review_deadline_seconds=45,
+            )
+        self.assertIsInstance(nb_dl, RecoveryCompleted)
+        self.assertEqual(dl_spy.call_count, 1)
+        self.assertEqual(dl_spy.call_args.kwargs.get("timeout_seconds"), 45.0)
+        self.assertEqual(nb_dl.model_calls_started, 1)
+        self.assertEqual(nb_dl.operation_model_calls_total, 1)

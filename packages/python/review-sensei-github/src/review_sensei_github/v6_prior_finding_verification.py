@@ -61,7 +61,14 @@ _ANCHOR_STOPWORDS = _STOPWORDS | frozenset(
 
 
 def _normalize_whitespace(text: str) -> str:
-    return " ".join(text.split())
+    """Normalize horizontal whitespace per line while preserving line boundaries."""
+
+    lines = [" ".join(line.split()) for line in text.splitlines()]
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    return "\n".join(lines)
 
 
 def _non_whitespace_count(text: str) -> int:
@@ -222,8 +229,8 @@ def _render_verification_prompt(
         '"rationale": "<concise explanation >=20 chars>"}]}\n'
         "For status='fixed': evidence_path must be in incremental_changed_paths, evidence_excerpt must be "
         "copied contiguously from a single @@ ... @@ hunk of that path's diff in <untrusted-incremental-diff> "
-        "(never spanning multiple hunks; whitespace normalization collapses whitespace runs only; "
-        ">=10 non-whitespace chars, <=512 bytes), and rationale must be >=20 chars (<=1024 bytes).\n"
+        "(preserving line breaks and never skipping lines or spanning multiple hunks; horizontal whitespace "
+        "runs per line are normalized; >=10 non-whitespace chars, <=512 bytes), and rationale must be >=20 chars (<=1024 bytes).\n"
     )
     candidates_json = json.dumps(
         {
@@ -276,11 +283,11 @@ def _validate_assessments(
 ) -> frozenset[str]:
     """Validate provider JSON response fail-closed against per-hunk diff evidence.
 
-    Excerpt matching uses ``_normalize_whitespace`` (collapsing internal
-    whitespace runs into single spaces) within a single hunk body so cross-hunk
-    straddling excerpts, trivial import/comment boilerplate, unrelated-file
-    quotes without candidate anchor overlap, unverified paths, duplicates, and
-    malformed bounds are strictly rejected.
+    Excerpt matching uses ``_normalize_whitespace`` (normalizing horizontal
+    whitespace runs per line while preserving line breaks) within a single hunk
+    body so skipped-line stitches, cross-hunk straddling excerpts, trivial
+    import/comment boilerplate, unrelated-file quotes without candidate anchor
+    overlap, unverified paths, duplicates, and malformed bounds are rejected.
     """
 
     if not isinstance(raw_text, str) or not raw_text.strip():
@@ -472,6 +479,11 @@ def verify_carried_forward_prior_findings(
     )
     prompt_paths = changed_paths_set & set(normalized_file_diffs.keys())
     if not prompt_paths:
+        _LOGGER.info(
+            "v6 carried-forward verification skipped (reason=no_matching_diff_paths candidates=%d changed_paths=%d)",
+            len(candidates),
+            len(changed_paths_set),
+        )
         return frozenset(), 0
 
     effective_prompt_cap = min(
@@ -495,6 +507,11 @@ def verify_carried_forward_prior_findings(
         max_prompt_bytes=effective_prompt_cap,
     )
     if rendered is None:
+        _LOGGER.info(
+            "v6 carried-forward verification skipped (reason=prompt_budget_insufficient candidates=%d prompt_cap=%d)",
+            len(candidates),
+            effective_prompt_cap,
+        )
         return frozenset(), 0
     prompt, rendered_diff = rendered
     if rendered_diff != bounded_diff:
@@ -503,6 +520,9 @@ def verify_carried_forward_prior_findings(
         )
         shrunk_paths = prompt_paths & set(normalized_file_diffs.keys())
         if not shrunk_paths:
+            _LOGGER.info(
+                "v6 carried-forward verification skipped (reason=prompt_shrink_dropped_all_diffs)"
+            )
             return frozenset(), 0
         if shrunk_paths != prompt_paths:
             prompt_paths = shrunk_paths
@@ -514,8 +534,23 @@ def verify_carried_forward_prior_findings(
                 max_prompt_bytes=effective_prompt_cap,
             )
             if re_rendered is None:
+                _LOGGER.info(
+                    "v6 carried-forward verification skipped (reason=prompt_budget_insufficient candidates=%d prompt_cap=%d)",
+                    len(candidates),
+                    effective_prompt_cap,
+                )
                 return frozenset(), 0
-            prompt, _ = re_rendered
+            prompt, final_rendered_diff = re_rendered
+            if final_rendered_diff != rendered_diff:
+                normalized_file_diffs = _parse_normalized_file_diffs(
+                    final_rendered_diff, changed_paths=prompt_paths
+                )
+                final_paths = prompt_paths & set(normalized_file_diffs.keys())
+                if not final_paths or final_paths != prompt_paths:
+                    _LOGGER.info(
+                        "v6 carried-forward verification skipped (reason=prompt_rerender_diverged)"
+                    )
+                    return frozenset(), 0
 
     raw_max_tokens = getattr(provider, "max_output_tokens", None)
     max_output_tokens = (
@@ -541,7 +576,7 @@ def verify_carried_forward_prior_findings(
 
     try:
         response = provider.complete(request)
-    except (ReviewSenseiError, OSError, TimeoutError, ValueError, TypeError) as exc:
+    except (ReviewSenseiError, OSError, TimeoutError) as exc:
         _LOGGER.warning(
             "v6 carried-forward verification provider call failed (%s)",
             type(exc).__name__,

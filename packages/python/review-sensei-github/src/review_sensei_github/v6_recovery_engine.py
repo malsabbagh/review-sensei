@@ -7808,9 +7808,9 @@ class V6RecoveryEngine:
                 ),
             )
         merged_result = merge_and_admit_v6_batch_results(context, ordered_batch_results)
-        if op_calls_unknown or known_op_calls is None:
-            remaining_verify_calls = 0
-        else:
+        explicitly_fixed_fps: frozenset[str] = frozenset()
+        verify_calls = 0
+        if not op_calls_unknown and known_op_calls is not None:
             in_window_calls_used = known_op_calls + prior_window.calls
             if batch_window_calls_used is not None:
                 in_window_calls_used = max(
@@ -7819,29 +7819,25 @@ class V6RecoveryEngine:
             remaining_verify_calls = max(
                 0, prior_window.call_limit - in_window_calls_used
             )
-        verify_timeout_seconds: float | None = None
-        if remaining_verify_calls > 0:
-            remaining_ms = verify_deadline_ms - int(self.now_fn() * 1000)
-            if remaining_ms <= 0:
-                remaining_verify_calls = 0
-            else:
-                verify_timeout_seconds = min(3600.0, remaining_ms / 1000.0)
-        explicitly_fixed_fps, verify_calls = verify_context_carried_forward_fixes(
-            context,
-            ordered_batch_results,
-            remaining_provider_calls=remaining_verify_calls,
-            timeout_seconds=verify_timeout_seconds,
-            merged_result=merged_result,
-        )
-        if verify_calls > 0:
-            calls_started_this_run += verify_calls
-            if known_op_calls is not None and not op_calls_unknown:
+            verify_timeout_seconds: float | None = None
+            if remaining_verify_calls > 0:
+                remaining_ms = verify_deadline_ms - int(self.now_fn() * 1000)
+                if remaining_ms <= 0:
+                    remaining_verify_calls = 0
+                else:
+                    verify_timeout_seconds = min(3600.0, remaining_ms / 1000.0)
+            explicitly_fixed_fps, verify_calls = verify_context_carried_forward_fixes(
+                context,
+                merged_result=merged_result,
+                remaining_provider_calls=remaining_verify_calls,
+                timeout_seconds=verify_timeout_seconds,
+            )
+            if verify_calls > 0:
+                calls_started_this_run += verify_calls
                 known_op_calls += verify_calls
+                pause_accounting["run_calls"] = calls_started_this_run
                 pause_accounting["op_calls_total"] = known_op_calls
-            else:
-                op_calls_unknown = True
-            pause_accounting["run_calls"] = calls_started_this_run
-            pause_accounting["op_calls_unknown"] = op_calls_unknown
+                pause_accounting["op_calls_unknown"] = op_calls_unknown
         raw_findings, raw_digests = finalize_v6_fresh_analysis_result(
             context,
             ordered_batch_results,
