@@ -880,6 +880,39 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
         self.assertEqual(self.pr.check_runs[:-1], old_checks)
         self.assertEqual(self.pr.check_runs[-1]["head_sha"], self.new_head)
 
+    def test_fresh_head_after_deadline_holds_when_broker_fence_reports_old_head(self):
+        old_hold = self.stop_at_deadline()
+        old_threads = copy.deepcopy(self.pr.review_threads)
+        old_checks = copy.deepcopy(self.pr.check_runs)
+        self.broker_head_sha = self.old_head
+
+        rc, fresh = self.push(self.new_head)
+        self.assertEqual(self.captured_configs[-1].head_sha, self.new_head)
+        self.assertEqual(self.pr.head_sha, self.new_head)
+        self.assertEqual(
+            [
+                body["head_sha"]
+                for route, body in self.store.calls
+                if route == "/github/v6/lease/acquire"
+            ],
+            [self.old_head, self.new_head],
+        )
+        self.assertEqual(
+            (rc, fresh["status"], fresh["diagnostic"], fresh["model_calls_started"]),
+            (1, "hold", "v6_stale_writer_head", 0),
+            fresh,
+        )
+        self.provider.complete.assert_not_called()
+        self.assertIn(old_hold, self.records(DurableHoldRecord))
+        self.assertEqual(self.pr.reviews, [self.published_review])
+        self.assertEqual(self.pr.review_threads, old_threads)
+        self.assertEqual(self.pr.check_runs[:-1], old_checks)
+        new_check = self.pr.check_runs[-1]
+        self.assertEqual(
+            (new_check["head_sha"], new_check["conclusion"]),
+            (self.new_head, "action_required"),
+        )
+
     def test_fresh_head_keeps_uncertain_native_write_held(self):
         old_hold = self.stop_at_deadline()
         # Simulate a crash after retaining a native write intent: no receipt or

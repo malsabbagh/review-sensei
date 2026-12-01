@@ -169,6 +169,7 @@ class _Wave2BHarness(unittest.TestCase):
         )
         self.captured_configs: list[V6PilotRunConfig] = []
         self.invocations = 0
+        self.broker_head_sha: str | None = None
 
         self.http = GitHubHttp(opener=Mock(side_effect=AssertionError("network")))
         self.http.request = Mock(side_effect=self._http_get)
@@ -209,7 +210,7 @@ class _Wave2BHarness(unittest.TestCase):
                 broker_fence_verifier=lambda _p: {
                     "repository_id": REPO_ID,
                     "pull_request": PR_NUMBER,
-                    "pr_head_sha": self.pr.head_sha,
+                    "pr_head_sha": self.broker_head_sha or self.pr.head_sha,
                     "pr_state": "open",
                     "active_writer_epoch": self.store.lease_epoch,
                     "active_run_id": 5002,
