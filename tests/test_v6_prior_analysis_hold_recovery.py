@@ -173,7 +173,8 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
             held_at=owner.acquired_at,
             reason_code=hold_reason_code,
             missing_evidence=hold_missing_evidence
-            or (
+            if hold_missing_evidence is not None
+            else (
                 f"batch_attempt:{target_batch_id}:attempt:{attempt_no}:calls:{attempt_calls}:status:{attempt_status}",
             ),
         )
@@ -536,6 +537,7 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         batch = "batch-001-de3a16b316e9"
         for label, overrides, head in (
             ("charge exceeds plan", {"attempt_calls": 5}, HEAD_B),
+            ("missing hold evidence", {"hold_missing_evidence": ()}, HEAD_B),
             ("failed instead of partial", {"attempt_status": "failed"}, HEAD_B),
             ("mismatched reason", {"attempt_diagnostic": "deadline_exceeded"}, HEAD_B),
             (

@@ -16,7 +16,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, LiteralString
+from typing import Any, Literal
 
 from review_sensei.budgets import (
     LEGACY_ASSESSMENT_PROMPT_BYTES,
@@ -149,6 +149,25 @@ from .v6_review_presentation import (
 )
 from .v6_review_reads import RAW_BLOB_MEDIA, GitBlob, complete_tree_entries
 from .v6_transport import DualCredentialGitHubClient, DualCredentialTransport
+
+V6ReadOnlyAnalysisStage = Literal[
+    "event_verification",
+    "maintainer_state",
+    "coordinator_status",
+    "head_verification",
+    "mention_analysis",
+    "context_preparation",
+    "pr_metadata",
+    "merge_base",
+    "diff_inventory",
+    "provider_setup",
+    "review_context",
+    "prior_findings",
+    "batch_planning",
+    "analysis_reservation",
+    "batch_analysis",
+    "summary",
+]
 
 _REAL_REVIEW_SERVICE = ReviewService
 _LOGGER = logging.getLogger(__name__)
@@ -3004,12 +3023,14 @@ def prepare_v6_fresh_analysis_context(
     expected_app_id: int | None = None,
     expected_bot_login: str | None = None,
     expected_bot_user_id: int | None = None,
-    on_stage: Callable[[LiteralString], None] | None = None,
+    on_stage: Callable[[V6ReadOnlyAnalysisStage], None] | None = None,
 ) -> V6FreshAnalysisContext:
     """Resolve immutable ancestry/inventory, reconcile Compare, and build prompt-budgeted batches."""
 
     # Only runner-defined stage names reach the HOLD summary.
-    record_stage = on_stage or (lambda _stage: None)
+    record_stage: Callable[[V6ReadOnlyAnalysisStage], None] = on_stage or (
+        lambda _stage: None
+    )
     record_stage("pr_metadata")
     read_client = DualCredentialGitHubClient(
         workflow_token_transport=workflow_token_transport,

@@ -14,7 +14,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, BinaryIO, Literal, LiteralString, NoReturn
+from typing import Any, BinaryIO, Literal, NoReturn
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
@@ -45,6 +45,7 @@ from .v6_credential_matrix import (
 from .v6_fresh_analysis import (
     V6FreshAnalysisContext,
     V6FreshAnalysisError,
+    V6ReadOnlyAnalysisStage,
     _load_trusted_configuration,
     analyze_v6_context,
     compute_trusted_policy_and_config_digests,
@@ -243,7 +244,7 @@ def _build_fresh_analysis_context_loader(
     workflow_token_transport: DualCredentialTransport | None = None,
     is_ghec: bool = False,
     clock: Callable[[], float] = time.time,
-    on_stage: Callable[[LiteralString], None] | None = None,
+    on_stage: Callable[[V6ReadOnlyAnalysisStage], None] | None = None,
 ) -> Callable[[], V6FreshAnalysisContext] | None:
     """Return a lazy restartable batch context builder when fresh PR analysis is active."""
 
@@ -1362,9 +1363,9 @@ class V6PilotRunner:
     ) -> V6PilotRunOutcome:
         """Use read-only admission and the same immutable batch plan as the writer."""
         calls: int | Literal["unknown"] = 0
-        stage: LiteralString = "coordinator_status"
+        stage: V6ReadOnlyAnalysisStage = "coordinator_status"
 
-        def record_stage(name: LiteralString) -> None:
+        def record_stage(name: V6ReadOnlyAnalysisStage) -> None:
             nonlocal stage
             stage = name
 
@@ -2071,7 +2072,7 @@ class V6PilotRunner:
                     takeover_reconciliation=takeover_recon,
                     diagnostic=diagnostic,
                 )
-                stage = "event_verification"
+                stage: V6ReadOnlyAnalysisStage = "event_verification"
                 try:
                     assert operation is not None
                     operation.verify()
