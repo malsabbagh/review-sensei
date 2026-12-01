@@ -50,6 +50,7 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from review_sensei_github.v6_coordinator_client import build_v6_slot_key
 from review_sensei_github.v6_recovery_ledger import (
     BatchAttemptRecord,
+    BatchDispatchRecord,
     BatchOutputRecord,
     BatchPlanRecord,
     CompletionReceiptRecord,
@@ -767,7 +768,7 @@ class _CrashHook:
     path: str
     runner: subprocess.Popen[Any]
     body_contains: str | None = None
-    kill_before_write: bool = True
+    after_review_accept: bool = False
     triggered: bool = False
     coordinator: subprocess.Popen[str] | None = None
 
@@ -792,6 +793,8 @@ class _SimulatedGitHubState:
     private: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
     requests_log: list[tuple[str, str]] = field(default_factory=list)
+    check_runs: list[dict[str, Any]] = field(default_factory=list)
+    graphql_mutation_attempts: int = 0
     unavailable_review_ids: set[int] = field(default_factory=set)
     active_tokens: dict[str, dict[str, Any]] = field(default_factory=dict)
     revoked_tokens: set[str] = field(default_factory=set)
@@ -1096,13 +1099,20 @@ def _make_github_handler(
                 return True, 200, "app"
 
         def _maybe_trigger_crash(
-            self, method: str, path: str, body_text: str | None = None
+            self,
+            method: str,
+            path: str,
+            body_text: str | None = None,
+            *,
+            after_review_accept: bool = False,
         ) -> bool:
             with state.lock:
                 hook = state.crash_hook
                 if hook is None or hook.triggered:
                     return False
                 if hook.method != method or hook.path != path:
+                    return False
+                if hook.after_review_accept != after_review_accept:
                     return False
                 if hook.body_contains is not None and (
                     body_text is None or hook.body_contains not in body_text
@@ -1246,6 +1256,7 @@ def _make_github_handler(
                         "title": pr.get("title", "Fix bounds check"),
                         "state": pr["state"],
                         "draft": False,
+                        "user": pr.get("user"),
                         "head": {
                             "sha": pr["head_sha"],
                             "repo": {
@@ -1585,11 +1596,15 @@ def _make_github_handler(
                 self._send_json(200, [])
                 return
 
-            if re.fullmatch(
-                rf"/repos/{re.escape(REPO_FULL)}/commits/[0-9a-f]{{40}}/check-runs",
+            check_runs_match = re.fullmatch(
+                rf"/repos/{re.escape(REPO_FULL)}/commits/([0-9a-f]{{40}})/check-runs",
                 path,
-            ):
-                self._send_json(200, {"total_count": 0, "check_runs": []})
+            )
+            if check_runs_match:
+                head = check_runs_match.group(1)
+                with state.lock:
+                    checks = [c for c in state.check_runs if c["head_sha"] == head]
+                self._send_json(200, {"total_count": len(checks), "check_runs": checks})
                 return
 
             self._send_json(404, {"message": "Not Found"})
@@ -1639,6 +1654,35 @@ def _make_github_handler(
                 )
                 return
 
+            if path == "/graphql":
+                query = self._read_json_body()
+                document = query.get("query", "").lstrip()
+                if re.match(r"mutation\b", document):
+                    with state.lock:
+                        state.graphql_mutation_attempts += 1
+                variables = query.get("variables", {})
+                if (
+                    self._bearer_token() == WF_READ_TOKEN
+                    and query.get("operationName") == "V6PostDeliveryThreads"
+                    and document.startswith("query ")
+                    and variables.get("owner") == OWNER
+                    and variables.get("name") == REPO
+                    and variables.get("number") in state.prs
+                ):
+                    with state.lock:
+                        pr = state.prs[variables["number"]]
+                        connection = {
+                            "nodes": list(pr.get("threads", [])),
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        }
+                    pull = {"reviewThreads": connection}
+                    self._send_json(
+                        200, {"data": {"repository": {"pullRequest": pull}}}
+                    )
+                else:
+                    self._send_json(403, {"message": "Unsupported workflow query"})
+                return
+
             ok, status, _ = self._authenticate_rest(write=True)
             if not ok:
                 self._send_json(
@@ -1653,6 +1697,13 @@ def _make_github_handler(
 
             body = self._read_json_body()
             body_str = json.dumps(body)
+
+            if path == f"/repos/{REPO_FULL}/check-runs":
+                with state.lock:
+                    check = {**body, "id": len(state.check_runs) + 1}
+                    state.check_runs.append(check)
+                self._send_json(201, check)
+                return
 
             comments_match = re.fullmatch(
                 rf"/repos/{re.escape(REPO_FULL)}/issues/(\d+)/comments", path
@@ -1693,13 +1744,43 @@ def _make_github_handler(
                     review = {
                         "id": rid,
                         "user": {"id": BOT_USER_ID, "login": BOT_LOGIN, "type": "Bot"},
-                        "state": "COMMENTED",
+                        "state": {
+                            "COMMENT": "COMMENTED",
+                            "APPROVE": "APPROVED",
+                            "REQUEST_CHANGES": "CHANGES_REQUESTED",
+                        }[body["event"]],
                         "body": str(body.get("body", "")),
-                        "commit_id": str(body.get("commit_id", HEAD_SHA)),
+                        "commit_id": body["commit_id"],
                         "pull_request_url": f"https://api.github.com/repos/{OWNER}/{REPO}/pulls/{pr_num}",
                         "performed_via_github_app": {"id": APP_ID, "slug": APP_SLUG},
                     }
                     pr["reviews"].append(review)
+                    for inline in body.get("comments", []):
+                        state.next_comment_id += 1
+                        root = {
+                            "databaseId": state.next_comment_id,
+                            "body": inline["body"],
+                            "author": {"login": APP_SLUG, "__typename": "Bot"},
+                            "originalCommit": {"oid": review["commit_id"]},
+                            "pullRequestReview": {
+                                "databaseId": rid,
+                                "commit": {"oid": review["commit_id"]},
+                            },
+                        }
+                        pr.setdefault("threads", []).append(
+                            {
+                                "id": f"thread-{state.next_comment_id}",
+                                "isResolved": False,
+                                "path": inline["path"],
+                                "diffSide": inline.get("side"),
+                                "originalLine": inline.get("line"),
+                                "comments": {"nodes": [root]},
+                            }
+                        )
+                if self._maybe_trigger_crash(
+                    "POST", path, body_str, after_review_accept=True
+                ):
+                    return
                 if self._should_drop_reply("POST", path):
                     self.close_connection = True
                     try:
@@ -3252,141 +3333,175 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         )
 
     def test_workflow_fresh_pr_analysis_and_cold_rerun_recovery(self) -> None:
-        """Test 1: archive-installed CLI runs fresh PR analysis without --operation-id, crashes before receipt, and cold rerun recovers with 0 extra provider calls."""
-
-        provider_state, provider_port = self._start_mock_provider()
-        policy_dir = self._write_trusted_policy("trusted-policy-t1", provider_port)
-        expected_op_id = f"v6:{REPO_ID}:51:{HEAD_SHA[:12]}:pr_review_publish"
-
-        self.gh_state.ensure_pr(51, head_sha=HEAD_SHA)
-        self.gh_state.set_run_attempt("9101", 1, status="in_progress", conclusion=None)
-        out_r1 = self.tmp_path / "outcome-51-r1.json"
-        sum_r1 = self.tmp_path / "summary-51-r1.md"
-        cwd_r1 = self.tmp_path / "cwd-51-r1"
-        cwd_r1.mkdir()
-
-        provider_env = {
-            "OPENAI_API_KEY": PROVIDER_API_KEY,
-            "REVIEWSENSEI_PROVIDER": "openai-compatible",
-            "REVIEWSENSEI_MODEL": "gpt-4o-mini",
+        """Recover a landed COMMENT from the PR after SIGKILL, with its blocker still open."""
+        provider, port = self._start_mock_provider()
+        policy = self._write_trusted_policy("trusted-policy-t1", port)
+        blocker = {
+            "path": "src/app.py",
+            "line": 2,
+            "body": "Reject out-of-range indices before indexing the list.",
+            "blocking": True,
+            "severity": "high",
+            "fix_effort": "small",
+            "category": "correctness",
         }
-        proc_r1 = subprocess.Popen(
-            self._runner_argv(
-                pr_number=51,
-                operation_id=None,
-                run_id=9101,
-                run_attempt=1,
-                head_sha=HEAD_SHA,
-                outcome_path=out_r1,
-                step_summary_path=sum_r1,
-                analyze_fresh_pr=True,
-                policy_root=policy_dir,
-            ),
-            cwd=str(cwd_r1),
-            env=self._runner_env(run_id=9101, run_attempt=1, extra_env=provider_env),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        with self.gh_state.lock:
-            self.gh_state.crash_hook = _CrashHook(
-                method="POST",
-                path=f"/repos/{REPO_FULL}/issues/51/comments",
-                body_contains="reviewsensei:v6:receipt:v1",
-                runner=proc_r1,
-            )
-        rc_r1 = proc_r1.wait(timeout=30)
-        stdout_r1 = proc_r1.stdout.read() if proc_r1.stdout else ""
-        stderr_r1 = proc_r1.stderr.read() if proc_r1.stderr else ""
-        if proc_r1.stdout:
-            proc_r1.stdout.close()
-        if proc_r1.stderr:
-            proc_r1.stderr.close()
-        self.assertEqual(rc_r1, -signal.SIGKILL, stderr_r1)
-        self.assertTrue(self.gh_state.crash_hook.triggered)
+        provider.review_for_prompt = lambda _: {
+            "summary": "An out-of-range index raises IndexError.",
+            "comments": [blocker],
+            "learning_proposals": [],
+        }
+        number = 51
+        operation = f"v6:{REPO_ID}:{number}:{HEAD_SHA[:12]}:pr_review_publish"
+        review_path = f"/repos/{REPO_FULL}/pulls/{number}/reviews"
+        pr = self.gh_state.ensure_pr(number)
+        pr["user"] = {"type": "User", "id": 100, "login": "octocat"}
 
-        with provider_state.lock:
-            self.assertEqual(provider_state.calls, 1)
-        with self.gh_state.lock:
-            reviews_r1 = list(self.gh_state.prs[51]["reviews"])
-            comments_r1 = list(self.gh_state.prs[51]["comments"])
-            gen1_token = self.gh_state.runner_write_tokens[-1]
-        self.assertEqual(len(reviews_r1), 1)
-        self.assertIn("ReviewSensei analysis pass #1", reviews_r1[0]["body"])
-        records_r1 = [
-            rec
-            for c in comments_r1
-            for rec in extract_v6_record_markers(c["body"], strict=True)
-        ]
-        self.assertEqual(
-            sum(1 for r in records_r1 if isinstance(r, UnresolvedResultRecord)), 1
-        )
-        self.assertEqual(
-            sum(1 for r in records_r1 if isinstance(r, WriteIntentRecord)), 1
-        )
-        self.assertEqual(
-            sum(1 for r in records_r1 if isinstance(r, CompletionReceiptRecord)), 0
-        )
+        def records(kind):
+            return [
+                record
+                for comment in pr["comments"]
+                for record in extract_v6_record_markers(comment["body"], strict=True)
+                if isinstance(record, kind)
+            ]
 
-        # Run 2: cold successor, NO --operation-id, zero artifacts, must adopt review #1 with 0 model calls.
+        # Kill after the fake accepts the actual review POST, before the HTTP reply.
+        with tempfile.TemporaryDirectory(dir=self.tmp_path) as first:
+            job = Path(first)
+            args, env = self._push_review_command(number, HEAD_SHA, 9101, policy, job)
+            with self.gh_state.lock:
+                process = subprocess.Popen(
+                    args,
+                    env=env,
+                    cwd=job,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                hook = _CrashHook(
+                    "POST", review_path, process, after_review_accept=True
+                )
+                self.gh_state.crash_hook = hook
+            with process:
+                try:
+                    stdout, stderr = process.communicate(timeout=45)
+                finally:
+                    if process.returncode is None:
+                        process.kill()
+            self.assertEqual(process.returncode, -signal.SIGKILL, stdout + stderr)
+            self.assertTrue(hook.triggered)
+            self.assertFalse((job / "outcome-9101.json").exists())
+            self._assert_no_secret_leaks(stdout, stderr, job / "summary-9101.md")
+
+        self.assertEqual(provider.calls, 1)
+        self.assertEqual(len(pr["reviews"]), 1)
+        review = pr["reviews"][0].copy()
+        self.assertEqual(
+            (review["state"], review["commit_id"]), ("COMMENTED", HEAD_SHA)
+        )
+        (thread,) = pr["threads"]
+        self.assertFalse(thread["isResolved"])
+        (saved,) = records(UnresolvedResultRecord)
+        (dispatch,) = records(BatchDispatchRecord)
+        (intent,) = records(WriteIntentRecord)
+        self.assertEqual(dispatch.operation_id, operation)
+        self.assertEqual((saved.operation_id, saved.pr_head_sha), (operation, HEAD_SHA))
+        self.assertEqual(
+            (intent.operation_id, intent.pr_head_sha), (operation, HEAD_SHA)
+        )
+        self.assertEqual(intent.payload_sha256, saved.payload_sha256)
+        (finding,) = saved.findings_payload[0]["findings"]
+        self.assertEqual(
+            (finding["body"], finding["blocking"]), (blocker["body"], True)
+        )
+        self.assertEqual(records(CompletionReceiptRecord), [])
+        self.assertEqual(self.gh_state.check_runs, [])
+        first_token = self.gh_state.runner_write_tokens[-1]
         self.gh_state.set_run_attempt(
             "9101", 1, status="completed", conclusion="failure"
         )
-        self.gh_state.set_run_attempt("9102", 2, status="in_progress", conclusion=None)
-        out_r2 = self.tmp_path / "outcome-51-r2.json"
-        sum_r2 = self.tmp_path / "summary-51-r2.md"
-        cwd_r2 = self.tmp_path / "cwd-51-r2"
-        cwd_r2.mkdir()
-        res_r2 = subprocess.run(
-            self._runner_argv(
-                pr_number=51,
-                operation_id=None,
-                run_id=9102,
-                run_attempt=2,
-                head_sha=HEAD_SHA,
-                outcome_path=out_r2,
-                step_summary_path=sum_r2,
-                analyze_fresh_pr=True,
-                policy_root=policy_dir,
-            ),
-            cwd=str(cwd_r2),
-            env=self._runner_env(run_id=9102, run_attempt=2, extra_env=provider_env),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+
+        # The operation ID uses a 12-character prefix. A stale event with that
+        # prefix must still be rejected before a writer or provider is used.
+        wrong_head = HEAD_SHA[:12] + "b" * 28
+        with tempfile.TemporaryDirectory(dir=self.tmp_path) as stale:
+            args, env = self._push_review_command(
+                number, wrong_head, 9103, policy, Path(stale)
+            )
+            before = len(self.gh_state.requests_log)
+            refused = subprocess.run(
+                args, cwd=stale, env=env, capture_output=True, text=True, timeout=45
+            )
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("v6_pr_head_mismatch", refused.stderr)
+        stale_requests = self.gh_state.requests_log[before:]
+        self.assertIn(("GET", f"/repos/{REPO_FULL}/pulls/{number}"), stale_requests)
+        self.assertTrue(all(method == "GET" for method, _ in stale_requests))
+        self.assertEqual(provider.calls, 1)
+
+        # Supply only a fresh workflow event and trusted policy. The successor has
+        # no previous job directory, saved outcome, operation ID or result input.
+        with tempfile.TemporaryDirectory(dir=self.tmp_path) as second:
+            job = Path(second)
+            args, env = self._push_review_command(number, HEAD_SHA, 9102, policy, job)
+            before = len(self.gh_state.requests_log)
+            replay = subprocess.run(
+                args, cwd=job, env=env, capture_output=True, text=True, timeout=45
+            )
+            self.assertEqual(replay.returncode, 0, replay.stderr + replay.stdout)
+            outcome = job / "outcome-9102.json"
+            report = json.loads(outcome.read_text())
+            self._assert_no_secret_leaks(
+                self.worker_log,
+                replay.stdout,
+                replay.stderr,
+                outcome,
+                job / "summary-9102.md",
+            )
+
+        self.assertEqual(
+            (report["status"], report["coordinator_state"]),
+            ("completed", "IDLE"),
+            report,
         )
-        self.assertEqual(res_r2.returncode, 0, res_r2.stderr + res_r2.stdout)
-        parsed_r2 = json.loads(out_r2.read_text(encoding="utf-8"))
-        self.assertEqual(parsed_r2["status"], "completed")
-        self.assertEqual(parsed_r2["coordinator_state"], "IDLE")
-        self.assertTrue(parsed_r2["lease_released"])
-        self.assertEqual(parsed_r2["model_calls_started"], 0)
-        self.assertTrue(parsed_r2["reconciled_from_existing_effect"])
+        self.assertTrue(report["reconciled_from_existing_effect"])
+        self.assertTrue(report["lease_released"])
+        self.assertIn(first_token, self.gh_state.revoked_tokens)
         self._assert_coordinator_slot_state(
-            pr_number=51, run_id=9102, run_attempt=2, expected_state="IDLE"
+            pr_number=number, run_id=9102, expected_state="IDLE"
         )
-        with provider_state.lock:
-            self.assertEqual(provider_state.calls, 1)
-        self.assertIn(gen1_token, self.gh_state.revoked_tokens)
-        self.assertEqual(len(self.gh_state.prs[51]["reviews"]), 1)
-        receipts_r2 = [
-            rec
-            for c in self.gh_state.prs[51]["comments"]
-            for rec in extract_v6_record_markers(c["body"], strict=True)
-            if isinstance(rec, CompletionReceiptRecord)
-        ]
-        self.assertEqual(len(receipts_r2), 1)
-        self.assertEqual(receipts_r2[0].operation_id, expected_op_id)
-        self._assert_no_secret_leaks(
-            self.worker_log,
-            stdout_r1,
-            stderr_r1,
-            out_r1,
-            sum_r1,
-            res_r2.stdout,
-            res_r2.stderr,
-            out_r2,
-            sum_r2,
+        self.assertEqual((report["model_calls_started"], provider.calls), (0, 1))
+        recovery_reads = self.gh_state.requests_log[before:]
+        self.assertIn(
+            ("GET", f"/repos/{REPO_FULL}/issues/{number}/comments"), recovery_reads
+        )
+        self.assertIn(("GET", review_path), recovery_reads)
+        self.assertEqual(self.gh_state.requests_log.count(("POST", review_path)), 1)
+        self.assertEqual(pr["reviews"], [review])
+        self.assertEqual(records(BatchDispatchRecord), [dispatch])
+        self.assertEqual(records(UnresolvedResultRecord), [saved])
+        self.assertEqual(records(WriteIntentRecord), [intent])
+        (receipt,) = records(CompletionReceiptRecord)
+        self.assertEqual(
+            (
+                receipt.operation_id,
+                receipt.github_effect_id,
+                receipt.payload_sha256,
+                receipt.writer_epoch,
+            ),
+            (operation, review["id"], intent.payload_sha256, intent.writer_epoch),
+        )
+        self.assertEqual(
+            [(c["head_sha"], c["conclusion"]) for c in self.gh_state.check_runs],
+            [(HEAD_SHA, "failure")],
+        )
+        self.assertEqual(report["check_conclusion"], "failure")
+        self.assertIn(
+            "approval_blocking_thread_open", report["post_delivery_diagnostics"]
+        )
+        self.assertNotIn("approval_review_id", report)
+        self.assertEqual(self.gh_state.graphql_mutation_attempts, 0)
+        self.assertEqual(
+            [(t["id"], t["isResolved"]) for t in pr["threads"]], [(thread["id"], False)]
         )
 
     def test_head_change_rebase_after_crash_reconciles_and_publishes_new_head(
@@ -3749,12 +3864,12 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self.assertEqual(seen[count:], [pending])
         self.assertEqual([r["commit_id"] for r in pr["reviews"]], [HEAD_SHA])
 
-    def _push_review(
-        self, number: int, head: str, run: int, policy: Path
-    ) -> dict[str, Any]:
+    def _push_review_command(
+        self, number: int, head: str, run: int, policy: Path, job: Path
+    ) -> tuple[list[str], dict[str, str]]:
         repository = {"full_name": REPO_FULL, "id": REPO_ID, "fork": False}
 
-        event = self.tmp_path / f"push-{run}.json"
+        event = job / f"push-{run}.json"
         event.write_text(
             json.dumps(
                 {
@@ -3770,31 +3885,38 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self.gh_state.set_run_attempt(
             str(run), 1, status="in_progress", conclusion=None, head_sha=head
         )
-        outcome = self.tmp_path / f"outcome-{run}.json"
         args = self._runner_argv(
             pr_number=number,
             operation_id=None,
             run_id=run,
             head_sha=head,
-            outcome_path=outcome,
-            step_summary_path=self.tmp_path / f"summary-{run}.md",
+            outcome_path=job / f"outcome-{run}.json",
+            step_summary_path=job / f"summary-{run}.md",
             analyze_fresh_pr=True,
             policy_root=policy,
             expected_bot_login=None,
         )
+        env = self._runner_env(
+            run_id=run,
+            pr_number=number,
+            extra_env={
+                "GITHUB_EVENT_NAME": "pull_request",
+                "GITHUB_REPOSITORY": REPO_FULL,
+                "GITHUB_REPOSITORY_ID": str(REPO_ID),
+                "GITHUB_REF": f"refs/pull/{number}/merge",
+                "OPENAI_API_KEY": PROVIDER_API_KEY,
+            },
+        )
+        return [*args, "--workflow-event-path", str(event)], env
+
+    def _push_review(
+        self, number: int, head: str, run: int, policy: Path
+    ) -> dict[str, Any]:
+        args, env = self._push_review_command(number, head, run, policy, self.tmp_path)
+        outcome = self.tmp_path / f"outcome-{run}.json"
         result = subprocess.run(
-            [*args, "--workflow-event-path", str(event)],
-            env=self._runner_env(
-                run_id=run,
-                pr_number=number,
-                extra_env={
-                    "GITHUB_EVENT_NAME": "pull_request",
-                    "GITHUB_REPOSITORY": REPO_FULL,
-                    "GITHUB_REPOSITORY_ID": str(REPO_ID),
-                    "GITHUB_REF": f"refs/pull/{number}/merge",
-                    "OPENAI_API_KEY": PROVIDER_API_KEY,
-                },
-            ),
+            args,
+            env=env,
             cwd=self.tmp_path,
             capture_output=True,
             text=True,
