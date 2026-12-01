@@ -153,6 +153,7 @@ class GettingStartedSiteTests(unittest.TestCase):
                 git("commit", "-m", "Add a greeting")
                 execute(preview)
                 generate.assert_not_called()
+                self.assertFalse(Path("review.json").exists())
                 execute(review)
                 self.assertIn("greeting.txt", generate.call_args.args[0].prompt)
                 result = json.loads(Path("review.json").read_text(encoding="utf-8"))

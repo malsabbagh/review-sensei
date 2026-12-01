@@ -15,13 +15,20 @@
    (`OLLAMA_API_KEY`, `OPENROUTER_API_KEY`, or `OPENAI_API_KEY`).
    The repository owner supplies runner capacity and pays for inference.
 3. Apply the settings for the caller below to the default branch. For a v6
-   setup PR, confirm the operator has admitted the installation and completed
-   the drain before merging. Then open a **new, non-draft PR from a branch in
-   the same repository** with a small text change.
+   setup PR, inspect the `# ReviewSensei v6 enrollment receipt:` header in
+   `.github/workflows/review-sensei-review.yml` and confirm with the App
+   operator that the receipt is recorded in `V6_NEW_INSTALL_ONBOARDING.activations`,
+   the v5 writer fence is active, and the 1-hour post-`fenced_at` drain window
+   has completed (verified via `/github/v6/lease/status` and v5 write refusal in
+   the [v6 onboarding procedure](v6-new-install-onboarding.md#rollout-sequence))
+   before merging. If merged before admission and drain complete, the runner
+   refuses coordinator access with `v6_lease_unauthorized_tuple`. Once merged,
+   open a **new, non-draft PR from a branch in the same repository** with a
+   small text change.
 
 | Reusable workflow in the caller | Settings for a first review | Where to look |
 | --- | --- | --- |
-| `review-sensei-v6.yml@v6` | Keep the generated `github.automatic_reviews: true` and `github.writes: false`. The coordinator admits read-only analysis for the PR head. | Open the **ReviewSensei review** Actions run. Its job summary shows **ReviewSensei read-only review** with the head SHA and review text. The PR receives no review or check in this mode. |
+| `review-sensei-v6.yml@v6` | Keep the generated `github.automatic_reviews: true` and `github.writes: false` (v6-specific read-only analysis; v5 requires `github.writes: true`). The coordinator admits read-only analysis for the PR head. | Open the **ReviewSensei review** Actions run. Its job summary shows **ReviewSensei read-only review** with the head SHA and review text. The PR receives no review or check in this mode. |
 | `review-sensei-run.yml@v5` | The public v5 workflow gates its review jobs on `github.writes: true`. Choose `github.reviews: advisory` for a first App-authored review without automatic approval. Keep automatic reviews on. | Look for the review on the PR. The caller handles OIDC and the broker-attested PR session ledger. With writes off, bootstrap can finish while the review jobs are skipped. |
 
 For manual Actions setup on v5, take the **complete caller** from
@@ -34,8 +41,10 @@ enrollment receipt. Its installation and cleanup follow the
 
 If the run waits for a runner, check its labels and online status. If the
 planner skips the review, check the caller channel, event, and policy on the
-default branch. If the coordinator holds admission, ask the App operator to
-check enrollment for this repository and PR head.
+default branch. If the coordinator holds admission (for example,
+`v6_lease_unauthorized_tuple` in the Actions run summary), ask the App operator
+to verify the setup PR's enrollment receipt, `fenced_at` drain completion, and
+PR head in `V6_NEW_INSTALL_ONBOARDING.activations`.
 
 ## From npm (launcher)
 
@@ -82,7 +91,7 @@ Repair actions:
 | `stages`/`categories` action | Point `--stages-dir`/`--categories-dir` at trusted-base directories that contain valid JSON, not a PR-head copy. |
 | `provider-mode` action | Select `inference.backend` in `.reviewsensei.yml` (`local-ollama`, `cloud-ollama`, `openrouter`, or `openai-compatible`). |
 | `endpoint` action | Start local Ollama, or check the configured `advanced.endpoint.base_url` against the selected backend. |
-| `model` action | `ollama pull` the configured model. |
+| `model` action | For `local-ollama`, run `ollama pull <model>` on the Ollama runner; for `cloud-ollama`, `openrouter`, or `openai-compatible`, set a valid `inference.model` (or `REVIEWSENSEI_MODEL`) and configure the backend's API key (`OLLAMA_API_KEY`, `OPENROUTER_API_KEY`, or `OPENAI_API_KEY`). |
 | `repository-metadata` action | Use a read-only `GITHUB_TOKEN` you already have; doctor never mints a broker token. |
 | `compatibility` action | Supply a validated compatibility manifest path. |
 

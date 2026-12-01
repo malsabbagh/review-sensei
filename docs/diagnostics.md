@@ -47,12 +47,15 @@ and exits 2, even when its package/provider checks pass. `plan` includes
 `session-ledger-required` in `skip_reasons`. Its `status=ready` means it
 could analyze the diff. A one-shot `review-sensei --diff pr.patch` can run
 without a ledger. The v5 Actions workflow supplies its broker-attested
-`--github-session-ledger`. The v6 read-only runner asks the coordinator for
-admission for the PR head.
+`--github-session-ledger` (so a missing-ledger `status=action` means you are
+running the bare local CLI without that flag, not that a hosted v5 install is
+broken; see [first-review instructions](installation.md#first-review-on-github)).
+The v6 read-only runner asks the coordinator for admission for the PR head.
 
 For a persistent local review, run the following from a feature branch with
-a prepared `pr.patch`. This example uses a disposable ledger and a local
-PR identity. Supply your own repository and PR number to keep a real session.
+a prepared `pr.patch`. This example writes session state into a disposable
+directory; use a persistent directory (and your own repository and PR number) to
+keep state across runs.
 
 ```bash
 ledger=$(mktemp -d)
@@ -63,9 +66,10 @@ review-sensei doctor --session-ledger "$ledger" \
   --repository example/project --pull-request 1 --json
 ```
 
-On the clean first-review fixture, the second command reported
-`automation-admission: pass` and exited `0`. For another PR or head, read
-the returned admission reason. The diagnostic commands only inspect state.
+On the clean first-review fixture, the first command writes the session ledger
+and the second reports `automation-admission: pass` and exits `0`. For another
+PR or head, read the returned admission reason. The diagnostic commands (`doctor`
+and `plan`) only inspect state without mutating the ledger.
 
 Offline runs do not open sockets. Passing `--network` enables read-only probes
 that distinguish:

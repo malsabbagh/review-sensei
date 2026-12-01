@@ -69,11 +69,14 @@ review-sensei --diff pr.patch --format json --output review.json
 ```
 
 Open `review.json` for the summary and findings. Exit `0` means the review
-completed without required fixes, `1` means it found required fixes, and
-`2` means the review needs attention. This one-shot review uses the local
-model and needs no GitHub identity or session ledger. On a clean install,
-`review-sensei doctor --json` can report `package: pass` and exit `2` for
-`automation-admission`, which checks session-backed automation.
+completed with no required fixes or required decisions, `1` means it completed
+with required fixes remaining, and `2` means it could not complete or requires
+a human decision (see the [CLI exit contract](docs/public-contracts.md#cli-contract),
+verified in `tests/test_local_cli_contract.py`). This one-shot review uses the
+local model and needs no GitHub identity or session ledger. Before creating a
+session ledger, `review-sensei doctor --json` is expected to report
+`package: pass` and exit `2` for `automation-admission` because that check
+inspects session-backed PR automation rather than one-shot local reviews.
 
 A repository can select its backend in a root `.reviewsensei.yml` file.
 

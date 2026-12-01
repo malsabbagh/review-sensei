@@ -112,11 +112,23 @@ class SiteManifestValidationTests(unittest.TestCase):
     def test_cli_only_provider_without_distribution_label_is_rejected(self) -> None:
         document = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
         schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
-        for entry in document["providers"]:
-            if entry["id"] == "openai-compatible":
-                entry["workflow_support"]["reusable_workflow"] = False
-                entry["status_labels"] = ["implemented-on-main", "supported"]
-        with self.assertRaises(validate_module.SiteManifestError):
+        target = next(
+            entry
+            for entry in document["providers"]
+            if entry["id"] == "openai-compatible"
+        )
+        target["workflow_support"]["reusable_workflow"] = False
+        target["workflow_support"]["provider_mode"] = None
+        target["status_labels"] = [
+            "implemented-on-main",
+            "available-in-distribution",
+        ]
+        validate_module.validate_site_manifest(document, root=ROOT, schema=schema)
+        target["status_labels"] = ["implemented-on-main", "supported"]
+        with self.assertRaisesRegex(
+            validate_module.SiteManifestError,
+            r"CLI-only provider 'openai-compatible' must include available-in-distribution",
+        ):
             validate_module.validate_site_manifest(document, root=ROOT, schema=schema)
 
     def test_missing_npm_launcher_is_rejected(self) -> None:

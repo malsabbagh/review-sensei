@@ -202,7 +202,7 @@ details.path-accordion .accordion-body{padding:0 18px 18px}
             <td><strong>Analysis</strong></td>
             <td><code>github.automatic_reviews</code></td>
             <td class="opt">true</td>
-            <td>Starts review of an eligible, non-draft PR from the same repository when writes are enabled.</td>
+            <td>On v5, starts review of an eligible, non-draft PR from the same repository when <code>github.writes: true</code>. (An admitted v6 caller runs read-only analysis with <code>github.writes: false</code>.)</td>
             <td>Set <code>false</code> to choose a PR through manual dispatch. Use CLI <code>plan</code> for an offline preview.</td>
           </tr>
           <tr>
@@ -278,7 +278,7 @@ details.path-accordion .accordion-body{padding:0 18px 18px}
         <h4>Setup steps</h4>
         <ol class="steps">
           <li><strong>Provision inference.</strong> For the generated defaults, start Ollama and run <code>ollama pull qwen3.5:4b</code> on the labelled runner. For a hosted backend, select it in <code>.reviewsensei.yml</code>, remove the generated local model or select a compatible one, and configure its secret.</li>
-          <li><strong>Check the channel.</strong> For <code>review-sensei-v6.yml@v6</code>, confirm enrollment and drain with the App operator before merging the setup PR. Keep writes off for the first review. For <code>review-sensei-run.yml@v5</code>, set <code>github.writes: true</code> and choose <code>github.reviews: advisory</code> for publication without automatic approval.</li>
+          <li><strong>Check the channel.</strong> For <code>review-sensei-v6.yml@v6</code> (operator-gated channel), confirm the setup PR's <code># ReviewSensei v6 enrollment receipt:</code> is admitted in <code>V6_NEW_INSTALL_ONBOARDING.activations</code> and the 1-hour drain completed before merging, and keep writes off for the first review. For <code>review-sensei-run.yml@v5</code> (available immediately without operator admission), set <code>github.writes: true</code> and choose <code>github.reviews: advisory</code> for publication without automatic approval.</li>
           <li><strong>Open a new, non-draft PR</strong> from the same repository after setup is on the default branch. Use a small text change and check the output for the channel above.</li>
         </ol>
         <div class="command-wrap">
@@ -317,6 +317,8 @@ curl --fail --location --output .github/workflows/review-sensei-review.yml \
         <div class="command-wrap">
           <pre class="command" id="cmd-v5-policy"># .reviewsensei.yml for a v5 advisory review with local Ollama
 schema: 1
+inference:
+  backend: local-ollama
 github:
   automatic_reviews: true
   writes: true
@@ -344,7 +346,7 @@ review-sensei doctor --json</pre>
           <div class="meta-item"><dt>Credential names</dt><dd><code>OLLAMA_API_KEY</code> (cloud), <code>OPENROUTER_API_KEY</code> (OpenRouter), <code>OPENAI_API_KEY</code> (OpenAI-compatible), <code>REVIEWSENSEI_PROVIDER</code>, <code>REVIEWSENSEI_MODEL</code>.</dd></div>
           <div class="meta-item"><dt>Compute / inference cost</dt><dd>Your machine plus model inference. <code>doctor</code> and <code>plan</code> perform zero provider calls.</dd></div>
           <div class="meta-item"><dt>Enabled writes</dt><dd>None from CLI alone.</dd></div>
-          <div class="meta-item"><dt>First-success output</dt><dd>Read the summary and findings in <code>review.json</code>. Exit <code>0</code> means no required fixes, <code>1</code> means required fixes, and <code>2</code> means the review needs attention.</dd></div>
+          <div class="meta-item"><dt>First-success output</dt><dd>Read the summary and findings in <code>review.json</code>. Exit <code>0</code> means no required fixes or required decisions, <code>1</code> means required fixes remain, and <code>2</code> means the review could not complete or requires a human decision.</dd></div>
         </dl>
         <div class="command-wrap">
           <pre class="command" id="cmd-cli-pip">python3 -m venv .venv
@@ -360,7 +362,7 @@ npx --yes @reviewsensei/cli@0.9.0 prepare-diff \
 npx --yes @reviewsensei/cli@0.9.0 --diff pr.patch --format json --output review.json<!-- release-installation:cli-npm:end --></pre>
           <button class="copy" type="button" data-copy="cmd-cli-npm" aria-label="Copy npm launcher commands">Copy</button>
         </div>
-        <p style="color:#a4a8a5">With the Python CLI installed, use your base branch in place of <code>main</code> if it differs. Both <code>doctor</code> and <code>plan</code> are offline. A fresh <code>review-sensei doctor --json</code> can exit <code>2</code> with <code>package: pass</code> and <code>automation-admission: action</code>. A one-shot local review needs no session ledger. See the <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/diagnostics.md">session diagnostics</a> for persistent reviews.</p>
+        <p style="color:#a4a8a5">With the Python CLI installed, use your base branch in place of <code>main</code> if it differs. Both <code>doctor</code> and <code>plan</code> are offline: <code>plan</code> requires only <code>--diff</code> for a ready local preview (<code>--repository</code>, <code>--pull-request</code>, <code>--base-sha</code>, and <code>--head-sha</code> are optional). A fresh <code>review-sensei doctor --json</code> is expected to exit <code>2</code> with <code>package: pass</code> and <code>automation-admission: action</code> before any session ledger exists; a one-shot local review needs no ledger. See <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/diagnostics.md">session diagnostics</a> only for persistent multi-round local reviews.</p>
         <div class="command-wrap">
           <pre class="command" id="cmd-cli-plan">review-sensei prepare-diff --repository . --base-ref main --head-ref HEAD --output pr.patch
 review-sensei plan --diff pr.patch --json</pre>
@@ -444,7 +446,8 @@ review-sensei plan --diff pr.patch --json</pre>
     tab.focus();
   }
   function selectLinkedPanel(){
-    const tab = tabs.find(t => "#" + t.getAttribute("aria-controls") === window.location.hash);
+    const hash = window.location.hash;
+    const tab = tabs.find(t => "#" + t.getAttribute("aria-controls") === hash || "#" + t.id === hash);
     if(tab) selectTab(tab);
   }
   selectLinkedPanel();

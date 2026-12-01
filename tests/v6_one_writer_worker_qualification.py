@@ -4801,6 +4801,8 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             cwd_p = self.tmp_path / f"cwd-56-{tag}"
             cwd_p.mkdir()
             event_args = []
+            # Event planning (v6_workflow_event) does not consume provider keys;
+            # OPENAI_API_KEY is supplied only to the runner environment below.
             event_env: dict[str, str] = {}
             if expected_diag is None:
                 event = cwd_p / "event.json"
@@ -4853,9 +4855,21 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                     check=True,
                     timeout=30,
                 )
-                plan = dict(
-                    line.split("=", 1) for line in plan_file.read_text().splitlines()
+                self.assertTrue(
+                    plan_file.is_file(),
+                    f"v6_workflow_event did not write GITHUB_OUTPUT file at {plan_file}",
                 )
+                plan: dict[str, str] = {}
+                for raw_line in plan_file.read_text(encoding="utf-8").splitlines():
+                    if not raw_line.strip():
+                        continue
+                    self.assertIn(
+                        "=",
+                        raw_line,
+                        f"unexpected non-key=value line in {plan_file}: {raw_line!r}",
+                    )
+                    key, value = raw_line.split("=", 1)
+                    plan[key] = value
                 self.assertEqual(plan["enabled"], "true")
                 self.assertEqual(plan["head_sha"], HEAD_SHA)
                 self.assertEqual(plan["credential"], "OPENAI_API_KEY")
