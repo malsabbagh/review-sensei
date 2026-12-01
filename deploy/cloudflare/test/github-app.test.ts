@@ -1631,15 +1631,25 @@ describe("v6 onboarding for post-cutover installation events", () => {
   it("checks the rendered caller and rejects the legacy workflow on the v6 channel", async () => {
     const generated = buildV6SetupFiles("v6");
     const changed = { ...generated[0], content: generated[0].content.replace("      repository_id:", "      model:") };
-    const renderer = vi.spyOn(setupContent, "buildV6SetupFiles").mockReturnValue([changed, ...generated.slice(1)]);
-    try {
-      for (const runtime of [{ ...env(), V6_WORKFLOW_TAG: "v6" }, { ...env(), PUBLIC_WORKFLOW_TAG: "v6" }]) {
-        const fake = new FakeGitHub();
-        await expect(new GitHubSetupService(runtime, fake).process(delivery())).rejects.toThrow("v6_setup_caller_contract_mismatch");
-        expect(fake.requests.filter(request => request.method !== "GET")).toEqual([]);
+    const midFileReceipt = {
+      ...generated[0],
+      content:
+        generated[0].content +
+        "# ReviewSensei v6 installation ID: 12\n" +
+        "# ReviewSensei v6 repository ID: 34\n" +
+        `# ReviewSensei v6 enrollment receipt: ${"a".repeat(43)}\n`,
+    };
+    for (const candidate of [changed, midFileReceipt]) {
+      const renderer = vi.spyOn(setupContent, "buildV6SetupFiles").mockReturnValue([candidate, ...generated.slice(1)]);
+      try {
+        for (const runtime of [{ ...env(), V6_WORKFLOW_TAG: "v6" }, { ...env(), PUBLIC_WORKFLOW_TAG: "v6" }]) {
+          const fake = new FakeGitHub();
+          await expect(new GitHubSetupService(runtime, fake).process(delivery())).rejects.toThrow("v6_setup_caller_contract_mismatch");
+          expect(fake.requests.filter(request => request.method !== "GET")).toEqual([]);
+        }
+      } finally {
+        renderer.mockRestore();
       }
-    } finally {
-      renderer.mockRestore();
     }
   });
 

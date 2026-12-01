@@ -469,7 +469,14 @@ def apply_migration(
             return replace(info, status="unmanaged_workflow")
         existing_bytes = wf_file.read_bytes()
         target_bytes = caller_text.encode("utf-8")
-        if existing_bytes == target_bytes:
+        try:
+            existing_text = existing_bytes.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            return replace(info, status="unmanaged_workflow")
+        if (
+            existing_bytes == target_bytes
+            or _RECEIPT_HEADER.sub("", existing_text, count=1) == caller_text
+        ):
             return RepoInspection(
                 repo=info.repo,
                 default_branch=info.default_branch,

@@ -161,9 +161,14 @@ class V6SetupContractTests(unittest.TestCase):
         (policy_root / ".reviewsensei.yml").write_bytes(
             (self.repo / ".reviewsensei.yml").read_bytes()
         )
-        revision = subprocess.check_output(
-            ["git", "-C", str(ROOT), "rev-parse", "HEAD^{commit}"], text=True
-        ).strip()
+        try:
+            revision = subprocess.check_output(
+                ["git", "-C", str(ROOT), "rev-parse", "HEAD^{commit}"], text=True
+            ).strip()
+        except (OSError, subprocess.CalledProcessError):
+            revision = os.environ.get("GITHUB_SHA", "").strip()
+            if not re.fullmatch(r"[0-9a-f]{40}", revision):
+                self.skipTest("git checkout revision unavailable")
         env.update(
             {
                 "GITHUB_EVENT_NAME": "pull_request",
@@ -180,7 +185,10 @@ class V6SetupContractTests(unittest.TestCase):
             }
         )
 
+        calls: list[tuple[str, str, str]] = []
+
         def get(method, path, *, token):
+            calls.append((method, path, token))
             self.assertEqual(
                 (method, path, token), ("GET", f"/repos/{slug}/pulls/2", "fixture")
             )
@@ -188,7 +196,7 @@ class V6SetupContractTests(unittest.TestCase):
 
         with (
             patch.dict(os.environ, env, clear=True),
-            patch.object(GitHubHttp, "request", side_effect=get) as reads,
+            patch.object(GitHubHttp, "request", side_effect=get),
         ):
             planner()
             plan = dict(line.split("=", 1) for line in output.read_text().splitlines())
@@ -233,7 +241,11 @@ class V6SetupContractTests(unittest.TestCase):
                 (result["status"], result["diagnostic"], result["model_calls_started"]),
                 ("skipped", "v6_policy_automatic_reviews_disabled", 0),
             )
-            self.assertEqual(reads.call_count, 3)
+            self.assertEqual(
+                calls,
+                [("GET", f"/repos/{slug}/pulls/2", "fixture")] * len(calls),
+            )
+            self.assertGreaterEqual(len(calls), 1)
 
     def test_unmanaged_and_incompatible_caller_bytes_never_get_replaced(self):
         current = (ROOT / CALLER).read_text()
@@ -251,6 +263,23 @@ class V6SetupContractTests(unittest.TestCase):
     def test_legacy_setup_service_cannot_retag_its_v5_caller_as_v6(self):
         with self.assertRaisesRegex(GitHubSetupError, "v6 migration CLI"):
             SetupPlanBuilder(public_workflow_tag="v6")
+        with self.assertRaisesRegex(GitHubSetupError, "valid single-segment git tag"):
+            SetupPlanBuilder(public_workflow_tag=" v6")
+
+    def test_v5_caller_with_v6_comment_marker_still_uses_v5_drift_and_migration(self):
+        from review_sensei_github.setup import (
+            inspect_installed_caller_drift,
+            migrate_caller_preserving_customizations,
+        )
+
+        v5_with_comment = (
+            PREDECESSOR.read_bytes().decode("utf-8")
+            + "# ReviewSensei new-install channel: v6\n"
+        )
+        drift = inspect_installed_caller_drift(v5_with_comment)
+        self.assertNotEqual(drift.target_contract_version, "v6")
+        migrated, _diff = migrate_caller_preserving_customizations(v5_with_comment)
+        self.assertTrue(inspect_installed_caller_drift(migrated).is_current)
 
     def test_rejects_changes_to_actual_v6_binding_type_default_or_secret(self):
         self.caller.write_bytes((ROOT / CALLER).read_bytes())

@@ -2107,11 +2107,12 @@ class SetupPlanBuilder:
             raise GitHubSetupError("Setup branch name is invalid")
         if not title.strip():
             raise GitHubSetupError("Setup pull request title must be non-empty")
-        if not legacy_v3 and public_workflow_tag == "v6":
+        validated_tag = _validate_public_workflow_tag(public_workflow_tag)
+        if not legacy_v3 and validated_tag == "v6":
             raise GitHubSetupError(
                 "use the v6 Worker or the v6 migration CLI for a v6 setup proposal"
             )
-        self.public_workflow_tag = _validate_public_workflow_tag(public_workflow_tag)
+        self.public_workflow_tag = validated_tag
         self._legacy_v3 = legacy_v3
         self.public_workflow_sha: str | None
         if legacy_v3:
@@ -3230,6 +3231,10 @@ def _extract_caller_customizations(content: str) -> dict[str, object]:
 
 
 _V6_CALLER_REF = f"{PUBLIC_REPOSITORY}/.github/workflows/review-sensei-v6.yml@"
+_V6_CALLER_USES_RE = re.compile(
+    rf"^[ \t]*(?:-[ \t]*)?uses:[ \t]*{re.escape(_V6_CALLER_REF)}",
+    re.MULTILINE,
+)
 _V6_RECEIPT_HEADER = re.compile(
     r"\A# ReviewSensei v6 installation ID: [1-9][0-9]*\n"
     r"# ReviewSensei v6 repository ID: [1-9][0-9]*\n"
@@ -3255,18 +3260,23 @@ def inspect_installed_caller_drift(
 
     _validate_public_workflow_tag(public_workflow_tag)
     setup_version = _setup_marker_version(content)
-    if (
-        public_workflow_tag == "v6"
-        or _V6_CALLER_REF in content
-        or "# ReviewSensei new-install channel: v6" in content
-    ):
-        current = _V6_RECEIPT_HEADER.sub("", content, count=1) == _v6_caller()
+    if _V6_RECEIPT_HEADER.sub("", content, count=1) == _v6_caller():
         return CallerDriftReport(
             setup_version=setup_version,
-            contract_version="v6" if current else "unknown",
+            contract_version="v6",
             target_contract_version="v6",
-            is_current=current,
-            stale_sections=() if current else ("v6_caller",),
+            is_current=True,
+            stale_sections=(),
+            recovery_inputs_enabled=False,
+            customizations={},
+        )
+    if public_workflow_tag == "v6" or _V6_CALLER_USES_RE.search(content):
+        return CallerDriftReport(
+            setup_version=setup_version,
+            contract_version="unknown",
+            target_contract_version="v6",
+            is_current=False,
+            stale_sections=("v6_caller",),
             recovery_inputs_enabled=False,
             customizations={},
         )

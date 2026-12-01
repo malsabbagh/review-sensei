@@ -254,9 +254,17 @@ class MigrateRepoToV6Tests(unittest.TestCase):
         bad_template.write_bytes(
             canonical.replace("      repository_id:", "      model:").encode("utf-8")
         )
+        receipt_header = (
+            "# ReviewSensei v6 installation ID: 12\n"
+            "# ReviewSensei v6 repository ID: 34\n"
+            f"# ReviewSensei v6 enrollment receipt: {'a' * 43}\n"
+        )
         for case, expected in (
             ("managed", "pr_created"),
             ("current", "already_v6"),
+            ("migrated_during_clone", "already_v6"),
+            ("receipt_migrated_during_clone", "already_v6"),
+            ("midfile_receipt_during_clone", "unmanaged_workflow"),
             ("custom", "unmanaged_workflow"),
             ("future", "unmanaged_workflow"),
             ("edited_during_clone", "unmanaged_workflow"),
@@ -271,17 +279,18 @@ class MigrateRepoToV6Tests(unittest.TestCase):
                 "future": predecessor.replace("setup version: 5", "setup version: 9"),
                 "current": canonical,
             }.get(case, predecessor)
+            cloned_workflow = {
+                "edited_during_clone": workflow + "# changed\n",
+                "migrated_during_clone": canonical,
+                "receipt_migrated_during_clone": receipt_header + canonical,
+                "midfile_receipt_during_clone": canonical + receipt_header,
+            }.get(case, workflow)
             mutations = []
 
             def clone(_repo, _base, directory):
                 path = directory / self.mod.WORKFLOW_PATH
                 path.parent.mkdir(parents=True)
-                path.write_bytes(
-                    (
-                        workflow
-                        + ("# changed\n" if case == "edited_during_clone" else "")
-                    ).encode("utf-8")
-                )
+                path.write_bytes(cloned_workflow.encode("utf-8"))
                 (directory / self.mod.CONFIG_PATH).write_bytes(operator.encode("utf-8"))
                 (directory / self.mod.UNINSTALL_PATH).write_bytes(
                     b"# operator cleanup\n"
