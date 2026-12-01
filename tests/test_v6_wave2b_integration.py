@@ -1876,12 +1876,13 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         instances = self._seed_review_envelope_and_thread(comments=comments)
         first, second = (t["comments"]["nodes"][0] for t in self.pr.review_threads)
         for root, comment in zip((first, second), comments):
-            prose, _, group = root["body"].rsplit("\n\n", 2)
-            self.assertEqual(prose, comment.body)
+            _, _, group = root["body"].rsplit("\n\n", 2)
             self.assertIn("human=true", group)
-            root["body"] = f"{prose}\n\n{group}"
-        first["body"] = first["body"].replace(
-            "\n\n", "\n\n<!-- reviewsensei:instance:v1 incomplete -->\n\n"
+            # Group-only v2 roots predate the styled and instance-marked writer.
+            root["body"] = f"{comment.body}\n\n{group}"
+        prose, group = first["body"].rsplit("\n\n", 1)
+        first["body"] = (
+            f"{prose}\n\n<!-- reviewsensei:instance:v1 incomplete -->\n\n{group}"
         )
         targets = " ".join(assign_finding_identifiers(instances).values())
         self.source_comment.update(id=726, body=f"@reviewsensei override {targets}")

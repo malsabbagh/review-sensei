@@ -13,14 +13,25 @@ from review_sensei_github.errors import (
     GitHubHTTPTransientError,
     GitHubResponseTooLargeError,
 )
+from review_sensei_github.publication import (
+    finding_instance_from_body,
+    finding_publication_scope,
+)
 from review_sensei_github.v6_coordinator_client import build_v6_slot_key
 from review_sensei_github.v6_credential_matrix import (
     WORKFLOW_READ_ONLY_SCOPES,
     GitHubEventKind,
     RepositoryVisibility,
 )
-from review_sensei_github.v6_fresh_analysis import _review_result_to_unresolved_payload
+from review_sensei_github.v6_fresh_analysis import (
+    _review_result_to_unresolved_payload,
+    v6_inline_comment_body,
+)
 from review_sensei_github.v6_pagination import NoProgressGuard
+from review_sensei_github.v6_post_delivery import (
+    _receipted_inline_findings,
+    _reconstruct_review_result,
+)
 from review_sensei_github.v6_recovery_engine import (
     RecoveryCompleted,
     RecoveryHold,
@@ -38,8 +49,11 @@ from review_sensei_github.v6_recovery_ledger import (
 )
 from review_sensei_github.v6_transport import DualCredentialGitHubClient
 
+from review_sensei.human_assessment import finding_instance_fingerprint
 from review_sensei.models import ReviewComment, ReviewResult
 from review_sensei.presentation import render_markdown_finding, render_review_markdown
+from review_sensei.review_verdict import ReviewVerdict, comment_selection_digest
+from review_sensei.validation import DEFAULT_REVIEW_LIMITS
 from tests.test_v6_one_writer_runner import (
     APP_ID,
     HEAD_A,
@@ -53,6 +67,21 @@ from tests.test_v6_one_writer_runner import (
     _ScriptedTransport,
     _SimulatedPRSurface,
 )
+
+
+def _legacy_envelope(envelope, findings, *, marked=False):
+    """Recreate the pre-overview writer for tests that restore historical rows."""
+    legacy = dict(envelope)
+    legacy.pop("github_overview_v1")
+    candidates = []
+    for row, finding in zip(legacy["comments"], findings, strict=True):
+        body = finding.body
+        if marked:
+            _, instance, marker = row["body"].rsplit("\n\n", 2)
+            body = body.replace("<!-- reviewsensei:", "&lt;!-- reviewsensei:")
+            body = f"{body}\n\n{instance}\n\n{marker}"
+        candidates.append({**row, "body": body})
+    return {**legacy, "comments": candidates}
 
 
 class V6NativeReviewPlacementTests(unittest.TestCase):
@@ -92,6 +121,253 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
             expected_app_id=APP_ID,
         )
         return engine, request, reads, writes
+
+    def publish_saved(self, envelope):
+        pr = _SimulatedPRSurface()
+        pr.native_review_diff = (
+            "diff --git a/rows.py b/rows.py\n--- a/rows.py\n+++ b/rows.py\n"
+            "@@ -0,0 +1 @@\n+return rows[:-1]\n"
+        )
+        record = _make_unresolved(findings=(envelope,))
+        pr.add_comment(format_v6_record_marker(record))
+        engine, request, _, writes = self.fixture(pr)
+        outcome = engine.recover_and_publish(request)
+        self.assertIsInstance(outcome, RecoveryCompleted)
+        self.assertEqual(outcome.model_calls_started, 0)
+        (native,) = [
+            c["body"]
+            for c in writes.calls
+            if c["method"] == "POST" and c["path"].endswith("/reviews")
+        ]
+        self.assertEqual((native["event"], native["commit_id"]), ("COMMENT", HEAD_A))
+        visible, marker = native["body"].rsplit("\n\n", 1)
+        self.assertEqual(
+            marker,
+            f"<!-- reviewsensei:v6:effect op=op-1 sha256={record.payload_sha256} -->",
+        )
+        return visible, native["comments"], pr
+
+    def test_status_and_coverage_in_native_review(self):
+        for status, heading in (
+            ("complete", "ℹ️ Analysis complete"),
+            ("incomplete", "⏸️ Incomplete review"),
+            ("summary-only", "ℹ️ Summary only"),
+            ("partial", "◐ Partial review"),
+        ):
+            with self.subTest(status=status):
+                inventory = (
+                    [{"path": "sample.bin", "disposition": "binary"}]
+                    if status == "partial"
+                    else []
+                )
+                rows, _ = _review_result_to_unresolved_payload(
+                    ReviewResult(
+                        "Review notes from the fixture.",
+                        (),
+                        "fixture",
+                        review_status=status,
+                    ),
+                    diff_sha256="e" * 64,
+                    file_inventory=inventory,
+                )
+                body, comments, _ = self.publish_saved(rows[0])
+                coverage = (
+                    "\n\n**Coverage** · 1 file with unreviewed changes"
+                    if inventory
+                    else ""
+                )
+                self.assertEqual(
+                    body,
+                    f"## {heading} · ReviewSensei\n\n**Reported here** · 0 findings{coverage}\n\nReview notes from the fixture.",
+                )
+                self.assertEqual(comments, [])
+
+    def test_native_overview_counts_displayed_findings_and_keeps_unknown_counts_out(
+        self,
+    ):
+        comments = (
+            ReviewComment(
+                "rows.py",
+                1,
+                "Keep the final row.",
+                blocking=False,
+                effective_blocking=True,
+            ),
+            ReviewComment("rows.py", 1, "Choose the output order.", needs_human=True),
+            ReviewComment(
+                "rows.py",
+                1,
+                "Include an example.",
+                severity="high",
+                effective_blocking=False,
+            ),
+        )
+        result = ReviewResult(
+            "Notes.\n\n### From the provider",
+            comments,
+            "fixture",
+            review_status="complete",
+        )
+        carried = {
+            "path": "earlier.py",
+            "line": 2,
+            "body": "Check the previous row.",
+            "blocking": True,
+            "fingerprint": "a" * 64,
+        }
+        rows, _ = _review_result_to_unresolved_payload(
+            result,
+            diff_sha256="e" * 64,
+            carried_forward_findings=(carried, carried),
+            publication_scope=(REPO_ID, PR_NUMBER, HEAD_A, HEAD_B),
+        )
+        body, inline, _ = self.publish_saved(rows[0])
+        self.assertTrue(
+            body.startswith(
+                "## ⚠️ Action needed · ReviewSensei\n\n**Reported here** · 1 required fix · 1 required decision · 1 optional finding"
+                "\n\n**Carried forward** · 1 required fix\n\n### Required fixes"
+            )
+        )
+        self.assertLess(
+            body.index("### Carried-forward required fixes"),
+            body.index("### Optional findings"),
+        )
+        self.assertTrue(
+            body.endswith("### Review notes\n\nNotes.\n\n\\### From the provider")
+        )
+        self.assertEqual(
+            [c["body"].rsplit("\n\n", 2)[0] for c in inline],
+            [
+                "🔧 **Required fix**\n\n**Keep the final row.**",
+                "💬 **Required decision**\n\n**Choose the output order.**",
+                "ℹ️ **Optional finding** · high severity\n\n**Include an example.**",
+            ],
+        )
+        verdict = ReviewVerdict(
+            "c" * 64, comment_selection_digest(()), unselected_blocking_defect=True
+        )
+        rows, _ = _review_result_to_unresolved_payload(
+            replace(result, comments=(), review_verdict=verdict), diff_sha256="e" * 64
+        )
+        held, _, _ = self.publish_saved(rows[0])
+        self.assertTrue(
+            held.startswith(
+                "## ⚠️ Action needed · ReviewSensei\n\n**Reported here** · 0 findings\n\n**Outside the displayed findings** · required fixes"
+            )
+        )
+        rows, _ = _review_result_to_unresolved_payload(
+            result, diff_sha256="e" * 64, advisory=True
+        )
+        advisory, _, _ = self.publish_saved(rows[0])
+        self.assertTrue(advisory.startswith("## ℹ️ Advisory review"))
+        self.assertIn("Merge enforcement is disabled", advisory)
+
+    def test_scoped_inline_display_is_bound_to_receipt_in_both_formats(self):
+        finding = ReviewComment(
+            "rows.py",
+            1,
+            "The final row is skipped.\n\nReturn all rows in input order.\n<!-- reviewsensei:sample -->",
+            severity="high",
+            effective_blocking=True,
+            defect_kind="missing_last_row",
+            evidence_id="CASE-7",
+        )
+        scope = (REPO_ID, PR_NUMBER, HEAD_A, HEAD_B)
+        rows, _ = _review_result_to_unresolved_payload(
+            ReviewResult(
+                "Checked the final row.",
+                (finding,),
+                "fixture",
+                review_status="complete",
+            ),
+            diff_sha256="e" * 64,
+            publication_scope=scope,
+        )
+        old = _legacy_envelope(rows[0], (finding,), marked=True)
+        expected_detail = finding.body.replace(
+            "<!-- reviewsensei:", "&lt;!-- reviewsensei:"
+        )
+        classified = (
+            "🔧 **Required fix** · high severity\n\n**Missing Last Row**\n\n"
+            + expected_detail
+            + "\n\n**Evidence** · CASE-7"
+        )
+        (row,) = rows[0]["comments"]
+        edited = {
+            **row,
+            "body": row["body"].replace("**Required fix**", "**Optional finding**", 1),
+        }
+        for envelope, expected, original in (
+            (old, expected_detail, finding),
+            (rows[0], classified, finding),
+            (
+                {**rows[0], "comments": [edited]},
+                classified.replace("**Required fix**", "**Optional finding**", 1),
+                None,
+            ),
+        ):
+            with self.subTest(display=expected):
+                _, (inline,), pr = self.publish_saved(envelope)
+                body = inline["body"]
+                self.assertEqual(body.rsplit("\n\n", 2)[0], expected)
+                self.assertEqual(
+                    body.rsplit("\n\n", 2)[1:],
+                    old["comments"][0]["body"].rsplit("\n\n", 2)[1:],
+                )
+                self.assertEqual(
+                    finding_instance_from_body(body),
+                    finding_instance_fingerprint(finding),
+                )
+                self.assertEqual(finding_publication_scope(body), (*scope, True, None))
+                records = [
+                    r for c in pr.comments for r in extract_v6_record_markers(c["body"])
+                ]
+                matched = _receipted_inline_findings(
+                    repository=f"{OWNER}/{REPO}",
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    review=pr.reviews[0],
+                    records=records,
+                )
+                self.assertEqual(matched, {("rows.py", 1, "RIGHT", body): original})
+
+    def test_overview_and_inline_labels_preserve_original_byte_boundaries(self):
+        result = ReviewResult(
+            "x" * DEFAULT_REVIEW_LIMITS.max_summary_bytes,
+            (),
+            "fixture",
+            review_status="complete",
+        )
+        rows, _ = _review_result_to_unresolved_payload(result, diff_sha256="e" * 64)
+        rebuilt, valid = _reconstruct_review_result(rows)
+        self.assertTrue(valid)
+        self.assertEqual(rebuilt.review_status, "complete")
+
+        scope = (REPO_ID, PR_NUMBER, HEAD_A, HEAD_B)
+        comment = ReviewComment("rows.py", 1, "x")
+        marker_size = (
+            len(v6_inline_comment_body(comment, result, scope, styled=False).encode())
+            - 1
+        )
+        budget = DEFAULT_REVIEW_LIMITS.max_comment_body_bytes - marker_size
+        for extra in (0, 1):
+            finding = replace(
+                comment, body="é" * (budget // 2) + "x" * (budget % 2 + extra)
+            )
+            row = v6_inline_comment_body(finding, result, scope)
+            self.assertEqual(
+                len(row.encode()), DEFAULT_REVIEW_LIMITS.max_comment_body_bytes + extra
+            )
+            self.assertEqual(
+                row, v6_inline_comment_body(finding, result, scope, styled=False)
+            )
+
+        # An unscoped legacy anchor identifies the finding by its original bytes.
+        for prose in ("Keep the row.", "**Keep the row.**"):
+            self.assertEqual(
+                v6_inline_comment_body(replace(comment, body=prose), result, None),
+                prose,
+            )
 
     def test_fresh_and_restored_reviews_only_publish_proven_diff_lines_inline(
         self,
@@ -213,11 +489,31 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
                         )
                         for c in native["comments"]
                     ],
-                    [(f.path, f.line, f.side, f.body) for f in findings[:3]]
+                    [
+                        (
+                            "src/a.py",
+                            3,
+                            "RIGHT",
+                            "ℹ️ **Optional finding**\n\n**Explain the added value.**",
+                        ),
+                        (
+                            "src/a.py",
+                            3,
+                            "RIGHT",
+                            "🔧 **Required fix**\n\n**Document its units.**",
+                        ),
+                        (
+                            "src/a.py",
+                            1,
+                            "LEFT",
+                            "ℹ️ **Optional finding**\n\n**Explain the removed value.**",
+                        ),
+                    ]
                     if native_diff
                     else [],
                 )
-                self.assertIn(envelope["review_body"], native["body"])
+                self.assertTrue(native["body"].startswith("## ⚠️ Action needed"))
+                self.assertIn("### Review notes\n\nSummary.", native["body"])
                 self.assertIn(
                     "[required fix]\n\nRetain the original value.", native["body"]
                 )
@@ -274,7 +570,7 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
             ReviewResult("Summary.", (optional,), provider="fixture"),
             diff_sha256="e" * 64,
         )
-        envelope = dict(rows[0])
+        envelope = _legacy_envelope(rows[0], (optional,))
         # A restored envelope can carry separately recorded rows at the same
         # location, with plain prose instead of publisher instance markers.
         envelope["findings"] = [optional.to_dict(), required.to_dict()]
@@ -322,6 +618,7 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
             publication_scope=(REPO_ID, PR_NUMBER, HEAD_A, HEAD_B),
         )
         _, request, _, _ = self.fixture(_SimulatedPRSurface())
+        legacy = _legacy_envelope(rows[0], all_findings, marked=True)
         for represented in (all_findings, (saved_note, optional)):
             with self.subTest(complete=represented == all_findings):
                 original_body = render_review_markdown(
@@ -329,7 +626,7 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
                 ).strip()
                 original_body += "\n\n### Notes\n\nAdditional saved review text."
                 saved = _make_unresolved(
-                    findings=({**rows[0], "review_body": original_body},)
+                    findings=({**legacy, "review_body": original_body},)
                 )
                 plan = _plan_review_and_detail_comments(
                     request,
@@ -366,7 +663,8 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
             ReviewResult("Summary.", (required,), provider="fixture"),
             diff_sha256="d" * 64,
         )
-        plain = rows[0]["comments"][0]
+        legacy = _legacy_envelope(rows[0], (required,))
+        plain = legacy["comments"][0]
         classified = {**plain, "blocking": True}
         _, request, _, _ = self.fixture(_SimulatedPRSurface())
         cases = (
@@ -383,7 +681,7 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
             for body in ("Summary.", complete):
                 with self.subTest(candidates=candidates, complete=body == complete):
                     envelope = {
-                        **rows[0],
+                        **legacy,
                         "findings": [f.to_dict() for f in sources],
                         "comments": candidates,
                         "review_body": body,
@@ -418,7 +716,8 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
             diff_sha256="e" * 64,
         )
         _, request, _, _ = self.fixture(_SimulatedPRSurface())
-        rendered = rows[0]["review_body"]
+        legacy = _legacy_envelope(rows[0], (first, last))
+        rendered = legacy["review_body"]
         for changed_earlier in (False, True):
             with self.subTest(changed_earlier=changed_earlier):
                 body = (
@@ -426,7 +725,7 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
                     if changed_earlier
                     else rendered
                 )
-                saved = _make_unresolved(findings=({**rows[0], "review_body": body},))
+                saved = _make_unresolved(findings=({**legacy, "review_body": body},))
                 plan = _plan_review_and_detail_comments(
                     request, pr_result=saved, payload_sha256=saved.payload_sha256
                 )
@@ -662,6 +961,11 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
                 (record,) = extract_v6_record_markers(proof["body"])
                 self.assertEqual(record.http_status, 422)
                 hold_note = next(note for note in summary if "recovery hold" in note)
+                self.assertTrue(
+                    hold_note.startswith(
+                        "## ⏸️ ReviewSensei v6 recovery hold\n\n- blocker: `definitive_github_rejection_422`"
+                    )
+                )
                 for field in (
                     f"repository: `{OWNER}/{REPO}`",
                     f"pull_request: #{PR_NUMBER}",

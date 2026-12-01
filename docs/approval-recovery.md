@@ -73,6 +73,19 @@ For v6, mentions and commands are authorized by the authenticated GitHub user
 identity (`User`, non-bot) and repository permissions, regardless of whether
 GitHub sets `performed_via_github_app` on a user-authorized comment.
 
+## Read a v6 GitHub review
+
+The analysis review opens with its status. **Reported here** counts the findings
+in this review, grouped into required fixes, required decisions and optional
+findings. **Carried forward** lists outstanding fixes and decisions from
+earlier reviews. Review notes follow the findings. A partial review can report
+zero findings and still have unreviewed changes.
+
+Inline findings show their classification beside the icon. A finding can include
+its severity, an evidence reference or a suggested next step when the review
+supplies one. GitHub shows **Approved** in a separate native review when
+ReviewSensei grants approval for that commit.
+
 ## Read v6 batch checkpoints
 
 A push starts a review of the full merge-base-to-head diff. Checkpoint comments

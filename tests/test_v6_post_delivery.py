@@ -43,6 +43,7 @@ from review_sensei_github.v6_recovery_ledger import (
     UnresolvedResultRecord,
     WriteIntentRecord,
     canonical_sha256,
+    extract_v6_record_markers,
     format_v6_record_marker,
 )
 from review_sensei_github.v6_transport import DualCredentialGitHubClient
@@ -688,51 +689,61 @@ class V6PostDeliveryTests(unittest.TestCase):
         # 1. Eligible -> submits APPROVE once; rerun is idempotent.
         gh = _FakeGitHub()
         client, _, _ = gh.client()
-        out1 = run_v6_post_delivery(
-            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
-            dual_client=client,
-            owner=OWNER,
-            repo=REPO,
-            repository_id=REPO_ID,
-            pull_request=PR_NUMBER,
-            head_sha=HEAD_A,
-            event=GitHubEventKind.PULL_REQUEST,
-            visibility=RepositoryVisibility.PUBLIC,
-            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
-            capabilities=("review_publish", "check_publish"),
-            outcome_status="completed",
-            recovery_outcome=clean_completed,
-            configuration=_config_with_reviews("auto-approve"),
-            expected_app_id=APP_ID,
-            expected_bot_login=BOT_LOGIN,
-            expected_bot_user_id=BOT_USER_ID,
-        )
+
+        def verify_clean():
+            return run_v6_post_delivery(
+                approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+                dual_client=client,
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PUBLIC,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                capabilities=("review_publish", "check_publish"),
+                outcome_status="completed",
+                recovery_outcome=clean_completed,
+                configuration=_config_with_reviews("auto-approve"),
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                expected_bot_user_id=BOT_USER_ID,
+            )
+
+        out1 = verify_clean()
         self.assertIsNotNone(out1.approval_review_id)
         self.assertEqual(len(gh.reviews), 1)
         self.assertEqual(gh.reviews[0]["state"], "APPROVED")
-
-        out2 = run_v6_post_delivery(
-            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
-            dual_client=client,
-            owner=OWNER,
-            repo=REPO,
-            repository_id=REPO_ID,
-            pull_request=PR_NUMBER,
-            head_sha=HEAD_A,
-            event=GitHubEventKind.PULL_REQUEST,
-            visibility=RepositoryVisibility.PUBLIC,
-            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
-            capabilities=("review_publish", "check_publish"),
-            outcome_status="completed",
-            recovery_outcome=clean_completed,
-            configuration=_config_with_reviews("auto-approve"),
-            expected_app_id=APP_ID,
-            expected_bot_login=BOT_LOGIN,
-            expected_bot_user_id=BOT_USER_ID,
+        self.assertEqual(
+            gh.reviews[0]["body"].split("\n\n")[0],
+            f"✅ **ReviewSensei approved** commit `{HEAD_A[:12]}`.",
         )
+
+        out2 = verify_clean()
         self.assertEqual(out2.approval_review_id, out1.approval_review_id)
         self.assertEqual(len(gh.reviews), 1)
         self.assertIn("approval_already_submitted", out2.diagnostics)
+
+        # Reconstruct a pre-upgrade approval at the same head, including both
+        # original digests. It must verify without submitting a second review.
+        legacy_text = f"ReviewSensei approved `{HEAD_A[:12]}`: review complete with no blocking findings or unresolved blocking threads."
+        payload = {"commit_id": HEAD_A, "event": "APPROVE", "body": legacy_text}
+        digest = canonical_sha256(payload)
+        operation = f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A}:approval"
+        payload["body"] += "\n\n" + _effect_tag(operation, digest)
+        gh.reviews[0]["body"] = payload["body"]
+        for saved in gh.comments:
+            (record,) = extract_v6_record_markers(saved["body"])
+            record = replace(record, payload_sha256=digest)
+            if isinstance(record, WriteIntentRecord):
+                record = replace(record, target_digest=canonical_sha256(payload))
+            saved["body"] = format_v6_record_marker(record)
+        self.assertEqual(verify_clean().approval_review_id, out1.approval_review_id)
+        self.assertEqual(len(gh.reviews), 1)
+        gh.reviews[0]["body"] = "Edited\n" + payload["body"]
+        self.assertIn("approval_receipt_ambiguous", verify_clean().diagnostics)
+        self.assertEqual(len(gh.reviews), 1)
 
         # 2. Withheld on blocking finding, needs_human, partial coverage, open blocking thread, failed thread scan, and App-authored PR.
         withheld_cases: list[tuple[str, Any, dict[str, Any]]] = [
@@ -1860,6 +1871,10 @@ class V6PostDeliveryTests(unittest.TestCase):
         )
         self.assertEqual(out_cov.check_conclusion, "success")
         self.assertIsNotNone(out_cov.approval_review_id)
+        self.assertEqual(
+            gh_cov.reviews[-1]["body"].split("\n\n")[0],
+            f"✅ **ReviewSensei approved** commit `{HEAD_A[:12]}`.",
+        )
 
         # Mismatched inventory_sha256 keeps check & approval withheld.
         gh_cov_bad_inv = _FakeGitHub()

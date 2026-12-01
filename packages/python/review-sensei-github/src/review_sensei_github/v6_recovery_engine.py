@@ -121,6 +121,7 @@ from .v6_remaining_review import (
     reconstruct_split_batch_plan,
     require_retained_coverage,
 )
+from .v6_review_presentation import GITHUB_OVERVIEW_V1, github_review_body
 from .v6_throttle_resume import ThrottleLedger, within_workflow_window
 from .v6_transport import (
     DEFAULT_MAX_IN_JOB_SLEEP_SECONDS,
@@ -983,7 +984,14 @@ def render_v6_hold_summary(
 ) -> str:
     """Render a sanitized Markdown diagnostic summary for ``GITHUB_STEP_SUMMARY``."""
 
-    lines = ["## ReviewSensei v6 recovery hold"]
+    lines = [
+        "## ⏸️ ReviewSensei v6 recovery hold",
+        "",
+        f"- blocker: `{redact_secrets(blocker)}`",
+    ]
+    if missing_evidence:
+        cleaned = ", ".join(f"`{redact_secrets(item)}`" for item in missing_evidence)
+        lines.append(f"- missing_evidence: {cleaned}")
     if repository:
         lines.append(f"- repository: `{redact_secrets(repository)}`")
     if type(pull_request) is int and pull_request > 0:
@@ -993,10 +1001,6 @@ def render_v6_hold_summary(
     if pr_head_sha:
         lines.append(f"- head: `{redact_secrets(pr_head_sha[:12])}`")
     lines.append(f"- operation_id: `{redact_secrets(operation_id)}`")
-    lines.append(f"- blocker: `{redact_secrets(blocker)}`")
-    if missing_evidence:
-        cleaned = ", ".join(f"`{redact_secrets(item)}`" for item in missing_evidence)
-        lines.append(f"- missing_evidence: {cleaned}")
     if non_submission_proof_comment_id is not None:
         lines.append(
             f"- non_submission_proof_comment_id: {non_submission_proof_comment_id}"
@@ -2444,10 +2448,8 @@ def _format_overflow_finding_section(
 
 
 def _extract_review_components(
-    request: RecoveryRequest,
-    *,
     pr_result: UnresolvedResultRecord,
-) -> tuple[str, list[dict[str, Any]]]:
+) -> tuple[str, list[dict[str, Any]], Mapping[str, Any]]:
     findings = pr_result.findings_payload
     envelope = v6_review_envelope_from_payloads(findings)
     if envelope is not None:
@@ -2493,13 +2495,12 @@ def _extract_review_components(
                 [item for item in raw_carried if isinstance(item, Mapping)],
                 current_targets=current_targets,
             ).rstrip()
-        if guidance := unsupported_hunk_guidance(envelope.get("file_inventory")):
-            review_body = f"{guidance}\n\n{review_body}"
-        return review_body, [dict(c) for c in raw_comments]
+        return review_body, [dict(c) for c in raw_comments], envelope
 
     return (
         f"ReviewSensei recovery publication ({len(findings)} finding(s)).",
         [dict(entry) for entry in findings],
+        {},
     )
 
 
@@ -2631,26 +2632,24 @@ def _plan_review_and_detail_comments(
         return _PlannedDelivery((), body, (), payload_sha256)
     max_review_bytes = _native_review_body_limit(request)
     max_inline = max(0, request.max_native_review_inline_comments)
-    raw_review_body, raw_comments = _extract_review_components(
-        request, pr_result=pr_result
-    )
-
-    # Extraction above already verified the version and singleton envelope.
-    # A bare finding may have extra fields, including a key named "findings".
-    envelope = (
-        pr_result.findings_payload[0] if len(pr_result.findings_payload) == 1 else {}
-    )
+    raw_review_body, raw_comments, envelope = _extract_review_components(pr_result)
+    overview = envelope.get(GITHUB_OVERVIEW_V1)
+    guidance = unsupported_hunk_guidance(envelope.get("file_inventory"))
+    if not isinstance(overview, str) and guidance:
+        # Older persisted reviews already included this prefix during placement.
+        raw_review_body = f"{guidance}\n\n{raw_review_body}"
     raw_review_body, inline_kept, overflow_comments = place_review_comments(
         raw_review_body,
         raw_comments,
-        saved_findings=envelope.get("findings")
-        if "_v6_review_envelope" in envelope
-        else None,
+        saved_findings=envelope.get("findings"),
         load_diff_files=load_diff_files
         if pr_result.pr_head_sha == request.ownership_proof.pr_head_sha
         else None,
         max_inline=max_inline,
+        styled=isinstance(overview, str),
     )
+    if isinstance(overview, str):
+        raw_review_body = github_review_body(overview, raw_review_body, guidance)
 
     effect_tag = _effect_tag(request.operation_id, payload_sha256)
     effect_tag_bytes = len(effect_tag.encode("utf-8"))

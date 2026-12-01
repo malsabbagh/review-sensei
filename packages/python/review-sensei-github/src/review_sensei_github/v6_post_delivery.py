@@ -112,6 +112,7 @@ from .v6_recovery_ledger import (
     redact_secrets,
     verify_app_authored_record,
 )
+from .v6_review_presentation import GITHUB_OVERVIEW_V1
 from .v6_throttle_resume import within_workflow_window
 from .v6_transport import DualCredentialGitHubClient
 
@@ -1428,9 +1429,12 @@ def _receipted_review_proof(
             native_anchors=frozenset(native_anchors),
         )
     from_findings: dict[_InlineAnchor, ReviewComment | None] = {}
+    styled = isinstance(record.findings_payload[0].get(GITHUB_OVERVIEW_V1), str)
     for comment in result.comments:
         if comment.line is not None and comment.side in {"LEFT", "RIGHT"}:
-            expected_body = v6_inline_comment_body(comment, result, publication_scope)
+            expected_body = v6_inline_comment_body(
+                comment, result, publication_scope, styled=styled
+            )
             anchor = (comment.path, comment.line, comment.side, expected_body)
             from_findings[anchor] = comment if anchor not in from_findings else None
     published: dict[_InlineAnchor, ReviewComment | None] = {}
@@ -2068,6 +2072,22 @@ def _maybe_publish_approval(
     )
 
 
+def _approval_payload(
+    head_sha: str, operation_id: str, *, legacy: bool = False
+) -> tuple[str, dict[str, str]]:
+    # Approval can follow an explicit acceptance of partial coverage. Only
+    # attest to the native approval of this commit in a newly issued review.
+    text = (
+        f"ReviewSensei approved `{head_sha[:12]}`: review complete with no "
+        "blocking findings or unresolved blocking threads."
+        if legacy
+        else f"✅ **ReviewSensei approved** commit `{head_sha[:12]}`."
+    )
+    payload = {"commit_id": head_sha, "event": "APPROVE", "body": text}
+    digest = canonical_sha256(payload)
+    return digest, {**payload, "body": f"{text}\n\n{_effect_tag(operation_id, digest)}"}
+
+
 def _publish_eligible_approval(
     *,
     dual_client: DualCredentialGitHubClient,
@@ -2098,17 +2118,9 @@ def _publish_eligible_approval(
     if len(existing_ids) > 1:
         return None, ("approval_receipt_ambiguous",)
     operation_id = f"v6:{repository_id}:{pull_request}:{head_sha}:approval"
-    approval_text = (
-        f"ReviewSensei approved `{head_sha[:12]}`: review complete with no "
-        "blocking findings or unresolved blocking threads."
-    )
-    digest = canonical_sha256(
-        {"event": "APPROVE", "commit_id": head_sha, "body": approval_text}
-    )
-    approval_body = f"{approval_text}\n\n{_effect_tag(operation_id, digest)}"
+    digest, payload = _approval_payload(head_sha, operation_id)
     review_path = f"/repos/{owner}/{repo}/pulls/{pull_request}/reviews"
     comment_path = f"/repos/{owner}/{repo}/issues/{pull_request}/comments"
-    payload = {"commit_id": head_sha, "event": "APPROVE", "body": approval_body}
     try:
         records = evidence.ledger
         prior = [
@@ -2121,6 +2133,10 @@ def _publish_eligible_approval(
     predecessor: WriteIntentRecord | None = None
     if prior:
         intents = [r for r in prior if isinstance(r, WriteIntentRecord)]
+        # A retry must reproduce the bytes of the originally reserved write.
+        # The intent and receipt checks below still require one exact format.
+        if intents and intents[0].payload_sha256 != digest:
+            digest, payload = _approval_payload(head_sha, operation_id, legacy=True)
         receipts = [r for r in prior if isinstance(r, CompletionReceiptRecord)]
         if (
             not intents
