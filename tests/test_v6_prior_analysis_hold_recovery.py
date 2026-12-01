@@ -532,6 +532,40 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
                 self.assertEqual(recon.blocker, "unresolved_durable_hold")
                 self.assertIsNone(recon.prior_analysis_hold_comment_id)
 
+    def test_foreign_operation_cannot_supply_missing_deadline_sibling_charge(
+        self,
+    ) -> None:
+        foreign, _, _, _, _ = self._setup_prior_hold_pr(
+            operation_id="other-review",
+            batch_ids=("sibling",),
+            target_batch_id="sibling",
+            attempt_record_id=BATCH_CHECKPOINT_ID_PREFIX + "b" * 64,
+            attempt_status="incomplete",
+            attempt_calls=1,
+            attempt_diagnostic="v6_batch_partial:deadline_exceeded",
+        )
+        foreign_batch_records = tuple(
+            record
+            for comment in foreign.comments
+            for record in extract_v6_record_markers(comment["body"])
+            if isinstance(
+                record, (BatchPlanRecord, BatchDispatchRecord, BatchAttemptRecord)
+            )
+        )
+        deadline = "v6_batch_unverified:deadline_exceeded"
+        pr, slot, _, _, _ = self._setup_prior_hold_pr(
+            batch_ids=("sibling", "held"),
+            target_batch_id="held",
+            attempt_status="partial",
+            attempt_calls=1,
+            attempt_diagnostic=deadline,
+            hold_reason_code=deadline,
+            extra_records=foreign_batch_records,
+        )
+        recon = self._reconcile_takeover(pr, slot_key=slot)
+        self.assertEqual(recon.blocker, "unresolved_durable_hold")
+        self.assertIsNone(recon.prior_analysis_hold_comment_id)
+
     def test_deadline_hold_requires_a_paired_partial_on_a_different_head(self) -> None:
         deadline = "v6_batch_unverified:deadline_exceeded"
         batch = "batch-001-de3a16b316e9"

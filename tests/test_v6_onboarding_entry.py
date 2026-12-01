@@ -16,7 +16,10 @@ from unittest.mock import Mock, patch
 
 from review_sensei_github.checks import required_check_identity
 from review_sensei_github.http import GitHubHttp
-from review_sensei_github.v6_coordinator_client import V6CoordinatorClient
+from review_sensei_github.v6_coordinator_client import (
+    V6CoordinatorClient,
+    V6CoordinatorError,
+)
 from review_sensei_github.v6_credential_matrix import GitHubEventKind
 from review_sensei_github.v6_fresh_analysis import (
     V6FreshAnalysisContext,
@@ -618,7 +621,7 @@ class InstalledWorkflowTests(unittest.TestCase):
             {route for route, _ in self.store.calls}, {"/github/v6/lease/status"}
         )
 
-    def test_held_writer_reports_inconclusive_event_verification_on_push(self):
+    def _hold_previous_writer(self):
         self.store.state = "HOLD"
         self.store.last_reason_code = "v6_lease_hold"
         self.store.generation = self.store.lease_epoch = 1
@@ -628,6 +631,10 @@ class InstalledWorkflowTests(unittest.TestCase):
         )
         prior = self.pr.add_comment(format_v6_record_marker(owner))
         self.store.owner_comment_id = prior["id"]
+        return prior
+
+    def test_held_writer_reports_inconclusive_event_verification_on_push(self):
+        prior = self._hold_previous_writer()
         private_detail = "synthetic unavailable event data"
 
         def read(method, path, *, token):
@@ -653,6 +660,43 @@ class InstalledWorkflowTests(unittest.TestCase):
         self.assertEqual(
             [route for route, _ in self.store.calls], ["/github/v6/lease/status"]
         )
+
+    def test_push_reports_reservation_failure_after_preparation(self):
+        prior = self._hold_previous_writer()
+        private_detail = "synthetic reservation detail"
+
+        def prepare(*, on_stage, **_kwargs):
+            on_stage("batch_planning")
+            return object()
+
+        event = self.event("pull_request")
+        event["action"] = "synchronize"
+        with (
+            patch(
+                "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
+                side_effect=prepare,
+            ) as prepare_context,
+            patch.object(
+                self.coordinator,
+                "claim_read_only_analysis",
+                side_effect=V6CoordinatorError(private_detail),
+            ) as claim,
+        ):
+            result = self.invoke("pull_request", event)
+        prepare_context.assert_called_once()
+        claim.assert_called_once()
+        diagnostic = "v6_read_only_analysis_failed:analysis_reservation"
+        self.assertEqual(result["diagnostic"], diagnostic)
+        self.assertEqual(
+            (result["status"], result["coordinator_state"]), ("hold", "HOLD")
+        )
+        self.assertEqual(result["model_calls_started"], 0)
+        self.assertEqual(result["operation_model_calls_total"], 0)
+        summary = (self.tmp / "summary").read_text(encoding="utf-8")
+        self.assertIn(diagnostic, summary)
+        self.assertNotIn(private_detail, summary + json.dumps(result))
+        self.assertEqual(self.pr.comments, [prior])
+        self.assertEqual(self.pr.reviews, [])
 
     def test_writes_off_and_mentions_off_for_actual_comment_events(self):
         config = self.tmp / ".reviewsensei.yml"

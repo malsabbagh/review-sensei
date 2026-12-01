@@ -3027,7 +3027,7 @@ def prepare_v6_fresh_analysis_context(
 ) -> V6FreshAnalysisContext:
     """Resolve immutable ancestry/inventory, reconcile Compare, and build prompt-budgeted batches."""
 
-    # Only runner-defined stage names reach the HOLD summary.
+    # Mypy checks each literal stage label against V6ReadOnlyAnalysisStage.
     record_stage: Callable[[V6ReadOnlyAnalysisStage], None] = on_stage or (
         lambda _stage: None
     )
