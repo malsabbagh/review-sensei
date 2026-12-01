@@ -138,6 +138,19 @@ unknown accounting and an existing coordinator `HOLD` follow writer recovery.
 A legacy partial marker records call counts but cannot prove that a response
 was accounted for. A maintainer pause continues until a maintainer resumes the PR.
 
+With `v6_batch_unverified:deadline_exceeded`, the batch reached the shared
+review deadline with unverified coverage. A push to a different head can start
+a full review when the old App-authored plan accounts for every dispatch,
+the partial attempt matches the HOLD, and the writer reconciles its GitHub
+effects. The PR retains the old HOLD record and call history. Previously published
+open findings still apply on the new head.
+
+When read-only analysis fails without a more specific diagnostic, the Actions
+summary names the stage, for example `v6_read_only_analysis_failed:merge_base`
+or `v6_read_only_analysis_failed:prior_findings`. A run that stops during
+preparation reports zero model calls. Earlier V6 runners emitted only
+`v6_read_only_analysis_failed`.
+
 Completed batches retain each finding’s proposed and effective blocking flags
 and whether it needs a human decision. If an older checkpoint omitted these
 fields or a retained value is invalid, verification reports

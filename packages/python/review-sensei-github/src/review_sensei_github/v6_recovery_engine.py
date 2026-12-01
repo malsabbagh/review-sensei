@@ -465,8 +465,11 @@ _NON_ANALYSIS_HOLD_BLOCKERS = frozenset(
     }
 )
 
+_UNVERIFIED_BATCH_DEADLINE = "v6_batch_unverified:deadline_exceeded"
+
 _ANALYSIS_STOP_HOLD_REASON_CODES = frozenset(
     {
+        _UNVERIFIED_BATCH_DEADLINE,
         "v6_batch_incomplete_coverage",
         "ambiguous_batch_inference_outcome",
         "review_provider_call_budget_exhausted",
@@ -594,6 +597,8 @@ class _CollectedLedger:
             for owner in self.owners
         ):
             return False
+        if hold.reason_code == _UNVERIFIED_BATCH_DEADLINE:
+            return self._accounted_deadline_hold(hold)
         plans = [
             p
             for p in self.batch_plans
@@ -710,6 +715,53 @@ class _CollectedLedger:
                 "missing reviewed coverage for expected hunk(s):"
             )
         return False
+
+    def _accounted_deadline_hold(self, hold: DurableHoldRecord) -> bool:
+        """Prove the old dispatches stopped without granting credit for partial coverage."""
+        stopped = next(
+            (
+                a
+                for a in self.batch_attempts
+                if a.operation_id == hold.operation_id
+                and a.diagnostic == hold.reason_code
+                and a.status == "partial"
+                and hold.missing_evidence
+                == (
+                    f"batch_attempt:{a.batch_id}:attempt:{a.attempt}:calls:{a.provider_calls}:status:partial",
+                )
+            ),
+            None,
+        )
+        if stopped is None:
+            return False
+        # Verifies the plan, prompt digests, charges and one outcome per dispatch.
+        plan = _attempt_plan(self, stopped)
+        if plan is None or plan.pr_head_sha != hold.pr_head_sha:
+            return False
+        charges: tuple[BatchOutputRecord | BatchAttemptRecord, ...] = (
+            *self.batch_outputs,
+            *self.batch_attempts,
+        )
+        outcomes = {
+            (r.batch_id, r.attempt): r
+            for r in charges
+            if r.operation_id == hold.operation_id
+        }
+        ids = self.comment_ids_by_record_id
+        for dispatch in self.batch_dispatches:
+            if dispatch.operation_id != hold.operation_id:
+                continue
+            outcome = outcomes[dispatch.batch_id, dispatch.attempt]
+            if dispatch.generation != hold.generation or not 0 < ids.get(
+                dispatch.record_id, 0
+            ) < ids.get(outcome.record_id, 0) < ids.get(hold.record_id, 0):
+                return False
+            if isinstance(outcome, BatchOutputRecord):
+                if outcome.review_status != "complete":
+                    return False
+            elif outcome != stopped and not outcome.confirmed_analysis_stop:
+                return False
+        return True
 
 
 def _attempt_plan(

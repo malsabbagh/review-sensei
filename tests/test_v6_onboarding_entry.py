@@ -31,7 +31,10 @@ from review_sensei_github.v6_pilot_runner import (
     run_v6_pilot,
     run_v6_pilot_cli,
 )
-from review_sensei_github.v6_recovery_ledger import extract_v6_record_markers
+from review_sensei_github.v6_recovery_ledger import (
+    extract_v6_record_markers,
+    format_v6_record_marker,
+)
 from review_sensei_github.v6_workflow_event import main as run_planner
 from review_sensei_github.v6_workflow_event import workflow_plan_digest
 
@@ -47,6 +50,7 @@ from tests.test_v6_one_writer_runner import (
     REPO_ID,
     WORKFLOW_SHA,
     _app_meta,
+    _make_owner_record,
     _ScriptedTransport,
     _SimulatedCoordinatorStore,
     _SimulatedPRSurface,
@@ -564,6 +568,91 @@ class InstalledWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(ReviewInputError, "permission_unverified"):
             self.invoke("workflow_dispatch", payload)
         self.assertEqual(self.pr.comments, [])
+
+    def test_read_only_push_identifies_failed_preparation_stage_without_payload(self):
+        (self.tmp / ".reviewsensei.yml").write_text(
+            "schema: 1\ngithub:\n  writes: false\n  automatic_reviews: true\n",
+            encoding="utf-8",
+        )
+        bind_providers = self.sandbox.enter_context(
+            patch("review_sensei_github.v6_fresh_analysis.bind_stage_providers")
+        )
+        handle_wf = self.pr.handle_wf
+        private_detail = "synthetic private input"
+        cases = (
+            ("pr_metadata", "v6_read_only_analysis_failed:pr_metadata"),
+            ("merge_base", "v6_read_only_analysis_failed:merge_base"),
+            ("diff_inventory", "v6_read_only_analysis_failed:diff_inventory"),
+            ("tree_forbidden", "v6_diff_inventory_incomplete"),
+        )
+        for stage, diagnostic in cases:
+            with self.subTest(stage=stage):
+
+                def read(call, *, failed_stage=stage):
+                    if failed_stage == "pr_metadata":
+                        self.assertTrue(call["path"].endswith(f"/pulls/{PR_NUMBER}"))
+                        return 403, {}, {"message": private_detail}
+                    if "/compare/" in call["path"]:
+                        if failed_stage == "merge_base":
+                            raise ReviewInputError(private_detail)
+                        return 200, {}, {"merge_base_commit": {"sha": self.pr.base_sha}}
+                    if "/git/trees/" in call["path"]:
+                        if failed_stage == "tree_forbidden":
+                            return 403, {}, {"message": private_detail}
+                        raise ReviewInputError(private_detail)
+                    return handle_wf(call)
+
+                with patch.object(self.pr, "handle_wf", side_effect=read):
+                    result = self.invoke("pull_request")
+                self.assertEqual(result["status"], "hold")
+                self.assertEqual(result["diagnostic"], diagnostic)
+                self.assertEqual(result["model_calls_started"], 0)
+                self.assertEqual(result["operation_model_calls_total"], 0)
+                summary = (self.tmp / "summary").read_text(encoding="utf-8")
+                self.assertIn(diagnostic, summary)
+                self.assertNotIn(private_detail, summary + json.dumps(result))
+        bind_providers.assert_not_called()
+        self.assertEqual(self.pr.comments, [])
+        self.assertEqual(self.pr.reviews, [])
+        self.assertEqual(
+            {route for route, _ in self.store.calls}, {"/github/v6/lease/status"}
+        )
+
+    def test_held_writer_reports_inconclusive_event_verification_on_push(self):
+        self.store.state = "HOLD"
+        self.store.last_reason_code = "v6_lease_hold"
+        self.store.generation = self.store.lease_epoch = 1
+        self.store.owner_head_sha = "d" * 40
+        owner = _make_owner_record(
+            slot_key=self.store.slot_key, pr_head_sha=self.store.owner_head_sha
+        )
+        prior = self.pr.add_comment(format_v6_record_marker(owner))
+        self.store.owner_comment_id = prior["id"]
+        private_detail = "synthetic unavailable event data"
+
+        def read(method, path, *, token):
+            if self.store.calls and path.endswith(f"/pulls/{PR_NUMBER}"):
+                raise ReviewInputError(private_detail)
+            return self.get(method, path, token=token)
+
+        payload = self.event("pull_request")
+        payload["action"] = "synchronize"
+        with patch.object(self.http, "request", side_effect=read):
+            result = self.invoke("pull_request", payload)
+        diagnostic = "v6_read_only_analysis_failed:event_verification"
+        self.assertEqual(result["status"], "hold")
+        self.assertEqual(result["diagnostic"], diagnostic)
+        self.assertEqual(result["coordinator_state"], "HOLD")
+        self.assertEqual(result["model_calls_started"], 0)
+        self.assertEqual(result["operation_model_calls_total"], 0)
+        summary = (self.tmp / "summary").read_text(encoding="utf-8")
+        self.assertIn(diagnostic, summary)
+        self.assertNotIn(private_detail, summary + json.dumps(result))
+        self.assertEqual(self.pr.comments, [prior])
+        self.assertEqual(self.pr.reviews, [])
+        self.assertEqual(
+            [route for route, _ in self.store.calls], ["/github/v6/lease/status"]
+        )
 
     def test_writes_off_and_mentions_off_for_actual_comment_events(self):
         config = self.tmp / ".reviewsensei.yml"

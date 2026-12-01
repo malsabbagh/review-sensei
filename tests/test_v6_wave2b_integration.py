@@ -209,7 +209,7 @@ class _Wave2BHarness(unittest.TestCase):
                 broker_fence_verifier=lambda _p: {
                     "repository_id": REPO_ID,
                     "pull_request": PR_NUMBER,
-                    "pr_head_sha": HEAD_A,
+                    "pr_head_sha": self.pr.head_sha,
                     "pr_state": "open",
                     "active_writer_epoch": self.store.lease_epoch,
                     "active_run_id": 5002,
@@ -326,7 +326,7 @@ class _Wave2BHarness(unittest.TestCase):
             if kind in {"pull_request", "pull_request_review_comment"}
             else "refs/heads/main"
         )
-        head = HEAD_A if ref.endswith("/merge") else ""
+        head = self.pull["head"]["sha"] if ref.endswith("/merge") else ""
         self.invocations += 1
         outcome_path = self.tmp / f"outcome-{self.invocations}.json"
         env = {
@@ -406,7 +406,7 @@ class _Wave2BHarness(unittest.TestCase):
             diff_sha256="d" * 64,
             publication_scope=None
             if legacy_inline
-            else (REPO_ID, PR_NUMBER, review_head, BASE_SHA),
+            else (REPO_ID, PR_NUMBER, review_head, self.pull["base"]["sha"]),
             binding_metadata=(
                 {
                     "base_sha": self.pull["base"]["sha"],

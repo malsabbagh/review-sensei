@@ -16,7 +16,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, LiteralString
 
 from review_sensei.budgets import (
     LEGACY_ASSESSMENT_PROMPT_BYTES,
@@ -3004,9 +3004,13 @@ def prepare_v6_fresh_analysis_context(
     expected_app_id: int | None = None,
     expected_bot_login: str | None = None,
     expected_bot_user_id: int | None = None,
+    on_stage: Callable[[LiteralString], None] | None = None,
 ) -> V6FreshAnalysisContext:
     """Resolve immutable ancestry/inventory, reconcile Compare, and build prompt-budgeted batches."""
 
+    # Only runner-defined stage names reach the HOLD summary.
+    record_stage = on_stage or (lambda _stage: None)
+    record_stage("pr_metadata")
     read_client = DualCredentialGitHubClient(
         workflow_token_transport=workflow_token_transport,
         broker_app_transport=_ReadOnlyAppTransport(),
@@ -3038,6 +3042,7 @@ def prepare_v6_fresh_analysis_context(
         )
     base_sha = str(raw_base_sha)
 
+    record_stage("merge_base")
     merge_base_sha, compare_json, compare_too_large = _fetch_compare_and_merge_base(
         read_client=read_client,
         owner=owner,
@@ -3098,6 +3103,7 @@ def prepare_v6_fresh_analysis_context(
         except (GitHubResponseTooLargeError, GitHubHTTPError, ReviewInputError):
             compare_diff_records_by_path = {}
 
+    record_stage("diff_inventory")
     try:
         text_diffs, file_inventory = _build_authoritative_inventory_and_diffs(
             read_client=read_client,
@@ -3126,6 +3132,7 @@ def prepare_v6_fresh_analysis_context(
             diagnostic="v6_empty_pr_diff",
         )
 
+    record_stage("provider_setup")
     configuration = _load_trusted_configuration(policy_root)
     plan, settings = v6_provider_settings(
         configuration,
@@ -3195,6 +3202,7 @@ def prepare_v6_fresh_analysis_context(
         quality=configuration.review.quality,
     )
 
+    record_stage("review_context")
     combined_diff_text = "".join(text_diffs)
     combined_analysis = None
     changed_lines_map: dict[str, frozenset[int]] = {}
@@ -3319,6 +3327,7 @@ def prepare_v6_fresh_analysis_context(
 
     propose_learnings = configuration.github.learning != "disabled"
 
+    record_stage("prior_findings")
     prior_history = load_prior_finding_history(
         owner=owner,
         repo=repo,
@@ -3371,6 +3380,7 @@ def prepare_v6_fresh_analysis_context(
             verified_mirrors=verified_mirrors,
         )
 
+    record_stage("batch_planning")
     probe_prompt_bytes = _measure_fn_with_instructions(
         _PROBE_DIFF_TEXT, prior_instructions
     )

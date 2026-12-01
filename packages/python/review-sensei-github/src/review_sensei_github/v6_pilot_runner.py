@@ -14,7 +14,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, BinaryIO, Literal, NoReturn
+from typing import Any, BinaryIO, Literal, LiteralString, NoReturn
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
@@ -243,6 +243,7 @@ def _build_fresh_analysis_context_loader(
     workflow_token_transport: DualCredentialTransport | None = None,
     is_ghec: bool = False,
     clock: Callable[[], float] = time.time,
+    on_stage: Callable[[LiteralString], None] | None = None,
 ) -> Callable[[], V6FreshAnalysisContext] | None:
     """Return a lazy restartable batch context builder when fresh PR analysis is active."""
 
@@ -290,6 +291,7 @@ def _build_fresh_analysis_context_loader(
             expected_bot_login=config.expected_bot_login,
             expected_bot_user_id=config.expected_bot_user_id,
             clock=clock,
+            on_stage=on_stage,
         )
 
     return _prepare
@@ -1360,6 +1362,12 @@ class V6PilotRunner:
     ) -> V6PilotRunOutcome:
         """Use read-only admission and the same immutable batch plan as the writer."""
         calls: int | Literal["unknown"] = 0
+        stage: LiteralString = "coordinator_status"
+
+        def record_stage(name: LiteralString) -> None:
+            nonlocal stage
+            stage = name
+
         try:
             status = self.coordinator.status(
                 pull_request=config.pull_request,
@@ -1372,6 +1380,7 @@ class V6PilotRunner:
                 )
 
             def verify() -> None:
+                record_stage("head_verification")
                 if config.pre_publish_head_verifier is not None:
                     config.pre_publish_head_verifier()
                 else:
@@ -1408,6 +1417,7 @@ class V6PilotRunner:
             operation = config.workflow_operation
             if operation is not None and operation.conversation is not None:
                 calls = "unknown"
+                stage = "mention_analysis"
                 reply, _ = analyze_mention(
                     operation,
                     _load_trusted_configuration(config.policy_root),
@@ -1419,6 +1429,7 @@ class V6PilotRunner:
                 calls = reply[0]["provider_calls"]
                 body = reply[0]["body"]
             else:
+                stage = "context_preparation"
                 prepare = _build_fresh_analysis_context_loader(
                     replace(
                         config,
@@ -1428,6 +1439,7 @@ class V6PilotRunner:
                     workflow_token_transport=self.workflow_token_transport,
                     is_ghec=self.is_ghec,
                     clock=self.clock,
+                    on_stage=record_stage,
                 )
                 if prepare is None:
                     raise ReviewInputError(
@@ -1437,6 +1449,7 @@ class V6PilotRunner:
                 context = prepare()
                 if held_publication is not None:
                     verify()
+                    stage = "analysis_reservation"
                     claimed, prior_run = self.coordinator.claim_read_only_analysis(
                         slot_key=status.slot_key,
                         generation=status.generation,
@@ -1462,12 +1475,14 @@ class V6PilotRunner:
                             ),
                         )
                 calls = "unknown"
+                stage = "batch_analysis"
                 findings, _, calls = analyze_v6_context(context)
                 body = str(findings[0]["review_body"])
                 if isinstance(overview := findings[0].get(GITHUB_OVERVIEW_V1), str):
                     body = github_review_body(overview, body)
                 review_status = str(findings[0]["review_status"])
             verify()
+            stage = "summary"
             data = body.encode("utf-8")
             if len(data) > 768 * 1024:
                 body = (
@@ -1509,7 +1524,10 @@ class V6PilotRunner:
                 calls = (
                     exc.provider_calls if exc.provider_calls is not None else "unknown"
                 )
-            reason = getattr(exc, "diagnostic", None) or "v6_read_only_analysis_failed"
+            reason = (
+                getattr(exc, "diagnostic", None)
+                or f"v6_read_only_analysis_failed:{stage}"
+            )
             self._emit_hold_summary(
                 config, slot_key=config.slot_key, blocker=reason, model_calls=calls
             )
@@ -2053,9 +2071,11 @@ class V6PilotRunner:
                     takeover_reconciliation=takeover_recon,
                     diagnostic=diagnostic,
                 )
+                stage = "event_verification"
                 try:
                     assert operation is not None
                     operation.verify()
+                    stage = "maintainer_state"
                     if read_maintainer_state().paused:
                         return self._write_outcome(
                             config,
@@ -2068,7 +2088,7 @@ class V6PilotRunner:
                 except ReviewSenseiError as exc:
                     reason = (
                         getattr(exc, "diagnostic", None)
-                        or "v6_read_only_analysis_failed"
+                        or f"v6_read_only_analysis_failed:{stage}"
                     )
                     self._emit_hold_summary(config, slot_key=slot_key, blocker=reason)
                     return self._write_outcome(config, replace(held, diagnostic=reason))
