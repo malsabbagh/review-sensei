@@ -2,6 +2,73 @@
 
 ## Unreleased
 
+## 0.9.1 - 2026-12-01
+
+Changes since [v0.9.0](https://github.com/malsabbagh/review-sensei/releases/tag/v0.9.0), from [b8bf8668407263e9ceff67572c7ea271c90e5d73](https://github.com/malsabbagh/review-sensei/commit/b8bf8668407263e9ceff67572c7ea271c90e5d73) through [b2f3fe573ae0ec249c5e721fd8f684990b00e693](https://github.com/malsabbagh/review-sensei/commit/b2f3fe573ae0ec249c5e721fd8f684990b00e693).
+
+Previous annotated tag object: `41fd3c75712ec156914baf9c529a8dad6703e9b0`.
+
+- docs: record released v0.9.0 ([8ef8709b76feed7ee0d42d62b90022407144b266](https://github.com/malsabbagh/review-sensei/commit/8ef8709b76feed7ee0d42d62b90022407144b266)).
+- Route new installations and reinstalls through one v6 review writer \(\#531\) ([b1053a002810ab09bbeeb7d4f520b52edb0221bc](https://github.com/malsabbagh/review-sensei/commit/b1053a002810ab09bbeeb7d4f520b52edb0221bc)).
+- feat: promote official review-sensei-v6.yml workflow and V6\_\* Worker vars \(\#533\) ([57425349d4462ffe36fc6d488c7e79fdde2d3a80](https://github.com/malsabbagh/review-sensei/commit/57425349d4462ffe36fc6d488c7e79fdde2d3a80)).
+- ci: enable ReviewSensei v6 in repository review workflow \(\#532\) ([1955dfd25ddd3b74ea9cc0f2575548509ba31ec4](https://github.com/malsabbagh/review-sensei/commit/1955dfd25ddd3b74ea9cc0f2575548509ba31ec4)).
+- fix\(cloudflare\): avoid escaping angle brackets before canonical SHA-256 hashing \(\#534\) ([d44bee3c3843f6b9e331d8bffc3b2b72debea09a](https://github.com/malsabbagh/review-sensei/commit/d44bee3c3843f6b9e331d8bffc3b2b72debea09a)).
+- feat\(cloudflare\): make v6 the default target without V6\_REPOSITORIES allowlist \(\#535\) ([3a063231348cab2e02a8c2a950e64c8d4b6b9491](https://github.com/malsabbagh/review-sensei/commit/3a063231348cab2e02a8c2a950e64c8d4b6b9491)).
+- feat\(skills\): add migrate-reviewsensei-v6 skill for third-party repo upgrades \(\#536\) ([52c12716dbda2ac7e9df2aab7460468dd088cb28](https://github.com/malsabbagh/review-sensei/commit/52c12716dbda2ac7e9df2aab7460468dd088cb28)).
+- feat\(v6\): enforce operation\_entry, rescan mentions gate, artifacts output, and eyes reactions \(\#538\) ([91a5512d91e26e71abbad92fb0582bf6c2897bac](https://github.com/malsabbagh/review-sensei/commit/91a5512d91e26e71abbad92fb0582bf6c2897bac)).
+- feat\(v6\): add optional hosted\_runner and diagnostics artifact upload \(\#537\) ([1319d8c287baff06b27e03d13ac3b75a4ad1c46c](https://github.com/malsabbagh/review-sensei/commit/1319d8c287baff06b27e03d13ac3b75a4ad1c46c)).
+- feat\(v6\): bring fresh analysis fidelity to v5 parity \(Gaps \#6, \#10, \#11, \#14\) \(\#539\) ([f1746b4fcea75442dbaedf870f15ff4923e43a8e](https://github.com/malsabbagh/review-sensei/commit/f1746b4fcea75442dbaedf870f15ff4923e43a8e)).
+- feat\(cloudflare\): allow multi-capability v6 onboarding leases and checks-scoped check\_run adoption \(\#540\) ([2bf98ac37f83a09d715ac7bd6c351ee4fde2f52c](https://github.com/malsabbagh/review-sensei/commit/2bf98ac37f83a09d715ac7bd6c351ee4fde2f52c)).
+- feat\(v6\): cross-push verification and finding history \(Gap \#8\) \(\#541\) ([b9382d249f739e1a678e17fa292265d219ba98d7](https://github.com/malsabbagh/review-sensei/commit/b9382d249f739e1a678e17fa292265d219ba98d7)).
+- feat\(v6\): add post-delivery check runs, auto-approval, and thread resolution \(Gaps \#1, \#4, \#5\) \(\#542\) ([af6df1e3ee3d33819df38b8dbc4beeebced9c2d9](https://github.com/malsabbagh/review-sensei/commit/af6df1e3ee3d33819df38b8dbc4beeebced9c2d9)).
+- feat\(v6\): Wave 2B maintainer commands, overrides, and post-delivery clearances \(\#544\) ([c31542d8a606f637a2576ccb5936de2af6512ea1](https://github.com/malsabbagh/review-sensei/commit/c31542d8a606f637a2576ccb5936de2af6512ea1)).
+- feat\(v6\): add bounded review\_remaining retained batch coverage and engine support \(Gap \#3\) \(\#545\) ([a0360d79fbb91989d883549b05090bf5a0371062](https://github.com/malsabbagh/review-sensei/commit/a0360d79fbb91989d883549b05090bf5a0371062)).
+- feat\(v6\): evidence-backed reassessment of human replies \(Gap \#9\) \(\#546\) ([70af97ce0fc4d2ac441f2ea53fd97dc8d6fe727c](https://github.com/malsabbagh/review-sensei/commit/70af97ce0fc4d2ac441f2ea53fd97dc8d6fe727c)).
+- Qualify the v6 workflow channel from its signed source \(\#543\) ([af327bda6242548b71dc0391b1aa446f963b3977](https://github.com/malsabbagh/review-sensei/commit/af327bda6242548b71dc0391b1aa446f963b3977)).
+- feat\(v6\): wire Wave 2B maintainer commands, review\_remaining, and reassessment post-delivery \(\#547\) ([6a8bece004b5c4d99da00f324239d93d75c09eab](https://github.com/malsabbagh/review-sensei/commit/6a8bece004b5c4d99da00f324239d93d75c09eab)).
+- Omit implicit settings from new ReviewSensei configs \(\#549\) ([747c6804d58b8d1b977e4a838e2f44859399d221](https://github.com/malsabbagh/review-sensei/commit/747c6804d58b8d1b977e4a838e2f44859399d221)).
+- Verify v6 writer liveness with the coordinator’s Actions read access \(\#553\) ([f6dd2e5df790c5b62b0202e65f964146d338e7c4](https://github.com/malsabbagh/review-sensei/commit/f6dd2e5df790c5b62b0202e65f964146d338e7c4)).
+- Fix v6 Worker qualification on large PR comment pages \(\#548\) ([bd4c3385567597a2566df7a9c7e98e05cc30074c](https://github.com/malsabbagh/review-sensei/commit/bd4c3385567597a2566df7a9c7e98e05cc30074c)).
+- Stream v6 review inputs beyond 512 KiB \(\#552\) ([4271bd08490edde0b496d2e0f8425c40237763be](https://github.com/malsabbagh/review-sensei/commit/4271bd08490edde0b496d2e0f8425c40237763be)).
+- Explain v6 mention refusals for App-attributed comments \(\#550\) ([fa4af4d9dd2dd71b5c2ab789fdff24782ac26d9e](https://github.com/malsabbagh/review-sensei/commit/fa4af4d9dd2dd71b5c2ab789fdff24782ac26d9e)).
+- Converge v6 native approval from verified review receipts \(\#555\) ([e982a7b880876fb492ba9c7a0c89d8ca497623ae](https://github.com/malsabbagh/review-sensei/commit/e982a7b880876fb492ba9c7a0c89d8ca497623ae)).
+- Recover incomplete review batches and start fresh on a new head \(\#556\) ([650a651dfd06a82ad211de154c2a1361cd3e9a9b](https://github.com/malsabbagh/review-sensei/commit/650a651dfd06a82ad211de154c2a1361cd3e9a9b)).
+- Reconcile native reviews using the App-attributed write intent \(\#554\) ([66b1d92b8546279d5b692650def8bc1aa249d5ee](https://github.com/malsabbagh/review-sensei/commit/66b1d92b8546279d5b692650def8bc1aa249d5ee)).
+- Recover interrupted v6 writer leases from the installed runner \(\#558\) ([6ee01c56f6916baca859fe2284a7530cf330089f](https://github.com/malsabbagh/review-sensei/commit/6ee01c56f6916baca859fe2284a7530cf330089f)).
+- Keep reviewable hunks when one line exceeds the review limit \(\#560\) ([22be3663e6b4575576f7e9d6a0df0b7ae60e1e3d](https://github.com/malsabbagh/review-sensei/commit/22be3663e6b4575576f7e9d6a0df0b7ae60e1e3d)).
+- Preserve blocking findings when v6 restores completed batches \(\#562\) ([0569a9f7c3b02f1d84c2c9e889b7b71166269926](https://github.com/malsabbagh/review-sensei/commit/0569a9f7c3b02f1d84c2c9e889b7b71166269926)).
+- Validate native review comments against the exact PR diff \(\#564\) ([8fbef5eb13885a3c8602f908944bbae25fc95f13](https://github.com/malsabbagh/review-sensei/commit/8fbef5eb13885a3c8602f908944bbae25fc95f13)).
+- Authorize v6 mention and command comments by authenticated user identity \(\#566\) ([966d8bd3ffa34ddefe7ef883131620ec5e167f84](https://github.com/malsabbagh/review-sensei/commit/966d8bd3ffa34ddefe7ef883131620ec5e167f84)).
+- fix\(v6\): scope batch prior-finding instructions to batch paths \(\#568\) ([22b05c74eb99e499f932b9fb40a27f4e87edd294](https://github.com/malsabbagh/review-sensei/commit/22b05c74eb99e499f932b9fb40a27f4e87edd294)).
+- Give v6 maintainer dispositions distinct finding targets \(\#565\) ([d3af648da7bf8c008a90e8919c22939842350351](https://github.com/malsabbagh/review-sensei/commit/d3af648da7bf8c008a90e8919c22939842350351)).
+- fix: retry invalid provider output from stage complete calls \(\#570\) ([c4a28c77471ea2c2734c524dcf276a0cb7bcb34e](https://github.com/malsabbagh/review-sensei/commit/c4a28c77471ea2c2734c524dcf276a0cb7bcb34e)).
+- Resume partial reviews from verified hunk checkpoints \(\#559\) ([e4e995f972e2d165e37f719bd7fc4c1e051a406e](https://github.com/malsabbagh/review-sensei/commit/e4e995f972e2d165e37f719bd7fc4c1e051a406e)).
+- Preserve v6 writer lineage after a definitive mint refusal \(\#563\) ([deafcda25acc8f83ec0d7c26d8b88f2c95d8d97c](https://github.com/malsabbagh/review-sensei/commit/deafcda25acc8f83ec0d7c26d8b88f2c95d8d97c)).
+- Resume a checkpointed v6 review once after GitHub’s rate limit resets \(\#561\) ([64dcb9f07d80ff00368dd17f956d2ef543e52a2f](https://github.com/malsabbagh/review-sensei/commit/64dcb9f07d80ff00368dd17f956d2ef543e52a2f)).
+- fix\(v6\): allow multi-batch model calls when reconciling a lost publish write \(\#573\) ([4893720ee0934806d58377e411e41e634424d3ad](https://github.com/malsabbagh/review-sensei/commit/4893720ee0934806d58377e411e41e634424d3ad)).
+- fix\(ci\): compact mandatory-rules docs and preserve deadline across verified throttle resume \(\#576\) ([1e02ab6a2ab1eed4b47220a975f5e4efb94d7c0b](https://github.com/malsabbagh/review-sensei/commit/1e02ab6a2ab1eed4b47220a975f5e4efb94d7c0b)).
+- Include bounded PR batch inventory in v6 batch prompts \(\#567\) ([cf83e42a6e59dfc451fb8db594054ad5f109fda2](https://github.com/malsabbagh/review-sensei/commit/cf83e42a6e59dfc451fb8db594054ad5f109fda2)).
+- fix\(v6\): surface carried-forward blockers in review body and gates \(\#569\) ([1f2015e1951d651a2368a0bee2949a018c89065d](https://github.com/malsabbagh/review-sensei/commit/1f2015e1951d651a2368a0bee2949a018c89065d)).
+- fix\(v6\): resolve adopted batch outputs and partitioned manifests in maintainer commands \(\#574\) ([c968ea5958a721f55d0c29ec2b3485ec67efc9f5](https://github.com/malsabbagh/review-sensei/commit/c968ea5958a721f55d0c29ec2b3485ec67efc9f5)).
+- Scope v6 batch findings to each batch's assigned paths \(\#571\) ([5f12891cb17b1d875dc9f88e3ab62931a67676ab](https://github.com/malsabbagh/review-sensei/commit/5f12891cb17b1d875dc9f88e3ab62931a67676ab)).
+- fix\(v6\): explicitly verify cross-hunk and cross-file carried-forward fixes \(\#577\) ([a560f556d315779765f244404e8d8219f32df38b](https://github.com/malsabbagh/review-sensei/commit/a560f556d315779765f244404e8d8219f32df38b)).
+- Make v6 GitHub reviews easier to scan \(\#578\) ([fc428357006972fc381d581731dc750169b11444](https://github.com/malsabbagh/review-sensei/commit/fc428357006972fc381d581731dc750169b11444)).
+- Test cold recovery after GitHub accepts a blocking review \(\#581\) ([ed0968b5141c5c224432cadc58e24e41d9280af5](https://github.com/malsabbagh/review-sensei/commit/ed0968b5141c5c224432cadc58e24e41d9280af5)).
+- fix\(v6\): clear prior-head analysis holds for continuation and attempt diagnostics \(\#580\) ([6a8c970fa2ff4bd86845c91c245b2207d3bdc451](https://github.com/malsabbagh/review-sensei/commit/6a8c970fa2ff4bd86845c91c245b2207d3bdc451)).
+- Make the first-review instructions match the V6 runner and CLI \(\#584\) ([864219df97c62e574b833812b4105da1b71fe1b3](https://github.com/malsabbagh/review-sensei/commit/864219df97c62e574b833812b4105da1b71fe1b3)).
+- Preserve carried-forward findings across renames and batched reviews \(\#572\) ([4e8a305d48cec344bb0d69ef5192e1c6778a2ad8](https://github.com/malsabbagh/review-sensei/commit/4e8a305d48cec344bb0d69ef5192e1c6778a2ad8)).
+- Test installed V6 hunk coverage across a GitHub throttle \(\#582\) ([c63683a66a5b1a437f702dab27a21530b5cfbe38](https://github.com/malsabbagh/review-sensei/commit/c63683a66a5b1a437f702dab27a21530b5cfbe38)).
+- chore\(deps\): bump the codeql-action group with 2 updates \(\#588\) ([8482bec6163810e315dd8e72955947ff4b64a50b](https://github.com/malsabbagh/review-sensei/commit/8482bec6163810e315dd8e72955947ff4b64a50b)).
+- chore\(deps\): bump coverage from 7.17.4 to 7.17.5 \(\#585\) ([d471463c5fa0c48325c498ccf5b62e261e1f7617](https://github.com/malsabbagh/review-sensei/commit/d471463c5fa0c48325c498ccf5b62e261e1f7617)).
+- chore\(deps\): bump anchore/sbom-action from 0.24.3 to 0.24.4 \(\#589\) ([013ee35147697db92e16490a91a538e3f6398f9f](https://github.com/malsabbagh/review-sensei/commit/013ee35147697db92e16490a91a538e3f6398f9f)).
+- Verify V6 generated callers before setup PR writes \(\#583\) ([6c76c656e1b03c993181c180e0a31d4b75723ee4](https://github.com/malsabbagh/review-sensei/commit/6c76c656e1b03c993181c180e0a31d4b75723ee4)).
+- chore\(deps\): bump pypi-attestations to 0.0.32 and sigstore to 4.6.0 \(\#586\) ([2445f01e3e71a5a222d697ecd18f37daaf7f3f32](https://github.com/malsabbagh/review-sensei/commit/2445f01e3e71a5a222d697ecd18f37daaf7f3f32)).
+- Require explicit per-finding evidence before v6 resolves review threads \(\#579\) ([b2f3fe573ae0ec249c5e721fd8f684990b00e693](https://github.com/malsabbagh/review-sensei/commit/b2f3fe573ae0ec249c5e721fd8f684990b00e693)).
+
+## review-sensei-github 0.3.36 - 2026-12-01
+
+- Pin `review-sensei==0.9.1`.
+
 ## 0.9.0 - 2026-11-28
 
 Changes since [v0.8.28](https://github.com/malsabbagh/review-sensei/releases/tag/v0.8.28), from [40b4f52face3402fc3a9cd51387bde7cf53c3951](https://github.com/malsabbagh/review-sensei/commit/40b4f52face3402fc3a9cd51387bde7cf53c3951) through [5ae9a1064e7bbc8eb9cb4ebb3dd0d09772eb0ecf](https://github.com/malsabbagh/review-sensei/commit/5ae9a1064e7bbc8eb9cb4ebb3dd0d09772eb0ecf).

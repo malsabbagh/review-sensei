@@ -719,7 +719,7 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
 const commands = {
   gh: '<a href="https://github.com/apps/reviewsensei">Install the ReviewSensei GitHub App →</a><br>Inspect the caller in its setup PR and follow the <a href="/getting-started/">first-review steps for its channel</a>.',
   action: '<a href="/getting-started/#panel-actions">Manual Actions setup →</a><br>Use the complete v5 caller with the App installation and broker. An admitted v6 installation uses its generated setup PR.',
-  cli: '<span class="accent"># In a Python virtual environment on a feature branch based on main</span><br><!-- release-installation:home-cli:start -->pip install review-sensei==0.9.0<!-- release-installation:home-cli:end --><br># With local Ollama running:<br>ollama pull qwen3.5:4b<br>review-sensei prepare-diff --repository . --base-ref main --head-ref HEAD --output pr.patch<br>review-sensei --diff pr.patch --format json --output review.json'
+  cli: '<span class="accent"># In a Python virtual environment on a feature branch based on main</span><br><!-- release-installation:home-cli:start -->pip install review-sensei==0.9.1<!-- release-installation:home-cli:end --><br># With local Ollama running:<br>ollama pull qwen3.5:4b<br>review-sensei prepare-diff --repository . --base-ref main --head-ref HEAD --output pr.patch<br>review-sensei --diff pr.patch --format json --output review.json'
 };
 const tabs = Array.from(document.querySelectorAll(".tab"));
 function selectTab(tab){
