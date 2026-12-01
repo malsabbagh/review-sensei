@@ -36,7 +36,7 @@ from review_sensei.context import (
     stable_concern_identity,
     stable_finding_fingerprint,
 )
-from review_sensei.diff import analyze_diff
+from review_sensei.diff import DiffAnalysis, analyze_diff
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
 from review_sensei.human_assessment import finding_instance_fingerprint
 from review_sensei.models import (
@@ -323,6 +323,7 @@ class PriorFindingHistory:
     )
     incremental_removed_paths: tuple[str, ...] = ()
     incremental_diff_text: str = ""
+    incremental_diff_covered_paths: tuple[str, ...] = ()
     source: str = "none"
 
 
@@ -718,9 +719,9 @@ def _parse_diff_into_line_maps(
         deleted_lines[path] = deleted_lines.get(path, frozenset()) | lines
 
 
-def _is_parseable_diff(diff_text: str) -> bool:
+def _parse_bounded_diff_analysis(diff_text: str) -> DiffAnalysis | None:
     try:
-        analyze_diff(
+        return analyze_diff(
             diff_text,
             limits=DEFAULT_REVIEW_LIMITS,
             allow_incomplete=True,
@@ -733,22 +734,37 @@ def _is_parseable_diff(diff_text: str) -> bool:
                 diff_text.count("\n") + 1,
             ),
         )
-        return True
     except ReviewSenseiError:
-        return False
+        return None
 
 
-def _bound_incremental_diff_text(
+def _covered_paths_from_analysis(analysis: DiffAnalysis) -> tuple[str, ...]:
+    paths: list[str] = []
+    seen: set[str] = set()
+    for rec in analysis.file_records:
+        if rec.binary or not (rec.hunks or rec.added_lines or rec.deleted_lines):
+            continue
+        for path in rec.coverage_paths:
+            if path not in seen:
+                seen.add(path)
+                paths.append(path)
+    return tuple(paths)
+
+
+def _bound_incremental_diff_with_paths(
     diff_text: str,
     *,
     max_bytes: int = MAX_PRIOR_VERIFICATION_DIFF_BYTES,
-) -> str:
-    """Bound unified diff text to ``max_bytes`` UTF-8 bytes at line boundaries."""
+) -> tuple[str, tuple[str, ...]]:
+    """Bound unified diff text to ``max_bytes`` UTF-8 bytes and return covered paths."""
 
     if not isinstance(diff_text, str) or not diff_text.strip() or max_bytes <= 0:
-        return ""
+        return "", ()
     if len(diff_text.encode("utf-8")) <= max_bytes:
-        return diff_text
+        analysis = _parse_bounded_diff_analysis(diff_text)
+        if analysis is None:
+            return "", ()
+        return diff_text, _covered_paths_from_analysis(analysis)
 
     kept: list[str] = []
     used_bytes = 0
@@ -759,20 +775,42 @@ def _bound_incremental_diff_text(
         kept.append(line)
         used_bytes += line_bytes
     if not kept:
-        return ""
+        return "", ()
 
     candidate = "".join(kept)
-    if _is_parseable_diff(candidate):
-        return candidate
+    analysis = _parse_bounded_diff_analysis(candidate)
+    if analysis is not None:
+        covered = _covered_paths_from_analysis(analysis)
+        last_rec = analysis.file_records[-1] if analysis.file_records else None
+        has_trailing_stub = (
+            last_rec is not None
+            and not last_rec.binary
+            and not (last_rec.hunks or last_rec.added_lines or last_rec.deleted_lines)
+        )
+        if not has_trailing_stub:
+            return candidate, covered
 
     # Trim any incomplete trailing file header back to the last file boundary.
     for idx in range(len(kept) - 1, 0, -1):
         if kept[idx].startswith("diff --git "):
             trimmed = "".join(kept[:idx])
-            if trimmed.strip() and _is_parseable_diff(trimmed):
-                return trimmed
+            if trimmed.strip():
+                trimmed_analysis = _parse_bounded_diff_analysis(trimmed)
+                if trimmed_analysis is not None:
+                    return trimmed, _covered_paths_from_analysis(trimmed_analysis)
             break
-    return ""
+    return "", ()
+
+
+def _bound_incremental_diff_text(
+    diff_text: str,
+    *,
+    max_bytes: int = MAX_PRIOR_VERIFICATION_DIFF_BYTES,
+) -> str:
+    """Bound unified diff text to ``max_bytes`` UTF-8 bytes at line boundaries."""
+
+    bounded, _ = _bound_incremental_diff_with_paths(diff_text, max_bytes=max_bytes)
+    return bounded
 
 
 def _fetch_incremental_diff_changes(
@@ -792,6 +830,7 @@ def _fetch_incremental_diff_changes(
     Mapping[str, frozenset[int]],
     tuple[str, ...],
     str,
+    tuple[str, ...],
 ]:
     """Compute changed paths/lines and bounded diff text between ``prior_head_sha`` and ``current_head_sha``."""
 
@@ -819,7 +858,7 @@ def _fetch_incremental_diff_changes(
             mb_info = cmp_resp.body.get("merge_base_commit")
             mb_sha = mb_info.get("sha") if isinstance(mb_info, Mapping) else None
             if status == "identical":
-                return (), MappingProxyType({}), MappingProxyType({}), (), ""
+                return (), MappingProxyType({}), MappingProxyType({}), (), "", ()
             if status == "ahead" or mb_sha == prior_head_sha:
                 raw_files = cmp_resp.body.get("files")
                 if (
@@ -868,12 +907,16 @@ def _fetch_incremental_diff_changes(
                                 deleted_lines=deleted_lines,
                                 removed_paths=removed_paths,
                             )
+                        bounded_diff, covered_paths = (
+                            _bound_incremental_diff_with_paths(raw_diff_text)
+                        )
                         return (
                             tuple(changed_paths),
                             MappingProxyType(changed_lines),
                             MappingProxyType(deleted_lines),
                             tuple(removed_paths),
-                            _bound_incremental_diff_text(raw_diff_text),
+                            bounded_diff,
+                            covered_paths,
                         )
 
                 # Try raw unified diff endpoint when compare files lacked patches.
@@ -901,12 +944,16 @@ def _fetch_incremental_diff_changes(
                             deleted_lines=deleted_lines,
                             removed_paths=removed_paths,
                         )
+                        bounded_diff, covered_paths = (
+                            _bound_incremental_diff_with_paths(diff_resp.body)
+                        )
                         return (
                             tuple(changed_paths),
                             MappingProxyType(changed_lines),
                             MappingProxyType(deleted_lines),
                             tuple(removed_paths),
-                            _bound_incremental_diff_text(diff_resp.body),
+                            bounded_diff,
+                            covered_paths,
                         )
                 except (
                     GitHubHTTPError,
@@ -943,7 +990,7 @@ def _fetch_incremental_diff_changes(
         clock=clock,
     )
     if prior_blobs is None or head_blobs is None:
-        return (), MappingProxyType({}), MappingProxyType({}), (), ""
+        return (), MappingProxyType({}), MappingProxyType({}), (), "", ()
 
     fallback_diff_chunks: list[str] = []
     all_paths = sorted(set(prior_blobs.keys()) | set(head_blobs.keys()))
@@ -1059,12 +1106,16 @@ def _fetch_incremental_diff_changes(
                 removed_paths=removed_paths,
             )
 
+    bounded_diff, covered_paths = _bound_incremental_diff_with_paths(
+        "".join(fallback_diff_chunks)
+    )
     return (
         tuple(changed_paths),
         MappingProxyType(changed_lines),
         MappingProxyType(deleted_lines),
         tuple(removed_paths),
-        _bound_incremental_diff_text("".join(fallback_diff_chunks)),
+        bounded_diff,
+        covered_paths,
     )
 
 
@@ -1317,6 +1368,7 @@ def load_prior_finding_history(
         inc_deleted_lines,
         inc_removed_paths,
         inc_diff_text,
+        inc_diff_covered_paths,
     ) = _fetch_incremental_diff_changes(
         read_client=read_client,
         owner=owner,
@@ -1337,6 +1389,7 @@ def load_prior_finding_history(
         incremental_deleted_lines=inc_deleted_lines,
         incremental_removed_paths=inc_removed_paths,
         incremental_diff_text=inc_diff_text,
+        incremental_diff_covered_paths=inc_diff_covered_paths,
         source=source,
     )
 

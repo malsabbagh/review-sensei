@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Collection, Mapping, Sequence
 from types import MappingProxyType
 from typing import Any
@@ -33,6 +34,7 @@ MIN_EVIDENCE_EXCERPT_CHARS = 10
 MAX_EVIDENCE_EXCERPT_BYTES = 512
 
 _MAX_CANDIDATE_BODY_CHARS = 600
+_LOGGER = logging.getLogger(__name__)
 
 
 def _normalize_whitespace(text: str) -> str:
@@ -89,12 +91,16 @@ def _parse_normalized_file_diffs(
                 diff_text.count("\n") + 1,
             ),
         )
-    except ReviewSenseiError:
+    except ReviewSenseiError as exc:
+        _LOGGER.warning(
+            "v6 carried-forward verification skipped: incremental diff could not be parsed (%s)",
+            type(exc).__name__,
+        )
         return {}
 
     per_path: dict[str, list[str]] = {}
     for rec in analysis.file_records:
-        if rec.binary or not rec.hunks:
+        if rec.binary or not (rec.hunks or rec.added_lines or rec.deleted_lines):
             continue
         for path in rec.coverage_paths:
             if path in changed_paths:
@@ -113,8 +119,8 @@ def _render_verification_prompt(
     incremental_changed_paths: Collection[str],
     incremental_diff_text: str,
     max_prompt_bytes: int,
-) -> str | None:
-    """Build a bounded verification prompt wrapping all PR inputs as untrusted data."""
+) -> tuple[str, str] | None:
+    """Build a bounded verification prompt and return ``(prompt, rendered_diff_text)``."""
 
     instructions = (
         "Verify whether each carried-forward blocking ReviewSensei finding from the prior PR head "
@@ -156,7 +162,7 @@ def _render_verification_prompt(
 
     prompt = _assemble(incremental_diff_text)
     if len(prompt.encode("utf-8")) <= max_prompt_bytes:
-        return prompt
+        return prompt, incremental_diff_text
 
     overhead = len(_assemble("").encode("utf-8"))
     allowed_diff_bytes = max_prompt_bytes - overhead - 64
@@ -170,7 +176,7 @@ def _render_verification_prompt(
     prompt = _assemble(shrunk_diff)
     if len(prompt.encode("utf-8")) > max_prompt_bytes:
         return None
-    return prompt
+    return prompt, shrunk_diff
 
 
 def _validate_assessments(
@@ -181,7 +187,14 @@ def _validate_assessments(
     normalized_file_diffs: Mapping[str, str],
     max_response_bytes: int,
 ) -> frozenset[str]:
-    """Validate provider JSON response fail-closed against literal per-file diff evidence."""
+    """Validate provider JSON response fail-closed against literal per-file diff evidence.
+
+    Excerpt matching uses ``_normalize_whitespace`` (collapsing internal
+    whitespace runs into single spaces) so indentation/line-wrapping differences
+    still match verbatim tokens within ``evidence_path``'s rendered diff while
+    cross-file quote spoofing, unverified paths, duplicates, and malformed
+    bounds remain strictly rejected.
+    """
 
     if not isinstance(raw_text, str) or not raw_text.strip():
         return frozenset()
@@ -276,6 +289,7 @@ def verify_carried_forward_prior_findings(
     incremental_deleted_lines: Mapping[str, frozenset[int]] = MappingProxyType({}),
     incremental_removed_paths: Collection[str] = (),
     incremental_diff_text: str = "",
+    incremental_diff_covered_paths: Collection[str] | None = None,
     unsupported_paths: Collection[str] = (),
     provider: ReviewProvider | None = None,
     model: str | None = None,
@@ -297,6 +311,12 @@ def verify_carried_forward_prior_findings(
     changed_paths_set = {
         p for p in incremental_changed_paths if isinstance(p, str) and p.strip()
     }
+    if incremental_diff_covered_paths is not None:
+        changed_paths_set &= {
+            p
+            for p in incremental_diff_covered_paths
+            if isinstance(p, str) and p.strip()
+        }
     if not changed_paths_set:
         return frozenset(), 0
     if not isinstance(incremental_diff_text, str) or not incremental_diff_text.strip():
@@ -340,7 +360,8 @@ def verify_carried_forward_prior_findings(
     normalized_file_diffs = _parse_normalized_file_diffs(
         bounded_diff, changed_paths=changed_paths_set
     )
-    if not normalized_file_diffs:
+    prompt_paths = changed_paths_set & set(normalized_file_diffs.keys())
+    if not prompt_paths:
         return frozenset(), 0
 
     effective_prompt_cap = min(
@@ -356,15 +377,35 @@ def verify_carried_forward_prior_findings(
     if effective_prompt_cap < 1 or effective_response_cap < 1:
         return frozenset(), 0
 
-    prompt = _render_verification_prompt(
+    rendered = _render_verification_prompt(
         prior_head_sha=prior_head_sha,
         candidates=candidates,
-        incremental_changed_paths=changed_paths_set,
+        incremental_changed_paths=prompt_paths,
         incremental_diff_text=bounded_diff,
         max_prompt_bytes=effective_prompt_cap,
     )
-    if prompt is None:
+    if rendered is None:
         return frozenset(), 0
+    prompt, rendered_diff = rendered
+    if rendered_diff != bounded_diff:
+        normalized_file_diffs = _parse_normalized_file_diffs(
+            rendered_diff, changed_paths=prompt_paths
+        )
+        shrunk_paths = prompt_paths & set(normalized_file_diffs.keys())
+        if not shrunk_paths:
+            return frozenset(), 0
+        if shrunk_paths != prompt_paths:
+            prompt_paths = shrunk_paths
+            re_rendered = _render_verification_prompt(
+                prior_head_sha=prior_head_sha,
+                candidates=candidates,
+                incremental_changed_paths=prompt_paths,
+                incremental_diff_text=rendered_diff,
+                max_prompt_bytes=effective_prompt_cap,
+            )
+            if re_rendered is None:
+                return frozenset(), 0
+            prompt, _ = re_rendered
 
     raw_max_tokens = getattr(provider, "max_output_tokens", None)
     max_output_tokens = (
@@ -390,7 +431,11 @@ def verify_carried_forward_prior_findings(
 
     try:
         response = provider.complete(request)
-    except Exception:
+    except (ReviewSenseiError, OSError, TimeoutError, ValueError, TypeError) as exc:
+        _LOGGER.warning(
+            "v6 carried-forward verification provider call failed (%s)",
+            type(exc).__name__,
+        )
         return frozenset(), 1
 
     if not isinstance(response, ProviderResponse):
@@ -399,7 +444,7 @@ def verify_carried_forward_prior_findings(
     verified = _validate_assessments(
         response.text,
         candidates=candidates,
-        changed_paths=changed_paths_set,
+        changed_paths=prompt_paths,
         normalized_file_diffs=normalized_file_diffs,
         max_response_bytes=effective_response_cap,
     )

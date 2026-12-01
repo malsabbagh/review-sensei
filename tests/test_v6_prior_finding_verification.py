@@ -12,7 +12,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest import mock
+from urllib.parse import urlsplit
 
+from review_sensei_github.errors import GitHubHTTPTransientError
 from review_sensei_github.v6_credential_matrix import (
     WORKFLOW_READ_ONLY_SCOPES,
     GitHubEventKind,
@@ -34,19 +36,27 @@ from review_sensei_github.v6_fresh_analysis import (
 )
 from review_sensei_github.v6_prior_finding_verification import (
     MAX_VERIFICATION_RESPONSE_BYTES,
+    MIN_EVIDENCE_EXCERPT_CHARS,
     verify_carried_forward_prior_findings,
 )
 from review_sensei_github.v6_recovery_engine import (
     MutationSanityBound,
     RecoveryCompleted,
+    RecoveryHold,
     RecoveryRequest,
     V6RecoveryEngine,
 )
 from review_sensei_github.v6_recovery_ledger import (
+    BatchDispatchRecord,
+    BatchOutputRecord,
+    BatchPlanRecord,
+    DurableHoldRecord,
     UnresolvedResultRecord,
     WriterOwnershipProof,
     canonical_sha256,
     extract_v6_record_markers,
+    format_v6_record_marker,
+    record_to_dict,
 )
 from review_sensei_github.v6_transport import DualCredentialGitHubClient
 
@@ -102,6 +112,23 @@ from tests.test_v6_one_writer_runner import (
 BASE_SHA = "1" * 40
 PRIOR_HEAD_SHA = "2" * 40
 SLOT_V = f"v6-pr:github.com:{OW_APP_ID}:7780:{OW_REPO_ID}:{OW_PR_NUMBER}"
+
+_TWO_FILE_INC_DIFF = (
+    "diff --git a/src/other.py b/src/other.py\n"
+    "--- a/src/other.py\n"
+    "+++ b/src/other.py\n"
+    "@@ -1,2 +1,3 @@\n"
+    " def helper():\n"
+    "+    validate_timeout_and_bounds()\n"
+    "     return True\n"
+    "diff --git a/src/mod.py b/src/mod.py\n"
+    "--- a/src/mod.py\n"
+    "+++ b/src/mod.py\n"
+    "@@ -90,1 +90,2 @@\n"
+    " tail = 1\n"
+    "+tail = 2\n"
+)
+_OTHER_EXCERPT = "+    validate_timeout_and_bounds()"
 
 
 class _RecordingProvider:
@@ -184,6 +211,20 @@ def _clean_complete_result(
         review_status=review_status,
         finding_lifecycles=finding_lifecycles,
     )
+
+
+def _fence_verifier(proof_arg: WriterOwnershipProof) -> dict[str, Any]:
+    return {
+        "repository_id": proof_arg.repository_id,
+        "pull_request": proof_arg.pull_request,
+        "pr_head_sha": proof_arg.pr_head_sha,
+        "pr_state": "open",
+        "active_writer_epoch": proof_arg.writer_epoch,
+        "active_run_id": proof_arg.run_id,
+        "active_run_attempt": proof_arg.run_attempt,
+        "run_status": "in_progress",
+        "verified_by_broker": True,
+    }
 
 
 class V6PriorFindingVerificationTests(unittest.TestCase):
@@ -273,9 +314,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
         self.assertEqual(reconciled.resolutions[0].status, "resolved")
         self.assertEqual(reconciled.resolutions[0].lifecycle_state, "fixed")
 
-    def test_cross_file_fix_verified_with_evidence_in_another_changed_file(
-        self,
-    ) -> None:
+    def test_cross_file_fix_verified_and_reconciled_end_to_end(self) -> None:
         prior = _make_prior_finding(
             path="src/caller.py",
             line=42,
@@ -315,10 +354,11 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             ]
         )
 
+        merged = _clean_complete_result()
         verified_fps, calls_used = verify_carried_forward_prior_findings(
             prior_head_sha=PRIOR_HEAD_SHA,
             prior_findings=(prior,),
-            merged_result=_clean_complete_result(),
+            merged_result=merged,
             incremental_changed_paths=("src/helper.py",),
             incremental_changed_lines={"src/helper.py": frozenset({2, 3})},
             incremental_diff_text=inc_diff,
@@ -327,10 +367,80 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
         )
         self.assertEqual(calls_used, 1)
         self.assertEqual(verified_fps, frozenset({prior.fingerprint}))
+        self.assertIn("src/caller.py", provider.requests[0].prompt)
+        self.assertIn("unsafe path", provider.requests[0].prompt)
 
-    def test_fail_closed_on_spoofing_invalid_fields_errors_and_preconditions(
-        self,
-    ) -> None:
+        reconciled = reconcile_prior_findings(
+            prior_head_sha=PRIOR_HEAD_SHA,
+            prior_findings=(prior,),
+            merged_result=replace(
+                merged,
+                finding_lifecycles=tuple(
+                    FindingLifecycleRecord(fingerprint=fp, state="fixed")
+                    for fp in sorted(verified_fps)
+                ),
+            ),
+            incremental_changed_paths=("src/helper.py",),
+            incremental_changed_lines={"src/helper.py": frozenset({2, 3})},
+        )
+        self.assertEqual(reconciled.resolved_finding_fingerprints, (prior.fingerprint,))
+        self.assertEqual(reconciled.carried_forward_findings, ())
+        self.assertEqual(len(reconciled.resolutions), 1)
+        self.assertEqual(reconciled.resolutions[0].reason, "explicit_verification")
+        self.assertEqual(reconciled.resolutions[0].status, "resolved")
+
+    def test_spoofed_and_cross_file_excerpts_rejected(self) -> None:
+        prior = _make_prior_finding(path="src/mod.py", line=5)
+        for label, evidence_path, excerpt in (
+            (
+                "fabricated_excerpt",
+                "src/mod.py",
+                "+    completely_fabricated_guard()",
+            ),
+            (
+                "cross_file_quote_spoofing",
+                "src/mod.py",
+                _OTHER_EXCERPT,
+            ),
+        ):
+            provider = _RecordingProvider(
+                [
+                    ProviderResponse(
+                        text=json.dumps(
+                            {
+                                "assessments": [
+                                    {
+                                        "fingerprint": prior.fingerprint,
+                                        "status": "fixed",
+                                        "evidence_path": evidence_path,
+                                        "evidence_excerpt": excerpt,
+                                        "rationale": f"Rejection check for {label} must fail closed.",
+                                    }
+                                ]
+                            }
+                        ),
+                        provider="openai-compatible",
+                        model="gpt-4o-mini",
+                    )
+                ]
+            )
+            verified, calls = verify_carried_forward_prior_findings(
+                prior_head_sha=PRIOR_HEAD_SHA,
+                prior_findings=(prior,),
+                merged_result=_clean_complete_result(),
+                incremental_changed_paths=("src/other.py", "src/mod.py"),
+                incremental_changed_lines={
+                    "src/other.py": frozenset({2}),
+                    "src/mod.py": frozenset({91}),
+                },
+                incremental_diff_text=_TWO_FILE_INC_DIFF,
+                provider=provider,
+                remaining_provider_calls=1,
+            )
+            self.assertEqual(calls, 1, msg=label)
+            self.assertEqual(verified, frozenset(), msg=label)
+
+    def test_invalid_paths_short_fields_status_and_duplicates_rejected(self) -> None:
         prior = _make_prior_finding(path="src/mod.py", line=5)
         prior_2 = _make_prior_finding(
             path="src/mod.py",
@@ -338,140 +448,114 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             body="Second blocking finding missing timeout check",
             symbol="call_api",
         )
-        inc_diff = (
-            "diff --git a/src/other.py b/src/other.py\n"
-            "--- a/src/other.py\n"
-            "+++ b/src/other.py\n"
-            "@@ -1,2 +1,3 @@\n"
-            " def helper():\n"
-            "+    validate_timeout_and_bounds()\n"
-            "     return True\n"
-            "diff --git a/src/mod.py b/src/mod.py\n"
-            "--- a/src/mod.py\n"
-            "+++ b/src/mod.py\n"
-            "@@ -90,1 +90,2 @@\n"
-            " tail = 1\n"
-            "+tail = 2\n"
+        short_excerpt = "+tail = 2"
+        self.assertLess(
+            sum(1 for ch in short_excerpt if not ch.isspace()),
+            MIN_EVIDENCE_EXCERPT_CHARS,
         )
-        valid_mod_excerpt = "+tail = 2\n"
-        other_excerpt = "+    validate_timeout_and_bounds()"
 
-        # 1. Spoofed excerpt not in diff, cross-file quote spoofing, bad path, short excerpt,
-        # short rationale, non-fixed status, and duplicate fingerprint.
-        bad_payloads = [
-            # Spoofed excerpt
-            {
-                "assessments": [
-                    {
-                        "fingerprint": prior.fingerprint,
-                        "status": "fixed",
-                        "evidence_path": "src/mod.py",
-                        "evidence_excerpt": "+    completely_fabricated_guard()",
-                        "rationale": "Fabricated excerpt should be rejected fail-closed.",
-                    }
-                ]
-            },
-            # Cross-file quote spoofing: excerpt is in src/other.py, but evidence_path says src/mod.py
-            {
-                "assessments": [
-                    {
-                        "fingerprint": prior.fingerprint,
-                        "status": "fixed",
-                        "evidence_path": "src/mod.py",
-                        "evidence_excerpt": other_excerpt,
-                        "rationale": "Attempted cross-file quote spoofing should be rejected.",
-                    }
-                ]
-            },
-            # Path not in incremental_changed_paths
-            {
-                "assessments": [
-                    {
-                        "fingerprint": prior.fingerprint,
-                        "status": "fixed",
-                        "evidence_path": "src/unmodified.py",
-                        "evidence_excerpt": other_excerpt,
-                        "rationale": "Path outside incremental_changed_paths must be rejected.",
-                    }
-                ]
-            },
-            # Traversal path fails validate_repository_path
-            {
-                "assessments": [
-                    {
-                        "fingerprint": prior.fingerprint,
-                        "status": "fixed",
-                        "evidence_path": "../src/other.py",
-                        "evidence_excerpt": other_excerpt,
-                        "rationale": "Traversal path must fail validate_repository_path.",
-                    }
-                ]
-            },
-            # Short excerpt (< 10 non-whitespace chars)
-            {
-                "assessments": [
-                    {
-                        "fingerprint": prior.fingerprint,
-                        "status": "fixed",
-                        "evidence_path": "src/mod.py",
-                        "evidence_excerpt": valid_mod_excerpt,
-                        "rationale": "Too short excerpt (+tail = 2 is 7 non-ws chars) must fail.",
-                    }
-                ]
-            },
-            # Short rationale (< 20 chars)
-            {
-                "assessments": [
-                    {
-                        "fingerprint": prior.fingerprint,
-                        "status": "fixed",
-                        "evidence_path": "src/other.py",
-                        "evidence_excerpt": other_excerpt,
-                        "rationale": "Fixed in other.py.",
-                    }
-                ]
-            },
-            # status == still_present / uncertain
-            {
-                "assessments": [
-                    {
-                        "fingerprint": prior.fingerprint,
-                        "status": "still_present",
-                        "evidence_path": "src/other.py",
-                        "evidence_excerpt": other_excerpt,
-                        "rationale": "The diff in src/other.py does not address the bug.",
-                    },
-                    {
-                        "fingerprint": prior_2.fingerprint,
-                        "status": "uncertain",
-                        "evidence_path": "src/other.py",
-                        "evidence_excerpt": other_excerpt,
-                        "rationale": "Insufficient evidence in diff to confirm fix.",
-                    },
-                ]
-            },
-            # Duplicate fingerprint entries -> fail closed
-            {
-                "assessments": [
-                    {
-                        "fingerprint": prior.fingerprint,
-                        "status": "fixed",
-                        "evidence_path": "src/other.py",
-                        "evidence_excerpt": other_excerpt,
-                        "rationale": "First entry for duplicate fingerprint should fail closed.",
-                    },
-                    {
-                        "fingerprint": prior.fingerprint,
-                        "status": "still_present",
-                        "evidence_path": "src/other.py",
-                        "evidence_excerpt": other_excerpt,
-                        "rationale": "Second entry creates conflict for same fingerprint.",
-                    },
-                ]
-            },
+        cases: list[tuple[str, dict[str, Any]]] = [
+            (
+                "path_outside_incremental_changed_paths",
+                {
+                    "assessments": [
+                        {
+                            "fingerprint": prior.fingerprint,
+                            "status": "fixed",
+                            "evidence_path": "src/unmodified.py",
+                            "evidence_excerpt": _OTHER_EXCERPT,
+                            "rationale": "Path outside incremental_changed_paths must be rejected.",
+                        }
+                    ]
+                },
+            ),
+            (
+                "traversal_path_rejected",
+                {
+                    "assessments": [
+                        {
+                            "fingerprint": prior.fingerprint,
+                            "status": "fixed",
+                            "evidence_path": "../src/other.py",
+                            "evidence_excerpt": _OTHER_EXCERPT,
+                            "rationale": "Traversal path must fail validate_repository_path.",
+                        }
+                    ]
+                },
+            ),
+            (
+                "short_excerpt_below_threshold",
+                {
+                    "assessments": [
+                        {
+                            "fingerprint": prior.fingerprint,
+                            "status": "fixed",
+                            "evidence_path": "src/mod.py",
+                            "evidence_excerpt": short_excerpt,
+                            "rationale": "Excerpt shorter than MIN_EVIDENCE_EXCERPT_CHARS must fail.",
+                        }
+                    ]
+                },
+            ),
+            (
+                "short_rationale",
+                {
+                    "assessments": [
+                        {
+                            "fingerprint": prior.fingerprint,
+                            "status": "fixed",
+                            "evidence_path": "src/other.py",
+                            "evidence_excerpt": _OTHER_EXCERPT,
+                            "rationale": "Fixed in other.py.",
+                        }
+                    ]
+                },
+            ),
+            (
+                "non_fixed_statuses",
+                {
+                    "assessments": [
+                        {
+                            "fingerprint": prior.fingerprint,
+                            "status": "still_present",
+                            "evidence_path": "src/other.py",
+                            "evidence_excerpt": _OTHER_EXCERPT,
+                            "rationale": "The diff in src/other.py does not address the bug.",
+                        },
+                        {
+                            "fingerprint": prior_2.fingerprint,
+                            "status": "uncertain",
+                            "evidence_path": "src/other.py",
+                            "evidence_excerpt": _OTHER_EXCERPT,
+                            "rationale": "Insufficient evidence in diff to confirm fix.",
+                        },
+                    ]
+                },
+            ),
+            (
+                "duplicate_fingerprint",
+                {
+                    "assessments": [
+                        {
+                            "fingerprint": prior.fingerprint,
+                            "status": "fixed",
+                            "evidence_path": "src/other.py",
+                            "evidence_excerpt": _OTHER_EXCERPT,
+                            "rationale": "First entry for duplicate fingerprint should fail closed.",
+                        },
+                        {
+                            "fingerprint": prior.fingerprint,
+                            "status": "still_present",
+                            "evidence_path": "src/other.py",
+                            "evidence_excerpt": _OTHER_EXCERPT,
+                            "rationale": "Second entry creates conflict for same fingerprint.",
+                        },
+                    ]
+                },
+            ),
         ]
 
-        for payload in bad_payloads:
+        for label, payload in cases:
             provider = _RecordingProvider(
                 [
                     ProviderResponse(
@@ -490,14 +574,15 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                     "src/other.py": frozenset({2}),
                     "src/mod.py": frozenset({91}),
                 },
-                incremental_diff_text=inc_diff,
+                incremental_diff_text=_TWO_FILE_INC_DIFF,
                 provider=provider,
                 remaining_provider_calls=1,
             )
-            self.assertEqual(calls, 1)
-            self.assertEqual(verified, frozenset(), msg=f"Failed on payload: {payload}")
+            self.assertEqual(calls, 1, msg=label)
+            self.assertEqual(verified, frozenset(), msg=label)
 
-        # 2. Malformed JSON, oversized response, provider error -> fail closed with 1 call, never raises
+    def test_malformed_json_oversized_and_provider_errors_fail_closed(self) -> None:
+        prior = _make_prior_finding(path="src/mod.py", line=5)
         for bad_outcome in (
             ProviderResponse(
                 text="not json {{{", provider="openai-compatible", model="gpt-4o-mini"
@@ -522,14 +607,38 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                     "src/other.py": frozenset({2}),
                     "src/mod.py": frozenset({91}),
                 },
-                incremental_diff_text=inc_diff,
+                incremental_diff_text=_TWO_FILE_INC_DIFF,
                 provider=provider,
                 remaining_provider_calls=1,
             )
             self.assertEqual(calls, 1)
             self.assertEqual(verified, frozenset())
 
-        # 3. Individually valid entry succeeds even when sibling entry is invalid
+        # Unexpected programming bugs are not swallowed.
+        buggy_provider = _RecordingProvider([AttributeError("unexpected internal bug")])
+        with self.assertRaises(AttributeError):
+            verify_carried_forward_prior_findings(
+                prior_head_sha=PRIOR_HEAD_SHA,
+                prior_findings=(prior,),
+                merged_result=_clean_complete_result(),
+                incremental_changed_paths=("src/other.py", "src/mod.py"),
+                incremental_changed_lines={
+                    "src/other.py": frozenset({2}),
+                    "src/mod.py": frozenset({91}),
+                },
+                incremental_diff_text=_TWO_FILE_INC_DIFF,
+                provider=buggy_provider,
+                remaining_provider_calls=1,
+            )
+
+    def test_mixed_assessments_accept_only_valid_entries(self) -> None:
+        prior = _make_prior_finding(path="src/mod.py", line=5)
+        prior_2 = _make_prior_finding(
+            path="src/mod.py",
+            line=15,
+            body="Second blocking finding missing timeout check",
+            symbol="call_api",
+        )
         mixed_provider = _RecordingProvider(
             [
                 ProviderResponse(
@@ -540,7 +649,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                                     "fingerprint": prior.fingerprint,
                                     "status": "fixed",
                                     "evidence_path": "src/other.py",
-                                    "evidence_excerpt": other_excerpt,
+                                    "evidence_excerpt": _OTHER_EXCERPT,
                                     "rationale": "Added validate_timeout_and_bounds call in helper.",
                                 },
                                 {
@@ -567,95 +676,350 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                 "src/other.py": frozenset({2}),
                 "src/mod.py": frozenset({91}),
             },
-            incremental_diff_text=inc_diff,
+            incremental_diff_text=_TWO_FILE_INC_DIFF,
             provider=mixed_provider,
             remaining_provider_calls=1,
         )
         self.assertEqual(calls_mixed, 1)
         self.assertEqual(verified_mixed, frozenset({prior.fingerprint}))
 
-        # 4. Preconditions yielding 0 provider calls:
-        # needs_human=True, non-blocking, unsupported path, budget exhausted, empty diff, partial review
+    def test_zero_call_preconditions_skip_provider(self) -> None:
+        prior = _make_prior_finding(path="src/mod.py", line=5)
         human_only = _make_prior_finding(path="src/mod.py", line=5, needs_human=True)
         non_blocking = _make_prior_finding(
             path="src/mod.py", line=6, blocking=False, severity="low"
         )
         unsupported_pf = _make_prior_finding(path="src/unsupported.bin", line=None)
-        sentinel_provider = _RecordingProvider([])
 
-        zero_call_cases = [
-            # needs_human excluded
-            dict(
-                prior_findings=(human_only,),
-                merged_result=_clean_complete_result(),
-                incremental_changed_paths=("src/other.py",),
-                incremental_diff_text=inc_diff,
-                remaining_provider_calls=1,
+        zero_call_cases: list[tuple[str, dict[str, Any]]] = [
+            (
+                "needs_human_excluded",
+                dict(
+                    prior_findings=(human_only,),
+                    merged_result=_clean_complete_result(),
+                    incremental_changed_paths=("src/other.py",),
+                    incremental_diff_text=_TWO_FILE_INC_DIFF,
+                    remaining_provider_calls=1,
+                ),
             ),
-            # non-blocking excluded
-            dict(
-                prior_findings=(non_blocking,),
-                merged_result=_clean_complete_result(),
-                incremental_changed_paths=("src/other.py",),
-                incremental_diff_text=inc_diff,
-                remaining_provider_calls=1,
+            (
+                "non_blocking_excluded",
+                dict(
+                    prior_findings=(non_blocking,),
+                    merged_result=_clean_complete_result(),
+                    incremental_changed_paths=("src/other.py",),
+                    incremental_diff_text=_TWO_FILE_INC_DIFF,
+                    remaining_provider_calls=1,
+                ),
             ),
-            # unsupported path excluded
-            dict(
-                prior_findings=(unsupported_pf,),
-                merged_result=_clean_complete_result(),
-                incremental_changed_paths=("src/other.py",),
-                incremental_diff_text=inc_diff,
-                unsupported_paths=("src/unsupported.bin",),
-                remaining_provider_calls=1,
+            (
+                "unsupported_path_excluded",
+                dict(
+                    prior_findings=(unsupported_pf,),
+                    merged_result=_clean_complete_result(),
+                    incremental_changed_paths=("src/other.py",),
+                    incremental_diff_text=_TWO_FILE_INC_DIFF,
+                    unsupported_paths=("src/unsupported.bin",),
+                    remaining_provider_calls=1,
+                ),
             ),
-            # budget exhausted
-            dict(
-                prior_findings=(prior,),
-                merged_result=_clean_complete_result(),
-                incremental_changed_paths=("src/other.py",),
-                incremental_diff_text=inc_diff,
-                remaining_provider_calls=0,
+            (
+                "budget_exhausted",
+                dict(
+                    prior_findings=(prior,),
+                    merged_result=_clean_complete_result(),
+                    incremental_changed_paths=("src/other.py",),
+                    incremental_diff_text=_TWO_FILE_INC_DIFF,
+                    remaining_provider_calls=0,
+                ),
             ),
-            # empty incremental diff
-            dict(
-                prior_findings=(prior,),
-                merged_result=_clean_complete_result(),
-                incremental_changed_paths=("src/other.py",),
-                incremental_diff_text="",
-                remaining_provider_calls=1,
+            (
+                "empty_incremental_diff",
+                dict(
+                    prior_findings=(prior,),
+                    merged_result=_clean_complete_result(),
+                    incremental_changed_paths=("src/other.py",),
+                    incremental_diff_text="",
+                    remaining_provider_calls=1,
+                ),
             ),
-            # empty incremental changed paths
-            dict(
-                prior_findings=(prior,),
-                merged_result=_clean_complete_result(),
-                incremental_changed_paths=(),
-                incremental_diff_text=inc_diff,
-                remaining_provider_calls=1,
+            (
+                "empty_incremental_changed_paths",
+                dict(
+                    prior_findings=(prior,),
+                    merged_result=_clean_complete_result(),
+                    incremental_changed_paths=(),
+                    incremental_diff_text=_TWO_FILE_INC_DIFF,
+                    remaining_provider_calls=1,
+                ),
             ),
-            # incomplete review
-            dict(
-                prior_findings=(prior,),
-                merged_result=_clean_complete_result(review_status="partial"),
-                incremental_changed_paths=("src/other.py",),
-                incremental_diff_text=inc_diff,
-                remaining_provider_calls=1,
+            (
+                "partial_review",
+                dict(
+                    prior_findings=(prior,),
+                    merged_result=_clean_complete_result(review_status="partial"),
+                    incremental_changed_paths=("src/other.py",),
+                    incremental_diff_text=_TWO_FILE_INC_DIFF,
+                    remaining_provider_calls=1,
+                ),
             ),
         ]
-        for kwargs in zero_call_cases:
+        for label, kwargs in zero_call_cases:
+            provider = _RecordingProvider([])
             verified_z, calls_z = verify_carried_forward_prior_findings(
                 prior_head_sha=PRIOR_HEAD_SHA,
-                provider=sentinel_provider,
+                provider=provider,
                 **kwargs,
             )
-            self.assertEqual(calls_z, 0)
-            self.assertEqual(verified_z, frozenset())
-        self.assertEqual(len(sentinel_provider.requests), 0)
+            self.assertEqual(calls_z, 0, msg=label)
+            self.assertEqual(verified_z, frozenset(), msg=label)
+            self.assertEqual(len(provider.requests), 0, msg=label)
+
+    def test_prompt_shrinking_excludes_omitted_diff_from_prompt_and_validation(
+        self,
+    ) -> None:
+        prior = _make_prior_finding(path="src/caller.py", line=10)
+        kept_diff = (
+            "diff --git a/src/kept.py b/src/kept.py\n"
+            "--- a/src/kept.py\n"
+            "+++ b/src/kept.py\n"
+            "@@ -1,2 +1,3 @@\n"
+            " def kept_guard():\n"
+            "+    validate_kept_bounds()\n"
+            "     return True\n"
+        )
+        omitted_lines = "\n".join(
+            f"+omitted_line_{idx:03d} = {'z' * 40}" for idx in range(40)
+        )
+        omitted_diff = (
+            "diff --git a/src/omitted.py b/src/omitted.py\n"
+            "--- a/src/omitted.py\n"
+            "+++ b/src/omitted.py\n"
+            "@@ -1,1 +1,41 @@\n"
+            " base_omitted = 0\n"
+            f"{omitted_lines}\n"
+        )
+        combined_diff = kept_diff + omitted_diff
+
+        # Compute a tight prompt cap that fits kept_diff but forces shrinking omitted_diff out.
+        overhead_probe = _RecordingProvider(
+            [
+                ProviderResponse(
+                    text=json.dumps({"assessments": []}),
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                )
+            ]
+        )
+        verify_carried_forward_prior_findings(
+            prior_head_sha=PRIOR_HEAD_SHA,
+            prior_findings=(prior,),
+            merged_result=_clean_complete_result(),
+            incremental_changed_paths=("src/kept.py",),
+            incremental_diff_text=kept_diff,
+            provider=overhead_probe,
+            remaining_provider_calls=1,
+        )
+        tight_cap = len(overhead_probe.requests[0].prompt.encode("utf-8")) + 128
+
+        # Case 1: provider cites src/omitted.py (omitted after shrinking) -> rejected fail-closed!
+        omitted_excerpt = f"+omitted_line_010 = {'z' * 40}"
+        spoof_shrunk_provider = _RecordingProvider(
+            [
+                ProviderResponse(
+                    text=json.dumps(
+                        {
+                            "assessments": [
+                                {
+                                    "fingerprint": prior.fingerprint,
+                                    "status": "fixed",
+                                    "evidence_path": "src/omitted.py",
+                                    "evidence_excerpt": omitted_excerpt,
+                                    "rationale": "Citing omitted.py content shrunk out of the prompt must fail.",
+                                }
+                            ]
+                        }
+                    ),
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                )
+            ]
+        )
+        verified_omitted, calls_omitted = verify_carried_forward_prior_findings(
+            prior_head_sha=PRIOR_HEAD_SHA,
+            prior_findings=(prior,),
+            merged_result=_clean_complete_result(),
+            incremental_changed_paths=("src/kept.py", "src/omitted.py"),
+            incremental_diff_text=combined_diff,
+            provider=spoof_shrunk_provider,
+            remaining_provider_calls=1,
+            max_prompt_bytes=tight_cap,
+        )
+        self.assertEqual(calls_omitted, 1)
+        self.assertEqual(verified_omitted, frozenset())
+        prompt = spoof_shrunk_provider.requests[0].prompt
+        self.assertLessEqual(len(prompt.encode("utf-8")), tight_cap)
+        self.assertIn("src/kept.py", prompt)
+        self.assertNotIn("src/omitted.py", prompt)
+
+        # Case 2: provider cites src/kept.py (present in shrunk prompt) -> accepted!
+        kept_provider = _RecordingProvider(
+            [
+                ProviderResponse(
+                    text=json.dumps(
+                        {
+                            "assessments": [
+                                {
+                                    "fingerprint": prior.fingerprint,
+                                    "status": "fixed",
+                                    "evidence_path": "src/kept.py",
+                                    "evidence_excerpt": "+    validate_kept_bounds()",
+                                    "rationale": "Citing kept_bounds present in the shrunk diff succeeds.",
+                                }
+                            ]
+                        }
+                    ),
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                )
+            ]
+        )
+        verified_kept, calls_kept = verify_carried_forward_prior_findings(
+            prior_head_sha=PRIOR_HEAD_SHA,
+            prior_findings=(prior,),
+            merged_result=_clean_complete_result(),
+            incremental_changed_paths=("src/kept.py", "src/omitted.py"),
+            incremental_diff_text=combined_diff,
+            provider=kept_provider,
+            remaining_provider_calls=1,
+            max_prompt_bytes=tight_cap,
+        )
+        self.assertEqual(calls_kept, 1)
+        self.assertEqual(verified_kept, frozenset({prior.fingerprint}))
+
+    def test_fallback_truncated_diff_gates_omitted_files_from_verification(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "repo"
+            repo_dir.mkdir()
+            _git(repo_dir, "init")
+            (repo_dir / "src").mkdir()
+            (repo_dir / "src" / "aaa_big.py").write_text("x = 0\n", encoding="utf-8")
+            (repo_dir / "src" / "zzz_fix.py").write_text(
+                "def fix_target(v):\n    return v\n", encoding="utf-8"
+            )
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "base")
+            base_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            # Push 1 adds a blocking issue in src/caller.py
+            (repo_dir / "src" / "caller.py").write_text(
+                "def call_it(v):\n    return v.strip()\n", encoding="utf-8"
+            )
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "push 1")
+            head1_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            prior_comment = ReviewComment(
+                path="src/caller.py",
+                line=2,
+                side="RIGHT",
+                body="Potential None dereference in call_it",
+                blocking=True,
+                severity="high",
+                symbol="call_it",
+                defect_kind="null_dereference",
+            )
+            prior_rec = _unresolved_record_for_comment(
+                head_sha=head1_sha, comment=prior_comment
+            )
+
+            # Push 2 creates > 24 KiB diff in src/aaa_big.py and a small fix in src/zzz_fix.py.
+            # Tree+blob fallback visits sorted paths, so src/zzz_fix.py is truncated out of
+            # incremental_diff_text while incremental_changed_paths retains both.
+            big_lines = [f"big_{i:04d} = {'a' * 50}" for i in range(520)]
+            (repo_dir / "src" / "aaa_big.py").write_text(
+                "\n".join(big_lines) + "\n", encoding="utf-8"
+            )
+            (repo_dir / "src" / "zzz_fix.py").write_text(
+                "def fix_target(v):\n    if v is None:\n        raise ValueError('v required')\n    return v\n",
+                encoding="utf-8",
+            )
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "push 2")
+            head2_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+            transport = _export_transport(
+                repo_dir,
+                base_sha=base_sha,
+                head_sha=head2_sha,
+                issue_comments=[_app_issue_comment(comment_id=501, record=prior_rec)],
+            )
+            history = load_prior_finding_history(
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                current_head_sha=head2_sha,
+                workflow_token_transport=transport,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                expected_app_id=APP_ID,
+            )
+
+            self.assertIn("src/aaa_big.py", history.incremental_changed_paths)
+            self.assertIn("src/zzz_fix.py", history.incremental_changed_paths)
+            self.assertEqual(
+                history.incremental_diff_covered_paths, ("src/aaa_big.py",)
+            )
+            self.assertNotIn("src/zzz_fix.py", history.incremental_diff_text)
+
+            # Even if the provider tries to claim src/zzz_fix.py fixed it, it is gated out
+            # of prompt paths and rejected fail-closed.
+            provider = _RecordingProvider(
+                [
+                    ProviderResponse(
+                        text=json.dumps(
+                            {
+                                "assessments": [
+                                    {
+                                        "fingerprint": history.prior_findings[
+                                            0
+                                        ].fingerprint,
+                                        "status": "fixed",
+                                        "evidence_path": "src/zzz_fix.py",
+                                        "evidence_excerpt": "+    if v is None:",
+                                        "rationale": "Omitted file must not be accepted when truncated out.",
+                                    }
+                                ]
+                            }
+                        ),
+                        provider="openai-compatible",
+                        model="gpt-4o-mini",
+                    )
+                ]
+            )
+            verified, calls = verify_carried_forward_prior_findings(
+                prior_head_sha=history.prior_head_sha,
+                prior_findings=history.prior_findings,
+                merged_result=_clean_complete_result(),
+                incremental_changed_paths=history.incremental_changed_paths,
+                incremental_changed_lines=history.incremental_changed_lines,
+                incremental_deleted_lines=history.incremental_deleted_lines,
+                incremental_removed_paths=history.incremental_removed_paths,
+                incremental_diff_text=history.incremental_diff_text,
+                incremental_diff_covered_paths=history.incremental_diff_covered_paths,
+                provider=provider,
+                remaining_provider_calls=1,
+            )
+            self.assertEqual(calls, 1)
+            self.assertEqual(verified, frozenset())
+            self.assertNotIn("src/zzz_fix.py", provider.requests[0].prompt)
 
     def test_compare_endpoint_captures_and_bounds_incremental_diff_text(self) -> None:
         large_patch = "@@ -1,1 +1,600 @@\n" + "".join(
             f"+line_{i:04d} = {'x' * 60}\n" for i in range(600)
         )
+        seen_paths: list[str] = []
 
         class _CompareTransport:
             def request(
@@ -668,9 +1032,8 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                 timeout_seconds: float | None = None,
             ) -> tuple[int, Mapping[str, str], Any]:
                 del method, headers, body, timeout_seconds
-                from urllib.parse import urlsplit
-
                 url_path = urlsplit(path).path
+                seen_paths.append(url_path)
                 if url_path == f"/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}/comments":
                     rec = _unresolved_record_for_comment(
                         head_sha=PRIOR_HEAD_SHA,
@@ -716,9 +1079,12 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
             expected_app_id=APP_ID,
         )
+        self.assertTrue(any("/compare/" in p for p in seen_paths))
         self.assertEqual(history.prior_head_sha, PRIOR_HEAD_SHA)
         self.assertEqual(history.incremental_changed_paths, ("src/big.py",))
-        self.assertTrue(history.incremental_diff_text)
+        self.assertEqual(history.incremental_diff_covered_paths, ("src/big.py",))
+        self.assertIn("@@ -1,1 +1,600 @@", history.incremental_diff_text)
+        self.assertIn("+line_0000", history.incremental_diff_text)
         self.assertLessEqual(
             len(history.incremental_diff_text.encode("utf-8")),
             MAX_PRIOR_VERIFICATION_DIFF_BYTES,
@@ -729,6 +1095,12 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
     ) -> None:
         prior_fixed = _make_prior_finding(
             path="src/a.py", line=10, body="Fixed in other hunk"
+        )
+        prior_cross_fixed = _make_prior_finding(
+            path="src/helper.py",
+            line=5,
+            body="Fixed cross-file and untouched in current review",
+            symbol="helper_fn",
         )
         prior_rereported = _make_prior_finding(
             path="src/b.py",
@@ -794,7 +1166,12 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             model_name="gpt-4o-mini",
             service=SimpleNamespace(),
             prior_head_sha=PRIOR_HEAD_SHA,
-            prior_findings=(prior_fixed, prior_rereported, prior_untouched),
+            prior_findings=(
+                prior_fixed,
+                prior_cross_fixed,
+                prior_rereported,
+                prior_untouched,
+            ),
             incremental_changed_paths=("src/a.py",),
         )
         out_of_scope_comment = ReviewComment(
@@ -816,19 +1193,23 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             (batch_res,),
             explicitly_fixed_fingerprints=(
                 prior_fixed.fingerprint,
+                prior_cross_fixed.fingerprint,
                 prior_rereported.fingerprint,
             ),
         )
         env = payloads[0]
+        self.assertEqual([f["path"] for f in env["findings"]], ["src/b.py"])
         lifecycles = {
             item["fingerprint"]: item["state"] for item in env["finding_lifecycles"]
         }
         self.assertEqual(lifecycles[prior_fixed.fingerprint], "fixed")
+        self.assertEqual(lifecycles[prior_cross_fixed.fingerprint], "fixed")
         self.assertEqual(lifecycles[prior_rereported.fingerprint], "still-present")
         self.assertEqual(lifecycles[prior_untouched.fingerprint], "still-present")
         self.assertEqual(lifecycles[unrelated_fp], "new")
         self.assertEqual(
-            env["resolved_finding_fingerprints"], [prior_fixed.fingerprint]
+            set(env["resolved_finding_fingerprints"]),
+            {prior_fixed.fingerprint, prior_cross_fixed.fingerprint},
         )
         self.assertEqual(len(env.get("carried_forward_findings", [])), 1)
         self.assertEqual(
@@ -915,9 +1296,11 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             class _SvcWithProvider:
                 def __init__(self, provider: _RecordingProvider) -> None:
                     self.provider = provider
+                    self.requests: list[Any] = []
 
                 def run(self, req: Any, budget: Any = None) -> SimpleNamespace:
-                    del req, budget
+                    del budget
+                    self.requests.append(req)
                     return SimpleNamespace(
                         outcome=RunOutcome("reviewed", provider_calls=1),
                         result=_clean_complete_result(),
@@ -945,14 +1328,12 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                     )
                 ]
             )
+            svc_good = _SvcWithProvider(good_provider)
             payloads, _digests, calls = analyze_v6_context(
-                replace(
-                    ctx,
-                    max_provider_calls=4,
-                    service=_SvcWithProvider(good_provider),
-                )
+                replace(ctx, max_provider_calls=4, service=svc_good)
             )
             self.assertEqual(calls, 2)
+            self.assertEqual(len(svc_good.requests), 1)
             self.assertEqual(len(good_provider.requests), 1)
             env = payloads[0]
             self.assertEqual(env["resolved_finding_fingerprints"], [prior_fp])
@@ -963,27 +1344,23 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
 
             # Case B: verification provider error -> +1 call, fails closed without raising
             err_provider = _RecordingProvider([ProviderError("502", transient=True)])
+            svc_err = _SvcWithProvider(err_provider)
             payloads_err, _digests_err, calls_err = analyze_v6_context(
-                replace(
-                    ctx,
-                    max_provider_calls=4,
-                    service=_SvcWithProvider(err_provider),
-                )
+                replace(ctx, max_provider_calls=4, service=svc_err)
             )
             self.assertEqual(calls_err, 2)
+            self.assertEqual(len(svc_err.requests), 1)
             self.assertEqual(payloads_err[0]["resolved_finding_fingerprints"], [])
             self.assertEqual(len(payloads_err[0]["carried_forward_findings"]), 1)
 
-            # Case C: budget exhausted by batch -> 0 verification calls
+            # Case C: budget exhausted by batch -> batch runs (1 call), 0 verification calls
             exhausted_provider = _RecordingProvider([])
+            svc_budget = _SvcWithProvider(exhausted_provider)
             payloads_budget, _digests_b, calls_budget = analyze_v6_context(
-                replace(
-                    ctx,
-                    max_provider_calls=1,
-                    service=_SvcWithProvider(exhausted_provider),
-                )
+                replace(ctx, max_provider_calls=1, service=svc_budget)
             )
             self.assertEqual(calls_budget, 1)
+            self.assertEqual(len(svc_budget.requests), 1)
             self.assertEqual(len(exhausted_provider.requests), 0)
             self.assertEqual(payloads_budget[0]["resolved_finding_fingerprints"], [])
             self.assertEqual(len(payloads_budget[0]["carried_forward_findings"]), 1)
@@ -1024,25 +1401,12 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
         inv_sha = canonical_sha256(["src/helper.py"])
         excerpt = '+    if n > 1000:\n+        raise ValueError("allocation too large")'
 
-        def _fence_verifier(proof_arg: WriterOwnershipProof) -> dict[str, Any]:
-            return {
-                "repository_id": proof_arg.repository_id,
-                "pull_request": proof_arg.pull_request,
-                "pr_head_sha": proof_arg.pr_head_sha,
-                "pr_state": "open",
-                "active_writer_epoch": proof_arg.writer_epoch,
-                "active_run_id": proof_arg.run_id,
-                "active_run_attempt": proof_arg.run_attempt,
-                "run_status": "in_progress",
-                "verified_by_broker": True,
-            }
-
         def _run_recovery(
             *,
             max_provider_calls: int,
             verify_provider: _RecordingProvider,
             operation_id: str,
-        ) -> tuple[RecoveryCompleted, UnresolvedResultRecord]:
+        ) -> tuple[RecoveryCompleted, UnresolvedResultRecord, _SimulatedPRSurface]:
             pr = _SimulatedPRSurface(head_sha=HEAD_A)
             owner_rec = _make_owner_record(
                 slot_key=SLOT_V, operation_id=operation_id, pr_head_sha=HEAD_A
@@ -1136,6 +1500,14 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             self.assertIsInstance(outcome, RecoveryCompleted)
             assert isinstance(outcome, RecoveryCompleted)
 
+            hold_recs = [
+                rec
+                for c in pr.comments
+                for rec in extract_v6_record_markers(c["body"])
+                if isinstance(rec, DurableHoldRecord)
+            ]
+            self.assertEqual(hold_recs, [])
+
             saved_results = [
                 rec
                 for c in pr.comments
@@ -1144,7 +1516,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                 and rec.operation_id == operation_id
             ]
             self.assertEqual(len(saved_results), 1)
-            return outcome, saved_results[0]
+            return outcome, saved_results[0], pr
 
         # 1. Verified fixed -> 1 batch call + 1 verification call = 2
         good_vp = _RecordingProvider(
@@ -1168,7 +1540,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                 )
             ]
         )
-        res_ok, saved_ok = _run_recovery(
+        res_ok, saved_ok, _ = _run_recovery(
             max_provider_calls=4,
             verify_provider=good_vp,
             operation_id="op-verify-ok",
@@ -1176,6 +1548,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
         self.assertEqual(res_ok.model_calls_started, 2)
         self.assertEqual(res_ok.operation_model_calls_total, 2)
         self.assertEqual(len(good_vp.requests), 1)
+        self.assertIn("if n > 1000", good_vp.requests[0].prompt)
         env_ok = saved_ok.findings_payload[0]
         self.assertEqual(env_ok["resolved_finding_fingerprints"], [prior.fingerprint])
         self.assertEqual(env_ok.get("carried_forward_findings", []), [])
@@ -1186,7 +1559,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
 
         # 2. Budget exhausted (max_provider_calls=1) -> 1 call total, no HOLD, carried forward
         budget_vp = _RecordingProvider([])
-        res_budget, saved_budget = _run_recovery(
+        res_budget, saved_budget, _ = _run_recovery(
             max_provider_calls=1,
             verify_provider=budget_vp,
             operation_id="op-verify-budget",
@@ -1198,16 +1571,504 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
         self.assertEqual(env_budget["resolved_finding_fingerprints"], [])
         self.assertEqual(len(env_budget["carried_forward_findings"]), 1)
 
-        # 3. Verification provider error -> fails closed without HOLD, 2 calls accounted, carried forward
+        # 3. Verification provider error -> RecoveryCompleted (no HOLD), 2 calls accounted, carried forward
         err_vp = _RecordingProvider([ProviderError("upstream down", transient=True)])
-        res_err, saved_err = _run_recovery(
+        res_err, saved_err, _ = _run_recovery(
             max_provider_calls=4,
             verify_provider=err_vp,
             operation_id="op-verify-err",
         )
+        self.assertIsInstance(res_err, RecoveryCompleted)
         self.assertEqual(res_err.model_calls_started, 2)
         self.assertEqual(res_err.operation_model_calls_total, 2)
         self.assertEqual(len(err_vp.requests), 1)
         env_err = saved_err.findings_payload[0]
         self.assertEqual(env_err["resolved_finding_fingerprints"], [])
         self.assertEqual(len(env_err["carried_forward_findings"]), 1)
+
+    def test_v6_recovery_engine_budget_window_no_batches_and_unknown_calls_accounting(
+        self,
+    ) -> None:
+        cfg = default_configuration()
+        policy_digest, config_digest = compute_trusted_policy_and_config_digests(
+            cfg, provider_name="openai-compatible", model_name="gpt-4o-mini"
+        )
+        prior = _make_prior_finding(
+            path="src/caller.py",
+            line=50,
+            body="Unbounded allocation in caller",
+            symbol="caller_fn",
+        )
+        diff_b0 = (
+            "diff --git a/src/a.py b/src/a.py\n"
+            "--- a/src/a.py\n"
+            "+++ b/src/a.py\n"
+            "@@ -1,1 +1,2 @@\n"
+            " a = 1\n"
+            "+a = 2\n"
+        )
+        diff_b1 = (
+            "diff --git a/src/helper.py b/src/helper.py\n"
+            "--- a/src/helper.py\n"
+            "+++ b/src/helper.py\n"
+            "@@ -1,2 +1,4 @@\n"
+            " def alloc_helper(n: int) -> list[int]:\n"
+            "+    if n > 1000:\n"
+            '+        raise ValueError("allocation too large")\n'
+            "     return [0] * n\n"
+        )
+        hunk_0 = canonical_sha256({"path": "src/a.py", "idx": 0})[:16]
+        hunk_1 = canonical_sha256({"path": "src/helper.py", "idx": 0})[:16]
+        b0 = V6PlannedBatch(
+            batch_id="batch-000",
+            diff_text=diff_b0,
+            diff_sha256=canonical_sha256(diff_b0),
+            prompt_bytes=256,
+            paths=("src/a.py",),
+            primary_hunk_ids=(hunk_0,),
+            parent_hunk_ids=(hunk_0,),
+        )
+        b1 = V6PlannedBatch(
+            batch_id="batch-001",
+            diff_text=diff_b1,
+            diff_sha256=canonical_sha256(diff_b1),
+            prompt_bytes=256,
+            paths=("src/helper.py",),
+            primary_hunk_ids=(hunk_1,),
+            parent_hunk_ids=(hunk_1,),
+        )
+        inv_sha = canonical_sha256(["src/a.py", "src/helper.py"])
+        excerpt = '+    if n > 1000:\n+        raise ValueError("allocation too large")'
+
+        def _build_two_batch_pr(
+            *,
+            op_id: str,
+            max_calls: int,
+            verify_provider: _RecordingProvider | None,
+        ) -> tuple[
+            _SimulatedPRSurface,
+            V6RecoveryEngine,
+            RecoveryRequest,
+        ]:
+            pr = _SimulatedPRSurface(head_sha=HEAD_A)
+            owner_rec = _make_owner_record(
+                slot_key=SLOT_V, operation_id=op_id, pr_head_sha=HEAD_A
+            )
+            proof = WriterOwnershipProof(
+                repository_id=OW_REPO_ID,
+                pull_request=OW_PR_NUMBER,
+                operation_id=op_id,
+                run_id=5002,
+                run_attempt=1,
+                writer_epoch=1,
+                pr_head_sha=HEAD_A,
+                verified_by_broker=True,
+            )
+            in_dig = canonical_sha256(
+                {
+                    "base_sha": BASE_SHA,
+                    "merge_base_sha": BASE_SHA,
+                    "head_sha": HEAD_A,
+                    "inventory_sha256": inv_sha,
+                    "policy_digest": policy_digest,
+                    "configuration_digest": config_digest,
+                }
+            )[:12]
+            plan_rec = BatchPlanRecord(
+                record_id=f"batch-plan:{op_id}:{HEAD_A[:12]}:{in_dig}",
+                operation_id=op_id,
+                base_sha=BASE_SHA,
+                merge_base_sha=BASE_SHA,
+                pr_head_sha=HEAD_A,
+                inventory_sha256=inv_sha,
+                policy_digest=policy_digest,
+                configuration_digest=config_digest,
+                max_provider_calls=max_calls,
+                batches=tuple(b.to_plan_dict() for b in (b0, b1)),
+                non_text_changes=(),
+            )
+            plan_sha = canonical_sha256(record_to_dict(plan_rec))
+            pr.add_comment(format_v6_record_marker(owner_rec), is_app=True)
+            pr.add_comment(format_v6_record_marker(plan_rec), is_app=True)
+            pr.add_comment(
+                format_v6_record_marker(
+                    BatchDispatchRecord(
+                        record_id=f"batch-dispatch:{op_id}:{HEAD_A[:12]}:{in_dig}:batch-000:1",
+                        operation_id=op_id,
+                        batch_id="batch-000",
+                        attempt=1,
+                        plan_sha256=plan_sha,
+                        prompt_sha256=canonical_sha256(b0.to_plan_dict()),
+                        generation=1,
+                    )
+                ),
+                is_app=True,
+            )
+            pr.add_comment(
+                format_v6_record_marker(
+                    BatchOutputRecord(
+                        record_id=f"batch-output:{op_id}:{HEAD_A[:12]}:{in_dig}:batch-000:1",
+                        operation_id=op_id,
+                        batch_id="batch-000",
+                        plan_sha256=plan_sha,
+                        hunk_ids_reviewed=(hunk_0,),
+                        findings=(),
+                        summary="Cached b0",
+                        provider="openai-compatible",
+                        model="gpt-4o-mini",
+                        review_status="complete",
+                        attempt=1,
+                        provider_calls=1,
+                    )
+                ),
+                is_app=True,
+            )
+
+            class _Svc:
+                def __init__(self) -> None:
+                    self.provider = verify_provider
+
+                def review(self, req: Any) -> ReviewResult:
+                    del req
+                    return _clean_complete_result()
+
+            def _make_ctx() -> V6FreshAnalysisContext:
+                return V6FreshAnalysisContext(
+                    owner=OW_OWNER,
+                    repo=OW_REPO,
+                    repository_id=OW_REPO_ID,
+                    pull_request=OW_PR_NUMBER,
+                    pr_title="Two-batch window test",
+                    base_sha=BASE_SHA,
+                    merge_base_sha=BASE_SHA,
+                    head_sha=HEAD_A,
+                    inventory_sha256=inv_sha,
+                    inventory=(
+                        {
+                            "path": "src/a.py",
+                            "status": "modified",
+                            "disposition": "text",
+                            "hunk_ids": [hunk_0],
+                        },
+                        {
+                            "path": "src/helper.py",
+                            "status": "modified",
+                            "disposition": "text",
+                            "hunk_ids": [hunk_1],
+                        },
+                    ),
+                    non_text_changes=(),
+                    policy_digest=policy_digest,
+                    configuration_digest=config_digest,
+                    max_provider_calls=max_calls,
+                    planned_batches=(b0, b1),
+                    all_expected_hunk_ids=(hunk_0, hunk_1),
+                    sub_hunks_by_parent={},
+                    combined_diff_sha256=canonical_sha256(diff_b0 + diff_b1),
+                    provider_name="openai-compatible",
+                    model_name="gpt-4o-mini",
+                    service=_Svc(),
+                    prior_head_sha=PRIOR_HEAD_SHA,
+                    prior_findings=(prior,),
+                    incremental_changed_paths=("src/helper.py",),
+                    incremental_changed_lines={"src/helper.py": frozenset({2, 3})},
+                    incremental_diff_text=diff_b1,
+                )
+
+            client = DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                broker_app_transport=_ScriptedTransport(pr.handle_app),
+            )
+            engine = V6RecoveryEngine(
+                client,
+                now_fn=lambda: 1_700_000_000.0,
+                sleeper=lambda _s: None,
+                broker_fence_verifier=_fence_verifier,
+                mutation_bound=MutationSanityBound(max_writes=32),
+            )
+            req = RecoveryRequest(
+                owner=OW_OWNER,
+                repo=OW_REPO,
+                repository_id=OW_REPO_ID,
+                pull_request=OW_PR_NUMBER,
+                operation_id=op_id,
+                ownership_proof=proof,
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PUBLIC,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                expected_app_id=OW_APP_ID,
+                expected_bot_login=OW_BOT_LOGIN,
+                expected_bot_user_id=OW_BOT_USER_ID,
+                slot_key=SLOT_V,
+                generation=1,
+                owner_marker=owner_rec,
+                fresh_analysis_context_loader=_make_ctx,
+            )
+            return pr, engine, req
+
+        # (a) Remaining window budget: b0 used 1 prior call, b1 uses 1 call -> max_calls=2 leaves 0 for verifier!
+        vp_tight = _RecordingProvider([])
+        _, eng_tight, req_tight = _build_two_batch_pr(
+            op_id="op-window-tight", max_calls=2, verify_provider=vp_tight
+        )
+        res_tight = eng_tight.recover_and_publish(req_tight)
+        self.assertIsInstance(res_tight, RecoveryCompleted)
+        assert isinstance(res_tight, RecoveryCompleted)
+        self.assertEqual(len(vp_tight.requests), 0)
+        self.assertEqual(res_tight.model_calls_started, 1)
+        self.assertEqual(res_tight.operation_model_calls_total, 2)
+
+        # With max_calls=3, remaining window budget = 1 -> verifier consumes 1 call!
+        vp_room = _RecordingProvider(
+            [
+                ProviderResponse(
+                    text=json.dumps(
+                        {
+                            "assessments": [
+                                {
+                                    "fingerprint": prior.fingerprint,
+                                    "status": "fixed",
+                                    "evidence_path": "src/helper.py",
+                                    "evidence_excerpt": excerpt,
+                                    "rationale": "Bounds check added in src/helper.py alloc_helper.",
+                                }
+                            ]
+                        }
+                    ),
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                )
+            ]
+        )
+        _, eng_room, req_room = _build_two_batch_pr(
+            op_id="op-window-room", max_calls=3, verify_provider=vp_room
+        )
+        res_room = eng_room.recover_and_publish(req_room)
+        self.assertIsInstance(res_room, RecoveryCompleted)
+        assert isinstance(res_room, RecoveryCompleted)
+        self.assertEqual(len(vp_room.requests), 1)
+        self.assertEqual(res_room.model_calls_started, 2)
+        self.assertEqual(res_room.operation_model_calls_total, 3)
+
+        # (b) Verifier call reflected in known_op_calls / calls_started_this_run on RecoveryHold after verification
+        vp_hold = _RecordingProvider(
+            [
+                ProviderResponse(
+                    text=json.dumps(
+                        {
+                            "assessments": [
+                                {
+                                    "fingerprint": prior.fingerprint,
+                                    "status": "fixed",
+                                    "evidence_path": "src/helper.py",
+                                    "evidence_excerpt": excerpt,
+                                    "rationale": "Bounds check added in src/helper.py alloc_helper.",
+                                }
+                            ]
+                        }
+                    ),
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                )
+            ]
+        )
+        _, eng_hold, req_hold = _build_two_batch_pr(
+            op_id="op-verify-hold-acct", max_calls=4, verify_provider=vp_hold
+        )
+        with mock.patch.object(
+            eng_hold,
+            "_persist_initial_result",
+            side_effect=GitHubHTTPTransientError("lost write"),
+        ):
+            hold_res = eng_hold.recover_and_publish(req_hold)
+        self.assertIsInstance(hold_res, RecoveryHold)
+        assert isinstance(hold_res, RecoveryHold)
+        self.assertEqual(hold_res.blocker, "ambiguous_write_outcome")
+        self.assertEqual(hold_res.model_calls_started, 2)
+        self.assertEqual(hold_res.operation_model_calls_total, 3)
+        self.assertFalse(hold_res.operation_model_calls_unknown)
+
+        # (c) & (d) No-planned-batches path: preserves 0 total when unverified, accounts +1 when verified,
+        # and withholds verification + reports unknown total when op_calls_unknown=True.
+        def _run_no_batches(
+            *,
+            op_id: str,
+            verify_provider: _RecordingProvider | None,
+            orphan_dispatch: bool = False,
+            force_validate_hold: bool = False,
+        ) -> RecoveryCompleted | RecoveryHold:
+            pr = _SimulatedPRSurface(head_sha=HEAD_A)
+            owner_rec = _make_owner_record(
+                slot_key=SLOT_V, operation_id=op_id, pr_head_sha=HEAD_A
+            )
+            proof = WriterOwnershipProof(
+                repository_id=OW_REPO_ID,
+                pull_request=OW_PR_NUMBER,
+                operation_id=op_id,
+                run_id=5003,
+                run_attempt=1,
+                writer_epoch=1,
+                pr_head_sha=HEAD_A,
+                verified_by_broker=True,
+            )
+            pr.add_comment(format_v6_record_marker(owner_rec), is_app=True)
+            if orphan_dispatch:
+                pr.add_comment(
+                    format_v6_record_marker(
+                        BatchDispatchRecord(
+                            record_id=f"batch-dispatch:{op_id}:{HEAD_A[:12]}:orphan:batch-x:1",
+                            operation_id=op_id,
+                            batch_id="batch-x",
+                            attempt=1,
+                            plan_sha256="a" * 64,
+                            prompt_sha256="b" * 64,
+                            generation=1,
+                        )
+                    ),
+                    is_app=True,
+                )
+
+            class _NoBatchSvc:
+                def __init__(self) -> None:
+                    self.provider = verify_provider
+
+            def _make_no_batch_ctx() -> V6FreshAnalysisContext:
+                return V6FreshAnalysisContext(
+                    owner=OW_OWNER,
+                    repo=OW_REPO,
+                    repository_id=OW_REPO_ID,
+                    pull_request=OW_PR_NUMBER,
+                    pr_title="No-batches PR",
+                    base_sha=BASE_SHA,
+                    merge_base_sha=BASE_SHA,
+                    head_sha=HEAD_A,
+                    inventory_sha256=canonical_sha256([]),
+                    inventory=(),
+                    non_text_changes=(),
+                    policy_digest=policy_digest,
+                    configuration_digest=config_digest,
+                    max_provider_calls=4,
+                    planned_batches=(),
+                    all_expected_hunk_ids=(),
+                    sub_hunks_by_parent={},
+                    combined_diff_sha256=canonical_sha256(""),
+                    provider_name="openai-compatible",
+                    model_name="gpt-4o-mini",
+                    service=_NoBatchSvc(),
+                    prior_head_sha=PRIOR_HEAD_SHA,
+                    prior_findings=(prior,),
+                    incremental_changed_paths=("src/helper.py",),
+                    incremental_changed_lines={"src/helper.py": frozenset({2, 3})},
+                    incremental_diff_text=diff_b1,
+                )
+
+            client = DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                broker_app_transport=_ScriptedTransport(pr.handle_app),
+            )
+            engine = V6RecoveryEngine(
+                client,
+                now_fn=lambda: 1_700_000_000.0,
+                sleeper=lambda _s: None,
+                broker_fence_verifier=_fence_verifier,
+                mutation_bound=MutationSanityBound(max_writes=32),
+            )
+            req = RecoveryRequest(
+                owner=OW_OWNER,
+                repo=OW_REPO,
+                repository_id=OW_REPO_ID,
+                pull_request=OW_PR_NUMBER,
+                operation_id=op_id,
+                ownership_proof=proof,
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PUBLIC,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                expected_app_id=OW_APP_ID,
+                expected_bot_login=OW_BOT_LOGIN,
+                expected_bot_user_id=OW_BOT_USER_ID,
+                slot_key=SLOT_V,
+                generation=1,
+                owner_marker=owner_rec,
+                fresh_analysis_context_loader=_make_no_batch_ctx,
+            )
+            if force_validate_hold:
+                orig_validate = engine._validate_pr_resident_result
+                calls_seen = [0]
+
+                def _validate_once_then_hold(*args: Any, **kwargs: Any) -> Any:
+                    calls_seen[0] += 1
+                    if calls_seen[0] == 2:
+                        return RecoveryHold(
+                            operation_id=op_id,
+                            blocker="missing_pr_unresolved_result",
+                            missing_evidence=("simulated",),
+                        )
+                    return orig_validate(*args, **kwargs)
+
+                with mock.patch.object(
+                    engine,
+                    "_validate_pr_resident_result",
+                    side_effect=_validate_once_then_hold,
+                ):
+                    out = engine.recover_and_publish(req)
+            else:
+                out = engine.recover_and_publish(req)
+            assert isinstance(out, (RecoveryCompleted, RecoveryHold))
+            return out
+
+        # (c1) No-batches without verification -> 0 calls, total=0
+        nb_zero = _run_no_batches(
+            op_id="op-nb-zero", verify_provider=None, force_validate_hold=True
+        )
+        self.assertIsInstance(nb_zero, RecoveryHold)
+        assert isinstance(nb_zero, RecoveryHold)
+        self.assertEqual(nb_zero.model_calls_started, 0)
+        self.assertEqual(nb_zero.operation_model_calls_total, 0)
+        self.assertFalse(nb_zero.operation_model_calls_unknown)
+
+        # (c2) No-batches with verification -> 1 call, total=1
+        vp_nb = _RecordingProvider(
+            [
+                ProviderResponse(
+                    text=json.dumps(
+                        {
+                            "assessments": [
+                                {
+                                    "fingerprint": prior.fingerprint,
+                                    "status": "fixed",
+                                    "evidence_path": "src/helper.py",
+                                    "evidence_excerpt": excerpt,
+                                    "rationale": "Bounds check added in src/helper.py alloc_helper.",
+                                }
+                            ]
+                        }
+                    ),
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                )
+            ]
+        )
+        nb_one = _run_no_batches(
+            op_id="op-nb-one", verify_provider=vp_nb, force_validate_hold=True
+        )
+        self.assertIsInstance(nb_one, RecoveryHold)
+        assert isinstance(nb_one, RecoveryHold)
+        self.assertEqual(len(vp_nb.requests), 1)
+        self.assertEqual(nb_one.model_calls_started, 1)
+        self.assertEqual(nb_one.operation_model_calls_total, 1)
+        self.assertFalse(nb_one.operation_model_calls_unknown)
+
+        # (d) op_calls_unknown=True withholds verification even when candidate would be verified
+        vp_unknown = _RecordingProvider([])
+        nb_unknown = _run_no_batches(
+            op_id="op-nb-unknown",
+            verify_provider=vp_unknown,
+            orphan_dispatch=True,
+            force_validate_hold=True,
+        )
+        self.assertIsInstance(nb_unknown, RecoveryHold)
+        assert isinstance(nb_unknown, RecoveryHold)
+        self.assertEqual(len(vp_unknown.requests), 0)
+        self.assertEqual(nb_unknown.model_calls_started, 0)
+        self.assertIsNone(nb_unknown.operation_model_calls_total)
+        self.assertTrue(nb_unknown.operation_model_calls_unknown)

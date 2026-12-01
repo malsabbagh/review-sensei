@@ -341,6 +341,7 @@ class V6FreshAnalysisContext:
     incremental_deleted_lines: Mapping[str, frozenset[int]] | None = None
     incremental_removed_paths: tuple[str, ...] = ()
     incremental_diff_text: str = ""
+    incremental_diff_covered_paths: tuple[str, ...] | None = None
     batch_inventory_max_bytes: int | None = None
 
     @property
@@ -3524,6 +3525,7 @@ def prepare_v6_fresh_analysis_context(
         incremental_deleted_lines=prior_history.incremental_deleted_lines,
         incremental_removed_paths=prior_history.incremental_removed_paths,
         incremental_diff_text=prior_history.incremental_diff_text,
+        incremental_diff_covered_paths=prior_history.incremental_diff_covered_paths,
         batch_inventory_max_bytes=inventory_budget_bytes,
     )
 
@@ -3884,6 +3886,7 @@ def verify_context_carried_forward_fixes(
         incremental_deleted_lines=context.incremental_deleted_lines or {},
         incremental_removed_paths=context.incremental_removed_paths,
         incremental_diff_text=context.incremental_diff_text,
+        incremental_diff_covered_paths=context.incremental_diff_covered_paths,
         unsupported_paths=_unsupported_context_paths(context),
         provider=provider,
         model=context.model_name,

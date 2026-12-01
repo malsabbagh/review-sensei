@@ -6543,7 +6543,11 @@ class V6RecoveryEngine:
             scoped_request, pr_head_sha=context.head_sha
         )
         batch_results_by_id: dict[str, Any] = {}
-        used_provider_calls = 0
+        used_provider_calls = (
+            known_op_calls
+            if (known_op_calls is not None and not op_calls_unknown)
+            else 0
+        )
         deadline_ms: int | None = None
         if context.planned_batches:
             plan_rec, plan_hold = self._ensure_pr_batch_plan(
@@ -7908,13 +7912,9 @@ class V6RecoveryEngine:
                     missing_evidence=validated.missing_evidence,
                     model_calls_started=calls_started_this_run,
                     operation_model_calls_total=(
-                        known_op_calls
-                        if context.planned_batches
-                        else calls_started_this_run
+                        None if op_calls_unknown else known_op_calls
                     ),
-                    operation_model_calls_unknown=(
-                        op_calls_unknown if context.planned_batches else False
-                    ),
+                    operation_model_calls_unknown=op_calls_unknown,
                 ),
             )
         return (
