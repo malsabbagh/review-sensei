@@ -79,6 +79,7 @@ _COMPARE_MAX_FILES_THRESHOLD = 300
 _MAX_PRIOR_INSTRUCTIONS_BYTES = 8192
 _MAX_PRIOR_SNIPPET_CHARS = 200
 _LINE_PROXIMITY_WINDOW = 3
+MAX_PRIOR_VERIFICATION_DIFF_BYTES = 24 * 1024
 _STOPWORDS = frozenset(
     {
         "the",
@@ -321,6 +322,7 @@ class PriorFindingHistory:
         default_factory=lambda: MappingProxyType({})
     )
     incremental_removed_paths: tuple[str, ...] = ()
+    incremental_diff_text: str = ""
     source: str = "none"
 
 
@@ -716,6 +718,63 @@ def _parse_diff_into_line_maps(
         deleted_lines[path] = deleted_lines.get(path, frozenset()) | lines
 
 
+def _is_parseable_diff(diff_text: str) -> bool:
+    try:
+        analyze_diff(
+            diff_text,
+            limits=DEFAULT_REVIEW_LIMITS,
+            allow_incomplete=True,
+            max_bytes=max(
+                DEFAULT_REVIEW_LIMITS.max_diff_bytes,
+                len(diff_text.encode("utf-8")),
+            ),
+            max_lines=max(
+                DEFAULT_REVIEW_LIMITS.max_diff_lines,
+                diff_text.count("\n") + 1,
+            ),
+        )
+        return True
+    except ReviewSenseiError:
+        return False
+
+
+def _bound_incremental_diff_text(
+    diff_text: str,
+    *,
+    max_bytes: int = MAX_PRIOR_VERIFICATION_DIFF_BYTES,
+) -> str:
+    """Bound unified diff text to ``max_bytes`` UTF-8 bytes at line boundaries."""
+
+    if not isinstance(diff_text, str) or not diff_text.strip() or max_bytes <= 0:
+        return ""
+    if len(diff_text.encode("utf-8")) <= max_bytes:
+        return diff_text
+
+    kept: list[str] = []
+    used_bytes = 0
+    for line in diff_text.splitlines(keepends=True):
+        line_bytes = len(line.encode("utf-8"))
+        if used_bytes + line_bytes > max_bytes:
+            break
+        kept.append(line)
+        used_bytes += line_bytes
+    if not kept:
+        return ""
+
+    candidate = "".join(kept)
+    if _is_parseable_diff(candidate):
+        return candidate
+
+    # Trim any incomplete trailing file header back to the last file boundary.
+    for idx in range(len(kept) - 1, 0, -1):
+        if kept[idx].startswith("diff --git "):
+            trimmed = "".join(kept[:idx])
+            if trimmed.strip() and _is_parseable_diff(trimmed):
+                return trimmed
+            break
+    return ""
+
+
 def _fetch_incremental_diff_changes(
     *,
     read_client: DualCredentialGitHubClient,
@@ -732,8 +791,9 @@ def _fetch_incremental_diff_changes(
     Mapping[str, frozenset[int]],
     Mapping[str, frozenset[int]],
     tuple[str, ...],
+    str,
 ]:
-    """Compute changed paths/lines between ``prior_head_sha`` and ``current_head_sha``."""
+    """Compute changed paths/lines and bounded diff text between ``prior_head_sha`` and ``current_head_sha``."""
 
     changed_paths: list[str] = []
     changed_lines: dict[str, frozenset[int]] = {}
@@ -759,7 +819,7 @@ def _fetch_incremental_diff_changes(
             mb_info = cmp_resp.body.get("merge_base_commit")
             mb_sha = mb_info.get("sha") if isinstance(mb_info, Mapping) else None
             if status == "identical":
-                return (), MappingProxyType({}), MappingProxyType({}), ()
+                return (), MappingProxyType({}), MappingProxyType({}), (), ""
             if status == "ahead" or mb_sha == prior_head_sha:
                 raw_files = cmp_resp.body.get("files")
                 if (
@@ -799,9 +859,10 @@ def _fetch_incremental_diff_changes(
                         elif fstatus not in {"removed", "renamed"}:
                             all_ok = False
                     if all_ok:
-                        if diff_chunks:
+                        raw_diff_text = "".join(diff_chunks)
+                        if raw_diff_text:
                             _parse_diff_into_line_maps(
-                                "".join(diff_chunks),
+                                raw_diff_text,
                                 changed_paths=changed_paths,
                                 changed_lines=changed_lines,
                                 deleted_lines=deleted_lines,
@@ -812,6 +873,7 @@ def _fetch_incremental_diff_changes(
                             MappingProxyType(changed_lines),
                             MappingProxyType(deleted_lines),
                             tuple(removed_paths),
+                            _bound_incremental_diff_text(raw_diff_text),
                         )
 
                 # Try raw unified diff endpoint when compare files lacked patches.
@@ -844,6 +906,7 @@ def _fetch_incremental_diff_changes(
                             MappingProxyType(changed_lines),
                             MappingProxyType(deleted_lines),
                             tuple(removed_paths),
+                            _bound_incremental_diff_text(diff_resp.body),
                         )
                 except (
                     GitHubHTTPError,
@@ -880,8 +943,9 @@ def _fetch_incremental_diff_changes(
         clock=clock,
     )
     if prior_blobs is None or head_blobs is None:
-        return (), MappingProxyType({}), MappingProxyType({}), ()
+        return (), MappingProxyType({}), MappingProxyType({}), (), ""
 
+    fallback_diff_chunks: list[str] = []
     all_paths = sorted(set(prior_blobs.keys()) | set(head_blobs.keys()))
     for path in all_paths:
         old_entry = prior_blobs.get(path)
@@ -907,6 +971,19 @@ def _fetch_incremental_diff_changes(
                 deleted_lines[path] = frozenset(
                     range(1, len(old_text.splitlines()) + 1)
                 )
+                diff_lines = list(
+                    difflib.unified_diff(
+                        old_text.splitlines(),
+                        [],
+                        fromfile=f"a/{path}",
+                        tofile="/dev/null",
+                        lineterm="",
+                    )
+                )
+                if diff_lines:
+                    fallback_diff_chunks.append(
+                        f"diff --git a/{path} b/{path}\n" + "\n".join(diff_lines) + "\n"
+                    )
             continue
         if old_entry is None and new_entry is not None:
             new_text = _fetch_blob_text(
@@ -923,6 +1000,19 @@ def _fetch_incremental_diff_changes(
                 changed_lines[path] = frozenset(
                     range(1, len(new_text.splitlines()) + 1)
                 )
+                diff_lines = list(
+                    difflib.unified_diff(
+                        [],
+                        new_text.splitlines(),
+                        fromfile="/dev/null",
+                        tofile=f"b/{path}",
+                        lineterm="",
+                    )
+                )
+                if diff_lines:
+                    fallback_diff_chunks.append(
+                        f"diff --git a/{path} b/{path}\n" + "\n".join(diff_lines) + "\n"
+                    )
             continue
         assert old_entry is not None and new_entry is not None
         if old_entry[0] == new_entry[0]:
@@ -960,6 +1050,7 @@ def _fetch_incremental_diff_changes(
         )
         if diff_lines:
             file_diff = f"diff --git a/{path} b/{path}\n" + "\n".join(diff_lines) + "\n"
+            fallback_diff_chunks.append(file_diff)
             _parse_diff_into_line_maps(
                 file_diff,
                 changed_paths=changed_paths,
@@ -973,6 +1064,7 @@ def _fetch_incremental_diff_changes(
         MappingProxyType(changed_lines),
         MappingProxyType(deleted_lines),
         tuple(removed_paths),
+        _bound_incremental_diff_text("".join(fallback_diff_chunks)),
     )
 
 
@@ -1224,6 +1316,7 @@ def load_prior_finding_history(
         inc_changed_lines,
         inc_deleted_lines,
         inc_removed_paths,
+        inc_diff_text,
     ) = _fetch_incremental_diff_changes(
         read_client=read_client,
         owner=owner,
@@ -1243,6 +1336,7 @@ def load_prior_finding_history(
         incremental_changed_lines=inc_changed_lines,
         incremental_deleted_lines=inc_deleted_lines,
         incremental_removed_paths=inc_removed_paths,
+        incremental_diff_text=inc_diff_text,
         source=source,
     )
 
@@ -1910,6 +2004,7 @@ def merge_carried_forward_into_review_body(
 
 
 __all__ = [
+    "MAX_PRIOR_VERIFICATION_DIFF_BYTES",
     "FindingHistoryReconciliation",
     "PriorFinding",
     "PriorFindingHistory",

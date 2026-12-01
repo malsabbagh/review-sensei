@@ -71,6 +71,7 @@ from .v6_fresh_analysis import (
     scope_v6_batch_result_to_paths,
     serialize_v6_finding,
     v6_review_envelope_from_payloads,
+    verify_context_carried_forward_fixes,
     verify_expected_hunks_reviewed,
 )
 from .v6_native_review_placement import place_review_comments
@@ -6542,6 +6543,8 @@ class V6RecoveryEngine:
             scoped_request, pr_head_sha=context.head_sha
         )
         batch_results_by_id: dict[str, Any] = {}
+        used_provider_calls = 0
+        deadline_ms: int | None = None
         if context.planned_batches:
             plan_rec, plan_hold = self._ensure_pr_batch_plan(
                 request=scoped_request,
@@ -7796,8 +7799,34 @@ class V6RecoveryEngine:
                     operation_model_calls_unknown=op_calls_unknown,
                 ),
             )
+        remaining_verify_calls = (
+            0 if op_calls_unknown else (prior_window.call_limit - used_provider_calls)
+        )
+        verify_timeout_seconds: float | None = None
+        if deadline_ms is not None and remaining_verify_calls > 0:
+            remaining_ms = deadline_ms - int(self.now_fn() * 1000)
+            if remaining_ms <= 0:
+                remaining_verify_calls = 0
+            else:
+                verify_timeout_seconds = min(3600.0, remaining_ms / 1000.0)
+        explicitly_fixed_fps, verify_calls = verify_context_carried_forward_fixes(
+            context,
+            ordered_batch_results,
+            remaining_provider_calls=remaining_verify_calls,
+            timeout_seconds=verify_timeout_seconds,
+        )
+        if verify_calls > 0:
+            used_provider_calls += verify_calls
+            calls_started_this_run += verify_calls
+            if known_op_calls is not None and not op_calls_unknown:
+                known_op_calls += verify_calls
+            pause_accounting["run_calls"] = calls_started_this_run
+            pause_accounting["op_calls_total"] = known_op_calls
+            pause_accounting["op_calls_unknown"] = op_calls_unknown
         raw_findings, raw_digests = finalize_v6_fresh_analysis_result(
-            context, ordered_batch_results
+            context,
+            ordered_batch_results,
+            explicitly_fixed_fingerprints=explicitly_fixed_fps,
         )
         findings_tuple = tuple(dict(entry) for entry in raw_findings)
         persisted_collected = replace(
@@ -7879,7 +7908,9 @@ class V6RecoveryEngine:
                     missing_evidence=validated.missing_evidence,
                     model_calls_started=calls_started_this_run,
                     operation_model_calls_total=(
-                        known_op_calls if context.planned_batches else 0
+                        known_op_calls
+                        if context.planned_batches
+                        else calls_started_this_run
                     ),
                     operation_model_calls_unknown=(
                         op_calls_unknown if context.planned_batches else False
