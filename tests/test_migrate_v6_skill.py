@@ -73,7 +73,7 @@ class MigrateRepoToV6Tests(unittest.TestCase):
         self.assertIn("HTTP 500", err.note or "")
 
         # 3. Already on v6
-        v6_wf = self.mod.RESOURCE_CALLER.read_text()
+        v6_wf = self.mod.RESOURCE_CALLER.read_bytes().decode("utf-8")
         with mock.patch.object(
             self.mod,
             "_run",
@@ -237,20 +237,22 @@ class MigrateRepoToV6Tests(unittest.TestCase):
     def test_apply_entry_checks_actual_pair_before_push_and_preserves_operator_files(
         self,
     ):
-        canonical = self.mod.RESOURCE_CALLER.read_bytes().decode()
+        canonical = self.mod.RESOURCE_CALLER.read_bytes().decode("utf-8")
         predecessor = (
             (ROOT / "examples/github-actions/review-sensei-review.yml")
             .read_bytes()
-            .decode()
+            .decode("utf-8")
         )
-        callee = (ROOT / self.mod.CONTRACT["workflow_path"]).read_bytes().decode()
+        callee = (
+            (ROOT / self.mod.CONTRACT["workflow_path"]).read_bytes().decode("utf-8")
+        )
         tag, source = "a" * 40, "b" * 40
         operator = "schema: 1\ngithub:\n  writes: false\n"
         bad_template = (
             Path(self.enterContext(tempfile.TemporaryDirectory())) / "caller.yml"
         )
-        bad_template.write_text(
-            canonical.replace("      repository_id:", "      model:")
+        bad_template.write_bytes(
+            canonical.replace("      repository_id:", "      model:").encode("utf-8")
         )
         for case, expected in (
             ("managed", "pr_created"),
@@ -274,11 +276,16 @@ class MigrateRepoToV6Tests(unittest.TestCase):
             def clone(_repo, _base, directory):
                 path = directory / self.mod.WORKFLOW_PATH
                 path.parent.mkdir(parents=True)
-                path.write_text(
-                    workflow + ("# changed\n" if case == "edited_during_clone" else "")
+                path.write_bytes(
+                    (
+                        workflow
+                        + ("# changed\n" if case == "edited_during_clone" else "")
+                    ).encode("utf-8")
                 )
-                (directory / self.mod.CONFIG_PATH).write_text(operator)
-                (directory / self.mod.UNINSTALL_PATH).write_text("# operator cleanup\n")
+                (directory / self.mod.CONFIG_PATH).write_bytes(operator.encode("utf-8"))
+                (directory / self.mod.UNINSTALL_PATH).write_bytes(
+                    b"# operator cleanup\n"
+                )
 
             def run(args, *, cwd=None, check=True):
                 if args[:3] == ["gh", "repo", "view"]:
@@ -374,14 +381,15 @@ class MigrateRepoToV6Tests(unittest.TestCase):
                     if args[:2] == ["git", "push"]:
                         self.assertEqual(
                             (cwd / self.mod.WORKFLOW_PATH).read_bytes(),
-                            canonical.encode(),
+                            canonical.encode("utf-8"),
                         )
                         self.assertEqual(
-                            (cwd / self.mod.CONFIG_PATH).read_text(), operator
+                            (cwd / self.mod.CONFIG_PATH).read_bytes(),
+                            operator.encode("utf-8"),
                         )
                         self.assertEqual(
-                            (cwd / self.mod.UNINSTALL_PATH).read_text(),
-                            "# operator cleanup\n",
+                            (cwd / self.mod.UNINSTALL_PATH).read_bytes(),
+                            b"# operator cleanup\n",
                         )
                     return _proc(args, stdout="https://github.com/acme/widgets/pull/8")
                 self.fail(f"unexpected command: {args}")
@@ -446,6 +454,91 @@ class MigrateRepoToV6Tests(unittest.TestCase):
             [t.slug for t in included],
             [self.mod.SELF_REPOSITORY, "acme/active"],
         )
+
+    def test_clone_disables_autocrlf_and_apply_preserves_lf_under_crlf_defaults(
+        self,
+    ) -> None:
+        recorded: list[list[str]] = []
+
+        def fake_clone_run(
+            args: list[str], *, cwd: Path | None = None, check: bool = True
+        ):
+            recorded.append(args)
+            return _proc(args, returncode=0)
+
+        with mock.patch.object(self.mod, "_run", side_effect=fake_clone_run):
+            self.mod._clone_repo(
+                "acme/widgets",
+                "main",
+                Path(self.enterContext(tempfile.TemporaryDirectory())) / "dest",
+            )
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(
+            recorded[0][:8],
+            [
+                "git",
+                "clone",
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.eol=lf",
+                "--depth=1",
+                "--branch",
+            ],
+        )
+
+        # Simulate Windows Path.write_text default newline translation.
+        orig_write_text = Path.write_text
+
+        def windows_write_text(
+            path: Path, data: str, encoding=None, errors=None, newline=None
+        ):
+            if newline is None:
+                newline = "\r\n"
+            return orig_write_text(
+                path, data, encoding=encoding, errors=errors, newline=newline
+            )
+
+        with mock.patch.object(Path, "write_text", windows_write_text):
+            self.test_apply_entry_checks_actual_pair_before_push_and_preserves_operator_files()
+
+        # CRLF bytes on disk must remain unmanaged without rewriting.
+        ready = self.mod.RepoInspection(
+            repo="acme/widgets",
+            default_branch="main",
+            status="ready_to_migrate",
+            current_uses=[
+                "malsabbagh/review-sensei/.github/workflows/review-sensei-run.yml@v5"
+            ],
+            has_config=True,
+            has_uninstall=False,
+            custom_overrides=[],
+        )
+        crlf_predecessor = (
+            (ROOT / "examples/github-actions/review-sensei-review.yml")
+            .read_bytes()
+            .replace(b"\n", b"\r\n")
+        )
+        canonical = self.mod.RESOURCE_CALLER.read_bytes().decode("utf-8")
+
+        def clone_crlf(_repo, _base, directory):
+            wf = directory / self.mod.WORKFLOW_PATH
+            wf.parent.mkdir(parents=True)
+            wf.write_bytes(crlf_predecessor)
+
+        with (
+            mock.patch.object(self.mod, "_require_v6_contract"),
+            mock.patch.object(self.mod, "_clone_repo", side_effect=clone_crlf),
+            mock.patch.object(
+                self.mod,
+                "_run",
+                return_value=_proc(["gh"], returncode=1, stderr="Not Found (HTTP 404)"),
+            ),
+        ):
+            res = self.mod.apply_migration(
+                ready, branch="chore/v6", caller_text=canonical
+            )
+        self.assertEqual(res.status, "unmanaged_workflow")
 
 
 if __name__ == "__main__":

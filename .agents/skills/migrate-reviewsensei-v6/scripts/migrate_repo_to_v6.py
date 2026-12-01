@@ -80,6 +80,8 @@ def _run(
         check=check,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
 
 
@@ -374,7 +376,19 @@ def _clone_repo(slug: str, default_branch: str, dest: Path) -> None:
     https_url = f"https://github.com/{slug}.git"
     for url in (ssh_url, https_url):
         proc = _run(
-            ["git", "clone", "--depth=1", "--branch", default_branch, url, str(dest)],
+            [
+                "git",
+                "clone",
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.eol=lf",
+                "--depth=1",
+                "--branch",
+                default_branch,
+                url,
+                str(dest),
+            ],
             check=False,
         )
         if proc.returncode == 0:
