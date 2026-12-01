@@ -752,17 +752,29 @@ def _covered_paths_from_analysis(analysis: DiffAnalysis) -> tuple[str, ...]:
 
 
 def _is_clean_complete_analysis(diff_text: str, analysis: DiffAnalysis) -> bool:
-    """Return True iff every hunk header in ``diff_text`` closed cleanly with no partial tail."""
+    """Return True iff every hunk header in ``diff_text`` closed cleanly with complete body."""
 
     if not analysis.hunk_records:
         return False
     hunk_headers = sum(1 for line in diff_text.splitlines() if line.startswith("@@ "))
     if len(analysis.hunk_records) != hunk_headers:
         return False
+    return analysis.hunk_records[-1].text.endswith("\n")
+
+
+def _truncated_tail_severs_file_header(
+    all_lines: Sequence[str],
+    kept_count: int,
+    analysis: DiffAnalysis,
+) -> bool:
+    """Return True when truncation left a non-binary empty-hunk stub mid-header."""
+
     last_rec = analysis.file_records[-1] if analysis.file_records else None
-    if last_rec is not None and not last_rec.binary and not last_rec.hunks:
+    if last_rec is None or last_rec.binary or last_rec.hunks:
         return False
-    return True
+    if kept_count >= len(all_lines):
+        return False
+    return not all_lines[kept_count].startswith("diff --git ")
 
 
 def _bound_incremental_diff_with_paths(
@@ -780,9 +792,10 @@ def _bound_incremental_diff_with_paths(
             return "", ()
         return diff_text, _covered_paths_from_analysis(analysis)
 
+    all_lines = diff_text.splitlines(keepends=True)
     kept: list[str] = []
     used_bytes = 0
-    for line in diff_text.splitlines(keepends=True):
+    for line in all_lines:
         line_bytes = len(line.encode("utf-8"))
         if used_bytes + line_bytes > max_bytes:
             break
@@ -793,16 +806,19 @@ def _bound_incremental_diff_with_paths(
 
     candidate = "".join(kept)
     analysis = _parse_bounded_diff_analysis(candidate)
-    if analysis is not None and _is_clean_complete_analysis(candidate, analysis):
+    if (
+        analysis is not None
+        and _is_clean_complete_analysis(candidate, analysis)
+        and not _truncated_tail_severs_file_header(all_lines, len(kept), analysis)
+    ):
         return candidate, _covered_paths_from_analysis(analysis)
 
-    # Trim any incomplete trailing hunk or file header back to the last complete hunk boundary.
-    for idx in range(len(kept) - 1, 0, -1):
+    # Trim any incomplete trailing hunk or severed file header back to a complete boundary.
+    for idx in range(len(kept) - 1, -1, -1):
         line = kept[idx]
         is_boundary = line.startswith(("@@ ", "diff --git ")) or (
             line.startswith("--- ")
-            and idx + 1 < len(kept)
-            and kept[idx + 1].startswith("+++ ")
+            and any(nxt.startswith("+++ ") for nxt in kept[idx + 1 : idx + 2])
         )
         if not is_boundary:
             continue
@@ -810,8 +826,10 @@ def _bound_incremental_diff_with_paths(
         if not trimmed.strip():
             continue
         trimmed_analysis = _parse_bounded_diff_analysis(trimmed)
-        if trimmed_analysis is not None and _is_clean_complete_analysis(
-            trimmed, trimmed_analysis
+        if (
+            trimmed_analysis is not None
+            and _is_clean_complete_analysis(trimmed, trimmed_analysis)
+            and not _truncated_tail_severs_file_header(all_lines, idx, trimmed_analysis)
         ):
             return trimmed, _covered_paths_from_analysis(trimmed_analysis)
     return "", ()
@@ -826,6 +844,16 @@ def _bound_incremental_diff_text(
 
     bounded, _ = _bound_incremental_diff_with_paths(diff_text, max_bytes=max_bytes)
     return bounded
+
+
+def _format_fallback_unified_diff(path: str, diff_lines: Sequence[str]) -> str:
+    """Format ``difflib.unified_diff`` lines as a complete newline-terminated file chunk."""
+
+    normalized_lines = [line.rstrip("\r\n") for line in diff_lines]
+    body = "\n".join(normalized_lines)
+    if not body.endswith("\n"):
+        body += "\n"
+    return f"diff --git a/{path} b/{path}\n{body}"
 
 
 def _fetch_incremental_diff_changes(
@@ -1044,7 +1072,7 @@ def _fetch_incremental_diff_changes(
                 )
                 if diff_lines:
                     fallback_diff_chunks.append(
-                        f"diff --git a/{path} b/{path}\n" + "\n".join(diff_lines) + "\n"
+                        _format_fallback_unified_diff(path, diff_lines)
                     )
             continue
         if old_entry is None and new_entry is not None:
@@ -1073,7 +1101,7 @@ def _fetch_incremental_diff_changes(
                 )
                 if diff_lines:
                     fallback_diff_chunks.append(
-                        f"diff --git a/{path} b/{path}\n" + "\n".join(diff_lines) + "\n"
+                        _format_fallback_unified_diff(path, diff_lines)
                     )
             continue
         assert old_entry is not None and new_entry is not None
@@ -1111,7 +1139,7 @@ def _fetch_incremental_diff_changes(
             )
         )
         if diff_lines:
-            file_diff = f"diff --git a/{path} b/{path}\n" + "\n".join(diff_lines) + "\n"
+            file_diff = _format_fallback_unified_diff(path, diff_lines)
             fallback_diff_chunks.append(file_diff)
             _parse_diff_into_line_maps(
                 file_diff,

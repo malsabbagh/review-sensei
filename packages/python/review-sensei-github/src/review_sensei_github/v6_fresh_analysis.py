@@ -3834,12 +3834,22 @@ def _unsupported_context_paths(context: V6FreshAnalysisContext) -> set[str]:
     }
 
 
+def merge_and_admit_v6_batch_results(
+    context: V6FreshAnalysisContext,
+    batch_results: Sequence[ReviewResult],
+) -> ReviewResult:
+    """Merge verified per-batch ``ReviewResult``s and apply admission/verdict binding once."""
+
+    return _merge_and_admit_batch_results(context, batch_results)
+
+
 def verify_context_carried_forward_fixes(
     context: V6FreshAnalysisContext,
     batch_results: Sequence[ReviewResult],
     *,
     remaining_provider_calls: int,
     timeout_seconds: float | None = None,
+    merged_result: ReviewResult | None = None,
 ) -> tuple[frozenset[str], int]:
     """Run bounded diff-grounded fix verification for carried-forward findings."""
 
@@ -3868,7 +3878,8 @@ def verify_context_carried_forward_fixes(
         )
         return frozenset(), 0
 
-    merged_result = _merge_and_admit_batch_results(context, batch_results)
+    if merged_result is None:
+        merged_result = _merge_and_admit_batch_results(context, batch_results)
     if merged_result.review_status != "complete":
         _LOGGER.info(
             "v6 carried-forward verification skipped (reason=review_incomplete)"
@@ -3921,10 +3932,16 @@ def finalize_v6_fresh_analysis_result(
     context: V6FreshAnalysisContext,
     batch_results: Sequence[ReviewResult],
     explicitly_fixed_fingerprints: Collection[str] = (),
+    *,
+    merged_result: ReviewResult | None = None,
 ) -> tuple[Sequence[Mapping[str, Any]], Sequence[str]]:
     """Merge verified per-batch ``ReviewResult``s into an unresolved envelope payload."""
 
-    merged_result = _merge_and_admit_batch_results(context, batch_results)
+    resolved_merged = (
+        merged_result
+        if merged_result is not None
+        else _merge_and_admit_batch_results(context, batch_results)
+    )
 
     resolved_fingerprints: tuple[str, ...] = ()
     carried_forward_dicts: tuple[dict[str, Any], ...] = ()
@@ -3932,7 +3949,7 @@ def finalize_v6_fresh_analysis_result(
         reconciliation = reconcile_prior_findings(
             prior_head_sha=context.prior_head_sha,
             prior_findings=context.prior_findings,
-            merged_result=merged_result,
+            merged_result=resolved_merged,
             incremental_changed_paths=context.incremental_changed_paths,
             incremental_changed_lines=context.incremental_changed_lines or {},
             incremental_deleted_lines=context.incremental_deleted_lines or {},
@@ -3940,8 +3957,8 @@ def finalize_v6_fresh_analysis_result(
             unsupported_paths=_unsupported_context_paths(context),
             explicitly_fixed_fingerprints=explicitly_fixed_fingerprints,
         )
-        merged_result = replace(
-            merged_result,
+        resolved_merged = replace(
+            resolved_merged,
             finding_lifecycles=reconciliation.finding_lifecycles,
         )
         resolved_fingerprints = reconciliation.resolved_finding_fingerprints
@@ -3950,7 +3967,7 @@ def finalize_v6_fresh_analysis_result(
         )
 
     return _review_result_to_unresolved_payload(
-        merged_result,
+        resolved_merged,
         diff_sha256=context.combined_diff_sha256,
         publication_scope=(
             (
@@ -4064,22 +4081,33 @@ def analyze_v6_context(
         batch_results.append(result)
 
     verify_expected_hunks_reviewed(context, reviewed_hunk_ids)
-    remaining_for_verify = max(0, context.max_provider_calls - calls_used)
-    explicitly_fixed_fps, verify_calls = verify_context_carried_forward_fixes(
-        context,
-        batch_results,
-        remaining_provider_calls=remaining_for_verify,
-    )
-    if verify_calls < 0 or calls_used + verify_calls > context.max_provider_calls:
-        raise V6FreshAnalysisError(
-            "review_provider_call_budget_exhausted",
-            "carried-forward verification exceeded max_provider_calls budget",
-            provider_calls=calls_used + max(0, verify_calls),
+    merged_result = merge_and_admit_v6_batch_results(context, batch_results)
+    remaining_for_verify = context.max_provider_calls - calls_used
+    if remaining_for_verify <= 0:
+        explicitly_fixed_fps: frozenset[str] = frozenset()
+        verify_calls = 0
+        if context.prior_findings:
+            _LOGGER.info(
+                "v6 carried-forward verification skipped (reason=provider_budget_exhausted)"
+            )
+    else:
+        explicitly_fixed_fps, verify_calls = verify_context_carried_forward_fixes(
+            context,
+            batch_results,
+            remaining_provider_calls=remaining_for_verify,
+            merged_result=merged_result,
         )
+        if calls_used + verify_calls > context.max_provider_calls:
+            raise V6FreshAnalysisError(
+                "review_provider_call_budget_exhausted",
+                "carried-forward verification exceeded max_provider_calls budget",
+                provider_calls=calls_used + verify_calls,
+            )
     calls_used += verify_calls
     findings, digests = finalize_v6_fresh_analysis_result(
         context,
         batch_results,
         explicitly_fixed_fingerprints=explicitly_fixed_fps,
+        merged_result=merged_result,
     )
     return findings, digests, calls_used

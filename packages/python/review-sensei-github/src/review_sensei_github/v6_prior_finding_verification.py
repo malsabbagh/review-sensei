@@ -39,6 +39,25 @@ MAX_EVIDENCE_EXCERPT_BYTES = 512
 _MAX_CANDIDATE_BODY_CHARS = 600
 _TOKEN_RE = re.compile(r"[a-z0-9_]{3,}")
 _LOGGER = logging.getLogger(__name__)
+_ANCHOR_STOPWORDS = _STOPWORDS | frozenset(
+    {
+        "async",
+        "await",
+        "break",
+        "class",
+        "const",
+        "continue",
+        "finally",
+        "import",
+        "raise",
+        "return",
+        "self",
+        "super",
+        "throw",
+        "while",
+        "yield",
+    }
+)
 
 
 def _normalize_whitespace(text: str) -> str:
@@ -52,10 +71,10 @@ def _non_whitespace_count(text: str) -> int:
 def _extract_anchor_tokens(text: str) -> frozenset[str]:
     tokens: set[str] = set()
     for raw in _TOKEN_RE.findall(text.lower()):
-        if raw not in _STOPWORDS:
+        if raw not in _ANCHOR_STOPWORDS:
             tokens.add(raw)
         for part in raw.split("_"):
-            if len(part) >= 3 and part not in _STOPWORDS:
+            if len(part) >= 3 and part not in _ANCHOR_STOPWORDS:
                 tokens.add(part)
     return frozenset(tokens)
 
@@ -69,6 +88,24 @@ def _candidate_anchor_tokens(pf: PriorFinding) -> frozenset[str]:
     if pf.defect_kind:
         parts.append(pf.defect_kind)
     return _extract_anchor_tokens(" ".join(parts))
+
+
+def _candidate_specific_anchor_tokens(pf: PriorFinding) -> frozenset[str]:
+    """Return higher-specificity anchor tokens for cross-file corroboration."""
+
+    tokens: set[str] = set()
+    for raw_part in (pf.symbol, pf.evidence_id, pf.defect_kind):
+        if raw_part:
+            tokens.update(_extract_anchor_tokens(raw_part))
+    for raw in _TOKEN_RE.findall(f"{pf.body} {Path(pf.path).stem}".lower()):
+        if raw in _ANCHOR_STOPWORDS:
+            continue
+        if "_" in raw or len(raw) >= 5:
+            tokens.add(raw)
+        for part in raw.split("_"):
+            if len(part) >= 5 and part not in _ANCHOR_STOPWORDS:
+                tokens.add(part)
+    return frozenset(tokens)
 
 
 def _is_trivial_boilerplate_excerpt(excerpt: str) -> bool:
@@ -184,8 +221,9 @@ def _render_verification_prompt(
         '"evidence_path": "<changed path>", "evidence_excerpt": "<verbatim diff substring>", '
         '"rationale": "<concise explanation >=20 chars>"}]}\n'
         "For status='fixed': evidence_path must be in incremental_changed_paths, evidence_excerpt must be "
-        "a verbatim substring (>=10 non-whitespace chars, <=512 bytes) from that path's diff in "
-        "<untrusted-incremental-diff>, and rationale must be >=20 chars (<=1024 bytes).\n"
+        "copied contiguously from a single @@ ... @@ hunk of that path's diff in <untrusted-incremental-diff> "
+        "(never spanning multiple hunks; whitespace normalization collapses whitespace runs only; "
+        ">=10 non-whitespace chars, <=512 bytes), and rationale must be >=20 chars (<=1024 bytes).\n"
     )
     candidates_json = json.dumps(
         {
@@ -319,12 +357,17 @@ def _validate_assessments(
 
         candidate = candidate_by_fp[fp]
         anchors = _candidate_anchor_tokens(candidate)
+        hunk_tokens = _extract_anchor_tokens(matching_hunk)
         if anchors:
             if validated_path == candidate.path:
-                if not (anchors & _extract_anchor_tokens(matching_hunk)):
+                if not (anchors & hunk_tokens):
                     continue
-            elif not (anchors & _extract_anchor_tokens(norm_excerpt)):
-                continue
+            else:
+                specific_anchors = _candidate_specific_anchor_tokens(candidate)
+                if not (anchors & hunk_tokens) or (
+                    specific_anchors and not (specific_anchors & hunk_tokens)
+                ):
+                    continue
         elif validated_path != candidate.path:
             continue
 

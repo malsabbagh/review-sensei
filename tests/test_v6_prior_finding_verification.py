@@ -14,6 +14,7 @@ from typing import Any
 from unittest import mock
 from urllib.parse import urlsplit
 
+from review_sensei_github import v6_fresh_analysis as _v6_fresh_mod
 from review_sensei_github.errors import GitHubHTTPTransientError
 from review_sensei_github.v6_credential_matrix import (
     WORKFLOW_READ_ONLY_SCOPES,
@@ -23,6 +24,8 @@ from review_sensei_github.v6_credential_matrix import (
 from review_sensei_github.v6_finding_history import (
     MAX_PRIOR_VERIFICATION_DIFF_BYTES,
     PriorFinding,
+    _bound_incremental_diff_with_paths,
+    _format_fallback_unified_diff,
     load_prior_finding_history,
     reconcile_prior_findings,
 )
@@ -436,6 +439,82 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             )
             self.assertEqual(calls, 1, msg=label)
             self.assertEqual(verified, frozenset(), msg=label)
+            self.assertIn("single @@", provider.requests[0].prompt)
+            reconciled_neg = reconcile_prior_findings(
+                prior_head_sha=PRIOR_HEAD_SHA,
+                prior_findings=(prior,),
+                merged_result=_clean_complete_result(),
+                incremental_changed_paths=("src/other.py", "src/mod.py"),
+                incremental_changed_lines={
+                    "src/other.py": frozenset({2}),
+                    "src/mod.py": frozenset({91}),
+                },
+                explicitly_fixed_fingerprints=verified,
+            )
+            self.assertEqual(
+                reconciled_neg.resolved_finding_fingerprints, (), msg=label
+            )
+            self.assertEqual(
+                reconciled_neg.carried_forward_findings, (prior,), msg=label
+            )
+            self.assertEqual(len(reconciled_neg.resolutions), 1, msg=label)
+            self.assertEqual(
+                reconciled_neg.resolutions[0].status, "still-present", msg=label
+            )
+            self.assertNotEqual(
+                reconciled_neg.resolutions[0].reason, "explicit_verification", msg=label
+            )
+
+        # Short generic token only (no specific anchor overlap) cross-file spoof -> rejected & carried forward
+        weak_prior = _make_prior_finding(
+            path="src/caller.py",
+            line=15,
+            body="Bug in return",
+            symbol=None,
+            defect_kind=None,
+        )
+        weak_diff = (
+            "diff --git a/src/other.py b/src/other.py\n"
+            "--- a/src/other.py\n"
+            "+++ b/src/other.py\n"
+            "@@ -1,2 +1,3 @@\n"
+            " def unrelated_fn(val):\n"
+            "+    return val + 1\n"
+            "     return val\n"
+        )
+        weak_provider = _RecordingProvider(
+            [
+                ProviderResponse(
+                    text=json.dumps(
+                        {
+                            "assessments": [
+                                {
+                                    "fingerprint": weak_prior.fingerprint,
+                                    "status": "fixed",
+                                    "evidence_path": "src/other.py",
+                                    "evidence_excerpt": "+    return val + 1",
+                                    "rationale": "Generic short word overlap without specific cross-file anchor must fail closed.",
+                                }
+                            ]
+                        }
+                    ),
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                )
+            ]
+        )
+        verified_weak, calls_weak = verify_carried_forward_prior_findings(
+            prior_head_sha=PRIOR_HEAD_SHA,
+            prior_findings=(weak_prior,),
+            merged_result=_clean_complete_result(),
+            incremental_changed_paths=("src/other.py",),
+            incremental_changed_lines={"src/other.py": frozenset({2})},
+            incremental_diff_text=weak_diff,
+            provider=weak_provider,
+            remaining_provider_calls=1,
+        )
+        self.assertEqual(calls_weak, 1)
+        self.assertEqual(verified_weak, frozenset())
 
         # Symmetric positive case: matching excerpt from another changed file with anchor overlap succeeds.
         cross_prior = _make_prior_finding(
@@ -559,6 +638,22 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             )
             self.assertEqual(calls, 1, msg=label)
             self.assertEqual(verified, frozenset(), msg=label)
+            reconciled = reconcile_prior_findings(
+                prior_head_sha=PRIOR_HEAD_SHA,
+                prior_findings=(prior,),
+                merged_result=_clean_complete_result(),
+                incremental_changed_paths=("src/auth.py", "src/unrelated.py"),
+                explicitly_fixed_fingerprints=verified,
+            )
+            self.assertEqual(reconciled.resolved_finding_fingerprints, (), msg=label)
+            self.assertEqual(reconciled.carried_forward_findings, (prior,), msg=label)
+            self.assertEqual(len(reconciled.resolutions), 1, msg=label)
+            self.assertEqual(
+                reconciled.resolutions[0].status, "still-present", msg=label
+            )
+            self.assertNotEqual(
+                reconciled.resolutions[0].reason, "explicit_verification", msg=label
+            )
 
     def test_invalid_paths_short_fields_status_and_duplicates_rejected(self) -> None:
         prior = _make_prior_finding(path="src/mod.py", line=5)
@@ -700,6 +795,22 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             )
             self.assertEqual(calls, 1, msg=label)
             self.assertEqual(verified, frozenset(), msg=label)
+            reconciled = reconcile_prior_findings(
+                prior_head_sha=PRIOR_HEAD_SHA,
+                prior_findings=(prior,),
+                merged_result=_clean_complete_result(),
+                incremental_changed_paths=("src/other.py", "src/mod.py"),
+                explicitly_fixed_fingerprints=verified,
+            )
+            self.assertEqual(reconciled.resolved_finding_fingerprints, (), msg=label)
+            self.assertEqual(reconciled.carried_forward_findings, (prior,), msg=label)
+            self.assertEqual(len(reconciled.resolutions), 1, msg=label)
+            self.assertEqual(
+                reconciled.resolutions[0].status, "still-present", msg=label
+            )
+            self.assertNotEqual(
+                reconciled.resolutions[0].reason, "explicit_verification", msg=label
+            )
 
     def test_malformed_json_oversized_and_provider_errors_fail_closed(self) -> None:
         prior = _make_prior_finding(path="src/mod.py", line=5)
@@ -1166,6 +1277,60 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             self.assertEqual(verified, frozenset())
             self.assertNotIn("src/zzz_fix.py", provider.requests[0].prompt)
 
+            # Untruncated diff ending with a mode-only / empty-hunk file header preserves valid earlier hunks.
+            mode_tail_diff = (
+                "diff --git a/src/a.py b/src/a.py\n"
+                "--- a/src/a.py\n"
+                "+++ b/src/a.py\n"
+                "@@ -1,1 +1,2 @@\n"
+                " keep = 1\n"
+                "+added_guard = 2\n"
+                "diff --git a/src/chmod.sh b/src/chmod.sh\n"
+                "old mode 100644\n"
+                "new mode 100755\n"
+            )
+            bounded_mode, cov_mode = _bound_incremental_diff_with_paths(
+                mode_tail_diff, max_bytes=4096
+            )
+            self.assertEqual(cov_mode, ("src/a.py",))
+            self.assertIn("+added_guard = 2", bounded_mode)
+
+            # Truncation landing at a --- / +++ tail trims back cleanly to the preceding complete file.
+            two_part_diff = (
+                "diff --git a/src/a.py b/src/a.py\n"
+                "--- a/src/a.py\n"
+                "+++ b/src/a.py\n"
+                "@@ -1,1 +1,2 @@\n"
+                " keep = 1\n"
+                "+added_guard = 2\n"
+                "--- a/src/tail.py\n"
+                "+++ b/src/tail.py\n"
+                "@@ -1,1 +1,2 @@\n"
+                " tail_keep = 0\n"
+                "+tail_extra = " + ("x" * 100) + "\n"
+            )
+            head_len = len(two_part_diff.split("--- a/src/tail.py")[0].encode("utf-8"))
+            tail_header_cap = head_len + len("--- a/src/tail.py\n+++ b/src/tail.py\n")
+            bounded_tail, cov_tail = _bound_incremental_diff_with_paths(
+                two_part_diff, max_bytes=tail_header_cap
+            )
+            self.assertEqual(cov_tail, ("src/a.py",))
+            self.assertNotIn("tail.py", bounded_tail)
+
+            # Fallback unified diff chunk always ends cleanly with a trailing newline even without source newline.
+            chunk = _format_fallback_unified_diff(
+                "src/no_nl.py",
+                [
+                    "--- a/src/no_nl.py",
+                    "+++ b/src/no_nl.py",
+                    "@@ -1 +1 @@",
+                    "-old",
+                    "+new",
+                ],
+            )
+            self.assertTrue(chunk.endswith("\n"))
+            self.assertEqual(len(analyze_diff(chunk).hunk_records), 1)
+
     def test_compare_endpoint_captures_and_bounds_incremental_diff_text(self) -> None:
         large_patch = (
             "@@ -1,1 +1,3 @@\n"
@@ -1501,9 +1666,15 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                 ]
             )
             svc_good = _SvcWithProvider(good_provider)
-            payloads, _digests, calls = analyze_v6_context(
-                replace(ctx, max_provider_calls=4, service=svc_good)
-            )
+            with mock.patch.object(
+                _v6_fresh_mod,
+                "_merge_and_admit_batch_results",
+                wraps=_v6_fresh_mod._merge_and_admit_batch_results,
+            ) as merge_spy:
+                payloads, _digests, calls = analyze_v6_context(
+                    replace(ctx, max_provider_calls=4, service=svc_good)
+                )
+            self.assertEqual(merge_spy.call_count, 1)
             self.assertEqual(calls, 2)
             self.assertEqual(len(svc_good.requests), 1)
             self.assertEqual(len(good_provider.requests), 1)
@@ -2255,9 +2426,19 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
                 )
             ]
         )
-        nb_completed_one = _run_no_batches(
-            op_id="op-nb-done-one", verify_provider=vp_nb_done
-        )
+        with mock.patch(
+            "review_sensei_github.v6_recovery_engine.verify_context_carried_forward_fixes",
+            wraps=_v6_fresh_mod.verify_context_carried_forward_fixes,
+        ) as verify_spy:
+            nb_completed_one = _run_no_batches(
+                op_id="op-nb-done-one", verify_provider=vp_nb_done
+            )
+        self.assertEqual(verify_spy.call_count, 1)
+        seen_timeout = verify_spy.call_args.kwargs.get("timeout_seconds")
+        self.assertIsNotNone(seen_timeout)
+        assert seen_timeout is not None
+        self.assertGreater(seen_timeout, 0.0)
+        self.assertLessEqual(seen_timeout, 3600.0)
         self.assertIsInstance(nb_completed_one, RecoveryCompleted)
         assert isinstance(nb_completed_one, RecoveryCompleted)
         self.assertEqual(len(vp_nb_done.requests), 1)
@@ -2357,3 +2538,19 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
         self.assertEqual(len(vp_deadline.requests), 0)
         self.assertEqual(res_dl.model_calls_started, 1)
         self.assertEqual(res_dl.operation_model_calls_total, 2)
+
+        # (f) known_op_calls is None safely yields remaining_provider_calls=0 (0 verifier calls)
+        vp_none = _RecordingProvider([])
+        with mock.patch(
+            "review_sensei_github.v6_recovery_engine._summarize_operation_provider_calls",
+            return_value=(None, False, 0),
+        ):
+            nb_none = _run_no_batches(
+                op_id="op-nb-none-calls",
+                verify_provider=vp_none,
+                empty_persist_result=True,
+            )
+        self.assertIsInstance(nb_none, RecoveryHold)
+        self.assertEqual(len(vp_none.requests), 0)
+        self.assertEqual(nb_none.model_calls_started, 0)
+        self.assertIsNone(nb_none.operation_model_calls_total)

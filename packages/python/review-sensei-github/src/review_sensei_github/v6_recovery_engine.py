@@ -66,6 +66,7 @@ from .v6_fresh_analysis import (
     compute_trusted_policy_and_config_digests,
     execute_v6_batch,
     finalize_v6_fresh_analysis_result,
+    merge_and_admit_v6_batch_results,
     require_saved_review_classification,
     restore_v6_finding,
     scope_v6_batch_result_to_paths,
@@ -6543,12 +6544,13 @@ class V6RecoveryEngine:
             scoped_request, pr_head_sha=context.head_sha
         )
         batch_results_by_id: dict[str, Any] = {}
-        used_provider_calls = (
-            known_op_calls + prior_window.calls
-            if (known_op_calls is not None and not op_calls_unknown)
-            else 0
+        run_timeout_ms = (
+            context.review_deadline_seconds * 1000
+            if context.review_deadline_seconds is not None
+            else DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS
         )
-        verify_deadline_ms: int | None = None
+        verify_deadline_ms: int = int(self.now_fn() * 1000) + run_timeout_ms
+        batch_window_calls_used: int | None = None
         if context.planned_batches:
             plan_rec, plan_hold = self._ensure_pr_batch_plan(
                 request=scoped_request,
@@ -7742,6 +7744,7 @@ class V6RecoveryEngine:
                             operation_model_calls_unknown=op_calls_unknown,
                         ),
                     )
+            batch_window_calls_used = used_provider_calls
 
         if incomplete_batches:
             first = next(iter(incomplete_batches.values()))
@@ -7804,13 +7807,20 @@ class V6RecoveryEngine:
                     operation_model_calls_unknown=op_calls_unknown,
                 ),
             )
-        remaining_verify_calls = (
-            0
-            if op_calls_unknown
-            else max(0, prior_window.call_limit - used_provider_calls)
-        )
+        merged_result = merge_and_admit_v6_batch_results(context, ordered_batch_results)
+        if op_calls_unknown or known_op_calls is None:
+            remaining_verify_calls = 0
+        else:
+            in_window_calls_used = known_op_calls + prior_window.calls
+            if batch_window_calls_used is not None:
+                in_window_calls_used = max(
+                    in_window_calls_used, batch_window_calls_used
+                )
+            remaining_verify_calls = max(
+                0, prior_window.call_limit - in_window_calls_used
+            )
         verify_timeout_seconds: float | None = None
-        if verify_deadline_ms is not None and remaining_verify_calls > 0:
+        if remaining_verify_calls > 0:
             remaining_ms = verify_deadline_ms - int(self.now_fn() * 1000)
             if remaining_ms <= 0:
                 remaining_verify_calls = 0
@@ -7821,19 +7831,22 @@ class V6RecoveryEngine:
             ordered_batch_results,
             remaining_provider_calls=remaining_verify_calls,
             timeout_seconds=verify_timeout_seconds,
+            merged_result=merged_result,
         )
         if verify_calls > 0:
-            used_provider_calls += verify_calls
             calls_started_this_run += verify_calls
             if known_op_calls is not None and not op_calls_unknown:
                 known_op_calls += verify_calls
+                pause_accounting["op_calls_total"] = known_op_calls
+            else:
+                op_calls_unknown = True
             pause_accounting["run_calls"] = calls_started_this_run
-            pause_accounting["op_calls_total"] = known_op_calls
             pause_accounting["op_calls_unknown"] = op_calls_unknown
         raw_findings, raw_digests = finalize_v6_fresh_analysis_result(
             context,
             ordered_batch_results,
             explicitly_fixed_fingerprints=explicitly_fixed_fps,
+            merged_result=merged_result,
         )
         findings_tuple = tuple(dict(entry) for entry in raw_findings)
         persisted_collected = replace(
