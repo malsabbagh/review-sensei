@@ -50,6 +50,8 @@ from review_sensei_github.v6_recovery_ledger import (
 )
 from review_sensei_github.v6_review_presentation import (
     _REVIEW_STATUS_HEADINGS,
+    ReviewStyle,
+    github_markdown_finding,
     render_inline_finding,
     render_review_overview,
 )
@@ -78,7 +80,7 @@ from tests.test_v6_one_writer_runner import (
 def _legacy_envelope(envelope, findings, *, marked=False):
     """Recreate the pre-overview writer for tests that restore historical rows."""
     legacy = dict(envelope)
-    legacy.pop("github_overview_v1")
+    legacy.pop(ReviewStyle.METADATA.value)
     candidates = []
     for row, finding in zip(legacy["comments"], findings, strict=True):
         body = finding.body
@@ -220,6 +222,9 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
             "body": "Check the previous row.",
             "blocking": True,
             "fingerprint": "a" * 64,
+            "category": "security",
+            "severity": "critical",
+            "prior_head_sha": "a" * 40,
         }
         rows, _ = _review_result_to_unresolved_payload(
             result,
@@ -238,6 +243,12 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
             body.index("### Carried-forward required fixes"),
             body.index("### Optional findings"),
         )
+        self.assertEqual(
+            body.count(
+                "[🔧 required fix] [🚨 severity: critical] [🛡️ lens: Security] [↪️ carried forward from `aaaaaaa`]"
+            ),
+            1,
+        )
         self.assertTrue(
             body.endswith("### Review notes\n\nNotes.\n\n\\### From the provider")
         )
@@ -246,7 +257,7 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
             [
                 "🔧 **Required fix**\n\n**Keep the final row.**",
                 "💬 **Required decision**\n\n**Choose the output order.**",
-                "ℹ️ **Optional finding** · high severity\n\n**Include an example.**",
+                "ℹ️ **Optional finding** · 🟠 high severity\n\n**Include an example.**",
             ],
         )
         verdict = ReviewVerdict(
@@ -268,7 +279,76 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
         self.assertTrue(advisory.startswith("## ℹ️ Advisory review"))
         self.assertIn("Merge enforcement is disabled", advisory)
 
-    def test_scoped_inline_display_is_bound_to_receipt_in_both_formats(self):
+    def test_native_metadata_variants_and_custom_labels(self):
+        cases = (
+            ("critical", "🚨", "correctness", "🎯 Correctness", "trivial", "🪶"),
+            ("high", "🟠", "security", "🛡️ Security", "large", "🏗️"),
+            ("medium", "🟡", "architecture", "🏛️ Architecture", "moderate", "🔶"),
+            ("low", "🔵", "maintainability", "🧰 Maintainability", "unknown", "❔"),
+            ("advisory", "📊", "custom_lens", "🔍 Custom Lens", "variable", "📐"),
+        )
+        for severity, impact_icon, lens, lens_label, effort, effort_icon in cases:
+            with self.subTest(lens=lens):
+                finding = ReviewComment(
+                    "rows.py",
+                    1,
+                    "Confirm the contract.",
+                    blocking=True,
+                    needs_human=True,
+                    severity=severity,
+                    category=lens,
+                    fix_effort=effort,
+                )
+                rows, _ = _review_result_to_unresolved_payload(
+                    ReviewResult("Notes.", (finding,), "fixture"),
+                    diff_sha256="e" * 64,
+                    publication_scope=(REPO_ID, PR_NUMBER, HEAD_A, HEAD_B),
+                )
+                body, (inline,), _ = self.publish_saved(rows[0])
+                lens_icon, title = lens_label.split(" ", 1)
+                self.assertIn(
+                    f"[🔧 required fix] [{impact_icon} severity: {severity}] "
+                    f"[{lens_icon} lens: {title}] [{effort_icon} effort: {effort}] [💬 needs human]",
+                    body,
+                )
+                self.assertEqual(
+                    inline["body"].partition("\n\n")[0],
+                    f"🔧 **Required fix** · {impact_icon} {severity} severity · {lens_icon} lens: {title} "
+                    f"· {effort_icon} effort: {effort} · 💬 Needs a human decision",
+                )
+
+    def test_custom_label_delimiters_cannot_create_extra_effort_tags(self):
+        # Two distinct metadata sets can have identical bytes in the saved writer.
+        with_effort = ReviewComment(
+            "file.py",
+            1,
+            "Cover this path.",
+            severity="medium",
+            fix_effort="small",
+        )
+        custom = replace(
+            with_effort, side="LEFT", severity="medium] [effort: small", fix_effort=None
+        )
+        self.assertEqual(
+            render_markdown_finding(with_effort), render_markdown_finding(custom)
+        )
+        rows, _ = _review_result_to_unresolved_payload(
+            ReviewResult(
+                "Notes.", (custom, with_effort), "fixture", review_status="summary-only"
+            ),
+            diff_sha256="e" * 64,
+        )
+        body, inline, _ = self.publish_saved(rows[0])
+        self.assertTrue(body.startswith("## ℹ️ Summary only"))
+        self.assertEqual(inline, [])
+        self.assertEqual(
+            body.count("[ℹ️ optional] [🟡 severity: medium] [🔹 effort: small]"), 1
+        )
+        self.assertEqual(
+            body.count(r"[ℹ️ optional] [📊 severity: medium\] \[effort: small]"), 1
+        )
+
+    def test_scoped_inline_display_is_bound_to_receipt_in_each_format(self):
         finding = ReviewComment(
             "rows.py",
             1,
@@ -294,17 +374,24 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
             "<!-- reviewsensei:", "&lt;!-- reviewsensei:"
         )
         classified = (
-            "🔧 **Required fix** · high severity\n\n**Missing Last Row**\n\n"
+            "🔧 **Required fix** · 🟠 high severity\n\n**Missing Last Row**\n\n"
             + expected_detail
             + "\n\n**Evidence** · CASE-7"
         )
         (row,) = rows[0]["comments"]
+        v1 = dict(rows[0])
+        v1["github_overview_v1"] = v1.pop(ReviewStyle.METADATA.value)
+        v1_body = classified.replace("🟠 high severity", "high severity")
+        _, instance, marker = row["body"].rsplit("\n\n", 2)
+        v1["comments"] = [{**row, "body": f"{v1_body}\n\n{instance}\n\n{marker}"}]
         edited = {
             **row,
             "body": row["body"].replace("**Required fix**", "**Optional finding**", 1),
         }
         for envelope, expected, original in (
             (old, expected_detail, finding),
+            (v1, v1_body, finding),
+            ({**v1, "comments": [row]}, classified, None),
             (rows[0], classified, finding),
             (
                 {**rows[0], "comments": [edited]},
@@ -313,7 +400,13 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
             ),
         ):
             with self.subTest(display=expected):
-                _, (inline,), pr = self.publish_saved(envelope)
+                summary, (inline,), pr = self.publish_saved(envelope)
+                labels = (
+                    "[🔧 required fix] [🟠 severity: high]"
+                    if ReviewStyle.METADATA.value in envelope
+                    else "[required fix] [severity: high]"
+                )
+                self.assertIn(f"**rows.py:1**\n\n{labels}\n\n", summary)
                 body = inline["body"]
                 self.assertEqual(body.rsplit("\n\n", 2)[0], expected)
                 self.assertEqual(
@@ -338,21 +431,29 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
                 self.assertEqual(matched, {("rows.py", 1, "RIGHT", body): original})
 
     def test_overview_and_inline_labels_preserve_original_byte_boundaries(self):
-        result = ReviewResult(
-            "x" * DEFAULT_REVIEW_LIMITS.max_summary_bytes,
-            (),
-            "fixture",
-            review_status="complete",
-        )
+        comment = ReviewComment("rows.py", 1, "x", severity="medium", category="tests")
+        result = ReviewResult("x", (comment,), "fixture", review_status="complete")
         rows, _ = _review_result_to_unresolved_payload(result, diff_sha256="e" * 64)
+        remaining = DEFAULT_REVIEW_LIMITS.max_summary_bytes - len(
+            rows[0]["review_body"].encode()
+        )
+        result = replace(result, summary="x" * (1 + remaining))
+        rows, _ = _review_result_to_unresolved_payload(result, diff_sha256="e" * 64)
+        self.assertEqual(
+            len(rows[0]["review_body"].encode()),
+            DEFAULT_REVIEW_LIMITS.max_summary_bytes,
+        )
         rebuilt, valid = _reconstruct_review_result(rows)
         self.assertTrue(valid)
         self.assertEqual(rebuilt.review_status, "complete")
 
         scope = (REPO_ID, PR_NUMBER, HEAD_A, HEAD_B)
-        comment = ReviewComment("rows.py", 1, "x")
         marker_size = (
-            len(v6_inline_comment_body(comment, result, scope, styled=False).encode())
+            len(
+                v6_inline_comment_body(
+                    comment, result, scope, style=ReviewStyle.PLAIN
+                ).encode()
+            )
             - 1
         )
         budget = DEFAULT_REVIEW_LIMITS.max_comment_body_bytes - marker_size
@@ -365,7 +466,8 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
                 len(row.encode()), DEFAULT_REVIEW_LIMITS.max_comment_body_bytes + extra
             )
             self.assertEqual(
-                row, v6_inline_comment_body(finding, result, scope, styled=False)
+                row,
+                v6_inline_comment_body(finding, result, scope, style=ReviewStyle.PLAIN),
             )
 
         # An unscoped legacy anchor identifies the finding by its original bytes.
@@ -406,7 +508,7 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
             saved_findings=None,
             load_diff_files=lambda: diff_files,
             max_inline=10,
-            styled=False,
+            style=ReviewStyle.PLAIN,
         )
         self.assertEqual([c["body"] for c in kept_limit], [at_limit])
         self.assertEqual([idx for idx, _ in overflow_limit], [1])
@@ -432,9 +534,9 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
         result = ReviewResult("Notes.", (comment,), "fixture", review_status="complete")
         scope = (REPO_ID, PR_NUMBER, HEAD_A, HEAD_B)
         expected_fp = finding_instance_fingerprint(comment)
-        for styled in (True, False):
-            with self.subTest(styled=styled):
-                rendered = v6_inline_comment_body(comment, result, scope, styled=styled)
+        for style in ReviewStyle:
+            with self.subTest(style=style):
+                rendered = v6_inline_comment_body(comment, result, scope, style=style)
                 self.assertEqual(rendered.count("<!-- reviewsensei:"), 2)
                 self.assertIn("&lt;!-- reviewsensei:", rendered)
                 self.assertEqual(finding_instance_from_body(rendered), expected_fp)
@@ -485,7 +587,9 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
         self.assertIn("**Überprüfe die Grenze.**", inline[0]["body"])
         self.assertEqual(
             render_inline_finding(
-                ReviewComment("rows.py", 1, "1. First item."), "\n\nsfx", styled=True
+                ReviewComment("rows.py", 1, "1. First item."),
+                "\n\nsfx",
+                style=ReviewStyle.METADATA,
             ).rsplit("\n\n", 1)[0],
             "ℹ️ **Optional finding**\n\n1. First item.",
         )
@@ -653,10 +757,10 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
                 self.assertTrue(native["body"].startswith("## ⚠️ Action needed"))
                 self.assertIn("### Review notes\n\nSummary.", native["body"])
                 self.assertIn(
-                    "[required fix]\n\nRetain the original value.", native["body"]
+                    "[🔧 required fix]\n\nRetain the original value.", native["body"]
                 )
                 self.assertIn(
-                    "[required decision] [needs human]\n\nDescribe the context.",
+                    "[💬 required decision]\n\nDescribe the context.",
                     native["body"],
                 )
                 for finding in findings:
@@ -889,7 +993,7 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
         plan = _plan_review_and_detail_comments(
             request, pr_result=saved, payload_sha256=saved.payload_sha256
         )
-        self.assertIn(render_markdown_finding(finding), plan.native_lead_body)
+        self.assertIn(github_markdown_finding(finding), plan.native_lead_body)
         self.assertIn("blocking=true", plan.native_lead_body)
         self.assertIn('severity="medium"', plan.native_lead_body)
 
@@ -1236,7 +1340,7 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
             saved_findings=[serialize_v6_finding(first), serialize_v6_finding(second)],
             load_diff_files=None,
             max_inline=10,
-            styled=False,
+            style=ReviewStyle.PLAIN,
         )
         self.assertEqual(summary, body)
         self.assertEqual(inline, [])
@@ -1254,7 +1358,7 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
             saved_findings=styled_rows[0]["findings"],
             load_diff_files=None,
             max_inline=10,
-            styled=True,
+            style=ReviewStyle.METADATA,
         )
         self.assertEqual(styled_summary, styled_rows[0]["review_body"])
         self.assertEqual(styled_inline, [])

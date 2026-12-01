@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+from dataclasses import replace
 from http.client import IncompleteRead
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -29,6 +30,7 @@ from review_sensei_github.v6_recovery_ledger import (
     extract_v6_record_markers,
     format_v6_record_comment,
 )
+from review_sensei_github.v6_review_presentation import github_markdown_finding
 
 from review_sensei.context import finding_lifecycle_for_comment
 from review_sensei.human_assessment import finding_instance_fingerprint
@@ -449,10 +451,13 @@ class PriorDispositionDeliveryTests(_PriorDispositionHarness):
         self.assertFalse(self.pr.review_threads[0]["isResolved"])
         self.assertNotIn("approval_review_id", out)
 
-    def _seed_partial_details(self, *, overflow=False):
+    def _seed_partial_details(self, *, overflow=False, previous_overview=False):
         # The first detail landed before the parent native write failed. The
         # second detail has an intent and visible text but lacks confirmation.
-        candidates = (ORIGINAL, OTHER)
+        candidates = (
+            replace(ORIGINAL, severity="high"),
+            replace(OTHER, severity="high"),
+        )
         payload, digests = _review_result_to_unresolved_payload(
             ReviewResult(
                 summary="Draft findings", comments=candidates, provider="fixture"
@@ -460,6 +465,17 @@ class PriorDispositionDeliveryTests(_PriorDispositionHarness):
             diff_sha256="c" * 64,
             publication_scope=(self.repo_info["id"], PR_NUMBER, FIRST, BASE_SHA),
         )
+        if previous_overview:
+            # Preserve the exact text emitted before the metadata icons shipped.
+            envelope = dict(payload[0])
+            envelope["github_overview_v1"] = envelope.pop("github_overview_v2")
+            for row, finding in zip(envelope["comments"], candidates, strict=True):
+                _, instance, marker = row["body"].rsplit("\n\n", 2)
+                row["body"] = (
+                    f"🔧 **Required fix** · high severity\n\n{finding.body}\n\n"
+                    f"{instance}\n\n{marker}"
+                )
+            payload = (envelope,)
         op = "historical-partial"
         record = UnresolvedResultRecord(
             "old-result",
@@ -471,11 +487,14 @@ class PriorDispositionDeliveryTests(_PriorDispositionHarness):
         )
         self.pr.add_comment(format_v6_record_comment(record))
         for i, finding in enumerate(candidates):
-            section = (
-                _format_overflow_finding_section(i, payload[0]["comments"][i]).rstrip()
-                if overflow
-                else render_markdown_finding(finding)
-            )
+            if overflow:
+                section = _format_overflow_finding_section(
+                    i, payload[0]["comments"][i]
+                ).rstrip()
+            elif previous_overview:
+                section = render_markdown_finding(finding)
+            else:
+                section = github_markdown_finding(finding)
             content = f"## ReviewSensei Detail ({i + 1}/2)\n\n{section}"
             digest = canonical_sha256(
                 {
@@ -520,6 +539,25 @@ class PriorDispositionDeliveryTests(_PriorDispositionHarness):
             [_fp(ORIGINAL)],
         )
         self.assertEqual(env["resolved_finding_fingerprints"], [_fp(ORIGINAL)])
+
+    def test_previous_overview_recovers_confirmed_summary_and_overflow_details(self):
+        for overflow in (False, True):
+            with self.subTest(overflow=overflow):
+                self.pr.comments.clear()
+                self._seed_partial_details(overflow=overflow, previous_overview=True)
+                history = load_prior_finding_history(
+                    owner=self.slug.split("/")[0],
+                    repo=self.slug.split("/")[1],
+                    pull_request=PR_NUMBER,
+                    current_head_sha=HEAD_A,
+                    repository_id=self.repo_info["id"],
+                    expected_app_id=APP_ID,
+                    workflow_token_transport=_ScriptedTransport(self.pr.handle_wf),
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                )
+                self.assertEqual(
+                    [p.body for p in history.prior_findings], [ORIGINAL.body]
+                )
 
     def test_held_writer_allows_verification_of_confirmed_detail_on_new_head(self):
         op = self._seed_partial_details(overflow=True)

@@ -84,10 +84,21 @@ changes when any remain. Review notes follow the findings. A **Partial review**
 status or **Coverage** line indicates unreviewed changes even when
 **Reported here** reports zero findings.
 
-Inline findings show their classification beside the icon. A finding can include
-its severity, an evidence reference or a suggested next step when the review
-supplies one. GitHub shows **Approved** in a separate native review when
-ReviewSensei grants approval for that commit.
+Each finding shows its disposition and any reported severity, lens and fix
+effort. An optional test finding has the following labels in the review body.
+
+```text
+[ℹ️ optional] [🟡 severity: medium] [🧪 lens: Tests] [🔹 effort: small]
+```
+
+On a changed line, the same finding has this heading.
+
+ℹ️ **Optional finding** · 🟡 medium severity · 🧪 lens: Tests · 🔹 effort: small
+
+🔧 **Required fix** and 💬 **Required decision** identify findings that need
+action. A required fix can also need a human decision. Inline findings can include
+an evidence reference or a suggested next step. GitHub shows **Approved** in a
+separate native review when ReviewSensei grants approval for that commit.
 
 ## Read v6 batch checkpoints
 

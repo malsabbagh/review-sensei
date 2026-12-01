@@ -1781,7 +1781,18 @@ def _carried_forward_location(finding: PriorFinding) -> str:
     return f"{finding.path}:{finding.line}"
 
 
-def _carried_forward_labels(finding: PriorFinding) -> str:
+def carried_forward_origin(finding: PriorFinding) -> str:
+    if finding.prior_head_sha:
+        short_sha = (
+            finding.prior_head_sha[:7]
+            if _HEX_40_RE.fullmatch(finding.prior_head_sha) is not None
+            else escape_markdown_label(finding.prior_head_sha[:12])
+        )
+        return f"carried forward from `{short_sha}`"
+    return "carried forward"
+
+
+def carried_forward_labels(finding: PriorFinding) -> str:
     primary = "required fix" if finding.blocks_approval else "required decision"
     labels = [primary]
     if finding.severity is not None:
@@ -1790,15 +1801,7 @@ def _carried_forward_labels(finding: PriorFinding) -> str:
         labels.append(f"lens: {escape_markdown_label(humanize_lens(finding.category))}")
     if finding.needs_human:
         labels.append("needs human")
-    if finding.prior_head_sha:
-        short_sha = (
-            finding.prior_head_sha[:7]
-            if _HEX_40_RE.fullmatch(finding.prior_head_sha) is not None
-            else escape_markdown_label(finding.prior_head_sha[:12])
-        )
-        labels.append(f"carried forward from `{short_sha}`")
-    else:
-        labels.append("carried forward")
+    labels.append(carried_forward_origin(finding))
     return " ".join(f"[{label}]" for label in labels)
 
 
@@ -1911,7 +1914,7 @@ def merge_carried_forward_into_review_body(
                 else finding_identifier(target_id)
             )
             location = escape_markdown_label(_carried_forward_location(pf))
-            tail = f" — {location}**\n\n{_carried_forward_labels(pf)}\n\n{escape_markdown_text(pf.body)}"
+            tail = f" — {location}**\n\n{carried_forward_labels(pf)}\n\n{escape_markdown_text(pf.body)}"
             old_id = re.search(
                 r"(?m)^\*\*RS-[0-9A-F]{6,64}(?=" + re.escape(tail) + r"(?:\n\n|\n?\Z))",
                 section,
