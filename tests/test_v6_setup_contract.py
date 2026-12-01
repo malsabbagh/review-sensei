@@ -351,7 +351,54 @@ class V6SetupContractTests(unittest.TestCase):
             )
         second_payload = json.loads(second_out.getvalue())
         self.assertFalse(second_payload["written"])
+        self.assertEqual(second_payload["diff"], "")
         self.assertTrue(second_payload["drift"]["is_current"])
+
+        diff_out = io.StringIO()
+        with redirect_stdout(diff_out):
+            self.assertEqual(
+                cli(
+                    [
+                        "setup",
+                        "--context-root",
+                        str(self.repo),
+                        "--public-workflow-tag",
+                        "v6",
+                        "--diff",
+                    ]
+                ),
+                0,
+            )
+        self.assertEqual(diff_out.getvalue(), "")
+
+        # Receipt-headed v6 caller is also recognized as already current without writes.
+        receipt_caller = (
+            "# ReviewSensei v6 installation ID: 12\n"
+            "# ReviewSensei v6 repository ID: 34\n"
+            f"# ReviewSensei v6 enrollment receipt: {'a' * 43}\n" + current
+        )
+        self.caller.write_bytes(receipt_caller.encode("utf-8"))
+        receipt_out = io.StringIO()
+        with redirect_stdout(receipt_out):
+            self.assertEqual(
+                cli(
+                    [
+                        "setup",
+                        "--context-root",
+                        str(self.repo),
+                        "--public-workflow-tag",
+                        "v6",
+                        "--migrate",
+                        "--write",
+                        "--json",
+                    ]
+                ),
+                0,
+            )
+        receipt_payload = json.loads(receipt_out.getvalue())
+        self.assertFalse(receipt_payload["written"])
+        self.assertEqual(receipt_payload["diff"], "")
+        self.assertTrue(receipt_payload["drift"]["is_current"])
 
         # Tampered bundled v6-caller.yml or contract fails closed in _v6_caller().
         with tempfile.TemporaryDirectory() as tmp:
@@ -364,6 +411,21 @@ class V6SetupContractTests(unittest.TestCase):
             ).read_bytes()
             (fixtures_dir / "v6-setup-contract.json").write_bytes(contract_bytes)
             (fixtures_dir / "v6-caller.yml").write_bytes(b"tampered\n")
+            with patch(
+                "review_sensei_github.setup.package_files", return_value=fake_pkg
+            ):
+                with self.assertRaisesRegex(
+                    GitHubSetupError, "v6_setup_caller_contract_mismatch"
+                ):
+                    _v6_caller()
+
+            # Valid caller bytes with a mismatched contract workflow_path also fail closed.
+            (fixtures_dir / "v6-caller.yml").write_bytes(current.encode("utf-8"))
+            mismatched_contract = json.loads(contract_bytes)
+            mismatched_contract["workflow_path"] = ".github/workflows/other-v6.yml"
+            (fixtures_dir / "v6-setup-contract.json").write_bytes(
+                json.dumps(mismatched_contract).encode("utf-8")
+            )
             with patch(
                 "review_sensei_github.setup.package_files", return_value=fake_pkg
             ):

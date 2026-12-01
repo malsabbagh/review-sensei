@@ -126,9 +126,49 @@ class MigrateRepoToV6Tests(unittest.TestCase):
                 _proc(["gh"], stdout=""),
             ],
         ):
+            custom = self.mod.inspect_repo(self.target, branch="chore/migrate")
+        self.assertEqual(custom.status, "unmanaged_workflow")
+        self.assertIn("hosted_runner input", custom.custom_overrides)
+
+        # 6. An exact managed v5 predecessor -> ready_to_migrate.
+        managed_v5 = (
+            (ROOT / "examples/github-actions/review-sensei-review.yml")
+            .read_bytes()
+            .decode("utf-8")
+        )
+        with mock.patch.object(
+            self.mod,
+            "_run",
+            side_effect=[
+                _proc(["gh"], stdout=_b64(managed_v5)),
+                _proc(["gh"], stdout=_b64("schema: 1\n")),
+                _proc(["gh"], returncode=1, stderr="Not Found (HTTP 404)"),
+                _proc(["gh"], stdout=""),
+            ],
+        ):
             ready = self.mod.inspect_repo(self.target, branch="chore/migrate")
-        self.assertEqual(ready.status, "unmanaged_workflow")
-        self.assertIn("hosted_runner input", ready.custom_overrides)
+        self.assertEqual(ready.status, "ready_to_migrate")
+        self.assertEqual(ready.custom_overrides, [])
+
+        # 7. A receipt-headed v6 caller with an edited body -> unmanaged_workflow.
+        edited_receipt_v6 = (
+            "# ReviewSensei v6 installation ID: 12\n"
+            "# ReviewSensei v6 repository ID: 34\n"
+            f"# ReviewSensei v6 enrollment receipt: {'a' * 43}\n"
+            + v6_wf
+            + "# edited body\n"
+        )
+        with mock.patch.object(
+            self.mod,
+            "_run",
+            side_effect=[
+                _proc(["gh"], stdout=_b64(edited_receipt_v6)),
+                _proc(["gh"], stdout=_b64("schema: 1\n")),
+                _proc(["gh"], returncode=1, stderr="Not Found (HTTP 404)"),
+            ],
+        ):
+            tampered_v6 = self.mod.inspect_repo(self.target, branch="chore/migrate")
+        self.assertEqual(tampered_v6.status, "unmanaged_workflow")
 
     def test_comment_lines_ignored_in_uses_and_override_detection(self) -> None:
         text = (
@@ -264,6 +304,7 @@ class MigrateRepoToV6Tests(unittest.TestCase):
             ("current", "already_v6"),
             ("migrated_during_clone", "already_v6"),
             ("receipt_migrated_during_clone", "already_v6"),
+            ("receipt_edited_during_clone", "unmanaged_workflow"),
             ("midfile_receipt_during_clone", "unmanaged_workflow"),
             ("custom", "unmanaged_workflow"),
             ("future", "unmanaged_workflow"),
@@ -283,6 +324,9 @@ class MigrateRepoToV6Tests(unittest.TestCase):
                 "edited_during_clone": workflow + "# changed\n",
                 "migrated_during_clone": canonical,
                 "receipt_migrated_during_clone": receipt_header + canonical,
+                "receipt_edited_during_clone": receipt_header
+                + canonical
+                + "# edited\n",
                 "midfile_receipt_during_clone": canonical + receipt_header,
             }.get(case, workflow)
             mutations = []

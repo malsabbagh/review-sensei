@@ -3248,15 +3248,30 @@ def _v6_caller() -> str:
     # while tests.test_v6_setup_contract verifies both digests against the repo source.
     fixtures = package_files("review_sensei_github").joinpath("fixtures")
     contract = json.loads(fixtures.joinpath("v6-setup-contract.json").read_bytes())
+    if not isinstance(contract, dict):
+        raise GitHubSetupError("v6_setup_caller_contract_mismatch")
+    workflow_path = contract.get("workflow_path")
     workflow_sha256 = contract.get("workflow_sha256")
-    if not isinstance(workflow_sha256, str) or not re.fullmatch(
-        r"[0-9a-f]{64}", workflow_sha256
+    caller_sha256 = contract.get("caller_sha256")
+    if (
+        not isinstance(workflow_path, str)
+        or not workflow_path
+        or workflow_path.startswith("/")
+        or ".." in workflow_path.split("/")
+        or not workflow_path.endswith((".yml", ".yaml"))
+        or not isinstance(workflow_sha256, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", workflow_sha256)
+        or not isinstance(caller_sha256, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", caller_sha256)
     ):
         raise GitHubSetupError("v6_setup_caller_contract_mismatch")
     caller = fixtures.joinpath("v6-caller.yml").read_bytes()
-    if hashlib.sha256(caller).hexdigest() != contract["caller_sha256"]:
+    if hashlib.sha256(caller).hexdigest() != caller_sha256:
         raise GitHubSetupError("v6_setup_caller_contract_mismatch")
-    return caller.decode("utf-8")
+    caller_text = caller.decode("utf-8")
+    if f"    uses: {PUBLIC_REPOSITORY}/{workflow_path}@v6\n" not in caller_text:
+        raise GitHubSetupError("v6_setup_caller_contract_mismatch")
+    return caller_text
 
 
 def _is_managed_v6_predecessor(content: str) -> bool:
