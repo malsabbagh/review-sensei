@@ -113,7 +113,7 @@ from .v6_recovery_ledger import (
     redact_secrets,
     verify_app_authored_record,
 )
-from .v6_review_presentation import GITHUB_OVERVIEW_V1
+from .v6_review_presentation import ReviewStyle
 from .v6_throttle_resume import within_workflow_window
 from .v6_transport import DualCredentialGitHubClient
 
@@ -1494,15 +1494,11 @@ def _receipted_review_proof(
             native_anchors=frozenset(native_anchors),
         )
     from_findings: dict[_InlineAnchor, ReviewComment | None] = {}
-    styled = (
-        bool(record.findings_payload)
-        and isinstance(record.findings_payload[0], Mapping)
-        and isinstance(record.findings_payload[0].get(GITHUB_OVERVIEW_V1), str)
-    )
+    style = ReviewStyle.from_envelope(record.findings_payload[0])
     for comment in result.comments:
         if comment.line is not None and comment.side in {"LEFT", "RIGHT"}:
             expected_body = v6_inline_comment_body(
-                comment, result, publication_scope, styled=styled
+                comment, result, publication_scope, style=style
             )
             anchor = (comment.path, comment.line, comment.side, expected_body)
             from_findings[anchor] = comment if anchor not in from_findings else None

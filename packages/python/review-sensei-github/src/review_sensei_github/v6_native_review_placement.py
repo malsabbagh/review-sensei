@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 from collections import Counter, deque
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -19,22 +18,19 @@ from review_sensei.presentation import (
 from review_sensei.validation import DEFAULT_REVIEW_LIMITS
 
 from .publication import _FINDING_MARKER_V2_RE, finding_instance_marker
-from .v6_review_presentation import render_inline_finding
+from .v6_review_presentation import (
+    PLAIN_SECTION_BREAK,
+    ReviewStyle,
+    render_inline_finding,
+)
 
 _CLASSIFICATION_FIELDS = ("blocking", "effective_blocking", "needs_human", "severity")
 _SavedRow = tuple[ReviewComment, Mapping[str, Any]]
 
-# The renderer escapes heading and label syntax in prose, but preserves bold
-# paragraphs. Only a full bold location followed by the writer's classification
-# paragraph starts a finding. Section headings can also separate saved content.
-_RENDERED_SECTION_BREAK = re.compile(
-    r"\n\n(?=#{3,4} [^\n]+(?:\n\n|\Z)|"
-    r"\*\*[^\n]+\*\*\n\n\[(?:required fix|required decision|optional)\]"
-    r"(?: \[[^\n]*\])?\n\n)"
-)
 
-
-def _matches_retained_body(body: str, finding: ReviewComment, *, styled: bool) -> bool:
+def _matches_retained_body(
+    body: str, finding: ReviewComment, *, style: ReviewStyle
+) -> bool:
     if body == finding.body:
         return True
     # The v6 writer appends two markers to the display text. Recognize only
@@ -48,9 +44,7 @@ def _matches_retained_body(body: str, finding: ReviewComment, *, styled: bool) -
         and (marker["human"] == "true") == finding.needs_human
         and parts[1] == finding_instance_marker(finding)
         and body
-        == render_inline_finding(
-            finding, f"\n\n{parts[1]}\n\n{parts[2]}", styled=styled
-        )
+        == render_inline_finding(finding, f"\n\n{parts[1]}\n\n{parts[2]}", style=style)
     )
 
 
@@ -84,7 +78,7 @@ def _assign_rows(choices: Mapping[int, list[int]]) -> dict[int, int]:
 
 
 def _match_retained_rows(
-    comments: Sequence[tuple[int, dict[str, Any]]], rows: object, *, styled: bool
+    comments: Sequence[tuple[int, dict[str, Any]]], rows: object, *, style: ReviewStyle
 ) -> dict[int, tuple[list[_SavedRow], bool]]:
     """Match all candidates before restoring their display order in the summary."""
     saved: list[_SavedRow] = []
@@ -122,9 +116,7 @@ def _match_retained_rows(
             else []
         )
         identities = [
-            i
-            for i in sources
-            if _matches_retained_body(body, saved[i][0], styled=styled)
+            i for i in sources if _matches_retained_body(body, saved[i][0], style=style)
         ]
         agreeing = [
             i
@@ -167,13 +159,13 @@ def _unanchored_summary(
     rows: object,
     review_body: str,
     *,
-    styled: bool,
+    style: ReviewStyle,
 ) -> str:
     """Retain each unplaced comment, reusing the writer's classified summary row."""
     if not comments:
         return review_body
-    matched = _match_retained_rows(comments, rows, styled=styled)
-    rendered_sections = _RENDERED_SECTION_BREAK.split(review_body.rstrip("\n"))
+    matched = _match_retained_rows(comments, rows, style=style)
+    rendered_sections = PLAIN_SECTION_BREAK.split(review_body.rstrip("\n"))
     # The writer strips the assembled summary, so only its final section can
     # lose trailing whitespace from the finding body. Consume it at most once.
     final_section: str | None = rendered_sections.pop()
@@ -232,7 +224,7 @@ def place_review_comments(
     saved_findings: object,
     load_diff_files: Callable[[], Mapping[str, DiffFileRecord]] | None,
     max_inline: int,
-    styled: bool,
+    style: ReviewStyle,
 ) -> tuple[str, list[dict[str, Any]], list[tuple[int, dict[str, Any]]]]:
     """Separate proven single-line comments from body findings and bounded overflow."""
     inline_kept: list[dict[str, Any]] = []
@@ -279,7 +271,7 @@ def place_review_comments(
             overflow_comments.append((idx, comment))
 
     return (
-        _unanchored_summary(unanchored, saved_findings, raw_review_body, styled=styled),
+        _unanchored_summary(unanchored, saved_findings, raw_review_body, style=style),
         inline_kept,
         overflow_comments,
     )

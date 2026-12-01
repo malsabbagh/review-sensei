@@ -143,7 +143,7 @@ from .v6_recovery_ledger import (
     canonical_sha256,
 )
 from .v6_review_presentation import (
-    GITHUB_OVERVIEW_V1,
+    ReviewStyle,
     render_inline_finding,
     render_review_overview,
 )
@@ -2767,7 +2767,7 @@ def v6_inline_comment_body(
     result: ReviewResult,
     publication_scope: tuple[int, int, str, str] | None,
     *,
-    styled: bool = True,
+    style: ReviewStyle = ReviewStyle.METADATA,
 ) -> str:
     """Render the exact native body used for publication and receipt verification."""
     if publication_scope is None:
@@ -2787,7 +2787,7 @@ def v6_inline_comment_body(
     )
     # Finding prose is display text. Only the publisher supplies scope.
     suffix = f"\n\n{finding_instance_marker(comment)}\n\n{marker}"
-    return render_inline_finding(comment, suffix, styled=styled)
+    return render_inline_finding(comment, suffix, style=style)
 
 
 def _review_result_to_unresolved_payload(
@@ -2847,7 +2847,7 @@ def _review_result_to_unresolved_payload(
         "_v6_review_envelope": V6_REVIEW_ENVELOPE_VERSION,
         # The saved review_body is also a size-bounded input to verdict reconstruction.
         # Keep the GitHub overview separate from those original analysis bytes.
-        GITHUB_OVERVIEW_V1: render_review_overview(
+        ReviewStyle.METADATA.value: render_review_overview(
             result, [pf for pf, _ in carried], file_inventory, advisory=advisory
         ),
         "review_body": review_body,
