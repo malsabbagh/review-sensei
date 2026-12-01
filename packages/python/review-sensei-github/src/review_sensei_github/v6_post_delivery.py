@@ -64,6 +64,10 @@ from .v6_credential_matrix import (
     GitHubEventKind,
     RepositoryVisibility,
 )
+from .v6_finding_history import (
+    carried_forward_candidate_fingerprints,
+    parse_carried_forward_findings,
+)
 from .v6_finding_targets import FindingTarget, FindingTargets, recorded_finding_aliases
 from .v6_fresh_analysis import (
     V6_REVIEW_ENVELOPE_VERSION,
@@ -166,6 +170,8 @@ class _PreparedReview:
     targets: FindingTargets
     has_envelope: bool
     inventory_sha256: str | None
+    cf_blocking: bool = False
+    cf_needs_human: bool = False
 
 
 @dataclass
@@ -396,6 +402,56 @@ def _reconstruct_review_result(
         published_payloads
     )
     return parsed, has_envelope
+
+
+def _carried_forward_gate_flags(
+    published_payloads: Sequence[Mapping[str, Any]],
+    *,
+    disposed_fps: frozenset[str] = frozenset(),
+    cleared_human_fps: frozenset[str] = frozenset(),
+) -> tuple[bool, bool]:
+    """Return ``(has_blocking, has_needs_human)`` for active carried-forward findings."""
+
+    if len(published_payloads) != 1 or not isinstance(published_payloads[0], Mapping):
+        return False, False
+    envelope = published_payloads[0]
+    if envelope.get("_v6_review_envelope") != V6_REVIEW_ENVELOPE_VERSION:
+        return False, False
+
+    resolved_fps: set[str] = set()
+    raw_resolved = envelope.get("resolved_finding_fingerprints")
+    if isinstance(raw_resolved, Sequence) and not isinstance(
+        raw_resolved, (str, bytes, bytearray)
+    ):
+        for fp in raw_resolved:
+            if isinstance(fp, str) and fp.strip():
+                resolved_fps.add(fp.strip().lower())
+    raw_lifecycles = envelope.get("finding_lifecycles")
+    if isinstance(raw_lifecycles, Sequence) and not isinstance(
+        raw_lifecycles, (str, bytes, bytearray)
+    ):
+        for lc in raw_lifecycles:
+            if (
+                isinstance(lc, Mapping)
+                and lc.get("state") in {"fixed", "outdated"}
+                and isinstance(lc.get("fingerprint"), str)
+                and lc["fingerprint"].strip()
+            ):
+                resolved_fps.add(lc["fingerprint"].strip().lower())
+
+    has_blocking = False
+    has_needs_human = False
+    for pf, raw_cf in parse_carried_forward_findings(
+        envelope.get("carried_forward_findings")
+    ):
+        candidates = carried_forward_candidate_fingerprints(raw_cf, pf)
+        if candidates & (disposed_fps | resolved_fps):
+            continue
+        if pf.blocks_approval:
+            has_blocking = True
+        if pf.needs_human and not (candidates & cleared_human_fps):
+            has_needs_human = True
+    return has_blocking, has_needs_human
 
 
 def _review_finding_targets(
@@ -967,12 +1023,16 @@ def _publish_check_run(
             maintainer_state=maintainer_state,
             inventory_sha256=review.inventory_sha256,
         )
+        required_fixes = has_blocking_findings(effective_result) or review.cf_blocking
+        required_decisions = (
+            has_human_adjudication_findings(effective_result) or review.cf_needs_human
+        )
         if cov_accepted:
             check_outcome = review_check_outcome(
                 policy=policy,
                 review_status=effective_result.review_status,
-                required_fixes=has_blocking_findings(effective_result),
-                required_decisions=has_human_adjudication_findings(effective_result),
+                required_fixes=required_fixes,
+                required_decisions=required_decisions,
                 has_uncertain_findings=has_uncertain_findings(effective_result),
                 mixed_coverage_satisfied=mixed_satisfied,
                 coverage_uncertainty_accepted=True,
@@ -982,6 +1042,8 @@ def _publish_check_run(
             check_outcome = check_outcome_for_result(
                 effective_result,
                 policy=policy,
+                required_fixes=required_fixes,
+                required_decisions=required_decisions,
                 mixed_coverage_satisfied=mixed_satisfied,
             )
     elif outcome_status == "paused" and isinstance(recovery_outcome, RecoveryPaused):
@@ -1966,6 +2028,14 @@ def _maybe_publish_approval(
         if thread_diagnostic == "approval_threads_unverified"
         else bool(thread_diagnostic),
     )
+    if prepared.cf_blocking or prepared.cf_needs_human:
+        facts = replace(
+            facts,
+            has_blocking_findings=facts.has_blocking_findings or prepared.cf_blocking,
+            has_human_adjudication_findings=(
+                facts.has_human_adjudication_findings or prepared.cf_needs_human
+            ),
+        )
     decision = evaluate_approval_facts(
         facts,
         coverage_uncertainty_accepted=(cov_accepted or mixed_satisfied),
@@ -2888,8 +2958,18 @@ def run_v6_post_delivery(
             cleared_human_fps=cleared_human_fps,
             targets=targets,
         )
+        cf_blocking, cf_needs_human = _carried_forward_gate_flags(
+            effective_review_payloads or (),
+            disposed_fps=disposed_fps,
+            cleared_human_fps=cleared_human_fps,
+        )
         prepared = _PreparedReview(
-            cleared, targets, has_envelope, inventory_sha256 or envelope_inventory
+            cleared,
+            targets,
+            has_envelope,
+            inventory_sha256 or envelope_inventory,
+            cf_blocking=cf_blocking,
+            cf_needs_human=cf_needs_human,
         )
 
     if (
