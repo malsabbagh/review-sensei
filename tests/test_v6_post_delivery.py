@@ -307,13 +307,14 @@ class _FakeGitHub:
                     "data": {
                         "repository": {
                             "pullRequest": {
+                                "headRefOid": self.head_sha,
                                 "reviewThreads": {
                                     "nodes": [dict(t) for t in self.threads],
                                     "pageInfo": {
                                         "hasNextPage": False,
                                         "endCursor": None,
                                     },
-                                }
+                                },
                             }
                         }
                     }
@@ -1007,11 +1008,14 @@ class V6PostDeliveryTests(unittest.TestCase):
         # 2. PR review resolved_finding_fingerprints resolves matching App thread BEFORE auto-approval live scan!
         gh_fp = _FakeGitHub()
         fp_target = finding_lifecycle_for_comment(blocker).fingerprint
+        prior_head = "e" * 40
+        gh_fp.head_sha = prior_head
         gh_fp.add_receipted_thread(blocker, thread_id="THREAD-FP-1", root_id=50)
+        gh_fp.head_sha = HEAD_A
         c_fp, _, _ = gh_fp.client()
 
         def publish_reconciliation(
-            review, *, result_head=HEAD_A, supplied_payloads=None
+            review, *, result_head=HEAD_A, supplied_payloads=None, receipt_digest=None
         ):
             return run_v6_post_delivery(
                 approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
@@ -1030,7 +1034,11 @@ class V6PostDeliveryTests(unittest.TestCase):
                 recovery_outcome=RecoveryCompleted(
                     operation_id="op-fp",
                     pr_head_sha=result_head,
-                    receipt=_receipt("op-fp"),
+                    receipt=replace(
+                        _receipt("op-fp"),
+                        github_effect_id=7020,
+                        payload_sha256=receipt_digest or canonical_sha256((review,)),
+                    ),
                     github_effect_id=7020,
                     reconciled_from_existing_effect=False,
                     used_pr_resident_result=False,
@@ -1045,6 +1053,23 @@ class V6PostDeliveryTests(unittest.TestCase):
         qualified = _review_envelope(
             review_status="complete", resolved_fingerprints=[f" {fp_target.upper()} "]
         )
+        bare = publish_reconciliation(qualified)
+        self.assertEqual(bare.resolved_thread_ids, ())
+        self.assertIsNone(bare.approval_review_id)
+        qualified["resolved_finding_fingerprints"] = [fp_target]
+        qualified["prior_finding_dispositions"] = [
+            {
+                "fingerprint": fp_target,
+                "instance": finding_instance_fingerprint(blocker),
+                "head_sha": HEAD_A,
+                "prior_head_sha": prior_head,
+                "thread_id": "THREAD-FP-1",
+                "status": "fixed",
+                "reason": "The current check rejects the missing input.",
+                "evidence_path": "src/a.py",
+                "evidence_excerpt": "+validate_input(value)",
+            }
+        ]
         old = dict(qualified)
         old.pop("finding_classification")
         held = publish_reconciliation(old)
@@ -1069,6 +1094,22 @@ class V6PostDeliveryTests(unittest.TestCase):
                 self.assertEqual(stale.check_conclusion, "action_required")
                 self.assertIsNone(stale.approval_review_id)
                 self.assertEqual([r["state"] for r in gh_fp.reviews], ["COMMENTED"])
+
+        for altered in ("short evidence", "stale receipt"):
+            bad = dict(qualified)
+            if altered == "short evidence":
+                bad["prior_finding_dispositions"] = [
+                    {
+                        **qualified["prior_finding_dispositions"][0],
+                        "evidence_excerpt": "x",
+                    }
+                ]
+            out = publish_reconciliation(
+                bad, receipt_digest="3" * 64 if altered == "stale receipt" else None
+            )
+            self.assertEqual(out.resolved_thread_ids, ())
+            self.assertFalse(gh_fp.threads[0]["isResolved"])
+            self.assertIsNone(out.approval_review_id)
 
         out_fp = publish_reconciliation(qualified)
         self.assertEqual(out_fp.resolved_thread_ids, ("THREAD-FP-1",))
@@ -3077,6 +3118,200 @@ class V6PostDeliveryTests(unittest.TestCase):
             disposed_fps=frozenset({shared_alias}),
         )
         self.assertTrue(blk_shared)
+
+    def test_ambiguous_sibling_thread_blocks_auto_resolution_without_blocking_explicit_override(
+        self,
+    ) -> None:
+        blocker = ReviewComment(
+            path="src/a.py",
+            line=1,
+            body="Missing input validation",
+            blocking=True,
+        )
+        fp = finding_lifecycle_for_comment(blocker).fingerprint
+        inst = finding_instance_fingerprint(blocker)
+        prior_head = "e" * 40
+        envelope = {
+            "_v6_review_envelope": 1,
+            "review_body": "Fixed.",
+            "event": "COMMENT",
+            "comments": [],
+            "finding_classification": V6_FINDING_CLASSIFICATION,
+            "findings": [],
+            "file_inventory": [],
+            "provider": "openai-compatible",
+            "model": "gpt-4o-mini",
+            "review_status": "complete",
+            "content_digest": "a" * 64,
+            "prior_head_sha": prior_head,
+            "resolved_finding_fingerprints": [fp],
+            "prior_finding_dispositions": [
+                {
+                    "fingerprint": fp,
+                    "instance": inst,
+                    "head_sha": HEAD_A,
+                    "prior_head_sha": prior_head,
+                    "thread_id": "THREAD-FP-1",
+                    "status": "fixed",
+                    "new_finding_id": None,
+                    "reason": "The current check rejects missing input.",
+                    "evidence_path": "src/a.py",
+                    "evidence_excerpt": "+validate_input(value)",
+                }
+            ],
+        }
+
+        sibling_marker = finding_marker(
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha="f" * 40,
+            base_sha="0" * 40,
+            result=ReviewResult(
+                summary="Sibling",
+                comments=(blocker,),
+                provider="openai-compatible",
+                model="gpt-4o-mini",
+                review_status="complete",
+            ),
+            blocking=True,
+            fingerprint=fp,
+        )
+
+        def _setup_gh() -> _FakeGitHub:
+            gh = _FakeGitHub()
+            gh.head_sha = prior_head
+            gh.add_receipted_thread(blocker, thread_id="THREAD-FP-1", root_id=50)
+            # Second open App thread sharing fp (unreceipted/unverified sibling).
+            gh.threads.append(
+                {
+                    "id": "THREAD-UNVERIFIED",
+                    "isResolved": False,
+                    "path": "src/b.py",
+                    "originalLine": 9,
+                    "diffSide": "RIGHT",
+                    "comments": {
+                        "nodes": [
+                            {
+                                "databaseId": 99,
+                                "body": f"Sibling\n{sibling_marker}",
+                                "author": {"login": BOT_LOGIN, "__typename": "Bot"},
+                                "originalCommit": {"oid": "f" * 40},
+                            }
+                        ]
+                    },
+                }
+            )
+            gh.head_sha = HEAD_A
+            return gh
+
+        gh_auto = _setup_gh()
+        c_auto, _, _ = gh_auto.client()
+        out_auto = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            dual_client=c_auto,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish", "thread_resolve"),
+            outcome_status="completed",
+            review_published_payloads=(envelope,),
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-ambig-auto",
+                pr_head_sha=HEAD_A,
+                receipt=replace(
+                    _receipt("op-ambig-auto"),
+                    github_effect_id=7030,
+                    payload_sha256=canonical_sha256((envelope,)),
+                ),
+                github_effect_id=7030,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                published_payloads=(envelope,),
+            ),
+            configuration=_config_with_reviews("comment"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        # Auto-resolution must stay fail-closed when another open App thread shares fp.
+        self.assertEqual(out_auto.resolved_thread_ids, ())
+        self.assertFalse(gh_auto.threads[0]["isResolved"])
+
+        # Explicit maintainer command on the current-head thread is not blocked by auto ambiguity.
+        gh_cmd = _FakeGitHub()
+        gh_cmd.head_sha = HEAD_A
+        gh_cmd.add_receipted_thread(blocker, thread_id="THREAD-FP-1", root_id=50)
+        gh_cmd.threads.append(
+            {
+                "id": "THREAD-UNVERIFIED",
+                "isResolved": False,
+                "path": "src/b.py",
+                "originalLine": 9,
+                "diffSide": "RIGHT",
+                "comments": {
+                    "nodes": [
+                        {
+                            "databaseId": 99,
+                            "body": f"Sibling\n{sibling_marker}",
+                            "author": {"login": BOT_LOGIN, "__typename": "Bot"},
+                            "originalCommit": {"oid": "f" * 40},
+                        }
+                    ]
+                },
+            }
+        )
+        c_cmd, _, _ = gh_cmd.client()
+        disposition = V6MaintainerDisposition(
+            fingerprint=fp,
+            action="accept-risk",
+            reason="Verified override",
+            actor="maintainer",
+            head_sha=HEAD_A,
+            recorded_at="2026-01-01T00:00:00Z",
+        )
+        out_cmd = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            dual_client=c_cmd,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish", "thread_resolve"),
+            outcome_status="completed",
+            review_published_payloads=(envelope,),
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-ambig-cmd",
+                pr_head_sha=HEAD_A,
+                receipt=replace(
+                    _receipt("op-ambig-cmd"),
+                    github_effect_id=7031,
+                    payload_sha256=canonical_sha256((envelope,)),
+                ),
+                github_effect_id=7031,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                published_payloads=(envelope,),
+            ),
+            maintainer_state=V6MaintainerState(
+                head_sha=HEAD_A, dispositions=(disposition,)
+            ),
+            extra_resolved_fingerprints=(fp,),
+            configuration=_config_with_reviews("comment"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual(out_cmd.resolved_thread_ids, ("THREAD-FP-1",))
+        self.assertTrue(gh_cmd.threads[0]["isResolved"])
 
 
 if __name__ == "__main__":

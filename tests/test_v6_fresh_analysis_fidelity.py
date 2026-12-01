@@ -125,6 +125,9 @@ class _GitTransport:
         parsed = urlsplit(path)
         qs = parse_qs(parsed.query)
 
+        if parsed.path == f"/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}/comments":
+            return 200, {}, []
+
         if parsed.path == f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}":
             return (
                 200,

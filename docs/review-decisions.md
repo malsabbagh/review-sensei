@@ -112,6 +112,24 @@ work modes; changing it cannot reuse an earlier transaction. Matching installed
 readers still require qualification before hosted enablement. Historical results
 are not rewritten or granted new reuse authority.
 
+## Linking a new finding to an open PR thread
+
+The v6 GitHub runner uses the configured Decision API for cross-push equivalence
+when its model differs from the review model. A request identifies the new
+finding, the original findings and their existing threads, the exact PR head and
+a bounded excerpt of current code. The model selects a line that demonstrates
+the shared operation and failure, indicates a different defect, or reports
+uncertainty. The runner accepts a link only when all competing assignments have
+been compared and exactly one finding on each side identifies one existing
+thread. The new finding stays in the review summary and the original thread
+continues to carry its policy.
+
+A separate batched pass asks the review provider for evidence of fixes. Both
+passes share the remaining call allowance and deadline. Missing decisions,
+budget exhaustion and ambiguous groups keep the original obligations open.
+The persisted fields and publication checks are described in
+[ADR 0144](adr/0144-github-governed-recovery.md#verifying-open-findings-across-pushes).
+
 ## Extension and qualification
 
 `ReviewDecisionProvider.evaluate(request, execution)` is independent of the

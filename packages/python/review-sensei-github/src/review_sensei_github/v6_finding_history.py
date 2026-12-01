@@ -1,19 +1,4 @@
-"""Cross-push finding history loading, trust verification, and reconciliation (Gap #8).
-
-Loads prior PR findings read-only via ``WORKFLOW_GITHUB_TOKEN`` strictly from
-verified App-authored v6 ledger markers (``UnresolvedResultRecord`` /
-``ResultManifestRecord`` + ``ResultPartRecord``) or App-authored published
-reviews on an earlier ``head_sha != current_head_sha``.
-
-Critical invariant:
-    Omission of a prior finding from a subsequent review NEVER automatically
-    establishes a fix. A prior finding is marked ``"resolved"`` (with lifecycle
-    state ``"fixed"`` and included in ``resolved_finding_fingerprints``) ONLY
-    when explicit verification/lifecycle evidence confirms it fixed OR when the
-    finding's file/hunk was modified between ``prior_head_sha`` and
-    ``head_sha`` and the complete current review covering that file/hunk no
-    longer reports it.
-"""
+"""Authenticated cross-push finding inventory and exact-head dispositions."""
 
 from __future__ import annotations
 
@@ -22,7 +7,7 @@ import re
 import time
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from functools import cached_property
 from types import MappingProxyType
 from typing import Any
@@ -33,7 +18,6 @@ from review_sensei.bounded_evidence import (
     read_partitioned_evidence,
 )
 from review_sensei.context import (
-    comment_defect_kind,
     finding_lifecycle_for_comment,
     stable_concern_identity,
     stable_finding_fingerprint,
@@ -52,7 +36,7 @@ from review_sensei.presentation import (
     finding_identifier,
     humanize_lens,
 )
-from review_sensei.validation import DEFAULT_REVIEW_LIMITS
+from review_sensei.validation import DEFAULT_REVIEW_LIMITS, validate_repository_path
 
 from .errors import GitHubHTTPError, GitHubResponseTooLargeError
 from .publication import _FINDING_INSTANCE_RE, _FINDING_MARKER_RE, _FINDING_MARKER_V2_RE
@@ -67,22 +51,22 @@ from .v6_recovery_ledger import (
     ResultManifestRecord,
     ResultPartRecord,
     UnresolvedResultRecord,
-    V6LedgerRecord,
     _to_json_compatible,
     canonical_sha256,
-    extract_v6_record_markers,
-    verify_app_authored_record,
 )
 from .v6_review_reads import RAW_BLOB_MEDIA, GitBlob, complete_tree_entries
 from .v6_transport import DualCredentialGitHubClient, DualCredentialTransport
 
 _HEX_40_RE = re.compile(r"^[0-9a-f]{40}$")
-_WORD_RE = re.compile(r"[a-z0-9_]{3,}")
 _COMPARE_MAX_FILES_THRESHOLD = 300
 _MAX_PRIOR_INSTRUCTIONS_BYTES = 8192
 _MAX_PRIOR_SNIPPET_CHARS = 200
-_LINE_PROXIMITY_WINDOW = 3
 MAX_PRIOR_VERIFICATION_DIFF_BYTES = 24 * 1024
+MIN_RATIONALE_CHARS = 20
+MAX_RATIONALE_BYTES = 1024
+MIN_EVIDENCE_EXCERPT_CHARS = 10
+MAX_EVIDENCE_EXCERPT_BYTES = 512
+
 _STOPWORDS = frozenset(
     {
         "the",
@@ -155,6 +139,7 @@ class PriorFinding:
     concern: str | None = None
     effective_blocking: bool | None = None
     needs_human: bool = False
+    thread_id: str | None = None
 
     @property
     def blocks_approval(self) -> bool:
@@ -193,6 +178,8 @@ class PriorFinding:
             "body": self.body,
             "prior_head_sha": self.prior_head_sha,
         }
+        if self.thread_id is not None:
+            payload["thread_id"] = self.thread_id
         if self.line is not None:
             payload["line"] = self.line
         if self.severity is not None:
@@ -318,6 +305,7 @@ class PriorFinding:
             concern=concern,
             effective_blocking=comment.effective_blocking,
             needs_human=comment.needs_human,
+            thread_id=_opt_str("thread_id"),
         )
 
 
@@ -348,13 +336,112 @@ class PriorFindingResolution:
     """Reconciliation status for one prior finding on the current push."""
 
     fingerprint: str
-    path: str
-    line: int | None
-    side: str
-    prior_head_sha: str
+    head_sha: str
     status: str
-    lifecycle_state: str
     reason: str
+    evidence_path: str = ""
+    evidence_excerpt: str = ""
+    new_finding_id: str | None = None
+
+    def ledger_row(self, prior: PriorFinding) -> dict[str, Any]:
+        return {
+            **asdict(self),
+            "instance": prior.instance,
+            "prior_head_sha": prior.prior_head_sha,
+            "thread_id": prior.thread_id,
+        }
+
+
+def _is_trivial_boilerplate_excerpt(excerpt: str) -> bool:
+    meaningful_lines: list[str] = []
+    for raw_line in excerpt.splitlines():
+        stripped = raw_line.lstrip("+- ").strip()
+        if not stripped:
+            continue
+        meaningful_lines.append(stripped)
+    if not meaningful_lines:
+        return True
+    for line in meaningful_lines:
+        if line.startswith(("import ", "from ", "#", "//", "/*", "*")):
+            continue
+        return False
+    return True
+
+
+def read_prior_evidence(
+    path: object, excerpt: object, reason: object
+) -> tuple[str, str, str] | None:
+    """Validate the same evidence fields before persistence and on readback."""
+    if (
+        not isinstance(path, str)
+        or not isinstance(excerpt, str)
+        or not isinstance(reason, str)
+    ):
+        return None
+    try:
+        validate_repository_path(
+            path, label="verification evidence path", allow_glob_chars=True
+        )
+    except ReviewInputError:
+        return None
+    if (
+        len(reason.strip()) < MIN_RATIONALE_CHARS
+        or len(reason.encode()) > MAX_RATIONALE_BYTES
+        or len(excerpt.encode()) > MAX_EVIDENCE_EXCERPT_BYTES
+        or sum(not c.isspace() for c in excerpt) < MIN_EVIDENCE_EXCERPT_CHARS
+        or "<!-- reviewsensei:" in excerpt
+        or "<!-- reviewsensei:" in reason
+        or _is_trivial_boilerplate_excerpt(excerpt)
+    ):
+        return None
+    return path, excerpt, reason.strip()
+
+
+def fixed_prior_rows(
+    envelope: Mapping[str, Any], head_sha: str
+) -> dict[str, Mapping[str, Any]]:
+    """Admit only unique corroborated rows from the classified, complete review."""
+    if envelope.get("review_status") != "complete" or not _is_40_hex(head_sha):
+        return {}
+    rows = envelope.get("prior_finding_dispositions")
+    resolved = envelope.get("resolved_finding_fingerprints")
+    if not isinstance(rows, (list, tuple)) or not isinstance(resolved, (list, tuple)):
+        return {}
+    carried = {
+        pf.fingerprint
+        for pf, _ in parse_carried_forward_findings(
+            envelope.get("carried_forward_findings")
+        )
+    }
+    ids = Counter(
+        row["fingerprint"]
+        for row in rows
+        if isinstance(row, Mapping) and isinstance(row.get("fingerprint"), str)
+    )
+    return {
+        fp: row
+        for row in rows
+        if isinstance(row, Mapping)
+        and isinstance(fp := row.get("fingerprint"), str)
+        and _HEX_64_RE.fullmatch(fp)
+        and ids[fp] == 1
+        and resolved.count(fp) == 1
+        and fp not in carried
+        and row.get("head_sha") == head_sha
+        and _is_40_hex(row.get("prior_head_sha"))
+        and row["prior_head_sha"] != head_sha
+        and isinstance(row.get("instance"), str)
+        and _HEX_64_RE.fullmatch(row["instance"])
+        and (
+            row.get("thread_id") is None
+            or (isinstance(row.get("thread_id"), str) and row["thread_id"].strip())
+        )
+        and row.get("status") == "fixed"
+        and row.get("new_finding_id") is None
+        and read_prior_evidence(
+            row.get("evidence_path"), row.get("evidence_excerpt"), row.get("reason")
+        )
+    }
 
 
 @dataclass(frozen=True)
@@ -472,91 +559,7 @@ def _reconstruct_partitioned_unresolved_record(
         return None
 
 
-def _is_mention_reply_payload(findings_payload: Sequence[Mapping[str, Any]]) -> bool:
-    return (
-        len(findings_payload) == 1
-        and findings_payload[0].get("schema") == "reviewsensei:v6:mention-reply:v1"
-    )
-
-
-def _extract_findings_from_unresolved_record(
-    record: UnresolvedResultRecord,
-) -> tuple[PriorFinding, ...]:
-    """Extract active prior findings from a verified ``UnresolvedResultRecord``."""
-
-    payloads = record.findings_payload
-    if not payloads or _is_mention_reply_payload(payloads):
-        return ()
-
-    raw_items: list[Mapping[str, Any]] = []
-    resolved_fps: set[str] = set()
-    first = payloads[0]
-    if first.get("_v6_review_envelope") == "reviewsensei:v6:review_envelope:v1":
-        raw_resolved = first.get("resolved_finding_fingerprints")
-        if isinstance(raw_resolved, Sequence) and not isinstance(
-            raw_resolved, (str, bytes, bytearray)
-        ):
-            for fp in raw_resolved:
-                if isinstance(fp, str):
-                    resolved_fps.add(fp)
-        raw_lifecycles = first.get("finding_lifecycles")
-        if isinstance(raw_lifecycles, Sequence) and not isinstance(
-            raw_lifecycles, (str, bytes, bytearray)
-        ):
-            for lc in raw_lifecycles:
-                if (
-                    isinstance(lc, Mapping)
-                    and lc.get("state") in {"fixed", "outdated"}
-                    and isinstance(lc.get("fingerprint"), str)
-                ):
-                    resolved_fps.add(lc["fingerprint"])
-
-        findings_list = first.get("findings")
-        if isinstance(findings_list, Sequence) and not isinstance(
-            findings_list, (str, bytes, bytearray)
-        ):
-            raw_items.extend(
-                item for item in findings_list if isinstance(item, Mapping)
-            )
-        else:
-            comments_list = first.get("comments")
-            if isinstance(comments_list, Sequence) and not isinstance(
-                comments_list, (str, bytes, bytearray)
-            ):
-                raw_items.extend(
-                    item for item in comments_list if isinstance(item, Mapping)
-                )
-
-        carried_list = first.get("carried_forward_findings")
-        if isinstance(carried_list, Sequence) and not isinstance(
-            carried_list, (str, bytes, bytearray)
-        ):
-            raw_items.extend(item for item in carried_list if isinstance(item, Mapping))
-    else:
-        raw_items.extend(item for item in payloads if isinstance(item, Mapping))
-
-    rows = parse_carried_forward_findings(raw_items, prior_head_sha=record.pr_head_sha)
-    resolved = FindingTargets(
-        FindingTarget.for_comment(finding.comment, row) for finding, row in rows
-    ).cleared_instances(resolved_fps)
-    return tuple(finding for finding, _ in rows if finding.instance not in resolved)
-
-
-def _distinct_prior_findings(
-    findings: Iterable[PriorFinding],
-) -> tuple[PriorFinding, ...]:
-    rows: dict[str, PriorFinding] = {}
-    for finding in findings:
-        previous = rows.get(finding.instance)
-        if previous is None or (finding.blocks_approval, finding.needs_human) > (
-            previous.blocks_approval,
-            previous.needs_human,
-        ):
-            rows[finding.instance] = finding
-    return tuple(rows.values())
-
-
-def _scan_rest_safely(
+def _scan_history_collection(
     paginator: StabilityVerifiedPaginator,
     *,
     endpoint_id: str,
@@ -571,20 +574,16 @@ def _scan_rest_safely(
         operation_id=operation_id,
         recovery_phase="history_scan",
     )
-    try:
-        result = paginator.scan_rest(
-            endpoint_id=endpoint_id,
-            path=path,
-            event=event,
-            visibility=visibility,
-            granted_scopes=granted_scopes,
-            progress_guard=guard,
-            phase_name=f"history_{endpoint_id}",
-            now_epoch=now_epoch,
-        )
-        return result.records
-    except (ReviewSenseiError, ValueError, TypeError):
-        return ()
+    return paginator.scan_rest(
+        endpoint_id=endpoint_id,
+        path=path,
+        event=event,
+        visibility=visibility,
+        granted_scopes=granted_scopes,
+        progress_guard=guard,
+        phase_name=f"history_{endpoint_id}",
+        now_epoch=now_epoch,
+    ).records
 
 
 def _format_compare_file_diff(entry: Mapping[str, Any]) -> str:
@@ -815,6 +814,25 @@ def _truncated_tail_severs_file_header(
     return not all_lines[kept_count].startswith("diff --git ")
 
 
+def _complete_prefix_paths(
+    diff_text: str, prefix: str, analysis: DiffAnalysis
+) -> tuple[str, ...]:
+    """Exclude a file when the bounded excerpt omitted any of its hunks."""
+    paths = _covered_paths_from_analysis(analysis)
+    start = len(prefix)
+    if (
+        prefix == diff_text
+        or diff_text.startswith("diff --git ", start)
+        or (
+            diff_text.startswith("--- ", start)
+            and diff_text.startswith("+++ ", diff_text.find("\n", start) + 1)
+        )
+    ):
+        return paths
+    last = analysis.file_records[-1]
+    return tuple(path for path in paths if path not in last.coverage_paths)
+
+
 def _bound_incremental_diff_with_paths(
     diff_text: str,
     *,
@@ -849,7 +867,7 @@ def _bound_incremental_diff_with_paths(
         and _is_clean_complete_analysis(candidate, analysis)
         and not _truncated_tail_severs_file_header(all_lines, len(kept), analysis)
     ):
-        return candidate, _covered_paths_from_analysis(analysis)
+        return candidate, _complete_prefix_paths(diff_text, candidate, analysis)
 
     # Trim any incomplete trailing hunk or severed file header back to a complete boundary.
     for idx in range(len(kept) - 1, -1, -1):
@@ -869,7 +887,7 @@ def _bound_incremental_diff_with_paths(
             and _is_clean_complete_analysis(trimmed, trimmed_analysis)
             and not _truncated_tail_severs_file_header(all_lines, idx, trimmed_analysis)
         ):
-            return trimmed, _covered_paths_from_analysis(trimmed_analysis)
+            return trimmed, _complete_prefix_paths(diff_text, trimmed, trimmed_analysis)
     return "", ()
 
 
@@ -1388,12 +1406,9 @@ def load_prior_finding_history(
     expected_bot_login: str | None = None,
     expected_bot_user_id: int | None = None,
 ) -> PriorFindingHistory:
-    """Load verified App-authored prior findings and incremental diff read-only.
-
-    Strictly rejects human-authored or spoofed comments and any records on
-    ``current_head_sha``. Degrades cleanly to empty history on missing,
-    inaccessible, or corrupt data.
-    """
+    """Load confirmed open publications from every earlier head of this PR."""
+    # The reader shares the post-delivery receipt and thread authentication code.
+    from .v6_published_findings import published_prior_findings
 
     read_client = DualCredentialGitHubClient(
         workflow_token_transport=workflow_token_transport,
@@ -1403,206 +1418,39 @@ def load_prior_finding_history(
     paginator = StabilityVerifiedPaginator(read_client)
     now = clock()
 
-    comment_records = _scan_rest_safely(
-        paginator,
-        endpoint_id="pr_issue_comments",
-        path=f"/repos/{owner}/{repo}/issues/{pull_request}/comments?per_page=100",
-        operation_id=f"history:{owner}/{repo}#{pull_request}:{current_head_sha}:comments",
+    def read_collection(endpoint: str, path: str) -> list[Mapping[str, Any]]:
+        return [
+            item.payload
+            for item in _scan_history_collection(
+                paginator,
+                endpoint_id=endpoint,
+                path=path + "?per_page=100",
+                operation_id=f"history:{owner}/{repo}#{pull_request}:{current_head_sha}:{endpoint}",
+                event=event,
+                visibility=visibility,
+                granted_scopes=granted_scopes,
+                now_epoch=now,
+            )
+        ]
+
+    prior_head_sha, prior_findings = published_prior_findings(
+        owner=owner,
+        repo=repo,
+        repository_id=repository_id,
+        pull_request=pull_request,
+        head_sha=current_head_sha,
+        read_client=read_client,
+        read_collection=read_collection,
         event=event,
         visibility=visibility,
         granted_scopes=granted_scopes,
-        now_epoch=now,
+        now=now,
+        app_id=expected_app_id,
+        bot_login=expected_bot_login,
+        bot_user_id=expected_bot_user_id,
     )
-
-    indexed_unresolved: list[tuple[int, str, UnresolvedResultRecord]] = []
-    result_parts: list[ResultPartRecord] = []
-    indexed_manifests: list[tuple[int, str, ResultManifestRecord]] = []
-
-    for comment_idx, item in enumerate(comment_records):
-        payload = item.payload
-        if not isinstance(payload, Mapping):
-            continue
-        body = payload.get("body")
-        if not isinstance(body, str) or "<!-- reviewsensei:v6:" not in body:
-            continue
-        if not verify_app_authored_record(
-            payload,
-            expected_app_id=expected_app_id,
-            expected_bot_login=expected_bot_login,
-            expected_bot_user_id=expected_bot_user_id,
-        ):
-            continue
-
-        created_at = str(payload.get("created_at") or "")
-        parsed_records: list[V6LedgerRecord] = []
-        for raw_line in body.splitlines():
-            stripped = raw_line.strip()
-            if not (
-                stripped.startswith("<!-- reviewsensei:v6:")
-                or "<!-- reviewsensei:v6:record" in stripped
-            ):
-                continue
-            try:
-                parsed_records.extend(extract_v6_record_markers(stripped, strict=True))
-            except ReviewSenseiError:
-                continue
-
-        for rec in parsed_records:
-            if isinstance(rec, UnresolvedResultRecord):
-                if rec.pr_head_sha == current_head_sha:
-                    continue
-                if (
-                    canonical_sha256(_to_json_compatible(rec.findings_payload))
-                    != rec.payload_sha256
-                ):
-                    continue
-                if _is_mention_reply_payload(rec.findings_payload):
-                    continue
-                indexed_unresolved.append((comment_idx, created_at, rec))
-            elif isinstance(rec, ResultPartRecord):
-                if rec.pr_head_sha == current_head_sha:
-                    continue
-                if (
-                    canonical_sha256(_to_json_compatible(rec.part_payload))
-                    != rec.part_sha256
-                ):
-                    continue
-                result_parts.append(rec)
-            elif isinstance(rec, ResultManifestRecord):
-                if rec.pr_head_sha == current_head_sha:
-                    continue
-                indexed_manifests.append((comment_idx, created_at, rec))
-
-    for comment_idx, created_at, manifest in indexed_manifests:
-        reconstructed = _reconstruct_partitioned_unresolved_record(
-            owner=owner,
-            repo=repo,
-            pull_request=pull_request,
-            manifest_rec=manifest,
-            result_parts=result_parts,
-        )
-        if reconstructed is not None and not _is_mention_reply_payload(
-            reconstructed.findings_payload
-        ):
-            indexed_unresolved.append((comment_idx, created_at, reconstructed))
-
-    indexed_unresolved.sort(key=lambda entry: entry[0])
-
-    review_records = _scan_rest_safely(
-        paginator,
-        endpoint_id="pr_reviews",
-        path=f"/repos/{owner}/{repo}/pulls/{pull_request}/reviews?per_page=100",
-        operation_id=f"history:{owner}/{repo}#{pull_request}:{current_head_sha}:reviews",
-        event=event,
-        visibility=visibility,
-        granted_scopes=granted_scopes,
-        now_epoch=now,
-    )
-
-    verified_reviews_by_id: dict[int, str] = {}
-    ordered_review_heads: list[tuple[str, str]] = []
-    for item in review_records:
-        payload = item.payload
-        if not isinstance(payload, Mapping):
-            continue
-        if not verify_app_authored_record(
-            payload,
-            expected_app_id=expected_app_id,
-            expected_bot_login=expected_bot_login,
-            expected_bot_user_id=expected_bot_user_id,
-        ):
-            continue
-        commit_id = payload.get("commit_id")
-        if not _is_40_hex(commit_id) or commit_id == current_head_sha:
-            continue
-        rid = payload.get("id", item.record_id)
-        if type(rid) is int and rid > 0:
-            verified_reviews_by_id[rid] = str(commit_id)
-        submitted_at = str(payload.get("submitted_at") or "")
-        ordered_review_heads.append((submitted_at, str(commit_id)))
-
-    review_comment_records = _scan_rest_safely(
-        paginator,
-        endpoint_id="pr_review_comments",
-        path=f"/repos/{owner}/{repo}/pulls/{pull_request}/comments?per_page=100",
-        operation_id=f"history:{owner}/{repo}#{pull_request}:{current_head_sha}:review_comments",
-        event=event,
-        visibility=visibility,
-        granted_scopes=granted_scopes,
-        now_epoch=now,
-    )
-
-    review_findings_by_head: dict[str, list[PriorFinding]] = {}
-    for item in review_comment_records:
-        payload = item.payload
-        if not isinstance(payload, Mapping):
-            continue
-        if not verify_app_authored_record(
-            payload,
-            expected_app_id=expected_app_id,
-            expected_bot_login=expected_bot_login,
-            expected_bot_user_id=expected_bot_user_id,
-        ):
-            continue
-        if payload.get("in_reply_to_id") is not None:
-            continue
-        review_id = payload.get("pull_request_review_id")
-        if review_id is not None:
-            if type(review_id) is not int or review_id not in verified_reviews_by_id:
-                continue
-            commit_id = verified_reviews_by_id[review_id]
-        else:
-            raw_commit = payload.get("original_commit_id") or payload.get("commit_id")
-            if not _is_40_hex(raw_commit) or raw_commit == current_head_sha:
-                continue
-            commit_id = str(raw_commit)
-
-        finding = _published_prior_finding(
-            payload,
-            head=commit_id,
-            repository_id=repository_id,
-            pull_request=pull_request,
-        )
-        if finding is not None:
-            review_findings_by_head.setdefault(commit_id, []).append(finding)
-
-    prior_head_sha: str | None = None
-    prior_findings: tuple[PriorFinding, ...] = ()
-    source = "none"
-
-    if indexed_unresolved:
-        _, latest_created_at, latest_record = indexed_unresolved[-1]
-        ledger_heads = {rec.pr_head_sha for _, _, rec in indexed_unresolved}
-        newer_review_head: str | None = None
-        if ordered_review_heads:
-            rev_submitted_at, rev_head = ordered_review_heads[-1]
-            if (
-                rev_head not in ledger_heads
-                and rev_submitted_at
-                and latest_created_at
-                and rev_submitted_at > latest_created_at
-            ):
-                newer_review_head = rev_head
-        if newer_review_head is not None:
-            prior_head_sha = newer_review_head
-            source = "published_review"
-        else:
-            prior_head_sha = latest_record.pr_head_sha
-            prior_findings = _extract_findings_from_unresolved_record(latest_record)
-            source = "ledger"
-    elif ordered_review_heads or review_findings_by_head:
-        if ordered_review_heads:
-            prior_head_sha = ordered_review_heads[-1][1]
-        else:
-            prior_head_sha = list(review_findings_by_head.keys())[-1]
-        source = "published_review"
-
     if prior_head_sha is None:
         return PriorFindingHistory()
-    if source == "published_review":
-        prior_findings = _distinct_prior_findings(
-            review_findings_by_head.get(prior_head_sha, ())
-        )
 
     (
         inc_paths,
@@ -1634,186 +1482,8 @@ def load_prior_finding_history(
         incremental_diff_text=inc_diff_text,
         incremental_diff_covered_paths=inc_diff_covered_paths,
         incremental_renames=inc_renames,
-        source=source,
+        source="ledger",
     )
-
-
-def _body_tokens(text: str) -> frozenset[str]:
-    return frozenset(
-        tok for tok in _WORD_RE.findall(text.lower()) if tok not in _STOPWORDS
-    )
-
-
-def _semantic_body_match(prior: PriorFinding, comment: ReviewComment) -> bool:
-    if prior.path != comment.path:
-        return False
-    prior_kind = (prior.defect_kind or "").strip() or "unknown"
-    curr_kind = comment_defect_kind(comment)
-    if prior_kind != "unknown" and curr_kind != "unknown" and prior_kind != curr_kind:
-        return False
-    if (
-        prior.symbol is not None
-        and comment.symbol is not None
-        and prior.symbol != comment.symbol
-    ):
-        return False
-
-    norm_prior = " ".join(prior.body.lower().split())
-    norm_curr = " ".join(comment.body.lower().split())
-    if norm_prior == norm_curr:
-        return True
-
-    lines_close = (
-        prior.line is None
-        or comment.line is None
-        or abs(prior.line - comment.line) <= 10
-    )
-    if not lines_close:
-        return False
-
-    if (
-        prior.category is not None
-        and comment.category is not None
-        and prior.category == comment.category
-        and (
-            prior.line is None
-            or comment.line is None
-            or abs(prior.line - comment.line) <= 5
-        )
-    ):
-        prior_tokens = _body_tokens(norm_prior)
-        curr_tokens = _body_tokens(norm_curr)
-        if prior_tokens and curr_tokens and (prior_tokens & curr_tokens):
-            return True
-
-    if (
-        len(norm_prior) >= 20
-        and len(norm_curr) >= 20
-        and (norm_prior in norm_curr or norm_curr in norm_prior)
-    ):
-        return True
-
-    prior_tokens = _body_tokens(norm_prior)
-    curr_tokens = _body_tokens(norm_curr)
-    if not prior_tokens or not curr_tokens:
-        return False
-    union = prior_tokens | curr_tokens
-    overlap = prior_tokens & curr_tokens
-    return (len(overlap) / len(union)) >= 0.5
-
-
-def _match_prior_finding(
-    comment: ReviewComment,
-    *,
-    prior_findings: Sequence[PriorFinding],
-    available: Collection[str],
-    group_sizes: Mapping[str, int],
-) -> PriorFinding | None:
-    """Find the best matching prior finding for a current ``ReviewComment``."""
-
-    lifecycle = finding_lifecycle_for_comment(comment)
-    curr_fp = lifecycle.fingerprint
-    curr_concern = lifecycle.concern
-    curr_kind = comment_defect_kind(comment)
-
-    candidates = [
-        pf
-        for pf in prior_findings
-        if pf.instance in available and pf.path == comment.path
-    ]
-    if not candidates:
-        return None
-    # Exact (path, side, body) uniqueness identifies a single shifted sibling
-    # even inside a multi-instance lifecycle group.
-    exact_prose = [
-        pf for pf in candidates if pf.body == comment.body and pf.side == comment.side
-    ]
-    if len(exact_prose) == 1:
-        return exact_prose[0]
-    # Below this point only lifecycle/heuristic keys remain; a lifecycle is a
-    # grouping key and cannot identify one of several sibling explanations,
-    # even after some siblings have already matched.
-    candidates = [
-        pf
-        for pf in candidates
-        if group_sizes[pf.fingerprint] == 1
-        and (pf.blocks_approval, pf.needs_human)
-        == (comment.blocks_approval, comment.needs_human)
-    ]
-
-    for pf in candidates:
-        if pf.fingerprint == curr_fp:
-            return pf
-
-    if curr_concern is not None:
-        concern_matches = [pf for pf in candidates if pf.concern == curr_concern]
-        if len(concern_matches) == 1:
-            return concern_matches[0]
-
-    if comment.symbol or curr_kind != "unknown":
-        exact_matches = [
-            pf
-            for pf in candidates
-            if pf.path == comment.path
-            and (pf.symbol or "") == (comment.symbol or "")
-            and ((pf.defect_kind or "").strip() or "unknown") == curr_kind
-        ]
-        if len(exact_matches) == 1:
-            return exact_matches[0]
-
-    if curr_kind != "unknown":
-        kind_matches = [
-            pf
-            for pf in candidates
-            if pf.path == comment.path
-            and ((pf.defect_kind or "").strip() or "unknown") == curr_kind
-        ]
-        if len(kind_matches) == 1:
-            return kind_matches[0]
-
-    semantic_matches = [pf for pf in candidates if _semantic_body_match(pf, comment)]
-    if len(semantic_matches) == 1:
-        return semantic_matches[0]
-    if len(semantic_matches) > 1 and comment.line is not None:
-        target_line = comment.line
-        with_dist = sorted(
-            semantic_matches,
-            key=lambda pf: (
-                abs((pf.line if pf.line is not None else target_line) - target_line),
-                pf.fingerprint,
-            ),
-        )
-        return with_dist[0]
-    return None
-
-
-def _was_finding_modified(
-    prior: PriorFinding,
-    *,
-    incremental_changed_paths: Collection[str],
-    incremental_changed_lines: Mapping[str, frozenset[int]],
-    incremental_deleted_lines: Mapping[str, frozenset[int]],
-    incremental_removed_paths: Collection[str],
-    renamed: bool,
-) -> bool:
-    """Return True iff the finding's file/hunk was modified in ``prior_head..head``."""
-
-    path = prior.path
-    if path in incremental_removed_paths:
-        return True
-    if path not in incremental_changed_paths:
-        return False
-    deleted = incremental_deleted_lines.get(path, frozenset())
-    added = incremental_changed_lines.get(path, frozenset())
-    if prior.line is None or prior.side == "FILE":
-        return not renamed or bool(deleted or added)
-    if not deleted and not added:
-        return False
-    if prior.line in deleted or prior.line in added:
-        return True
-    return any(
-        abs(line - prior.line) <= _LINE_PROXIMITY_WINDOW for line in deleted
-    ) or any(abs(line - prior.line) <= _LINE_PROXIMITY_WINDOW for line in added)
 
 
 def reconcile_prior_findings(
@@ -1821,30 +1491,13 @@ def reconcile_prior_findings(
     prior_head_sha: str | None,
     prior_findings: Sequence[PriorFinding],
     merged_result: ReviewResult,
-    incremental_changed_paths: Collection[str] = (),
-    incremental_changed_lines: Mapping[str, frozenset[int]] = MappingProxyType({}),
-    incremental_deleted_lines: Mapping[str, frozenset[int]] = MappingProxyType({}),
-    incremental_removed_paths: Collection[str] = (),
+    head_sha: str = "",
+    assessments: Mapping[str, PriorFindingResolution] | None = None,
     unsupported_paths: Collection[str] = (),
-    explicitly_fixed_fingerprints: Collection[str] = (),
     incremental_renames: Mapping[str, str] = MappingProxyType({}),
     review_renames: Mapping[str, str] = MappingProxyType({}),
 ) -> FindingHistoryReconciliation:
-    """Reconcile prior findings against current review results without false fixes."""
-
-    existing_states: dict[str, str] = {
-        rec.fingerprint: rec.state for rec in merged_result.finding_lifecycles
-    }
-    explicit_fixed_set = {
-        fp for fp in explicitly_fixed_fingerprints if isinstance(fp, str) and fp
-    }
-    review_complete = merged_result.review_status == "complete"
-    unsupported_set = set(unsupported_paths)
-    changed_paths_set = set(incremental_changed_paths)
-    removed_paths_set = set(incremental_removed_paths)
-
-    # Prefer verified incremental renames when both maps conflict on the same
-    # source or target path; derive unverified_moves from the resolved map.
+    """Keep the original obligation unless its individual fix was verified."""
     incremental_targets = set(incremental_renames.values())
     renames = {
         old: new
@@ -1852,208 +1505,77 @@ def reconcile_prior_findings(
         if old not in incremental_renames and new not in incremental_targets
     }
     renames.update(incremental_renames)
-    # A PR-wide rename can bind the old finding to a current path. A whole-file
-    # delete/add from a fallback comparison does not prove that its lines changed.
-    unverified_moves = {
-        new
-        for old, new in renames.items()
-        if old in removed_paths_set and old not in incremental_renames
-    }
-    prior_findings = _distinct_prior_findings(
-        replace(pf, path=renames[pf.path]) if pf.path in renames else pf
-        for pf in prior_findings
-    )
-    prior_by_instance = {pf.instance: pf for pf in prior_findings}
-    group_sizes = Counter(pf.fingerprint for pf in prior_findings)
-    normalized_comments = [
-        replace(c, path=renames[c.path])
-        if c.side in {"LEFT", "FILE"} and c.path in renames
-        else c
-        for c in merged_result.comments
-    ]
-    exact_instances = {finding_instance_fingerprint(c) for c in normalized_comments}
-    available = set(prior_by_instance.keys() - exact_instances)
-    matched_instances: set[str] = set()
-    active_groups: set[str] = set()
-    # Merge deleted lines and derive rename targets from the combined map so both
-    # incremental and PR-wide renames keep line/FILE modification checks consistent.
-    renamed_from = {new: old for old, new in renames.items()}
-    deleted_lines = dict(incremental_deleted_lines)
-    for old, new in renames.items():
-        deleted_lines[new] = deleted_lines.get(new, frozenset()) | deleted_lines.get(
-            old, frozenset()
-        )
-    comment_states: dict[str, str] = {}
-    ordered_fps: list[str] = []
+    counts = Counter(pf.fingerprint for pf in prior_findings)
     resolutions: list[PriorFindingResolution] = []
-
-    for original, comment in zip(
-        merged_result.comments, normalized_comments, strict=True
-    ):
-        curr_fp = finding_lifecycle_for_comment(original).fingerprint
-        matched = prior_by_instance.get(finding_instance_fingerprint(comment))
-        if matched is None:
-            matched = _match_prior_finding(
-                comment,
-                prior_findings=prior_findings,
-                available=available,
-                group_sizes=group_sizes,
-            )
-        if matched is not None:
-            available.discard(matched.instance)
-            matched_instances.add(matched.instance)
-            active_groups.add(matched.fingerprint)
-            comment_states[curr_fp] = "still-present"
-            resolutions.append(
-                PriorFindingResolution(
-                    fingerprint=matched.fingerprint,
-                    path=matched.path,
-                    line=matched.line,
-                    side=matched.side,
-                    prior_head_sha=matched.prior_head_sha,
-                    status="still-present",
-                    lifecycle_state="still-present",
-                    reason="re_reported",
-                )
-            )
-        else:
-            existing = existing_states.get(curr_fp)
-            if existing in {"still-present", "uncertain"}:
-                comment_states[curr_fp] = existing
-            else:
-                comment_states.setdefault(curr_fp, "new")
-        if curr_fp not in ordered_fps:
-            ordered_fps.append(curr_fp)
-
-    resolved_fps: list[str] = []
-    carried_forward: list[PriorFinding] = []
-    prior_states: dict[str, str] = {}
-
-    for pf in prior_findings:
-        if pf.instance in matched_instances:
-            continue
-
-        existing_state = existing_states.get(pf.fingerprint)
-        is_explicitly_fixed = (
-            existing_state == "fixed" and group_sizes[pf.fingerprint] == 1
-        ) or (
-            pf.fingerprint in explicit_fixed_set
-            and not pf.needs_human
-            and pf.path not in unsupported_set
+    carried: list[PriorFinding] = []
+    resolved: list[str] = []
+    states = {
+        record.fingerprint: record.state for record in merged_result.finding_lifecycles
+    }
+    current = {
+        finding_lifecycle_for_comment(comment).fingerprint
+        for comment in merged_result.comments
+    }
+    states.update(dict.fromkeys(current, "new"))
+    for prior in prior_findings:
+        fp = prior.fingerprint
+        target_path = renames.get(prior.path, prior.path)
+        carried_prior = (
+            replace(prior, path=target_path) if target_path != prior.path else prior
         )
-        if review_complete and is_explicitly_fixed:
-            prior_states[pf.fingerprint] = "fixed"
-            resolved_fps.append(pf.fingerprint)
-            resolutions.append(
-                PriorFindingResolution(
-                    fingerprint=pf.fingerprint,
-                    path=pf.path,
-                    line=pf.line,
-                    side=pf.side,
-                    prior_head_sha=pf.prior_head_sha,
-                    status="resolved",
-                    lifecycle_state="fixed",
-                    reason="explicit_verification",
-                )
-            )
-        elif not review_complete:
-            prior_states[pf.fingerprint] = "still-present"
-            carried_forward.append(pf)
-            resolutions.append(
-                PriorFindingResolution(
-                    fingerprint=pf.fingerprint,
-                    path=pf.path,
-                    line=pf.line,
-                    side=pf.side,
-                    prior_head_sha=pf.prior_head_sha,
-                    status="still-present",
-                    lifecycle_state="still-present",
-                    reason="partial_review",
-                )
-            )
-        elif pf.path in unsupported_set:
-            prior_states[pf.fingerprint] = "still-present"
-            carried_forward.append(pf)
-            resolutions.append(
-                PriorFindingResolution(
-                    fingerprint=pf.fingerprint,
-                    path=pf.path,
-                    line=pf.line,
-                    side=pf.side,
-                    prior_head_sha=pf.prior_head_sha,
-                    status="still-present",
-                    lifecycle_state="still-present",
-                    reason="unsupported_path",
-                )
-            )
-        elif pf.path not in unverified_moves and _was_finding_modified(
-            pf,
-            incremental_changed_paths=changed_paths_set,
-            incremental_changed_lines=incremental_changed_lines,
-            incremental_deleted_lines=deleted_lines,
-            incremental_removed_paths=removed_paths_set,
-            renamed=pf.path in renamed_from,
+        assessment = (assessments or {}).get(fp)
+        reason = "No current-head assessment established the disposition."
+        if counts[fp] != 1:
+            reason = "Multiple published findings share this fingerprint."
+        elif (
+            merged_result.review_status != "complete"
+            or prior.path in unsupported_paths
+            or target_path in unsupported_paths
         ):
-            prior_states[pf.fingerprint] = "fixed"
-            resolved_fps.append(pf.fingerprint)
-            resolutions.append(
-                PriorFindingResolution(
-                    fingerprint=pf.fingerprint,
-                    path=pf.path,
-                    line=pf.line,
-                    side=pf.side,
-                    prior_head_sha=pf.prior_head_sha,
-                    status="resolved",
-                    lifecycle_state="fixed",
-                    reason="modified_and_clean",
+            reason = "Current coverage is partial or unsupported."
+        elif (
+            assessment is not None
+            and assessment.fingerprint == fp
+            and _is_40_hex(head_sha)
+            and assessment.head_sha == head_sha
+            and assessment.status in {"fixed", "still_present", "uncertain"}
+            and (
+                assessment.status != "fixed"
+                or (
+                    not prior.needs_human
+                    and fp not in current
+                    and assessment.evidence_path not in unsupported_paths
+                    and read_prior_evidence(
+                        assessment.evidence_path,
+                        assessment.evidence_excerpt,
+                        assessment.reason,
+                    )
+                    and assessment.new_finding_id is None
                 )
             )
-        else:
-            prior_states[pf.fingerprint] = "still-present"
-            carried_forward.append(pf)
-            resolutions.append(
-                PriorFindingResolution(
-                    fingerprint=pf.fingerprint,
-                    path=pf.path,
-                    line=pf.line,
-                    side=pf.side,
-                    prior_head_sha=pf.prior_head_sha,
-                    status="still-present",
-                    lifecycle_state="still-present",
-                    reason="untouched",
-                )
-            )
-
-        if pf.fingerprint not in ordered_fps:
-            ordered_fps.append(pf.fingerprint)
-
-    active_groups.update(pf.fingerprint for pf in carried_forward)
-    for fp in active_groups:
-        prior_states[fp] = "still-present"
-        if fp in comment_states:
-            comment_states[fp] = "still-present"
-
-    # Preserve any unrelated existing lifecycle records (e.g., from decision pass).
-    for fp, state in existing_states.items():
-        if fp not in comment_states and fp not in prior_states:
-            comment_states[fp] = state
-            if fp not in ordered_fps:
-                ordered_fps.append(fp)
-
-    max_records = merged_result.limits.max_comments
-    lifecycles: list[FindingLifecycleRecord] = []
-    for fp in ordered_fps:
-        if len(lifecycles) >= max_records:
-            break
-        state = comment_states.get(fp) or prior_states.get(fp) or "new"
-        lifecycles.append(FindingLifecycleRecord(fingerprint=fp, state=state))
+        ):
+            resolutions.append(assessment)
+            if assessment.status == "fixed":
+                states[fp] = "fixed"
+                resolved.append(fp)
+                continue
+            states[fp] = "still-present"
+            carried.append(carried_prior)
+            continue
+        elif prior.needs_human:
+            reason = "The finding requires human clearance."
+        resolutions.append(PriorFindingResolution(fp, head_sha, "uncertain", reason))
+        states[fp] = "still-present"
+        carried.append(carried_prior)
 
     return FindingHistoryReconciliation(
-        prior_head_sha=prior_head_sha,
-        resolutions=tuple(resolutions),
-        resolved_finding_fingerprints=tuple(sorted(set(resolved_fps) - active_groups)),
-        carried_forward_findings=tuple(carried_forward),
-        finding_lifecycles=tuple(lifecycles),
+        prior_head_sha,
+        tuple(resolutions),
+        tuple(sorted(resolved)),
+        tuple(carried),
+        tuple(FindingLifecycleRecord(fp, state) for fp, state in states.items())[
+            : merged_result.limits.max_comments
+        ],
     )
 
 
@@ -2200,19 +1722,24 @@ def parse_carried_forward_findings(
         raw_items, (str, bytes, bytearray)
     ):
         return ()
-    rows: dict[str, tuple[PriorFinding, Mapping[str, Any]]] = {}
+    rows: dict[tuple[str, str, str], tuple[PriorFinding, Mapping[str, Any]]] = {}
     for item in raw_items:
         if not isinstance(item, Mapping):
             continue
         finding = PriorFinding.from_mapping(item, prior_head_sha=prior_head_sha)
         if finding is None:
             continue
-        previous = rows.get(finding.instance)
+        key = (
+            (finding.instance, "thread", finding.thread_id)
+            if finding.thread_id is not None
+            else (finding.instance, "fp", finding.fingerprint)
+        )
+        previous = rows.get(key)
         if previous is None or (finding.blocks_approval, finding.needs_human) > (
             previous[0].blocks_approval,
             previous[0].needs_human,
         ):
-            rows[finding.instance] = (finding, item)
+            rows[key] = (finding, item)
     return tuple(rows.values())
 
 

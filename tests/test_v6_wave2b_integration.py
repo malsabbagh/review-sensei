@@ -37,7 +37,6 @@ from review_sensei_github.v6_fresh_analysis import (
     _review_result_to_unresolved_payload,
     compute_trusted_policy_and_config_digests,
     filtered_hosted_environ,
-    v6_inline_comment_body,
 )
 from review_sensei_github.v6_maintainer_commands import (
     V6MaintainerDisposition,
@@ -990,10 +989,7 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             incremental_changed_lines={note.path: frozenset({2})},
         )
         fresh = self._rescan_above_original_thread(context)
-        self.assertIn(
-            "thread_resolution_classification_unverified",
-            fresh["post_delivery_diagnostics"],
-        )
+        self.assertEqual(fresh.get("resolved_thread_ids", []), [])
         self.assertIn(
             "approval_thread_classification_unverified",
             fresh["post_delivery_diagnostics"],
@@ -1651,33 +1647,7 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             {finding_lifecycle_for_comment(c).fingerprint for c in comments},
             {lifecycle},
         )
-        native = self.pr.add_review("Earlier review", commit_id=old_head)
-        prior_result = ReviewResult("Earlier review", comments, "fixture")
-        for idx, c in enumerate((*comments, advisory)):
-            self.pr.review_comments.append(
-                {
-                    "id": 810 + idx,
-                    "user": native["user"],
-                    "performed_via_github_app": native["performed_via_github_app"],
-                    "pull_request_review_id": native["id"],
-                    "path": old,
-                    "side": c.side,
-                    "original_line": 2,
-                    "line": 9,
-                    "body": v6_inline_comment_body(
-                        c, prior_result, (REPO_ID, PR_NUMBER, old_head, BASE_SHA)
-                    ),
-                }
-            )
-        self.pr.review_comments.append(
-            {
-                **self.pr.review_comments[-1],
-                "id": 815,
-                "body": v6_inline_comment_body(
-                    advisory, prior_result, (REPO_ID, PR_NUMBER + 1, old_head, BASE_SHA)
-                ),
-            }
-        )
+        self._seed_review_envelope_and_thread(comments=comments, review_head=old_head)
         patch_text = "@@ -40 +40 @@\n-old heading\n+new heading\n"
         diff = f"diff --git a/{old} b/{new}\nrename from {old}\nrename to {new}\n--- a/{old}\n+++ b/{new}\n{patch_text}"
         self.pr.native_review_diff = diff
@@ -1711,9 +1681,9 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             workflow_token_transport=_ScriptedTransport(read),
             granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
             expected_app_id=APP_ID,
-            expected_bot_user_id=native["user"]["id"],
+            expected_bot_user_id=self.pr.reviews[-1]["user"]["id"],
         )
-        self.assertEqual(history.source, "published_review")
+        self.assertEqual(history.source, "ledger")
         self.assertEqual(history.incremental_renames, {old: new})
         self.assertEqual(
             [
@@ -1755,11 +1725,11 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             r.findings_payload[0]
             for row in self.pr.comments
             for r in extract_v6_record_markers(row["body"])
-            if isinstance(r, UnresolvedResultRecord)
+            if isinstance(r, UnresolvedResultRecord) and r.pr_head_sha == HEAD_A
         )
         self.assertEqual(
             [(r["path"], r["body"]) for r in envelope["carried_forward_findings"]],
-            [(new, required.body), (new, decision.body)],
+            [(new, advisory.body), (new, required.body), (new, decision.body)],
         )
         ids = assign_finding_identifiers(
             finding_instance_fingerprint(replace(c, path=new)) for c in comments

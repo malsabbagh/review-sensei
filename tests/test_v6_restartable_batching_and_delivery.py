@@ -145,6 +145,9 @@ class _DictGitTransport:
         req_headers = headers or {}
         qs = parse_qs(parsed.query)
 
+        if parsed.path == f"/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}/comments":
+            return 200, {}, []
+
         if parsed.path == f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}":
             return (
                 200,

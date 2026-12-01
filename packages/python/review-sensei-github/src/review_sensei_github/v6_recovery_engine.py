@@ -54,6 +54,7 @@ from .v6_credential_matrix import (
 )
 from .v6_finding_history import (
     PriorFinding,
+    PriorFindingResolution,
     merge_carried_forward_into_review_body,
     parse_carried_forward_findings,
 )
@@ -7933,7 +7934,7 @@ class V6RecoveryEngine:
                 ),
             )
         merged_result = merge_and_admit_v6_batch_results(context, ordered_batch_results)
-        explicitly_fixed_fps: frozenset[str] = frozenset()
+        assessments: dict[str, PriorFindingResolution] = {}
         verify_calls = 0
         if not op_calls_unknown and known_op_calls is not None:
             in_window_calls_used = known_op_calls + prior_window.calls
@@ -7951,7 +7952,7 @@ class V6RecoveryEngine:
                     remaining_verify_calls = 0
                 else:
                     verify_timeout_seconds = min(3600.0, remaining_ms / 1000.0)
-            explicitly_fixed_fps, verify_calls = verify_context_carried_forward_fixes(
+            assessments, verify_calls = verify_context_carried_forward_fixes(
                 context,
                 merged_result=merged_result,
                 remaining_provider_calls=remaining_verify_calls,
@@ -7966,7 +7967,7 @@ class V6RecoveryEngine:
         raw_findings, raw_digests = finalize_v6_fresh_analysis_result(
             context,
             ordered_batch_results,
-            explicitly_fixed_fingerprints=explicitly_fixed_fps,
+            assessments=assessments,
             merged_result=merged_result,
         )
         findings_tuple = tuple(dict(entry) for entry in raw_findings)

@@ -116,9 +116,11 @@ from .v6_credential_matrix import (
     GitHubEventKind,
     RepositoryVisibility,
 )
+from .v6_finding_equivalence import assess_associations
 from .v6_finding_history import (
     _MAX_PRIOR_INSTRUCTIONS_BYTES,
     PriorFinding,
+    PriorFindingResolution,
     build_prior_findings_metadata,
     carried_forward_target,
     format_prior_findings_instructions,
@@ -2799,6 +2801,7 @@ def _review_result_to_unresolved_payload(
     resolved_finding_fingerprints: Sequence[str] = (),
     carried_forward_findings: Sequence[Mapping[str, Any]] = (),
     advisory: bool = False,
+    prior_finding_dispositions: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[Sequence[Mapping[str, Any]], Sequence[str]]:
     """Convert ``ReviewResult`` into lossless ``UnresolvedResultRecord`` payload and digests."""
 
@@ -2817,9 +2820,21 @@ def _review_result_to_unresolved_payload(
             carried_forward_findings,
             identifiers=ids,
         ).strip()
+    linked = {
+        row["new_finding_id"]
+        for row in prior_finding_dispositions
+        if row.get("status") == "still_present"
+        and row.get("thread_id")
+        and row.get("new_finding_id")
+    }
     inline_comments: list[dict[str, Any]] = []
     for comment in result.comments:
-        if comment.line is not None and comment.side in {"LEFT", "RIGHT"}:
+        target = targets.get(comment)
+        if (
+            comment.line is not None
+            and comment.side in {"LEFT", "RIGHT"}
+            and (target is None or target.instance not in linked)
+        ):
             inline_comments.append(
                 {
                     "path": comment.path,
@@ -2851,6 +2866,8 @@ def _review_result_to_unresolved_payload(
         "prior_head_sha": prior_head_sha,
         "resolved_finding_fingerprints": sorted(set(resolved_finding_fingerprints)),
     }
+    if prior_finding_dispositions:
+        envelope["prior_finding_dispositions"] = list(prior_finding_dispositions)
     if carried_forward_findings:
         envelope["carried_forward_findings"] = [
             dict(item) for item in carried_forward_findings
@@ -3011,6 +3028,8 @@ def prepare_v6_fresh_analysis_context(
     raw_title = pr_body.get("title")
     pr_title = raw_title if isinstance(raw_title, str) and raw_title.strip() else None
     base_info = pr_body.get("base")
+    base_repo = base_info.get("repo") if isinstance(base_info, Mapping) else None
+    history_repo_id = base_repo.get("id") if isinstance(base_repo, Mapping) else None
     raw_base_sha = base_info.get("sha") if isinstance(base_info, Mapping) else None
     if not _is_40_hex(raw_base_sha):
         raise ReviewInputError(
@@ -3305,7 +3324,8 @@ def prepare_v6_fresh_analysis_context(
         repo=repo,
         pull_request=pull_request,
         current_head_sha=head_sha,
-        repository_id=repository_id,
+        repository_id=repository_id
+        or (history_repo_id if type(history_repo_id) is int else None),
         workflow_token_transport=workflow_token_transport,
         event=event,
         visibility=visibility,
@@ -3875,40 +3895,17 @@ def verify_context_carried_forward_fixes(
     merged_result: ReviewResult,
     remaining_provider_calls: int,
     timeout_seconds: float | None = None,
-) -> tuple[frozenset[str], int]:
-    """Run bounded diff-grounded fix verification for carried-forward findings."""
-
-    if not context.prior_findings:
-        _LOGGER.debug(
-            "v6 carried-forward verification skipped (reason=no_prior_findings)"
-        )
-        return frozenset(), 0
-    if (
-        not context.incremental_changed_paths
-        or not context.incremental_diff_text.strip()
-    ):
-        _LOGGER.info(
-            "v6 carried-forward verification skipped (reason=missing_incremental_diff)"
-        )
-        return frozenset(), 0
-    if type(remaining_provider_calls) is not int or remaining_provider_calls < 1:
+) -> tuple[dict[str, PriorFindingResolution], int]:
+    """Use the shared remaining allowance for verification and semantic association."""
+    if not context.prior_findings or merged_result.review_status != "complete":
+        return {}, 0
+    if remaining_provider_calls <= 0:
         _LOGGER.info(
             "v6 carried-forward verification skipped (reason=provider_budget_exhausted)"
         )
-        return frozenset(), 0
+        return {}, 0
+    started = time.monotonic()
     provider = getattr(context.service, "provider", None)
-    if provider is None or not callable(getattr(provider, "complete", None)):
-        _LOGGER.info(
-            "v6 carried-forward verification skipped (reason=provider_unavailable)"
-        )
-        return frozenset(), 0
-
-    if merged_result.review_status != "complete":
-        _LOGGER.info(
-            "v6 carried-forward verification skipped (reason=review_incomplete)"
-        )
-        return frozenset(), 0
-
     max_prompt_bytes = MAX_VERIFICATION_PROMPT_BYTES
     max_response_bytes = MAX_VERIFICATION_RESPONSE_BYTES
     effective_timeout = timeout_seconds
@@ -3925,15 +3922,15 @@ def verify_context_carried_forward_fixes(
             if effective_timeout is not None
             else budget_timeout
         )
+    if effective_timeout is not None and effective_timeout <= 0:
+        return {}, 0
 
     verified, verify_calls = verify_carried_forward_prior_findings(
+        head_sha=context.head_sha,
         prior_head_sha=context.prior_head_sha,
         prior_findings=context.prior_findings,
         merged_result=merged_result,
         incremental_changed_paths=context.incremental_changed_paths,
-        incremental_changed_lines=context.incremental_changed_lines or {},
-        incremental_deleted_lines=context.incremental_deleted_lines or {},
-        incremental_removed_paths=context.incremental_removed_paths,
         incremental_diff_text=context.incremental_diff_text,
         incremental_diff_covered_paths=context.incremental_diff_covered_paths,
         unsupported_paths=_unsupported_context_paths(context),
@@ -3944,17 +3941,23 @@ def verify_context_carried_forward_fixes(
         max_prompt_bytes=max_prompt_bytes,
         max_response_bytes=max_response_bytes,
     )
-    if verify_calls == 0:
-        _LOGGER.info(
-            "v6 carried-forward verification skipped (reason=no_eligible_candidates)"
-        )
-    return verified, verify_calls
+    remaining_seconds = (
+        effective_timeout if effective_timeout is not None else 120.0
+    ) - (time.monotonic() - started)
+    assessments, decision_calls = assess_associations(
+        context,
+        merged_result,
+        verified,
+        remaining_calls=remaining_provider_calls - verify_calls,
+        timeout_seconds=remaining_seconds,
+    )
+    return assessments, verify_calls + decision_calls
 
 
 def finalize_v6_fresh_analysis_result(
     context: V6FreshAnalysisContext,
     batch_results: Sequence[ReviewResult],
-    explicitly_fixed_fingerprints: Collection[str] = (),
+    assessments: Mapping[str, PriorFindingResolution] | None = None,
     *,
     merged_result: ReviewResult | None = None,
 ) -> tuple[Sequence[Mapping[str, Any]], Sequence[str]]:
@@ -3966,6 +3969,7 @@ def finalize_v6_fresh_analysis_result(
         else _merge_and_admit_batch_results(context, batch_results)
     )
 
+    dispositions: tuple[dict[str, Any], ...] = ()
     resolved_fingerprints: tuple[str, ...] = ()
     carried_forward_dicts: tuple[dict[str, Any], ...] = ()
     if context.prior_head_sha is not None or context.prior_findings:
@@ -3973,12 +3977,9 @@ def finalize_v6_fresh_analysis_result(
             prior_head_sha=context.prior_head_sha,
             prior_findings=context.prior_findings,
             merged_result=resolved_merged,
-            incremental_changed_paths=context.incremental_changed_paths,
-            incremental_changed_lines=context.incremental_changed_lines or {},
-            incremental_deleted_lines=context.incremental_deleted_lines or {},
-            incremental_removed_paths=context.incremental_removed_paths,
+            head_sha=context.head_sha,
             unsupported_paths=_unsupported_context_paths(context),
-            explicitly_fixed_fingerprints=explicitly_fixed_fingerprints,
+            assessments=assessments,
             incremental_renames=context.incremental_renames or {},
             review_renames={
                 row["previous_path"]: row["path"]
@@ -3986,6 +3987,12 @@ def finalize_v6_fresh_analysis_result(
                 if isinstance(row.get("previous_path"), str)
                 and isinstance(row.get("path"), str)
             },
+        )
+        dispositions = tuple(
+            row.ledger_row(pf)
+            for pf, row in zip(
+                context.prior_findings, reconciliation.resolutions, strict=True
+            )
         )
         resolved_merged = replace(
             resolved_merged,
@@ -4021,6 +4028,7 @@ def finalize_v6_fresh_analysis_result(
         prior_head_sha=context.prior_head_sha,
         resolved_finding_fingerprints=resolved_fingerprints,
         carried_forward_findings=carried_forward_dicts,
+        prior_finding_dispositions=dispositions,
     )
 
 
@@ -4088,6 +4096,7 @@ def analyze_v6_context(
     context: V6FreshAnalysisContext,
 ) -> tuple[Sequence[Mapping[str, Any]], Sequence[str], int]:
     """Complete the immutable batch plan and account for provider calls without publishing."""
+    started = time.monotonic()
     batch_results: list[ReviewResult] = []
     reviewed_hunk_ids: list[str] = []
     calls_used = 0
@@ -4115,17 +4124,22 @@ def analyze_v6_context(
     merged_result = merge_and_admit_v6_batch_results(context, batch_results)
     remaining_for_verify = context.max_provider_calls - calls_used
     if remaining_for_verify <= 0:
-        explicitly_fixed_fps: frozenset[str] = frozenset()
+        assessments: dict[str, PriorFindingResolution] = {}
         verify_calls = 0
         if context.prior_findings:
             _LOGGER.info(
                 "v6 carried-forward verification skipped (reason=provider_budget_exhausted)"
             )
     else:
-        explicitly_fixed_fps, verify_calls = verify_context_carried_forward_fixes(
+        assessments, verify_calls = verify_context_carried_forward_fixes(
             context,
             merged_result=merged_result,
             remaining_provider_calls=remaining_for_verify,
+            timeout_seconds=(
+                context.review_deadline_seconds - (time.monotonic() - started)
+                if context.review_deadline_seconds is not None
+                else None
+            ),
         )
         if calls_used + verify_calls > context.max_provider_calls:
             raise V6FreshAnalysisError(
@@ -4137,7 +4151,7 @@ def analyze_v6_context(
     findings, digests = finalize_v6_fresh_analysis_result(
         context,
         batch_results,
-        explicitly_fixed_fingerprints=explicitly_fixed_fps,
+        assessments=assessments,
         merged_result=merged_result,
     )
     return findings, digests, calls_used
