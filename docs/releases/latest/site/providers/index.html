@@ -7,7 +7,7 @@
 <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg" />
 <link rel="canonical" href="https://reviewsensei.dev/providers/" />
 <title>ReviewSensei providers</title>
-<meta name="description" content="Conservative provider matrix for Ollama local, Ollama Cloud, OpenAI-compatible, and planned OpenRouter support." />
+<meta name="description" content="CLI and workflow configuration, endpoints and credentials for local Ollama, Ollama Cloud, OpenAI-compatible and OpenRouter backends." />
 <style>
 :root{
   --ink:#090a0c;--paper:#f2efe7;--muted:#8f928f;--line:#262a2f;
@@ -167,24 +167,24 @@ h2{font-size:clamp(28px,3vw,40px);line-height:1.08;letter-spacing:-.04em;margin:
   <ul style="margin-top:12px;padding-left:18px"><li>Requires a provisioned Ollama Cloud account and OLLAMA_API_KEY.</li><li>Cloud egress is explicit opt-in; local runs cannot silently fail over to Ollama Cloud.</li></ul>
 </article>
 <article class="card">
-  <h3>OpenAI-compatible (Python boundary)</h3>
-  <div class="label-row"><span class="label positive">implemented in this release</span><span class="label positive">available in distribution</span></div>
+  <h3>OpenAI-compatible</h3>
+  <div class="label-row"><span class="label positive">implemented in this release</span><span class="label positive">available in distribution</span><span class="label positive">supported</span></div>
   <ul class="meta-list">
     <li><strong>Provider</strong><span>openai-compatible</span></li>
-    <li><strong>Profile</strong><span>fast-triage</span></li>
+    <li><strong>Profile</strong><span>fast-triage (CLI profile)</span></li>
     <li><strong>Destination</strong><span>https://api.openai.com/v1 (remote)</span></li>
     <li><strong>Model</strong><span>gpt-4o-mini</span></li>
     <li><strong>Credential</strong><span>OPENAI_API_KEY</span></li>
-    <li><strong>Workflow</strong><span>not applicable · reusable workflow no</span></li>
+    <li><strong>Workflow</strong><span>inference.backend: openai-compatible · reusable workflow yes</span></li>
   </ul>
-  <p>Installed GitHub workflows do not pass --profile; fast-triage is an explicit CLI/evaluate path only.</p>
+  <p>Installed workflows opt in with inference.backend: openai-compatible in .reviewsensei.yml and the repository OPENAI_API_KEY secret.</p>
   <ul class="meta-list">
     <li><strong>CLI</strong><span>yes</span></li>
     <li><strong>evaluate</strong><span>yes</span></li>
     <li><strong>npx launcher</strong><span>yes</span></li>
   </ul>
-  <div class="evidence"><strong style="color:#dedbd2;font-size:12px;text-transform:uppercase;letter-spacing:.08em">Evidence</strong><div><code class="path-chip">src/review_sensei/providers/registry.py</code><code class="path-chip">src/review_sensei/providers/openai_compatible.py</code><code class="path-chip">docs/public-contracts.md</code><code class="path-chip">docs/adr/0041-production-provider-adapters-and-per-stage-profiles.md</code></div></div>
-  <ul style="margin-top:12px;padding-left:18px"><li>Named profiles are immutable presets; custom endpoints require unprofiled openai-compatible use.</li><li>The reusable workflow supports canonical openai-compatible settings with OPENAI_API_KEY; custom HTTPS endpoints require permission from the frozen trusted policy commit.</li><li>The npx launcher forwards argv to the Python CLI; reaching openai-compatible still requires explicit --profile fast-triage (or unprofiled flags) plus OPENAI_API_KEY.</li></ul>
+  <div class="evidence"><strong style="color:#dedbd2;font-size:12px;text-transform:uppercase;letter-spacing:.08em">Evidence</strong><div><code class="path-chip">src/review_sensei/providers/registry.py</code><code class="path-chip">src/review_sensei/providers/openai_compatible.py</code><code class="path-chip">.github/workflows/review-sensei-run.yml</code><code class="path-chip">.github/workflows/review-sensei-v6.yml</code><code class="path-chip">tests/test_openai_configuration.py</code><code class="path-chip">tests/test_v6_one_writer_runner.py</code><code class="path-chip">docs/installation.md</code><code class="path-chip">docs/public-contracts.md</code><code class="path-chip">docs/adr/0041-production-provider-adapters-and-per-stage-profiles.md</code></div></div>
+  <ul style="margin-top:12px;padding-left:18px"><li>Named fast-triage profile is an immutable CLI/evaluate preset; installed workflows select inference.backend: openai-compatible rather than --profile, and custom endpoints require unprofiled openai-compatible configuration.</li><li>The reusable workflow supports canonical openai-compatible settings with OPENAI_API_KEY; custom HTTPS endpoints require permission from the frozen trusted policy commit.</li><li>The npx launcher forwards argv to the Python CLI; local/CLI runs select it with --provider openai-compatible (or --profile fast-triage) plus OPENAI_API_KEY, whereas installed workflows select inference.backend: openai-compatible.</li></ul>
 </article>
 <article class="card">
   <h3>OpenRouter</h3>
@@ -209,14 +209,14 @@ h2{font-size:clamp(28px,3vw,40px);line-height:1.08;letter-spacing:-.04em;margin:
     </div>
   </div>
 </section>
-<p class="release-provenance" style="padding:12px;text-align:center">Released docs: <a href="https://github.com/malsabbagh/review-sensei/releases/tag/v0.9.0">v0.9.0</a> · <a href="https://github.com/malsabbagh/review-sensei/tree/b8bf8668407263e9ceff67572c7ea271c90e5d73">source b8bf86684072</a> · <a href="/data/release-provenance.json">build provenance</a></p></main>
+<p class="release-provenance" style="padding:12px;text-align:center">Released docs: <a href="https://github.com/malsabbagh/review-sensei/releases/tag/v0.9.1">v0.9.1</a> · <a href="https://github.com/malsabbagh/review-sensei/tree/e959963efeeb1893235e4169455d24a5e1c86af6">source e959963efeeb</a> · <a href="/data/release-provenance.json">build provenance</a></p></main>
 <footer class="footer">
   <div class="container footer-inner">
     <div class="brand" style="font-size:13px"><span>ReviewSensei<span class="dev">.dev</span></span></div>
     <div class="footer-links">
       <a href="https://github.com/malsabbagh/review-sensei">GitHub</a>
-      <a href="https://github.com/malsabbagh/review-sensei/blob/b8bf8668407263e9ceff67572c7ea271c90e5d73/docs/site/MAINTAINERS.md">Site maintainers</a>
-      <a href="https://github.com/malsabbagh/review-sensei/blob/b8bf8668407263e9ceff67572c7ea271c90e5d73/docs/installation.md">Docs</a>
+      <a href="https://github.com/malsabbagh/review-sensei/blob/e959963efeeb1893235e4169455d24a5e1c86af6/docs/site/MAINTAINERS.md">Site maintainers</a>
+      <a href="https://github.com/malsabbagh/review-sensei/blob/e959963efeeb1893235e4169455d24a5e1c86af6/docs/installation.md">Docs</a>
     </div>
   </div>
 </footer>

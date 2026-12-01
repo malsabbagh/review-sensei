@@ -26,8 +26,7 @@ manifest whenever provider or release boundaries change.
    `implemented-on-main`. Workflow-enabled shipped providers must also include
    `supported`; CLI-only shipped providers must include
    `available-in-distribution` instead. Unshipped providers (including
-   source-only adapters such as
-   OpenRouter today) must stay `not-implemented` and must not be labeled
+   source-only adapters) must stay `not-implemented` and must not be labeled
    `supported`.
 4. Point `evidence` entries at repository paths that exist on main.
 5. Run:

@@ -5,6 +5,9 @@ wheel digests, not a rolling claim about the latest package. A newer release
 does not invalidate an older failure receipt. Do not replace historical hashes
 or reinterpret local candidate bytes as published wheels with the same version.
 
+- [Signed v6 0.9.1 PR replay](v6-0.9.1-pr-replay.md) records exact-head
+  finding verification, native verdicts and duplicate checks on replay in
+  the published and signed-source Python wheels.
 - [Expanded current candidate receipt](remaining-lifecycle-candidate.json) and
   [published 0.8.1 comparison](published-0.8.1-expanded-lifecycle.json): exact
   artifact digests, current test inventory and preserved new acceptance failures.
