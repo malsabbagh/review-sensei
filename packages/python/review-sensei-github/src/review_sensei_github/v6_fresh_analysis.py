@@ -1858,6 +1858,27 @@ def _shrink_inventory_budget(current_budget: int, excess: int) -> int:
     return next_budget
 
 
+def _max_inventory_cap_for_ceiling(prompt_ceiling_bytes: int) -> int:
+    return (
+        _MAX_BATCH_INVENTORY_BYTES_SMALL
+        if prompt_ceiling_bytes <= 65_536
+        else _MAX_BATCH_INVENTORY_BYTES_LARGE
+    )
+
+
+def _compute_inventory_budget_cap(
+    *,
+    prompt_ceiling_bytes: int,
+    available_headroom: int,
+    remaining_instr_bytes: int,
+) -> int:
+    """Compute bounded ``<pr-batch-inventory>`` byte cap from prompt headroom."""
+
+    max_cap = _max_inventory_cap_for_ceiling(prompt_ceiling_bytes)
+    budget = min(max_cap, remaining_instr_bytes, available_headroom // 4)
+    return budget if budget >= _MIN_BATCH_INVENTORY_BYTES else 0
+
+
 def _resolve_batch_inventory_budget(
     context: V6FreshAnalysisContext,
     batch: V6PlannedBatch,
@@ -1874,15 +1895,10 @@ def _resolve_batch_inventory_budget(
     )
     service = context.service
     service_ceiling = _resolve_service_prompt_ceiling(service)
-    max_cap = (
-        _MAX_BATCH_INVENTORY_BYTES_SMALL
-        if service_ceiling <= 65_536
-        else _MAX_BATCH_INVENTORY_BYTES_LARGE
-    )
     if not (hasattr(service, "_format_prompt") and hasattr(service, "stages")):
         if context.batch_inventory_max_bytes is not None:
             return min(context.batch_inventory_max_bytes, remaining_instr)
-        return min(max_cap, remaining_instr)
+        return min(_max_inventory_cap_for_ceiling(service_ceiling), remaining_instr)
 
     resolved_idx = batch_index
     if resolved_idx is None:
@@ -1926,7 +1942,11 @@ def _resolve_batch_inventory_budget(
     else:
         current_prompt_bytes = _measure(prior_instructions)
         headroom = max(0, service_ceiling - current_prompt_bytes)
-        budget = min(max_cap, remaining_instr, headroom // 4)
+        budget = _compute_inventory_budget_cap(
+            prompt_ceiling_bytes=service_ceiling,
+            available_headroom=headroom,
+            remaining_instr_bytes=remaining_instr,
+        )
     if budget < _MIN_BATCH_INVENTORY_BYTES:
         return 0
 
@@ -3144,16 +3164,11 @@ def prepare_v6_fresh_analysis_context(
         - max_prior_bytes
         - (2 if max_prior_bytes else 0),
     )
-    max_inventory_cap = (
-        _MAX_BATCH_INVENTORY_BYTES_SMALL
-        if prompt_ceiling_bytes <= 65_536
-        else _MAX_BATCH_INVENTORY_BYTES_LARGE
+    inventory_budget_bytes = _compute_inventory_budget_cap(
+        prompt_ceiling_bytes=prompt_ceiling_bytes,
+        available_headroom=available_headroom,
+        remaining_instr_bytes=remaining_instr_bytes,
     )
-    inventory_budget_bytes = min(
-        max_inventory_cap, remaining_instr_bytes, available_headroom // 4
-    )
-    if inventory_budget_bytes < _MIN_BATCH_INVENTORY_BYTES:
-        inventory_budget_bytes = 0
     sizing_instructions = _pad_sizing_instructions(
         prior_instructions,
         target_additional_bytes=prior_slack + inventory_budget_bytes,
