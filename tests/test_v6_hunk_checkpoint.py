@@ -18,6 +18,7 @@ from review_sensei_github.v6_recovery_ledger import (
     BatchDispatchRecord,
     BatchOutputRecord,
     BatchPlanRecord,
+    GitHubThrottleCheckpoint,
     ResultPartRecord,
     canonical_sha256,
     extract_v6_record_markers,
@@ -537,3 +538,114 @@ class HunkCheckpointTests(_Wave2BHarness):
         _, resumed = self.remaining(412)
         self.assertEqual(resumed["status"], "completed", resumed)
         self.assertEqual(self.seen[3:], [set(range(29, 37))])
+
+    def _run_partial_checkpoint_with_throttle(self, *, post_wake_delay: int):
+        start = self.now
+        self.inner_bytes = 1100
+        self.first_summary_oversized = False
+        waits = []
+        wake_index = []
+        original_handle_app = self.pr.handle_app
+        original_service_run = ReviewService.run
+
+        def timed_service_run(service, request, *args, **kwargs):
+            result = original_service_run(service, request, *args, **kwargs)
+            if self.bad and result.result and result.result.review_status == "partial":
+                # Spend 70s of the 120s deadline before the throttle pause (50s left).
+                self.now += 70
+            elif not self.bad and self.seen and self.seen[-1] == {37}:
+                # Sibling batch {37} on wake consumes post_wake_delay seconds.
+                self.now += post_wake_delay
+            return result
+
+        def reserve_after_partial_attempt(call):
+            status, headers, body = original_handle_app(call)
+            if call["method"] == "POST" and any(
+                isinstance(record, BatchAttemptRecord)
+                for record in extract_v6_record_markers(
+                    (call.get("body") or {}).get("body", "")
+                )
+            ):
+                return (
+                    status,
+                    {
+                        "X-RateLimit-Remaining": "10",
+                        "X-RateLimit-Reset": str(int(start) + 670),
+                    },
+                    body,
+                )
+            return status, headers, body
+
+        def advance_sleep(seconds):
+            waits.append(seconds)
+            wake_index.append(len(self.seen))
+            self.now += seconds
+            self.bad = False
+
+        with (
+            patch.object(ReviewService, "run", timed_service_run),
+            patch.object(
+                self.pr, "handle_app", side_effect=reserve_after_partial_attempt
+            ),
+            patch.object(self, "_sleep", side_effect=advance_sleep),
+        ):
+            rc, outcome = self._invoke_cli("pull_request")
+        self.assertEqual(len(wake_index), 1)
+        return rc, outcome, waits, self.seen[wake_index[0] :]
+
+    def test_partial_hunk_checkpoint_followed_by_throttle_preserves_remaining_deadline(
+        self,
+    ):
+        from review_sensei_github import v6_recovery_engine
+
+        original_execute = v6_recovery_engine.execute_v6_batch
+        wake_windows = []
+
+        def observe_execute(context, batch, *, remaining_provider_calls, window=None):
+            if not self.bad and window is not None:
+                wake_windows.append((batch.batch_id, window.deadline_ms))
+            return original_execute(
+                context,
+                batch,
+                remaining_provider_calls=remaining_provider_calls,
+                window=window,
+            )
+
+        start = self.now
+        with patch.object(
+            v6_recovery_engine, "execute_v6_batch", side_effect=observe_execute
+        ):
+            rc, completed, waits, after_wake = (
+                self._run_partial_checkpoint_with_throttle(post_wake_delay=40)
+            )
+        self.assertEqual((rc, completed["status"]), (0, "completed"), completed)
+        self.assertEqual(waits, [600])
+        self.assertEqual(after_wake, [{37}, {35, 36}])
+        # 120s original deadline - 70s spent before pause = 50s remaining after wake at start+670.
+        expected_deadline_ms = int((start + 720) * 1000)
+        self.assertEqual(
+            [ms for _, ms in wake_windows],
+            [expected_deadline_ms, expected_deadline_ms],
+        )
+        waiting, claim = self.records(GitHubThrottleCheckpoint)
+        self.assertEqual(claim, replace(waiting, claimed=True))
+        self.assertIsNotNone(completed["approval_review_id"])
+
+    def test_partial_hunk_checkpoint_followed_by_throttle_holds_when_wake_exceeds_remaining_deadline(
+        self,
+    ):
+        rc, held, waits, after_wake = self._run_partial_checkpoint_with_throttle(
+            post_wake_delay=60
+        )
+        self.assertEqual(
+            (rc, held["status"], held["diagnostic"]),
+            (1, "hold", "v6_batch_partial:invalid_provider_output"),
+            held,
+        )
+        self.assertEqual(waits, [600])
+        # Only sibling {37} ran on wake; {35, 36} was blocked by the remaining 50s deadline
+        # even though 60s < 120s full timeout.
+        self.assertEqual(after_wake, [{37}])
+        waiting, claim = self.records(GitHubThrottleCheckpoint)
+        self.assertEqual(claim, replace(waiting, claimed=True))
+        self.assertFalse(self.pr.reviews)

@@ -6181,6 +6181,7 @@ class V6RecoveryEngine:
         result_parts: tuple[ResultPartRecord, ...],
         result_manifests: tuple[ResultManifestRecord, ...],
         comment_ids_by_record_id: dict[str, int],
+        verified_throttle_checkpoint: GitHubThrottleCheckpoint | None = None,
     ) -> tuple[
         RecoveryRequest,
         UnresolvedResultRecord | None,
@@ -6216,6 +6217,7 @@ class V6RecoveryEngine:
                 result_manifests=result_manifests,
                 comment_ids_by_record_id=comment_ids_by_record_id,
                 pause_accounting=pause_accounting,
+                verified_throttle_checkpoint=verified_throttle_checkpoint,
             )
         except _ThrottlePausedSignal as paused:
             op_unknown = bool(pause_accounting["op_calls_unknown"])
@@ -6244,6 +6246,7 @@ class V6RecoveryEngine:
         result_manifests: tuple[ResultManifestRecord, ...],
         comment_ids_by_record_id: dict[str, int],
         pause_accounting: dict[str, Any],
+        verified_throttle_checkpoint: GitHubThrottleCheckpoint | None = None,
     ) -> tuple[
         RecoveryRequest,
         UnresolvedResultRecord | None,
@@ -6902,6 +6905,23 @@ class V6RecoveryEngine:
             for bid, checkpoint in checkpoints.items():
                 if not newly_funded(bid):
                     deadline_ms = min(deadline_ms, checkpoint.deadline_ms)
+            if (
+                verified_throttle_checkpoint is not None
+                and within_workflow_window(verified_throttle_checkpoint)
+                and verified_throttle_checkpoint.paused_at * 1000 < deadline_ms
+            ):
+                throttle_wait_ms = (
+                    max(
+                        0,
+                        verified_throttle_checkpoint.eligible_at
+                        - verified_throttle_checkpoint.paused_at,
+                    )
+                    * 1000
+                )
+                deadline_ms = min(
+                    deadline_ms + throttle_wait_ms,
+                    int(now * 1000) + timeout_ms,
+                )
             pending_batches = deque(
                 b
                 for b in context.planned_batches
@@ -8441,6 +8461,7 @@ class V6RecoveryEngine:
             )
             prior_hint = latest_hint
 
+            verified_throttle_checkpoint: GitHubThrottleCheckpoint | None = None
             if self.throttle_ledger is not None:
                 # Bind the very scan used for recovery, including immutable records
                 # written since admission. An earlier preflight cannot vouch for it.
@@ -8461,6 +8482,7 @@ class V6RecoveryEngine:
                             "throttle resume claim missing",
                             diagnostic="v6_throttle_checkpoint_unverified",
                         )
+                    verified_throttle_checkpoint = required
                 self.throttle_ledger.evidence.update(ledger.evidence)
                 self.throttle_ledger.same_head_plans.update(ledger.same_head_plans)
 
@@ -8828,6 +8850,7 @@ class V6RecoveryEngine:
                     result_parts=result_parts,
                     result_manifests=result_manifests,
                     comment_ids_by_record_id=comment_ids_by_record_id,
+                    verified_throttle_checkpoint=verified_throttle_checkpoint,
                 )
                 if batch_hold is not None:
                     return batch_hold
