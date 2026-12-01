@@ -236,10 +236,9 @@ class RecoveryCompleted:
             raise ValueError(
                 "v6 recovery from existing effect must never start a fresh model call"
             )
-        if self.reconciled_after_lost_write and self.model_calls_started > 1:
-            raise ValueError(
-                "v6 recovery after lost write must start at most one model call"
-            )
+        # Note: reconciled_after_lost_write=True may have model_calls_started >= 2
+        # when multi-batch (or multi-call mention) analysis completes before a
+        # lost write during publish is reconciled via readback.
 
 
 @dataclass(frozen=True)

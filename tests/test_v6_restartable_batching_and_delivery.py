@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from review_sensei_github.errors import (
     GitHubHTTPError,
+    GitHubHTTPTransientError,
     GitHubResponseTooLargeError,
 )
 from review_sensei_github.v6_coordinator_client import V6CoordinatorClient
@@ -66,6 +67,7 @@ from review_sensei_github.v6_recovery_ledger import (
     CompletionReceiptRecord,
     DurableHoldRecord,
     UnresolvedResultRecord,
+    WriteIntentRecord,
     WriterOwnershipProof,
     canonical_sha256,
     extract_v6_record_markers,
@@ -5720,6 +5722,302 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
             manifest_rec=tricky_manifest, plan_parts=tricky_parts
         )
         self.assertEqual(rebuilt_tricky, tricky_plan)
+
+    def test_recovery_completed_invariants_allow_multibatch_lost_write_reconciliation(
+        self,
+    ) -> None:
+        receipt = CompletionReceiptRecord(
+            record_id="receipt:op-inv:1",
+            operation_id="op-inv",
+            writer_epoch=1,
+            github_effect_id=9001,
+            payload_sha256="a" * 64,
+            completed_at="2026-11-30T21:00:00Z",
+        )
+        for calls in (0, 1, 2, 4):
+            completed = RecoveryCompleted(
+                operation_id="op-inv",
+                pr_head_sha=HEAD_A,
+                receipt=receipt,
+                github_effect_id=9001,
+                reconciled_from_existing_effect=True,
+                used_pr_resident_result=(calls == 0),
+                model_calls_started=calls,
+                reconciled_after_lost_write=True,
+                operation_model_calls_total=calls,
+            )
+            self.assertEqual(completed.model_calls_started, calls)
+            self.assertTrue(completed.reconciled_after_lost_write)
+            self.assertTrue(completed.reconciled_from_existing_effect)
+
+        # Prior-effect reconciliation without a lost write in this run must still
+        # forbid starting fresh model calls.
+        for bad_calls in (1, 2):
+            with self.assertRaises(ValueError):
+                RecoveryCompleted(
+                    operation_id="op-inv",
+                    pr_head_sha=HEAD_A,
+                    receipt=receipt,
+                    github_effect_id=9001,
+                    reconciled_from_existing_effect=True,
+                    used_pr_resident_result=False,
+                    model_calls_started=bad_calls,
+                    reconciled_after_lost_write=False,
+                )
+
+        # reconciled_after_lost_write=True still requires reconciled_from_existing_effect=True.
+        with self.assertRaises(ValueError):
+            RecoveryCompleted(
+                operation_id="op-inv",
+                pr_head_sha=HEAD_A,
+                receipt=receipt,
+                github_effect_id=9001,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                model_calls_started=2,
+                reconciled_after_lost_write=True,
+            )
+
+        # Non-negative integer invariants remain enforced.
+        for invalid_calls in (-1, True):
+            with self.assertRaises(ValueError):
+                RecoveryCompleted(
+                    operation_id="op-inv",
+                    pr_head_sha=HEAD_A,
+                    receipt=receipt,
+                    github_effect_id=9001,
+                    reconciled_from_existing_effect=True,
+                    used_pr_resident_result=False,
+                    model_calls_started=invalid_calls,  # type: ignore[arg-type]
+                    reconciled_after_lost_write=True,
+                )
+        for invalid_total in (-1, False):
+            with self.assertRaises(ValueError):
+                RecoveryCompleted(
+                    operation_id="op-inv",
+                    pr_head_sha=HEAD_A,
+                    receipt=receipt,
+                    github_effect_id=9001,
+                    reconciled_from_existing_effect=True,
+                    used_pr_resident_result=False,
+                    model_calls_started=2,
+                    reconciled_after_lost_write=True,
+                    operation_model_calls_total=invalid_total,  # type: ignore[arg-type]
+                )
+
+    def test_multibatch_lost_write_reconciles_check_and_lease_to_idle(self) -> None:
+        from types import SimpleNamespace
+
+        from review_sensei_github.v6_fresh_analysis import _load_trusted_configuration
+
+        hunk_a = "src/pa.py#h0:1,1+1,1:" + ("a" * 16)
+        hunk_b = "src/pb.py#h0:1,1+1,1:" + ("b" * 16)
+        diff_a = (
+            "diff --git a/src/pa.py b/src/pa.py\n"
+            "--- a/src/pa.py\n+++ b/src/pa.py\n@@ -1 +1 @@\n-1\n+2\n"
+        )
+        diff_b = (
+            "diff --git a/src/pb.py b/src/pb.py\n"
+            "--- a/src/pb.py\n+++ b/src/pb.py\n@@ -1 +1 @@\n-3\n+4\n"
+        )
+        inv = (
+            {
+                "path": "src/pa.py",
+                "status": "modified",
+                "disposition": "text",
+                "hunk_ids": [hunk_a],
+            },
+            {
+                "path": "src/pb.py",
+                "status": "modified",
+                "disposition": "text",
+                "hunk_ids": [hunk_b],
+            },
+        )
+        inv_sha = canonical_sha256(inv)
+        b0 = V6PlannedBatch(
+            batch_id="batch-000",
+            diff_text=diff_a,
+            diff_sha256=canonical_sha256(diff_a),
+            prompt_bytes=200,
+            paths=("src/pa.py",),
+            primary_hunk_ids=(hunk_a,),
+            parent_hunk_ids=(hunk_a,),
+        )
+        b1 = V6PlannedBatch(
+            batch_id="batch-001",
+            diff_text=diff_b,
+            diff_sha256=canonical_sha256(diff_b),
+            prompt_bytes=200,
+            paths=("src/pb.py",),
+            primary_hunk_ids=(hunk_b,),
+            parent_hunk_ids=(hunk_b,),
+        )
+        budgets_seen: list[int] = []
+
+        now = 1_700_070_000.0
+        pr = _SimulatedPRSurface(head_sha=HEAD_A, enable_v6_post_delivery_graphql=True)
+        pr.native_review_diff = diff_a + diff_b
+        coord = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr)
+        client = V6CoordinatorClient(
+            base_url="https://coordinator.invalid",
+            oidc_token_provider=lambda: "oidc-jwt-token",
+            opener=coord.opener,
+            clock=lambda: now,
+        )
+
+        dropped_once = False
+
+        def _app_with_lost_reply(
+            call: dict[str, Any],
+        ) -> tuple[int, Mapping[str, str], Any]:
+            nonlocal dropped_once
+            if (
+                call["method"] == "POST"
+                and call["path"] == f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews"
+                and not dropped_once
+            ):
+                dropped_once = True
+                status, _headers, body = pr.handle_app(call)
+                assert status in (200, 201) and body is not None
+                # Match GitHub /pulls/{pr}/reviews readback omitting performed_via_github_app.
+                pr.reviews[-1].pop("performed_via_github_app", None)
+                raise GitHubHTTPTransientError("simulated dropped HTTP reply")
+            return pr.handle_app(call)
+
+        with tempfile.TemporaryDirectory() as tmpdir_s:
+            tmpdir = Path(tmpdir_s)
+            policy_dir = tmpdir / "policy"
+            policy_dir.mkdir()
+            (policy_dir / ".reviewsensei.yml").write_text(
+                "schema: 1\ngithub:\n  writes: true\n  reviews: auto-approve\n",
+                encoding="utf-8",
+            )
+            policy_digest, config_digest = compute_trusted_policy_and_config_digests(
+                _load_trusted_configuration(policy_dir),
+                provider_name="openai-compatible",
+                model_name="gpt-4o-mini",
+                environ=filtered_hosted_environ(),
+            )
+
+            def _make_ctx() -> V6FreshAnalysisContext:
+                def _run(req: Any, *, budget: Any = None) -> Any:
+                    budgets_seen.append(budget.max_provider_calls)
+                    target = "src/pa.py" if "src/pa.py" in req.diff else "src/pb.py"
+                    return SimpleNamespace(
+                        outcome=SimpleNamespace(status="complete", provider_calls=1),
+                        result=ReviewResult(
+                            summary=f"Clean {target}",
+                            comments=(),
+                            provider="openai-compatible",
+                            model="gpt-4o-mini",
+                            review_status="complete",
+                        ),
+                    )
+
+                return V6FreshAnalysisContext(
+                    owner=OWNER,
+                    repo=REPO,
+                    pull_request=PR_NUMBER,
+                    pr_title="Multibatch lost write reconciliation",
+                    base_sha=pr.base_sha,
+                    merge_base_sha=pr.base_sha,
+                    head_sha=HEAD_A,
+                    inventory_sha256=inv_sha,
+                    inventory=inv,
+                    non_text_changes=(),
+                    policy_digest=policy_digest,
+                    configuration_digest=config_digest,
+                    max_provider_calls=4,
+                    planned_batches=(b0, b1),
+                    all_expected_hunk_ids=(hunk_a, hunk_b),
+                    sub_hunks_by_parent={},
+                    combined_diff_sha256=canonical_sha256(diff_a + diff_b),
+                    provider_name="openai-compatible",
+                    model_name="gpt-4o-mini",
+                    service=SimpleNamespace(run=_run),
+                )
+
+            outcome_path = tmpdir / "outcome.json"
+            outcome = V6PilotRunner(
+                coordinator=client,
+                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                app_transport_factory=lambda _g: _ScriptedTransport(
+                    _app_with_lost_reply
+                ),
+                clock=lambda: now,
+                sleeper=lambda _s: None,
+                broker_fence_verifier=_fence_verifier,
+            ).run(
+                V6PilotRunConfig(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    head_sha=HEAD_A,
+                    base_sha=pr.base_sha,
+                    operation_id="op-multibatch-lost-write",
+                    capabilities=("review_publish", "check_publish", "thread_resolve"),
+                    run_id=5002,
+                    run_attempt=1,
+                    workflow_sha=WORKFLOW_SHA,
+                    expected_app_id=APP_ID,
+                    expected_bot_login=BOT_LOGIN,
+                    expected_bot_user_id=BOT_USER_ID,
+                    policy_root=policy_dir,
+                    policy_digest=policy_digest,
+                    configuration_digest=config_digest,
+                    outcome_path=outcome_path,
+                    fresh_analysis_context_loader=_make_ctx,
+                )
+            )
+            report = json.loads(outcome_path.read_text(encoding="utf-8"))
+
+        self.assertTrue(dropped_once)
+        self.assertEqual(budgets_seen, [4, 3])
+        self.assertEqual(outcome.status, "completed")
+        self.assertEqual(outcome.coordinator_state, "IDLE")
+        self.assertTrue(outcome.lease_released)
+        self.assertEqual(outcome.model_calls_started, 2)
+        self.assertEqual(outcome.operation_model_calls_total, 2)
+        self.assertIsInstance(outcome.recovery_outcome, RecoveryCompleted)
+        assert isinstance(outcome.recovery_outcome, RecoveryCompleted)
+        self.assertTrue(outcome.recovery_outcome.reconciled_from_existing_effect)
+        self.assertTrue(outcome.recovery_outcome.reconciled_after_lost_write)
+        self.assertFalse(outcome.recovery_outcome.used_pr_resident_result)
+        self.assertEqual(outcome.check_conclusion, "success")
+        self.assertIsNotNone(outcome.check_run_id)
+        self.assertIsNotNone(outcome.approval_review_id)
+        self.assertEqual(len(pr.check_runs), 1)
+        self.assertEqual(pr.check_runs[0]["conclusion"], "success")
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(report["coordinator_state"], "IDLE")
+        self.assertTrue(report["lease_released"])
+        self.assertEqual(report["model_calls_started"], 2)
+        self.assertEqual(report["operation_model_calls_total"], 2)
+        self.assertTrue(report["reconciled_from_existing_effect"])
+        self.assertTrue(report["reconciled_after_lost_write"])
+        self.assertEqual(report["check_conclusion"], "success")
+        self.assertEqual(report["approval_review_id"], outcome.approval_review_id)
+        self.assertEqual([r["state"] for r in pr.reviews], ["COMMENTED", "APPROVED"])
+        receipts = [
+            rec
+            for comment in pr.comments
+            for rec in extract_v6_record_markers(comment["body"], strict=True)
+            if isinstance(rec, CompletionReceiptRecord)
+            and rec.operation_id == "op-multibatch-lost-write"
+        ]
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(receipts[0].github_effect_id, pr.reviews[0]["id"])
+        intents = [
+            rec
+            for comment in pr.comments
+            for rec in extract_v6_record_markers(comment["body"], strict=True)
+            if isinstance(rec, WriteIntentRecord)
+            and rec.operation_id == "op-multibatch-lost-write"
+        ]
+        self.assertEqual(len(intents), 1)
+        self.assertEqual(intents[0].payload_sha256, receipts[0].payload_sha256)
 
 
 if __name__ == "__main__":
