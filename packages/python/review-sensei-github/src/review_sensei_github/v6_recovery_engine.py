@@ -83,6 +83,7 @@ from .v6_pagination import (
 )
 from .v6_recovery_ledger import (
     MAX_MARKER_ENCODED_BYTES,
+    PARTIAL_BATCH_REASONS,
     VALID_BATCH_ATTEMPT_STATUSES,
     VALID_NON_SUBMISSION_PROOF_KINDS,
     AdvisoryProgressHint,
@@ -430,6 +431,75 @@ class _NativeReviewWriter:
     login: str
 
 
+_NON_ANALYSIS_HOLD_BLOCKERS = frozenset(
+    {
+        "ambiguous_write_outcome",
+        "ambiguous_receipt_outcome",
+        "unproved_non_submission_after_intent",
+        "lost_write_outcome_unverified",
+        "v6_ledger_write_unconfirmed",
+        "corrupted_app_ledger_marker",
+        "unresolved_durable_hold",
+        "conflicting_immutable_records",
+        "pr_result_digest_mismatch_with_intent",
+        "stale_detail_receipt_payload_mismatch",
+        "native_review_differs_from_write_intent",
+        "corrupted_pr_unresolved_result_digest",
+        "stale_unpublished_result_inputs_changed",
+        "incomplete_partitioned_result_missing_manifest",
+        "missing_pr_unresolved_result",
+        "missing_required_pr_evidence",
+        "v6_batch_findings_unverified",
+        "v6_lease_slot_continuity_unproved",
+        "v6_event_predecessor_head_changed",
+        "v6_pr_head_mismatch",
+        "corrupted_pr_batch_plan",
+        "v6_mention_prior_analysis_uncertain",
+        "v6_remaining_requires_retained_coverage",
+        "v6_mutation_sanity_bound_exceeded",
+        "v6_fresh_analysis_failed",
+        "v6_batch_provider_calls_unknown",
+        "v6_batch_partial:unknown",
+    }
+)
+
+_ANALYSIS_STOP_HOLD_REASON_CODES = frozenset(
+    {
+        "v6_batch_incomplete_coverage",
+        "ambiguous_batch_inference_outcome",
+        "review_provider_call_budget_exhausted",
+        "v6_batch_continuation_unverified",
+        "v6_batch_inference_failed",
+        "v6_event_binding_invalid",
+        "provider_failed",
+        "invalid_provider_output",
+        "review_provider_format_invalid",
+        "provider_identity_changed",
+        "prompt_budget",
+        "output_budget",
+        "deadline_exceeded",
+        "stage_failed",
+        "no-progress",
+        "transport_retry_exhausted",
+        "provider-call-budget",
+        "provider_call_limit",
+        "discovery-chunk-limit",
+        "planning-deadline-exceeded",
+        "mandatory-context-and-evidence-oversized",
+        "required-evidence-oversized",
+        "required-evidence-missing",
+        "host-context-output-oversized",
+        "host-context-diagnostics-oversized",
+        "scope-expansion-pending",
+        *(
+            f"v6_batch_partial:{reason}"
+            for reason in PARTIAL_BATCH_REASONS
+            if reason != "unknown"
+        ),
+    }
+)
+
+
 @dataclass(frozen=True)
 class _CollectedLedger:
     owners: tuple[OwnerMarkerRecord, ...]
@@ -454,6 +524,35 @@ class _CollectedLedger:
     batch_outputs: tuple[BatchOutputRecord, ...] = ()
     malformed_app_markers: tuple[tuple[int | None, str], ...] = ()
 
+    def _confirmed_batch_attempts(
+        self,
+        hold: DurableHoldRecord,
+        *,
+        plan_sha: str,
+        dispatched: Mapping[tuple[str, int], BatchDispatchRecord],
+    ) -> dict[tuple[str, int], BatchAttemptRecord] | None:
+        """Return unambiguous attempt markers for ``dispatched`` or ``None`` on conflict."""
+        attempts: dict[tuple[str, int], BatchAttemptRecord] = {}
+        for attempt in self.batch_attempts:
+            key = (attempt.batch_id, attempt.attempt)
+            if (
+                attempt.operation_id != hold.operation_id
+                or attempt.plan_sha256 != plan_sha
+                or key not in dispatched
+            ):
+                continue
+            if key in attempts and attempts[key] != attempt:
+                return None
+            if any(
+                output.operation_id == hold.operation_id
+                and output.plan_sha256 == plan_sha
+                and (output.batch_id, output.attempt) == key
+                for output in self.batch_outputs
+            ):
+                return None
+            attempts[key] = attempt
+        return attempts
+
     def prior_analysis_hold(
         self,
         hold: DurableHoldRecord,
@@ -466,12 +565,7 @@ class _CollectedLedger:
     ) -> bool:
         """Scope an old analysis stop to its own plan. Native writes reconcile separately."""
         if (
-            hold.reason_code
-            not in {
-                "v6_batch_incomplete_coverage",
-                "ambiguous_batch_inference_outcome",
-                "review_provider_call_budget_exhausted",
-            }
+            hold.reason_code not in _ANALYSIS_STOP_HOLD_REASON_CODES
             or slot_key != hold.slot_key
             or generation is None
             or hold.generation > generation
@@ -535,34 +629,59 @@ class _CollectedLedger:
             ):
                 return False
             dispatched[key] = d
-        if not dispatched or len(hold.missing_evidence) != 1:
+        if not dispatched:
+            return False
+        if len(hold.missing_evidence) == 2:
+            evidence, diag_evidence = hold.missing_evidence
+            if not evidence.startswith(
+                "batch_attempt:"
+            ) or not diag_evidence.startswith("diagnostic:"):
+                return False
+            attempts = self._confirmed_batch_attempts(
+                hold, plan_sha=plan_sha, dispatched=dispatched
+            )
+            if attempts is None:
+                return False
+            expected_diag = diag_evidence.removeprefix("diagnostic:")
+            return any(
+                a.diagnostic == expected_diag
+                and hold.reason_code != a.diagnostic
+                and not a.diagnostic.startswith("v6_batch_unverified:")
+                and a.diagnostic not in _NON_ANALYSIS_HOLD_BLOCKERS
+                and evidence
+                == (
+                    f"batch_attempt:{a.batch_id}:attempt:{a.attempt}:calls:{a.provider_calls}:status:{a.status}"
+                )
+                for a in attempts.values()
+            )
+        if len(hold.missing_evidence) != 1:
             return False
         evidence = hold.missing_evidence[0]
         if evidence.startswith("batch_attempt:"):
-            attempts: dict[tuple[str, int], BatchAttemptRecord] = {}
-            for attempt in self.batch_attempts:
-                key = (attempt.batch_id, attempt.attempt)
-                if (
-                    attempt.operation_id != hold.operation_id
-                    or attempt.plan_sha256 != plan_sha
-                    or key not in dispatched
-                ):
-                    continue
-                if key in attempts and attempts[key] != attempt:
-                    return False
-                if any(
-                    output.operation_id == hold.operation_id
-                    and output.plan_sha256 == plan_sha
-                    and (output.batch_id, output.attempt) == key
-                    for output in self.batch_outputs
-                ):
-                    return False
-                attempts[key] = attempt
+            attempts = self._confirmed_batch_attempts(
+                hold, plan_sha=plan_sha, dispatched=dispatched
+            )
+            if attempts is None:
+                return False
             return any(
                 a.diagnostic == hold.reason_code
                 and evidence
                 == (
                     f"batch_attempt:{a.batch_id}:attempt:{a.attempt}:calls:{a.provider_calls}:status:{a.status}"
+                )
+                for a in attempts.values()
+            )
+        if hold.reason_code == "v6_batch_continuation_unverified":
+            attempts = self._confirmed_batch_attempts(
+                hold, plan_sha=plan_sha, dispatched=dispatched
+            )
+            if attempts is None:
+                return False
+            return any(
+                a.record_id == evidence
+                and (
+                    a.diagnostic == "v6_batch_continuation_unverified"
+                    or a.confirmed_analysis_stop
                 )
                 for a in attempts.values()
             )
@@ -584,7 +703,11 @@ class _CollectedLedger:
                 used >= plan.max_provider_calls
                 and evidence == f"batch_budget:{used}/{plan.max_provider_calls}"
             )
-        return evidence.startswith("missing reviewed coverage for expected hunk(s):")
+        if hold.reason_code == "v6_batch_incomplete_coverage":
+            return evidence.startswith(
+                "missing reviewed coverage for expected hunk(s):"
+            )
+        return False
 
 
 def _attempt_plan(
