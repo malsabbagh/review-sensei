@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 import time
 from collections.abc import Collection, Iterator, Mapping, Sequence
@@ -64,6 +65,7 @@ from .v6_remaining_review import (
 from .v6_transport import DualCredentialGitHubClient, DualCredentialResponse
 
 _DEFAULT_APP_SLUG = "reviewsensei[bot]"
+_LOGGER = logging.getLogger(__name__)
 _SHA1_40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX_16_64_RE = re.compile(r"^[0-9a-f]{16,64}$")
 _HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -1176,12 +1178,27 @@ def _collect_ledger_snapshot(
     # Checkpoints have no head field. Bind each to its own verified plan,
     # including superseded operations that never wrote a final result.
     planned_hunks = {}
+    batch_paths_by_key: dict[tuple[str, str, str], frozenset[str]] = {}
     for plan in plans:
         digest = canonical_sha256(record_to_dict(plan))
         for batch in plan.batches:
-            planned_hunks[plan.operation_id, digest, batch["batch_id"]] = frozenset(
+            bid = batch.get("batch_id")
+            if not isinstance(bid, str):
+                continue
+            planned_hunks[plan.operation_id, digest, bid] = frozenset(
                 batch["primary_hunk_ids"]
             )
+            raw_paths = batch.get("paths")
+            if isinstance(raw_paths, Sequence) and not isinstance(
+                raw_paths, (str, bytes, bytearray)
+            ):
+                allowed = [p for p in raw_paths if isinstance(p, str)]
+                raw_aliases = batch.get("alias_paths")
+                if isinstance(raw_aliases, Sequence) and not isinstance(
+                    raw_aliases, (str, bytes, bytearray)
+                ):
+                    allowed.extend(p for p in raw_aliases if isinstance(p, str))
+                batch_paths_by_key[plan.operation_id, digest, bid] = frozenset(allowed)
     checkpoint_history = [
         rec
         for rec in all_records
@@ -1253,12 +1270,30 @@ def _collect_ledger_snapshot(
 
     latest_result = unresolved_for_latest[-1] if unresolved_for_latest else None
     for out in checkpoint_history:
+        allowed_paths = batch_paths_by_key.get(
+            (out.operation_id, out.plan_sha256, out.batch_id)
+        )
+        if allowed_paths is None:
+            # Fail closed when a BatchOutputRecord lacks an active plan path scope
+            # so stale or out-of-batch findings are never surfaced unfiltered.
+            _LOGGER.warning(
+                "v6 maintainer snapshot skipping batch output %s for unknown or unscoped batch_id=%r",
+                out.record_id,
+                out.batch_id,
+            )
+            continue
+        is_current = (
+            latest_result is None and current_checkpoints.get(out.batch_id) is out
+        )
         for item in out.findings:
+            if not isinstance(item, Mapping):
+                continue
+            if item.get("path") not in allowed_paths:
+                continue
             _add_finding_dict(
                 item,
                 target_head=head_sha,
-                current=latest_result is None
-                and current_checkpoints.get(out.batch_id) is out,
+                current=is_current,
             )
 
     for u in unresolved_all:

@@ -1281,7 +1281,16 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
                 },
             ),
         )
-        plan = _one_batch_plan("op-old")
+        plan = replace(
+            _one_batch_plan("op-old"),
+            batches=(
+                {
+                    "batch_id": "batch-1",
+                    "primary_hunk_ids": ["h1"],
+                    "paths": ["report.txt"],
+                },
+            ),
+        )
         output = BatchOutputRecord(
             record_id="old-checkpoint",
             operation_id=plan.operation_id,
@@ -2400,6 +2409,266 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         )
         self.assertTrue(still_adoptable.applied)
         self.assertEqual(still_adoptable.resolved_fingerprints, (adopted_fp,))
+
+    def test_status_ignores_out_of_batch_findings_in_batch_output_record(self) -> None:
+        plan = BatchPlanRecord(
+            record_id="plan:oob",
+            operation_id="op-oob",
+            base_sha=BASE_SHA,
+            merge_base_sha=BASE_SHA,
+            pr_head_sha=HEAD_A,
+            inventory_sha256="a" * 64,
+            policy_digest="b" * 64,
+            configuration_digest="c" * 64,
+            max_provider_calls=4,
+            batches=(
+                {
+                    "batch_id": "batch-1",
+                    "primary_hunk_ids": ["h1"],
+                    "paths": ["src/a.py"],
+                },
+            ),
+        )
+        out_b1 = BatchOutputRecord(
+            record_id="out:oob",
+            operation_id="op-oob",
+            batch_id="batch-1",
+            plan_sha256=canonical_sha256(record_to_dict(plan)),
+            hunk_ids_reviewed=("h1",),
+            findings=(
+                {
+                    "path": "src/a.py",
+                    "line": 1,
+                    "side": "RIGHT",
+                    "body": "In-batch real blocker",
+                    "blocking": True,
+                    "effective_blocking": True,
+                    "needs_human": False,
+                },
+                {
+                    "path": "src/other.py",
+                    "line": None,
+                    "side": "FILE",
+                    "body": "Out-of-batch false blocker",
+                    "blocking": True,
+                    "effective_blocking": True,
+                    "needs_human": False,
+                },
+            ),
+            summary="Batch 1 ok",
+            provider="openai-compatible",
+        )
+        res = execute_v6_maintainer_command(
+            body="@reviewsensei review status",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=[
+                _app_comment(format_v6_record_marker(plan), comment_id=1),
+                _app_comment(format_v6_record_marker(out_b1), comment_id=2),
+            ],
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual(res.action, "status")
+        self.assertIn("Open blocking findings**: 1", res.reply_body)
+
+        # Also assert directly that _collect_ledger_snapshot keeps only src/a.py.
+        from review_sensei_github.v6_maintainer_commands import _collect_ledger_snapshot
+
+        snap = _collect_ledger_snapshot(
+            [
+                (1, APP_ID, plan),
+                (2, APP_ID, out_b1),
+            ],
+            head_sha=HEAD_A,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual([f.path for f in snap.findings_on_head], ["src/a.py"])
+
+        # Unknown batch_id not present in latest_plan fails closed.
+        unknown_batch_out = BatchOutputRecord(
+            record_id="out:unknown-batch",
+            operation_id="op-oob",
+            batch_id="batch-unknown",
+            plan_sha256=canonical_sha256(record_to_dict(plan)),
+            hunk_ids_reviewed=("h1",),
+            findings=(
+                {
+                    "path": "src/a.py",
+                    "line": 1,
+                    "side": "RIGHT",
+                    "body": "Should be ignored because batch_id is unknown",
+                    "blocking": True,
+                    "effective_blocking": True,
+                    "needs_human": False,
+                },
+            ),
+            summary="Unknown batch",
+            provider="openai-compatible",
+        )
+        res_unknown = execute_v6_maintainer_command(
+            body="@reviewsensei review status",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=[
+                _app_comment(format_v6_record_marker(plan), comment_id=1),
+                _app_comment(format_v6_record_marker(unknown_batch_out), comment_id=3),
+            ],
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual(res_unknown.action, "status")
+        self.assertIn("Open blocking findings**: 0", res_unknown.reply_body)
+
+        # A plan batch lacking a valid paths scope also fails closed with a warning.
+        unscoped_plan = replace(
+            plan,
+            record_id="plan:unscoped",
+            operation_id="op-unscoped",
+            batches=({"batch_id": "batch-1", "primary_hunk_ids": ["h1"]},),
+        )
+        unscoped_out = BatchOutputRecord(
+            record_id="out:unscoped-batch",
+            operation_id="op-unscoped",
+            batch_id="batch-1",
+            plan_sha256=canonical_sha256(record_to_dict(unscoped_plan)),
+            hunk_ids_reviewed=("h1",),
+            findings=(
+                {
+                    "path": "src/a.py",
+                    "line": 1,
+                    "side": "RIGHT",
+                    "body": "Should be ignored because batch has no paths scope",
+                    "blocking": True,
+                    "effective_blocking": True,
+                    "needs_human": False,
+                },
+            ),
+            summary="Unscoped batch",
+            provider="openai-compatible",
+        )
+        with self.assertLogs(
+            "review_sensei_github.v6_maintainer_commands", level="WARNING"
+        ) as logs:
+            res_unscoped = execute_v6_maintainer_command(
+                body="@reviewsensei review status",
+                actor="alice",
+                actor_association="OWNER",
+                actor_user_type="User",
+                head_sha=HEAD_A,
+                comments=[
+                    _app_comment(format_v6_record_marker(unscoped_plan), comment_id=4),
+                    _app_comment(format_v6_record_marker(unscoped_out), comment_id=5),
+                ],
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                expected_bot_user_id=BOT_USER_ID,
+            )
+        self.assertEqual(res_unscoped.action, "status")
+        self.assertIn("Open blocking findings**: 0", res_unscoped.reply_body)
+        self.assertTrue(any("batch-1" in msg for msg in logs.output))
+
+        # Rename alias_paths on a batch are honored alongside paths while unrelated paths stay dropped.
+        rename_plan = replace(
+            plan,
+            record_id="plan:rename",
+            operation_id="op-rename",
+            batches=(
+                {
+                    "batch_id": "batch-1",
+                    "primary_hunk_ids": ["h1"],
+                    "paths": ["src/new_a.py"],
+                    "alias_paths": ["src/old_a.py"],
+                },
+            ),
+        )
+        rename_out = BatchOutputRecord(
+            record_id="out:rename",
+            operation_id="op-rename",
+            batch_id="batch-1",
+            plan_sha256=canonical_sha256(record_to_dict(rename_plan)),
+            hunk_ids_reviewed=("h1",),
+            findings=(
+                {
+                    "path": "src/old_a.py",
+                    "line": 1,
+                    "side": "LEFT",
+                    "body": "In-batch finding on renamed old path",
+                    "blocking": True,
+                    "effective_blocking": True,
+                    "needs_human": False,
+                },
+                {
+                    "path": "src/other.py",
+                    "line": None,
+                    "side": "FILE",
+                    "body": "Out-of-batch finding on unrelated path",
+                    "blocking": True,
+                    "effective_blocking": True,
+                    "needs_human": False,
+                },
+            ),
+            summary="Rename batch",
+            provider="openai-compatible",
+        )
+        res_rename = execute_v6_maintainer_command(
+            body="@reviewsensei review status",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=[
+                _app_comment(format_v6_record_marker(rename_plan), comment_id=6),
+                _app_comment(format_v6_record_marker(rename_out), comment_id=7),
+            ],
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual(res_rename.action, "status")
+        self.assertIn("Open blocking findings**: 1", res_rename.reply_body)
+        rename_snap = _collect_ledger_snapshot(
+            [(6, APP_ID, rename_plan), (7, APP_ID, rename_out)],
+            head_sha=HEAD_A,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual(
+            [f.path for f in rename_snap.findings_on_head], ["src/old_a.py"]
+        )
+
+        # Cross-plan miss: an output bound to a superseded unscoped plan fails closed
+        # even when a newer scoped plan defines the same batch_id.
+        with self.assertLogs(
+            "review_sensei_github.v6_maintainer_commands", level="WARNING"
+        ) as cross_logs:
+            res_cross = execute_v6_maintainer_command(
+                body="@reviewsensei review status",
+                actor="alice",
+                actor_association="OWNER",
+                actor_user_type="User",
+                head_sha=HEAD_A,
+                comments=[
+                    _app_comment(format_v6_record_marker(unscoped_plan), comment_id=8),
+                    _app_comment(format_v6_record_marker(unscoped_out), comment_id=9),
+                    _app_comment(format_v6_record_marker(plan), comment_id=10),
+                ],
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                expected_bot_user_id=BOT_USER_ID,
+            )
+        self.assertEqual(res_cross.action, "status")
+        self.assertIn("Open blocking findings**: 0", res_cross.reply_body)
+        self.assertTrue(any("out:unscoped-batch" in msg for msg in cross_logs.output))
 
 
 if __name__ == "__main__":

@@ -2788,9 +2788,10 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             "src/a.py", 2, "Confirm the input length.", needs_human=True
         )
         earlier = ReviewComment(
-            "src/b.py", 2, "Confirm the displayed units.", needs_human=True
+            "src/a.py", 1, "Confirm the displayed units.", needs_human=True
         )
         instance = finding_instance_fingerprint(current)
+        self.assertNotEqual(finding_instance_fingerprint(earlier), instance)
         plan = self._initial_review_plan()
         previous = replace(plan, operation_id="prior-review", record_id="prior-plan")
         batch = previous.batches[0]
