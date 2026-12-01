@@ -6544,11 +6544,11 @@ class V6RecoveryEngine:
         )
         batch_results_by_id: dict[str, Any] = {}
         used_provider_calls = (
-            known_op_calls
+            known_op_calls + prior_window.calls
             if (known_op_calls is not None and not op_calls_unknown)
             else 0
         )
-        deadline_ms: int | None = None
+        verify_deadline_ms: int | None = None
         if context.planned_batches:
             plan_rec, plan_hold = self._ensure_pr_batch_plan(
                 request=scoped_request,
@@ -6956,6 +6956,7 @@ class V6RecoveryEngine:
                     deadline_ms + throttle_wait_ms,
                     int(now * 1000) + timeout_ms,
                 )
+            verify_deadline_ms = deadline_ms
             pending_batches = deque(
                 b
                 for b in context.planned_batches
@@ -7804,11 +7805,13 @@ class V6RecoveryEngine:
                 ),
             )
         remaining_verify_calls = (
-            0 if op_calls_unknown else (prior_window.call_limit - used_provider_calls)
+            0
+            if op_calls_unknown
+            else max(0, prior_window.call_limit - used_provider_calls)
         )
         verify_timeout_seconds: float | None = None
-        if deadline_ms is not None and remaining_verify_calls > 0:
-            remaining_ms = deadline_ms - int(self.now_fn() * 1000)
+        if verify_deadline_ms is not None and remaining_verify_calls > 0:
+            remaining_ms = verify_deadline_ms - int(self.now_fn() * 1000)
             if remaining_ms <= 0:
                 remaining_verify_calls = 0
             else:

@@ -742,7 +742,7 @@ def _covered_paths_from_analysis(analysis: DiffAnalysis) -> tuple[str, ...]:
     paths: list[str] = []
     seen: set[str] = set()
     for rec in analysis.file_records:
-        if rec.binary or not (rec.hunks or rec.added_lines or rec.deleted_lines):
+        if rec.binary or not rec.hunks:
             continue
         for path in rec.coverage_paths:
             if path not in seen:
@@ -751,18 +751,32 @@ def _covered_paths_from_analysis(analysis: DiffAnalysis) -> tuple[str, ...]:
     return tuple(paths)
 
 
+def _is_clean_complete_analysis(diff_text: str, analysis: DiffAnalysis) -> bool:
+    """Return True iff every hunk header in ``diff_text`` closed cleanly with no partial tail."""
+
+    if not analysis.hunk_records:
+        return False
+    hunk_headers = sum(1 for line in diff_text.splitlines() if line.startswith("@@ "))
+    if len(analysis.hunk_records) != hunk_headers:
+        return False
+    last_rec = analysis.file_records[-1] if analysis.file_records else None
+    if last_rec is not None and not last_rec.binary and not last_rec.hunks:
+        return False
+    return True
+
+
 def _bound_incremental_diff_with_paths(
     diff_text: str,
     *,
     max_bytes: int = MAX_PRIOR_VERIFICATION_DIFF_BYTES,
 ) -> tuple[str, tuple[str, ...]]:
-    """Bound unified diff text to ``max_bytes`` UTF-8 bytes and return covered paths."""
+    """Bound unified diff text to ``max_bytes`` UTF-8 bytes at complete hunk boundaries."""
 
     if not isinstance(diff_text, str) or not diff_text.strip() or max_bytes <= 0:
         return "", ()
     if len(diff_text.encode("utf-8")) <= max_bytes:
         analysis = _parse_bounded_diff_analysis(diff_text)
-        if analysis is None:
+        if analysis is None or not _is_clean_complete_analysis(diff_text, analysis):
             return "", ()
         return diff_text, _covered_paths_from_analysis(analysis)
 
@@ -779,26 +793,27 @@ def _bound_incremental_diff_with_paths(
 
     candidate = "".join(kept)
     analysis = _parse_bounded_diff_analysis(candidate)
-    if analysis is not None:
-        covered = _covered_paths_from_analysis(analysis)
-        last_rec = analysis.file_records[-1] if analysis.file_records else None
-        has_trailing_stub = (
-            last_rec is not None
-            and not last_rec.binary
-            and not (last_rec.hunks or last_rec.added_lines or last_rec.deleted_lines)
-        )
-        if not has_trailing_stub:
-            return candidate, covered
+    if analysis is not None and _is_clean_complete_analysis(candidate, analysis):
+        return candidate, _covered_paths_from_analysis(analysis)
 
-    # Trim any incomplete trailing file header back to the last file boundary.
+    # Trim any incomplete trailing hunk or file header back to the last complete hunk boundary.
     for idx in range(len(kept) - 1, 0, -1):
-        if kept[idx].startswith("diff --git "):
-            trimmed = "".join(kept[:idx])
-            if trimmed.strip():
-                trimmed_analysis = _parse_bounded_diff_analysis(trimmed)
-                if trimmed_analysis is not None:
-                    return trimmed, _covered_paths_from_analysis(trimmed_analysis)
-            break
+        line = kept[idx]
+        is_boundary = line.startswith(("@@ ", "diff --git ")) or (
+            line.startswith("--- ")
+            and idx + 1 < len(kept)
+            and kept[idx + 1].startswith("+++ ")
+        )
+        if not is_boundary:
+            continue
+        trimmed = "".join(kept[:idx])
+        if not trimmed.strip():
+            continue
+        trimmed_analysis = _parse_bounded_diff_analysis(trimmed)
+        if trimmed_analysis is not None and _is_clean_complete_analysis(
+            trimmed, trimmed_analysis
+        ):
+            return trimmed, _covered_paths_from_analysis(trimmed_analysis)
     return "", ()
 
 
@@ -1561,11 +1576,15 @@ def reconcile_prior_findings(
     incremental_deleted_lines: Mapping[str, frozenset[int]] = MappingProxyType({}),
     incremental_removed_paths: Collection[str] = (),
     unsupported_paths: Collection[str] = (),
+    explicitly_fixed_fingerprints: Collection[str] = (),
 ) -> FindingHistoryReconciliation:
     """Reconcile prior findings against current review results without false fixes."""
 
     existing_states: dict[str, str] = {
         rec.fingerprint: rec.state for rec in merged_result.finding_lifecycles
+    }
+    explicit_fixed_set = {
+        fp for fp in explicitly_fixed_fingerprints if isinstance(fp, str) and fp
     }
     review_complete = merged_result.review_status == "complete"
     unsupported_set = set(unsupported_paths)
@@ -1617,7 +1636,12 @@ def reconcile_prior_findings(
             continue
 
         existing_state = existing_states.get(pf.fingerprint)
-        if review_complete and existing_state == "fixed":
+        is_explicitly_fixed = existing_state == "fixed" or (
+            pf.fingerprint in explicit_fixed_set
+            and not pf.needs_human
+            and pf.path not in unsupported_set
+        )
+        if review_complete and is_explicitly_fixed:
             prior_states[pf.fingerprint] = "fixed"
             resolved_fps.append(pf.fingerprint)
             resolutions.append(

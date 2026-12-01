@@ -3844,20 +3844,35 @@ def verify_context_carried_forward_fixes(
     """Run bounded diff-grounded fix verification for carried-forward findings."""
 
     if not context.prior_findings:
+        _LOGGER.debug(
+            "v6 carried-forward verification skipped (reason=no_prior_findings)"
+        )
         return frozenset(), 0
     if (
         not context.incremental_changed_paths
         or not context.incremental_diff_text.strip()
     ):
+        _LOGGER.info(
+            "v6 carried-forward verification skipped (reason=missing_incremental_diff)"
+        )
         return frozenset(), 0
     if type(remaining_provider_calls) is not int or remaining_provider_calls < 1:
+        _LOGGER.info(
+            "v6 carried-forward verification skipped (reason=provider_budget_exhausted)"
+        )
         return frozenset(), 0
     provider = getattr(context.service, "provider", None)
     if provider is None or not callable(getattr(provider, "complete", None)):
+        _LOGGER.info(
+            "v6 carried-forward verification skipped (reason=provider_unavailable)"
+        )
         return frozenset(), 0
 
     merged_result = _merge_and_admit_batch_results(context, batch_results)
     if merged_result.review_status != "complete":
+        _LOGGER.info(
+            "v6 carried-forward verification skipped (reason=review_incomplete)"
+        )
         return frozenset(), 0
 
     max_prompt_bytes = MAX_VERIFICATION_PROMPT_BYTES
@@ -3877,7 +3892,7 @@ def verify_context_carried_forward_fixes(
             else budget_timeout
         )
 
-    return verify_carried_forward_prior_findings(
+    verified, verify_calls = verify_carried_forward_prior_findings(
         prior_head_sha=context.prior_head_sha,
         prior_findings=context.prior_findings,
         merged_result=merged_result,
@@ -3895,6 +3910,11 @@ def verify_context_carried_forward_fixes(
         max_prompt_bytes=max_prompt_bytes,
         max_response_bytes=max_response_bytes,
     )
+    if verify_calls == 0:
+        _LOGGER.info(
+            "v6 carried-forward verification skipped (reason=no_eligible_candidates)"
+        )
+    return verified, verify_calls
 
 
 def finalize_v6_fresh_analysis_result(
@@ -3905,37 +3925,6 @@ def finalize_v6_fresh_analysis_result(
     """Merge verified per-batch ``ReviewResult``s into an unresolved envelope payload."""
 
     merged_result = _merge_and_admit_batch_results(context, batch_results)
-
-    if explicitly_fixed_fingerprints and merged_result.review_status == "complete":
-        reported_fps = {
-            finding_lifecycle_for_comment(comment).fingerprint
-            for comment in merged_result.comments
-        }
-        explicit_set = {
-            fp
-            for fp in explicitly_fixed_fingerprints
-            if isinstance(fp, str)
-            and len(fp) == 64
-            and all(ch in "0123456789abcdef" for ch in fp)
-            and fp not in reported_fps
-        }
-        if explicit_set:
-            preserved = [
-                rec
-                for rec in merged_result.finding_lifecycles
-                if rec.fingerprint not in explicit_set
-            ]
-            injected = [
-                FindingLifecycleRecord(fingerprint=fp, state="fixed")
-                for fp in sorted(explicit_set)
-            ]
-            max_records = merged_result.limits.max_comments
-            if len(preserved) + len(injected) > max_records:
-                keep_preserved = max(0, max_records - len(injected))
-                combined = (*preserved[:keep_preserved], *injected[:max_records])
-            else:
-                combined = (*preserved, *injected)
-            merged_result = replace(merged_result, finding_lifecycles=combined)
 
     resolved_fingerprints: tuple[str, ...] = ()
     carried_forward_dicts: tuple[dict[str, Any], ...] = ()
@@ -3949,6 +3938,7 @@ def finalize_v6_fresh_analysis_result(
             incremental_deleted_lines=context.incremental_deleted_lines or {},
             incremental_removed_paths=context.incremental_removed_paths,
             unsupported_paths=_unsupported_context_paths(context),
+            explicitly_fixed_fingerprints=explicitly_fixed_fingerprints,
         )
         merged_result = replace(
             merged_result,
@@ -4074,11 +4064,18 @@ def analyze_v6_context(
         batch_results.append(result)
 
     verify_expected_hunks_reviewed(context, reviewed_hunk_ids)
+    remaining_for_verify = max(0, context.max_provider_calls - calls_used)
     explicitly_fixed_fps, verify_calls = verify_context_carried_forward_fixes(
         context,
         batch_results,
-        remaining_provider_calls=context.max_provider_calls - calls_used,
+        remaining_provider_calls=remaining_for_verify,
     )
+    if verify_calls < 0 or calls_used + verify_calls > context.max_provider_calls:
+        raise V6FreshAnalysisError(
+            "review_provider_call_budget_exhausted",
+            "carried-forward verification exceeded max_provider_calls budget",
+            provider_calls=calls_used + max(0, verify_calls),
+        )
     calls_used += verify_calls
     findings, digests = finalize_v6_fresh_analysis_result(
         context,

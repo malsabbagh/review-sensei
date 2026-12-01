@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Collection, Mapping, Sequence
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
@@ -18,6 +20,7 @@ from review_sensei.validation import (
 )
 
 from .v6_finding_history import (
+    _STOPWORDS,
     MAX_PRIOR_VERIFICATION_DIFF_BYTES,
     PriorFinding,
     _bound_incremental_diff_text,
@@ -34,6 +37,7 @@ MIN_EVIDENCE_EXCERPT_CHARS = 10
 MAX_EVIDENCE_EXCERPT_BYTES = 512
 
 _MAX_CANDIDATE_BODY_CHARS = 600
+_TOKEN_RE = re.compile(r"[a-z0-9_]{3,}")
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -43,6 +47,44 @@ def _normalize_whitespace(text: str) -> str:
 
 def _non_whitespace_count(text: str) -> int:
     return sum(1 for ch in text if not ch.isspace())
+
+
+def _extract_anchor_tokens(text: str) -> frozenset[str]:
+    tokens: set[str] = set()
+    for raw in _TOKEN_RE.findall(text.lower()):
+        if raw not in _STOPWORDS:
+            tokens.add(raw)
+        for part in raw.split("_"):
+            if len(part) >= 3 and part not in _STOPWORDS:
+                tokens.add(part)
+    return frozenset(tokens)
+
+
+def _candidate_anchor_tokens(pf: PriorFinding) -> frozenset[str]:
+    parts = [pf.body, Path(pf.path).stem]
+    if pf.symbol:
+        parts.append(pf.symbol)
+    if pf.evidence_id:
+        parts.append(pf.evidence_id)
+    if pf.defect_kind:
+        parts.append(pf.defect_kind)
+    return _extract_anchor_tokens(" ".join(parts))
+
+
+def _is_trivial_boilerplate_excerpt(excerpt: str) -> bool:
+    meaningful_lines: list[str] = []
+    for raw_line in excerpt.splitlines():
+        stripped = raw_line.lstrip("+- ").strip()
+        if not stripped:
+            continue
+        meaningful_lines.append(stripped)
+    if not meaningful_lines:
+        return True
+    for line in meaningful_lines:
+        if line.startswith(("import ", "from ", "#", "//", "/*", "*")):
+            continue
+        return False
+    return True
 
 
 def _safe_candidate_payload(pf: PriorFinding) -> dict[str, Any]:
@@ -74,8 +116,8 @@ def _parse_normalized_file_diffs(
     diff_text: str,
     *,
     changed_paths: set[str],
-) -> dict[str, str]:
-    """Parse ``diff_text`` and return normalized ``DiffFileRecord.text`` per changed path."""
+) -> dict[str, tuple[str, ...]]:
+    """Parse ``diff_text`` into per-hunk normalized diff bodies keyed by changed path."""
 
     try:
         analysis = analyze_diff(
@@ -100,16 +142,23 @@ def _parse_normalized_file_diffs(
 
     per_path: dict[str, list[str]] = {}
     for rec in analysis.file_records:
-        if rec.binary or not (rec.hunks or rec.added_lines or rec.deleted_lines):
+        if rec.binary or not rec.hunks:
+            continue
+        hunk_bodies: list[str] = []
+        for hunk in rec.hunks:
+            if not (hunk.added_lines or hunk.deleted_lines):
+                continue
+            hunk_lines = hunk.text.splitlines()
+            body = "\n".join(hunk_lines[1:]) if len(hunk_lines) > 1 else ""
+            norm_body = _normalize_whitespace(body)
+            if norm_body:
+                hunk_bodies.append(norm_body)
+        if not hunk_bodies:
             continue
         for path in rec.coverage_paths:
             if path in changed_paths:
-                per_path.setdefault(path, []).append(rec.text)
-    return {
-        path: _normalize_whitespace("\n".join(parts))
-        for path, parts in per_path.items()
-        if parts
-    }
+                per_path.setdefault(path, []).extend(hunk_bodies)
+    return {path: tuple(hunks) for path, hunks in per_path.items() if hunks}
 
 
 def _render_verification_prompt(
@@ -184,16 +233,16 @@ def _validate_assessments(
     *,
     candidates: Sequence[PriorFinding],
     changed_paths: set[str],
-    normalized_file_diffs: Mapping[str, str],
+    normalized_file_diffs: Mapping[str, tuple[str, ...]],
     max_response_bytes: int,
 ) -> frozenset[str]:
-    """Validate provider JSON response fail-closed against literal per-file diff evidence.
+    """Validate provider JSON response fail-closed against per-hunk diff evidence.
 
     Excerpt matching uses ``_normalize_whitespace`` (collapsing internal
-    whitespace runs into single spaces) so indentation/line-wrapping differences
-    still match verbatim tokens within ``evidence_path``'s rendered diff while
-    cross-file quote spoofing, unverified paths, duplicates, and malformed
-    bounds remain strictly rejected.
+    whitespace runs into single spaces) within a single hunk body so cross-hunk
+    straddling excerpts, trivial import/comment boilerplate, unrelated-file
+    quotes without candidate anchor overlap, unverified paths, duplicates, and
+    malformed bounds are strictly rejected.
     """
 
     if not isinstance(raw_text, str) or not raw_text.strip():
@@ -214,13 +263,13 @@ def _validate_assessments(
     if len(raw_assessments) > max(MAX_VERIFICATION_CANDIDATES * 2, len(candidates) * 2):
         return frozenset()
 
-    candidate_fps = {pf.fingerprint for pf in candidates}
+    candidate_by_fp = {pf.fingerprint: pf for pf in candidates}
     counts: dict[str, int] = {}
     for entry in raw_assessments:
         if not isinstance(entry, Mapping):
             continue
         fp = entry.get("fingerprint")
-        if isinstance(fp, str) and fp in candidate_fps:
+        if isinstance(fp, str) and fp in candidate_by_fp:
             counts[fp] = counts.get(fp, 0) + 1
     duplicate_fps = {fp for fp, count in counts.items() if count > 1}
 
@@ -229,7 +278,7 @@ def _validate_assessments(
         if not isinstance(entry, Mapping):
             continue
         fp = entry.get("fingerprint")
-        if not isinstance(fp, str) or fp not in candidate_fps or fp in duplicate_fps:
+        if not isinstance(fp, str) or fp not in candidate_by_fp or fp in duplicate_fps:
             continue
         if entry.get("status") != "fixed":
             continue
@@ -247,8 +296,8 @@ def _validate_assessments(
             continue
         if validated_path not in changed_paths:
             continue
-        norm_file_diff = normalized_file_diffs.get(validated_path)
-        if not norm_file_diff:
+        hunk_texts = normalized_file_diffs.get(validated_path)
+        if not hunk_texts:
             continue
 
         evidence_excerpt = entry.get("evidence_excerpt")
@@ -258,10 +307,25 @@ def _validate_assessments(
             len(evidence_excerpt.encode("utf-8")) > MAX_EVIDENCE_EXCERPT_BYTES
             or _non_whitespace_count(evidence_excerpt) < MIN_EVIDENCE_EXCERPT_CHARS
             or "<!-- reviewsensei:" in evidence_excerpt
+            or _is_trivial_boilerplate_excerpt(evidence_excerpt)
         ):
             continue
         norm_excerpt = _normalize_whitespace(evidence_excerpt)
-        if not norm_excerpt or norm_excerpt not in norm_file_diff:
+        if not norm_excerpt:
+            continue
+        matching_hunk = next((h for h in hunk_texts if norm_excerpt in h), None)
+        if matching_hunk is None:
+            continue
+
+        candidate = candidate_by_fp[fp]
+        anchors = _candidate_anchor_tokens(candidate)
+        if anchors:
+            if validated_path == candidate.path:
+                if not (anchors & _extract_anchor_tokens(matching_hunk)):
+                    continue
+            elif not (anchors & _extract_anchor_tokens(norm_excerpt)):
+                continue
+        elif validated_path != candidate.path:
             continue
 
         rationale = entry.get("rationale")
@@ -300,8 +364,11 @@ def verify_carried_forward_prior_findings(
 ) -> tuple[frozenset[str], int]:
     """Explicitly verify carried-forward blocking findings against incremental diff text.
 
-    Fail-closed: never raises and never marks ``needs_human`` or unsupported
-    findings as fixed. Consumes at most 1 provider call when all preconditions hold.
+    Fail-closed: never raises on expected provider/validation failures and never
+    marks ``needs_human`` or unsupported findings as fixed. Consumes at most 1
+    provider call when all preconditions hold; once ``provider.complete`` is
+    invoked, ``provider_calls_used`` is ``1`` even if the provider raises an
+    expected transport/completion error or returns malformed output.
     """
 
     if merged_result.review_status != "complete":
