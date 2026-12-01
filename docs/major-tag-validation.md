@@ -45,6 +45,20 @@ records its commit, two wheel hashes, entry results and suite counts. These
 hashes identify the wheels built in that lane. Python publication has its own
 immutable tag, release and attestation evidence.
 
+The Worker and the standalone migration CLI check the generated caller and the
+callable workflow before proposing a v6 setup PR. They verify the annotated tag
+object and read the callable at its peeled commit. A change to either artifact's
+bytes requires updating the paired SHA-256 values in the hosted package's
+`fixtures/v6-setup-contract.json` and the migration skill's bundled copy.
+Run `tests.test_v6_setup_contract` against that source. Its fixtures exercise
+the managed upgrade, invocation bindings, provider secrets and the actual
+planner and runner entry points with a read-only fake GitHub PR.
+
+For a local managed caller, `review-sensei-github setup --public-workflow-tag v6
+--diff` previews the migration. Use `--migrate --write` to apply it in the
+checkout. The local command uses its packaged caller and preserves the repository
+configuration. Hosted execution and promotion follow the qualification above.
+
 ### Published Python channels
 
 For v5 and the other published-wheel channels, the exact stable immutable release tag, Python and site

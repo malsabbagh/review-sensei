@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import base64
 import importlib.util
+import io
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -70,7 +73,7 @@ class MigrateRepoToV6Tests(unittest.TestCase):
         self.assertIn("HTTP 500", err.note or "")
 
         # 3. Already on v6
-        v6_wf = f"jobs:\n  review:\n    uses: {self.mod.V6_REUSABLE_REF}\n"
+        v6_wf = self.mod.RESOURCE_CALLER.read_text()
         with mock.patch.object(
             self.mod,
             "_run",
@@ -112,7 +115,7 @@ class MigrateRepoToV6Tests(unittest.TestCase):
             ["malsabbagh/review-sensei/.github/workflows/review-sensei-run.yml@v5"],
         )
 
-        # 5. Ready to migrate
+        # 5. A custom caller stays operator-owned.
         with mock.patch.object(
             self.mod,
             "_run",
@@ -124,7 +127,7 @@ class MigrateRepoToV6Tests(unittest.TestCase):
             ],
         ):
             ready = self.mod.inspect_repo(self.target, branch="chore/migrate")
-        self.assertEqual(ready.status, "ready_to_migrate")
+        self.assertEqual(ready.status, "unmanaged_workflow")
         self.assertIn("hosted_runner input", ready.custom_overrides)
 
     def test_comment_lines_ignored_in_uses_and_override_detection(self) -> None:
@@ -155,6 +158,18 @@ class MigrateRepoToV6Tests(unittest.TestCase):
             has_uninstall=False,
             custom_overrides=[],
         )
+
+        # The signed-source contract has its own full CLI tests below.
+        self.enterContext(mock.patch.object(self.mod, "_require_v6_contract"))
+
+        def clone(_repo, _base, directory):
+            workflow = directory / self.mod.WORKFLOW_PATH
+            workflow.parent.mkdir(parents=True)
+            workflow.write_bytes(
+                (ROOT / "examples/github-actions/review-sensei-review.yml").read_bytes()
+            )
+
+        self.enterContext(mock.patch.object(self.mod, "_clone_repo", side_effect=clone))
 
         # Pre-existing remote branch skips safely
         with mock.patch.object(
@@ -218,6 +233,176 @@ class MigrateRepoToV6Tests(unittest.TestCase):
             )
         self.assertEqual(created.status, "pr_created")
         self.assertEqual(created.pr_url, "https://github.com/acme/widgets/pull/12")
+
+    def test_apply_entry_checks_actual_pair_before_push_and_preserves_operator_files(
+        self,
+    ):
+        canonical = self.mod.RESOURCE_CALLER.read_bytes().decode()
+        predecessor = (
+            (ROOT / "examples/github-actions/review-sensei-review.yml")
+            .read_bytes()
+            .decode()
+        )
+        callee = (ROOT / self.mod.CONTRACT["workflow_path"]).read_bytes().decode()
+        tag, source = "a" * 40, "b" * 40
+        operator = "schema: 1\ngithub:\n  writes: false\n"
+        bad_template = (
+            Path(self.enterContext(tempfile.TemporaryDirectory())) / "caller.yml"
+        )
+        bad_template.write_text(
+            canonical.replace("      repository_id:", "      model:")
+        )
+        for case, expected in (
+            ("managed", "pr_created"),
+            ("current", "already_v6"),
+            ("custom", "unmanaged_workflow"),
+            ("future", "unmanaged_workflow"),
+            ("edited_during_clone", "unmanaged_workflow"),
+            ("unsigned", "apply_error"),
+            ("wrong_source", "apply_error"),
+            ("wrong_caller", "apply_error"),
+            ("wrong_callee", "apply_error"),
+            ("missing_callee", "apply_error"),
+        ):
+            workflow = {
+                "custom": predecessor + "# operator edit\n",
+                "future": predecessor.replace("setup version: 5", "setup version: 9"),
+                "current": canonical,
+            }.get(case, predecessor)
+            mutations = []
+
+            def clone(_repo, _base, directory):
+                path = directory / self.mod.WORKFLOW_PATH
+                path.parent.mkdir(parents=True)
+                path.write_text(
+                    workflow + ("# changed\n" if case == "edited_during_clone" else "")
+                )
+                (directory / self.mod.CONFIG_PATH).write_text(operator)
+                (directory / self.mod.UNINSTALL_PATH).write_text("# operator cleanup\n")
+
+            def run(args, *, cwd=None, check=True):
+                if args[:3] == ["gh", "repo", "view"]:
+                    return _proc(
+                        args,
+                        stdout=json.dumps(
+                            {
+                                "nameWithOwner": "acme/widgets",
+                                "defaultBranchRef": {"name": "main"},
+                            }
+                        ),
+                    )
+                if args[:2] == ["gh", "api"]:
+                    path = args[2]
+                    if path == "repos/malsabbagh/review-sensei/git/ref/tags/v6":
+                        return _proc(
+                            args,
+                            stdout=json.dumps(
+                                {
+                                    "ref": "refs/tags/v6",
+                                    "object": {"type": "tag", "sha": tag},
+                                }
+                            ),
+                        )
+                    if path == "repos/malsabbagh/review-sensei/git/tags/" + tag:
+                        return _proc(
+                            args,
+                            stdout=json.dumps(
+                                {
+                                    "sha": tag,
+                                    "tag": "v6",
+                                    "verification": {"verified": case != "unsigned"},
+                                    "object": {
+                                        "type": "commit",
+                                        "sha": "main"
+                                        if case == "wrong_source"
+                                        else source,
+                                    },
+                                }
+                            ),
+                        )
+                    if (
+                        path
+                        == "repos/malsabbagh/review-sensei/contents/"
+                        + self.mod.CONTRACT["workflow_path"]
+                        + "?ref="
+                        + source
+                    ):
+                        if case != "missing_callee":
+                            return _proc(
+                                args,
+                                stdout=_b64(
+                                    callee.replace("type: string", "type: number", 1)
+                                    if case == "wrong_callee"
+                                    else callee
+                                ),
+                            )
+                    elif (
+                        path
+                        == "repos/acme/widgets/contents/"
+                        + self.mod.WORKFLOW_PATH
+                        + "?ref=main"
+                    ):
+                        return _proc(args, stdout=_b64(workflow))
+                    elif (
+                        path
+                        == "repos/acme/widgets/contents/"
+                        + self.mod.CONFIG_PATH
+                        + "?ref=main"
+                    ):
+                        return _proc(args, stdout=_b64(operator))
+                    elif (
+                        path
+                        != "repos/acme/widgets/contents/"
+                        + self.mod.UNINSTALL_PATH
+                        + "?ref=main"
+                        and path
+                        != "repos/acme/widgets/git/ref/heads/" + self.mod.DEFAULT_BRANCH
+                    ):
+                        self.fail(f"unexpected API read: {path}")
+                    return _proc(args, returncode=1, stderr="Not Found (HTTP 404)")
+                if args[:3] == ["gh", "pr", "list"]:
+                    return _proc(args, stdout="")
+                if args[:2] == ["git", "config"]:
+                    return _proc(args, stdout="fixture")
+                if args[:2] in (
+                    ["git", "checkout"],
+                    ["git", "add"],
+                    ["git", "commit"],
+                    ["git", "push"],
+                ) or args[:3] == ["gh", "pr", "create"]:
+                    mutations.append(args)
+                    if args[:2] == ["git", "push"]:
+                        self.assertEqual(
+                            (cwd / self.mod.WORKFLOW_PATH).read_bytes(),
+                            canonical.encode(),
+                        )
+                        self.assertEqual(
+                            (cwd / self.mod.CONFIG_PATH).read_text(), operator
+                        )
+                        self.assertEqual(
+                            (cwd / self.mod.UNINSTALL_PATH).read_text(),
+                            "# operator cleanup\n",
+                        )
+                    return _proc(args, stdout="https://github.com/acme/widgets/pull/8")
+                self.fail(f"unexpected command: {args}")
+
+            with (
+                self.subTest(case=case),
+                mock.patch.object(
+                    self.mod,
+                    "RESOURCE_CALLER",
+                    bad_template
+                    if case == "wrong_caller"
+                    else self.mod.RESOURCE_CALLER,
+                ),
+                mock.patch.object(self.mod, "_run", side_effect=run),
+                mock.patch.object(self.mod, "_clone_repo", side_effect=clone),
+                redirect_stdout(io.StringIO()) as out,
+            ):
+                code = self.mod.main(["--repo", "acme/widgets", "--apply", "--json"])
+                self.assertEqual(json.loads(out.getvalue())[0]["status"], expected)
+                self.assertEqual(code, int(expected == "apply_error"))
+                self.assertEqual(bool(mutations), expected == "pr_created")
 
     def test_discover_owner_repos_and_argparse_default(self) -> None:
         args = self.mod.parse_args(["--scan-owner", "acme"])

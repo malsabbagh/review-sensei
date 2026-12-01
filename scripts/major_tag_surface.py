@@ -63,11 +63,12 @@ def _validate_caller_jobs(
         if workflow_fragment not in job.get("uses", ""):
             continue
         supplied = job.get("with", {})
-        if (
-            not set(supplied) <= set(inputs)
-            or not required_inputs <= set(supplied)
-            or job.get("secrets") == "inherit"
-        ):
+        unknown = set(supplied) - set(inputs)
+        if unknown:
+            raise ValueError(
+                f"caller supplies undeclared workflow input(s): {', '.join(sorted(unknown))}"
+            )
+        if not required_inputs <= set(supplied) or job.get("secrets") == "inherit":
             raise ValueError("caller/reusable invocation or secret contract differs")
         if not set(job.get("secrets", {})) <= set(secrets):
             raise ValueError("caller exposes an undeclared secret")
@@ -84,6 +85,50 @@ def _validate_provider_secrets(call: dict) -> dict:
     } or any(value.get("required") is not False for value in secrets.values()):
         raise ValueError("provider secrets must remain explicitly optional")
     return secrets
+
+
+def _validate_managed_v6_invocation(caller, inputs, secrets):
+    # The managed caller passes GitHub identity and event data. The remaining
+    # invocation values take their defaults in the called source.
+    bindings = {
+        "repository": "${{ github.repository }}",
+        "repository_id": "${{ github.repository_id }}",
+        "pull_request_number": "${{ format('{0}', github.event.pull_request.number || github.event.issue.number || inputs.pull_request_number) }}",
+        "head_sha": "${{ github.event.pull_request.head.sha }}",
+        "head_repository": "${{ github.event.pull_request.head.repo.full_name || inputs.head_repository }}",
+        "event": "${{ github.event_name }}",
+    }
+    required = {"repository", "repository_id", "pull_request_number", "head_sha"}
+    defaults = {
+        "head_repository": "",
+        "event": "pull_request",
+        "operation_id": "",
+        "effect_kind": "pr_review_publish",
+        "hosted_runner": "ubuntu-latest",
+    }
+    if set(inputs) != required | defaults.keys() or any(
+        not isinstance(spec, dict)
+        or spec.get("type") != "string"
+        or spec.get("required") is not (name in required)
+        or spec.get("default") != defaults.get(name)
+        for name, spec in inputs.items()
+    ):
+        raise ValueError(
+            "v6 callable input names, types, requirements or defaults differ"
+        )
+    for job in caller["jobs"].values():
+        if "/.github/workflows/review-sensei-v6.yml@" not in job.get("uses", ""):
+            continue
+        if job.get("with") != bindings:
+            raise ValueError(
+                "v6 caller must forward the managed repository, head, PR and event bindings"
+            )
+        if job.get("secrets") != {
+            name: "${{ secrets." + name + " }}" for name in secrets
+        }:
+            raise ValueError(
+                "v6 caller must forward each named provider secret to itself"
+            )
 
 
 def _validate_v6_surface(
@@ -120,6 +165,7 @@ def _validate_v6_surface(
         ):
             raise ValueError("reusable v6 runner expands repository write permissions")
     if workflow_source:
+        _validate_managed_v6_invocation(caller, inputs, secrets)
         _require_v6_source_entry(v6_workflow)
     return _validate_caller_jobs(
         caller,

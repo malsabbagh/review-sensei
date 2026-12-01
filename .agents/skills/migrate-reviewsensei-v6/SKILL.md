@@ -38,14 +38,16 @@ to the official v6 caller defined in
    python3 .agents/skills/migrate-reviewsensei-v6/scripts/migrate_repo_to_v6.py \
      --repo <owner>/<repo-a> --repo <owner>/<repo-b> --dry-run
    ```
-   Check any `overrides=...` warnings (for example `ENABLE_UBICLOUD_HOSTED` or
-   `hosted_runner`), which are dropped when switching to the canonical v6 caller.
+   Only exact recognized managed callers are eligible. An edited caller, including
+   a custom `hosted_runner`, reports `unmanaged_workflow` and keeps its settings.
 
 2. **Open migration PRs (`--apply`):**
    ```bash
    python3 .agents/skills/migrate-reviewsensei-v6/scripts/migrate_repo_to_v6.py \
      --scan-owner <owner> --apply
    ```
+   Apply verifies the signed public tag and the callable workflow bytes at its
+   peeled source, then checks the cloned caller again before editing.
    This creates branch `chore/migrate-reviewsensei-v6`, replaces
    `.github/workflows/review-sensei-review.yml` with
    [review-sensei-review-v6.yml](./resources/review-sensei-review-v6.yml), pushes

@@ -1,5 +1,7 @@
 import { GitHubApi } from "../src/github-api";
 import * as oidc from "../src/oidc";
+import * as setupContent from "../src/setup-content";
+import v6Contract from "../../../packages/python/review-sensei-github/src/review_sensei_github/fixtures/v6-setup-contract.json";
 import worker from "../src/worker";
 import { attestInstallDelivery } from "../src/v6-onboarding";
 import { describe, expect, it, vi } from "vitest";
@@ -38,6 +40,7 @@ import {
 } from "../src/setup-content";
 
 const SHA = "a".repeat(40);
+const V6_SOURCE_WORKFLOW = readFileSync(new URL("../../../.github/workflows/review-sensei-v6.yml", import.meta.url), "utf8");
 const TAG = "v5";
 const BASE_SHA = "b".repeat(40);
 const SETUP_BRANCH = `review-sensei/setup-v5-${BASE_SHA.slice(0, 12)}-${TAG}`;
@@ -113,6 +116,8 @@ class FakeGitHub {
   readonly installationGenerationMatches = vi.fn(async (_repo: string, installationId: number, createdAt: number) =>
     installationId === this.liveInstallationId && createdAt === this.liveInstallationCreatedAt);
   readonly publicWorkflowRuntimeShas = vi.fn(async () => ({ refSha: "e".repeat(40), commitSha: "f".repeat(40) }));
+  publicCallee: string | null = V6_SOURCE_WORKFLOW;
+  publicTagVerified = true;
   repositoryId = 101;
   repositoryIds = new Map<string, number>();
   setupHistory: unknown[] = [];
@@ -139,6 +144,15 @@ class FakeGitHub {
 
   async request(method: string, path: string, _token: string, requestBody?: Record<string, unknown>) {
     this.requests.push({ method, path, body: requestBody });
+    if (method === "GET" && path === "/repos/malsabbagh/review-sensei/git/tags/" + "e".repeat(40)) {
+      return { status: 200, data: { sha: "e".repeat(40), tag: "v6", object: { type: "commit", sha: "f".repeat(40) },
+        verification: { verified: this.publicTagVerified } } };
+    }
+    if (method === "GET" && path === "/repos/malsabbagh/review-sensei/contents/.github/workflows/review-sensei-v6.yml?ref=" + "f".repeat(40)) {
+      return this.publicCallee === null ? { status: 404, data: null } : {
+        status: 200, data: { type: "file", encoding: "base64", content: Buffer.from(this.publicCallee).toString("base64") },
+      };
+    }
     if (method === "GET" && /^\/repos\/acme\/(widgets|one|two)$/.test(path)) {
       return { status: 200, data: { default_branch: "main", id: this.repositoryIds.get(path) ?? this.repositoryId, fork: this.fork } };
     }
@@ -1571,6 +1585,61 @@ describe("v6 onboarding for post-cutover installation events", () => {
       retry.branchFiles[CONFIG_PATH] = branchConfig;
       expect(await new GitHubSetupService(gaEnv, retry).process(delivery())).toMatchObject([{ status }]);
       expect(retry.requests.some(r => r.path.endsWith("/git/trees"))).toBe(false);
+    }
+  });
+
+  it("upgrades the same retained managed callers as the CLI, preserving the root policy on retry", async () => {
+    const envV6 = { ...env(), V6_WORKFLOW_TAG: "v6" };
+    for (const [name, sha] of Object.entries(v6Contract.managed_predecessors)) {
+      const path = name === "review-sensei-review.yml" ? "../../../examples/github-actions/" : "../fixtures/";
+      const previous = readFileSync(new URL(path + name, import.meta.url), "utf8");
+      expect(createHash("sha256").update(previous).digest("hex")).toBe(sha);
+      const fake = new FakeGitHub();
+      fake.files[SETUP_FILE_PATHS[0]] = previous;
+      fake.files[SETUP_FILE_PATHS[1]] = "# operator cleanup\n";
+      fake.files[CONFIG_PATH] = "schema: 1\ngithub:\n  writes: false\n";
+      const service = new GitHubSetupService(envV6, fake);
+      expect(await service.process(delivery()), name).toMatchObject([{ status: "created" }]);
+      const tree = fake.requests.find(request => request.path.endsWith("/git/trees"))?.body?.tree as Array<{ path: string; content: string }>;
+      expect(tree.map(file => file.path)).toEqual([SETUP_FILE_PATHS[0]]);
+      expect(createHash("sha256").update(tree[0].content).digest("hex")).toBe(v6Contract.caller_sha256);
+      fake.files[SETUP_FILE_PATHS[0]] = tree[0].content;
+      fake.requests.length = 0;
+      expect(await service.process(delivery())).toMatchObject([{ status: "skipped_current" }]);
+      expect(fake.requests.filter(request => request.method !== "GET")).toEqual([]);
+    }
+  });
+
+  it("refuses an unverified source or incompatible callable before any setup writes", async () => {
+    for (const failure of ["unsigned", "lightweight", "different source", "missing", "type", "retired input", "secret", "BOM"]) {
+      const fake = new FakeGitHub();
+      fake.files[SETUP_FILE_PATHS[0]] = buildSetupFiles("v5")[0].content;
+      if (failure === "unsigned") fake.publicTagVerified = false;
+      if (failure === "lightweight") fake.publicWorkflowRuntimeShas.mockResolvedValue({ commitSha: SHA, refSha: SHA });
+      if (failure === "different source") fake.publicWorkflowRuntimeShas.mockResolvedValue({ commitSha: SHA, refSha: "e".repeat(40) });
+      if (failure === "missing") fake.publicCallee = null;
+      if (failure === "BOM") fake.publicCallee = "\ufeff" + V6_SOURCE_WORKFLOW;
+      if (failure === "type") fake.publicCallee = V6_SOURCE_WORKFLOW.replace("type: string", "type: number");
+      if (failure === "retired input") fake.publicCallee = V6_SOURCE_WORKFLOW.replace("      head_sha:", "      model:");
+      if (failure === "secret") fake.publicCallee = V6_SOURCE_WORKFLOW.replace("OPENROUTER_API_KEY:", "OTHER_KEY:");
+      const service = new GitHubSetupService({ ...env(), V6_WORKFLOW_TAG: "v6" }, fake);
+      await expect(service.process(delivery()), failure).rejects.toThrow();
+      expect(fake.requests.filter(request => request.method !== "GET"), failure).toEqual([]);
+    }
+  });
+
+  it("checks the rendered caller and rejects the legacy workflow on the v6 channel", async () => {
+    const generated = buildV6SetupFiles("v6");
+    const changed = { ...generated[0], content: generated[0].content.replace("      repository_id:", "      model:") };
+    const renderer = vi.spyOn(setupContent, "buildV6SetupFiles").mockReturnValue([changed, ...generated.slice(1)]);
+    try {
+      for (const runtime of [{ ...env(), V6_WORKFLOW_TAG: "v6" }, { ...env(), PUBLIC_WORKFLOW_TAG: "v6" }]) {
+        const fake = new FakeGitHub();
+        await expect(new GitHubSetupService(runtime, fake).process(delivery())).rejects.toThrow("v6_setup_caller_contract_mismatch");
+        expect(fake.requests.filter(request => request.method !== "GET")).toEqual([]);
+      }
+    } finally {
+      renderer.mockRestore();
     }
   });
 
