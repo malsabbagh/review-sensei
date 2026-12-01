@@ -385,7 +385,7 @@ class InstalledWorkflowTests(unittest.TestCase):
         with patch.dict(os.environ, env), redirect_stdout(io.StringIO()):
             if plan:
                 run_planner()
-                return (self.tmp / "output").read_text()
+                return (self.tmp / "output").read_text(encoding="utf-8")
             run_v6_pilot_cli(
                 [
                     "--repository",
@@ -412,7 +412,7 @@ class InstalledWorkflowTests(unittest.TestCase):
                     *extra_args,
                 ]
             )
-        return json.loads((self.tmp / "result.json").read_text())
+        return json.loads((self.tmp / "result.json").read_text(encoding="utf-8"))
 
     def check_mention(self, kind):
         result = self.invoke(kind)
@@ -581,8 +581,13 @@ class InstalledWorkflowTests(unittest.TestCase):
                 self.assertEqual(result["model_calls_started"], 1)
                 self.assertEqual(check.call_args.kwargs["analysis_head_sha"], HEAD_A)
                 self.assertEqual(self.pr.comments, [])
-            self.assertIn("updated value", (self.tmp / "summary").read_text())
-            config.write_text("schema: 1\ngithub:\n  writes: true\n  mentions: false\n")
+            self.assertIn(
+                "updated value", (self.tmp / "summary").read_text(encoding="utf-8")
+            )
+            config.write_text(
+                "schema: 1\ngithub:\n  writes: true\n  mentions: false\n",
+                encoding="utf-8",
+            )
             self.assertEqual(
                 self.invoke("issue_comment")["diagnostic"],
                 "v6_policy_mentions_disabled",
@@ -915,7 +920,7 @@ class InstalledWorkflowTests(unittest.TestCase):
         self.assertIn(f"head_sha={HEAD_A}", self.invoke("workflow_dispatch", plan=True))
         self.assertIn(
             "runner_kind=local",
-            (self.tmp / "output").read_text(),
+            (self.tmp / "output").read_text(encoding="utf-8"),
         )
         batch = V6PlannedBatch(
             "batch-000",

@@ -556,7 +556,7 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
                 )
                 self.assertIn(
                     "approval_thread_classification_unverified",
-                    (self.tmp / "summary").read_text(),
+                    (self.tmp / "summary").read_text(encoding="utf-8"),
                 )
                 self.assertNotIn("approval_review_id", outcome)
                 self.assertEqual(outcome["model_calls_started"], 0)
@@ -629,7 +629,8 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             "approval_review_receipt_unverified", outcome["post_delivery_diagnostics"]
         )
         self.assertIn(
-            "approval_review_receipt_unverified", (self.tmp / "summary").read_text()
+            "approval_review_receipt_unverified",
+            (self.tmp / "summary").read_text(encoding="utf-8"),
         )
         self.assertEqual([r["state"] for r in self.pr.reviews], ["COMMENTED"])
 
@@ -1160,14 +1161,19 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
     def test_verify_reestablishes_review_after_trusted_policy_changes(self) -> None:
         self._seed_review_envelope_and_thread(comments=())
         config_path = self.tmp / ".reviewsensei.yml"
-        config_path.write_text(config_path.read_text() + "  automatic_reviews: false\n")
+        config_path.write_text(
+            config_path.read_text(encoding="utf-8") + "  automatic_reviews: false\n",
+            encoding="utf-8",
+        )
         self._verify_changed_inputs()
 
     def test_verify_reestablishes_review_after_trusted_config_changes(self) -> None:
         self._seed_review_envelope_and_thread(comments=())
         config_path = self.tmp / ".reviewsensei.yml"
         config_path.write_text(
-            config_path.read_text() + "inference:\n  model: fixture-model\n"
+            config_path.read_text(encoding="utf-8")
+            + "inference:\n  model: fixture-model\n",
+            encoding="utf-8",
         )
         self._verify_changed_inputs()
 
@@ -1289,7 +1295,9 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertEqual(
             outcome["post_delivery_diagnostics"], ["approval_evaluation_unavailable"]
         )
-        self.assertNotIn("private fixture text", (self.tmp / "summary").read_text())
+        self.assertNotIn(
+            "private fixture text", (self.tmp / "summary").read_text(encoding="utf-8")
+        )
         self.assertEqual([r["state"] for r in self.pr.reviews], ["COMMENTED"])
 
     def test_unlabelled_approval_requires_the_verified_review_writer_id(self) -> None:
@@ -1876,12 +1884,13 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         instances = self._seed_review_envelope_and_thread(comments=comments)
         first, second = (t["comments"]["nodes"][0] for t in self.pr.review_threads)
         for root, comment in zip((first, second), comments):
-            prose, _, group = root["body"].rsplit("\n\n", 2)
-            self.assertEqual(prose, comment.body)
+            _, _, group = root["body"].rsplit("\n\n", 2)
             self.assertIn("human=true", group)
-            root["body"] = f"{prose}\n\n{group}"
-        first["body"] = first["body"].replace(
-            "\n\n", "\n\n<!-- reviewsensei:instance:v1 incomplete -->\n\n"
+            # Group-only v2 roots predate the styled and instance-marked writer.
+            root["body"] = f"{comment.body}\n\n{group}"
+        prose, group = first["body"].rsplit("\n\n", 1)
+        first["body"] = (
+            f"{prose}\n\n<!-- reviewsensei:instance:v1 incomplete -->\n\n{group}"
         )
         targets = " ".join(assign_finding_identifiers(instances).values())
         self.source_comment.update(id=726, body=f"@reviewsensei override {targets}")
@@ -1899,7 +1908,7 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         )
         self.assertIn(
             "could not be matched to the individually assessed finding",
-            (self.tmp / "summary").read_text(),
+            (self.tmp / "summary").read_text(encoding="utf-8"),
         )
 
     def test_current_disposition_keeps_historical_marker_without_its_receipt_open(
@@ -2372,7 +2381,7 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
                     self.assertEqual(held["missing_evidence"], [result.record_id])
                     self.assertIn(
                         "v6_batch_findings_unverified",
-                        (self.tmp / "summary").read_text(),
+                        (self.tmp / "summary").read_text(encoding="utf-8"),
                     )
                     check_summary = self.pr.check_runs[-1]["output"]["summary"]
                     self.assertIn("v6_batch_findings_unverified", check_summary)

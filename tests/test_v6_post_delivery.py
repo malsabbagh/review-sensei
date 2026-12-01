@@ -29,7 +29,11 @@ from review_sensei_github.v6_maintainer_commands import (
     format_maintainer_state_comment,
     load_v6_maintainer_state,
 )
-from review_sensei_github.v6_post_delivery import V6ApprovalWriter, run_v6_post_delivery
+from review_sensei_github.v6_post_delivery import (
+    V6ApprovalWriter,
+    _receipted_review_proof,
+    run_v6_post_delivery,
+)
 from review_sensei_github.v6_recovery_engine import (
     RecoveryCompleted,
     RecoveryHold,
@@ -43,6 +47,7 @@ from review_sensei_github.v6_recovery_ledger import (
     UnresolvedResultRecord,
     WriteIntentRecord,
     canonical_sha256,
+    extract_v6_record_markers,
     format_v6_record_marker,
 )
 from review_sensei_github.v6_transport import DualCredentialGitHubClient
@@ -688,51 +693,63 @@ class V6PostDeliveryTests(unittest.TestCase):
         # 1. Eligible -> submits APPROVE once; rerun is idempotent.
         gh = _FakeGitHub()
         client, _, _ = gh.client()
-        out1 = run_v6_post_delivery(
-            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
-            dual_client=client,
-            owner=OWNER,
-            repo=REPO,
-            repository_id=REPO_ID,
-            pull_request=PR_NUMBER,
-            head_sha=HEAD_A,
-            event=GitHubEventKind.PULL_REQUEST,
-            visibility=RepositoryVisibility.PUBLIC,
-            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
-            capabilities=("review_publish", "check_publish"),
-            outcome_status="completed",
-            recovery_outcome=clean_completed,
-            configuration=_config_with_reviews("auto-approve"),
-            expected_app_id=APP_ID,
-            expected_bot_login=BOT_LOGIN,
-            expected_bot_user_id=BOT_USER_ID,
-        )
+
+        def verify_clean():
+            return run_v6_post_delivery(
+                approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+                dual_client=client,
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PUBLIC,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                capabilities=("review_publish", "check_publish"),
+                outcome_status="completed",
+                recovery_outcome=clean_completed,
+                configuration=_config_with_reviews("auto-approve"),
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                expected_bot_user_id=BOT_USER_ID,
+            )
+
+        out1 = verify_clean()
         self.assertIsNotNone(out1.approval_review_id)
         self.assertEqual(len(gh.reviews), 1)
         self.assertEqual(gh.reviews[0]["state"], "APPROVED")
-
-        out2 = run_v6_post_delivery(
-            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
-            dual_client=client,
-            owner=OWNER,
-            repo=REPO,
-            repository_id=REPO_ID,
-            pull_request=PR_NUMBER,
-            head_sha=HEAD_A,
-            event=GitHubEventKind.PULL_REQUEST,
-            visibility=RepositoryVisibility.PUBLIC,
-            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
-            capabilities=("review_publish", "check_publish"),
-            outcome_status="completed",
-            recovery_outcome=clean_completed,
-            configuration=_config_with_reviews("auto-approve"),
-            expected_app_id=APP_ID,
-            expected_bot_login=BOT_LOGIN,
-            expected_bot_user_id=BOT_USER_ID,
+        self.assertEqual(
+            gh.reviews[0]["body"].split("\n\n")[0],
+            f"✅ **ReviewSensei approved** commit `{HEAD_A[:12]}`.",
         )
+
+        out2 = verify_clean()
         self.assertEqual(out2.approval_review_id, out1.approval_review_id)
         self.assertEqual(len(gh.reviews), 1)
         self.assertIn("approval_already_submitted", out2.diagnostics)
+
+        # Reconstruct a pre-upgrade approval at the same head, including both
+        # original digests. It must verify without submitting a second review.
+        legacy_text = f"ReviewSensei approved `{HEAD_A[:12]}`: review complete with no blocking findings or unresolved blocking threads."
+        payload = {"commit_id": HEAD_A, "event": "APPROVE", "body": legacy_text}
+        digest = canonical_sha256(payload)
+        operation = f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A}:approval"
+        payload["body"] += "\n\n" + _effect_tag(operation, digest)
+        gh.reviews[0]["body"] = payload["body"]
+        for saved in gh.comments:
+            (record,) = extract_v6_record_markers(saved["body"])
+            record = replace(record, payload_sha256=digest)
+            if isinstance(record, WriteIntentRecord):
+                record = replace(record, target_digest=canonical_sha256(payload))
+            saved["body"] = format_v6_record_marker(record)
+        self.assertEqual(verify_clean().approval_review_id, out1.approval_review_id)
+        self.assertEqual(len(gh.reviews), 1)
+        self.assertEqual(gh.reviews[0]["body"], payload["body"])
+        gh.reviews[0]["body"] = "Edited\n" + payload["body"]
+        self.assertIn("approval_receipt_ambiguous", verify_clean().diagnostics)
+        self.assertEqual(len(gh.reviews), 1)
+        self.assertEqual(gh.reviews[0]["body"], "Edited\n" + payload["body"])
 
         # 2. Withheld on blocking finding, needs_human, partial coverage, open blocking thread, failed thread scan, and App-authored PR.
         withheld_cases: list[tuple[str, Any, dict[str, Any]]] = [
@@ -1860,6 +1877,10 @@ class V6PostDeliveryTests(unittest.TestCase):
         )
         self.assertEqual(out_cov.check_conclusion, "success")
         self.assertIsNotNone(out_cov.approval_review_id)
+        self.assertEqual(
+            gh_cov.reviews[-1]["body"].split("\n\n")[0],
+            f"✅ **ReviewSensei approved** commit `{HEAD_A[:12]}`.",
+        )
 
         # Mismatched inventory_sha256 keeps check & approval withheld.
         gh_cov_bad_inv = _FakeGitHub()
@@ -2557,6 +2578,156 @@ class V6PostDeliveryTests(unittest.TestCase):
             posted_check["output"]["title"],
             "Required fixes and human decisions remain",
         )
+
+    def test_receipted_review_proof_handles_empty_findings_payload(self) -> None:
+        empty_payload: tuple[Mapping[str, Any], ...] = ()
+        op_id = f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A}:review"
+        digest = canonical_sha256(())
+        intent = WriteIntentRecord(
+            record_id="intent-empty",
+            operation_id=op_id,
+            writer_epoch=1,
+            pr_head_sha=HEAD_A,
+            effect_kind="pr_review_publish",
+            payload_sha256=digest,
+            target_digest=digest,
+            target_location=f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews",
+        )
+        receipt = CompletionReceiptRecord(
+            record_id="receipt-empty",
+            operation_id=op_id,
+            writer_epoch=1,
+            github_effect_id=77,
+            payload_sha256=digest,
+            completed_at="2026-01-01T00:00:00Z",
+        )
+        unresolved = UnresolvedResultRecord(
+            record_id="unresolved-empty",
+            operation_id=op_id,
+            pr_head_sha=HEAD_A,
+            payload_sha256=digest,
+            findings_payload=empty_payload,
+            required_evidence_digests=(),
+        )
+        review = {
+            "id": 77,
+            "state": "COMMENTED",
+            "commit_id": HEAD_A,
+            "body": f"Review\n\n{_effect_tag(op_id, digest)}",
+        }
+        proof = _receipted_review_proof(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            review=review,
+            records=(intent, receipt, unresolved),
+        )
+        self.assertFalse(proof.classified)
+        self.assertEqual(proof.inline_findings, {})
+
+    def test_pre_upgrade_approval_intent_retries_with_exact_legacy_bytes(self) -> None:
+        clean_completed = RecoveryCompleted(
+            operation_id="op-review-legacy",
+            pr_head_sha=HEAD_A,
+            receipt=_receipt("op-review-legacy"),
+            github_effect_id=8106,
+            reconciled_from_existing_effect=False,
+            used_pr_resident_result=False,
+            published_payloads=(_review_envelope(review_status="complete"),),
+        )
+        gh = _FakeGitHub()
+        client, _, _ = gh.client()
+        legacy_text = (
+            f"ReviewSensei approved `{HEAD_A[:12]}`: review complete with no "
+            "blocking findings or unresolved blocking threads."
+        )
+        operation = f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A}:approval"
+        digest = canonical_sha256(
+            {"commit_id": HEAD_A, "event": "APPROVE", "body": legacy_text}
+        )
+        expected_body = f"{legacy_text}\n\n{_effect_tag(operation, digest)}"
+        target_digest = canonical_sha256(
+            {"commit_id": HEAD_A, "event": "APPROVE", "body": expected_body}
+        )
+        from review_sensei_github.v6_coordinator_client import build_v6_slot_key
+        from review_sensei_github.v6_recovery_ledger import (
+            NonSubmissionProofRecord,
+            OwnerMarkerRecord,
+        )
+
+        slot_key = build_v6_slot_key(
+            host="github.com",
+            app_id=APP_ID,
+            installation_id=1,
+            base_repo_id=REPO_ID,
+            pr_number=PR_NUMBER,
+        )
+        prior_intent = WriteIntentRecord(
+            record_id=f"intent:{operation}:1",
+            operation_id=operation,
+            writer_epoch=1,
+            pr_head_sha=HEAD_A,
+            effect_kind="pr_approval_publish",
+            payload_sha256=digest,
+            target_digest=target_digest,
+            target_location=f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews",
+            generation=1,
+        )
+        owner_marker = OwnerMarkerRecord(
+            record_id=f"owner:{operation}:1:1",
+            slot_key=slot_key,
+            generation=1,
+            lease_epoch=1,
+            reservation_id="res-1",
+            operation_id=operation,
+            run_id="5001",
+            run_attempt=1,
+            pr_head_sha=HEAD_A,
+            workflow_sha="c" * 40,
+            acquired_at="2026-01-01T00:00:00Z",
+            expires_at="2026-01-01T01:00:00Z",
+            coordinator_attestation_mac="d" * 64,
+        )
+        non_sub = NonSubmissionProofRecord(
+            record_id=f"non-sub:{operation}:1:1",
+            slot_key=slot_key,
+            generation=1,
+            operation_id=operation,
+            pr_head_sha=HEAD_A,
+            proof_kind="pre_dispatch_terminal_abort",
+            payload_sha256=digest,
+            recorded_at="2026-01-01T00:00:01Z",
+        )
+        for rec in (prior_intent, owner_marker, non_sub):
+            gh.comments.append(
+                {
+                    "id": len(gh.comments) + 1,
+                    "body": format_v6_record_marker(rec),
+                    **_app_meta(),
+                }
+            )
+        out = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(2, 2, lambda *_: None, slot_key=slot_key),
+            dual_client=client,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=clean_completed,
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertIsNotNone(out.approval_review_id, out.diagnostics)
+        self.assertEqual(len(gh.reviews), 1)
+        self.assertEqual(gh.reviews[0]["body"], expected_body)
 
 
 if __name__ == "__main__":

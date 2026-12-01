@@ -138,6 +138,11 @@ from .v6_recovery_ledger import (
     canonical_json_bytes,
     canonical_sha256,
 )
+from .v6_review_presentation import (
+    GITHUB_OVERVIEW_V1,
+    render_inline_finding,
+    render_review_overview,
+)
 from .v6_review_reads import RAW_BLOB_MEDIA, GitBlob, complete_tree_entries
 from .v6_transport import DualCredentialGitHubClient, DualCredentialTransport
 
@@ -2751,9 +2756,13 @@ def v6_inline_comment_body(
     comment: ReviewComment,
     result: ReviewResult,
     publication_scope: tuple[int, int, str, str] | None,
+    *,
+    styled: bool = True,
 ) -> str:
     """Render the exact native body used for publication and receipt verification."""
     if publication_scope is None:
+        # Unscoped rows have no instance marker. Their exact prose is their
+        # readback identity, even when two findings render identically in Markdown.
         return comment.body
     repo_id, pr, head, base = publication_scope
     marker = finding_marker(
@@ -2767,8 +2776,8 @@ def v6_inline_comment_body(
         fingerprint=finding_lifecycle_for_comment(comment).fingerprint,
     )
     # Finding prose is display text. Only the publisher supplies scope.
-    body = comment.body.replace("<!-- reviewsensei:", "&lt;!-- reviewsensei:")
-    return f"{body}\n\n{finding_instance_marker(comment)}\n\n{marker}"
+    suffix = f"\n\n{finding_instance_marker(comment)}\n\n{marker}"
+    return render_inline_finding(comment, suffix, styled=styled)
 
 
 def _review_result_to_unresolved_payload(
@@ -2781,16 +2790,15 @@ def _review_result_to_unresolved_payload(
     prior_head_sha: str | None = None,
     resolved_finding_fingerprints: Sequence[str] = (),
     carried_forward_findings: Sequence[Mapping[str, Any]] = (),
+    advisory: bool = False,
 ) -> tuple[Sequence[Mapping[str, Any]], Sequence[str]]:
     """Convert ``ReviewResult`` into lossless ``UnresolvedResultRecord`` payload and digests."""
 
     targets = {
         comment: FindingTarget.for_comment(comment) for comment in result.comments
     }
-    cf_targets = [
-        carried_forward_target(pf, raw_cf)
-        for pf, raw_cf in parse_carried_forward_findings(carried_forward_findings)
-    ]
+    carried = parse_carried_forward_findings(carried_forward_findings)
+    cf_targets = [carried_forward_target(pf, raw_cf) for pf, raw_cf in carried]
     ids = FindingTargets((*targets.values(), *cf_targets)).identifiers()
     review_body = render_review_markdown(
         result, finding_ids={c: ids[target.instance] for c, target in targets.items()}
@@ -2814,6 +2822,11 @@ def _review_result_to_unresolved_payload(
             )
     envelope: dict[str, Any] = {
         "_v6_review_envelope": V6_REVIEW_ENVELOPE_VERSION,
+        # The saved review_body is also a size-bounded input to verdict reconstruction.
+        # Keep the GitHub overview separate from those original analysis bytes.
+        GITHUB_OVERVIEW_V1: render_review_overview(
+            result, [pf for pf, _ in carried], file_inventory, advisory=advisory
+        ),
         "review_body": review_body,
         "event": "COMMENT",
         "comments": inline_comments,
@@ -3966,6 +3979,7 @@ def finalize_v6_fresh_analysis_result(
     return _review_result_to_unresolved_payload(
         resolved_merged,
         diff_sha256=context.combined_diff_sha256,
+        advisory=context.review_mode == "advisory",
         publication_scope=(
             (
                 context.repository_id,

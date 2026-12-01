@@ -16,8 +16,10 @@ from review_sensei.presentation import (
     escape_markdown_text,
     render_markdown_finding,
 )
+from review_sensei.validation import DEFAULT_REVIEW_LIMITS
 
 from .publication import _FINDING_MARKER_V2_RE, finding_instance_marker
+from .v6_review_presentation import render_inline_finding
 
 _CLASSIFICATION_FIELDS = ("blocking", "effective_blocking", "needs_human", "severity")
 _SavedRow = tuple[ReviewComment, Mapping[str, Any]]
@@ -32,22 +34,23 @@ _RENDERED_SECTION_BREAK = re.compile(
 )
 
 
-def _matches_retained_body(body: str, finding: ReviewComment) -> bool:
+def _matches_retained_body(body: str, finding: ReviewComment, *, styled: bool) -> bool:
     if body == finding.body:
         return True
     # The v6 writer appends two markers to the display text. Recognize only
     # that complete suffix, so extra prose cannot disappear on restoration.
     parts = body.rsplit("\n\n", 2)
-    if len(parts) != 3:
+    marker = _FINDING_MARKER_V2_RE.fullmatch(parts[2]) if len(parts) == 3 else None
+    if marker is None:
         return False
-    marker = _FINDING_MARKER_V2_RE.fullmatch(parts[2])
     return (
-        marker is not None
-        and (marker["blocking"] == "true") == finding.blocks_approval
+        (marker["blocking"] == "true") == finding.blocks_approval
         and (marker["human"] == "true") == finding.needs_human
-        and parts[0]
-        == finding.body.replace("<!-- reviewsensei:", "&lt;!-- reviewsensei:")
         and parts[1] == finding_instance_marker(finding)
+        and body
+        == render_inline_finding(
+            finding, f"\n\n{parts[1]}\n\n{parts[2]}", styled=styled
+        )
     )
 
 
@@ -81,7 +84,7 @@ def _assign_rows(choices: Mapping[int, list[int]]) -> dict[int, int]:
 
 
 def _match_retained_rows(
-    comments: Sequence[tuple[int, dict[str, Any]]], rows: object
+    comments: Sequence[tuple[int, dict[str, Any]]], rows: object, *, styled: bool
 ) -> dict[int, tuple[list[_SavedRow], bool]]:
     """Match all candidates before restoring their display order in the summary."""
     saved: list[_SavedRow] = []
@@ -118,7 +121,11 @@ def _match_retained_rows(
             and isinstance(saved_side, str)
             else []
         )
-        identities = [i for i in sources if _matches_retained_body(body, saved[i][0])]
+        identities = [
+            i
+            for i in sources
+            if _matches_retained_body(body, saved[i][0], styled=styled)
+        ]
         agreeing = [
             i
             for i in identities
@@ -159,11 +166,13 @@ def _unanchored_summary(
     comments: Sequence[tuple[int, dict[str, Any]]],
     rows: object,
     review_body: str,
+    *,
+    styled: bool,
 ) -> str:
     """Retain each unplaced comment, reusing the writer's classified summary row."""
     if not comments:
         return review_body
-    matched = _match_retained_rows(comments, rows)
+    matched = _match_retained_rows(comments, rows, styled=styled)
     rendered_sections = _RENDERED_SECTION_BREAK.split(review_body.rstrip("\n"))
     # The writer strips the assembled summary, so only its final section can
     # lose trailing whitespace from the finding body. Consume it at most once.
@@ -223,6 +232,7 @@ def place_review_comments(
     saved_findings: object,
     load_diff_files: Callable[[], Mapping[str, DiffFileRecord]] | None,
     max_inline: int,
+    styled: bool,
 ) -> tuple[str, list[dict[str, Any]], list[tuple[int, dict[str, Any]]]]:
     """Separate proven single-line comments from body findings and bounded overflow."""
     inline_kept: list[dict[str, Any]] = []
@@ -257,7 +267,11 @@ def place_review_comments(
             file.deleted_lines if side == "LEFT" else file.added_lines
         ):
             unanchored.append((idx, comment))
-        elif len(inline_kept) < max_inline and len(c_body.encode("utf-8")) <= 16_384:
+        elif (
+            len(inline_kept) < max_inline
+            and len(c_body.encode("utf-8"))
+            <= DEFAULT_REVIEW_LIMITS.max_comment_body_bytes
+        ):
             inline_kept.append(
                 {"path": c_path, "line": c_line, "side": side, "body": c_body}
             )
@@ -265,7 +279,7 @@ def place_review_comments(
             overflow_comments.append((idx, comment))
 
     return (
-        _unanchored_summary(unanchored, saved_findings, raw_review_body),
+        _unanchored_summary(unanchored, saved_findings, raw_review_body, styled=styled),
         inline_kept,
         overflow_comments,
     )

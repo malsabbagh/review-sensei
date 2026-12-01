@@ -94,6 +94,7 @@ from .v6_recovery_ledger import (
     redact_secrets,
     verify_app_authored_record,
 )
+from .v6_review_presentation import GITHUB_OVERVIEW_V1, github_review_body
 from .v6_review_reads import RAW_BLOB_MEDIA, ReviewJSONReader, read_git_blob
 from .v6_throttle_resume import (
     ThrottleLedger,
@@ -1447,6 +1448,8 @@ class V6PilotRunner:
                 calls = "unknown"
                 findings, _, calls = analyze_v6_context(context)
                 body = str(findings[0]["review_body"])
+                if isinstance(overview := findings[0].get(GITHUB_OVERVIEW_V1), str):
+                    body = github_review_body(overview, body)
                 review_status = str(findings[0]["review_status"])
             verify()
             data = body.encode("utf-8")
