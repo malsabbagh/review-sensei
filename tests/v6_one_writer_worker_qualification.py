@@ -3918,7 +3918,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self.assertGreater(provider.calls, 0)
         self.assertIn(
             f"model_calls: {partial['model_calls_started']} during this phase",
-            (self.tmp_path / "summary-9801.md").read_text(),
+            (self.tmp_path / "summary-9801.md").read_text(encoding="utf-8"),
         )
         old_calls = provider.calls
         (attempt,) = [r for r in records() if isinstance(r, BatchAttemptRecord)]
@@ -4112,7 +4112,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self.assertGreater(provider.calls, 0)
         self.assertEqual(fresh["model_calls_started"], provider.calls)
         self.assertTrue(provider.saw_expected_diff)
-        summary = (self.tmp_path / "summary-9903.md").read_text()
+        summary = (self.tmp_path / "summary-9903.md").read_text(encoding="utf-8")
         self.assertIn(HEAD_SHA_B, summary)
         self.assertIn("Publication is waiting", summary)
         self.assertIn(f"model_calls: {provider.calls} during this phase", summary)
@@ -4205,7 +4205,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self.assertEqual(
             (conflicting.get("analyzed_head_sha"), conflicting["diagnostic"]),
             (conflict_head, "conflicting_immutable_records"),
-            (self.tmp_path / "summary-9954.md").read_text(),
+            (self.tmp_path / "summary-9954.md").read_text(encoding="utf-8"),
         )
         self.assertGreater(conflicting["model_calls_started"], 0)
 
@@ -4230,7 +4230,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         )
         self.assertIn(
             "coverage for this head is partial",
-            (self.tmp_path / "summary-9955.md").read_text(),
+            (self.tmp_path / "summary-9955.md").read_text(encoding="utf-8"),
         )
         self.assertEqual(pr["reviews"], [review])
         self.assertEqual(self.gh_state.runner_mint_count, mints)
@@ -4728,7 +4728,10 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             if expected_diag is None:
                 self.assertEqual(parsed["status"], "analyzed")
                 self.assertGreater(parsed["model_calls_started"], 0)
-                self.assertIn("ReviewSensei read-only review", sum_p.read_text())
+                self.assertIn(
+                    "ReviewSensei read-only review",
+                    sum_p.read_text(encoding="utf-8"),
+                )
                 with self.gh_state.lock:
                     for method, path in self.gh_state.requests_log[req_before:]:
                         if path.startswith("/repos/"):
