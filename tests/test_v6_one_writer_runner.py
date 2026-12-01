@@ -246,6 +246,7 @@ class _SimulatedCoordinatorStore:
         self.active_token: str | None = None
         self.rollback_blocked = False
         self.analysis_run_by_head: dict[str, str] = {}
+        self.workflow_sha = WORKFLOW_SHA
         self.live_head_sha = HEAD_A
         self.predecessor_terminal = True
         self.drain_revocation_outcome = "204"
@@ -491,7 +492,9 @@ class _SimulatedCoordinatorStore:
                     "owner_run_id": self.owner_run_id,
                     "owner_run_attempt": self.owner_run_attempt,
                     "owner_head_sha": self.owner_head_sha,
-                    "owner_workflow_sha": WORKFLOW_SHA if self.generation else None,
+                    "owner_workflow_sha": self.workflow_sha
+                    if self.generation
+                    else None,
                     "owner_job": "v6-pilot" if self.generation else None,
                     "owner_comment_id": self.owner_comment_id,
                     "owner_record_sha256": None,
@@ -647,7 +650,7 @@ class _SimulatedCoordinatorStore:
             self.state = "ACTIVE"
             self.reservation_id = f"res-{self.generation}-{self.lease_epoch}"
             self.owner_head_sha = payload["head_sha"]
-            self.owner_run_id = "5002"
+            self.owner_run_id = str(self.pr.run_id) if self.pr is not None else "5002"
             self.owner_run_attempt = 1
             now_ms = int(self.clock() * 1000)
             self.acquired_at_ms = now_ms
@@ -945,7 +948,11 @@ class _SimulatedPRSurface:
             and parsed.path == f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews"
         ):
             event_name = str(body.get("event", "COMMENT")).upper()
-            rev_state = "APPROVED" if event_name == "APPROVE" else "COMMENTED"
+            rev_state = {
+                "APPROVE": "APPROVED",
+                "REQUEST_CHANGES": "CHANGES_REQUESTED",
+                "COMMENT": "COMMENTED",
+            }[event_name]
             created_rev = self.add_review(
                 str(body["body"]),
                 commit_id=str(body.get("commit_id", self.head_sha)),
