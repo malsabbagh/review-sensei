@@ -276,7 +276,7 @@ def render_providers_page(manifest: dict[str, Any]) -> str:
 </section>"""
     return _page_shell(
         title="ReviewSensei providers",
-        description="Conservative provider matrix for Ollama local, Ollama Cloud, OpenAI-compatible, and planned OpenRouter support.",
+        description="CLI and workflow configuration, endpoints and credentials for local Ollama, Ollama Cloud, OpenAI-compatible and OpenRouter backends.",
         canonical_path="/providers/",
         current_nav="providers",
         body=body,

@@ -1,22 +1,14 @@
 # ReviewSensei
 
-ReviewSensei is an open-source, provider-neutral AI code review engine. It turns
-unified pull-request diffs into validated summaries and inline findings. Ollama
-is the first supported model provider, with a small adapter seam for additional
-providers later.
+ReviewSensei reviews pull-request diffs and produces a validated summary and
+inline findings. Run it in your repository's GitHub Actions or on your
+workstation. Local Ollama is the default. You can also select Ollama Cloud,
+OpenRouter or an OpenAI-compatible endpoint.
 
-> Alpha: this repository provides an open-source review engine and CLI. The
-> primary usage path is running ReviewSensei in your own GitHub Actions
-> workflow. Setup-v4 callers follow the operator-managed public `v5` tag; the
-> Worker validates that tag before creating the setup PR and the broker resolves
-> it again when issuing a capability. Current callers and Worker use the same
-> purpose-bound authority format; obsolete authority is refused. The example
-> workflow installs exact versioned packages; its
-> [version-specific installation contract](docs/installation.md#github-workflow-example)
-> defines registry requirements and source fallback. Supported paths prove the intended
-> release identity against a compatibility manifest; live canary and `v5`
-> movement remain operator-only. It
-> defaults to a local Ollama endpoint and does not require a hosted backend.
+For GitHub reviews, install the [ReviewSensei App](https://github.com/apps/reviewsensei)
+on the repository and inspect the caller in its setup PR. The `@v5` and `@v6`
+callers have different first-review steps. V6 requires an admitted installation.
+See [First review on GitHub](docs/installation.md#first-review-on-github).
 
 For source-linked sequence diagrams, limits, lens behavior, and valid
 configuration examples, see [Review pipelines and customization](docs/review-pipelines.md).
@@ -52,7 +44,12 @@ For merge-conflict behavior and the automatic-run boundary, see
 
 ## Quick start
 
-ReviewSensei supports Python 3.11, 3.12, 3.13, and 3.14:
+### Review a local branch
+
+Use Python 3.11 through 3.14 and Git. To install the published CLI, use the
+[versioned pip or npm commands](https://reviewsensei.dev/getting-started/#panel-cli).
+To install the core CLI from source, run these commands at the root of a
+ReviewSensei checkout.
 
 ```bash
 python3 -m venv .venv
@@ -61,10 +58,28 @@ python -m pip install .
 review-sensei --version
 ```
 
-The default backend is a local Ollama server using the packaged local model,
-so a local review runs with no credential and no repository setup at all. A
-repository selects its backend in `.reviewsensei.yml` at the repository root,
-and a repository without that file uses the packaged defaults:
+Start Ollama on your workstation and run `ollama pull qwen3.5:4b` once.
+In the repository you want to review, check out a branch with a committed
+change relative to `main`. Use your base branch name if it differs.
+
+```bash
+review-sensei prepare-diff --repository . --base-ref main --head-ref HEAD --output pr.patch
+review-sensei plan --diff pr.patch --json
+review-sensei --diff pr.patch --format json --output review.json
+```
+
+Open `review.json` for the summary and findings. Exit `0` means the review
+completed with no required fixes or required decisions, `1` means it completed
+with required fixes remaining, and `2` means it could not complete or requires
+a human decision (see the [CLI exit contract](docs/public-contracts.md#cli-contract),
+verified in `tests/test_local_cli_contract.py` and
+`tests/test_phase0_lifecycle_contract.py`). This one-shot review uses the
+local model and needs no GitHub identity or session ledger. Before creating a
+session ledger, `review-sensei doctor --json` is expected to report
+`package: pass` and exit `2` for `automation-admission` because that check
+inspects session-backed PR automation rather than one-shot local reviews.
+
+A repository can select its backend in a root `.reviewsensei.yml` file.
 
 ```yaml
 schema: 1
@@ -150,14 +165,7 @@ release tag. See [`docs/installation.md`](docs/installation.md),
 for prerequisites, release ordering, provenance, and version-forward rollback
 guidance.
 
-Generate a bounded diff and review it. The shortest local run needs nothing
-but the diff and a reachable local model server:
-
-```bash
-review-sensei --diff pr.patch
-```
-
-Repository context, learnings, and an explicit change identity are optional:
+Repository context, learnings, and an explicit change identity are optional.
 
 ```bash
 review-sensei prepare-diff \
@@ -674,11 +682,12 @@ network egress path for Ollama deployments.
 
 ## GitHub integration
 
-The GitHub App opens a setup-v5 PR containing a thin caller that follows the
-operator-managed `v5` public git tag. The reusable workflow prefers the
-requested exact package from PyPI and falls back to its executing workflow
-commit only when that package/version is unavailable. Unrelated PyPI
-installation failures remain fatal. Setup creates no repository variables and
+The setup-v5 caller follows the operator-managed `v5` public git tag. Its
+current workflow requires the exact core package from PyPI and permits a
+fallback to its own source for an unavailable hosted package. The v6 runner
+builds both wheels from its executing workflow commit. See the
+[workflow installation contract](docs/installation.md#github-workflow-example).
+Setup creates no repository variables and
 manages 3 generated files: the caller, the uninstall workflow, and the root
 `.reviewsensei.yml` that lists the initial review settings and belongs to the
 operator from the first install on. The

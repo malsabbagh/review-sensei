@@ -44,17 +44,32 @@ review mode. `legacy` is not a valid shadow target.
 The default `merge-focused` policy requires trusted session state for round
 admission. With no configured session ledger, `doctor` reports `status=action`
 and exits 2, even when its package/provider checks pass. `plan` includes
-`session-ledger-required` in `skip_reasons`. Its `status=ready` only says the
-diff was analyzed; it is not admission to execute a review. Supplying valid,
-identity-bound session state is an execution prerequisite, not a reason to
-fall back to legacy. A default setup-v5 install never hits this case on the
-hosted path: its generated workflow passes `--github-session-ledger`, so a
-`status=action` result for a missing ledger means you are running the bare
-local CLI without that flag, not that a hosted install is broken. A local
-review supplies its own ledger only when you ask for one with `--local-session`
-(platform per-user state directory, overridable with `--session-ledger`). These
-diagnostic commands do not initialize or mutate a ledger, reset counters,
-invoke a model, or write to GitHub.
+`session-ledger-required` in `skip_reasons`. Its `status=ready` means it
+could analyze the diff. A one-shot `review-sensei --diff pr.patch` can run
+without a ledger. The v5 Actions workflow supplies its broker-attested
+`--github-session-ledger` (so a missing-ledger `status=action` means you are
+running the bare local CLI without that flag, not that a hosted v5 install is
+broken; see [first-review instructions](installation.md#first-review-on-github)).
+The v6 read-only runner asks the coordinator for admission for the PR head.
+
+For a persistent local review, run the following from a feature branch with
+a prepared `pr.patch`. This example writes session state into a disposable
+directory; use a persistent directory (and your own repository and PR number) to
+keep state across runs.
+
+```bash
+ledger=$(mktemp -d)
+review-sensei --diff pr.patch --local-session --session-ledger "$ledger" \
+  --repository example/project --pull-request 1 \
+  --base-sha "$(git rev-parse main)" --head-sha "$(git rev-parse HEAD)"
+review-sensei doctor --session-ledger "$ledger" \
+  --repository example/project --pull-request 1 --json
+```
+
+On the clean first-review fixture, the first command writes the session ledger
+and the second reports `automation-admission: pass` and exits `0`. For another
+PR or head, read the returned admission reason. The diagnostic commands (`doctor`
+and `plan`) only inspect state without mutating the ledger.
 
 Offline runs do not open sockets. Passing `--network` enables read-only probes
 that distinguish:

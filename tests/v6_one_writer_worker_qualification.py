@@ -4801,7 +4801,9 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             cwd_p = self.tmp_path / f"cwd-56-{tag}"
             cwd_p.mkdir()
             event_args = []
-            event_env = {"OPENAI_API_KEY": PROVIDER_API_KEY}
+            # Event planning (v6_workflow_event) does not consume provider keys;
+            # OPENAI_API_KEY is supplied only to the runner environment below.
+            event_env: dict[str, str] = {}
             if expected_diag is None:
                 event = cwd_p / "event.json"
                 repository = {"full_name": REPO_FULL, "id": REPO_ID, "fork": False}
@@ -4826,6 +4828,53 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                         "GITHUB_REF": "refs/pull/56/merge",
                     }
                 )
+                plan_file = cwd_p / "plan.outputs"
+                plan_env = {
+                    **event_env,
+                    "GITHUB_TOKEN": WF_READ_TOKEN,
+                    "GITHUB_API_URL": f"https://127.0.0.1:{self.gh_port}",
+                    "SSL_CERT_FILE": str(self.ca_pem),
+                    "GITHUB_EVENT_PATH": str(event),
+                    "EVENT_KIND": "pull_request",
+                    "REPOSITORY": REPO_FULL,
+                    "REPOSITORY_ID": str(REPO_ID),
+                    "PULL_REQUEST": "56",
+                    "HEAD_SHA": HEAD_SHA,
+                    "POLICY_ROOT": str(pol_dir),
+                    "GITHUB_OUTPUT": str(plan_file),
+                }
+                subprocess.run(
+                    [
+                        self.venv_python,
+                        "-I",
+                        "-m",
+                        "review_sensei_github.v6_workflow_event",
+                    ],
+                    cwd=cwd_p,
+                    env=plan_env,
+                    check=True,
+                    timeout=30,
+                )
+                self.assertTrue(
+                    plan_file.is_file(),
+                    f"v6_workflow_event did not write GITHUB_OUTPUT file at {plan_file}",
+                )
+                plan: dict[str, str] = {}
+                for raw_line in plan_file.read_text(encoding="utf-8").splitlines():
+                    if not raw_line.strip():
+                        continue
+                    self.assertIn(
+                        "=",
+                        raw_line,
+                        f"unexpected non-key=value line in {plan_file}: {raw_line!r}",
+                    )
+                    key, value = raw_line.split("=", 1)
+                    plan[key] = value
+                self.assertEqual(plan["enabled"], "true")
+                self.assertEqual(plan["head_sha"], HEAD_SHA)
+                self.assertEqual(plan["credential"], "OPENAI_API_KEY")
+                self.assertRegex(plan["plan_sha"], r"^[0-9a-f]{64}$")
+                event_env["V6_EXPECTED_PLAN_SHA"] = plan["plan_sha"]
             res = subprocess.run(
                 self._runner_argv(
                     pr_number=56,
@@ -4839,7 +4888,11 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                 )
                 + event_args,
                 cwd=str(cwd_p),
-                env=self._runner_env(run_id=9601, extra_env=event_env),
+                env=self._runner_env(
+                    run_id=9601,
+                    pr_number=56,
+                    extra_env={**event_env, "OPENAI_API_KEY": PROVIDER_API_KEY},
+                ),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -4851,7 +4904,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                 self.assertEqual(parsed["status"], "analyzed")
                 self.assertGreater(parsed["model_calls_started"], 0)
                 self.assertIn(
-                    "ReviewSensei read-only review",
+                    f"ReviewSensei read-only review of `{HEAD_SHA}`",
                     sum_p.read_text(encoding="utf-8"),
                 )
                 with self.gh_state.lock:
