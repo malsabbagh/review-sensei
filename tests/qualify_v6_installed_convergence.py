@@ -299,7 +299,9 @@ class InstalledPRCase(unittest.TestCase):
         ]
         self.assertEqual(len(approvals), int(eligible), outcome)
         for approval in approvals:
-            self.assertTrue(verify_app_authored_record(approval, expected_app_id=APP_ID))
+            self.assertTrue(
+                verify_app_authored_record(approval, expected_app_id=APP_ID)
+            )
         self.assertEqual(
             outcome.get("approval_review_id"), approvals[0]["id"] if eligible else None
         )
