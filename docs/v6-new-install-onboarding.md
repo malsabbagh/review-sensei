@@ -1,5 +1,13 @@
 # v6 onboarding and v5 migration
 
+**Which route is this?** This runbook is for the optional, receipt-gated rollout
+using `V6_NEW_INSTALL_ONBOARDING`. For the standard installer with
+`V6_WORKFLOW_TAG=v6` and no receipt/allowlist policy, the App proposes an
+official caller with no enrollment header. Follow [First review on
+GitHub](installation.md#first-review-on-github); there is no activation record
+or one-hour drain to create. Both routes still verify the installed repository,
+eligible pull request and pinned workflow before granting coordinator access.
+
 The rollout cutoff applies to the current GitHub App installation. A MAC-verified
 `installation.created` at or after the cutoff can propose v6 for a first install or a
 deliberate reinstall. Continuously installed repositories keep their v5 caller.

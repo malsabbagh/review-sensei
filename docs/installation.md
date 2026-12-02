@@ -14,18 +14,20 @@
    default, or set a compatible model. Set its Actions secret
    (`OLLAMA_API_KEY`, `OPENROUTER_API_KEY`, or `OPENAI_API_KEY`).
    The repository owner supplies runner capacity and pays for inference.
-3. Apply the settings for the caller below to the default branch. For a v6
-   setup PR, inspect the `# ReviewSensei v6 enrollment receipt:` header in
-   `.github/workflows/review-sensei-review.yml` and confirm with the App
-   operator that the receipt is recorded in `V6_NEW_INSTALL_ONBOARDING.activations`,
-   the v5 writer fence is active, and the 1-hour post-`fenced_at` drain window
-   has completed (verified via `/github/v6/lease/status` and v5 write refusal in
-   [installation selection](v6-new-install-onboarding.md#installation-selection)
-   and the [v6 onboarding procedure](v6-new-install-onboarding.md#rollout-sequence))
-   before merging. If merged before admission and drain complete, the runner
-   refuses coordinator access with `v6_lease_unauthorized_tuple`. Once merged,
-   open a **new, non-draft PR from a branch in the same repository** with a
-   small text change.
+3. Inspect the **App-generated caller** before merging the setup PR:
+   - **Standard v6:** `review-sensei-v6.yml@v6` without an enrollment receipt
+     is expected for the standard installer. No per-repository receipt or
+     one-hour wait is required on that route. Keep writes off for a read-only
+     first review. Do not add a receipt or edit a caller to switch routes.
+   - **Receipt-gated v6:** If the generated caller contains a
+     `# ReviewSensei v6 enrollment receipt:` header, have the App operator
+     verify the receipt, v5 writer fence, and full one-hour drain after
+     `fenced_at` **before** merging. See the
+     [operator rollout procedure](v6-new-install-onboarding.md#rollout-sequence).
+   - **v5:** Use the advisory publication settings below. An existing v5
+     caller is not a v6 install.
+4. Merge the setup PR after reviewing its policy, then open a **new, non-draft
+   PR from a branch in the same repository** with a small text change.
 
 | Reusable workflow in the caller | Settings for a first review | Where to look |
 | --- | --- | --- |
@@ -36,16 +38,19 @@ For manual Actions setup on v5, take the **complete caller** from
 [this workflow revision](https://github.com/malsabbagh/review-sensei/blob/40b4f52face3402fc3a9cd51387bde7cf53c3951/examples/github-actions/review-sensei-review.yml).
 It supplies the event filters, required inputs, token permissions and named
 secrets. The caller follows the managed `@v5` tag. Publication requires the
-App installation and its broker. A v6 proposal carries a repository-specific
-enrollment receipt. Its installation and cleanup follow the
+App installation and its broker. A receipt-gated v6 proposal carries a
+repository-specific enrollment receipt. Only that rollout follows the
 [v6 onboarding procedure](v6-new-install-onboarding.md#rollout-sequence).
 
 If the run waits for a runner, check its labels and online status. If the
 planner skips the review, check the caller channel, event, and policy on the
 default branch. If the coordinator holds admission (for example,
 `v6_lease_unauthorized_tuple` in the Actions run summary), ask the App operator
-to verify the setup PR's enrollment receipt, `fenced_at` drain completion, and
-PR head in `V6_NEW_INSTALL_ONBOARDING.activations`.
+to match the installed repository and signed workflow tag to the Actions run.
+Check for a rollback hold or a restricted rollout. On a receipt-gated install also match
+the receipt and the repository to `V6_NEW_INSTALL_ONBOARDING.activations` and
+verify the fence and drain. Compare the Actions run’s head SHA with the current
+PR head on GitHub, not with the installation activation.
 
 ## From npm (launcher)
 

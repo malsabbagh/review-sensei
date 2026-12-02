@@ -7,7 +7,8 @@ OpenRouter or an OpenAI-compatible endpoint.
 
 For GitHub reviews, install the [ReviewSensei App](https://github.com/apps/reviewsensei)
 on the repository and inspect the caller in its setup PR. The `@v5` and `@v6`
-callers have different first-review steps. V6 requires an admitted installation.
+callers have different first-review steps. A standard v6 install has no enrollment
+receipt. If the setup PR includes one, follow the operator-gated rollout instead.
 See [First review on GitHub](docs/installation.md#first-review-on-github).
 
 For source-linked sequence diagrams, limits, lens behavior, and valid

@@ -94,6 +94,26 @@ class GettingStartedSiteTests(unittest.TestCase):
             f"page must reference the source site's release version {SITE_VERSION}",
         )
 
+    def test_npm_copy_block_preserves_the_version_in_static_html(self) -> None:
+        # The public edge treats "cli@0.9.2" like an email. Without the scoped
+        # exception, readers that do not run its decoder see [email protected].
+        block = re.search(r'<pre [^>]*id="cmd-cli-npm">(.*?)</pre>', self.html, re.S)
+        self.assertIsNotNone(block)
+        protected = re.fullmatch(
+            r"<!--email_off-->(.*?)<!--/email_off-->", block[1], re.S
+        )
+        self.assertIsNotNone(
+            protected, "keep the npm example readable without JavaScript"
+        )
+        commands = re.sub(r"<!--.*?-->", "", protected[1], flags=re.S).replace(
+            "\\\n", " "
+        )
+        launches = [shlex.split(line) for line in commands.strip().splitlines()]
+        self.assertEqual(
+            [line[:3] for line in launches],
+            [["npx", "--yes", f"@reviewsensei/cli@{SITE_VERSION}"]] * 3,
+        )
+
     def test_displayed_cli_commands_produce_a_review_on_a_fresh_branch(self) -> None:
         def commands(block_id):
             block = re.search(
