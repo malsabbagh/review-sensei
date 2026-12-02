@@ -109,7 +109,7 @@ def decisions(payload, **choices):
 class GeminiCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
     def setUp(self):
         super().setUp()
-        Path("change.diff").write_text(DIFF, encoding="utf-8")
+        Path("change.diff").write_text(DIFF, encoding="utf-8", newline="\n")
         self.calls = []
         self.review = lambda payload: generation(FINDING)
         self.decide = decisions
@@ -297,7 +297,9 @@ class GeminiCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
 
     def test_questions_name_their_own_candidate_in_a_shared_batch(self):
         Path("change.diff").write_text(
-            DIFF + DIFF.replace("counter.py", "total.py"), encoding="utf-8"
+            DIFF + DIFF.replace("counter.py", "total.py"),
+            encoding="utf-8",
+            newline="\n",
         )
         self.review = lambda _: generation(
             {
