@@ -3618,6 +3618,12 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self._assert_large_diff_resume(69, {"src/large.py": 48}, pause_after=2)
 
     def test_installed_multifile_resumes_exact_hunks_before_approval(self) -> None:
+        self._assert_multifile_resume(max_provider_calls=16)
+
+    def test_installed_multifile_resume_does_not_refund_provider_calls(self) -> None:
+        self._assert_multifile_resume(max_provider_calls=8)
+
+    def _assert_multifile_resume(self, *, max_provider_calls: int) -> None:
         # Identical basenames, offsets and overlapping patch text across files:
         # counts or line numbers alone cannot verify which file was reviewed.
         self._assert_large_diff_resume(
@@ -3629,20 +3635,26 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                 "gamma/data.py": 24,
             },
             pause_after=4,
+            max_provider_calls=max_provider_calls,
         )
 
     def _assert_large_diff_resume(
-        self, number: int, files: dict[str, int], *, pause_after: int
+        self,
+        number: int,
+        files: dict[str, int],
+        *,
+        pause_after: int,
+        max_provider_calls: int | None = None,
     ) -> None:
         pr, headers, hunks = _large_diff_pr(self.gh_state, number, files)
         if len(files) > 1:
             self.assertGreater(len(pr["diff"].encode()), 512 * 1024)
         self.gh_state.check_runs = []
         provider, port = self._start_mock_provider()
-        # The >512 KiB fixture needs more than the default eight calls. Use
-        # the repository's 16-call profile from the outset, never a reset grant.
+        # Both the default-sized allowance and the 16-call profile are set
+        # before the first call; a cold restart must not grant more calls.
         policy = self._write_trusted_policy(
-            "large-file-policy", port, max_provider_calls=16 if len(files) > 1 else None
+            "large-file-policy", port, max_provider_calls=max_provider_calls
         )
         # Put the dispatch, output and throttle checkpoint on a later REST page.
         for n in range(100):
@@ -3750,6 +3762,8 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         (plan,) = records(BatchPlanRecord)
         (ticket,) = records(GitHubThrottleCheckpoint)
         self.assertFalse(ticket.claimed)
+        if max_provider_calls is not None:
+            self.assertEqual(plan.max_provider_calls, max_provider_calls)
         self.assertEqual(first["resume_after_epoch"], ticket.eligible_at)
         # Check the fixture exercised acquisition through the last directory
         # and the changed files' immutable base/head blobs before the wait.
@@ -3792,6 +3806,8 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         if len(files) > 1:
             # The interruption must separate three distinct file states. Also
             # require a mixed-file request, not independent per-file reviews.
+            self.assertGreater(len(partition), 8)
+            self.assertLessEqual(len(partition), 16)
             self.assertEqual(sum(prefix.count(p) == n for p, n in files.items()), 1)
             self.assertEqual(sum(0 < prefix.count(p) < n for p, n in files.items()), 1)
             self.assertEqual(sum(p not in prefix for p in files), len(files) - 2)
@@ -3850,6 +3866,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                     ("hold", "v6_throttle_progress_unverified", 0),
                     held,
                 )
+                self.assertEqual(held["operation_model_calls_total"], "unknown")
                 self.assertEqual(records(GitHubThrottleCheckpoint), [ticket])
                 self.assertEqual(pr["comments"], invalid_comments)
                 self.assertEqual(
@@ -3864,10 +3881,32 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         )
         later_page_ids.clear()
         final = invoke(9170 + len(invalid_reads), 600)
-        self.assertEqual(final["status"], "completed", final)
         self.assertEqual(
             records(GitHubThrottleCheckpoint), [ticket, replace(ticket, claimed=True)]
         )
+        if len(partition) > plan.max_provider_calls:
+            limit = plan.max_provider_calls
+            self.assertEqual(
+                (
+                    final["status"],
+                    final["diagnostic"],
+                    final["operation_model_calls_total"],
+                ),
+                ("hold", "review_provider_call_budget_exhausted", limit),
+                final,
+            )
+            self.assertEqual(
+                (final["model_calls_started"], provider.calls),
+                (limit - pause_after, limit),
+            )
+            self.assertEqual(diffs, expected_diffs[:limit])
+            self.assertEqual(
+                [r.batch_id for r in records(BatchOutputRecord)], batch_ids[:limit]
+            )
+            self.assertEqual((outputs_at_approval, pr["reviews"]), ([], []))
+            self.assertIsNone(final.get("approval_review_id"))
+            return
+        self.assertEqual(final["status"], "completed", final)
         self.assertLessEqual(
             prefix_comments | {checkpoint_comment}, reads_at_call[pause_after]
         )
