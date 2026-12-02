@@ -2298,7 +2298,16 @@ class V6PilotRunner:
                 return self._write_outcome(
                     config,
                     V6PilotRunOutcome(
-                        status="hold", slot_key=slot_key, diagnostic=reason
+                        status="hold",
+                        slot_key=slot_key,
+                        diagnostic=reason,
+                        operation_model_calls_total=_format_operation_calls(
+                            takeover_recon.operation_model_calls_total,
+                            takeover_recon.operation_model_calls_unknown,
+                            fallback=0,
+                        )
+                        if takeover_recon is not None
+                        else 0,
                     ),
                 )
         try:
@@ -2662,6 +2671,8 @@ class V6PilotRunner:
                         ),
                         (),
                     )
+                    # The predecessor spent these calls. Adopting its native
+                    # effect starts zero new calls but does not erase that spend.
                     recovery_outcome = RecoveryCompleted(
                         operation_id=config.operation_id,
                         pr_head_sha=grant.head_sha,
@@ -2674,6 +2685,7 @@ class V6PilotRunner:
                         owner_comment_id=current_gen_owner_cid,
                         receipt_comment_id=adopted_receipt_cid,
                         published_payloads=adopted_payloads,
+                        operation_model_calls_total=takeover_recon.operation_model_calls_total,
                     )
                     receipt_verified_before_release = adopted_receipt_cid is not None
 
