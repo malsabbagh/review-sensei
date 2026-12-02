@@ -3566,9 +3566,20 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             [r.claimed for r in records if isinstance(r, GitHubThrottleCheckpoint)],
             [False, True],
         )
+        review_op = f"v6:{REPO_ID}:{pr}:{HEAD_SHA[:12]}:pr_review_publish"
+        check_op = f"v6:{REPO_ID}:{pr}:{HEAD_SHA}:check"
+        receipts = [r for r in records if isinstance(r, CompletionReceiptRecord)]
+        self.assertEqual(len(receipts), 2)
+        self.assertEqual({r.operation_id for r in receipts}, {review_op, check_op})
+        intents = [r for r in records if isinstance(r, WriteIntentRecord)]
         self.assertEqual(
-            sum(isinstance(r, CompletionReceiptRecord) for r in records), 1
+            {(i.operation_id, i.effect_kind) for i in intents},
+            {(review_op, "pr_review_publish"), (check_op, "check_run")},
         )
+        (check_run,) = self.gh_state.check_runs
+        self.assertEqual(check_run["head_sha"], HEAD_SHA)
+        (check_receipt,) = [r for r in receipts if r.operation_id == check_op]
+        self.assertEqual(check_receipt.github_effect_id, check_run["id"])
         self.assertEqual(self.gh_state.runner_mint_count, 2)
         self.assertTrue(
             set(self.gh_state.runner_write_tokens) <= self.gh_state.revoked_tokens
@@ -3926,8 +3937,19 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self.assertEqual(pr["reviews"], [review])
         self.assertEqual(records(BatchDispatchRecord), [dispatch])
         self.assertEqual(records(UnresolvedResultRecord), [saved])
-        self.assertEqual(records(WriteIntentRecord), [intent])
-        (receipt,) = records(CompletionReceiptRecord)
+        check_operation = f"v6:{REPO_ID}:{number}:{HEAD_SHA}:check"
+        intents = records(WriteIntentRecord)
+        self.assertEqual([r for r in intents if r.operation_id == operation], [intent])
+        (check_intent,) = [r for r in intents if r.operation_id == check_operation]
+        self.assertEqual(len(intents), 2)
+        self.assertEqual(
+            (check_intent.effect_kind, check_intent.pr_head_sha),
+            ("check_run", HEAD_SHA),
+        )
+        receipts = records(CompletionReceiptRecord)
+        (receipt,) = [r for r in receipts if r.operation_id == operation]
+        (check_receipt,) = [r for r in receipts if r.operation_id == check_operation]
+        self.assertEqual(len(receipts), 2)
         self.assertEqual(
             (
                 receipt.operation_id,
@@ -3940,6 +3962,21 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self.assertEqual(
             [(c["head_sha"], c["conclusion"]) for c in self.gh_state.check_runs],
             [(HEAD_SHA, "failure")],
+        )
+        (check_run,) = self.gh_state.check_runs
+        self.assertEqual(
+            (
+                check_receipt.operation_id,
+                check_receipt.github_effect_id,
+                check_receipt.payload_sha256,
+                check_receipt.writer_epoch,
+            ),
+            (
+                check_operation,
+                check_run["id"],
+                check_intent.payload_sha256,
+                check_intent.writer_epoch,
+            ),
         )
         self.assertEqual(report["check_conclusion"], "failure")
         self.assertIn(
@@ -4073,13 +4110,32 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         reviews = list(self.gh_state.prs[52]["reviews"])
         self.assertEqual(len(reviews), 2)
         self.assertEqual([r["commit_id"] for r in reviews], [HEAD_SHA, HEAD_SHA_B])
+        check_op_b = f"v6:{REPO_ID}:52:{HEAD_SHA_B}:check"
         receipts = [
             rec
             for c in self.gh_state.prs[52]["comments"]
             for rec in extract_v6_record_markers(c["body"], strict=True)
             if isinstance(rec, CompletionReceiptRecord)
         ]
-        self.assertEqual({r.operation_id for r in receipts}, {op_a, op_b})
+        self.assertEqual({r.operation_id for r in receipts}, {op_a, op_b, check_op_b})
+        intents = [
+            rec
+            for c in self.gh_state.prs[52]["comments"]
+            for rec in extract_v6_record_markers(c["body"], strict=True)
+            if isinstance(rec, WriteIntentRecord)
+        ]
+        self.assertEqual(
+            {(i.operation_id, i.effect_kind) for i in intents},
+            {
+                (op_a, "pr_review_publish"),
+                (op_b, "pr_review_publish"),
+                (check_op_b, "check_run"),
+            },
+        )
+        (check_run,) = self.gh_state.check_runs
+        self.assertEqual(check_run["head_sha"], HEAD_SHA_B)
+        (check_receipt,) = [r for r in receipts if r.operation_id == check_op_b]
+        self.assertEqual(check_receipt.github_effect_id, check_run["id"])
         self._assert_no_secret_leaks(
             self.worker_log,
             stdout_r1,
@@ -5082,13 +5138,30 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         with provider_state.lock:
             self.assertEqual(provider_state.calls, 1)
         self.assertEqual(len(self.gh_state.prs[53]["reviews"]), 1)
+        review_op = f"v6:{REPO_ID}:53:{HEAD_SHA[:12]}:pr_review_publish"
+        check_op = f"v6:{REPO_ID}:53:{HEAD_SHA}:check"
         receipts = [
             rec
             for c in self.gh_state.prs[53]["comments"]
             for rec in extract_v6_record_markers(c["body"], strict=True)
             if isinstance(rec, CompletionReceiptRecord)
         ]
-        self.assertEqual(len(receipts), 1)
+        self.assertEqual(len(receipts), 2)
+        self.assertEqual({r.operation_id for r in receipts}, {review_op, check_op})
+        intents = [
+            rec
+            for c in self.gh_state.prs[53]["comments"]
+            for rec in extract_v6_record_markers(c["body"], strict=True)
+            if isinstance(rec, WriteIntentRecord)
+        ]
+        self.assertEqual(
+            {(i.operation_id, i.effect_kind) for i in intents},
+            {(review_op, "pr_review_publish"), (check_op, "check_run")},
+        )
+        (check_run,) = self.gh_state.check_runs
+        self.assertEqual(check_run["head_sha"], HEAD_SHA)
+        (check_receipt,) = [r for r in receipts if r.operation_id == check_op]
+        self.assertEqual(check_receipt.github_effect_id, check_run["id"])
         self._assert_no_secret_leaks(
             self.worker_log,
             res_r1.stdout,

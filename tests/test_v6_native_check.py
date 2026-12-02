@@ -16,6 +16,7 @@ from review_sensei_github.v6_post_delivery import V6ApprovalWriter, run_v6_post_
 from review_sensei_github.v6_recovery_engine import (
     RecoveryCompleted,
     RecoveryHold,
+    _check_create_projection,
     _effect_tag,
     _match_check_run_payload,
 )
@@ -324,3 +325,93 @@ class NativeCheckReplay(unittest.TestCase):
         self.assertIsNone(replay.check_run_id)
         self.assertIsNone(replay.approval_review_id)
         self.assertEqual(writes, [])
+
+    def test_create_payload_round_trips_through_check_projection_and_match_with_github_decoration(
+        self,
+    ):
+        first, _, writes, _ = self.run_delivery(held=True)
+        (create_write,) = [
+            call
+            for call in writes
+            if call["method"] == "POST"
+            and call["path"] == f"/repos/{OWNER}/{REPO}/check-runs"
+        ]
+        sent_body = deepcopy(create_write["body"])
+        self.assertEqual(
+            set(sent_body),
+            {"head_sha", "name", "external_id", "status", "conclusion", "output"},
+        )
+        self.assertEqual(set(sent_body["output"]), {"title", "summary", "text"})
+
+        (intent,) = [
+            r
+            for c in self.gh.comments
+            for r in extract_v6_record_markers(c["body"])
+            if isinstance(r, WriteIntentRecord) and r.effect_kind == "check_run"
+        ]
+        decorated = {
+            **deepcopy(sent_body),
+            "id": first.check_run_id,
+            "node_id": "CR_kwDOExample123",
+            "url": f"https://api.github.com/repos/{OWNER}/{REPO}/check-runs/{first.check_run_id}",
+            "html_url": f"https://github.com/{OWNER}/{REPO}/runs/{first.check_run_id}",
+            "details_url": f"https://github.com/{OWNER}/{REPO}/runs/{first.check_run_id}",
+            "started_at": "2026-01-01T00:00:00Z",
+            "completed_at": "2026-01-01T00:00:05Z",
+            "app": {
+                "id": APP_ID,
+                "slug": "review-sensei",
+                "name": "ReviewSensei",
+            },
+            "check_suite": {"id": 99001},
+            "pull_requests": [{"number": PR_NUMBER}],
+            "output": {
+                **deepcopy(sent_body["output"]),
+                "annotations_count": 0,
+                "annotations_url": f"https://api.github.com/repos/{OWNER}/{REPO}/check-runs/{first.check_run_id}/annotations",
+            },
+        }
+
+        self.assertEqual(_check_create_projection(sent_body), sent_body)
+        self.assertEqual(_check_create_projection(decorated), sent_body)
+        self.assertEqual(
+            canonical_sha256(_check_create_projection(decorated)),
+            canonical_sha256(sent_body),
+        )
+        self.assertEqual(
+            canonical_sha256(_check_create_projection(decorated)),
+            intent.target_digest,
+        )
+        self.assertEqual(
+            _match_check_run_payload(decorated, intent=intent, expected_app_id=APP_ID),
+            (True, False),
+        )
+
+        # Replay against GitHub-decorated readback must reuse the same check run without writes.
+        self.gh.check_runs = [decorated]
+        replay, _, replay_writes, _ = self.run_delivery(2, held=True)
+        self.assertEqual(replay.check_run_id, first.check_run_id)
+        self.assertEqual(replay_writes, [])
+
+        # Any drift in projected fields must fail verification as contradictory.
+        for field, mutated in (
+            ("name", "Other Check"),
+            ("external_id", "other-ext-id"),
+            ("status", "in_progress"),
+            ("conclusion", "success"),
+            ("title", "Drifted title"),
+            ("summary", "Drifted summary"),
+        ):
+            with self.subTest(field=field):
+                drifted = deepcopy(decorated)
+                if field in {"title", "summary"}:
+                    drifted["output"][field] = mutated
+                else:
+                    drifted[field] = mutated
+                self.assertNotEqual(_check_create_projection(drifted), sent_body)
+                self.assertEqual(
+                    _match_check_run_payload(
+                        drifted, intent=intent, expected_app_id=APP_ID
+                    ),
+                    (False, True),
+                )
