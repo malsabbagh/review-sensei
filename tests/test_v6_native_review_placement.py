@@ -430,6 +430,38 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
                 )
                 self.assertEqual(matched, {("rows.py", 1, "RIGHT", body): original})
 
+    def test_reconstruction_validates_the_summary_separately_from_the_rendered_body(
+        self,
+    ):
+        limit = DEFAULT_REVIEW_LIMITS.max_summary_bytes
+        findings = tuple(
+            ReviewComment("rows.py", line, "é" * 6000, blocking=True)
+            for line in (1, 2, 3)
+        )
+        result = ReviewResult("Résumé", findings, "fixture", review_status="complete")
+        rows, _ = _review_result_to_unresolved_payload(result, diff_sha256="e" * 64)
+        (envelope,) = rows
+        self.assertGreater(len(envelope["review_body"].encode()), limit)
+        self.assertEqual(envelope["review_summary"], result.summary)
+        rebuilt, valid = _reconstruct_review_result(rows)
+        self.assertTrue(valid)
+        self.assertEqual(rebuilt.summary, result.summary)
+        self.assertEqual(rebuilt.comments, findings)
+        for field, value in (
+            ("review_summary", "é" * (limit // 2 + 1)),
+            ("review_summary", None),
+            ("review_summary", ""),
+            ("review_body", None),
+            ("review_body", ""),
+            ("review_body", "\ud800"),
+        ):
+            with self.subTest(field=field, invalid=type(value).__name__):
+                rebuilt, valid = _reconstruct_review_result(
+                    ({**envelope, field: value},)
+                )
+                self.assertFalse(valid)
+                self.assertEqual(rebuilt.review_status, "incomplete")
+
     def test_overview_and_inline_labels_preserve_original_byte_boundaries(self):
         comment = ReviewComment("rows.py", 1, "x", severity="medium", category="tests")
         result = ReviewResult("x", (comment,), "fixture", review_status="complete")

@@ -2845,11 +2845,10 @@ def _review_result_to_unresolved_payload(
             )
     envelope: dict[str, Any] = {
         "_v6_review_envelope": V6_REVIEW_ENVELOPE_VERSION,
-        # The saved review_body is also a size-bounded input to verdict reconstruction.
-        # Keep the GitHub overview separate from those original analysis bytes.
         ReviewStyle.METADATA.value: render_review_overview(
             result, [pf for pf, _ in carried], file_inventory, advisory=advisory
         ),
+        "review_summary": result.summary,
         "review_body": review_body,
         "event": "COMMENT",
         "comments": inline_comments,

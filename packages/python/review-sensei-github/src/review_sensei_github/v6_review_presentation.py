@@ -123,8 +123,8 @@ _CARRIED_ID = re.compile(r"^\*\*RS-[0-9A-F]{6,64} — ")
 
 
 def _decorate_saved_rows(review_body: str, envelope: Mapping[str, Any]) -> str:
-    # Placement and verdict reconstruction consume the original, byte-bounded
-    # analysis Markdown. Decorate whole writer rows only at the GitHub sink.
+    # Placement uses the saved analysis Markdown. Decorate whole writer rows
+    # only at the GitHub sink.
     current_labels: dict[str, deque[str]] = defaultdict(deque)
     findings = envelope.get("findings")
     if isinstance(findings, (list, tuple)):

@@ -23,6 +23,7 @@ from review_sensei.human_file_review import (
     is_human_confirmable_hunk,
 )
 from review_sensei.models import ReviewComment, ReviewResult
+from review_sensei.validation import DEFAULT_REVIEW_LIMITS, utf8_size
 
 from .approval import (
     approval_facts_from_result,
@@ -300,11 +301,6 @@ def _reconstruct_review_envelope_details(
                 else []
             )
             result_doc: dict[str, Any] = {
-                "summary": (
-                    envelope.get("review_body")
-                    if isinstance(envelope.get("review_body"), str)
-                    else ""
-                ),
                 "comments": comments_list,
                 "provider": (
                     envelope.get("provider")
@@ -344,6 +340,19 @@ def _reconstruct_review_envelope_details(
                 if opt_key in envelope and envelope[opt_key] is not None:
                     result_doc[opt_key] = envelope[opt_key]
             try:
+                body = envelope.get("review_body")
+                body_bytes = utf8_size(body, label="saved review body")
+                if not body_bytes:
+                    raise ReviewInputError("saved review body must be non-empty")
+                # Older envelopes saved rendered Markdown instead of the original
+                # summary. Keep their full body in the authenticated record.
+                # Eligibility comes from the structured findings and coverage.
+                if "review_summary" in envelope:
+                    result_doc["summary"] = envelope["review_summary"]
+                elif body_bytes <= DEFAULT_REVIEW_LIMITS.max_summary_bytes:
+                    result_doc["summary"] = body
+                else:
+                    result_doc["summary"] = "Previously published review."
                 parsed = ReviewResult.from_dict(result_doc)
             except ReviewInputError:
                 return (

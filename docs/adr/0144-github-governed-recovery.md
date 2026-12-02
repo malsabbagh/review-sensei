@@ -42,6 +42,13 @@ bare inline thread also requires classification from its original receipted
 review before it can contribute to a later approval decision. Historical
 reviews and receipts retain their original digests.
 
+The envelope stores the validated model summary in `review_summary` and the
+rendered Markdown, including finding details, in `review_body`. Reassessment
+validates the saved summary under the model's 32,768-byte limit. For earlier
+envelopes that only contain Markdown, it uses that text if it fits the limit
+or a short description otherwise. The full Markdown stays in the authenticated
+record. Findings, coverage and publication receipts determine eligibility.
+
 A paid batch attempt can establish incomplete coverage without leaving a
 publication in doubt. The runner records a bounded reason from the review
 service and reuses a validated coverage receipt only within its original
