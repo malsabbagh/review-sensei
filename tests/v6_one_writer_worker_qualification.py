@@ -39,6 +39,7 @@ from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from functools import cached_property
+from itertools import groupby
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -2067,18 +2068,22 @@ def _make_openai_provider_handler(
     return ProviderHandler
 
 
-def _large_file_pr(
-    state: _SimulatedGitHubState, number: int
-) -> tuple[dict[str, Any], str, dict[str, str]]:
-    path = "src/large.py"
+def _large_file_fixture(
+    state: _SimulatedGitHubState, path: str, count: int
+) -> tuple[str, dict[str, str], str, str]:
+    """Hand-author the blobs and all expected hunks without using the planner."""
     header = f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
     before, after = [], []
     hunks = {}
-    for index in range(1, 49):
+    for index in range(1, count + 1):
         start = len(before) + 1
         leading = [f"# {index} before {i}\n" for i in range(3)]
         trailing = [f"# {index} after {i}\n" for i in range(4)]
-        value = f'value_{index} = "' + "é" * 1100
+        # Alternating hunks share their text across files or carry a distinct
+        # path marker. This catches both mistaken de-duplication and relabeling.
+        value = (
+            f'value_{index} = "' + (f"{path}: " if index % 2 == 0 else "") + "é" * 1100
+        )
         old = value + 'a"\n'
         new = value + ('秋"\n' if index == 1 else 'b"\n')
         before.extend([*leading, old, *trailing])
@@ -2106,45 +2111,63 @@ def _large_file_pr(
         )
         hunks[f"{path}#h{index}:{start},7+{start},7:{digest[:16]}"] = text
 
-    def file_entry(name, sha):
-        return {"path": name, "type": "blob", "mode": "100644", "sha": sha}
-
     # The two extra UTF-8 bytes in the first edit put the blobs at 512 KiB ± 1.
     base, head = "".join(before).encode(), "".join(after).encode()
     base_size = 512 * 1024 - 1
     padding = b"#" * (base_size - len(base) - 1) + b"\n"
     base_blob = state.store_blob(base + padding)
     head_blob = state.store_blob(head + padding)
-    pr = state.ensure_pr(number, diff=header + "".join(hunks.values()))
+    return header, hunks, base_blob, head_blob
+
+
+def _large_diff_pr(
+    state: _SimulatedGitHubState, number: int, files: dict[str, int]
+) -> tuple[dict[str, Any], dict[str, str], dict[str, str]]:
+    headers, hunks, patches = {}, {}, []
+    directories: dict[str, list[tuple[str, str, str]]] = {}
+    for i in range(64):
+        directory = f"dir-{i:02}"
+        sha = state.store_blob(directory.encode())
+        directories[directory] = [("note", sha, sha)]
+    for path, count in files.items():
+        header, file_hunks, base_blob, head_blob = _large_file_fixture(
+            state, path, count
+        )
+        headers[path] = header
+        hunks.update(file_hunks)
+        directory, name = path.rsplit("/", 1)
+        directories.setdefault(directory, []).append((name, base_blob, head_blob))
+        patches.append(header + "".join(file_hunks.values()))
+
+    pr = state.ensure_pr(number, diff="".join(patches))
     pr.update(
         compare_json_oversized=True,
         user={"type": "User", "login": "octocat", "id": 100},
         threads=[],
     )
 
-    # The truncated base tree needs 65 distinct directory reads. Only the
-    # last directory changes. The head's recursive listing fits in one read.
+    def file_entry(name, sha):
+        return {"path": name, "type": "blob", "mode": "100644", "sha": sha}
+
+    # The base tree is truncated. Put all changed files after 64 unchanged
+    # directories. The head's recursive listing fits in one read.
     dirs, head_entries = [], []
-    directories = [f"dir-{i:02}" for i in range(64)] + ["src"]
-    for i, directory in enumerate(directories, 1):
+    for i, (directory, entries) in enumerate(directories.items(), 1):
         tree_sha = f"{i:040x}"
         dirs.append(
             {"path": directory, "type": "tree", "mode": "040000", "sha": tree_sha}
         )
-        if directory == "src":
-            name, old_sha, new_sha = "large.py", base_blob, head_blob
-        else:
-            name = "note"
-            old_sha = new_sha = state.store_blob(directory.encode())
         state.trees[(tree_sha, False)] = {
             "truncated": False,
-            "tree": [file_entry(name, old_sha)],
+            "tree": [file_entry(name, old_sha) for name, old_sha, _ in entries],
         }
-        head_entries.append(file_entry(f"{directory}/{name}", new_sha))
+        head_entries.extend(
+            file_entry(f"{directory}/{name}", new_sha) for name, _, new_sha in entries
+        )
     state.trees[(BASE_SHA, True)] = {"truncated": True, "tree": []}
     state.trees[(BASE_SHA, False)] = {"truncated": False, "tree": dirs}
     state.trees[(HEAD_SHA, True)] = {"truncated": False, "tree": head_entries}
-    return pr, header, hunks
+    return pr, headers, hunks
 
 
 class CrashHookTests(unittest.TestCase):
@@ -2491,6 +2514,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         *,
         writes: bool = True,
         automatic_reviews: bool = True,
+        max_provider_calls: int | None = None,
     ) -> Path:
         policy_dir = self.tmp_path / name
         policy_dir.mkdir(parents=True, exist_ok=True)
@@ -2506,7 +2530,12 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             "advanced:\n"
             "  endpoint:\n"
             f"    base_url: https://127.0.0.1:{provider_port}/v1\n"
-            "    allow_custom_endpoint: true\n",
+            "    allow_custom_endpoint: true\n"
+            + (
+                f"  resources:\n    max_provider_calls: {max_provider_calls}\n"
+                if max_provider_calls is not None
+                else ""
+            ),
             encoding="utf-8",
         )
         return policy_dir
@@ -3586,11 +3615,35 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         )
 
     def test_installed_large_file_resumes_exact_hunks_before_approval(self) -> None:
-        number = 69
-        pr, header, hunks = _large_file_pr(self.gh_state, number)
+        self._assert_large_diff_resume(69, {"src/large.py": 48}, pause_after=2)
+
+    def test_installed_multifile_resumes_exact_hunks_before_approval(self) -> None:
+        # Identical basenames, offsets and overlapping patch text across files:
+        # counts or line numbers alone cannot verify which file was reviewed.
+        self._assert_large_diff_resume(
+            79,
+            {
+                "alpha/data.py": 41,
+                "beta/data.py": 43,
+                "delta/data.py": 21,
+                "gamma/data.py": 24,
+            },
+            pause_after=4,
+        )
+
+    def _assert_large_diff_resume(
+        self, number: int, files: dict[str, int], *, pause_after: int
+    ) -> None:
+        pr, headers, hunks = _large_diff_pr(self.gh_state, number, files)
+        if len(files) > 1:
+            self.assertGreater(len(pr["diff"].encode()), 512 * 1024)
         self.gh_state.check_runs = []
         provider, port = self._start_mock_provider()
-        policy = self._write_trusted_policy("large-file-policy", port)
+        # The >512 KiB fixture needs more than the default eight calls. Use
+        # the repository's 16-call profile from the outset, never a reset grant.
+        policy = self._write_trusted_policy(
+            "large-file-policy", port, max_provider_calls=16 if len(files) > 1 else None
+        )
         # Put the dispatch, output and throttle checkpoint on a later REST page.
         for n in range(100):
             self.gh_state.add_app_comment(number, f"Earlier conversation {n}")
@@ -3619,7 +3672,6 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
 
         provider.review_for_prompt = review
         send = self.gh_server.RequestHandlerClass._send_json
-        pause_after = 2
         output_comments = []
         outputs_at_approval = []
         comments_path = f"/repos/{REPO_FULL}/issues/{number}/comments"
@@ -3700,18 +3752,24 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self.assertFalse(ticket.claimed)
         self.assertEqual(first["resume_after_epoch"], ticket.eligible_at)
         # Check the fixture exercised acquisition through the last directory
-        # and both immutable blobs before the runner began its wait.
+        # and the changed files' immutable base/head blobs before the wait.
         base_dirs = self.gh_state.trees[(BASE_SHA, False)]["tree"]
         reads = {path for method, path in self.gh_state.requests_log if method == "GET"}
         self.assertLessEqual(
             {f"/repos/{REPO_FULL}/git/trees/{d['sha']}" for d in base_dirs}, reads
         )
-        blob_sizes = {
-            len(self.gh_state.blobs[path.rsplit("/", 1)[1]])
-            for path in reads
-            if "/git/blobs/" in path
+        read_blobs = {path.rsplit("/", 1)[1] for path in reads if "/git/blobs/" in path}
+        expected_blobs = {
+            sha
+            for sha, raw in self.gh_state.blobs.items()
+            if len(raw) >= 512 * 1024 - 1
         }
-        self.assertLessEqual({512 * 1024 - 1, 512 * 1024 + 1}, blob_sizes)
+        self.assertEqual(len(expected_blobs), 2 * len(files))
+        self.assertLessEqual(expected_blobs, read_blobs)
+        self.assertEqual(
+            {len(self.gh_state.blobs[sha]) for sha in expected_blobs},
+            {512 * 1024 - 1, 512 * 1024 + 1},
+        )
         self.assertEqual(
             (plan.base_sha, plan.merge_base_sha, plan.pr_head_sha, ticket.pr_head_sha),
             (BASE_SHA, BASE_SHA, HEAD_SHA, HEAD_SHA),
@@ -3720,8 +3778,30 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         partition = [list(b["primary_hunk_ids"]) for b in plan.batches]
         self.assertGreater(len(partition), pause_after)
         self.assertCountEqual([h for group in partition for h in group], hunks.keys())
+
+        def path_for(hunk_id):
+            return hunk_id.rsplit("#h", 1)[0]
+
+        for path in files:
+            self.assertEqual(
+                [h for group in partition for h in group if path_for(h) == path],
+                [h for h in hunks if path_for(h) == path],
+                path,
+            )
+        prefix = [path_for(h) for group in partition[:pause_after] for h in group]
+        if len(files) > 1:
+            # The interruption must separate three distinct file states. Also
+            # require a mixed-file request, not independent per-file reviews.
+            self.assertEqual(sum(prefix.count(p) == n for p, n in files.items()), 1)
+            self.assertEqual(sum(0 < prefix.count(p) < n for p, n in files.items()), 1)
+            self.assertEqual(sum(p not in prefix for p in files), len(files) - 2)
+            self.assertTrue(any(len({path_for(h) for h in g}) > 1 for g in partition))
         expected_diffs = [
-            header + "".join(hunks[h] for h in group) for group in partition
+            "".join(
+                headers[path] + "".join(hunks[h] for h in ids)
+                for path, ids in groupby(group, key=path_for)
+            )
+            for group in partition
         ]
         self.assertEqual(
             [b["diff_sha256"] for b in plan.batches],
@@ -3737,21 +3817,45 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self.assertEqual(pr["reviews"], [])
         self.assertIsNone(first.get("approval_review_id"))
 
-        # Hide one completed output while leaving its sibling and the checkpoint visible.
-        # The reader must hold before spending another call or claiming the ticket.
+        # A fresh process must not trust an incomplete checkpoint. Losing
+        # an output and attributing an equal-sized hunk to the wrong file must
+        # both prevent inference, checkpoint claims and approval.
         prefix_comments = set(output_comments)
-        missing_output = [c for c in pr["comments"] if c["id"] != output_comments[0]]
-        with patch.dict(pr, comments=missing_output.copy()):
-            held = invoke(9170, 600)
-            self.assertEqual(
-                (held["status"], held["diagnostic"], held["model_calls_started"]),
-                ("hold", "v6_throttle_progress_unverified", 0),
-                held,
+        invalid_reads = [[c for c in pr["comments"] if c["id"] != output_comments[0]]]
+        if len(files) > 1:
+            original, *remaining = completed[0].hunk_ids_reviewed
+            wrong_path = next(
+                h
+                for h in hunks
+                if path_for(h) not in prefix and hunks[h] == hunks[original]
             )
-            self.assertEqual(records(GitHubThrottleCheckpoint), [ticket])
-            self.assertEqual(pr["comments"], missing_output)
-            self.assertEqual((diffs, pr["reviews"]), (expected_diffs[:pause_after], []))
-            self.assertNotIn(("POST", reviews_path), self.gh_state.requests_log)
+            swapped_output = replace(
+                completed[0], hunk_ids_reviewed=(wrong_path, *remaining)
+            )
+            old = format_v6_record_marker(completed[0])
+            new = format_v6_record_marker(swapped_output)
+            swapped_comments = [
+                {**c, "body": c["body"].replace(old, new)}
+                if c["id"] == output_comments[0]
+                else c
+                for c in pr["comments"]
+            ]
+            self.assertNotEqual(swapped_comments, pr["comments"])
+            invalid_reads.append(swapped_comments)
+        for i, invalid_comments in enumerate(invalid_reads):
+            with patch.dict(pr, comments=invalid_comments.copy()):
+                held = invoke(9170 + i, 600)
+                self.assertEqual(
+                    (held["status"], held["diagnostic"], held["model_calls_started"]),
+                    ("hold", "v6_throttle_progress_unverified", 0),
+                    held,
+                )
+                self.assertEqual(records(GitHubThrottleCheckpoint), [ticket])
+                self.assertEqual(pr["comments"], invalid_comments)
+                self.assertEqual(
+                    (diffs, pr["reviews"]), (expected_diffs[:pause_after], [])
+                )
+                self.assertNotIn(("POST", reviews_path), self.gh_state.requests_log)
 
         checkpoint_comment = next(
             c["id"]
@@ -3759,7 +3863,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             if ticket in extract_v6_record_markers(c["body"])
         )
         later_page_ids.clear()
-        final = invoke(9171, 600)
+        final = invoke(9170 + len(invalid_reads), 600)
         self.assertEqual(final["status"], "completed", final)
         self.assertEqual(
             records(GitHubThrottleCheckpoint), [ticket, replace(ticket, claimed=True)]
