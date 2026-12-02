@@ -81,11 +81,13 @@ The classified review envelope records one `prior_finding_dispositions` row for
 each open finding. Each row identifies the original fingerprint, instance,
 publication head and thread (when present), the assessed head, status and reason.
 A `fixed` row also records the path and a bounded current-code or test excerpt.
-The writer checks the current PR head and the original receipted thread before
-resolving it. Legacy resolved-fingerprint lists lack this evidence. Missing
-claims, conflicting identities, incomplete coverage and human-clearance
-requirements retain the finding and its policy effect. Publication replay uses
-the saved result and the thread's current resolved state.
+The writer checks the current PR head and the original receipted thread, then
+rechecks its active lease and the PR head immediately before each automatic
+resolution. GitHub accepts a thread ID without an expected head, so this check
+and the mutation are not atomic. Legacy resolved-fingerprint lists lack this
+evidence. Missing claims, conflicting identities, incomplete coverage and
+human-clearance requirements retain the finding and its policy effect.
+Publication replay uses the saved result and the thread's current resolved state.
 
 ## Consequences
 

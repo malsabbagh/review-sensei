@@ -1031,12 +1031,23 @@ class V6PostDeliveryTests(unittest.TestCase):
         gh_fp.add_receipted_thread(blocker, thread_id="THREAD-FP-1", root_id=50)
         gh_fp.head_sha = HEAD_A
         c_fp, _, _ = gh_fp.client()
+        thread_fence = mock.Mock()
 
         def publish_reconciliation(
-            review, *, result_head=HEAD_A, supplied_payloads=None, receipt_digest=None
+            review,
+            *,
+            result_head=HEAD_A,
+            supplied_payloads=None,
+            receipt_digest=None,
+            has_thread_fence=True,
         ):
             return run_v6_post_delivery(
-                approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+                approval_writer=V6ApprovalWriter(
+                    1,
+                    1,
+                    lambda *_: None,
+                    thread_before_write=thread_fence if has_thread_fence else None,
+                ),
                 dual_client=c_fp,
                 owner=OWNER,
                 repo=REPO,
@@ -1129,7 +1140,15 @@ class V6PostDeliveryTests(unittest.TestCase):
             self.assertFalse(gh_fp.threads[0]["isResolved"])
             self.assertIsNone(out.approval_review_id)
 
+        unfenced = publish_reconciliation(qualified, has_thread_fence=False)
+        self.assertIn("thread_resolution_write_fence_unverified", unfenced.diagnostics)
+        self.assertEqual(unfenced.resolved_thread_ids, ())
+        self.assertFalse(gh_fp.threads[0]["isResolved"])
+        self.assertIsNone(unfenced.approval_review_id)
+        thread_fence.assert_not_called()
+
         out_fp = publish_reconciliation(qualified)
+        thread_fence.assert_called_once_with()
         self.assertEqual(out_fp.resolved_thread_ids, ("THREAD-FP-1",))
         self.assertTrue(gh_fp.threads[0]["isResolved"])
         self.assertEqual(out_fp.check_conclusion, "success")

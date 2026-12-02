@@ -802,6 +802,7 @@ class V6PilotRunner:
             guidance = {
                 "v6_finding_alias_unmatched": "A saved finding alias could not be matched to a retained finding by path, line, side and body.",
                 "thread_resolution_instance_unverified": "A human-clearance thread on this head could not be matched to the individually assessed finding.",
+                "thread_resolution_write_fence_unverified": "The current head and active writer could not be confirmed before resolving a prior finding. No resolution was sent for that thread.",
                 "approval_blocking_thread_open": "Review the unresolved blocking App thread and its recorded finding.",
                 "approval_human_thread_open": "An unresolved App thread needs a human decision.",
                 "approval_thread_classification_unverified": "The original classification of an open App thread could not be verified.",
@@ -2630,6 +2631,9 @@ class V6PilotRunner:
                 slot_key=grant.slot_key,
                 check_before_write=lambda endpoint, path: verify_post_write(
                     "check_run", endpoint, path
+                ),
+                thread_before_write=lambda: verify_post_write(
+                    "thread_resolve", "review_thread_mutation", "/graphql"
                 ),
             )
             if takeover_recon is not None and takeover_recon.adopted_effects:

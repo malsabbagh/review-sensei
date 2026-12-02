@@ -394,6 +394,55 @@ class PriorDispositionDeliveryTests(_PriorDispositionHarness):
         )
         self.assertEqual(history.prior_findings, ())
 
+    def test_new_head_after_thread_scan_prevents_automatic_resolution(self):
+        self._seed_review_envelope_and_thread(comments=(ORIGINAL,), review_head=FIRST)
+        read = self.pr.handle_wf.side_effect
+        mutate = self.pr.handle_app
+        head_changes = []
+        thread_writes = []
+
+        def push_after_snapshot(call):
+            response = read(call)
+            if (
+                self.verify_inputs
+                and (call.get("body") or {}).get("operationName")
+                == "V6PostDeliveryThreads"
+                and not head_changes
+            ):
+                # The verifier and thread snapshot were exact when obtained.
+                # GitHub accepts threadId independently of the original PR head.
+                head_changes.append(self.pr.head_sha)
+                self.pr.head_sha = HEAD_B
+            return response
+
+        def record_write(call):
+            if (call.get("body") or {}).get("operationName") == "ResolveReviewThread":
+                thread_writes.append(call)
+            return mutate(call)
+
+        with (
+            patch.object(self.pr.handle_wf, "side_effect", push_after_snapshot),
+            patch.object(self.pr, "handle_app", side_effect=record_write),
+        ):
+            _, out = self._invoke_cli("pull_request")
+        self.assertEqual(head_changes, [HEAD_A])
+        (saved,) = [
+            record
+            for comment in self.pr.comments
+            for record in extract_v6_record_markers(comment["body"])
+            if isinstance(record, UnresolvedResultRecord)
+            and record.pr_head_sha == HEAD_A
+        ]
+        self.assertEqual(
+            saved.findings_payload[0]["resolved_finding_fingerprints"], [_fp(ORIGINAL)]
+        )
+        self.assertEqual(thread_writes, [])
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+        self.assertNotIn("approval_review_id", out)
+        self.assertIn(
+            "thread_resolution_write_fence_unverified", out["post_delivery_diagnostics"]
+        )
+
     def test_stale_verdict_and_missing_human_clearance_preserve_policy(
         self,
     ):
@@ -418,6 +467,28 @@ class PriorDispositionDeliveryTests(_PriorDispositionHarness):
             _fp(human), [p["fingerprint"] for p in self.verify_inputs[0]["candidates"]]
         )
         self.assertFalse(any(n["isResolved"] for n in self.pr.review_threads))
+        self.assertNotIn("approval_review_id", out)
+
+    def test_exact_head_proof_cannot_dispose_a_human_finding(self):
+        human = ReviewComment(
+            "src/store.py",
+            2,
+            "A maintainer must decide how save_item handles an absent value.",
+            needs_human=True,
+        )
+        self._seed_review_envelope_and_thread(
+            comments=(ORIGINAL, human), review_head=FIRST
+        )
+        # The provider attempts a fix verdict even for the unrequested human finding.
+        self.fixed = [ORIGINAL, human]
+        out, envelope = self._run()
+        self.assertEqual(envelope["resolved_finding_fingerprints"], [_fp(ORIGINAL)])
+        self.assertEqual(
+            [r["fingerprint"] for r in envelope["carried_forward_findings"]],
+            [_fp(human)],
+        )
+        self.assertEqual(out["resolved_thread_ids"], ["THREAD-1"])
+        self.assertFalse(self.pr.review_threads[1]["isResolved"])
         self.assertNotIn("approval_review_id", out)
 
     def test_verifies_all_batches_of_published_findings(self):
