@@ -115,7 +115,9 @@ are not rewritten or granted new reuse authority.
 ## Linking a new finding to an open PR thread
 
 The v6 GitHub runner uses the configured Decision API for cross-push equivalence
-when its model differs from the review model. A request identifies the new
+when its model differs from the review model. The local example above uses
+one model for aggregate triage. To enable cross-push linking with Ollama, set
+`decision.model` to a different installed local model. A request identifies the new
 finding, the original findings and their existing threads, the exact PR head and
 a bounded excerpt of current code. The model selects a line that demonstrates
 the shared operation and failure, indicates a different defect, or reports
@@ -129,6 +131,29 @@ passes share the remaining call allowance and deadline. Missing decisions,
 budget exhaustion and ambiguous groups keep the original obligations open.
 The persisted fields and publication checks are described in
 [ADR 0144](adr/0144-github-governed-recovery.md#verifying-open-findings-across-pushes).
+
+On macOS or Linux, install both candidate wheels in a fresh virtual environment.
+From any working directory, run the checkout's qualification script with that
+environment's Python.
+
+```sh
+/path/to/venv/bin/python -I /path/to/checkout/scripts/qualify_v6_finding_equivalence.py -v
+```
+
+Python isolated mode excludes the working directory and `PYTHONPATH`. The script
+checks that both product packages and the GitHub console script belong to their
+installed distributions, then loads the checkout's `tests` package explicitly.
+The fixtures drive the installed `review-sensei-github v6-run` command with
+synthetic review findings, GitHub state and HTTP responses. They exercise Ollama's loopback
+`/api/generate` route and the OpenRouter `/api/v1/systemone` route with
+`typesafe/jev-1.13`. For the hosted Jev fixture, both models use OpenRouter
+and the decision policy names the credential variable forwarded by that runner.
+
+A unique match records `still_present` on the original thread. Conflicting
+matches, unknown answer IDs and truncated responses leave the finding unresolved.
+The System One adapter also rejects a response missing either required usage
+counter. [System One response schema](https://openrouter.ai/docs/api/api-reference/systemone/submit-a-system-one-request.md).
+Live route availability and decision accuracy still need evaluation.
 
 ## Extension and qualification
 
