@@ -41,6 +41,7 @@ from .provider_config import (
     provider_mode_default,
     resolve_effective_provider_configuration,
 )
+from .providers.gemini import require_gemini_endpoint
 from .providers.openai_compatible import validate_openai_compatible_endpoint
 from .release_manifest import validate_compatibility_manifest
 from .service import DEFAULT_CATEGORY_CATALOG, DEFAULT_STAGES
@@ -139,6 +140,10 @@ def _diagnostic_provider_configuration(
     ):
         raise ReviewInputError("openrouter endpoint is not allowlisted")
     permission = allow_custom_endpoint or resolved.authorizes_custom_endpoint(endpoint)
+    if resolved.backend == "gemini":
+        if permission:
+            raise ReviewInputError("Gemini requires its fixed HTTPS endpoint")
+        require_gemini_endpoint(endpoint)
     if resolved.backend == "openai-compatible":
         validate_openai_compatible_endpoint(endpoint, allow_custom_endpoint=permission)
     credential_env = api_key_env if api_key_env is not None else resolved.credential_env
@@ -408,7 +413,7 @@ def _provider_network_probe_checks(
                 "model inventory not probed for a remote endpoint",
             ),
         )
-    if provider in {"openrouter", "openai-compatible", "fixture"}:
+    if provider in {"openrouter", "openai-compatible", "gemini", "fixture"}:
         return (
             DiagnosticCheck(
                 "endpoint",

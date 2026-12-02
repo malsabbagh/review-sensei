@@ -74,6 +74,9 @@ during planning. This change does not add secrets, permissions or workflow input
 or secret values. Installed older runners reject the new configuration; a source
 merge does not update a deployed runner.
 
+The core CLI also supports Google's native Decisions API, with independent
+selection of a Gemini primary reviewer. [Gemini configuration and wire contract](gemini.md).
+
 ## Bounds and conservative outcomes
 
 The pass runs once after complete aggregate analysis, including chunked analysis.

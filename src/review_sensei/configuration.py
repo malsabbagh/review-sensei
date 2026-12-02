@@ -45,6 +45,12 @@ from .provider_config import (
     hosted_openrouter_upstream,
     published_hosted_openrouter_models,
 )
+from .providers.gemini import (
+    DEFAULT_GEMINI_MODEL,
+    GEMINI_BASE_URL,
+    require_gemini_endpoint,
+    valid_gemini_model,
+)
 from .providers.openai_compatible import validate_openai_compatible_endpoint
 from .providers.openrouter import (
     DEFAULT_OPENROUTER_BASE_URL,
@@ -350,6 +356,15 @@ BACKEND_DEFAULTS: Mapping[str, BackendDefaults] = {
         credential_required=True,
         runner_kind="hosted",
         timeout_seconds=900.0,
+    ),
+    "gemini": BackendDefaults(
+        backend="gemini",
+        model=DEFAULT_GEMINI_MODEL,
+        base_url=GEMINI_BASE_URL,
+        credential_env="GEMINI_API_KEY",
+        credential_required=True,
+        runner_kind="hosted",
+        timeout_seconds=120.0,
     ),
     "fixture": BackendDefaults(
         backend="fixture",
@@ -2270,6 +2285,7 @@ def _located(
 
 
 _MODEL_REQUIREMENTS: Mapping[str, str] = {
+    "gemini": "use a bare generateContent model ID",
     "local-ollama": (
         "local-ollama models are Ollama slugs without a vendor prefix and must "
         "not use the ':cloud' suffix"
@@ -2309,6 +2325,14 @@ def _validate_model(
             backend,
             defaults,
             "model must not start with '-'",
+        )
+    if backend == "gemini" and not valid_gemini_model(model):
+        raise _model_error(
+            configuration,
+            provenance,
+            backend,
+            defaults,
+            "Gemini requires a bare model ID",
         )
     if backend == "openrouter":
         if ":cloud" in model:
@@ -2400,6 +2424,24 @@ def _resolve_endpoint(
     defaults: BackendDefaults,
 ) -> tuple[str, Provenance]:
     endpoint = configuration.advanced.endpoint
+    if backend == "gemini":
+        if endpoint.allow_custom_endpoint:
+            raise _located(
+                configuration,
+                "advanced.endpoint.allow_custom_endpoint",
+                "Gemini requires its fixed HTTPS endpoint",
+            )
+        if endpoint.base_url is not None:
+            try:
+                require_gemini_endpoint(endpoint.base_url)
+            except ReviewInputError as exc:
+                raise _located(
+                    configuration, "advanced.endpoint.base_url", str(exc)
+                ) from exc
+            return GEMINI_BASE_URL, Provenance(
+                "configuration file",
+                f"{configuration.source} advanced.endpoint.base_url",
+            )
     if endpoint.base_url is None:
         return defaults.base_url, Provenance(
             "packaged default", f"packaged default for backend '{backend}'"

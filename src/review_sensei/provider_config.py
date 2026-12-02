@@ -8,6 +8,12 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .errors import ReviewInputError
+from .providers.gemini import (
+    DEFAULT_GEMINI_MODEL,
+    GEMINI_BASE_URL,
+    require_gemini_endpoint,
+    valid_gemini_model,
+)
 from .providers.openrouter import (
     DEFAULT_OPENROUTER_BASE_URL,
     OpenRouterRoutingPolicy,
@@ -391,7 +397,16 @@ def resolve_effective_provider_configuration(
         )
         if not provider_name:
             raise ReviewInputError("provider must be non-empty")
-        if provider_name == "openai-compatible":
+        if provider_name == "gemini":
+            resolved_base_url = GEMINI_BASE_URL if base_url is None else base_url
+            require_gemini_endpoint(resolved_base_url)
+            resolved_model = DEFAULT_GEMINI_MODEL if model is None else model
+            if not valid_gemini_model(resolved_model):
+                raise ReviewInputError("Gemini requires a bare model ID")
+            credential_env = api_key_env or "GEMINI_API_KEY"
+            openrouter_policy = None
+            timeout_seconds = 120.0
+        elif provider_name == "openai-compatible":
             resolved_base_url = (
                 base_url or os.getenv("OPENAI_BASE_URL") or DEFAULT_OPENAI_BASE_URL
             ).strip()
@@ -428,7 +443,7 @@ def resolve_effective_provider_configuration(
         qualification_status = "unknown"
     if selected_profile is not None:
         credential_required = selected_profile.requires_api_key
-    elif provider_name in {"openrouter", "openai-compatible"}:
+    elif provider_name in {"openrouter", "openai-compatible", "gemini"}:
         credential_required = True
     else:
         credential_required = False

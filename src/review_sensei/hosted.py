@@ -140,6 +140,13 @@ def plan_hosted_execution(
         cli_model=cli_model,
         environ=environ,
     )
+    if resolved.backend == "gemini" or (
+        configuration.decision.enabled and configuration.decision.provider == "gemini"
+    ):
+        raise ConfigurationError(
+            "Gemini is available in the core CLI; the hosted workflow has no Gemini credential route",
+            source=configuration.source,
+        )
     if resolved.backend == "fixture":
         raise ConfigurationError(
             "backend 'fixture' is a local test backend and cannot be selected "

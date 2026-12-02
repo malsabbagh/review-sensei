@@ -52,6 +52,13 @@ prevent cross-configuration reuse. Enabled analysis does not populate the ordina
 analysis cache. Current hosted runner/credential combinations are validated rather
 than silently changed; additional combinations need explicit workflow work.
 
+## Gemini core CLI extension
+
+The Gemini core CLI adapter uses Google's native Decisions API. Its typed
+questions, independent credential, fixed Google origin and unreported serving
+revision map into the existing receipt and work tracker. The engine owns the
+evidence and verdict policy. [Gemini wire and configuration contract](../gemini.md).
+
 ## Alternatives considered
 
 Repurposing comment-intent proposals would conflate independent consumers and model

@@ -231,6 +231,25 @@ only the frozen trusted policy commit, so PR head configuration cannot redirect
 the provider credential. Review the current OpenAI retention, training,
 residency, and deletion terms before selecting this profile.
 
+## Google Gemini Developer API
+
+Selecting Gemini in the core CLI sends the primary review prompt or the bounded
+decision packet to Google's fixed HTTPS API. The decision configuration names
+its credential and requires explicit remote permission. The adapters use text
+requests without tools, file uploads or persistent conversation handles.
+[Gemini configuration](gemini.md).
+
+Google's data-use terms depend on service tier and region. Under the paid
+service terms, Google excludes prompts and responses from product improvement
+and may store them in countries where it or its agents operate. The unpaid
+service terms can permit product improvement and human review. Google's abuse
+monitoring policy gives a 55-day retention period. Provider-side retention,
+deletion and residency are governed by Google and project settings. The CLI
+does not request a regional endpoint or zero retention.
+[Gemini API terms](https://aistudio.google.com/docs/terms),
+[abuse monitoring](https://aistudio.google.com/docs/usage-policies), and
+[retention controls](https://aistudio.google.com/docs/zdr).
+
 ## Bounded transfer and failure contract
 
 `ReviewLimits` is the provider-neutral, downward-only profile shared by request,

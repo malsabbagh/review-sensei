@@ -1,0 +1,280 @@
+"""Gemini wire bounds, choice validation, and configuration boundaries."""
+
+from __future__ import annotations
+
+import io
+import json
+import unittest
+from dataclasses import replace
+from unittest.mock import patch
+
+from review_sensei.configuration import parse_configuration_text, resolve_inference
+from review_sensei.decision_configuration import DecisionConfiguration
+from review_sensei.decision_execution import DecisionExecution
+from review_sensei.errors import ProviderError, ReviewInputError
+from review_sensei.hosted import plan_hosted_execution
+from review_sensei.models import ProviderRequest
+from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
+from review_sensei.providers.decision import default_decision_registry
+from review_sensei.providers.gemini import GEMINI_BASE_URL, GeminiProvider
+from review_sensei.providers.registry import ProviderSettings, default_registry
+from review_sensei.review_decision_contract import (
+    ReviewDecisionQuestion,
+    ReviewDecisionRequest,
+)
+
+
+class GeminiAdapterTests(unittest.TestCase):
+    def setUp(self):
+        self.settings = DecisionConfiguration(
+            enabled=True,
+            provider="gemini",
+            model="gemini-decision-1",
+            allow_remote=True,
+            api_key_env="DECISION_GEMINI_KEY",
+            timeout_ms=5000,
+        )
+        self.adapter = default_decision_registry().create(
+            self.settings, {"DECISION_GEMINI_KEY": "synthetic-key"}
+        )
+        self.request = ReviewDecisionRequest(
+            '{"new_finding":{"witnesses":{"line_2":"count = step"}}}',
+            (
+                ReviewDecisionQuestion(
+                    "prior_1",
+                    "prior_1",
+                    "Select a supplied witness or abstain.",
+                    ("line_2", "distinct_operations", "uncertain"),
+                ),
+            ),
+            self.settings.provider,
+            self.settings.model,
+        )
+        self.choice = {
+            "type": "choice",
+            "choice": "uncertain",
+            "probabilities": {
+                "line_2": 0.1,
+                "distinct_operations": 0.3,
+                "uncertain": 0.6,
+            },
+            "confidence": 0.6,
+        }
+
+    def work(self, *, tracker=None, settings=None):
+        return DecisionExecution(
+            tracker or ResourceBudgetTracker(ResourceBudget.create()),
+            settings or self.settings,
+            8,
+        )
+
+    def test_native_witness_and_abstention_are_bound_to_the_requested_options(self):
+        for choice in ("line_2", "distinct_operations", "uncertain"):
+            with self.subTest(choice=choice):
+                answer = {
+                    **self.choice,
+                    "choice": choice,
+                    "confidence": 1,
+                    "probabilities": {
+                        c: int(c == choice) for c in self.request.questions[0].choices
+                    },
+                }
+                with patch(
+                    "review_sensei.providers.gemini.GeminiAPI.post",
+                    return_value=json.dumps({"answers": {"prior_1": answer}}),
+                ) as post:
+                    result = self.adapter.evaluate(self.request, self.work())
+                path, body, _, _ = post.call_args.args
+                wire = json.loads(body)
+                self.assertEqual(path, "decisions")
+                self.assertEqual(wire["input"], self.request.state)
+                instruction = wire["questions"]["prior_1"]["instructions"]
+                self.assertIn("subject prior_1", instruction)
+                self.assertIn("line_2", instruction)
+                self.assertEqual(
+                    set(wire["questions"]["prior_1"]["criteria"]),
+                    set(self.request.questions[0].choices),
+                )
+                self.assertEqual(result.request_sha256, self.request.digest())
+                self.assertEqual(result.answers[0].choice, choice)
+                self.assertIsNone(result.input_tokens)
+                self.assertIsNone(result.output_tokens)
+
+    def test_malformed_calibrated_choices_do_not_resolve_a_finding(self):
+        for update in (
+            {"type": "noul"},
+            {"choice": "line_99"},
+            {"confidence": True},
+            {"probabilities": None},
+            {"probabilities": {"uncertain": 1}},
+            {"choice": "line_2"},
+            {"confidence": 0.99},
+        ):
+            with self.subTest(update=update):
+                raw = json.dumps({"answers": {"prior_1": {**self.choice, **update}}})
+                work = self.work()
+                with (
+                    patch(
+                        "review_sensei.providers.gemini.GeminiAPI.post",
+                        return_value=raw,
+                    ),
+                    self.assertRaises(ReviewInputError),
+                ):
+                    self.adapter.evaluate(self.request, work)
+                self.assertEqual(work.calls, 1)
+                self.assertEqual(work.output_bytes, len(raw))
+
+    def test_model_mismatch_and_expired_deadlines_block_dispatch(self):
+        clock = [0.0]
+        tracker = ResourceBudgetTracker(
+            ResourceBudget(timeout_ms=1000), monotonic=lambda: clock[0]
+        )
+        work = self.work(tracker=tracker)
+        with patch("review_sensei.providers.gemini.GeminiAPI.post") as post:
+            with self.assertRaises(ReviewInputError):
+                self.adapter.evaluate(replace(self.request, model="other"), work)
+            clock[0] = 1.1
+            with self.assertRaises(ProviderError):
+                self.adapter.evaluate(self.request, work)
+        post.assert_not_called()
+        self.assertEqual(tracker.provider_calls, 0)
+
+    def test_late_response_keeps_one_charge_and_uses_original_deadline(self):
+        clock = [0.0]
+        tracker = ResourceBudgetTracker(
+            ResourceBudget(timeout_ms=1000), monotonic=lambda: clock[0]
+        )
+        work = self.work(tracker=tracker)
+        clock[0] = 0.8
+
+        def late(path, body, timeout, maximum):
+            self.assertAlmostEqual(timeout, 0.2)
+            self.assertEqual(maximum, 8192)
+            clock[0] = 1.1
+            return json.dumps({"answers": {"prior_1": self.choice}})
+
+        with (
+            patch("review_sensei.providers.gemini.GeminiAPI.post", side_effect=late),
+            self.assertRaises(ProviderError),
+        ):
+            self.adapter.evaluate(self.request, work)
+        self.assertEqual(tracker.provider_calls, 1)
+
+    def test_input_admission_and_unknown_output_reservation_cover_wire_bytes(self):
+        with patch("urllib.request.OpenerDirector.open") as opener:
+            with self.assertRaises(ProviderError):
+                self.adapter.evaluate(
+                    self.request,
+                    self.work(settings=replace(self.settings, max_input_bytes=1)),
+                )
+            opener.assert_not_called()
+            raw = io.BytesIO(b"x" * 65)
+            raw.status = 200
+            opener.return_value = raw
+            work = self.work(settings=replace(self.settings, max_output_bytes=64))
+            with self.assertRaises(ProviderError):
+                self.adapter.evaluate(self.request, work)
+            self.assertEqual(work.calls, 1)
+            self.assertEqual(work.output_reserved, 64)
+            self.assertEqual(work.tracker.response_bytes_reserved, 64)
+            self.assertEqual(work.input_bytes, len(opener.call_args.args[0].data))
+
+    def test_remote_permission_endpoint_model_and_key_are_explicit(self):
+        for update in (
+            {"allow_remote": False},
+            {"api_key_env": None},
+            {"api_key_env": "not a variable"},
+            {"upstream_provider": "unexpected"},
+            {"model": "models/other"},
+            {"base_url": "http://127.0.0.1/v1beta"},
+            {"base_url": GEMINI_BASE_URL + "?key=x"},
+        ):
+            with self.subTest(update=update), self.assertRaises(ReviewInputError):
+                replace(self.settings, **update)
+        for base in (
+            "http://127.0.0.1/v1beta",
+            GEMINI_BASE_URL + "/elsewhere",
+            "https://example.invalid/v1beta",
+        ):
+            for custom in (True, False):
+                with (
+                    self.subTest(base=base, custom=custom),
+                    self.assertRaises((ReviewInputError, ProviderError)),
+                ):
+                    default_registry().create(
+                        ProviderSettings(
+                            name="gemini",
+                            base_url=base,
+                            api_key="synthetic",
+                            allow_custom_endpoint=custom,
+                        )
+                    )
+        for kwargs in (
+            {"model": "../secret"},
+            {"max_output_tokens": 0},
+            {"api_key": "bad\nheader"},
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ReviewInputError):
+                GeminiProvider(**{"api_key": "synthetic", **kwargs})
+
+    def test_hosted_plan_refuses_gemini_for_either_role(self):
+        for config in (
+            "schema: 1\ninference:\n  backend: gemini\n",
+            "schema: 1\ndecision:\n  provider: gemini\n  enabled: true\n  allow_remote: true\n  model: gemini-decision-1\n  api_key_env: DECISION_GEMINI_KEY\n",
+        ):
+            with (
+                self.subTest(config=config),
+                self.assertRaisesRegex(ReviewInputError, "hosted workflow"),
+            ):
+                plan_hosted_execution(parse_configuration_text(config), environ={})
+
+    def test_canonical_file_cannot_move_the_review_destination(self):
+        cfg = parse_configuration_text(
+            "schema: 1\ninference:\n  backend: gemini\nadvanced:\n  endpoint:\n    allow_custom_endpoint: true\n    base_url: https://example.invalid/v1beta\n"
+        )
+        with self.assertRaisesRegex(ReviewInputError, "fixed HTTPS endpoint"):
+            resolve_inference(cfg, environ={})
+
+    def test_review_reads_visible_text_only_and_honors_per_call_limits(self):
+        provider = GeminiProvider(
+            api_key="synthetic", timeout_seconds=9, max_output_tokens=100
+        )
+        value = {
+            "candidates": [
+                {
+                    "finishReason": "STOP",
+                    "content": {
+                        "parts": [
+                            {"thought": True, "text": "private"},
+                            {"text": "a"},
+                            {"text": "b", "thoughtSignature": "opaque"},
+                        ]
+                    },
+                }
+            ],
+            "usageMetadata": {
+                "promptTokenCount": 10,
+                "candidatesTokenCount": 3,
+                "totalTokenCount": 14,
+            },
+        }
+        with patch(
+            "review_sensei.providers.gemini.GeminiAPI.post",
+            return_value=json.dumps(value),
+        ) as post:
+            response = provider.complete(
+                ProviderRequest(
+                    "input",
+                    json_mode=False,
+                    max_output_tokens=7,
+                    max_response_bytes=512,
+                    timeout_seconds=2.5,
+                )
+            )
+        _, body, timeout, maximum = post.call_args.args
+        self.assertEqual(json.loads(body)["generationConfig"], {"maxOutputTokens": 7})
+        self.assertEqual((timeout, maximum), (2.5, 512))
+        self.assertEqual(response.text, "ab")
+        self.assertIsNone(response.revision)
+        self.assertEqual(response.token_usage.total_tokens, 14)
+        self.assertEqual(response.token_usage.completion_tokens, 3)

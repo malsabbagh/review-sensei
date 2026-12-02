@@ -226,7 +226,7 @@ file uses the packaged defaults:
 
 | Field | Default | Purpose |
 | --- | --- | --- |
-| `inference.backend` | `local-ollama` | `local-ollama`, `cloud-ollama`, `openrouter`, or `openai-compatible` |
+| `inference.backend` | `local-ollama` | `local-ollama`, `cloud-ollama`, `openrouter`, `openai-compatible`, or [`gemini` in the core CLI](gemini.md) |
 | `inference.model` | backend default | Model slug; a slug of the wrong shape for the selected backend fails closed |
 | `github.automatic_reviews` | `true` | Automatic review of eligible pull requests |
 | `github.writes` | `false` | Publication of the validated result to GitHub |

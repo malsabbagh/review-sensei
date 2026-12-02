@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from review_sensei.cli import _parser, main
+from review_sensei.configuration import documented_backend_names
 
 
 class CanonicalDiagnosticsTests(unittest.TestCase):
@@ -52,7 +53,7 @@ class CanonicalDiagnosticsTests(unittest.TestCase):
                 self.assertFalse(effective["credential_present"])
 
     def test_backend_precedence_matches_review_for_all_public_backends(self):
-        backends = ("local-ollama", "cloud-ollama", "openrouter", "openai-compatible")
+        backends = documented_backend_names()
         for command in ("doctor", "plan"):
             for file_backend in backends:
                 for override in backends:

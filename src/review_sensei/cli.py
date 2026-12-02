@@ -337,7 +337,19 @@ def _apply_provider_defaults(args: argparse.Namespace, arguments: list[str]) -> 
         return
     explicit = getattr(args, "_explicit_cli_options", None)
     provider = str(args.provider).strip().lower()
-    if provider == "openai-compatible":
+    if provider == "gemini":
+        defaults = BACKEND_DEFAULTS["gemini"]
+        for field, value in (
+            ("base_url", defaults.base_url),
+            ("model", defaults.model),
+            ("api_key_env", defaults.credential_env),
+            ("timeout_seconds", defaults.timeout_seconds),
+        ):
+            if not _cli_option_set(
+                arguments, "--" + field.replace("_", "-"), explicit=explicit
+            ):
+                _assign_if_present(args, field, value)
+    elif provider == "openai-compatible":
         if not _cli_option_set(arguments, "--base-url", explicit=explicit):
             _assign_if_present(
                 args, "base_url", os.getenv("OPENAI_BASE_URL", DEFAULT_OPENAI_BASE_URL)
@@ -545,6 +557,7 @@ def _canonical_backend_adapters() -> Mapping[str, str]:
     adapters = {
         "local-ollama": "ollama",
         "cloud-ollama": "ollama",
+        "gemini": "gemini",
         "openrouter": "openrouter",
         "openai-compatible": "openai-compatible",
         "fixture": "fixture",
@@ -563,6 +576,7 @@ _CANONICAL_BACKEND_ADAPTERS: Mapping[str, str] = _canonical_backend_adapters()
 # participate, so a retired provider-mode or provider-specific model chain has
 # no runtime effect on a local review.
 _REVIEW_ENVIRON_KEYS = (
+    "GEMINI_API_KEY",
     "REVIEWSENSEI_PROVIDER",
     "REVIEWSENSEI_MODEL",
     "OLLAMA_API_KEY",
