@@ -1,11 +1,12 @@
 # Installed v6: historical finding, approval and check replay
 
-**2026-12-02 UTC.** Across three independent installations, only a verified
-fix closed its original thread, an omitted blocker stayed open, a new
-regression prevented approval, and the eligible head received an actual
-GitHub-format `APPROVE` review in the simulated host. Replaying that same
-head preserved the approval but created a second check. This is a local
-acceptance result, not a live App sign-off for [#557](https://github.com/malsabbagh/review-sensei/issues/557)
+**2026-12-02 UTC.** The installed fix candidate `f63ae2d5` passed all
+11 jobs. Three older baselines each created three duplicate native checks;
+the candidate retained all three original IDs, with **zero writes or provider
+calls on replay**. Across all four installations, only a verified fix closed
+its original thread, an omitted blocker stayed open, a new regression
+prevented approval, and the eligible head received one GitHub-format
+`APPROVE` review in the simulated host. This is not a live App sign-off for [#557](https://github.com/malsabbagh/review-sensei/issues/557)
 or [#146](https://github.com/malsabbagh/review-sensei/issues/146).
 
 ## What ran
@@ -21,12 +22,13 @@ counts below are calls to those fixtures; no live requests or credentials.
 | PyPI 0.9.1 / 0.3.36, previously downloaded registry wheels | `e959963efeeb1893235e4169455d24a5e1c86af6` | `be0f7ab49ccd680f95d9de07866fa6f7a2c8610796491f995244d79cde991b04` / `662f0d81124d9de53725bfca7c8783a1f6bbab1ff26d6fe63d8e5db1e483ff2b` |
 | Locally built, signed `v6` at readback | `24cafe565fc90997309e8686579191b11ff64223` | `0ca99227c7369bdd8bda442fde358cf1ec21eb9752014b80ee603b27874321db` / `76641ebe0d96e0f8761bdec53e21ddc0be23366fa2f9680d03c3476ea3a078f9` |
 | Locally built, `origin/main` at readback | `1c82b7b32ef52d97c6016d6e188cfd1feebda2cd` | `d516be9275bc443b7379e2bccd27e6c220b687f6f54ab9c7aa66a1b9f2e50100` / `03a6b7bd049d9539a3c4bde335e00389074bd3012e0e7de4ff506f61ffafd79e` |
+| Locally built check-reconciliation candidate (not released) | `f63ae2d5910fa54fa1a7fce8e48d1adea5ac6dd1` | `0f55d4044b832453da47e66d28cb8e29c0d1d8d0130c9524fb5e3af70257b01e` / `2edfc9075bd9120e01f6cb9fcf0f1d9afeb274c2c889e54b7c10ef61ef70bcae` |
 
 The signed tag object `1160f0f8ba03206bebf78285fd0eddb2e106483c` verified
 locally using the signer recorded in [the original #592 qualification](v6-0.9.1-pr-replay.md#source-and-released-artifacts).
-Both local builds have the registry version numbers but are **not** the
+All three local builds have the registry version numbers but are **not** the
 registry artifacts. Each runner checked its import origin, selected archive
-SHA-256, and installed bytes. For the two local builds it also compared the
+SHA-256, and installed bytes. For all local builds it also compared the
 entire runtime package directory against the selected Git commit. The
 workflow run step came from that same commit. The old registry lane retains
 its original content pins.
@@ -53,6 +55,30 @@ and one verifier call; no old thread was resolved and no approval was sent.
 Both negative cases passed. The convergence suite finished all seven events
 and exited nonzero on exactly the three duplicate checks, not on finding
 resolution or approval.
+
+## Fixed candidate: same test, different native behavior
+
+All 11 installed jobs passed with the check-reconciliation candidate. The
+same fixtures, provider transcript, and consumer heads were used. On the
+four distinct heads the product wrote two additional PR ledger comments:
+one reservation before creating the check, and one receipt after. Both were
+App-attributed, agreed on writer epoch and payload digest, and identified
+the same PR/head-scoped operation as the marker in the native check.
+
+| Event | Check result / native ID | Reservation → check → receipt IDs | Finding / approval effect |
+| --- | --- | --- | --- |
+| A+B / replay | Failure **111** both times | 110 → 111 → 112 | A and B open; no duplicate; no approval |
+| A fixed, B omitted / replay | Failure **122** both times | 121 → 122 → 123 | Only A (107) resolved; B (108) stayed open |
+| B fixed, new D | Failure **134** | 133 → 134 → 135 | B resolved; D opened as thread 131; no approval |
+| D fixed, optional C / replay | Success **146** both times | 145 → 146 → 147 | D resolved; optional C remained open; only one APPROVE, ID **149**, on the eligible head |
+
+Across these seven jobs: **4** native check creates instead of 7; 5 native
+reviews (4 COMMENT, 1 APPROVE), 4 inline rows, 3 thread resolutions, 38
+ledger comments and 4 / 3 / 5 review / verifier / decision requests.
+All three replay jobs had no new ledger record, native mutation or provider
+request. On the two separate negative cases, a moved save reused thread 107;
+the distinct delete received thread 119, and a stale proof left the original
+thread open. Neither case approved. Only the simulator issued these IDs.
 
 ## Repeat a candidate, not a different build with the same version
 
