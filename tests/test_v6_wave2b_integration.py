@@ -9,7 +9,7 @@ import os
 import tempfile
 import unittest
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
@@ -49,6 +49,7 @@ from review_sensei_github.v6_pilot_runner import (
 )
 from review_sensei_github.v6_post_delivery import V6ApprovalWriter, run_v6_post_delivery
 from review_sensei_github.v6_recovery_engine import (
+    DEFAULT_MAX_NATIVE_REVIEW_BODY_BYTES,
     RecoveryCompleted,
     _effect_tag,
     _split_batch_plan_into_parts,
@@ -79,6 +80,7 @@ from review_sensei.context import finding_lifecycle_for_comment
 from review_sensei.human_assessment import finding_instance_fingerprint
 from review_sensei.models import ProviderResponse, ReviewComment, ReviewResult
 from review_sensei.presentation import assign_finding_identifiers
+from review_sensei.validation import DEFAULT_REVIEW_LIMITS
 from tests.test_v6_one_writer_runner import (
     APP_ID,
     HEAD_A,
@@ -390,6 +392,8 @@ class _Wave2BHarness(unittest.TestCase):
         inventory_sha256: str | None = None,
         include_binding: bool = True,
         legacy_batch_result: bool = False,
+        legacy_review_summary: bool = False,
+        write_result: Callable[[UnresolvedResultRecord], object] | None = None,
         review_head: str = HEAD_A,
         suffix: str | None = None,
     ) -> list[str]:
@@ -419,6 +423,8 @@ class _Wave2BHarness(unittest.TestCase):
             ),
         )
         env = dict(payloads[0])
+        if legacy_review_summary:
+            env.pop("review_summary", None)
         if legacy_batch_result:
             env.pop("finding_classification")
         if inventory_sha256 is not None:
@@ -435,7 +441,10 @@ class _Wave2BHarness(unittest.TestCase):
             findings_payload=final_payloads,
             required_evidence_digests=tuple(digests),
         )
-        self.pr.add_comment(format_v6_record_marker(rec), is_app=True)
+        if write_result is None:
+            self.pr.add_comment(format_v6_record_marker(rec), is_app=True)
+        else:
+            write_result(rec)
         tag = _effect_tag(rec.operation_id, rec.payload_sha256)
         native = self.pr.add_review(
             f"{env['review_body'].rstrip()}\n\n{tag}",
@@ -706,6 +715,74 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertEqual(
             [r["state"] for r in self.pr.reviews], ["COMMENTED", "APPROVED"]
         )
+
+    def _verify_large_review(self, *, legacy: bool, blocking: bool) -> None:
+        details = "Example observed at the boundary. " * 340
+        findings = (
+            ReviewComment(
+                "src/a.py", None, "Naming. " + details, blocking=False, side="FILE"
+            ),
+            ReviewComment(
+                "src/b.py", None, "Clarity. " + details, blocking=False, side="FILE"
+            ),
+            ReviewComment(
+                "src/b.py", 2, "Missing token check. " + details, blocking=blocking
+            ),
+        )
+
+        def persist(result: UnresolvedResultRecord) -> None:
+            envelope = result.findings_payload[0]
+            if legacy:
+                self.assertNotIn("review_summary", envelope)
+            else:
+                self.assertEqual(envelope["review_summary"], "Review complete")
+            self.assertGreater(
+                len(envelope["review_body"].encode("utf-8")),
+                DEFAULT_REVIEW_LIMITS.max_summary_bytes,
+            )
+            self._append_partitioned_result(result)
+
+        self._seed_review_envelope_and_thread(
+            comments=findings,
+            legacy_review_summary=legacy,
+            write_result=persist,
+        )
+        self.assertLessEqual(
+            len(self.pr.reviews[0]["body"].encode("utf-8")),
+            DEFAULT_MAX_NATIVE_REVIEW_BODY_BYTES,
+        )
+        rc, verified = self._verify(461)
+        self.assertEqual(rc, 0, verified)
+        self.assertEqual(verified["model_calls_started"], 0)
+        self.provider.complete.assert_not_called()
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+        if blocking:
+            self.assertEqual(verified["check_conclusion"], "failure", verified)
+            self.assertIn("required_fixes_open", verified["post_delivery_diagnostics"])
+            self.assertIn(
+                "approval_blocking_thread_open", verified["post_delivery_diagnostics"]
+            )
+            self.assertNotIn("approval_review_id", verified)
+            self.assertEqual([r["state"] for r in self.pr.reviews], ["COMMENTED"])
+        else:
+            self.assertEqual(verified["check_conclusion"], "success", verified)
+            self.assertEqual(verified["approval_review_id"], self.pr.reviews[-1]["id"])
+            self.assertEqual(
+                [r["state"] for r in self.pr.reviews], ["COMMENTED", "APPROVED"]
+            )
+            self.assertEqual(self.pr.reviews[-1]["commit_id"], HEAD_A)
+
+    def test_verify_large_review_allows_approval(self) -> None:
+        self._verify_large_review(legacy=False, blocking=False)
+
+    def test_verify_large_legacy_review_allows_approval(self) -> None:
+        self._verify_large_review(legacy=True, blocking=False)
+
+    def test_verify_large_review_preserves_blocker(self) -> None:
+        self._verify_large_review(legacy=False, blocking=True)
+
+    def test_verify_large_legacy_review_preserves_blocker(self) -> None:
+        self._verify_large_review(legacy=True, blocking=True)
 
     def test_status_counts_excluded_framed_manifests_once_without_changing_targets(
         self,
