@@ -874,6 +874,7 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         for source_id, partitioned in ((491, False), (492, True)):
             with (
                 self.subTest(partitioned=partitioned),
+                patch.object(self.pr, "check_runs", []),
                 patch.object(self.pr, "comments", list(initial)),
             ):
                 if partitioned:
@@ -1146,6 +1147,7 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         for source_id, partitioned in ((615, False), (616, True)):
             with (
                 self.subTest(partitioned=partitioned),
+                patch.object(self.pr, "check_runs", []),
                 patch.object(self.pr, "comments", list(self.pr.comments)),
             ):
                 if partitioned:
@@ -1180,6 +1182,7 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             visible = [c for c in self.pr.comments if c["id"] != excluded_id]
             with (
                 self.subTest(excluded_id=excluded_id),
+                patch.object(self.pr, "check_runs", []),
                 patch.object(self.pr, "comments", visible),
             ):
                 _, held = self._verify(source_id)
@@ -1301,6 +1304,7 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         ):
             with (
                 self.subTest(placement=placement, tagged=tagged),
+                patch.object(self.pr, "check_runs", []),
                 patch.object(self.pr, "comments", []),
                 patch.object(self.pr, "reviews", []),
             ):
@@ -1504,7 +1508,15 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             and payload["reconciliation_outcome"] == "adopted_missing_receipt"
         ]
         self.assertEqual(len(reconciles), 1)
-        (resolution,) = reconciles[0]["reconciliation_evidence"]["intent_resolutions"]
+        resolutions = reconciles[0]["reconciliation_evidence"]["intent_resolutions"]
+        (resolution,) = [
+            r for r in resolutions if r["operation_id"].endswith(":approval")
+        ]
+        (check_resolution,) = [
+            r for r in resolutions if r["operation_id"].endswith(":check")
+        ]
+        self.assertEqual(len(resolutions), 2)
+        self.assertEqual(check_resolution["resolution"], "receipt_present")
         self.assertEqual(resolution["resolution"], "adopted_effect")
         self.assertEqual(resolution["native_effect_id"], approval_id)
         _, replay = self._verify(468)

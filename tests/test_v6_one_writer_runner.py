@@ -867,7 +867,24 @@ class _SimulatedPRSurface:
         if parsed.path.endswith("/check-runs"):
             ref = parsed.path.split("/")[-2]
             matching = [dict(cr) for cr in self.check_runs if cr.get("head_sha") == ref]
-            return 200, {"X-RateLimit-Remaining": "999"}, {"check_runs": matching}
+            check_query = parse_qs(parsed.query)
+            if "check_name" in check_query:
+                matching = [
+                    row
+                    for row in matching
+                    if row.get("name") == check_query["check_name"][0]
+                ]
+            if "app_id" in check_query:
+                matching = [
+                    row
+                    for row in matching
+                    if str((row.get("app") or {}).get("id")) == check_query["app_id"][0]
+                ]
+            return (
+                200,
+                {"X-RateLimit-Remaining": "999"},
+                {"total_count": len(matching), "check_runs": matching},
+            )
         if call["method"] == "POST" and parsed.path == "/graphql":
             gql_body = call.get("body") or {}
             if (
@@ -959,6 +976,14 @@ class _SimulatedPRSurface:
                 state=rev_state,
             )
             return 201, {"X-RateLimit-Remaining": "4996"}, dict(created_rev)
+        if method == "PATCH" and parsed.path.startswith(
+            f"/repos/{OWNER}/{REPO}/check-runs/"
+        ):
+            for check in self.check_runs:
+                if str(check["id"]) == parsed.path.rsplit("/", 1)[-1]:
+                    check.update(body)
+                    return 200, {"X-RateLimit-Remaining": "4996"}, dict(check)
+            return 404, {}, {}
         if method == "POST" and parsed.path == f"/repos/{OWNER}/{REPO}/check-runs":
             cr_id = self._next_id
             self._next_id += 1
