@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## 0.9.2 - 2026-12-02
+
+Changes since [v0.9.1](https://github.com/malsabbagh/review-sensei/releases/tag/v0.9.1), from [e959963efeeb1893235e4169455d24a5e1c86af6](https://github.com/malsabbagh/review-sensei/commit/e959963efeeb1893235e4169455d24a5e1c86af6) through [34bebda11be7cd9648a7978e2ed1b4f8539f379a](https://github.com/malsabbagh/review-sensei/commit/34bebda11be7cd9648a7978e2ed1b4f8539f379a).
+
+Previous annotated tag object: `365f4ae8be9e0d19daffae9bcb129f0b088c3537`.
+
+- docs: record released v0.9.1 ([9b87978a9b68bfd1812b46d503e7f5721f0017a0](https://github.com/malsabbagh/review-sensei/commit/9b87978a9b68bfd1812b46d503e7f5721f0017a0)).
+- Qualify signed v6 finding verification and replay on installed wheels \(\#592\) ([b3a9a49870c97ef6e1dc1a480e3d5ce2c4f3f962](https://github.com/malsabbagh/review-sensei/commit/b3a9a49870c97ef6e1dc1a480e3d5ce2c4f3f962)).
+- Add icons to V6 GitHub finding metadata \(\#593\) ([df252b335998f35c2ca70e4ec32d8f54ca83b338](https://github.com/malsabbagh/review-sensei/commit/df252b335998f35c2ca70e4ec32d8f54ca83b338)).
+- Honor exact v6 dispositions for verified historical review threads \(\#594\) ([d6fb755750e2901ddf9729d784055befc797176e](https://github.com/malsabbagh/review-sensei/commit/d6fb755750e2901ddf9729d784055befc797176e)).
+- Preserve model summaries separately from rendered v6 reviews \(\#595\) ([24cafe565fc90997309e8686579191b11ff64223](https://github.com/malsabbagh/review-sensei/commit/24cafe565fc90997309e8686579191b11ff64223)).
+- Recover fresh V6 reviews after an accounted deadline hold \(\#590\) ([f7c13ec78fbd6db754ac4c947700ddf5c5786bc4](https://github.com/malsabbagh/review-sensei/commit/f7c13ec78fbd6db754ac4c947700ddf5c5786bc4)).
+- Qualify v6 finding equivalence across Ollama and Jev \(\#591\) ([1c82b7b32ef52d97c6016d6e188cfd1feebda2cd](https://github.com/malsabbagh/review-sensei/commit/1c82b7b32ef52d97c6016d6e188cfd1feebda2cd)).
+- Qualify installed v6 finding closure, native approval and check replay \(\#596\) ([374af0d44edec0f1d1443e0f39cf1c443e1b2237](https://github.com/malsabbagh/review-sensei/commit/374af0d44edec0f1d1443e0f39cf1c443e1b2237)).
+- Reconcile duplicate v6 check delivery by native ID \(\#597\) ([34bebda11be7cd9648a7978e2ed1b4f8539f379a](https://github.com/malsabbagh/review-sensei/commit/34bebda11be7cd9648a7978e2ed1b4f8539f379a)).
+
+## review-sensei-github 0.3.37 - 2026-12-02
+
+- Pin `review-sensei==0.9.2`.
+
 ## 0.9.1 - 2026-12-01
 
 Changes since [v0.9.0](https://github.com/malsabbagh/review-sensei/releases/tag/v0.9.0), from [b8bf8668407263e9ceff67572c7ea271c90e5d73](https://github.com/malsabbagh/review-sensei/commit/b8bf8668407263e9ceff67572c7ea271c90e5d73) through [b2f3fe573ae0ec249c5e721fd8f684990b00e693](https://github.com/malsabbagh/review-sensei/commit/b2f3fe573ae0ec249c5e721fd8f684990b00e693).

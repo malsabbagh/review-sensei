@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "review-sensei-github"
-version = "0.3.36"
+version = "0.3.37"
 description = "GitHub Actions runtime for ReviewSensei: broker, session ledger, and publication."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -19,7 +19,7 @@ classifiers = [
 dependencies = [
   "cryptography>=44,<51",
   "ijson>=3.6,<4",
-  "review-sensei==0.9.1",
+  "review-sensei==0.9.2",
 ]
 
 [project.urls]
