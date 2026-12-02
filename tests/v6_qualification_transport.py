@@ -9,6 +9,7 @@ import json
 import os
 import re
 import runpy
+import signal
 import subprocess
 import sys
 import tempfile
@@ -341,11 +342,93 @@ def _worker(request_file, mode, argv):
         from tests.v6_qualification_provider import install
 
         events = []
+        fault = request.get("fault") or {}
+
+        def checkpoint(rc, *, interrupted=None):
+            # The two simulated remote services survive, not this runner's
+            # workspace, process memory, provider inputs or bearer material.
+            pr = {
+                k: v
+                for k, v in vars(h.pr).items()
+                if k not in {"handle_wf", "handle_app"}
+            }
+            ignored = {"pr", "clock", "calls", "active_token"}
+            coordinator = {k: v for k, v in vars(h.store).items() if k not in ignored}
+            if interrupted is None and h.store.active_token is not None:
+                raise AssertionError("qualification cannot leave an active writer")
+            temp = ledger.with_suffix(".tmp")
+            temp.write_text(json.dumps({"pr": pr, "coordinator": coordinator}))
+            temp.replace(ledger)
+            Path(request["report"]).write_text(
+                json.dumps(
+                    {
+                        "rc": rc,
+                        "interrupted": interrupted,
+                        "events": events,
+                        "pid": os.getpid(),
+                        "imports": imports,
+                        "artifacts": artifacts,
+                        "coordinator_calls": [path for path, _ in h.store.calls],
+                    }
+                )
+            )
+
+        read = _git_reader(repo, h.pr.handle_wf)
+        write = _app_writer(h.pr, h.pr.handle_app, events)
+        kill_after = fault.get("kill_after")
+        advance_to = fault.get("advance_during_check_read")
+
+        def crash_after_accepted_write(call):
+            start = len(events)
+            response = write(call)
+            for entry in events[start:]:
+                marker = (
+                    entry.get("event") if entry["kind"] == "review" else entry["kind"]
+                )
+                if marker == kill_after and entry["status"] in (200, 201):
+                    # Only the fake GitHub service received success. The
+                    # runner never sees this response or writes a receipt.
+                    if h.store.state != "ACTIVE":
+                        raise AssertionError("native effect without an active writer")
+                    checkpoint(128 + signal.SIGKILL, interrupted=entry)
+                    os.kill(os.getpid(), signal.SIGKILL)
+                    raise AssertionError("SIGKILL did not interrupt the job")
+            return response
+
+        def read_at_head_change(call):
+            response = read(call)
+            if (
+                h.store.state == "RECONCILING"
+                and h.store.token_cleared
+                and h.pr.head_sha == head
+                and urlsplit(call["path"]).path.endswith(f"/commits/{head}/check-runs")
+                and response[0] == 200
+                and response[2]["check_runs"]
+            ):
+                # The old run's inputs stay frozen; only the live PR advances.
+                _git(repo, "cat-file", "-e", f"{advance_to}^{{commit}}")
+                h.pr.head_sha = h.store.live_head_sha = h.pull["head"]["sha"] = (
+                    advance_to
+                )
+                events.append(
+                    {
+                        "kind": "head_advanced_during_reconciliation",
+                        "old_head": head,
+                        "new_head": advance_to,
+                        "old_check_ids": [
+                            row["id"] for row in response[2]["check_runs"]
+                        ],
+                    }
+                )
+            return response
+
         h.sandbox.enter_context(
-            patch.object(h.pr, "handle_wf", _git_reader(repo, h.pr.handle_wf))
+            patch.object(h.pr, "handle_wf", read_at_head_change if advance_to else read)
         )
         h.sandbox.enter_context(
-            patch.object(h.pr, "handle_app", _app_writer(h.pr, h.pr.handle_app, events))
+            patch.object(
+                h.pr, "handle_app", crash_after_accepted_write if kill_after else write
+            )
         )
         install(h.sandbox, request["scenario"], events)
         sys.argv = [request["launcher"], *argv]
@@ -355,30 +438,7 @@ def _worker(request_file, mode, argv):
             rc = int(exc.code or 0)
         else:
             rc = 0
-        # Only the two simulated remote services survive this process. Never save headers,
-        # transient bearer material, provider inputs or the runner's own memory.
-        pr = {
-            k: v for k, v in vars(h.pr).items() if k not in {"handle_wf", "handle_app"}
-        }
-        ignored = {"pr", "clock", "calls", "active_token"}
-        coordinator = {k: v for k, v in vars(h.store).items() if k not in ignored}
-        if h.store.active_token is not None:
-            raise AssertionError("qualification cannot checkpoint an active writer")
-        temp = ledger.with_suffix(".tmp")
-        temp.write_text(json.dumps({"pr": pr, "coordinator": coordinator}))
-        temp.replace(ledger)
-        Path(request["report"]).write_text(
-            json.dumps(
-                {
-                    "rc": rc,
-                    "events": events,
-                    "pid": os.getpid(),
-                    "imports": imports,
-                    "artifacts": artifacts,
-                    "coordinator_calls": [path for path, _ in h.store.calls],
-                }
-            )
-        )
+        checkpoint(rc)
         return rc
     finally:
         h.doCleanups()
@@ -396,8 +456,27 @@ def run_installed(
     workflow_sha: str,
     candidate_archives: dict[str, str] | None = None,
     event_action: str = "synchronize",
+    fault: dict[str, str] | None = None,
 ) -> dict:
     """Execute a planner and a runner process; keep the synthetic PR and coordinator between jobs."""
+    if fault:
+        if set(fault) == {"kill_after"} and fault["kill_after"] in {
+            "COMMENT",
+            "check",
+            "APPROVE",
+        }:
+            if not hasattr(signal, "SIGKILL"):
+                raise ValueError("the crash fixture requires a POSIX runner")
+        elif (
+            set(fault) == {"advance_during_check_read"}
+            and re.fullmatch(r"[0-9a-f]{40}", fault["advance_during_check_read"])
+            and fault["advance_during_check_read"] != head
+        ):
+            pass
+        else:
+            raise ValueError(
+                "choose one known interruption or one different head at readback"
+            )
     state_dir.mkdir(parents=True, exist_ok=True)
     launcher = launcher.absolute()
     # An actual workflow invocation selects its own Bash argv. The local shim installs
@@ -431,6 +510,7 @@ def run_installed(
                     "event_action": event_action,
                     "launcher": str(launcher),
                     "report": str(report),
+                    "fault": fault,
                 }
             )
         )
@@ -487,13 +567,27 @@ def run_installed(
         if not report.is_file():
             completed.check_returncode()
         reported = json.loads(report.read_text())
-        if reported["rc"] != completed.returncode:
+        outcome_file = job / "v6-outcome.json"
+        expected_exit = reported["rc"]
+        if reported["interrupted"] is not None:
+            if outcome_file.exists() or completed.returncode not in (
+                expected_exit,
+                -signal.SIGKILL,
+            ):
+                raise AssertionError("job did not die at the qualified effect boundary")
+        elif expected_exit != completed.returncode:
             raise AssertionError("workflow step and installed CLI exit codes differ")
+        if fault and fault.get("kill_after") and reported["interrupted"] is None:
+            raise AssertionError(f"requested crash was not reached: {reported}")
+        state = json.loads((state_dir / "host.json").read_text())
         return {
             **reported,
             "plan": plan,
-            "outcome": json.loads((job / "v6-outcome.json").read_text()),
-            "pr": json.loads((state_dir / "host.json").read_text())["pr"],
+            "outcome": json.loads(outcome_file.read_text())
+            if outcome_file.exists()
+            else None,
+            "pr": state["pr"],
+            "coordinator": state["coordinator"],
         }
 
 

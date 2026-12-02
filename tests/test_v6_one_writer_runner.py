@@ -63,6 +63,7 @@ from review_sensei_github.v6_recovery_ledger import (
     OWNER_SCHEMA,
     BatchAttemptRecord,
     BatchDispatchRecord,
+    BatchOutputRecord,
     BatchPlanRecord,
     CompletionReceiptRecord,
     DurableHoldRecord,
@@ -2139,16 +2140,22 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         mock_v6_cli.assert_called_once()
 
     def test_key_two_gate_adopted_missing_receipt_and_clean_release(self) -> None:
-        """The Key Test: Gen 1 lands review 5001, dies before receipt; replacement adopts + attaches receipt ONCE."""
+        """Gen 1 lands review 5001, dies before receipt; replacement adopts and attaches the receipt once."""
         for kind, state in (
             ("pr_review_publish", "COMMENTED"),
             ("pr_approval_publish", "APPROVED"),
         ):
             for attributed in (True, False):
-                with self.subTest(kind=kind, review_attributed=attributed):
-                    self._assert_cold_review_recovery(
-                        kind=kind, state=state, attributed=attributed
-                    )
+                for prior_calls in (0, 3, "unknown"):
+                    with self.subTest(
+                        kind=kind, review_attributed=attributed, prior_calls=prior_calls
+                    ):
+                        self._assert_cold_review_recovery(
+                            kind=kind,
+                            state=state,
+                            attributed=attributed,
+                            prior_calls=prior_calls,
+                        )
 
     def test_cold_runner_holds_when_status_lacks_the_trusted_app_id(self) -> None:
         pr = _SimulatedPRSurface(head_sha=HEAD_A)
@@ -2268,7 +2275,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 self.assertEqual((pr.comments, pr.reviews), ([], []))
 
     def _assert_cold_review_recovery(
-        self, *, kind: str, state: str, attributed: bool
+        self, *, kind: str, state: str, attributed: bool, prior_calls: int | str
     ) -> None:
         from unittest.mock import patch
 
@@ -2277,6 +2284,31 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         coord_store = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr)
         unresolved = _make_unresolved(operation_id="op-1")
         pr.add_comment(format_v6_record_marker(unresolved), is_app=True)
+
+        if prior_calls:
+            dispatch = BatchDispatchRecord(
+                record_id="prior-dispatch",
+                operation_id="op-1",
+                generation=1,
+                batch_id="first",
+                attempt=1,
+                plan_sha256="b" * 64,
+                prompt_sha256="c" * 64,
+            )
+            pr.add_comment(format_v6_record_marker(dispatch), is_app=True)
+            if isinstance(prior_calls, int):
+                observed = BatchOutputRecord(
+                    record_id="prior-output",
+                    operation_id=dispatch.operation_id,
+                    batch_id=dispatch.batch_id,
+                    plan_sha256=dispatch.plan_sha256,
+                    hunk_ids_reviewed=("synthetic-hunk",),
+                    findings=(),
+                    summary="Reviewed",
+                    provider="fixture",
+                    provider_calls=prior_calls,
+                )
+                pr.add_comment(format_v6_record_marker(observed), is_app=True)
 
         coord_client = V6CoordinatorClient(
             base_url="https://coordinator.invalid",
@@ -2406,11 +2438,23 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         takeover.assert_called_once()
         self.assertEqual(takeover.call_args.kwargs["slot_key"], grant_1.slot_key)
         self.assertEqual(takeover.call_args.kwargs["expected_app_id"], APP_ID)
-        self.assertEqual(outcome.status, "completed")
+        if prior_calls == "unknown":
+            self.assertEqual(outcome.status, "hold", outcome.to_dict())
+            self.assertEqual(outcome.diagnostic, "ambiguous_batch_inference_outcome")
+            self.assertEqual(
+                outcome.to_dict()["operation_model_calls_total"], "unknown"
+            )
+            self.assertEqual(outcome.model_calls_started, 0)
+            self.assertFalse(outcome.lease_released)
+            self.assertEqual(app_tr.calls, [])
+            self.assertEqual([r["id"] for r in pr.reviews], [5001])
+            return
+        self.assertEqual(outcome.status, "completed", outcome.to_dict())
         self.assertTrue(outcome.lease_released)
         self.assertEqual(outcome.coordinator_state, "IDLE")
         self.assertEqual(outcome.generation, 2)
         self.assertEqual(outcome.model_calls_started, 0)
+        self.assertEqual(outcome.to_dict()["operation_model_calls_total"], prior_calls)
         self.assertEqual(coord_store.worker_pr_writes, 0)
         assert isinstance(outcome.recovery_outcome, RecoveryCompleted)
         self.assertTrue(outcome.recovery_outcome.reconciled_from_existing_effect)

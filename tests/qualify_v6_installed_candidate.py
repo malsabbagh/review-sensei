@@ -4,6 +4,7 @@ import argparse
 import re
 import unittest
 
+from tests.qualify_v6_cold_recovery import InstalledColdRecovery
 from tests.qualify_v6_installed_convergence import InstalledConvergence
 from tests.qualify_v6_installed_dispositions import InstalledPriorFindingNegatives
 
@@ -32,7 +33,10 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
     tests = unittest.TestSuite()
-    for check in (InstalledPriorFindingNegatives, InstalledConvergence):
+    checks = [InstalledPriorFindingNegatives, InstalledConvergence]
+    if args.check_contract == "ledger":
+        checks.append(InstalledColdRecovery)
+    for check in checks:
         for case in unittest.defaultTestLoader.loadTestsFromTestCase(check):
             case.workflow_sha = args.source
             case.expect_check_ledger = args.check_contract == "ledger"
