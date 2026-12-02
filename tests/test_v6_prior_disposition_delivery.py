@@ -1197,6 +1197,34 @@ decision:
   allow_remote: true
 """
 
+    incomplete_sibling = None
+
+    def _assert_incomplete_sibling_preserves_both(self, kind):
+        self._seed_review_envelope_and_thread(comments=(ORIGINAL,), review_head=FIRST)
+        self._seed_review_envelope_and_thread(
+            comments=(MISSING_ERROR,), review_head=SECOND
+        )
+        self.new_findings = (MOVED,)
+        self.fixed = [ORIGINAL, MISSING_ERROR]
+        self.same = {(_fp(ORIGINAL), finding_instance_fingerprint(MOVED))}
+        self.incomplete_sibling = kind
+        out, env = self._run()
+        (packet,) = self.decisions
+        self.assertEqual(len(packet["prior_findings"]), 2)
+        self.assertEqual(
+            [row["status"] for row in env["prior_finding_dispositions"]],
+            ["uncertain", "uncertain"],
+        )
+        self.assertFalse(any(t["isResolved"] for t in self.pr.review_threads))
+        self.assertEqual(out.get("resolved_thread_ids", []), [])
+        self._assert_no_approval(out)
+
+    def test_refused_sibling_does_not_apply_another_valid_answer(self):
+        self._assert_incomplete_sibling_preserves_both("refused")
+
+    def test_omitted_sibling_does_not_apply_another_valid_answer(self):
+        self._assert_incomplete_sibling_preserves_both("missing")
+
     def _decision_transport(self, request, *, timeout):
         sent = self._request_json(request)
         (message,) = sent["input"]
@@ -1230,6 +1258,12 @@ decision:
                     ],
                 }
             )
+        # Native answers are matched by echoed name, never by array position.
+        answers.reverse()
+        if self.incomplete_sibling:
+            row = answers.pop()
+            if self.incomplete_sibling == "refused":
+                answers.append({"name": row["name"], "type": "refusal"})
         return self._wire_response(
             {
                 "model": self.response_model,

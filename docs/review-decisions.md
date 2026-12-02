@@ -109,6 +109,11 @@ merge does not update a deployed runner.
 
 ## Bounds and conservative outcomes
 
+A request contains at most 16 named questions with at most eight choices each.
+These stay below the native question limits for direct Ollama Cloud (64) and
+OpenAI (400). Responses are matched by the echoed question name, not array
+position. A refused or missing sibling makes that whole batch unresolved.
+
 The pass runs once after complete aggregate analysis, including chunked analysis.
 Zero candidates cause zero decision calls. Three candidates form a batch; the
 whole structured state has a 16 KiB ceiling. Whole relevant diff hunks are supplied
