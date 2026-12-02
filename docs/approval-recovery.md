@@ -302,6 +302,24 @@ reconciled again. Every actual mutation and final approval retains current
 identity, finding, permission and eligibility checks. No new inference is needed
 for this cleanup.
 
+### Replaying a v6 native check (unreleased source change)
+
+A completed review and its GitHub check are separate effects. The first check
+for a repository, PR number and head reserves its creation on the PR and records
+the native ID after confirmation. Another delivery of the same result reuses
+that ID without creating a check, posting comments, publishing another review
+or approving again. A legitimate change to the verdict updates that same ID;
+the check alone cannot authorize approval.
+
+If GitHub accepted the create but the response was lost, the workflow reads all
+pages for the expected App and head and verifies the PR-specific marker before
+recording a receipt. If it cannot prove which native run belongs to the intent,
+it does **not** submit a second create or approve. Restore read access or wait
+for the missing native result to become visible, then run `@reviewsensei verify`.
+Two competing native IDs or a pre-upgrade check without a PR-bound marker are
+not guessed from their names: investigate the ambiguity or review a new head.
+No check is deleted or neutralized to get a passing result.
+
 ### Separate cleanup capability (unreleased candidate)
 
 Hosted 0.3.15 stops a cleanup batch after a permission denial. It does not include

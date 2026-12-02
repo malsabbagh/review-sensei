@@ -2602,8 +2602,8 @@ class V6PilotRunner:
                     fence_verifier=checkpoint_fence,
                 )
 
-            def verify_approval_write(endpoint: str, path: str) -> None:
-                engine.mutation_bound.consume(endpoint, "pr_approval_publish")
+            def verify_post_write(effect_kind: str, endpoint: str, path: str) -> None:
+                engine.mutation_bound.consume(endpoint, effect_kind)
                 engine._make_write_pre_attempt_hook(
                     request=request,
                     guard=NoProgressGuard(operation_id=request.operation_id),
@@ -2615,8 +2615,13 @@ class V6PilotRunner:
             approval_writer = V6ApprovalWriter(
                 grant.generation,
                 grant.lease_epoch,
-                verify_approval_write,
+                lambda endpoint, path: verify_post_write(
+                    "pr_approval_publish", endpoint, path
+                ),
                 slot_key=grant.slot_key,
+                check_before_write=lambda endpoint, path: verify_post_write(
+                    "check_run", endpoint, path
+                ),
             )
             if takeover_recon is not None and takeover_recon.adopted_effects:
                 guard = NoProgressGuard(operation_id=config.operation_id)

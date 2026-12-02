@@ -13,10 +13,16 @@ from review_sensei_github.v6_credential_matrix import (
     RepositoryVisibility,
 )
 from review_sensei_github.v6_post_delivery import V6ApprovalWriter, run_v6_post_delivery
-from review_sensei_github.v6_recovery_engine import RecoveryCompleted, RecoveryHold
+from review_sensei_github.v6_recovery_engine import (
+    RecoveryCompleted,
+    RecoveryHold,
+    _effect_tag,
+    _match_check_run_payload,
+)
 from review_sensei_github.v6_recovery_ledger import (
     CompletionReceiptRecord,
     WriteIntentRecord,
+    canonical_sha256,
     extract_v6_record_markers,
     format_v6_record_marker,
 )
@@ -184,6 +190,46 @@ class NativeCheckReplay(unittest.TestCase):
         self.assertEqual(len(self.gh.check_runs), 1)
         self.assertEqual(len(self.gh.reviews), 1)
 
+    def test_takeover_requires_the_initial_native_projection_not_just_its_tag(self):
+        initial, *_ = self.run_delivery(held=True)
+        (run,) = self.gh.check_runs
+        (intent,) = [
+            r
+            for c in self.gh.comments
+            for r in extract_v6_record_markers(c["body"])
+            if isinstance(r, WriteIntentRecord) and r.effect_kind == "check_run"
+        ]
+        self.assertEqual(run["id"], initial.check_run_id)
+        self.assertEqual(
+            _match_check_run_payload(run, intent=intent, expected_app_id=APP_ID),
+            (True, False),
+        )
+        self.assertEqual(
+            _match_check_run_payload(
+                {**run, "conclusion": "success"}, intent=intent, expected_app_id=APP_ID
+            ),
+            (False, True),
+        )
+
+    def test_definitive_rejection_is_retryable_only_under_a_new_writer(self):
+        self.gh.fail_check_status = 422
+        rejected, _, _, writer = self.run_delivery()
+        self.assertIsNone(rejected.approval_review_id)
+        self.assertIn("definitive_github_rejection_422", rejected.diagnostics)
+        self.assertEqual(writer.check_resolution["resolution"], "proved_not_submitted")
+        self.assertFalse(writer.check_unresolved)
+        self.gh.fail_check_status = None
+        same_generation, _, writes, _ = self.run_delivery()
+        self.assertIsNone(same_generation.check_run_id)
+        self.assertEqual(writes, [])
+        recovered, _, _, _ = self.run_delivery(2)
+        self.assertEqual(recovered.check_conclusion, "success")
+        self.assertEqual(len(self.gh.check_runs), 1)
+        self.assertIsNotNone(recovered.approval_review_id)
+        replay, _, writes, _ = self.run_delivery(3)
+        self.assertEqual(replay.check_run_id, recovered.check_run_id)
+        self.assertEqual(writes, [])
+
     def test_multiple_candidates_unbound_legacy_and_wrong_app_never_reused(self):
         first, _, _, _ = self.run_delivery(held=True)
         initial = deepcopy(self.gh.check_runs)
@@ -239,7 +285,22 @@ class NativeCheckReplay(unittest.TestCase):
             if query.get("page", ["1"]) == ["2"]:
                 return 200, {}, {"total_count": 2, "check_runs": [valid]}
             query["page"] = ["2"]
-            other = {**valid, "id": valid["id"] + 99, "name": "Independent check"}
+            # Two PRs can point to the same commit and use the same check name.
+            operation = f"v6:{REPO_ID}:{PR_NUMBER + 1}:{HEAD_A}:check"
+            identity = {k: valid[k] for k in ("head_sha", "name", "external_id")}
+            other = {
+                **valid,
+                "id": valid["id"] + 99,
+                "output": {
+                    **valid["output"],
+                    "text": _effect_tag(
+                        operation,
+                        canonical_sha256(
+                            {"resource": identity, "operation_id": operation}
+                        ),
+                    ),
+                },
+            }
             return (
                 200,
                 {

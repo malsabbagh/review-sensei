@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
@@ -20,11 +21,13 @@ from .v6_credential_matrix import GitHubEventKind, RepositoryVisibility
 from .v6_pagination import NoProgressGuard, StabilityVerifiedPaginator
 from .v6_recovery_engine import (
     _AmbiguousWriteOutcomeError,
+    _check_create_projection,
     _effect_tag,
     confirm_publication_record,
 )
 from .v6_recovery_ledger import (
     CompletionReceiptRecord,
+    NonSubmissionProofRecord,
     OwnerMarkerRecord,
     V6LedgerRecord,
     WriteIntentRecord,
@@ -33,18 +36,19 @@ from .v6_recovery_ledger import (
 )
 from .v6_transport import DualCredentialGitHubClient, DualCredentialResponse
 
-
-class CheckWriter(Protocol):
-    generation: int
-    writer_epoch: int
-    slot_key: str | None
-    before_write: Callable[[str, str], None]
-    check_unresolved: bool
-    check_resolution: dict[str, Any] | None
+if TYPE_CHECKING:
+    from .v6_post_delivery import V6ApprovalWriter
 
 
 class _Unverified(ReviewInputError):
     pass
+
+
+class _NotSubmitted(Exception):
+    """Only an affirmative pre-dispatch failure or definitive GitHub rejection."""
+
+    def __init__(self, diagnostic: str, status: int | None = None):
+        self.diagnostic, self.status = diagnostic, status
 
 
 @dataclass
@@ -62,7 +66,7 @@ class NativeCheck:
     bot_login: str | None
     bot_user_id: int | None
     ledger: Callable[[], Sequence[V6LedgerRecord]]
-    writer: CheckWriter | None
+    writer: V6ApprovalWriter | None
 
     @property
     def op(self) -> str:
@@ -100,14 +104,32 @@ class NativeCheck:
             **kwargs,
         )
 
-    def projection(self, row: Mapping[str, Any]) -> dict[str, Any]:
-        output = row.get("output")
-        return {
-            **{key: row.get(key) for key in (*self.identity, "status", "conclusion")},
-            "output": {k: output.get(k) for k in ("title", "summary", "text")}
-            if isinstance(output, Mapping)
-            else {},
-        }
+    def timestamp(self) -> str:
+        value = (
+            datetime.fromtimestamp(self.now, timezone.utc)
+            if self.now is not None
+            else datetime.now(timezone.utc)
+        )
+        return value.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def other_pr_marker(self, value: Any) -> bool:
+        if not isinstance(value, str):
+            return False
+        match = re.fullmatch(
+            r"<!-- reviewsensei:v6:effect op=(v6:([1-9][0-9]*):([1-9][0-9]*):([0-9a-f]{40}):check) sha256=[0-9a-f]{64} -->",
+            value,
+        )
+        if (
+            not match
+            or match[2] != str(self.repository_id)
+            or match[3] == str(self.pull_request)
+            or match[4] != self.head
+        ):
+            return False
+        return value == _effect_tag(
+            match[1],
+            canonical_sha256({"resource": self.identity, "operation_id": match[1]}),
+        )
 
     def belongs(self, row: Mapping[str, Any]) -> bool:
         app = row.get("app")
@@ -173,9 +195,16 @@ class NativeCheck:
             row = record.payload
             # Never borrow an unscoped legacy check (GitHub check runs belong
             # to a commit, and two PRs may use the very same commit).
-            if any(row.get(k) != v for k, v in self.identity.items()):
-                continue
             app, output = row.get("app"), row.get("output")
+            if any(row.get(k) != v for k, v in self.identity.items()):
+                if (
+                    isinstance(app, Mapping)
+                    and app.get("id") == self.app_id
+                    and isinstance(output, Mapping)
+                    and output.get("text") == self.tag
+                ):
+                    raise _Unverified("bound check does not match its target")
+                continue
             if not isinstance(app, Mapping) or type(app.get("id")) is not int:
                 raise _Unverified("check author missing")
             if app["id"] != self.app_id:
@@ -183,22 +212,20 @@ class NativeCheck:
             tag = output.get("text") if isinstance(output, Mapping) else None
             if self.belongs(row):
                 matches.append(row)
-            elif (
-                not isinstance(tag, str)
-                or not tag.startswith("<!-- reviewsensei:v6:effect op=")
-                or f"op={self.op} " in tag
-            ):
+            elif not self.other_pr_marker(tag):
                 raise _Unverified("unbound check already exists on this head")
         if len(matches) > 1:
             raise _Unverified("duplicate authenticated check identities")
         return matches[0] if matches else None
 
     def persist(
-        self, endpoint: str, record: WriteIntentRecord | CompletionReceiptRecord
+        self,
+        endpoint: str,
+        record: WriteIntentRecord | CompletionReceiptRecord | NonSubmissionProofRecord,
     ) -> int:
         assert self.writer is not None
         path = f"/repos/{self.repository}/issues/{self.pull_request}/comments"
-        self.writer.before_write(endpoint, path)
+        (self.writer.check_before_write or self.writer.before_write)(endpoint, path)
         confirmed = confirm_publication_record(
             self.client,
             post=lambda: self.call(
@@ -207,7 +234,7 @@ class NativeCheck:
                 path=path,
                 body={"body": format_v6_record_comment(record)},
                 allow_checkpoint_reserve_override=isinstance(
-                    record, CompletionReceiptRecord
+                    record, (CompletionReceiptRecord, NonSubmissionProofRecord)
                 ),
             ),
             record=record,
@@ -233,18 +260,36 @@ class NativeCheck:
             if rid is None
             else {k: v for k, v in desired.items() if k != "head_sha"}
         )
-        self.writer.before_write("check_run_write", path)
+        try:
+            (self.writer.check_before_write or self.writer.before_write)(
+                "check_run_write", path
+            )
+        except (ReviewSenseiError, OSError) as exc:
+            raise _NotSubmitted("check_pre_dispatch_aborted") from exc
         try:
             response = self.call("check_run_write", method=method, path=path, body=body)
+            if response.status in {400, 401, 403, 404, 409, 410, 413, 422}:
+                reason = (
+                    "check_access_denied"
+                    if response.status in {401, 403}
+                    else f"definitive_github_rejection_{response.status}"
+                )
+                raise _NotSubmitted(reason, response.status)
             row = response.body
             if (
                 response.status in {200, 201}
                 and isinstance(row, Mapping)
                 and self.belongs(row)
                 and (rid is None or row["id"] == rid)
-                and self.projection(row) == desired
+                and _check_create_projection(row) == desired
             ):
                 return row
+        except GitHubHTTPPermissionError as exc:
+            if exc.http_status in {401, 403}:
+                raise _NotSubmitted("check_access_denied", exc.http_status) from exc
+            raise
+        except GitHubHTTPRateLimitError:
+            raise  # use the existing GitHub-governed throttle/wake path
         except (GitHubHTTPTransientError, OSError):
             pass
         # An uncertain response is not non-submission. Read back, never repost.
@@ -252,7 +297,7 @@ class NativeCheck:
         if (
             row
             and (rid is None or row["id"] == rid)
-            and self.projection(row) == desired
+            and _check_create_projection(row) == desired
         ):
             return row
         return None
@@ -262,6 +307,8 @@ class NativeCheck:
     ) -> tuple[int | None, str | None, tuple[str, ...]]:
         try:
             return self._reconcile(payload)
+        except _NotSubmitted as exc:
+            return None, None, (exc.diagnostic,)
         except GitHubHTTPPermissionError:
             return None, None, ("check_access_denied",)
         except (GitHubHTTPRateLimitError, GitHubHTTPTransientError):
@@ -277,16 +324,42 @@ class NativeCheck:
         prior = [r for r in records if getattr(r, "operation_id", None) == self.op]
         intents = [r for r in prior if isinstance(r, WriteIntentRecord)]
         receipts = [r for r in prior if isinstance(r, CompletionReceiptRecord)]
-        if len(intents) > 1 or len(receipts) > 1 or (prior and not intents):
-            raise _Unverified("ambiguous check reservation")
-        intent = intents[0] if intents else None
-        if intent and (
-            intent.effect_kind != "check_run"
-            or intent.pr_head_sha != self.head
-            or intent.target_location != self.path
-            or intent.payload_sha256 != self.digest
+        if (
+            len(receipts) > 1
+            or (prior and not intents)
+            or any(
+                i.effect_kind != "check_run"
+                or i.pr_head_sha != self.head
+                or i.target_location != self.path
+                or i.payload_sha256 != self.digest
+                for i in intents
+            )
         ):
-            raise _Unverified("inconsistent check reservation")
+            raise _Unverified("inconsistent check reservations")
+        # Only an authenticated, exact-generation affirmative proof retires an
+        # intent. Missing rows, elapsed time and repeated delivery are not proof.
+        proofs = [r for r in prior if isinstance(r, NonSubmissionProofRecord)]
+        retired: set[int] = set()
+        for proof in proofs:
+            matches = [i for i in intents if i.generation == proof.generation]
+            if (
+                self.writer is None
+                or self.writer.slot_key != proof.slot_key
+                or proof.pr_head_sha != self.head
+                or proof.payload_sha256 != self.digest
+                or len(matches) != 1
+                or proof.generation in retired
+            ):
+                raise _Unverified("inconsistent check non-submission evidence")
+            retired.add(proof.generation)
+        active = [i for i in intents if i.generation not in retired]
+        if len(active) > 1 or (
+            not active
+            and retired
+            and (self.writer is None or self.writer.generation <= max(retired))
+        ):
+            raise _Unverified("ambiguous or already attempted check reservation")
+        intent = active[0] if active else None
         row = self.scan()
         if receipts:
             receipt = receipts[0]
@@ -309,18 +382,23 @@ class NativeCheck:
                 self.writer.check_unresolved = True
                 if (
                     not row
-                    or canonical_sha256(self.projection(row)) != intent.target_digest
+                    or canonical_sha256(_check_create_projection(row))
+                    != intent.target_digest
                     or intent.generation is None
                     or intent.generation >= self.writer.generation
                     or intent.writer_epoch >= self.writer.writer_epoch
-                    or not any(
-                        isinstance(r, OwnerMarkerRecord)
-                        and r.slot_key == self.writer.slot_key
-                        and r.generation == intent.generation
-                        and r.lease_epoch == intent.writer_epoch
-                        and r.pr_head_sha == self.head
-                        for r in records
+                    or len(
+                        [
+                            r
+                            for r in records
+                            if isinstance(r, OwnerMarkerRecord)
+                            and r.slot_key == self.writer.slot_key
+                            and r.generation == intent.generation
+                            and r.lease_epoch == intent.writer_epoch
+                            and r.pr_head_sha == self.head
+                        ]
                     )
+                    != 1
                 ):
                     raise _Unverified("unconfirmed earlier check reservation")
             else:
@@ -339,7 +417,33 @@ class NativeCheck:
                 )
                 self.writer.check_unresolved = True
                 intent_id = self.persist("write_intent_comment", intent)
-                row = self.write(desired, rid=None)
+                try:
+                    row = self.write(desired, rid=None)
+                except _NotSubmitted as exc:
+                    if self.writer.slot_key is not None:
+                        proof = NonSubmissionProofRecord(
+                            record_id=f"non-submission:{self.op}:{self.writer.generation}:{self.writer.writer_epoch}",
+                            slot_key=self.writer.slot_key,
+                            generation=self.writer.generation,
+                            operation_id=self.op,
+                            pr_head_sha=self.head,
+                            payload_sha256=self.digest,
+                            proof_kind="pre_dispatch_terminal_abort"
+                            if exc.status is None
+                            else "definitive_github_rejection",
+                            http_status=exc.status,
+                            diagnostic=exc.diagnostic,
+                            recorded_at=self.timestamp(),
+                        )
+                        proof_id = self.persist("write_intent_comment", proof)
+                        self.writer.check_resolution = {
+                            "operation_id": self.op,
+                            "intent_comment_id": intent_id,
+                            "resolution": "proved_not_submitted",
+                            "proof_comment_id": proof_id,
+                        }
+                        self.writer.check_unresolved = False
+                    raise
                 if not row:
                     raise _Unverified("check submission unresolved")
             assert row is not None
@@ -349,9 +453,7 @@ class NativeCheck:
                 writer_epoch=intent.writer_epoch,
                 github_effect_id=row["id"],
                 payload_sha256=self.digest,
-                completed_at=datetime.fromtimestamp(self.now, timezone.utc).isoformat()
-                if self.now is not None
-                else datetime.now(timezone.utc).isoformat(),
+                completed_at=self.timestamp(),
             )
             cid = self.persist("completion_receipt_comment", receipt)
             if intent_id is not None:
@@ -364,7 +466,7 @@ class NativeCheck:
             self.writer.check_unresolved = False
 
         assert row is not None
-        if self.projection(row) != desired:
+        if _check_create_projection(row) != desired:
             if self.writer is None:
                 return None, None, ("check_writer_unavailable",)
             row = self.write(desired, rid=row["id"])

@@ -192,6 +192,7 @@ class V6ApprovalWriter:
     slot_key: str | None = None
     check_unresolved: bool = False
     check_resolution: dict[str, Any] | None = None
+    check_before_write: Callable[[str, str], None] | None = None
 
 
 @dataclass(frozen=True)

@@ -1629,6 +1629,20 @@ def _has_contradictory_effect_marker(
     return False
 
 
+def _check_create_projection(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Only the fields originally sent on a native check create, not GitHub decoration."""
+    output = row.get("output")
+    return {
+        **{
+            k: row.get(k)
+            for k in ("head_sha", "name", "external_id", "status", "conclusion")
+        },
+        "output": {k: output.get(k) for k in ("title", "summary", "text")}
+        if isinstance(output, Mapping)
+        else {},
+    }
+
+
 def _match_check_run_payload(
     payload: Mapping[str, Any],
     *,
@@ -1646,6 +1660,27 @@ def _match_check_run_payload(
             return False, False
     else:
         return False, False
+
+    if re.fullmatch(
+        r"v6:[1-9][0-9]*:[1-9][0-9]*:[0-9a-f]{40}:check", intent.operation_id
+    ):
+        # Unlike older synthetic intents, a v6 post-delivery reservation binds
+        # the entire initial projection, not text that happens to contain its ID.
+        projection = _check_create_projection(payload)
+        text = projection["output"].get("text")
+        if not isinstance(text, str) or f"op={intent.operation_id} " not in text:
+            return False, False
+        verified = (
+            type(expected_app_id) is int
+            and expected_app_id > 0
+            and isinstance(app_info, Mapping)
+            and type(app_info.get("id")) is int
+            and text == _effect_tag(intent.operation_id, intent.payload_sha256)
+            and intent.operation_id.endswith(f":{intent.pr_head_sha}:check")
+            and projection["head_sha"] == intent.pr_head_sha
+            and canonical_sha256(projection) == intent.target_digest
+        )
+        return verified, not verified
 
     head_sha = payload.get("head_sha")
     output = payload.get("output")
@@ -5648,7 +5683,7 @@ class V6RecoveryEngine:
                         endpoint_id="check_runs_and_suites",
                         path=(
                             f"/repos/{owner}/{repo}/commits/"
-                            f"{intent.pr_head_sha}/check-runs?per_page=100"
+                            f"{intent.pr_head_sha}/check-runs?filter=all&per_page=100"
                         ),
                         event=event,
                         visibility=visibility,
