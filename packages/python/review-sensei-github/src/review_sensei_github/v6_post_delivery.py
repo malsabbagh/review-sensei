@@ -182,7 +182,7 @@ class _PreparedReview:
 
 @dataclass
 class V6ApprovalWriter:
-    """Share the active writer fence and the approval's release evidence with the runner."""
+    """Share the active writer fence and post-delivery evidence with the runner."""
 
     generation: int
     writer_epoch: int
@@ -193,6 +193,7 @@ class V6ApprovalWriter:
     check_unresolved: bool = False
     check_resolution: dict[str, Any] | None = None
     check_before_write: Callable[[str, str], None] | None = None
+    thread_before_write: Callable[[], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -730,6 +731,7 @@ def _resolve_threads(
     cleared_human_fps: frozenset[str] = frozenset(),
     extra_resolved_fingerprints: Collection[str] = (),
     targets: FindingTargets,
+    automatic_thread_before_write: Callable[[], None] | None,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Resolve App-authored threads requested by inline reply or resolved fingerprints."""
 
@@ -945,6 +947,17 @@ def _resolve_threads(
     for thread_id in dict.fromkeys(candidate_ids):
         if verified_targets.get(thread_id) in ambiguous:
             continue
+        if thread_id in verified_targets:
+            # The scan and original-review authentication may predate a push.
+            # GitHub's mutation accepts a thread ID, not an expected PR head.
+            if automatic_thread_before_write is None:
+                diagnostics.append("thread_resolution_write_fence_unverified")
+                break
+            try:
+                automatic_thread_before_write()
+            except (ReviewSenseiError, OSError):
+                diagnostics.append("thread_resolution_write_fence_unverified")
+                break
         try:
             mut_resp = dual_client.execute(
                 "review_thread_mutation",
@@ -3125,6 +3138,9 @@ def run_v6_post_delivery(
             cleared_human_fps=cleared_human_fps,
             extra_resolved_fingerprints=extra_resolved_fingerprints,
             targets=prepared.targets,
+            automatic_thread_before_write=approval_writer.thread_before_write
+            if approval_writer is not None
+            else None,
         )
         diagnostics.extend(thread_diags)
 
