@@ -5,6 +5,8 @@ wheel digests, not a rolling claim about the latest package. A newer release
 does not invalidate an older failure receipt. Do not replace historical hashes
 or reinterpret local candidate bytes as published wheels with the same version.
 
+- [Installed v6 source and channel comparison](v6-installed-acceptance-2026-12-02.md): immutable wheel identities,
+  original thread and approval IDs, repeated-check results, and the live canary still needed.
 - [Signed v6 0.9.1 PR replay](v6-0.9.1-pr-replay.md) records exact-head
   finding verification, native verdicts and duplicate checks on replay in
   the published and signed-source Python wheels.

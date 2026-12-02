@@ -20,8 +20,10 @@ from review_sensei_github.v6_recovery_ledger import (
     UnresolvedResultRecord,
     WriteIntentRecord,
     extract_v6_record_markers,
+    verify_app_authored_record,
 )
 
+from tests.test_v6_one_writer_runner import APP_ID, OWNER, PR_NUMBER, REPO, REPO_ID
 from tests.v6_qualification_transport import run_installed
 
 WORKFLOW_SHA = "e959963efeeb1893235e4169455d24a5e1c86af6"
@@ -94,6 +96,9 @@ def fix(body, line, rationale):
 
 class InstalledPRCase(unittest.TestCase):
     policy = POLICY
+    workflow_sha = WORKFLOW_SHA
+    candidate_archives = None
+    expect_check_ledger = False
 
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -150,7 +155,8 @@ class InstalledPRCase(unittest.TestCase):
             head=head,
             base=self.base,
             run_id=run_id,
-            workflow_sha=WORKFLOW_SHA,
+            workflow_sha=self.workflow_sha,
+            candidate_archives=self.candidate_archives,
             event_action="opened" if head == self.first else "synchronize",
             scenario=scenario,
         )
@@ -160,6 +166,8 @@ class InstalledPRCase(unittest.TestCase):
         self.evidence.append(
             {
                 "step": label,
+                "workflow_sha": self.workflow_sha,
+                "artifacts": output["artifacts"],
                 "head": head,
                 "base": self.base,
                 "run_id": run_id,
@@ -182,6 +190,7 @@ class InstalledPRCase(unittest.TestCase):
         self.evidence[-1].update(
             check_id=check["id"], check_external_id=check["external_id"]
         )
+        self.assert_check_identity(output, check, head)
         records = [
             marker
             for comment in pr["comments"]
@@ -229,6 +238,53 @@ class InstalledPRCase(unittest.TestCase):
         self.assertEqual(self.git("status", "--porcelain"), "")
         return output, review.findings_payload[0]
 
+    def assert_check_identity(self, output, check, head):
+        op = f"v6:{REPO_ID}:{PR_NUMBER}:{head}:check"
+        records = [
+            (r, comment)
+            for comment in output["pr"]["comments"]
+            for r in extract_v6_record_markers(comment["body"])
+            if r.operation_id == op
+        ]
+        if not self.expect_check_ledger:
+            self.assertEqual(records, [], "wrong first-publication contract selected")
+            return
+        self.assertEqual(len(records), 2, "expected a single check intent and receipt")
+        (intent, reservation), (receipt, confirmation) = records
+        self.assertIsInstance(intent, WriteIntentRecord)
+        self.assertIsInstance(receipt, CompletionReceiptRecord)
+        for comment in (reservation, confirmation):
+            self.assertTrue(verify_app_authored_record(comment, expected_app_id=APP_ID))
+        self.assertEqual(intent.pr_head_sha, head)
+        self.assertEqual(intent.target_location, f"/repos/{OWNER}/{REPO}/check-runs")
+        self.assertEqual(intent.effect_kind, "check_run")
+        self.assertEqual(receipt.writer_epoch, intent.writer_epoch)
+        self.assertEqual(receipt.payload_sha256, intent.payload_sha256)
+        self.assertEqual(receipt.github_effect_id, check["id"])
+        self.assertEqual(check["app"]["id"], APP_ID)
+        self.assertEqual(check["external_id"], "reviewsensei-review-v1")
+        tag = f"<!-- reviewsensei:v6:effect op={op} sha256={intent.payload_sha256} -->"
+        self.assertIn(tag, check["output"]["text"].splitlines())
+        ids = [
+            (e["kind"], e["id"])
+            for e in output["events"]
+            if e["kind"] in ("issue_comment", "check")
+        ]
+        if ("check", check["id"]) in ids:
+            self.assertLess(
+                ids.index(("issue_comment", reservation["id"])),
+                ids.index(("check", check["id"])),
+            )
+            self.assertLess(
+                ids.index(("check", check["id"])),
+                ids.index(("issue_comment", confirmation["id"])),
+            )
+        self.evidence[-1]["check_proof"] = {
+            "intent_comment": reservation["id"],
+            "receipt_comment": confirmation["id"],
+            "native_id": receipt.github_effect_id,
+        }
+
     def assert_verdict(self, output, head, *, eligible):
         outcome = output["outcome"]
         desired = "success" if eligible else "failure"
@@ -242,6 +298,10 @@ class InstalledPRCase(unittest.TestCase):
             if r["state"] == "APPROVED" and r["commit_id"] == head
         ]
         self.assertEqual(len(approvals), int(eligible), outcome)
+        for approval in approvals:
+            self.assertTrue(
+                verify_app_authored_record(approval, expected_app_id=APP_ID)
+            )
         self.assertEqual(
             outcome.get("approval_review_id"), approvals[0]["id"] if eligible else None
         )
@@ -258,6 +318,13 @@ class InstalledPRCase(unittest.TestCase):
                 [c["id"] for c in after["pr"]["check_runs"]],
                 "an unchanged PR replay created a second native check",
             )
+            self.assertEqual(
+                after["events"], [], "unchanged replay made a native write"
+            )
+            self.assertEqual(before["pr"]["check_runs"], after["pr"]["check_runs"])
+            self.assertEqual(
+                before["outcome"]["check_run_id"], after["outcome"]["check_run_id"]
+            )
 
 
 class InstalledConvergence(InstalledPRCase):
@@ -266,7 +333,7 @@ class InstalledConvergence(InstalledPRCase):
     ):
         step = self.evidence[-1]
         expected = Counter(
-            issue_comment=7 + 2 * approves,
+            issue_comment=7 + 2 * approves + 2 * self.expect_check_ledger,
             infer_review=1,
             infer_decision=decisions,
             infer_verify=verifications,

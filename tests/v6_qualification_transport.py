@@ -7,6 +7,7 @@ import hashlib
 import importlib.metadata
 import json
 import os
+import re
 import runpy
 import subprocess
 import sys
@@ -177,7 +178,9 @@ def _app_writer(pr, original, events):
                         "line": inline["line"],
                     }
                 )
-        elif path.endswith("/check-runs"):
+        elif path.endswith("/check-runs") or (
+            method == "PATCH" and "/check-runs/" in path
+        ):
             event.update(kind="check", id=result["id"], conclusion=body["conclusion"])
         elif "/issues/" in path and path.endswith("/comments"):
             event.update(kind="issue_comment", id=result["id"])
@@ -190,7 +193,51 @@ def _app_writer(pr, original, events):
     return write
 
 
-def _qualification_artifacts():
+def _verify_candidate_source(archive, project, source_sha, source_repo):
+    """Bind shipped code and resources to the declared Git commit, not its version."""
+    if not isinstance(source_sha, str) or not re.fullmatch("[a-f0-9]{40}", source_sha):
+        raise ValueError("candidate qualification requires an immutable source commit")
+    if _git(source_repo, "cat-file", "-t", source_sha).strip() != b"commit":
+        raise ValueError("candidate source must be a Git commit")
+    package = project.replace("-", "_")
+    prefix = (
+        "src/"
+        if project == "review-sensei"
+        else "packages/python/review-sensei-github/src/"
+    )
+    tree = _git(
+        source_repo, "ls-tree", "-rz", "--full-tree", source_sha, "--", prefix + package
+    )
+    expected = {}
+    for row in tree.split(b"\0"):
+        if row:
+            meta, path = row.split(b"\t", 1)
+            mode, kind, oid = meta.split()
+            if mode not in (b"100644", b"100755") or kind != b"blob":
+                raise ValueError("unexpected non-file in candidate package")
+            expected[path.decode().removeprefix(prefix)] = oid.decode()
+
+    # Both distributions ship their entire tracked package directory. Metadata
+    # is covered by the independent archive pin and installed-byte check.
+    def is_metadata(member):
+        top, separator, _ = member.partition("/")
+        return (
+            separator and top.startswith(package + "-") and top.endswith(".dist-info")
+        )
+
+    members = [member for member in archive.namelist() if not is_metadata(member)]
+    if not expected or sorted(members) != sorted(expected):
+        raise ValueError(f"{project} members differ from candidate source")
+    for member in members:
+        data = archive.read(member)
+        oid = hashlib.sha1(
+            f"blob {len(data)}\0".encode() + data, usedforsecurity=False
+        ).hexdigest()
+        if oid != expected[member]:
+            raise ValueError(f"{member} differs from candidate source")
+
+
+def _qualification_artifacts(candidate_archives=None, source_sha=None):
     from tests.published_cli.v6_workflow_smoke import installed_digest
 
     # The signed workflow builds its own wheels. Pin every uncompressed member of
@@ -199,6 +246,10 @@ def _qualification_artifacts():
         "review-sensei": "762a9ab0f81be3e45b458e000c91b7a03c29658fb1d9389a2ebb4967a1749332",
         "review-sensei-github": "180a6356c6772d43290871fdcdc5f3dc6ed00bf81893edc39406510f2267e319",
     }
+    if candidate_archives is not None and set(candidate_archives) != set(
+        expected_members
+    ):
+        raise ValueError("candidate qualification requires both exact wheel digests")
     artifacts = {}
     for name, expected in expected_members.items():
         dist = importlib.metadata.distribution(name)
@@ -210,12 +261,21 @@ def _qualification_artifacts():
         wheel = Path(unquote(direct.path))
         archive_digest = installed_digest(name, wheel)
         with ZipFile(wheel) as archive:
-            digest = hashlib.sha256()
-            for member in sorted(archive.namelist()):
-                digest.update(member.encode() + b"\0")
-                digest.update(hashlib.sha256(archive.read(member)).digest())
-            if digest.hexdigest() != expected:
-                raise ValueError(f"{name} differs from the qualified release")
+            if candidate_archives is None:
+                digest = hashlib.sha256()
+                for member in sorted(archive.namelist()):
+                    digest.update(member.encode() + b"\0")
+                    digest.update(hashlib.sha256(archive.read(member)).digest())
+                if digest.hexdigest() != expected:
+                    raise ValueError(f"{name} differs from the qualified release")
+            else:
+                if archive_digest != candidate_archives[name]:
+                    raise ValueError(
+                        f"{name} differs from the specified candidate archive"
+                    )
+                _verify_candidate_source(
+                    archive, name, source_sha, Path(__file__).resolve().parents[1]
+                )
             for member in archive.namelist():
                 # Pip rewrites RECORD to include the installed console scripts.
                 if member.endswith(".dist-info/RECORD"):
@@ -246,8 +306,10 @@ def _worker(request_file, mode, argv):
     sys.path.append(str(Path(__file__).resolve().parents[1]))
     from tests.test_v6_wave2b_integration import _Wave2BHarness
 
-    artifacts = _qualification_artifacts()
     request = json.loads(request_file.read_text())
+    artifacts = _qualification_artifacts(
+        request.get("candidate_archives"), request["workflow_sha"]
+    )
     run_env = dict(os.environ)
     repo, state_dir = Path(request["repo"]), Path(request["state_dir"])
     ledger = state_dir / "host.json"
@@ -332,6 +394,7 @@ def run_installed(
     run_id: int,
     scenario: dict,
     workflow_sha: str,
+    candidate_archives: dict[str, str] | None = None,
     event_action: str = "synchronize",
 ) -> dict:
     """Execute a planner and a runner process; keep the synthetic PR and coordinator between jobs."""
@@ -364,6 +427,7 @@ def run_installed(
                     "run_id": run_id,
                     "scenario": scenario,
                     "workflow_sha": workflow_sha,
+                    "candidate_archives": candidate_archives,
                     "event_action": event_action,
                     "launcher": str(launcher),
                     "report": str(report),

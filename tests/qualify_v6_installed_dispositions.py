@@ -50,6 +50,7 @@ class InstalledPriorFindingNegatives(InstalledPRCase):
     def assert_changed_head(self, result, head, counts):
         self.assertNotEqual(self.initial_pid, result["pid"])
         self.assert_verdict(result, head, eligible=False)
+        counts["issue_comment"] += 2 * self.expect_check_ledger
         self.assertEqual(Counter(e["kind"] for e in result["events"]), counts)
         self.assertEqual(
             [e["event"] for e in result["events"] if e["kind"] == "review"], ["COMMENT"]

@@ -1,0 +1,48 @@
+"""Replay a separately built and pinned installed candidate, never the checkout product."""
+
+import argparse
+import re
+import unittest
+
+from tests.qualify_v6_installed_convergence import InstalledConvergence
+from tests.qualify_v6_installed_dispositions import InstalledPriorFindingNegatives
+
+
+def _digest(length):
+    def parse(value):
+        if not re.fullmatch(r"[a-f0-9]{%d}" % length, value):
+            raise argparse.ArgumentTypeError(
+                f"expected {length} lowercase hexadecimal digits"
+            )
+        return value
+
+    return parse
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", type=_digest(40), required=True)
+    parser.add_argument("--core-sha256", type=_digest(64), required=True)
+    parser.add_argument("--hosted-sha256", type=_digest(64), required=True)
+    parser.add_argument(
+        "--check-contract",
+        choices=("release-0.9.1", "ledger"),
+        required=True,
+        help="Expected first-publication records; neither profile permits duplicate checks",
+    )
+    args = parser.parse_args(argv)
+    tests = unittest.TestSuite()
+    for check in (InstalledPriorFindingNegatives, InstalledConvergence):
+        for case in unittest.defaultTestLoader.loadTestsFromTestCase(check):
+            case.workflow_sha = args.source
+            case.expect_check_ledger = args.check_contract == "ledger"
+            case.candidate_archives = {
+                "review-sensei": args.core_sha256,
+                "review-sensei-github": args.hosted_sha256,
+            }
+            tests.addTest(case)
+    return not unittest.TextTestRunner(verbosity=2).run(tests).wasSuccessful()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
