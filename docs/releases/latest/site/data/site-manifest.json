@@ -1,9 +1,9 @@
 {
   "schema_version": "1.0",
-  "last_updated": "2026-12-01",
+  "last_updated": "2026-12-02",
   "release_facts": {
-    "version": "0.9.1",
-    "tag": "v0.9.1",
+    "version": "0.9.2",
+    "tag": "v0.9.2",
     "python_package": "review-sensei",
     "npm_launcher": "@reviewsensei/cli",
     "npm_platform_packages": [
