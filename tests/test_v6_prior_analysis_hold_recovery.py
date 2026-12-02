@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import copy
+import tempfile
 import unittest
+from dataclasses import replace
+from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from review_sensei_github.v6_coordinator_client import (
     V6CoordinatorClient,
@@ -27,13 +32,19 @@ from review_sensei_github.v6_recovery_ledger import (
     BatchPlanRecord,
     CompletionReceiptRecord,
     DurableHoldRecord,
+    UnresolvedResultRecord,
+    WriteIntentRecord,
     canonical_sha256,
+    extract_v6_record_markers,
     format_v6_record_marker,
     record_to_dict,
 )
 from review_sensei_github.v6_transport import DualCredentialGitHubClient
 from review_sensei_github.v6_workflow_event import WorkflowOperation
 
+from review_sensei.models import ProviderResponse, ReviewComment, ReviewResult
+from review_sensei.outcomes import RunOutcome
+from review_sensei.service import ReviewRun, ReviewService
 from tests.test_v6_one_writer_runner import (
     APP_ID,
     BOT_LOGIN,
@@ -51,6 +62,11 @@ from tests.test_v6_one_writer_runner import (
     _SimulatedCoordinatorStore,
     _SimulatedPRSurface,
 )
+from tests.test_v6_restartable_batching_and_delivery import (
+    _git,
+    _load_real_repo_into_transport,
+)
+from tests.test_v6_wave2b_integration import _Wave2BHarness
 
 
 def _build_batch_plan(
@@ -95,6 +111,7 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         attempt_status: str = "failed",
         attempt_calls: int = 0,
         attempt_diagnostic: str = "v6_batch_continuation_unverified",
+        include_attempt: bool = True,
         hold_reason_code: str = "v6_batch_continuation_unverified",
         hold_missing_evidence: tuple[str, ...] | None = None,
         extra_records: tuple[Any, ...] = (),
@@ -142,7 +159,8 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
             provider_calls=attempt_calls,
             diagnostic=attempt_diagnostic,
         )
-        pr.add_comment(format_v6_record_marker(attempt), is_app=True)
+        if include_attempt:
+            pr.add_comment(format_v6_record_marker(attempt), is_app=True)
         for extra in extra_records:
             pr.add_comment(format_v6_record_marker(extra), is_app=True)
         hold = DurableHoldRecord(
@@ -155,7 +173,8 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
             held_at=owner.acquired_at,
             reason_code=hold_reason_code,
             missing_evidence=hold_missing_evidence
-            or (
+            if hold_missing_evidence is not None
+            else (
                 f"batch_attempt:{target_batch_id}:attempt:{attempt_no}:calls:{attempt_calls}:status:{attempt_status}",
             ),
         )
@@ -238,8 +257,6 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
     def test_pilot_runner_resolves_prior_continuation_unverified_hold_on_new_head(
         self,
     ) -> None:
-        from unittest.mock import patch
-
         from review_sensei_github.v6_recovery_engine import RecoveryCompleted
 
         now = 1_764_200_000.0
@@ -446,6 +463,142 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
                 self.assertIsNone(recon.blocker)
                 self.assertEqual(recon.prior_analysis_hold_comment_id, hold_cid)
                 self.assertEqual(recon.unresolved_holds, ())
+
+    def test_deadline_hold_requires_prior_completed_output_from_the_same_plan(
+        self,
+    ) -> None:
+        batches = ("batch-one", "batch-two", "batch-three")
+        _, plan_sha, _ = _build_batch_plan(operation_id="op-gen7", batch_ids=batches)
+        completed = BatchOutputRecord(
+            record_id="batch-output:one",
+            operation_id="op-gen7",
+            batch_id=batches[0],
+            plan_sha256=plan_sha,
+            hunk_ids_reviewed=("src/batch-one.py#h0",),
+            findings=(),
+            summary="Checked.",
+            provider="fixture",
+        )
+        checkpoint = BatchAttemptRecord(
+            record_id=BATCH_CHECKPOINT_ID_PREFIX + "a" * 64,
+            operation_id="op-gen7",
+            batch_id=batches[1],
+            attempt=1,
+            plan_sha256=plan_sha,
+            status="incomplete",
+            provider_calls=2,
+            diagnostic="v6_batch_partial:deadline_exceeded",
+        )
+        for output, blocker in (
+            (completed, None),
+            (replace(completed, plan_sha256="0" * 64), "unresolved_durable_hold"),
+        ):
+            with self.subTest(output_plan=output.plan_sha256):
+                pr, slot, cid, _, _ = self._setup_prior_hold_pr(
+                    batch_ids=batches,
+                    target_batch_id=batches[2],
+                    attempt_status="partial",
+                    attempt_calls=1,
+                    attempt_diagnostic="v6_batch_unverified:deadline_exceeded",
+                    hold_reason_code="v6_batch_unverified:deadline_exceeded",
+                    extra_records=(output, checkpoint),
+                )
+                recon = self._reconcile_takeover(pr, slot_key=slot)
+                self.assertEqual(recon.blocker, blocker)
+                self.assertEqual(
+                    recon.prior_analysis_hold_comment_id,
+                    cid if blocker is None else None,
+                )
+
+    def test_deadline_hold_stays_unresolved_for_dispatch_without_attempt_or_output(
+        self,
+    ) -> None:
+        deadline = "v6_batch_unverified:deadline_exceeded"
+        for missing_batch, batches in (
+            ("held", ("held",)),
+            ("sibling", ("sibling", "held")),
+        ):
+            with self.subTest(missing_batch=missing_batch):
+                pr, slot, _, _, _ = self._setup_prior_hold_pr(
+                    batch_ids=batches,
+                    target_batch_id="held",
+                    include_attempt=missing_batch != "held",
+                    attempt_status="partial",
+                    attempt_calls=1,
+                    attempt_diagnostic=deadline,
+                    hold_reason_code=deadline,
+                )
+                recon = self._reconcile_takeover(pr, slot_key=slot)
+                self.assertEqual(recon.blocker, "unresolved_durable_hold")
+                self.assertIsNone(recon.prior_analysis_hold_comment_id)
+
+    def test_foreign_operation_cannot_supply_missing_deadline_sibling_charge(
+        self,
+    ) -> None:
+        foreign, _, _, _, _ = self._setup_prior_hold_pr(
+            operation_id="other-review",
+            batch_ids=("sibling",),
+            target_batch_id="sibling",
+            attempt_record_id=BATCH_CHECKPOINT_ID_PREFIX + "b" * 64,
+            attempt_status="incomplete",
+            attempt_calls=1,
+            attempt_diagnostic="v6_batch_partial:deadline_exceeded",
+        )
+        foreign_batch_records = tuple(
+            record
+            for comment in foreign.comments
+            for record in extract_v6_record_markers(comment["body"])
+            if isinstance(
+                record, (BatchPlanRecord, BatchDispatchRecord, BatchAttemptRecord)
+            )
+        )
+        deadline = "v6_batch_unverified:deadline_exceeded"
+        pr, slot, _, _, _ = self._setup_prior_hold_pr(
+            batch_ids=("sibling", "held"),
+            target_batch_id="held",
+            attempt_status="partial",
+            attempt_calls=1,
+            attempt_diagnostic=deadline,
+            hold_reason_code=deadline,
+            extra_records=foreign_batch_records,
+        )
+        recon = self._reconcile_takeover(pr, slot_key=slot)
+        self.assertEqual(recon.blocker, "unresolved_durable_hold")
+        self.assertIsNone(recon.prior_analysis_hold_comment_id)
+
+    def test_deadline_hold_requires_a_paired_partial_on_a_different_head(self) -> None:
+        deadline = "v6_batch_unverified:deadline_exceeded"
+        batch = "batch-001-de3a16b316e9"
+        for label, overrides, head in (
+            ("charge exceeds plan", {"attempt_calls": 5}, HEAD_B),
+            ("missing hold evidence", {"hold_missing_evidence": ()}, HEAD_B),
+            ("failed instead of partial", {"attempt_status": "failed"}, HEAD_B),
+            ("mismatched reason", {"attempt_diagnostic": "deadline_exceeded"}, HEAD_B),
+            (
+                "mismatched charge",
+                {
+                    "hold_missing_evidence": (
+                        f"batch_attempt:{batch}:attempt:1:calls:0:status:partial",
+                    )
+                },
+                HEAD_B,
+            ),
+            ("held head", {}, HEAD_A),
+        ):
+            with self.subTest(label=label):
+                settings = {
+                    "attempt_status": "partial",
+                    "attempt_calls": 1,
+                    "attempt_diagnostic": deadline,
+                    "hold_reason_code": deadline,
+                    **overrides,
+                }
+                pr, slot, _, _, _ = self._setup_prior_hold_pr(**settings)
+                recon = self._reconcile_takeover(
+                    pr, slot_key=slot, current_head_sha=head
+                )
+                self.assertEqual(recon.blocker, "unresolved_durable_hold")
+                self.assertIsNone(recon.prior_analysis_hold_comment_id)
 
     def test_fail_closed_negative_cases_keep_unresolved_durable_hold(self) -> None:
         _, plan_sha, _ = _build_batch_plan(operation_id="op-gen7")
@@ -665,6 +818,190 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
                 self.assertEqual(recon.blocker, "unresolved_durable_hold")
                 self.assertIsNone(recon.prior_analysis_hold_comment_id)
                 self.assertEqual(len(recon.unresolved_holds), 1)
+
+
+class FreshHeadWorkflowTests(_Wave2BHarness):
+    """Drive consecutive pull_request events against the same PR and coordinator."""
+
+    def setUp(self):
+        # Build the Git history before the workflow harness clears the process PATH.
+        checkout = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _git(checkout, "init", "-q")
+
+        def commit(filename, content):
+            (checkout / filename).write_text(content, encoding="utf-8")
+            _git(checkout, "add", filename)
+            _git(checkout, "-c", "commit.gpgsign=false", "commit", "-qm", filename)
+            return _git(checkout, "rev-parse", "HEAD")
+
+        base = commit("limits.py", "MAX_ITEMS = 10\n")
+        published = commit("limits.py", "MAX_ITEMS = 0\n")
+        self.old_head = commit("count.py", "count = 1\n")
+        self.new_head = commit("count.py", "count = 2\n")
+        git_transport = _load_real_repo_into_transport(
+            checkout, base_sha=base, head_sha=self.new_head
+        )
+        super().setUp()
+        pr_read = self.pr.handle_wf
+
+        def read(call):
+            if "/git/" in call["path"] or "/compare/" in call["path"]:
+                return git_transport.request(
+                    call["method"], call["path"], headers=call.get("headers")
+                )
+            return pr_read(call)
+
+        self.sandbox.enter_context(patch.object(self.pr, "handle_wf", side_effect=read))
+        self.pull["base"]["sha"] = self.pr.base_sha = base
+        self.finding = ReviewComment(
+            "limits.py", 1, "Retain a positive limit.", blocking=True
+        )
+        self._seed_review_envelope_and_thread(
+            comments=(self.finding,), review_head=published
+        )
+        self.published_review = copy.deepcopy(self.pr.reviews[0])
+        self.sandbox.enter_context(
+            patch(
+                "review_sensei_github.v6_fresh_analysis.default_registry",
+                return_value=self.registry.return_value,
+            )
+        )
+        self.provider.complete.return_value = ProviderResponse(
+            '{"summary":"Checked.","comments":[]}', "fixture"
+        )
+
+    def push(self, head):
+        self.pull["head"]["sha"] = self.pr.head_sha = self.store.live_head_sha = head
+        payload = self._event("pull_request")
+        payload["action"] = "synchronize"
+        return self._invoke_cli("pull_request", payload)
+
+    def records(self, kind):
+        return [
+            record
+            for comment in self.pr.comments
+            for record in extract_v6_record_markers(comment["body"])
+            if isinstance(record, kind)
+        ]
+
+    def stop_at_deadline(self):
+        # Inject a bounded provider result at the discovery pass. The workflow
+        # writes its own dispatch, attempt, durable HOLD and coordinator release.
+        partial = ReviewRun(
+            RunOutcome(status="partial", provider_calls=1),
+            ReviewResult("Deadline reached.", (), "fixture", review_status="partial"),
+            pending_reasons=("deadline_exceeded",),
+        )
+        with patch.object(ReviewService, "run", return_value=partial):
+            rc, held = self.push(self.old_head)
+        self.assertEqual(
+            (rc, held["status"], held["diagnostic"]),
+            (1, "hold", "v6_batch_unverified:deadline_exceeded"),
+            held,
+        )
+        (attempt,) = self.records(BatchAttemptRecord)
+        (hold,) = self.records(DurableHoldRecord)
+        self.assertEqual(
+            (attempt.status, attempt.provider_calls, attempt.diagnostic),
+            ("partial", 1, hold.reason_code),
+        )
+        self.assertEqual(hold.pr_head_sha, self.old_head)
+        self.assertEqual(self.pr.reviews, [self.published_review])
+        return hold
+
+    def test_fresh_head_reviews_after_deadline_and_retains_open_published_finding(self):
+        old_hold = self.stop_at_deadline()
+        old_attempts = self.records(BatchAttemptRecord)
+        old_threads = copy.deepcopy(self.pr.review_threads)
+        old_checks = copy.deepcopy(self.pr.check_runs)
+        rc, fresh = self.push(self.new_head)
+        self.assertEqual((rc, fresh["status"]), (0, "completed"), fresh)
+        self.assertGreater(fresh["model_calls_started"], 0)
+        self.assertEqual(self.records(DurableHoldRecord), [old_hold])
+        self.assertEqual(self.records(BatchAttemptRecord), old_attempts)
+        old_review, new_review = self.pr.reviews
+        self.assertEqual(old_review, self.published_review)
+        self.assertEqual(
+            (new_review["commit_id"], new_review["state"]), (self.new_head, "COMMENTED")
+        )
+        self.assertEqual(fresh["check_conclusion"], "failure")
+        (envelope,) = [
+            record.findings_payload[0]
+            for record in self.records(UnresolvedResultRecord)
+            if record.pr_head_sha == self.new_head
+        ]
+        self.assertEqual(
+            [row["body"] for row in envelope["carried_forward_findings"]],
+            [self.finding.body],
+        )
+        self.assertEqual(self.pr.review_threads, old_threads)
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+        self.assertEqual(self.pr.check_runs[:-1], old_checks)
+        self.assertEqual(self.pr.check_runs[-1]["head_sha"], self.new_head)
+
+    def test_fresh_head_after_deadline_holds_when_broker_fence_reports_old_head(self):
+        old_hold = self.stop_at_deadline()
+        old_threads = copy.deepcopy(self.pr.review_threads)
+        old_checks = copy.deepcopy(self.pr.check_runs)
+        self.broker_head_sha = self.old_head
+
+        rc, fresh = self.push(self.new_head)
+        self.assertEqual(self.captured_configs[-1].head_sha, self.new_head)
+        self.assertEqual(self.pr.head_sha, self.new_head)
+        self.assertEqual(
+            [
+                body["head_sha"]
+                for route, body in self.store.calls
+                if route == "/github/v6/lease/acquire"
+            ],
+            [self.old_head, self.new_head],
+        )
+        self.assertEqual(
+            (rc, fresh["status"], fresh["diagnostic"], fresh["model_calls_started"]),
+            (1, "hold", "v6_stale_writer_head", 0),
+            fresh,
+        )
+        self.provider.complete.assert_not_called()
+        self.assertIn(old_hold, self.records(DurableHoldRecord))
+        self.assertEqual(self.pr.reviews, [self.published_review])
+        self.assertEqual(self.pr.review_threads, old_threads)
+        self.assertEqual(self.pr.check_runs[:-1], old_checks)
+        new_check = self.pr.check_runs[-1]
+        self.assertEqual(
+            (new_check["head_sha"], new_check["conclusion"]),
+            (self.new_head, "action_required"),
+        )
+
+    def test_fresh_head_keeps_uncertain_native_write_held(self):
+        old_hold = self.stop_at_deadline()
+        # Simulate a crash after retaining a native write intent: no receipt or
+        # proof of non-submission exists, even though the analysis stop is known.
+        intent = WriteIntentRecord(
+            record_id="intent:old-review",
+            operation_id=old_hold.operation_id,
+            writer_epoch=old_hold.lease_epoch,
+            pr_head_sha=self.old_head,
+            effect_kind="pr_review_publish",
+            payload_sha256="1" * 64,
+            target_digest="1" * 64,
+            target_location=f"/repos/{self.slug}/pulls/{PR_NUMBER}/reviews",
+        )
+        self.pr.add_comment(format_v6_record_marker(intent))
+        rc, fresh = self.push(self.new_head)
+        self.assertEqual(
+            (rc, fresh["status"], fresh["diagnostic"]),
+            (1, "hold", "unproved_non_submission_after_intent"),
+            fresh,
+        )
+        self.assertEqual(self.pr.reviews, [self.published_review])
+        self.assertEqual(
+            [(row["head_sha"], row["conclusion"]) for row in self.pr.check_runs],
+            [(self.old_head, "action_required")],
+        )
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+        self.assertFalse(
+            any(route.endswith("/resolve-hold") for route, _ in self.store.calls)
+        )
 
 
 if __name__ == "__main__":
