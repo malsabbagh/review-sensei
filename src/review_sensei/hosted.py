@@ -24,6 +24,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .configuration import (
     ConfigurationError,
@@ -34,7 +35,7 @@ from .configuration import (
     load_configuration,
     resolve_inference,
 )
-from .decision_configuration import DecisionConfiguration
+from .decision_configuration import REMOTE_DECISION_ROUTES, DecisionConfiguration
 
 RUNNER_KINDS = ("hosted", "local")
 _OUTPUT_NAME = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -155,16 +156,45 @@ def plan_hosted_execution(
             raise ConfigurationError(
                 "local decision inference requires the local hosted runner route"
             )
-        if decision.provider == "openrouter" and (
-            resolved.backend != "openrouter"
-            or decision.api_key_env != resolved.credential_env
-        ):
-            raise ConfigurationError(
-                "hosted decision inference requires an explicitly selected credential available on its runner; the current hosted OpenRouter route forwards its named review credential only"
-            )
+        validate_hosted_decision_credential(
+            decision,
+            backend=resolved.backend,
+            base_url=resolved.base_url,
+            credential_env=resolved.credential_env,
+        )
     return replace(
         _plan_from(resolved, policy, source=configuration.source), decision=decision
     )
+
+
+def validate_hosted_decision_credential(
+    decision: DecisionConfiguration,
+    *,
+    backend: str,
+    base_url: str,
+    credential_env: str | None,
+) -> None:
+    """Hosted review and remote decisions may reuse only the same origin's credential."""
+    route = REMOTE_DECISION_ROUTES.get(decision.provider or "")
+    if not decision.enabled or route is None:
+        return
+    try:
+        origin = urlsplit(base_url)
+        valid = (
+            backend == route.review_backend
+            and decision.api_key_env == credential_env
+            and origin.scheme == "https"
+            and origin.hostname == route.hostname
+            and origin.port in {None, 443}
+            and "@" not in origin.netloc
+        )
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ConfigurationError(
+            "hosted decision inference requires the explicitly named review credential "
+            "on the same provider's HTTPS origin"
+        )
 
 
 def _hosted_policy(configuration: ProductConfiguration) -> HostedPolicy:

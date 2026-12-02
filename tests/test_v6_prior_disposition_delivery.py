@@ -23,7 +23,10 @@ if __name__ == "__main__" and not __package__:
 
 from review_sensei_github.v6_credential_matrix import WORKFLOW_READ_ONLY_SCOPES
 from review_sensei_github.v6_finding_history import load_prior_finding_history
-from review_sensei_github.v6_fresh_analysis import _review_result_to_unresolved_payload
+from review_sensei_github.v6_fresh_analysis import (
+    _review_result_to_unresolved_payload,
+    v6_provider_settings,
+)
 from review_sensei_github.v6_recovery_engine import (
     _effect_tag,
     _format_overflow_finding_section,
@@ -39,7 +42,9 @@ from review_sensei_github.v6_recovery_ledger import (
 )
 from review_sensei_github.v6_review_presentation import github_markdown_finding
 
+from review_sensei.configuration import parse_configuration_text
 from review_sensei.context import finding_lifecycle_for_comment
+from review_sensei.errors import ReviewInputError
 from review_sensei.human_assessment import finding_instance_fingerprint
 from review_sensei.models import ProviderResponse, ReviewComment, ReviewResult
 from review_sensei.presentation import render_markdown_finding
@@ -710,7 +715,7 @@ class _FindingEquivalenceScenarios:
         self.assertEqual(row["head_sha"], HEAD_A)
         self.assertEqual(env["resolved_finding_fingerprints"], [])
         self.assertEqual(out.get("resolved_thread_ids", []), [])
-        self.assertNotIn("approval_review_id", out)
+        self._assert_no_approval(out)
         self.assertEqual([c["line"] for c in env["comments"]], [4])
         self.assertEqual(out["check_conclusion"], "failure")
         self.assertFalse(self.pr.review_threads[0]["isResolved"])
@@ -739,7 +744,7 @@ class _FindingEquivalenceScenarios:
         self.assertEqual(len(env["comments"]), 1)
         self.assertFalse(self.pr.review_threads[0]["isResolved"])
         self.assertFalse(self.pr.review_threads[1]["isResolved"])
-        self.assertNotIn("approval_review_id", out)
+        self._assert_no_approval(out)
 
     def test_unknown_decision_target_preserves_the_thread_despite_fix_assessment(self):
         self._seed_review_envelope_and_thread(comments=(ORIGINAL,), review_head=FIRST)
@@ -819,7 +824,7 @@ class _FindingEquivalenceScenarios:
         self.assertIn(MOVED.body, comment["body"])
         self.assertFalse(self.pr.review_threads[0]["isResolved"])
         self.assertEqual(out["check_conclusion"], "failure")
-        self.assertNotIn("approval_review_id", out)
+        self._assert_no_approval(out)
 
     def test_abstention_after_rename_keeps_reworded_and_distinct_findings(self):
         self._seed_review_envelope_and_thread(comments=(ORIGINAL,), review_head=FIRST)
@@ -864,7 +869,7 @@ class _FindingEquivalenceScenarios:
         self.assertCountEqual(
             [c["line"] for c in env["comments"]], [c.line for c in self.new_findings]
         )
-        self.assertNotIn("approval_review_id", out)
+        self._assert_no_approval(out)
 
     def _assert_failed_decision(self):
         out, env = self._run()
@@ -872,8 +877,8 @@ class _FindingEquivalenceScenarios:
         self.assertEqual(len(self.verify_inputs), 1)
         (row,) = env["prior_finding_dispositions"]
         self.assertEqual(
-            (row["thread_id"], row["status"], row["new_finding_id"]),
-            ("THREAD-1", "uncertain", None),
+            (row["thread_id"], row["status"], row["new_finding_id"], row["head_sha"]),
+            ("THREAD-1", "uncertain", None, HEAD_A),
         )
         self.assertEqual(env["resolved_finding_fingerprints"], [])
         self.assertEqual(out.get("resolved_thread_ids", []), [])
@@ -881,7 +886,11 @@ class _FindingEquivalenceScenarios:
         self.assertIn(MOVED.body, comment["body"])
         self.assertFalse(self.pr.review_threads[0]["isResolved"])
         self.assertEqual(out["check_conclusion"], "failure")
+        self._assert_no_approval(out)
+
+    def _assert_no_approval(self, out):
         self.assertNotIn("approval_review_id", out)
+        self.assertNotIn("APPROVED", [r["state"] for r in self.pr.reviews])
 
 
 class OllamaFindingEquivalenceTests(
@@ -1049,6 +1058,185 @@ decision:
         self.same = {(_fp(ORIGINAL), finding_instance_fingerprint(MOVED))}
         self.usage = {"input_tokens": 24}
         self._assert_failed_decision()
+
+
+class _HostedFindingEquivalenceScenarios(_FindingEquivalenceScenarios):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.dict(os.environ, {self.key_env: "fixture"}))
+        self.response_model = self.decision_model
+        self.usage = {"input_tokens": 24, "output_tokens": 3}
+        self.refusal = False
+
+    def _request_json(self, request):
+        self.assertEqual(request.get_method(), "POST")
+        self.assertEqual(request.full_url, self.decision_url)
+        self.assertEqual(request.get_header("Authorization"), "Bearer fixture")
+        sent = json.loads(request.data)
+        self.assertEqual(sent["model"], self.decision_model)
+        self.assertNotIn("provider", sent)
+        return sent
+
+    def _expected_questions(self, state):
+        self.assertEqual(state["head_sha"], HEAD_A)
+        labels = [
+            *state["new_finding"]["witnesses"],
+            "distinct_operations",
+            "uncertain",
+        ]
+        return {name: labels for name in state["prior_findings"]}
+
+    def _answer_rows(self, state, questions):
+        for name, choice in self._choices(state).items():
+            if self.refusal:
+                yield name, {"type": "refusal"}
+                continue
+            labels = questions.get(name, next(iter(questions.values())))
+            # Keep other response fields valid even when a scenario invents a name
+            # or choice, so malformed distributions cannot mask that failure.
+            predicted = choice if choice in labels else labels[0]
+            yield (
+                name,
+                {
+                    "type": "choice",
+                    "choice": choice,
+                    "probabilities": {
+                        label: float(label == predicted) for label in labels
+                    },
+                    "confidence": 1.0,
+                },
+            )
+
+    def test_runtime_override_cannot_share_the_review_secret_with_another_origin(self):
+        policy = parse_configuration_text("schema: 1\n" + self.inference_policy)
+        with self.assertRaisesRegex(ReviewInputError, "same provider's HTTPS origin"):
+            v6_provider_settings(
+                policy,
+                provider_base_url="https://alternate.invalid/v1",
+                allow_custom_endpoint=True,
+            )
+
+    def _seed_one_match(self):
+        self._seed_review_envelope_and_thread(comments=(ORIGINAL,), review_head=FIRST)
+        self.new_findings = (MOVED,)
+        self.same = {(_fp(ORIGINAL), finding_instance_fingerprint(MOVED))}
+
+    def test_native_refusal_preserves_thread_despite_fix_assessment(self):
+        self._seed_one_match()
+        self.refusal = True
+        self._assert_failed_decision()
+
+    def test_missing_usage_cannot_link_or_release_thread(self):
+        self._seed_one_match()
+        del self.usage["output_tokens"]
+        self._assert_failed_decision()
+
+    def test_unexpected_model_cannot_link_or_release_thread(self):
+        self._seed_one_match()
+        self.response_model = "unconfigured-model"
+        self._assert_failed_decision()
+
+    def test_distinct_choice_cannot_resolve_without_independent_fix_assessment(self):
+        self._seed_review_envelope_and_thread(comments=(ORIGINAL,), review_head=FIRST)
+        self.new_findings = (MOVED,)
+        self.fixed = []
+        self._assert_failed_decision()
+
+
+class CloudOllamaFindingEquivalenceTests(
+    _HostedFindingEquivalenceScenarios, _PriorDispositionHarness
+):
+    key_env = "OLLAMA_API_KEY"
+    decision_model = "clef"
+    decision_url = "https://ollama.com/v1/systemone"
+    inference_policy = """\
+inference:
+  backend: cloud-ollama
+  model: fixture-review
+decision:
+  enabled: true
+  provider: cloud-ollama
+  model: clef
+  api_key_env: OLLAMA_API_KEY
+  allow_remote: true
+"""
+
+    def _decision_transport(self, request, *, timeout):
+        sent = self._request_json(request)
+        state = sent["state"]
+        questions = self._expected_questions(state)
+        self.assertEqual(set(sent["questions"]), set(questions))
+        for name, question in sent["questions"].items():
+            self.assertEqual(question["type"], "choice")
+            self.assertTrue(question["instructions"])
+            self.assertCountEqual(question["criteria"], questions[name])
+        return self._wire_response(
+            {
+                "model": self.response_model,
+                "answers": dict(self._answer_rows(state, questions)),
+                "usage": self.usage,
+            }
+        )
+
+
+class OpenAIFindingEquivalenceTests(
+    _HostedFindingEquivalenceScenarios, _PriorDispositionHarness
+):
+    key_env = "OPENAI_API_KEY"
+    decision_model = "gpt-6-luna"
+    decision_url = "https://api.openai.com/v1/decisions"
+    inference_policy = """\
+inference:
+  backend: openai-compatible
+  model: fixture-review
+decision:
+  enabled: true
+  provider: openai
+  model: gpt-6-luna
+  api_key_env: OPENAI_API_KEY
+  allow_remote: true
+"""
+
+    def _decision_transport(self, request, *, timeout):
+        sent = self._request_json(request)
+        (message,) = sent["input"]
+        self.assertEqual(message["role"], "user")
+        (content,) = message["content"]
+        self.assertEqual(content["type"], "input_json")
+        state = content["data"]
+        questions = self._expected_questions(state)
+        self.assertCountEqual([q["name"] for q in sent["questions"]], questions)
+        for question in sent["questions"]:
+            self.assertEqual(question["type"], "choice")
+            self.assertTrue(question["instructions"])
+            self.assertCountEqual(
+                [c["value"] for c in question["choices"]], questions[question["name"]]
+            )
+            for choice in question["choices"]:
+                self.assertTrue(choice["description"])
+        answers = []
+        for name, answer in self._answer_rows(state, questions):
+            if answer["type"] == "refusal":
+                answers.append({**answer, "name": name})
+                continue
+            probabilities = answer["probabilities"]
+            answers.append(
+                {
+                    **answer,
+                    "name": name,
+                    "probabilities": [
+                        {"value": label, "probability": value}
+                        for label, value in probabilities.items()
+                    ],
+                }
+            )
+        return self._wire_response(
+            {
+                "model": self.response_model,
+                "answers": answers,
+                "usage": self.usage,
+            }
+        )
 
 
 if __name__ == "__main__":
