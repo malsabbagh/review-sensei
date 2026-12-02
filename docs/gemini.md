@@ -61,6 +61,14 @@ custom hosts and fallback routes are disabled. Google receives the same bounded
 review prompt or decision packet that the engine prepared for the selected role.
 [Data handling](data-handling.md#google-gemini-developer-api).
 
+Google's four-choice example lists `0.99`, `0.004`, `0.003` and `0.002`,
+which total `0.999`. ReviewSensei accepts probability sums within `0.000001`
+of one. In the offline CLI fixture these values leave the decision incomplete
+and the original blocking finding open for human review. The example may be
+rounded for publication. A future authorized live test should check the sum of
+the probabilities at the precision returned on the wire.
+[Google's choice example](https://aistudio.google.com/docs/decisions-api#choice).
+
 Synthetic HTTP fixtures exercise the core CLI with both roles, either role
 alone, bad or blocked responses and evidence-bound verification. With a
 candidate core wheel installed in a fresh virtual environment, run the tests

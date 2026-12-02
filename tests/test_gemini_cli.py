@@ -258,6 +258,43 @@ class GeminiCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                 self.assertEqual(receipt["status"], "incomplete")
                 self.assertEqual(receipt["candidates"][0]["action"], "human_review")
 
+    def test_published_choice_precision_leaves_the_blocker_for_human_review(self):
+        probabilities = {
+            "behavioral_defect": 0.99,
+            "optional_improvement": 0.004,
+            "clarification": 0.003,
+            "uncertain": 0.002,
+        }
+
+        def reply(payload):
+            value = decisions(payload)
+            value["answers"]["c0000_kind"].update(
+                confidence=0.99, probabilities=probabilities
+            )
+            return value
+
+        self.decide = reply
+        code, result, err = self.run_cli()
+        self.assertEqual(code, 2, err)
+        self.assertEqual([c[0] for c in self.calls], [REVIEW_URL, DECISION_URL])
+        self.assertTrue(result["comments"][0]["blocking"])
+        receipt = result["decision_pass"]
+        self.assertEqual(receipt["calls"], 1)
+        self.assertEqual(receipt["status"], "incomplete")
+        candidate = receipt["candidates"][0]
+        self.assertEqual(candidate["action"], "human_review")
+        self.assertEqual(candidate["assessments"], {})
+
+        # Normalized control with the same labels, choice and confidence.
+        probabilities["uncertain"] = 0.003
+        code, control, err = self.run_cli()
+        self.assertEqual(code, 1, err)
+        self.assertEqual(control["comments"], result["comments"])
+        self.assertEqual(control["decision_pass"]["status"], "complete")
+        self.assertEqual(
+            control["decision_pass"]["candidates"][0]["action"], "continue"
+        )
+
     def test_questions_name_their_own_candidate_in_a_shared_batch(self):
         Path("change.diff").write_text(
             DIFF + DIFF.replace("counter.py", "total.py"), encoding="utf-8"
