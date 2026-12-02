@@ -1973,6 +1973,60 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertEqual(verified["approval_review_id"], self.pr.reviews[-1]["id"])
         self.assertEqual(self.pr.reviews[-1]["commit_id"], HEAD_A)
 
+    def test_exact_disposition_clears_older_instance_absent_from_current_review(
+        self,
+    ) -> None:
+        target, sibling = (
+            ReviewComment("report.txt", 2, body, blocking=True)
+            for body in ("Show the units.", "Show the totals.")
+        )
+        first, second = self._seed_review_envelope_and_thread(
+            comments=(target, sibling), review_head="e" * 40, legacy_inline=True
+        )
+        self._seed_review_envelope_and_thread(comments=())
+
+        def publish_dispositions(*instances: str) -> None:
+            self.pr.add_comment(
+                format_v6_record_marker(
+                    MaintainerStateRecord(
+                        record_id=f"maintainer-{len(instances)}",
+                        operation_id=f"override-{len(instances)}",
+                        pr_head_sha=HEAD_A,
+                        paused=False,
+                        actor="maintainer",
+                        updated_at=f"2026-01-0{len(instances)}T00:00:00Z",
+                        dispositions=tuple(
+                            {
+                                "fingerprint": instance,
+                                "action": "dismiss",
+                                "reason": "Reviewed",
+                                "actor": "maintainer",
+                                "head_sha": HEAD_A,
+                                "recorded_at": "2026-01-01T00:00:00Z",
+                            }
+                            for instance in instances
+                        ),
+                    )
+                ),
+                is_app=True,
+            )
+
+        publish_dispositions(first)
+        rc, held = self._verify(721)
+        self.assertEqual(rc, 0, held)
+        self.assertNotIn("approval_review_id", held)
+        self.assertIn(
+            "approval_blocking_thread_open", held["post_delivery_diagnostics"]
+        )
+        # The other blocking thread still counts until independently disposed.
+        publish_dispositions(first, second)
+        rc, verified = self._verify(722)
+        self.assertEqual(rc, 0, verified)
+        self.assertIn("approval_review_id", verified)
+        self.assertEqual(verified["model_calls_started"], 0)
+        self.assertEqual(verified["approval_review_id"], self.pr.reviews[-1]["id"])
+        self.assertEqual(self.pr.reviews[-1]["commit_id"], HEAD_A)
+
     def test_instance_disposition_resolves_only_the_targeted_native_thread(
         self,
     ) -> None:
