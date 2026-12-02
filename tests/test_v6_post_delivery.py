@@ -275,6 +275,13 @@ class _FakeGitHub:
 
     def handle_wf(self, call: dict[str, Any]) -> tuple[int, Mapping[str, str], Any]:
         method, path = call["method"], call["path"]
+        if (
+            method == "GET"
+            and path.split("?")[0]
+            == f"/repos/{OWNER}/{REPO}/commits/{self.head_sha}/check-runs"
+        ):
+            runs = [r for r in self.check_runs if r["head_sha"] == self.head_sha]
+            return 200, {}, {"total_count": len(runs), "check_runs": runs}
         if method == "GET" and path.startswith(
             f"/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}/comments?"
         ):
@@ -332,6 +339,12 @@ class _FakeGitHub:
             comment = {"id": self._next_id, "body": body["body"], **_app_meta()}
             self.comments.append(comment)
             return 201, {}, dict(comment)
+        if method == "PATCH" and path.startswith(f"/repos/{OWNER}/{REPO}/check-runs/"):
+            check = next(
+                r for r in self.check_runs if str(r["id"]) == path.rsplit("/", 1)[-1]
+            )
+            check.update(body)
+            return 200, {}, dict(check)
         if method == "POST" and path == f"/repos/{OWNER}/{REPO}/check-runs":
             if self.fail_check_status is not None:
                 return self.fail_check_status, {}, {"message": "check failure"}
@@ -612,6 +625,7 @@ class V6PostDeliveryTests(unittest.TestCase):
                 missing_evidence=("effect_verification:op-hold",),
             ),
             configuration=_config_with_reviews("blocking"),
+            expected_app_id=APP_ID,
         )
         self.assertIsNone(out.check_run_id)
         self.assertIn("check_access_denied", out.diagnostics)
@@ -654,7 +668,7 @@ class V6PostDeliveryTests(unittest.TestCase):
 
         initial = run(V6ApprovalWriter(1, 1, stop_before_approval))
         self.assertIn("approval_evaluation_unavailable", initial.diagnostics)
-        (prior_intent,) = gh.comments
+        check_intent, check_receipt, prior_intent = gh.comments
         for identity, actor, diagnostic in (
             ({}, None, "approval_write_outcome_unverified"),
             ({"expected_bot_login": BOT_LOGIN}, None, "approval_intent_scan_failed"),
@@ -677,7 +691,9 @@ class V6PostDeliveryTests(unittest.TestCase):
                 out = run(V6ApprovalWriter(2, 2, lambda *_: None), **identity)
                 self.assertIsNone(out.approval_review_id)
                 self.assertIn(diagnostic, out.diagnostics)
-                self.assertEqual(gh.comments, [prior_intent])
+                self.assertEqual(
+                    gh.comments, [check_intent, check_receipt, prior_intent]
+                )
                 self.assertEqual(gh.reviews, [])
 
     def test_auto_approve_eligible_vs_withheld_and_idempotency(self) -> None:
@@ -740,6 +756,8 @@ class V6PostDeliveryTests(unittest.TestCase):
         gh.reviews[0]["body"] = payload["body"]
         for saved in gh.comments:
             (record,) = extract_v6_record_markers(saved["body"])
+            if record.operation_id != operation:
+                continue
             record = replace(record, payload_sha256=digest)
             if isinstance(record, WriteIntentRecord):
                 record = replace(record, target_digest=canonical_sha256(payload))
@@ -2292,7 +2310,19 @@ class V6PostDeliveryTests(unittest.TestCase):
                 self.assertIn("v6_batch_findings_unverified", out.diagnostics)
                 self.assertIsNone(out.approval_review_id)
                 self.assertEqual(out.resolved_thread_ids, ())
-                self.assertEqual(gh.comments, [])
+                records = [
+                    r for c in gh.comments for r in extract_v6_record_markers(c["body"])
+                ]
+                self.assertEqual(
+                    [type(r) for r in records],
+                    [WriteIntentRecord, CompletionReceiptRecord],
+                )
+                self.assertTrue(
+                    all(
+                        r.operation_id == f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A}:check"
+                        for r in records
+                    )
+                )
 
     def test_needs_human_thread_resolution_is_head_scoped_and_reports_unverified_instance(
         self,

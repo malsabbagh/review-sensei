@@ -3000,6 +3000,11 @@ class V6PilotRunner:
                         dict.fromkeys((diag_code, *post_delivery_diagnostics))
                     )
             if approval_writer is not None:
+                if approval_writer.check_resolution is not None:
+                    current_gen_resolutions.append(approval_writer.check_resolution)
+                if approval_writer.check_unresolved:
+                    receipt_verified_before_release = False
+                    diag_code = diag_code or "v6_check_intent_unresolved"
                 if approval_writer.resolution is not None:
                     current_gen_resolutions.append(approval_writer.resolution)
                 if approval_writer.unresolved_intent:

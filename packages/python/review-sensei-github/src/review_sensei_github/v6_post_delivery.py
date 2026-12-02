@@ -83,6 +83,7 @@ from .v6_maintainer_commands import (
     latest_v6_batch_plan,
     read_maintainer_surface,
 )
+from .v6_native_check import NativeCheck
 from .v6_recovery_engine import (
     RecoveryCompleted,
     RecoveryHold,
@@ -189,6 +190,8 @@ class V6ApprovalWriter:
     unresolved_intent: bool = False
     resolution: dict[str, Any] | None = None
     slot_key: str | None = None
+    check_unresolved: bool = False
+    check_resolution: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -1035,18 +1038,12 @@ def _hold_check_outcome(hold: RecoveryHold | None, *, policy: str) -> CheckOutco
 
 def _publish_check_run(
     *,
-    dual_client: DualCredentialGitHubClient,
-    owner: str,
-    repo: str,
+    native: NativeCheck,
     head_sha: str,
-    event: GitHubEventKind,
-    visibility: RepositoryVisibility,
-    granted_scopes: Collection[str],
     outcome_status: str,
     recovery_outcome: RecoveryOutcome | None,
     configuration: ProductConfiguration,
     review: _PreparedReview | None,
-    now_epoch: float | None,
     maintainer_state: V6MaintainerState | None = None,
 ) -> tuple[int | None, str | None, tuple[str, ...]]:
     policy = _review_policy(configuration)
@@ -1122,32 +1119,7 @@ def _publish_check_run(
             "summary": check_outcome.summary[:MAX_CHECK_SUMMARY_CHARS],
         },
     }
-    try:
-        resp = dual_client.execute(
-            "check_run_write",
-            method="POST",
-            path=f"/repos/{owner}/{repo}/check-runs",
-            event=event,
-            visibility=visibility,
-            granted_scopes=granted_scopes,
-            credential_kind=CredentialKind.APP_BROKER,
-            body=payload,
-            now_epoch=now_epoch,
-        )
-    except GitHubHTTPPermissionError:
-        return None, None, ("check_access_denied",)
-    except (GitHubHTTPRateLimitError, GitHubHTTPTransientError):
-        return None, None, ("check_temporarily_unavailable",)
-    except (GitHubHTTPError, ReviewSenseiError):
-        return None, None, ("check_publication_failed",)
-
-    if resp.status in {200, 201} and isinstance(resp.body, Mapping):
-        raw_id = resp.body.get("id")
-        if type(raw_id) is int and raw_id > 0:
-            return raw_id, check_outcome.conclusion, ()
-    if resp.status in {401, 403}:
-        return None, None, ("check_access_denied",)
-    return None, None, ("check_publication_failed",)
+    return native.reconcile(payload)
 
 
 def _is_app_user(
@@ -1652,15 +1624,16 @@ class _ReviewEvidence:
             for line in text.splitlines():
                 if not line.strip().startswith("<!-- reviewsensei:v6:record "):
                     continue
-                approval_record = (
-                    '"effect_kind":"pr_approval_publish"' in line
+                protected_record = (
+                    f'{self.head_sha}:check"' in line
+                    or '"effect_kind":"pr_approval_publish"' in line
                     or f'{self.head_sha}:approval"' in line
                 )
                 if verified:
                     records.extend(
-                        extract_v6_record_markers(line, strict=approval_record)
+                        extract_v6_record_markers(line, strict=protected_record)
                     )
-                elif approval_record and (
+                elif protected_record and (
                     _is_app_user(
                         comment.get("user"),
                         expected_bot_login=self.app_slug,
@@ -2950,7 +2923,14 @@ def run_v6_post_delivery(
         effective_review_outcome is not None
         and effective_review_outcome.pr_head_sha != head_sha
     )
-    allow_check_and_approval = not reply_effect or review_published_payloads is not None
+    # An unreadable command surface cannot authorize new PR ledger records.
+    # The workflow hold remains the protection signal in this case.
+    allow_check_and_approval = (
+        not reply_effect or review_published_payloads is not None
+    ) and not (
+        isinstance(recovery_outcome, RecoveryHold)
+        and recovery_outcome.blocker == "v6_maintainer_state_load_failed"
+    )
     effective_review_payloads: Sequence[Mapping[str, Any]] | None = (
         review_published_payloads
         if review_published_payloads is not None
@@ -3150,13 +3130,23 @@ def run_v6_post_delivery(
     if _has_capability(capabilities, "check_publish") and allow_check_and_approval:
         try:
             check_run_id, check_conclusion, check_diags = _publish_check_run(
-                dual_client=dual_client,
-                owner=owner,
-                repo=repo,
+                native=NativeCheck(
+                    dual_client,
+                    f"{owner}/{repo}",
+                    repository_id,
+                    pull_request,
+                    head_sha,
+                    event,
+                    visibility,
+                    granted_scopes,
+                    now_epoch,
+                    expected_app_id,
+                    expected_bot_login,
+                    expected_bot_user_id,
+                    lambda: evidence.ledger,
+                    approval_writer,
+                ),
                 head_sha=head_sha,
-                event=event,
-                visibility=visibility,
-                granted_scopes=granted_scopes,
                 outcome_status=outcome_status,
                 recovery_outcome=recovery_outcome,
                 configuration=effective_config,
@@ -3164,7 +3154,6 @@ def run_v6_post_delivery(
                 if outcome_status == "completed"
                 and effective_review_payloads is not None
                 else None,
-                now_epoch=now_epoch,
                 maintainer_state=maintainer_state,
             )
         except _ThrottlePausedSignal as paused:

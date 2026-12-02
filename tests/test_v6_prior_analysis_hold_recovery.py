@@ -965,12 +965,10 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
         self.assertIn(old_hold, self.records(DurableHoldRecord))
         self.assertEqual(self.pr.reviews, [self.published_review])
         self.assertEqual(self.pr.review_threads, old_threads)
-        self.assertEqual(self.pr.check_runs[:-1], old_checks)
-        new_check = self.pr.check_runs[-1]
-        self.assertEqual(
-            (new_check["head_sha"], new_check["conclusion"]),
-            (self.new_head, "action_required"),
-        )
+        # The broker attests the old head, so it cannot authorize even a
+        # failing check (or a fresh check reservation) for the new head.
+        self.assertEqual(self.pr.check_runs, old_checks)
+        self.assertNotIn("check_run_id", fresh)
 
     def test_fresh_head_keeps_uncertain_native_write_held(self):
         old_hold = self.stop_at_deadline()

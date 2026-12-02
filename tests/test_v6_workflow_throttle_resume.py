@@ -139,6 +139,9 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
             if isinstance(r, kind)
         ]
 
+    def _receipt_ids_with_native_checks(self):
+        return sorted([r["id"] for r in (*self.pr.reviews, *self.pr.check_runs)])
+
     def _reserve_after_first_output(self):
         send = self.pr.handle_app
 
@@ -1779,8 +1782,8 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
             )
         self.assertTrue(self.store.token_cleared)
         self.assertEqual(
-            [r.github_effect_id for r in self._records(CompletionReceiptRecord)],
-            [r["id"] for r in self.pr.reviews],
+            sorted(r.github_effect_id for r in self._records(CompletionReceiptRecord)),
+            self._receipt_ids_with_native_checks(),
         )
 
     def test_review_requires_authenticated_intent_before_publication(self):
@@ -1974,8 +1977,10 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
             self.assertNotIn("check_run_id", out)
         receipts = self._records(CompletionReceiptRecord)
         self.assertEqual(
-            [r.github_effect_id for r in receipts],
-            [self.pr.reviews[0]["id"]] if target in {"check", "approval"} else [],
+            sorted(r.github_effect_id for r in receipts),
+            self._receipt_ids_with_native_checks()
+            if target in {"check", "approval"}
+            else [],
         )
         self.assertEqual(
             [r.claimed for r in self._records(GitHubThrottleCheckpoint)], [False, True]
@@ -2089,9 +2094,13 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
             ],
             [("definitive_github_rejection", 422)],
         )
+        (held_check,) = self.pr.check_runs
+        self.assertNotEqual(held_check["conclusion"], "success")
         self.assertEqual(
-            (self._records(CompletionReceiptRecord), self.pr.reviews), ([], [])
+            [r.github_effect_id for r in self._records(CompletionReceiptRecord)],
+            [held_check["id"]],
         )
+        self.assertEqual(self.pr.reviews, [])
 
     def test_wake_ambiguous_native_post_keeps_intent_without_proof_or_retry(self):
         rc, out = self._wake_native_delivery("unconfirmed")
@@ -2101,13 +2110,14 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
             out,
         )
         self.assertTrue(self._records(WriteIntentRecord))
+        (held_check,) = self.pr.check_runs
+        self.assertNotEqual(held_check["conclusion"], "success")
         self.assertEqual(
-            (
-                self._records(NonSubmissionProofRecord),
-                self._records(CompletionReceiptRecord),
-                self.pr.reviews,
-            ),
-            ([], [], []),
+            [r.github_effect_id for r in self._records(CompletionReceiptRecord)],
+            [held_check["id"]],
+        )
+        self.assertEqual(
+            (self._records(NonSubmissionProofRecord), self.pr.reviews), ([], [])
         )
 
     def test_wake_lost_response_after_landed_review_is_adopted_once(self):
@@ -2117,8 +2127,8 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
             [r["state"] for r in self.pr.reviews], ["COMMENTED", "APPROVED"]
         )
         self.assertEqual(
-            [r.github_effect_id for r in self._records(CompletionReceiptRecord)],
-            [r["id"] for r in self.pr.reviews],
+            sorted(r.github_effect_id for r in self._records(CompletionReceiptRecord)),
+            self._receipt_ids_with_native_checks(),
         )
         self.assertEqual(self._records(NonSubmissionProofRecord), [])
 
