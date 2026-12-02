@@ -1897,9 +1897,12 @@ def _evaluate_open_app_blocking_threads(
                 return "approval_thread_classification_unverified"
         else:
             if finding.classified:
-                if (
-                    finding.instance is not None
-                    and finding.instance in current_disposed_instances
+                # A verified historical root can use an exact, head-local
+                # disposition even when the newest review omits that finding.
+                # Do not infer historical identity from a concern alias alone.
+                if finding.instance is not None and (
+                    finding.instance in current_disposed_instances
+                    or (finding.receipted and finding.instance in disposed_fps)
                 ):
                     continue
                 if finding.blocking:
