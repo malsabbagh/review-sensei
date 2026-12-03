@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from contextlib import chdir, redirect_stderr, redirect_stdout
 from html import unescape
+from html.parser import HTMLParser
 from pathlib import Path
 from unittest.mock import patch
 
@@ -76,6 +77,36 @@ class GettingStartedSiteTests(unittest.TestCase):
     def test_contains_all_three_paths(self) -> None:
         for label in PATH_LABELS:
             self.assertIn(label, self.html, f"missing installation path: {label}")
+
+    def test_setup_can_be_read_before_script_enhancement(self) -> None:
+        class StaticTags(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.elements = []
+
+            def handle_starttag(self, tag, attrs):
+                self.elements.append((tag, dict(attrs)))
+
+        tags = StaticTags()
+        tags.feed(self.html)
+        by_id = {
+            attrs["id"]: (tag, attrs) for tag, attrs in tags.elements if "id" in attrs
+        }
+        self.assertEqual(len(by_id), sum("id" in attrs for _, attrs in tags.elements))
+        for name in ("app", "actions", "cli"):
+            tab, attrs = by_id[f"tab-{name}"]
+            self.assertEqual(tab, "a")
+            self.assertEqual(attrs["href"], f"#panel-{name}")
+            panel, attrs = by_id[f"panel-{name}"]
+            self.assertEqual(panel, "section")
+            self.assertNotIn("hidden", attrs)
+            self.assertEqual(by_id[attrs["aria-labelledby"]][0], "h3")
+        for tag, attrs in tags.elements:
+            if tag == "a" and attrs.get("href", "").startswith("#"):
+                self.assertIn(attrs["href"][1:], by_id)
+            if "data-copy" in attrs:
+                self.assertIn("hidden", attrs)
+                self.assertEqual(by_id[attrs["data-copy"]][0], "pre")
 
     def test_contains_control_matrix_terms(self) -> None:
         for term in MATRIX_TERMS:

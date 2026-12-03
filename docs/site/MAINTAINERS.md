@@ -13,6 +13,8 @@ manifest whenever provider or release boundaries change.
 | `scripts/validate_site_manifest.py` | Schema, evidence, version, and registry checks |
 | `scripts/build_site_pages.py` | Generates `providers/index.html` and `releases/index.html` |
 
+For a change to the setup routes, run the [onboarding browser regression](../../tests/site-browser/README.md) in addition to the source-site tests. It covers the static page without scripting, keyboard and touch navigation, fragment links and clipboard behavior, without a live App installation.
+
 ## Update checklist
 
 1. Read `src/review_sensei/providers/registry.py` and `profiles.py` before
