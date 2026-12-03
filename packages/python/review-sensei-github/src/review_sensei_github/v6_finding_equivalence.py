@@ -135,11 +135,13 @@ def assess_associations(
     old_counts = Counter(p.fingerprint for p in prior)
     new_counts = Counter(finding_instance_fingerprint(c) for c in result.comments)
     thread_counts = Counter(p.thread_id for p in prior if p.thread_id)
-    candidates = [pf for pf in prior if old_counts[pf.fingerprint] == 1]
+    targets = [pf for pf in prior if old_counts[pf.fingerprint] == 1]
+    if not targets:
+        return retained, 0
     # A missing comparison cannot make a competing assignment unique.
     distinct: dict[str, set[str]] = defaultdict(set)
     assessed_old: dict[str, set[str]] = defaultdict(set)
-    assessed_new: dict[str, set[str]] = defaultdict(set)
+    assessed_publications = Counter[str]()
     links: dict[str, list[PriorFindingResolution]] = defaultdict(list)
     claimed = Counter[str]()
     for comment in result.comments:
@@ -165,14 +167,14 @@ def assess_associations(
         }
         if not witnesses:
             continue
-        for i in range(0, len(candidates), _BATCH_SIZE):
+        for i in range(0, len(prior), _BATCH_SIZE):
             if (
                 work.calls >= settings.max_calls
                 or work.tracker.provider_calls >= work.total_call_limit
                 or work.remaining_seconds() <= 0
             ):
                 break
-            group = candidates[i : i + _BATCH_SIZE]
+            group = prior[i : i + _BATCH_SIZE]
             subjects = {f"old{j}": pf for j, pf in enumerate(group)}
             state = {
                 "repository": f"{context.owner}/{context.repo}",
@@ -228,12 +230,18 @@ def assess_associations(
                 pf = subjects[answer.name]
                 if answer.choice == "uncertain":
                     continue
+                # Each question identifies a publication, not just a concern digest.
+                # A digest collision cannot be a link target, but either original
+                # can contradict a proposed link to a different thread.
+                assessed_publications[new_id] += 1
+                if answer.choice != "distinct_operations":
+                    claimed[new_id] += 1
+                if old_counts[pf.fingerprint] != 1:
+                    continue
                 assessed_old[pf.fingerprint].add(new_id)
-                assessed_new[new_id].add(pf.fingerprint)
                 if answer.choice == "distinct_operations":
                     distinct[pf.fingerprint].add(new_id)
                 else:
-                    claimed[new_id] += 1
                     links[pf.fingerprint].append(
                         PriorFindingResolution(
                             pf.fingerprint,
@@ -245,7 +253,7 @@ def assess_associations(
                             new_id,
                         )
                     )
-    for pf in candidates:
+    for pf in targets:
         fp = pf.fingerprint
         if len(distinct[fp]) == len(result.comments) and fp in verified:
             retained[fp] = verified[fp]
@@ -257,7 +265,7 @@ def assess_associations(
                 and thread_counts[pf.thread_id] == 1
                 and linked_id is not None
                 and claimed[linked_id] == 1
-                and len(assessed_new[linked_id]) == len(candidates)
+                and assessed_publications[linked_id] == len(prior)
             ):
                 retained[fp] = association
     return retained, work.calls - initial_calls

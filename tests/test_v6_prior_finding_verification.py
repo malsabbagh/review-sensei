@@ -2990,9 +2990,13 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
         def _same_witness(q: Any, req: ReviewDecisionRequest) -> str:
             return next(c for c in q.choices if c.startswith("same_at_"))
 
-        # Even when prior includes duplicate fingerprints (len(candidates) < len(prior)),
-        # the unique candidate still links cleanly to the matching new finding.
-        dp_dup = _StubDecisionProvider(_same_witness)
+        # Both same-digest publications are distinct from the new finding; the
+        # separate, uniquely matching original remains a valid target.
+        dp_dup = _StubDecisionProvider(
+            lambda q, req: (
+                _same_witness(q, req) if q.name == "old0" else "distinct_operations"
+            )
+        )
         res_dup, calls_dup = assess_associations(
             _make_ctx((prior_unique, dup_a, dup_b), dp_dup),
             merged,
