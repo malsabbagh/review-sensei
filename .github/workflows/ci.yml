@@ -449,6 +449,15 @@ jobs:
             "$GITHUB_WORKSPACE/tests/published_cli/v6_workflow_smoke.py" "$SOURCE_SHA" \
             "$GITHUB_WORKSPACE"/dist/*.whl "$GITHUB_WORKSPACE"/dist/github/*.whl
 
+      - name: Qualify finding lifecycle across pushes with installed v6 wheels
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          "$RUNNER_TEMP/review-sensei-wheel-venv/bin/python" -m tests.qualify_v6_installed_candidate \
+            --source "$SOURCE_SHA" --check-contract ledger --finding-lifecycle \
+            --core-sha256 "$(sha256sum dist/*.whl | cut -d' ' -f1)" \
+            --hosted-sha256 "$(sha256sum dist/github/*.whl | cut -d' ' -f1)"
+
   installed-shard:
     name: Installed dist-safe shard (${{ matrix.shard }}/6)
     needs: package-build
