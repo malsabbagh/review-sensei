@@ -390,3 +390,39 @@ class RichBaselineAuthority(unittest.TestCase):
             timeout=30,
         )
         self.assertEqual(sorted(json.loads(result.stdout)), expected)
+
+    def test_same_head_replay_refuses_relocated_newest_result_over_older_clean(self):
+        old, latest = Baseline(0, first=100), Baseline(12)
+        first, *rest = latest.parts
+        with self.assertRaises(ReviewInputError) as err:
+            latest.current(
+                comments=[
+                    *old.comments,
+                    {**first, "id": 99999},
+                    *rest,
+                    latest.root,
+                    *latest.proof,
+                ]
+            )
+        self.assertEqual(err.exception.diagnostic, "approval_review_result_unverified")
+
+    def test_read_contradictory_tags_from_existing_wire_root(self):
+        baseline = Baseline(12)
+        (root,) = extract_v6_record_markers(baseline.root["body"], strict=True)
+
+        def history_with_tags(tags):
+            changed = _app_issue_comment(
+                comment_id=baseline.root["id"],
+                record=replace(root, required_evidence_digests=tags),
+            )
+            return baseline.successor(
+                comments=[*baseline.parts, changed, *baseline.proof]
+            )
+
+        with self.assertRaises(ReviewInputError) as err:
+            history_with_tags((*root.required_evidence_digests, f"v6:base:{NEXT}"))
+        self.assertEqual(err.exception.diagnostic, "v6_prior_inventory_unverified")
+        # Historical records can omit the newer binding tags; tokens that aren't
+        # complete tag prefixes are not an independent assertion about the base.
+        history = history_with_tags((f"diff:sha256:{digest('diff')}", "v6:base"))
+        self.assertEqual(len(history.prior_findings), 12)
