@@ -286,6 +286,39 @@ without refund. An ambiguous write may already exist remotely, so reconciliation
 must retain the original event, operation and failed attempt witness. Creating a
 new budget during restart is unsupported.
 
+### V6 read-only selection handoff
+
+The hosted Python adapter also exposes `V6FeedbackSourceReader` in
+`review_sensei_github.v6_feedback_sources`. A trusted host first resolves the
+actual mention with `resolve_workflow_event`, then calls
+`reader.load(token=..., repository_id=..., operation=..., selector=...)`.
+Construct the reader with the operation's original `FeedbackBudgetHttp`
+wrapping the canonical v6 GET transport. The v6 default mention and public CLI
+still read only their original triggering source. There is no comment command,
+URL input, workflow activation or separate evidence store in this handoff.
+
+The reader loads only the exact selected issue and inline IDs, in supplied order.
+It checks the triggering event's bound body, author ID, edit timestamp and root,
+validates every selected comment's PR association and inline parent, and requires
+both an authorized human association and live repository write-level access
+(`write`, `maintain` or `admin`) from the read-only
+[repository permission endpoint](https://docs.github.com/en/rest/collaborators/collaborators#get-repository-permissions-for-a-user).
+The original one-comment route's authorization is unchanged. Missing or
+unverifiable permission refuses the selected operation rather than weakening
+authorization. The reader checks the open, non-draft, same-repository PR and
+exact base/head before and after the pass. No ordinary conversation history is
+loaded, and no bodies are clipped.
+
+Use the selection's complete digest and ordered source metadata when binding the
+existing target/attempt contract. Call `reader.revalidate(..., feedback=...)`
+with the same selector, v6 event and original read budget before sending a reply
+and before activating a receipt. A changed or incomplete source, revoked access
+or changed snapshot invalidates the selection. GitHub reads are sequential,
+not atomic. The caller still must prove the actual current finding inventory,
+validate exact finding IDs, preflight the complete prompt and reconcile the
+exact receipt through v6's existing coordinator. A successful read or source
+digest does not clear a finding or grant write authority.
+
 Synthetic source and installed-wheel fixtures exercise complete long triggers,
 ordered selectors, stable edit lookup, both source fences, secondary source edits
 and revoked authorization, whole-operation dispatch accounting, and preserved
