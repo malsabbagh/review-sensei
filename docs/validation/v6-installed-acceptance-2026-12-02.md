@@ -143,3 +143,6 @@ are prerequisites. In that repo:
 These runs changed no live consumer PR, credential, allowance, package, tag
 or deployment. Hosted attribution, installation/upgrade and recovery
 through a real Worker interruption are not proven by these fixtures.
+
+For the subsequently published 0.9.2/0.3.37 pair, see
+[release versus main and the two-installation recovery rehearsal](v6-0.9.2-release-main-handoff.md).
