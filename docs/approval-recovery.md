@@ -134,6 +134,21 @@ or use the existing explicit maintainer process after inspecting the evidence.
 Replaying a saved assessment does not spend another model call; a changed head
 or base does not reuse it as current evidence.
 
+For a multi-request reassessment, compare these two workflow outcome fields:
+
+- `model_calls_started` counts calls in **this run**.
+- `operation_model_calls_total` counts calls for the **original reply**. If one
+  piece finished and the deadline expired before the joint decision, expect
+  **1** on the original run and **1** on replay, with zero new calls. No finding
+  is cleared, skipped or marked visited from that piece.
+- If the process died while a call was in flight and no outcome was saved on the
+  PR, the total is **unknown**. The same reply holds instead of paying again.
+  A validated, saved joint decision can be delivered without repeating inference.
+
+Only a matching App-authored result or an authenticated, writer-bound hold with
+a confirmed charge proves the count. Older holds without that charge cannot
+establish it. A hold is never a decision or permission to resume inference.
+
 ## Read v6 batch checkpoints
 
 A push starts a review of the full merge-base-to-head diff. Checkpoint comments
