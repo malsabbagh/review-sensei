@@ -99,6 +99,13 @@ EVIDENCE = {"evidence_policy": "legacy", "snapshot_sha256": None}
 EVIDENCE_DIGEST = ReviewTransaction.compute_evidence_digest(EVIDENCE)
 
 
+def write_fixture_config(root: Path) -> Path:
+    """Use the packaged defaults for a synthetic review, independent of the checkout."""
+    config = root / "fixture-config.yml"
+    config.write_text("schema: 1\n", encoding="utf-8")
+    return config
+
+
 def _result() -> ReviewResult:
     return ReviewResult(
         summary="Complete.",
@@ -979,6 +986,8 @@ diff --git a/src/helper.py b/src/helper.py
             )
             provider = RecordingProvider()
             argv = [
+                "--config",
+                str(write_fixture_config(root)),
                 "--diff",
                 str(diff_path),
                 "--provider",
@@ -1422,6 +1431,8 @@ diff --git a/src/helper.py b/src/helper.py
             )
             provider = RecordingProvider()
             argv = [
+                "--config",
+                str(write_fixture_config(root)),
                 "--diff",
                 str(diff_path),
                 "--provider",
@@ -1512,6 +1523,8 @@ diff --git a/src/helper.py b/src/helper.py
             )
             provider = RecordingProvider()
             argv = [
+                "--config",
+                str(write_fixture_config(root)),
                 "--diff",
                 str(diff_path),
                 "--provider",
@@ -1688,6 +1701,8 @@ diff --git a/src/helper.py b/src/helper.py
                 json.dumps({"summary": "ok", "comments": []}), encoding="utf-8"
             )
             argv = [
+                "--config",
+                str(write_fixture_config(root)),
                 "--diff",
                 str(diff_path),
                 "--provider",
@@ -1760,6 +1775,8 @@ diff --git a/src/helper.py b/src/helper.py
                 json.dumps({"summary": "ok", "comments": []}), encoding="utf-8"
             )
             argv = [
+                "--config",
+                str(write_fixture_config(root)),
                 "--diff",
                 str(diff_path),
                 "--provider",
@@ -1871,6 +1888,8 @@ diff --git a/src/helper.py b/src/helper.py
                 encoding="utf-8",
             )
             argv = [
+                "--config",
+                str(write_fixture_config(root)),
                 "--diff",
                 str(diff_path),
                 "--provider",
@@ -1954,6 +1973,8 @@ diff --git a/src/helper.py b/src/helper.py
                 json.dumps({"summary": "ok", "comments": []}), encoding="utf-8"
             )
             argv = [
+                "--config",
+                str(write_fixture_config(root)),
                 "--diff",
                 str(diff_path),
                 "--provider",
@@ -2043,6 +2064,8 @@ diff --git a/src/helper.py b/src/helper.py
                 json.dumps({"summary": "ok", "comments": []}), encoding="utf-8"
             )
             argv = [
+                "--config",
+                str(write_fixture_config(root)),
                 "--diff",
                 str(diff_path),
                 "--provider",
@@ -2140,6 +2163,8 @@ diff --git a/src/helper.py b/src/helper.py
                 json.dumps({"summary": "ok", "comments": []}), encoding="utf-8"
             )
             argv = [
+                "--config",
+                str(write_fixture_config(root)),
                 "--diff",
                 str(diff_path),
                 "--provider",
@@ -2226,6 +2251,8 @@ diff --git a/src/helper.py b/src/helper.py
                 json.dumps({"summary": "ok", "comments": []}), encoding="utf-8"
             )
             argv = [
+                "--config",
+                str(write_fixture_config(root)),
                 "--diff",
                 str(diff_path),
                 "--provider",
@@ -2303,6 +2330,8 @@ diff --git a/src/helper.py b/src/helper.py
                 json.dumps({"summary": "ok", "comments": []}), encoding="utf-8"
             )
             argv = [
+                "--config",
+                str(write_fixture_config(root)),
                 "--diff",
                 str(diff_path),
                 "--provider",
@@ -2389,6 +2418,8 @@ diff --git a/src/helper.py b/src/helper.py
                 json.dumps({"summary": "ok", "comments": []}), encoding="utf-8"
             )
             argv = [
+                "--config",
+                str(write_fixture_config(root)),
                 "--diff",
                 str(diff_path),
                 "--provider",
@@ -3391,6 +3422,7 @@ class HostedAnalysisCliTests(unittest.TestCase):
             root = Path(temp_dir)
             admission_path = root / "admission.json"
             argv = self._argv(root, admission_context_output=admission_path)
+            argv.extend(["--config", str(write_fixture_config(root))])
             with patch(
                 "review_sensei.cli.default_registry",
                 return_value=self._Registry(self._Provider()),
@@ -3423,6 +3455,7 @@ class HostedAnalysisCliTests(unittest.TestCase):
             admission_path = root / "admission.json"
             admission_path.mkdir()
             argv = self._argv(root, admission_context_output=admission_path)
+            argv.extend(["--config", str(write_fixture_config(root))])
             with patch(
                 "review_sensei.cli.default_registry",
                 return_value=self._Registry(self._Provider()),

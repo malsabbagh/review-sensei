@@ -225,7 +225,7 @@ INSTALLED_CLASS_SHARD_CONTRACT = (
         ),
         (
             "test_review_transaction.py",
-            "b964f84dcaa688775c1e4befb3ea56c4b9a04d0e3394e52420853a3dedf3ecf5",
+            "526370f4cf93fe22cb22eeed73db271bc9dfa41dde45b67f7a9fdf071d27949c",
         ),
     ),
 )

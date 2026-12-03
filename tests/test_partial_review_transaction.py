@@ -548,6 +548,8 @@ class PartialPublicationTests(SessionFixtureClockMixin, unittest.TestCase):
                     '{"summary":"ok","comments":[]}', encoding="utf-8"
                 )
                 argv = [
+                    "--config",
+                    str(transactions.write_fixture_config(root)),
                     "--diff",
                     str(diff_path),
                     "--provider",

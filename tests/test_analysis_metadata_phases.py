@@ -125,7 +125,9 @@ class AnalysisMetadataPhaseTests(unittest.TestCase):
             args = tx.HostedAnalysisCliTests()._argv(
                 root, admission_context_output=root / "admission.json"
             )
-            args.extend(["--format", "json"])
+            args.extend(
+                ["--config", str(tx.write_fixture_config(root)), "--format", "json"]
+            )
             errors = io.StringIO()
             with (
                 patch.object(EvidenceReadBudget, "__init__", initialize),

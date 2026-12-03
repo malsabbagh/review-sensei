@@ -273,7 +273,10 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertIn("OPENROUTER_API_KEY", credential["detail"])
 
     def test_doctor_and_plan_include_provider_configuration(self):
-        doctor = run_doctor(profile="local-private", provider="ollama")
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        config = root / "fixture-config.yml"
+        config.write_text("schema: 1\n", encoding="utf-8")
+        doctor = run_doctor(config=config, profile="local-private", provider="ollama")
         self.assertIn("provider_configuration", doctor)
         self.assertEqual(doctor["provider_configuration"]["provider"], "ollama")
         self.assertEqual(
@@ -281,6 +284,7 @@ class DiagnosticsTests(unittest.TestCase):
             "local",
         )
         plan = build_plan(
+            config=config,
             diff=DIFF,
             profile="openrouter-sonnet",
             provider="openrouter",
