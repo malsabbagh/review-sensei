@@ -125,8 +125,11 @@ h2{font-size:clamp(28px,3vw,40px);line-height:1.08;letter-spacing:-.04em;margin:
 @media (max-width:980px){.provider-grid{grid-template-columns:1fr}}
 @media (max-width:640px){
   .container{width:min(100% - 24px,1180px)}
-  .meta-list li{grid-template-columns:1fr}
-  .release-panel dl{grid-template-columns:1fr}
+  .nav-inner{flex-wrap:wrap;gap:4px 12px;min-height:72px;height:auto;padding-block:8px}
+  .nav-links{flex-wrap:wrap;gap:6px 14px}
+  .provider-grid,.meta-list li,.release-panel dl{grid-template-columns:minmax(0,1fr)}
+  .card,.release-panel{overflow-wrap:anywhere}
+  .path-chip{max-width:100%}
 }
 """
 
