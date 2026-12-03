@@ -3362,6 +3362,85 @@ class V6PostDeliveryTests(unittest.TestCase):
         self.assertEqual(out_cmd.resolved_thread_ids, ("THREAD-FP-1",))
         self.assertTrue(gh_cmd.threads[0]["isResolved"])
 
+    def test_complete_visible_review_details_rejects_nested_detail_parent_mismatch(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_post_delivery import (
+            _complete_visible_review_details,
+        )
+        from review_sensei_github.v6_review_details import detail_content_sha256
+
+        parent_op = "op-nested-check"
+        nested_op = f"{parent_op}:detail:0:detail:1"
+        detail_content = "## ReviewSensei Detail (2/2)\n\nNested continuation"
+        detail_sha = detail_content_sha256(
+            parent=f"{parent_op}:detail:0",
+            head_sha=HEAD_A,
+            index=1,
+            count=2,
+            content=detail_content,
+        )
+        detail_cid = 777
+        detail_url = (
+            f"https://github.com/{OWNER}/{REPO}/pull/{PR_NUMBER}"
+            f"#issuecomment-{detail_cid}"
+        )
+        result_rec = UnresolvedResultRecord(
+            record_id="res-nested",
+            operation_id=parent_op,
+            pr_head_sha=HEAD_A,
+            payload_sha256="c" * 64,
+            findings_payload=({"review_body": "Summary", "comments": []},),
+            required_evidence_digests=(),
+        )
+        nested_intent = WriteIntentRecord(
+            record_id="intent-nested",
+            operation_id=nested_op,
+            writer_epoch=1,
+            pr_head_sha=HEAD_A,
+            effect_kind="issue_comment",
+            payload_sha256=detail_sha,
+            target_digest=detail_sha,
+            target_location=f"/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}/comments",
+            generation=1,
+        )
+        nested_receipt = replace(
+            _receipt(nested_op),
+            payload_sha256=detail_sha,
+            github_effect_id=detail_cid,
+        )
+        detail_comment = {
+            "id": detail_cid,
+            "html_url": detail_url,
+            "body": f"{detail_content}\n\n{_effect_tag(nested_op, detail_sha)}",
+            **_app_meta(),
+        }
+        review = {
+            "id": 888,
+            "state": "COMMENTED",
+            "commit_id": HEAD_A,
+            "body": (
+                "Summary\n\n"
+                "### Detail Comments\n"
+                f"- [Detail comment 1/1]({detail_url})\n\n"
+                f"{_effect_tag(parent_op, result_rec.payload_sha256)}"
+            ),
+            **_app_meta(),
+        }
+        self.assertFalse(
+            _complete_visible_review_details(
+                record=result_rec,
+                review=review,
+                records=(nested_intent, nested_receipt),
+                comments=(detail_comment,),
+                repository=f"{OWNER}/{REPO}",
+                pull_request=PR_NUMBER,
+                app_id=APP_ID,
+                bot_login=BOT_LOGIN,
+                bot_user_id=BOT_USER_ID,
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

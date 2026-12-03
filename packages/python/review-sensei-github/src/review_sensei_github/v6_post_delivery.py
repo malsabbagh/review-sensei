@@ -93,6 +93,7 @@ from .v6_recovery_engine import (
     _approval_effect_matches,
     _definitive_rejection_diagnostic,
     _effect_tag,
+    _extract_detail_comment_url,
     _ThrottlePausedSignal,
     confirm_publication_record,
 )
@@ -115,6 +116,7 @@ from .v6_recovery_ledger import (
     redact_secrets,
     verify_app_authored_record,
 )
+from .v6_review_details import detail_operation_index, verified_detail_count
 from .v6_review_presentation import ReviewStyle
 from .v6_throttle_resume import throttle_rerun_target, within_workflow_window
 from .v6_transport import DualCredentialGitHubClient
@@ -1287,7 +1289,11 @@ def _review_intent_bot_id(
                 and record.target_location == review_path
                 and record.pr_head_sha == head_sha
                 and (intent is None or record == intent)
-                and body == format_v6_record_marker(record)
+                and body
+                in (
+                    format_v6_record_marker(record),
+                    format_v6_record_comment(record),
+                )
             ):
                 bot_ids.add(comment["user"]["id"])
     return bot_ids.pop() if len(bot_ids) == 1 else None
@@ -1374,6 +1380,106 @@ def _completed_effect_id(
     return receipt.github_effect_id
 
 
+def _has_detail_records(records: Sequence[V6LedgerRecord], operation_id: str) -> bool:
+    return any(
+        isinstance(record, (WriteIntentRecord, CompletionReceiptRecord))
+        and record.operation_id.startswith(f"{operation_id}:detail:")
+        for record in records
+    )
+
+
+def _complete_visible_review_details(
+    *,
+    record: UnresolvedResultRecord,
+    review: Mapping[str, Any],
+    records: Sequence[V6LedgerRecord],
+    comments: Sequence[Mapping[str, Any]],
+    repository: str,
+    pull_request: int,
+    app_id: int | None,
+    bot_login: str | None,
+    bot_user_id: int | None,
+) -> bool:
+    """Only the original, ordered and receipted continuation set completes a review."""
+    body = review.get("body")
+    if (
+        review.get("state") != "COMMENTED"
+        or review.get("commit_id") != record.pr_head_sha
+        or not isinstance(body, str)
+    ):
+        return False
+    visible, separator, tag = body.rstrip().rpartition("\n\n")
+    if not separator:
+        visible, tag = "", body.rstrip()
+    if tag != _effect_tag(record.operation_id, record.payload_sha256):
+        return False
+    _, has_footer, footer = ("\n\n" + visible).rpartition("\n\n### Detail Comments\n")
+    detail_prefix = f"{record.operation_id}:detail:"
+    child_records: dict[str, list[V6LedgerRecord]] = {}
+    for item in records:
+        if isinstance(
+            item, (WriteIntentRecord, CompletionReceiptRecord)
+        ) and item.operation_id.startswith(detail_prefix):
+            child_records.setdefault(item.operation_id, []).append(item)
+    if not child_records:
+        return not has_footer
+
+    comments_by_id: dict[int, list[Mapping[str, Any]]] = {}
+    for comment in comments:
+        cid = comment.get("id")
+        if type(cid) is int:
+            comments_by_id.setdefault(cid, []).append(comment)
+    owner, repo = repository.split("/", 1)
+    links: dict[int, str] = {}
+    linked_ids: set[int] = set()
+    for operation_id, group in child_records.items():
+        target = detail_operation_index(operation_id)
+        receipts = [item for item in group if isinstance(item, CompletionReceiptRecord)]
+        if target is None or target[0] != record.operation_id or len(receipts) != 1:
+            return False
+        _, index = target
+        payload_sha256 = receipts[0].payload_sha256
+        cid = _completed_effect_id(
+            records,
+            operation_id,
+            record.pr_head_sha,
+            payload_sha256,
+            "issue_comment",
+            f"/repos/{repository}/issues/{pull_request}/comments",
+        )
+        if cid is None or cid in linked_ids:
+            return False
+        candidates = comments_by_id.get(cid, [])
+        if len(candidates) != 1:
+            return False
+        comment = candidates[0]
+        if not verify_app_authored_record(
+            comment,
+            expected_app_id=app_id,
+            expected_bot_login=bot_login,
+            expected_bot_user_id=bot_user_id,
+        ) or verified_detail_count(
+            comment.get("body"),
+            operation_id=operation_id,
+            head_sha=record.pr_head_sha,
+            payload_sha256=payload_sha256,
+        ) != len(child_records):
+            return False
+        linked_ids.add(cid)
+        links[index] = _extract_detail_comment_url(
+            comment, owner=owner, repo=repo, pull_request=pull_request, comment_id=cid
+        )
+    return (
+        bool(has_footer)
+        and set(links) == set(range(len(links)))
+        and footer
+        == "\n".join(
+            f"- [Detail comment {idx + 1}/{len(links)}]({links[idx]})"
+            for idx in range(len(links))
+        )
+    )
+
+
 @dataclass(frozen=True)
 class _ReceiptedReviewProof:
     inline_findings: dict[_InlineAnchor, ReviewComment | None]
@@ -1389,6 +1495,10 @@ def _receipted_review_proof(
     pull_request: int,
     review: Mapping[str, Any],
     records: Sequence[V6LedgerRecord],
+    comments: Sequence[Mapping[str, Any]] = (),
+    expected_app_id: int | None = None,
+    expected_bot_login: str | None = None,
+    expected_bot_user_id: int | None = None,
 ) -> _ReceiptedReviewProof:
     """Bind each native inline to a unique finding in its original receipted write."""
     empty = _ReceiptedReviewProof(
@@ -1444,6 +1554,18 @@ def _receipted_review_proof(
         != review_id
         or canonical_sha256(_to_json_compatible(record.findings_payload))
         != record.payload_sha256
+    ):
+        return empty
+    if not _complete_visible_review_details(
+        record=record,
+        review=review,
+        records=records,
+        comments=comments,
+        repository=repository,
+        pull_request=pull_request,
+        app_id=expected_app_id,
+        bot_login=expected_bot_login,
+        bot_user_id=expected_bot_user_id,
     ):
         return empty
     result, valid = _reconstruct_review_result(record.findings_payload)
@@ -1536,6 +1658,10 @@ def _receipted_inline_findings(
     pull_request: int,
     review: Mapping[str, Any],
     records: Sequence[V6LedgerRecord],
+    comments: Sequence[Mapping[str, Any]] = (),
+    expected_app_id: int | None = None,
+    expected_bot_login: str | None = None,
+    expected_bot_user_id: int | None = None,
 ) -> dict[_InlineAnchor, ReviewComment | None]:
     """Bind each native inline to a unique classified finding in its original write."""
     proof = _receipted_review_proof(
@@ -1544,6 +1670,10 @@ def _receipted_inline_findings(
         pull_request=pull_request,
         review=review,
         records=records,
+        comments=comments,
+        expected_app_id=expected_app_id,
+        expected_bot_login=expected_bot_login,
+        expected_bot_user_id=expected_bot_user_id,
     )
     return proof.inline_findings if proof.classified else {}
 
@@ -1690,6 +1820,10 @@ class _ReviewEvidence:
                 pull_request=self.pull_request,
                 review=self.owned_reviews[review_id],
                 records=self.ledger,
+                comments=self.comments,
+                expected_app_id=self.app_id,
+                expected_bot_login=self.expected_bot_login,
+                expected_bot_user_id=self.bot_user_id,
             )
             self.by_review_proof[review_id] = proof
             self.by_review[review_id] = (
@@ -2545,6 +2679,7 @@ def _reconstruct_partitioned_review_result(
     pull_request: int,
     manifest_rec: ResultManifestRecord,
     result_parts: Sequence[ResultPartRecord],
+    physical_parts: Mapping[tuple[str, str, str], list[int]] | None = None,
 ) -> UnresolvedResultRecord | None:
     manifest_dict = _to_json_compatible(manifest_rec.manifest)
     if not isinstance(manifest_dict, Mapping):
@@ -2577,9 +2712,18 @@ def _reconstruct_partitioned_review_result(
         return None
 
     storage_to_part: dict[str, ResultPartRecord] = {}
-    for idx, (part_rec_id, manifest_ref) in enumerate(
-        zip(manifest_rec.part_record_ids, manifest_parts)
+    for idx, (part_rec_id, expected_cid, manifest_ref) in enumerate(
+        zip(
+            manifest_rec.part_record_ids,
+            manifest_rec.part_comment_ids,
+            manifest_parts,
+            strict=True,
+        )
     ):
+        if physical_parts is not None and physical_parts.get(
+            (manifest_rec.operation_id, manifest_rec.payload_sha256, part_rec_id)
+        ) != [expected_cid]:
+            return None
         if not isinstance(manifest_ref, Mapping):
             return None
         storage_id = manifest_ref.get("storage_id")
@@ -2654,6 +2798,7 @@ def load_latest_v6_review_envelope(
     expected_bot_user_id: int | None = None,
     now_epoch: float | None = None,
     comments: Sequence[Mapping[str, Any]] | None = None,
+    reviews: Sequence[Mapping[str, Any]] | None = None,
     replayed_receipt: CompletionReceiptRecord | None = None,
     current_binding: V6ReviewBinding | None = None,
 ) -> tuple[tuple[Mapping[str, Any], ...], str | None]:
@@ -2675,6 +2820,7 @@ def load_latest_v6_review_envelope(
     all_records: list[V6LedgerRecord] = []
     result_parts: list[ResultPartRecord] = []
     part_positions: dict[tuple[str, str, str], int] = {}
+    physical_parts: dict[tuple[str, str, str], list[int]] = {}
     first_result_position: dict[tuple[str, str], int] = {}
     latest_plan_position = -1
     manifests: list[tuple[int, ResultManifestRecord]] = []
@@ -2726,13 +2872,16 @@ def load_latest_v6_review_envelope(
                         (rec.operation_id, rec.payload_sha256), idx
                     )
                 if isinstance(rec, ResultPartRecord) and rec.pr_head_sha == head_sha:
-                    part_positions[
-                        (rec.operation_id, rec.payload_sha256, rec.record_id)
-                    ] = idx
+                    key = (rec.operation_id, rec.payload_sha256, rec.record_id)
+                    part_positions[key] = idx
+                    comment_id = comment.get("id")
                     if (
-                        canonical_sha256(_to_json_compatible(rec.part_payload))
+                        type(comment_id) is int
+                        and comment_id > 0
+                        and canonical_sha256(_to_json_compatible(rec.part_payload))
                         == rec.part_sha256
                     ):
+                        physical_parts.setdefault(key, []).append(comment_id)
                         result_parts.append(rec)
                 elif (
                     isinstance(rec, ResultManifestRecord)
@@ -2756,6 +2905,7 @@ def load_latest_v6_review_envelope(
             pull_request=pull_request,
             manifest_rec=manifest,
             result_parts=result_parts,
+            physical_parts=physical_parts,
         )
         if restored is None:
             last_unverified_result = max(last_unverified_result, idx)
@@ -2814,18 +2964,54 @@ def load_latest_v6_review_envelope(
             "The latest review evidence does not match the latest batch plan.",
             diagnostic="v6_review_binding_unverified",
         )
-    if (
-        _completed_review_id(
-            all_records,
-            latest_result,
-            review_path,
-        )
-        is None
-    ):
+    latest_review_id = _completed_review_id(all_records, latest_result, review_path)
+    if latest_review_id is None:
         raise ReviewInputError(
             "The latest review has no verified publication receipt.",
             diagnostic="approval_review_receipt_unverified",
         )
+    if _has_detail_records(
+        all_records, latest_result.operation_id
+    ) or latest_result.record_id.startswith("result-manifest:"):
+        if reviews is None:
+            reviews = read_maintainer_surface(
+                dual_client,
+                endpoint_id="pr_reviews",
+                path=review_path,
+                event=event,
+                visibility=visibility,
+                granted_scopes=granted_scopes,
+                now_epoch=now_epoch,
+            )
+        matches = [review for review in reviews if review.get("id") == latest_review_id]
+        bot_id = expected_bot_user_id or _review_intent_bot_id(
+            resolved_comments,
+            app_id=expected_app_id,
+            bot_login=expected_bot_login or _DEFAULT_APP_SLUG,
+            review_path=review_path,
+            head_sha=head_sha,
+        )
+        if (
+            len(matches) != 1
+            or not _owned_native_review(
+                matches[0], expected_app_id, expected_bot_login, bot_id
+            )
+            or not _complete_visible_review_details(
+                record=latest_result,
+                review=matches[0],
+                records=all_records,
+                comments=resolved_comments,
+                repository=repository,
+                pull_request=pull_request,
+                app_id=expected_app_id,
+                bot_login=expected_bot_login,
+                bot_user_id=bot_id,
+            )
+        ):
+            raise ReviewInputError(
+                "The latest review's visible continuation could not be verified.",
+                diagnostic="approval_review_details_unverified",
+            )
     latest_payloads = tuple(latest_result.findings_payload)
     if current_binding is not None:
         start = first_result_position[
@@ -2981,6 +3167,7 @@ def run_v6_post_delivery(
                 not effective_review_payloads
                 and effective_review_outcome.reconciled_from_existing_effect
             )
+            or bool(effective_review_outcome.detail_comment_ids)
             or (current_binding is not None and _auto_approve_enabled(effective_config))
         )
     ):
@@ -3010,8 +3197,10 @@ def run_v6_post_delivery(
             else:
                 approval_evidence_diagnostic = "approval_review_receipt_unverified"
         except (ReviewSenseiError, OSError) as exc:
-            approval_evidence_diagnostic = (
-                getattr(exc, "diagnostic", None) or "approval_review_receipt_unverified"
+            approval_evidence_diagnostic = getattr(exc, "diagnostic", None) or (
+                "approval_review_details_unverified"
+                if effective_review_outcome.detail_comment_ids
+                else "approval_review_receipt_unverified"
             )
         if approval_evidence_diagnostic is not None:
             diagnostics.append(approval_evidence_diagnostic)
@@ -3020,6 +3209,7 @@ def run_v6_post_delivery(
                 or approval_evidence_diagnostic
                 in {
                     "approval_review_result_unverified",
+                    "approval_review_details_unverified",
                     "v6_review_binding_changed",
                     "v6_batch_findings_unverified",
                 }

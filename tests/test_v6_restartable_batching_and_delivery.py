@@ -2314,6 +2314,123 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
         self.assertEqual(format_maintainer_state_comment(full), marker)
         self.assertEqual(extract_v6_record_markers(marker), (full,))
 
+    def test_write_intent_comments_have_visible_captions_and_bind_readers(self):
+        from review_sensei_github.v6_post_delivery import _review_intent_bot_id
+        from review_sensei_github.v6_recovery_engine import _native_review_writer
+
+        expected_captions = {
+            "check_run": "ReviewSensei is publishing a GitHub check run.",
+            "pr_review_publish": "ReviewSensei is publishing a pull request review.",
+            "pr_approval_publish": "ReviewSensei is publishing a pull request approval.",
+            "issue_comment": "ReviewSensei is posting a review comment.",
+            "other_effect": "ReviewSensei recorded a planned GitHub write.",
+        }
+        review_path = f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews"
+        for effect_kind, caption in expected_captions.items():
+            intent = WriteIntentRecord(
+                record_id=f"intent-{effect_kind}",
+                operation_id=f"op-{effect_kind}",
+                writer_epoch=1,
+                pr_head_sha=HEAD_A,
+                effect_kind=effect_kind,
+                payload_sha256="a" * 64,
+                target_digest="b" * 64,
+                target_location=review_path,
+                generation=1,
+            )
+            marker = format_v6_record_marker(intent)
+            rendered = format_v6_record_comment(intent)
+            self.assertEqual(rendered, f"{marker}\n\n{caption}")
+            self.assertEqual(extract_v6_record_markers(rendered), (intent,))
+
+        base_intent = WriteIntentRecord(
+            record_id="intent-max",
+            operation_id="op-max",
+            writer_epoch=1,
+            pr_head_sha=HEAD_A,
+            effect_kind="check_run",
+            payload_sha256="a" * 64,
+            target_digest="b" * 64,
+            target_location="/",
+            generation=1,
+        )
+        space = MAX_MARKER_ENCODED_BYTES - len(
+            format_v6_record_marker(base_intent).encode()
+        )
+        full_intent = replace(
+            base_intent, target_location=base_intent.target_location + "a" * space
+        )
+        full_marker = format_v6_record_marker(full_intent)
+        self.assertEqual(len(full_marker.encode()), MAX_MARKER_ENCODED_BYTES)
+        self.assertEqual(format_v6_record_comment(full_intent), full_marker)
+
+        review_intent = WriteIntentRecord(
+            record_id="intent-review-bind",
+            operation_id="op-review-bind",
+            writer_epoch=1,
+            pr_head_sha=HEAD_A,
+            effect_kind="pr_review_publish",
+            payload_sha256="a" * 64,
+            target_digest="b" * 64,
+            target_location=review_path,
+            generation=1,
+        )
+        for body in (
+            format_v6_record_marker(review_intent),
+            format_v6_record_comment(review_intent),
+        ):
+            comment = {
+                "id": 101,
+                "body": body,
+                "performed_via_github_app": {"id": APP_ID, "slug": "reviewsensei"},
+                "user": {"id": BOT_USER_ID, "login": BOT_LOGIN, "type": "Bot"},
+            }
+            writer = _native_review_writer(
+                review_intent,
+                comment,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                expected_bot_user_id=BOT_USER_ID,
+            )
+            self.assertIsNotNone(writer)
+            self.assertEqual(
+                _review_intent_bot_id(
+                    [comment],
+                    app_id=APP_ID,
+                    bot_login=BOT_LOGIN,
+                    review_path=review_path,
+                    head_sha=HEAD_A,
+                    intent=review_intent,
+                ),
+                BOT_USER_ID,
+            )
+
+        bad_comment = {
+            "id": 102,
+            "body": f"{format_v6_record_marker(review_intent)}\n\nunexpected text",
+            "performed_via_github_app": {"id": APP_ID, "slug": "reviewsensei"},
+            "user": {"id": BOT_USER_ID, "login": BOT_LOGIN, "type": "Bot"},
+        }
+        self.assertIsNone(
+            _native_review_writer(
+                review_intent,
+                bad_comment,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                expected_bot_user_id=BOT_USER_ID,
+            )
+        )
+        self.assertIsNone(
+            _review_intent_bot_id(
+                [bad_comment],
+                app_id=APP_ID,
+                bot_login=BOT_LOGIN,
+                review_path=review_path,
+                head_sha=HEAD_A,
+                intent=review_intent,
+            )
+        )
+
     def test_batch_attempt_record_marker_roundtrip(self) -> None:
         from review_sensei.errors import ReviewInputError
 

@@ -121,11 +121,17 @@ from .v6_recovery_ledger import (
     validate_owner_lineage,
     verify_app_authored_record,
 )
+from .v6_recovery_ledger import effect_tag as _effect_tag
 from .v6_remaining_review import (
     V6RetainedCoverageSummary,
     compute_plan_content_sha256,
     reconstruct_split_batch_plan,
     require_retained_coverage,
+)
+from .v6_review_details import (
+    detail_content_sha256,
+    detail_operation_index,
+    verified_detail_count,
 )
 from .v6_review_presentation import ReviewStyle, github_review_body
 from .v6_throttle_resume import (
@@ -461,6 +467,7 @@ _NON_ANALYSIS_HOLD_BLOCKERS = frozenset(
         "conflicting_immutable_records",
         "pr_result_digest_mismatch_with_intent",
         "stale_detail_receipt_payload_mismatch",
+        "v6_review_detail_unverified",
         "native_review_differs_from_write_intent",
         "corrupted_pr_unresolved_result_digest",
         "stale_unpublished_result_inputs_changed",
@@ -1614,10 +1621,6 @@ def _utc_now_iso() -> str:
     return datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _effect_tag(operation_id: str, payload_sha256: str) -> str:
-    return f"<!-- reviewsensei:v6:effect op={operation_id} sha256={payload_sha256} -->"
-
-
 _LEDGER_MARKER_PREFIXES: tuple[str, ...] = (
     "<!-- reviewsensei:v6:intent",
     "<!-- reviewsensei:v6:receipt",
@@ -1918,7 +1921,11 @@ def _native_review_writer(
         expected_app_id is None
         or _canonical_native_effect_kind(intent.effect_kind) != "pull_request_review"
         or not isinstance(comment, Mapping)
-        or comment.get("body") != format_v6_record_marker(intent)
+        or comment.get("body")
+        not in (
+            format_v6_record_marker(intent),
+            format_v6_record_comment(intent),
+        )
         or not verify_app_authored_record(
             comment,
             expected_app_id=expected_app_id,
@@ -2044,6 +2051,31 @@ def _classify_effect(
             ):
                 return _EffectMatch.CONTRADICTORY
             return _EffectMatch.UNRELATED
+    if effect_kind == "issue_comment" and detail_operation_index(operation_id):
+        body = payload.get("body")
+        if (
+            not isinstance(body, str)
+            or not verify_app_authored_record(
+                payload,
+                expected_app_id=expected_app_id,
+                expected_bot_login=expected_bot_login,
+                expected_bot_user_id=expected_bot_user_id,
+            )
+            or not any(op == operation_id for op, _ in _EFFECT_OP_RE.findall(body))
+        ):
+            return _EffectMatch.UNRELATED
+        if (
+            expected_head_sha is not None
+            and verified_detail_count(
+                body,
+                operation_id=operation_id,
+                head_sha=expected_head_sha,
+                payload_sha256=payload_sha256,
+            )
+            is not None
+        ):
+            return _EffectMatch.MATCHED
+        return _EffectMatch.CONTRADICTORY
     if _has_contradictory_effect_marker(
         payload,
         operation_id=operation_id,
@@ -3025,15 +3057,13 @@ def _plan_review_and_detail_comments(
         header = f"## ReviewSensei Detail ({idx + 1}/{total_details})\n\n"
         full_content = f"{header}{content.rstrip()}"
         d_op_id = f"{request.operation_id}:detail:{idx}"
-        canonical_detail = {
-            "kind": "v6_detail_comment",
-            "parent_operation_id": request.operation_id,
-            "detail_index": idx,
-            "detail_count": total_details,
-            "pr_head_sha": head_sha,
-            "content": full_content,
-        }
-        d_sha = canonical_sha256(canonical_detail)
+        d_sha = detail_content_sha256(
+            parent=request.operation_id,
+            head_sha=head_sha,
+            index=idx,
+            count=total_details,
+            content=full_content,
+        )
         d_tag = _effect_tag(d_op_id, d_sha)
         posted_body = f"{full_content}\n\n{d_tag}"
         if len(posted_body.encode("utf-8")) > MAX_MARKER_ENCODED_BYTES:
@@ -6131,8 +6161,14 @@ class V6RecoveryEngine:
                         existing_receipts=updated_receipts,
                         comment_ids_by_record_id=comment_ids_by_record_id,
                         operation_id=d_op_id,
+                        effect_writer_epoch=latest.writer_epoch,
                     )
-                except _AmbiguousReceiptOutcomeError:
+                except (_AmbiguousReceiptOutcomeError, ReviewInputError) as exc:
+                    if (
+                        isinstance(exc, ReviewInputError)
+                        and exc.diagnostic != "lost_write_outcome_unverified"
+                    ):
+                        raise
                     return (
                         tuple(updated_receipts),
                         summary,
@@ -8406,10 +8442,34 @@ class V6RecoveryEngine:
                     )
                 eff_id = matched.github_effect_id
                 eff_int = int(eff_id) if str(eff_id).isdigit() else 0
-                if eff_int > 0:
-                    detail_cids.append(eff_int)
+                comment = comment_payload_by_id.get(eff_int)
+                if (
+                    comment is None
+                    or comment.get("body") != detail.posted_body
+                    or not verify_app_authored_record(
+                        comment,
+                        expected_app_id=request.expected_app_id,
+                        expected_bot_login=request.expected_bot_login,
+                        expected_bot_user_id=request.expected_bot_user_id,
+                    )
+                ):
+                    return (
+                        tuple(detail_links),
+                        tuple(detail_cids),
+                        tuple(detail_resolutions),
+                        owner_cid,
+                        readback_gets,
+                        self._finalize_hold(
+                            request=request,
+                            guard=guard,
+                            prior_hint=prior_hint,
+                            blocker="v6_review_detail_unverified",
+                            missing_evidence=(f"detail_comment:{d_op_id}:{eff_id}",),
+                        ),
+                    )
+                detail_cids.append(eff_int)
                 url = _extract_detail_comment_url(
-                    comment_payload_by_id.get(eff_int),
+                    comment,
                     owner=request.owner,
                     repo=request.repo,
                     pull_request=request.pull_request,
@@ -8518,8 +8578,14 @@ class V6RecoveryEngine:
                             existing_receipts=updated_receipts,
                             comment_ids_by_record_id=comment_ids_by_record_id,
                             operation_id=d_op_id,
+                            effect_writer_epoch=existing_d_intent.writer_epoch,
                         )
-                    except _AmbiguousReceiptOutcomeError:
+                    except (_AmbiguousReceiptOutcomeError, ReviewInputError) as exc:
+                        if (
+                            isinstance(exc, ReviewInputError)
+                            and exc.diagnostic != "lost_write_outcome_unverified"
+                        ):
+                            raise
                         return (
                             tuple(detail_links),
                             tuple(detail_cids),
@@ -8749,8 +8815,18 @@ class V6RecoveryEngine:
                     expected_operation_id=d_op_id,
                     expected_payload_sha256=detail.payload_sha256,
                 )
-                if isinstance(post_resp.body, Mapping):
-                    detail_resp_body = post_resp.body
+                if (
+                    not isinstance(post_resp.body, Mapping)
+                    or post_resp.body.get("body") != detail.posted_body
+                    or not verify_app_authored_record(
+                        post_resp.body,
+                        expected_app_id=request.expected_app_id,
+                        expected_bot_login=request.expected_bot_login,
+                        expected_bot_user_id=request.expected_bot_user_id,
+                    )
+                ):
+                    raise _AmbiguousWriteOutcomeError("unverified detail comment body")
+                detail_resp_body = post_resp.body
             except (
                 _AmbiguousWriteOutcomeError,
                 TimeoutError,

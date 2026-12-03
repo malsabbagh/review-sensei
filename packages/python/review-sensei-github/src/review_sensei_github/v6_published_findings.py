@@ -31,6 +31,7 @@ from .v6_fresh_analysis import (
 )
 from .v6_maintainer_commands import load_v6_maintainer_state
 from .v6_post_delivery import (
+    _complete_visible_review_details,
     _completed_effect_id,
     _completed_review_id,
     _owned_native_review,
@@ -52,6 +53,7 @@ from .v6_recovery_ledger import (
     format_v6_record_marker,
     verify_app_authored_record,
 )
+from .v6_review_details import verified_detail_count
 from .v6_review_presentation import (
     ICON_SECTION_BREAK,
     PLAIN_SECTION_BREAK,
@@ -86,31 +88,17 @@ def _confirmed_detail_text(
             path,
         )
         body = comments.get(effect) if effect is not None else None
-        tag = "\n\n" + _effect_tag(receipt.operation_id, receipt.payload_sha256)
         if (
-            not body
-            or not body.endswith(tag)
-            or not (match := _DETAIL_HEADER.match(body))
-        ):
-            continue
-        index, total = (int(val) for val in match.groups())
-        if index > total or receipt.operation_id != f"{prefix}{index - 1}":
-            continue
-        content = body[: -len(tag)]
-        if (
-            canonical_sha256(
-                {
-                    "kind": "v6_detail_comment",
-                    "parent_operation_id": record.operation_id,
-                    "detail_index": index - 1,
-                    "detail_count": total,
-                    "pr_head_sha": record.pr_head_sha,
-                    "content": content,
-                }
+            body
+            and verified_detail_count(
+                body,
+                operation_id=receipt.operation_id,
+                head_sha=record.pr_head_sha,
+                payload_sha256=receipt.payload_sha256,
             )
-            == receipt.payload_sha256
+            is not None
         ):
-            bodies.append(content)
+            bodies.append(body.rpartition("\n\n")[0])
     return bodies
 
 
@@ -322,7 +310,17 @@ def published_prior_findings(
             continue
         require_classified_review_findings(env)
         latest = origin
-        if native is not None:
+        if native is not None and _complete_visible_review_details(
+            record=result,
+            review=native,
+            records=records,
+            comments=comments,
+            repository=repository,
+            pull_request=pull_request,
+            app_id=app_id,
+            bot_login=bot_login,
+            bot_user_id=bot_user_id,
+        ):
             for fixed in fixed_prior_rows(env, origin).values():
                 # A native thread stays active until GitHub confirms its resolution.
                 if fixed.get("thread_id") is None:
@@ -378,6 +376,10 @@ def published_prior_findings(
                 pull_request=pull_request,
                 review=native,
                 records=records,
+                comments=comments,
+                expected_app_id=app_id,
+                expected_bot_login=bot_login,
+                expected_bot_user_id=bot_user_id,
             )
             threads = _original_threads(nodes, originals, review_id, origin, login)
         native_rows = env.get("comments") or []

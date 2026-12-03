@@ -111,6 +111,18 @@ action. A required fix can also need a human decision. Inline findings can inclu
 an evidence reference or a suggested next step. GitHub shows **Approved** in a
 separate native review when ReviewSensei grants approval for that commit.
 
+An oversized result uses bounded, linked **Detail Comments** for the remaining
+prose. Each continuation belongs to one review, exact commit and numbered
+position. The native **Commented** review is published only after its parts are
+confirmed. On retry, existing parts are reused only when their original GitHub
+comment ID, App author and exact body still match. A missing or edited part
+holds delivery (`v6_review_detail_unverified`), and invalid parts after delivery
+withhold new approval, thread resolution and body-based prior-finding clearance
+(prior findings are retained rather than silently cleared)
+(`approval_review_details_unverified`).
+Earlier receipts are retained; an incomplete set is not replaced by a short
+summary or by an older review. The links are for navigation, not a separate store.
+
 ### When v6 cannot reassess a pending finding
 
 A human reply cannot clear a finding without its complete current diff. If the
