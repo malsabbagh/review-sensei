@@ -20,3 +20,28 @@ Use the [installed-candidate command](v6-installed-acceptance-2026-12-02.md#repe
 This does not qualify the entire issue: process kills between provider dispatch and durable output, between individual evidence parts and root activation, competing reply/command writers, and recovery on a deployed hosted service are outside these cases. GitHub does not supply an atomic compare-and-publish; this fixture proves the listed interleavings, not universal exactly-once delivery.
 
 A [separate same-head contention rehearsal](v6-same-head-assessment-contention.md) covers two competing replies and a competing verify command on either side of an assessment write. It explicitly redelivers held events; it does not cover live scheduling.
+
+
+## Manual replay after a rate limit beyond the in-job window
+
+Run `python -m unittest tests.test_v6_workflow_throttle_resume` without live
+credentials. A fake GitHub two-hour throttle exercises three cases through
+`v6-run` with the same run ID and successive attempt numbers:
+
+- With a complete saved result, a higher attempt one second early neither
+  sleeps nor calls a model or changes the PR. At the saved time a later
+  attempt delivers the original result with zero new model calls. Another
+  attempt on the same run keeps its native review, check and approval IDs.
+- If only batch 1 of 2 was saved, the run is admitted at the same time but
+  holds with `deadline_exceeded`, retains the original model-call total of 1,
+  and dispatches no work. The retry time is not a deadline credit.
+- If token clearance cannot be confirmed, the Actions outcome does not offer
+  an original-job rerun even though the pause comment is visible on the PR.
+
+The operator guidance distinguishes these cases without changing policy. To
+resume missing inference after a long throttle, [#245](https://github.com/malsabbagh/review-sensei/issues/245)
+still needs a separately reviewed deadline policy. Its regression should keep
+the two-hour partial case and test exact same-run higher-attempt admission,
+authenticated pause evidence, no repeated deadline credit, and no recharging
+the saved batch. This fixture does not qualify automatic delivery after a
+runner exits or execute any live rerun.

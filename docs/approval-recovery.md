@@ -22,14 +22,25 @@ its byte limit. Never reset a session or discard decisions to get past that limi
 
 ## Choose the operation from the retained evidence
 
-On a v6 workflow version with timed GitHub throttle recovery, a checkpoint comment
-identifies the commit and the earliest retry time. The running review can wait up to
-one hour and resume once with a fresh writer lease. A second comment records the
-claim. If the workflow is cancelled, the wait exceeds that limit, or GitHub prevents
-the App from saving the checkpoint, rerun the original workflow after the reported
-time. A short throttle while reading the PR ledger retries the affected page.
-A long throttle before the writer lease reports the earliest time for a maintainer
-rerun. The runner rechecks the PR and its saved work before publishing.
+A short GitHub throttle while reading the PR ledger retries the affected page.
+With a verified saved checkpoint and confirmed token clearance, the running
+v6 job can wait up to one hour and resume once under a fresh lease. The claim
+is recorded separately on the PR.
+
+For a saved checkpoint beyond that window, the original Actions job summary
+links to the run and shows the earliest retry time in UTC. If a complete
+review result was saved and **only GitHub delivery or reconciliation remains**,
+use **Re-run job** on the v6 job in that same run at or after the time shown.
+[Re-running a specific job](https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations#behavior-of-reusable-workflows-when-re-running-jobs)
+keeps the original callable revision even if its tag moved. A new dispatch or
+`@reviewsensei verify` does not replay that checkpoint.
+
+The time is an admission threshold, not a new review budget. Beyond the
+automatic wait window, **unfinished inference still hits its retained deadline**.
+Do not rerun that job expecting it to finish the missing batches. When GitHub
+would not confirm the checkpoint or the prior token could not be cleared,
+inspect the original run's diagnostic before retrying; a visible PR comment
+alone is not proof that the retry is safe.
 
 With a completed v6 review, `@reviewsensei verify` checks its delivery receipt,
 base commit, trusted policy and configuration before applying the current head's

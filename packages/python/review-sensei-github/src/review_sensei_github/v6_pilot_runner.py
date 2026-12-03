@@ -99,6 +99,8 @@ from .v6_review_presentation import github_review_body
 from .v6_review_reads import RAW_BLOB_MEDIA, ReviewJSONReader, read_git_blob
 from .v6_throttle_resume import (
     ThrottleLedger,
+    ThrottleRerunTarget,
+    throttle_rerun_target,
     within_workflow_window,
     workflow_wait_seconds,
 )
@@ -661,6 +663,7 @@ class V6PilotRunOutcome:
     post_delivery_diagnostics: tuple[str, ...] = ()
     analyzed_head_sha: str | None = None
     workflow_resume_attempted: bool = False
+    throttle_rerun: ThrottleRerunTarget | None = None
     _details: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
@@ -716,7 +719,16 @@ class V6PilotRunOutcome:
                 )
         elif isinstance(self.recovery_outcome, RecoveryPaused):
             payload["resume_after_epoch"] = self.recovery_outcome.resume_after_epoch
-            payload["rerun_command"] = self.recovery_outcome.rerun_command
+            payload["rerun_command"] = (
+                None
+                if self.recovery_outcome.github_throttled
+                else self.recovery_outcome.rerun_command
+            )
+        if self.throttle_rerun is not None:
+            payload["throttle_rerun"] = {
+                "run_url": self.throttle_rerun.run_url,
+                "eligible_at_utc": self.throttle_rerun.eligible_at_utc,
+            }
         if self.workflow_resume_attempted:
             payload["workflow_resume_attempted"] = True
         if self.check_run_id is not None:
@@ -797,6 +809,21 @@ class V6PilotRunner:
     def _write_outcome(
         self, config: V6PilotRunConfig, outcome: V6PilotRunOutcome
     ) -> V6PilotRunOutcome:
+        paused = outcome.recovery_outcome
+        if (
+            outcome.status == "paused"
+            and isinstance(paused, RecoveryPaused)
+            and paused.workflow_checkpoint is not None
+        ):
+            target = throttle_rerun_target(
+                paused.workflow_checkpoint, repository=f"{config.owner}/{config.repo}"
+            )
+            if target is not None:
+                outcome = replace(outcome, throttle_rerun=target)
+                write_v6_step_summary(
+                    "### ReviewSensei: GitHub throttle\n\n" + target.guidance() + "\n",
+                    sink=config.step_summary_sink,
+                )
         if outcome.post_delivery_diagnostics:
             codes = ", ".join(f"`{code}`" for code in outcome.post_delivery_diagnostics)
             guidance = {
@@ -1585,7 +1612,7 @@ class V6PilotRunner:
                 reason="v6_throttle_resume_pending"
                 if scheduled
                 else "v6_throttle_resume_requires_rerun",
-                workflow_checkpoint=checkpoint if scheduled else None,
+                workflow_checkpoint=checkpoint,
             ),
         )
 

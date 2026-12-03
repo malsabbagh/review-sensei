@@ -126,7 +126,11 @@ from .v6_remaining_review import (
     require_retained_coverage,
 )
 from .v6_review_presentation import ReviewStyle, github_review_body
-from .v6_throttle_resume import ThrottleLedger, within_workflow_window
+from .v6_throttle_resume import (
+    ThrottleLedger,
+    throttle_rerun_target,
+    within_workflow_window,
+)
 from .v6_transport import (
     DEFAULT_MAX_IN_JOB_SLEEP_SECONDS,
     MAINTAINER_RERUN_COMMAND,
@@ -269,6 +273,14 @@ class RecoveryPaused:
     throttled_credential: str | None = None
     can_checkpoint_with_app: bool = False
     workflow_checkpoint: GitHubThrottleCheckpoint | None = None
+
+    @property
+    def github_throttled(self) -> bool:
+        return (
+            self.throttled_credential is not None
+            or self.workflow_checkpoint is not None
+            or self.reason == "v6_throttle_resume_pending"
+        )
 
     def __post_init__(self) -> None:
         if type(self.model_calls_started) is not int or self.model_calls_started < 0:
@@ -3150,6 +3162,7 @@ class V6RecoveryEngine:
                         resume_after_epoch=decision.resume_after_epoch,
                         reason=reason,
                         now_epoch=now_epoch,
+                        github_throttled=True,
                     )
                 raise _ThrottlePausedSignal(
                     RecoveryPaused(
@@ -3188,6 +3201,7 @@ class V6RecoveryEngine:
         resume_after_epoch: float,
         reason: str,
         now_epoch: float,
+        github_throttled: bool = False,
     ) -> tuple[AdvisoryProgressHint, bool]:
         current_hint = guard.to_advisory_hint()
         if request.advisory_comment_id is None:
@@ -3202,6 +3216,14 @@ class V6RecoveryEngine:
             event=request.event,
             visibility=request.visibility,
             granted_scopes=request.granted_scopes,
+        )
+        caption = (
+            "GitHub throttled this review. See the Actions run for recovery status."
+            if github_throttled
+            else (
+                f"ReviewSensei paused ({reason}); "
+                f"rerun `{MAINTAINER_RERUN_COMMAND}` after {int(resume_after_epoch)}."
+            )
         )
         try:
             self._verify_write_boundary(
@@ -3222,13 +3244,7 @@ class V6RecoveryEngine:
                 visibility=request.visibility,
                 granted_scopes=request.granted_scopes,
                 credential_kind=CredentialKind.APP_BROKER,
-                body={
-                    "body": (
-                        f"ReviewSensei paused due to rate limit ({reason}); "
-                        f"rerun `{MAINTAINER_RERUN_COMMAND}` after {int(resume_after_epoch)}.\n"
-                        f"{format_v6_record_marker(current_hint)}"
-                    )
-                },
+                body={"body": (f"{caption}\n{format_v6_record_marker(current_hint)}")},
                 allow_checkpoint_reserve_override=True,
                 now_epoch=now_epoch,
             )
@@ -3641,7 +3657,22 @@ class V6RecoveryEngine:
                 f"epoch {record.eligible_at} on commit `{record.pr_head_sha}`."
             )
             if not within_workflow_window(record):
-                caption = f"GitHub throttled this review beyond the workflow wait limit. Rerun the workflow after epoch {record.eligible_at}."
+                # This comment can become visible even if its write response
+                # is lost or release is unconfirmed. The run, not this comment,
+                # confirms the prerequisites for external redelivery.
+                caption = (
+                    "GitHub throttled this review beyond the workflow wait limit. "
+                    "Check the Actions run's summary for confirmed recovery status."
+                )
+                proof = request.ownership_proof
+                target = throttle_rerun_target(
+                    record, repository=f"{request.owner}/{request.repo}"
+                )
+                if target is not None and (record.run_id, record.run_attempt) == (
+                    proof.run_id,
+                    proof.run_attempt,
+                ):
+                    caption += "\n\n" + target.notice
             body = caption + "\n\n" + body
         try:
             resp = self.client.execute(
