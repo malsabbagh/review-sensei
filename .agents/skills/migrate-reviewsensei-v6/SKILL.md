@@ -40,6 +40,18 @@ to the official v6 caller defined in
    ```
    Only exact recognized managed callers are eligible. An edited caller, including
    a custom `hosted_runner`, reports `unmanaged_workflow` and keeps its settings.
+   The released v4 caller with its own trigger-runner switch reports
+   `manual_runner_migration`. It is not automatically rewritten: v4's switch
+   routed only its trigger resolver, but v6's optional `jobs.review.with.hosted_runner`
+   in the caller routes both planning and hosted review, which
+   receives the configured provider's named credential. Confirm the chosen
+   Ubuntu-compatible runner is trusted for both jobs before manually porting
+   a literal label or an explicit repository flag and its fallback. Do not add
+   any implicit visibility-, owner-, or provider-based runner selection.
+   Leaving the input out uses the callable workflow's default; the local
+   Ollama review job retains its own runner labels.
+   Review any already-open migration proposal before merging; no existing
+   branch or pull request is rewritten by this audit.
 
 2. **Open migration PRs (`--apply`):**
    ```bash

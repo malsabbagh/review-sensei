@@ -1597,11 +1597,13 @@ describe("v6 onboarding for post-cutover installation events", () => {
       const fake = new FakeGitHub();
       fake.files[SETUP_FILE_PATHS[0]] = previous;
       fake.files[SETUP_FILE_PATHS[1]] = "# operator cleanup\n";
-      fake.files[CONFIG_PATH] = "schema: 1\ngithub:\n  writes: false\n";
+      const policy = readFileSync(new URL("../../../tests/fixtures/setup-v6/operator-policy.yml", import.meta.url), "utf8");
+      fake.files[CONFIG_PATH] = policy;
       const service = new GitHubSetupService(envV6, fake);
       expect(await service.process(delivery()), name).toMatchObject([{ status: "created" }]);
       const tree = fake.requests.find(request => request.path.endsWith("/git/trees"))?.body?.tree as Array<{ path: string; content: string }>;
       expect(tree.map(file => file.path)).toEqual([SETUP_FILE_PATHS[0]]);
+      expect(fake.files[CONFIG_PATH]).toBe(policy);
       expect(createHash("sha256").update(tree[0].content).digest("hex")).toBe(v6Contract.caller_sha256);
       fake.files[SETUP_FILE_PATHS[0]] = tree[0].content;
       fake.requests.length = 0;
@@ -1626,6 +1628,28 @@ describe("v6 onboarding for post-cutover installation events", () => {
     expect(race.requests.filter(request => request.method !== "GET")).toEqual([]);
   });
 
+  it("leaves runner-specific callers and their policy untouched rather than choosing a new runner", async () => {
+    const envV6 = { ...env(), V6_WORKFLOW_TAG: "v6" };
+    const current = buildV6SetupFiles("v6")[0].content;
+    const managedV5 = buildSetupFiles("v5")[0].content;
+    for (const [caller, expected] of [
+      [releasedRunnerSwitchV4WorkflowTemplate("v4"), "skipped_runner_selection_unverified"],
+      [releasedRunnerSwitchV4WorkflowTemplate("example-tag"), "skipped_runner_selection_unverified"],
+      [releasedRunnerSwitchV4WorkflowTemplate("v4").replace("review-sensei-run.yml@v4", "review-sensei-run.yml@bad..tag"), "skipped_unknown_setup"],
+      [managedV5.replace("\n    with:\n", "\n    with:\n      hosted_runner: example-linux\n"), "skipped_unknown_setup"],
+      [current.replace("\n    with:\n", "\n    with:\n      hosted_runner: ${{ vars.USE_ALTERNATE_RUNNER == 'true' && 'example-linux' || 'ubuntu-latest' }}\n"), "skipped_unknown_setup"],
+    ] as const) {
+      const fake = new FakeGitHub();
+      fake.files[SETUP_FILE_PATHS[0]] = caller;
+      fake.files[SETUP_FILE_PATHS[1]] = "# operator cleanup\n";
+      fake.files[CONFIG_PATH] = "schema: 1\ngithub:\n  writes: false\n";
+      const before = { ...fake.files };
+      expect(await new GitHubSetupService(envV6, fake).process(delivery())).toMatchObject([{ status: expected }]);
+      expect(fake.files).toEqual(before);
+      expect(fake.requests.filter(request => request.method !== "GET")).toEqual([]);
+    }
+  });
+
   it("refuses an unverified source or incompatible callable before any setup writes", async () => {
     for (const failure of ["unsigned", "lightweight", "different source", "missing", "type", "retired input", "secret", "BOM"]) {
       const fake = new FakeGitHub();
@@ -1647,6 +1671,10 @@ describe("v6 onboarding for post-cutover installation events", () => {
   it("checks the rendered caller and rejects the legacy workflow on the v6 channel", async () => {
     const generated = buildV6SetupFiles("v6");
     const changed = { ...generated[0], content: generated[0].content.replace("      repository_id:", "      model:") };
+    const missingNamedBinding = {
+      ...generated[0],
+      content: generated[0].content.replace("      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}\n", ""),
+    };
     const midFileReceipt = {
       ...generated[0],
       content:
@@ -1655,7 +1683,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
         "# ReviewSensei v6 repository ID: 34\n" +
         `# ReviewSensei v6 enrollment receipt: ${"a".repeat(43)}\n`,
     };
-    for (const candidate of [changed, midFileReceipt]) {
+    for (const candidate of [changed, missingNamedBinding, midFileReceipt]) {
       const renderer = vi.spyOn(setupContent, "buildV6SetupFiles").mockReturnValue([candidate, ...generated.slice(1)]);
       try {
         for (const runtime of [{ ...env(), V6_WORKFLOW_TAG: "v6" }, { ...env(), PUBLIC_WORKFLOW_TAG: "v6" }]) {

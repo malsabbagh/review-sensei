@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,8 @@ from review_sensei_github.http import GitHubHttp
 from review_sensei_github.setup import SetupPlanBuilder
 from review_sensei_github.v6_workflow_event import main as planner
 
+from review_sensei.errors import ReviewInputError
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 try:
@@ -32,6 +35,7 @@ SKILL = ROOT / ".agents/skills/migrate-reviewsensei-v6/resources"
 CALLER = ".github/workflows/review-sensei-review.yml"
 CALLEE = ".github/workflows/review-sensei-v6.yml"
 PREDECESSOR = ROOT / "examples/github-actions/review-sensei-review.yml"
+OPERATOR_POLICY = ROOT / "tests/fixtures/setup-v6/operator-policy.yml"
 
 
 class V6SetupContractTests(unittest.TestCase):
@@ -82,8 +86,10 @@ class V6SetupContractTests(unittest.TestCase):
             contract["workflow_sha256"],
         )
         policy = self.repo / ".reviewsensei.yml"
-        configured = b"schema: 1\ninference:\n  backend: openrouter\n  model: fixture/model\ngithub:\n  automatic_reviews: false\n  writes: false\n"
+        configured = OPERATOR_POLICY.read_bytes()
         policy.write_bytes(configured)
+        uninstall = self.caller.with_name("review-sensei-uninstall.yml")
+        uninstall.write_bytes(b"# Fixture cleanup workflow stays untouched\n")
         for name, digest in contract["managed_predecessors"].items():
             with self.subTest(predecessor=name):
                 old = (
@@ -117,31 +123,59 @@ class V6SetupContractTests(unittest.TestCase):
                         cli(["setup", "--check", "--context-root", str(self.repo)]), 0
                     )
                 self.assertEqual(policy.read_bytes(), configured)
-        self.run_generated_invocation()
+                self.assertEqual(
+                    uninstall.read_bytes(),
+                    b"# Fixture cleanup workflow stays untouched\n",
+                )
+        for event_kind in ("pull_request", "issue_comment"):
+            with self.subTest(event_kind=event_kind):
+                self.run_generated_invocation(event_kind)
 
-    def run_generated_invocation(self):
-        # Evaluate the six expressions in the generated call for one same-repo PR.
+    def run_generated_invocation(self, event_kind):
+        # Bind the generated call for a same-repo PR or a trusted maintainer mention.
         # Unexpected bindings do not acquire a synthetic value.
         slug, head = "fixture/widgets", "a" * 40
         repo = {"full_name": slug, "id": 17, "fork": False, "default_branch": "main"}
+        is_mention = event_kind == "issue_comment"
+        actor = {"id": 81, "login": "fixture-maintainer", "type": "User"}
+        comment = {
+            "id": 27,
+            "body": "@reviewsensei verify",
+            "user": actor,
+            "author_association": "OWNER",
+            "issue_url": f"https://github.invalid/repos/{slug}/issues/2",
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+        }
         pull = {
             "number": 2,
             "state": "open",
             "draft": False,
-            "head": {"sha": head, "repo": repo},
-            "base": {"repo": repo},
+            "head": {"sha": head, "ref": "fixture-branch", "repo": repo},
+            "base": {"repo": repo, "sha": "b" * 40, "ref": "main"},
         }
-        event = self.repo / "event.json"
-        event.write_text(
-            json.dumps({"action": "opened", "repository": repo, "pull_request": pull})
+        event = self.repo / f"{event_kind}.json"
+        payload = (
+            {
+                "action": "created",
+                "repository": repo,
+                "issue": {"number": 2, "pull_request": {}},
+                "comment": comment,
+                "sender": actor,
+            }
+            if is_mention
+            else {"action": "opened", "repository": repo, "pull_request": pull}
         )
+        event.write_text(json.dumps(payload))
         values = {
             "${{ github.repository }}": slug,
             "${{ github.repository_id }}": "17",
             "${{ format('{0}', github.event.pull_request.number || github.event.issue.number || inputs.pull_request_number) }}": "2",
-            "${{ github.event.pull_request.head.sha }}": head,
-            "${{ github.event.pull_request.head.repo.full_name || inputs.head_repository }}": slug,
-            "${{ github.event_name }}": "pull_request",
+            "${{ github.event.pull_request.head.sha }}": "" if is_mention else head,
+            "${{ github.event.pull_request.head.repo.full_name || inputs.head_repository }}": ""
+            if is_mention
+            else slug,
+            "${{ github.event_name }}": event_kind,
         }
         with_inputs = surface.workflow_data(self.caller.read_text())["jobs"]["review"][
             "with"
@@ -159,8 +193,10 @@ class V6SetupContractTests(unittest.TestCase):
             for name, expr in plan_step["env"].items()
             if expr.startswith("${{ inputs.")
         }
-        output, outcome = self.repo / "outputs", self.repo / "v6-outcome.json"
-        policy_root = self.repo / "trusted-policy"
+        workspace = self.repo / event_kind
+        workspace.mkdir()
+        output, outcome = workspace / "outputs", workspace / "v6-outcome.json"
+        policy_root = workspace / "trusted-policy"
         policy_root.mkdir()
         (policy_root / ".reviewsensei.yml").write_bytes(
             (self.repo / ".reviewsensei.yml").read_bytes()
@@ -175,8 +211,11 @@ class V6SetupContractTests(unittest.TestCase):
                 self.skipTest("git checkout revision unavailable")
         env.update(
             {
-                "GITHUB_EVENT_NAME": "pull_request",
-                "GITHUB_REF": "refs/pull/2/merge",
+                "GITHUB_EVENT_NAME": event_kind,
+                "GITHUB_REF": "refs/heads/main" if is_mention else "refs/pull/2/merge",
+                "GITHUB_ACTOR": actor["login"],
+                "GITHUB_ACTOR_ID": str(actor["id"]),
+                "GITHUB_TRIGGERING_ACTOR": actor["login"],
                 "GITHUB_TOKEN": "fixture",
                 "GITHUB_API_URL": "https://github.invalid",
                 "GITHUB_REPOSITORY": slug,
@@ -184,19 +223,25 @@ class V6SetupContractTests(unittest.TestCase):
                 "GITHUB_EVENT_PATH": str(event),
                 "GITHUB_OUTPUT": str(output),
                 "POLICY_ROOT": str(policy_root),
-                "GITHUB_WORKSPACE": str(self.repo),
-                "RUNNER_TEMP": str(self.repo),
+                "GITHUB_WORKSPACE": str(workspace),
+                "RUNNER_TEMP": str(workspace),
             }
         )
 
-        calls: list[tuple[str, str, str]] = []
+        paths = {f"/repos/{slug}/pulls/2": pull}
+        if is_mention:
+            paths[f"/repos/{slug}/issues/comments/27"] = comment
+            paths[f"/repos/{slug}/collaborators/{actor['login']}/permission"] = {
+                "permission": "admin",
+                "user": actor,
+            }
+        read_paths: set[str] = set()
 
         def get(method, path, *, token):
-            calls.append((method, path, token))
-            self.assertEqual(
-                (method, path, token), ("GET", f"/repos/{slug}/pulls/2", "fixture")
-            )
-            return 200, pull
+            self.assertEqual((method, token), ("GET", "fixture"))
+            self.assertIn(path, paths)
+            read_paths.add(path)
+            return 200, paths[path]
 
         with (
             patch.dict(os.environ, env, clear=True),
@@ -205,8 +250,36 @@ class V6SetupContractTests(unittest.TestCase):
             planner()
             plan = dict(line.split("=", 1) for line in output.read_text().splitlines())
             self.assertEqual(
-                (plan["enabled"], plan["runner_kind"], plan["credential"]),
-                ("false", "hosted", "OPENROUTER_API_KEY"),
+                (
+                    plan["enabled"],
+                    plan["runner_kind"],
+                    plan["credential"],
+                    plan["artifacts"],
+                ),
+                (
+                    "true" if is_mention else "false",
+                    "hosted",
+                    "OPENAI_API_KEY",
+                    "diagnostics",
+                ),
+            )
+            self.assertEqual(plan["head_sha"], head)
+            self.assertEqual(
+                plan["plan_sha"],
+                hashlib.sha256(
+                    json.dumps(
+                        [
+                            "openai-compatible",
+                            "fixture-review-model",
+                            "hosted",
+                            "https://gateway.example.invalid/v1",
+                            True,
+                            "OPENAI_API_KEY",
+                            None,
+                        ],
+                        separators=(",", ":"),
+                    ).encode()
+                ).hexdigest(),
             )
             os.environ["V6_EXPECTED_PLAN_SHA"] = plan["plan_sha"]
             # Expand the canonical run step's actual argument array for this event.
@@ -233,23 +306,174 @@ class V6SetupContractTests(unittest.TestCase):
             invocation = [
                 Template(arg).substitute(args_env) for arg in shlex.split(args[1])
             ]
-            with (
-                patch.dict(os.environ, {"REVIEWSENSEI_MODEL": "different/model"}),
-                redirect_stderr(io.StringIO()),
-            ):
-                self.assertNotEqual(cli(invocation), 0)
-                self.assertFalse(outcome.exists())
+            policy = policy_root / ".reviewsensei.yml"
+            original = policy.read_bytes()
+            if not is_mention:
+                with (
+                    patch.dict(os.environ, {"REVIEWSENSEI_MODEL": "different-model"}),
+                    redirect_stderr(io.StringIO()) as err,
+                ):
+                    self.assertNotEqual(cli(invocation), 0)
+                    self.assertIn("trusted inference plan changed", err.getvalue())
+                    self.assertFalse(outcome.exists())
+                policy.write_bytes(
+                    original.replace(
+                        b"gateway.example.invalid", b"other.example.invalid"
+                    )
+                )
+                with redirect_stderr(io.StringIO()) as err:
+                    self.assertNotEqual(cli(invocation), 0)
+                    self.assertIn("trusted inference plan changed", err.getvalue())
+                    self.assertFalse(outcome.exists())
+                policy.write_bytes(
+                    original.replace(b"OPENAI_API_KEY", b"UNDECLARED_GATEWAY_KEY")
+                )
+                planner_before = output.read_bytes()
+                with self.assertRaises(ReviewInputError) as undeclared:
+                    planner()
+                self.assertEqual(
+                    undeclared.exception.diagnostic, "v6_undeclared_provider_credential"
+                )
+                self.assertEqual(output.read_bytes(), planner_before)
+                policy.write_bytes(original)
+            else:
+                unauthorized = {**comment, "author_association": "NONE"}
+                event.write_text(json.dumps({**payload, "comment": unauthorized}))
+                with self.assertRaises(ReviewInputError) as refused:
+                    planner()
+                self.assertEqual(
+                    refused.exception.diagnostic, "v6_mention_unauthorized"
+                )
+                event.write_text(json.dumps(payload))
             self.assertEqual(cli(invocation), 0)
             result = json.loads(outcome.read_bytes())
             self.assertEqual(
                 (result["status"], result["diagnostic"], result["model_calls_started"]),
-                ("skipped", "v6_policy_automatic_reviews_disabled", 0),
+                (
+                    "skipped",
+                    "v6_policy_writes_disabled"
+                    if is_mention
+                    else "v6_policy_automatic_reviews_disabled",
+                    0,
+                ),
             )
-            self.assertEqual(
-                calls,
-                [("GET", f"/repos/{slug}/pulls/2", "fixture")] * len(calls),
-            )
-            self.assertGreaterEqual(len(calls), 1)
+            self.assertEqual(read_paths, set(paths))
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires Bash")
+    def test_explicit_v6_hosted_runner_uses_the_actual_bootstrap(self):
+        workflow = surface.workflow_data(self.callee.read_text())
+        inputs = workflow["on"]["workflow_call"]["inputs"]
+        plan = workflow["jobs"]["plan"]
+        self.assertEqual(
+            plan["runs-on"], "${{ inputs.hosted_runner || 'ubuntu-latest' }}"
+        )
+        self.assertEqual(
+            plan["outputs"]["hosted_runner"], "${{ steps.hosted-runner.outputs.label }}"
+        )
+        write_runner = workflow["jobs"]["v6"]["runs-on"]
+        self.assertIn('["self-hosted","linux","x64","ollama"]', write_runner)
+        self.assertIn("needs.plan.outputs.hosted_runner", write_runner)
+        step = next(step for step in plan["steps"] if step.get("id") == "hosted-runner")
+        self.assertEqual(step["env"]["HOSTED_RUNNER"], "${{ inputs.hosted_runner }}")
+        # GitHub evaluates a caller's optional flag/fallback expression before this step.
+        # Execute the real reusable shell boundary against both resulting values.
+        for supplied, label in (
+            ("example-linux", "example-linux"),
+            ("ubuntu-latest", "ubuntu-latest"),
+            ("", "ubuntu-latest"),
+            (inputs["hosted_runner"]["default"], "ubuntu-latest"),
+            ("[example-linux,ubuntu-latest]", None),
+        ):
+            with self.subTest(supplied=supplied):
+                output = self.repo / "runner-label"
+                output.write_bytes(b"")
+                result = subprocess.run(
+                    [shutil.which("bash"), "-c", step["run"]],
+                    env={"GITHUB_OUTPUT": str(output), "HOSTED_RUNNER": supplied},
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, int(label is None))
+                self.assertEqual(
+                    output.read_text(), f"label={label}\n" if label else ""
+                )
+
+    def test_runner_choice_requires_an_explicit_v6_migration(self):
+        predecessor = PREDECESSOR.read_text()
+        current = (ROOT / CALLER).read_text()
+        manual = json.loads((SKILL / "v6-setup-contract.json").read_bytes())[
+            "manual_runner_predecessors"
+        ]
+        name = "released-v4-resolve-trigger-runner-switch.yml"
+        fixture = (ROOT / "deploy/cloudflare/fixtures" / name).read_bytes()
+        self.assertEqual(hashlib.sha256(fixture).hexdigest(), manual[name])
+        released_switch = fixture.decode("utf-8")
+        for label, content, diagnostic in (
+            (
+                "literal",
+                predecessor.replace(
+                    "\n    with:\n",
+                    "\n    with:\n      hosted_runner: example-linux\n",
+                    1,
+                ),
+                "unrecognized caller",
+            ),
+            (
+                "configured flag",
+                current.replace(
+                    "\n    with:\n",
+                    "\n    with:\n      hosted_runner: "
+                    "${{ vars.USE_ALTERNATE_RUNNER == 'true' && 'example-linux' || 'ubuntu-latest' }}\n",
+                    1,
+                ),
+                "unrecognized caller",
+            ),
+            (
+                "released switch",
+                released_switch,
+                "v6_setup_runner_selection_requires_manual_migration",
+            ),
+            (
+                "released switch on another tag",
+                released_switch.replace(
+                    "review-sensei-run.yml@v4", "review-sensei-run.yml@example-tag"
+                ),
+                "v6_setup_runner_selection_requires_manual_migration",
+            ),
+            (
+                "malformed tag",
+                released_switch.replace(
+                    "review-sensei-run.yml@v4", "review-sensei-run.yml@bad..tag"
+                ),
+                "unrecognized caller",
+            ),
+        ):
+            jobs = surface.workflow_data(content)["jobs"]
+            if label in {"literal", "configured flag"}:
+                review_job = next(
+                    job
+                    for job in jobs.values()
+                    if "/.github/workflows/review-sensei-" in job.get("uses", "")
+                )
+                self.assertIn("example-linux", review_job["with"]["hosted_runner"])
+            else:
+                self.assertIn(" || 'ubuntu-latest'", jobs["resolve-trigger"]["runs-on"])
+                self.assertTrue(
+                    all(
+                        "hosted_runner" not in job.get("with", {})
+                        for job in jobs.values()
+                    )
+                )
+            caller_bytes = content.encode("utf-8")
+            policy = self.repo / ".reviewsensei.yml"
+            policy_bytes = b"schema: 1\ngithub:\n  writes: false\n"
+            policy.write_bytes(policy_bytes)
+            self.caller.write_bytes(caller_bytes)
+            with self.subTest(label=label), redirect_stderr(io.StringIO()) as err:
+                self.assertNotEqual(self.migrate(), 0)
+                self.assertIn(diagnostic, err.getvalue())
+                self.assertEqual(self.caller.read_bytes(), caller_bytes)
+                self.assertEqual(policy.read_bytes(), policy_bytes)
 
     def test_unmanaged_and_incompatible_caller_bytes_never_get_replaced(self):
         current = (ROOT / CALLER).read_text()
@@ -461,6 +685,7 @@ class V6SetupContractTests(unittest.TestCase):
             (self.caller, "github.repository_id }}", "github.repository }}"),
             (self.caller, "      event:", "      operation:"),
             (self.caller, "secrets.OPENAI_API_KEY", "secrets.OLLAMA_API_KEY"),
+            (self.caller, "      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}\n", ""),
             (self.callee, "type: string", "type: number"),
             (self.callee, "default: pr_review_publish", "default: issue_reply"),
             (

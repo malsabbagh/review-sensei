@@ -27,6 +27,11 @@ RESOURCE_CALLER = (
 
 CONTRACT = json.loads(RESOURCE_CALLER.with_name("v6-setup-contract.json").read_bytes())
 _MANAGED_CALLERS = frozenset(CONTRACT["managed_predecessors"].values())
+_MANUAL_RUNNER_CALLERS = frozenset(CONTRACT["manual_runner_predecessors"].values())
+_RUNNER_MIGRATION_NOTE = (
+    "the former trigger runner did not select every hosted job; review which "
+    "runner is trusted for v6 and set with.hosted_runner in an operator-reviewed caller"
+)
 
 
 _RECEIPT_HEADER = re.compile(
@@ -341,16 +346,23 @@ def inspect_repo(target: RepoTarget, *, branch: str) -> RepoInspection:
             pr_url=existing_pr,
         )
 
+    digest = _digest(workflow)
+    manual_runner = digest in _MANUAL_RUNNER_CALLERS
+    if manual_runner:
+        status = "manual_runner_migration"
+    elif digest in _MANAGED_CALLERS:
+        status = "ready_to_migrate"
+    else:
+        status = "unmanaged_workflow"
     return RepoInspection(
         repo=target.slug,
         default_branch=target.default_branch,
-        status="ready_to_migrate"
-        if _digest(workflow) in _MANAGED_CALLERS
-        else "unmanaged_workflow",
+        status=status,
         current_uses=uses_lines,
         has_config=has_config,
         has_uninstall=has_uninstall,
         custom_overrides=overrides,
+        note=_RUNNER_MIGRATION_NOTE if manual_runner else None,
     )
 
 
@@ -362,12 +374,6 @@ def _pr_body(info: RepoInspection) -> str:
         "- Preserve `.reviewsensei.yml`, `.github/workflows/review-sensei-uninstall.yml`, repository secrets, and variables untouched.",
         "- Reviews now run through ReviewSensei's v6 single-writer coordinator.",
     ]
-    if info.custom_overrides:
-        override_list = ", ".join(info.custom_overrides)
-        lines.append(
-            f"- Note: removed legacy workflow override(s) ({override_list}); "
-            "v6 runs hosted jobs on standard `ubuntu-latest` (or self-hosted `ollama` runners in local mode)."
-        )
     return "\n".join(lines)
 
 
@@ -488,7 +494,12 @@ def apply_migration(
                 custom_overrides=info.custom_overrides,
             )
         # Recheck the checked-out base. It can change between inspection and clone.
-        if hashlib.sha256(existing_bytes).hexdigest() not in _MANAGED_CALLERS:
+        digest = hashlib.sha256(existing_bytes).hexdigest()
+        if digest in _MANUAL_RUNNER_CALLERS:
+            return replace(
+                info, status="manual_runner_migration", note=_RUNNER_MIGRATION_NOTE
+            )
+        if digest not in _MANAGED_CALLERS:
             return replace(info, status="unmanaged_workflow")
         _run(["git", "checkout", "-b", branch], cwd=repo_dir)
         wf_file.write_bytes(target_bytes)

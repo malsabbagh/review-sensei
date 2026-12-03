@@ -3274,6 +3274,18 @@ def _v6_caller() -> str:
     return caller_text
 
 
+def _v6_runner_selection_requires_manual_migration(content: str) -> bool:
+    # The released v4 switch applied only to the caller's trigger resolver.
+    # V6's hosted_runner applies to both planning and credential-bearing review.
+    refs = list(PUBLIC_WORKFLOW_TAG_REFERENCE_PATTERN.finditer(content))
+    if len(refs) != 1:
+        return False
+    try:
+        return content == _released_runner_switch_v4_workflow(refs[0].group("tag"))
+    except GitHubSetupError:
+        return False
+
+
 def _is_managed_v6_predecessor(content: str) -> bool:
     return (
         _looks_like_managed_v5_setup(WORKFLOW_PATH, content)
@@ -3312,6 +3324,18 @@ def inspect_installed_caller_drift(
             target_contract_version="v6",
             is_current=False,
             stale_sections=("v6_caller",),
+            recovery_inputs_enabled=False,
+            customizations={},
+        )
+    if public_workflow_tag == "v6" and _v6_runner_selection_requires_manual_migration(
+        content
+    ):
+        return CallerDriftReport(
+            setup_version=setup_version,
+            contract_version="legacy",
+            target_contract_version="v6",
+            is_current=False,
+            stale_sections=("hosted_runner_scope",),
             recovery_inputs_enabled=False,
             customizations={},
         )
@@ -3421,6 +3445,11 @@ def migrate_caller_preserving_customizations(
     if public_workflow_tag == "v6" or drift.target_contract_version == "v6":
         if drift.target_contract_version == "v6" and drift.is_current:
             return content, ""
+        if "hosted_runner_scope" in drift.stale_sections:
+            raise GitHubSetupError(
+                "v6_setup_runner_selection_requires_manual_migration: review "
+                "which runner is trusted for v6 hosted jobs and set with.hosted_runner"
+            )
         if public_workflow_tag != "v6" or not _is_managed_v6_predecessor(content):
             raise GitHubSetupError(
                 "unrecognized caller; v6 migration requires an exact managed workflow"

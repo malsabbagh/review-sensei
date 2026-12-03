@@ -1,0 +1,15 @@
+schema: 1
+inference:
+  backend: openai-compatible
+  model: fixture-review-model
+advanced:
+  endpoint:
+    base_url: https://gateway.example.invalid/v1
+    allow_custom_endpoint: true
+    credential_env: OPENAI_API_KEY
+github:
+  automatic_reviews: false
+  writes: false
+  reviews: auto-approve
+  mentions: true
+  artifacts: diagnostics
