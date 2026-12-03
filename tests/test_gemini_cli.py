@@ -106,6 +106,19 @@ def decisions(payload, **choices):
     }
 
 
+def witnessed_review(payload, *, valid=True):
+    [candidate] = json.loads(payload["contents"][0]["parts"][0]["text"])["candidates"]
+    witness = candidate["evidence"][0]["sha256"] if valid else "0" * 64
+    return generation(
+        {
+            candidate["candidate_id"]: {
+                "outcome": "supported",
+                "evidence_sha256": [witness],
+            }
+        }
+    )
+
+
 class GeminiCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
     def setUp(self):
         super().setUp()
@@ -114,9 +127,17 @@ class GeminiCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
         self.review = lambda payload: generation(FINDING)
         self.decide = decisions
 
-    def run_cli(self, *, config=REVIEW_CONFIG + DECISION_CONFIG, keys=None, args=None):
+    def run_cli(
+        self,
+        *,
+        config=REVIEW_CONFIG + DECISION_CONFIG,
+        keys=None,
+        args=None,
+        decision_url=DECISION_URL,
+    ):
         Path(".reviewsensei.yml").write_text(config, encoding="utf-8")
         self.calls.clear()
+        environment = KEYS if keys is None else keys
 
         def intercept(handler, connection, request, *, context):
             self.assertTrue(context.check_hostname)
@@ -124,19 +145,23 @@ class GeminiCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
             self.assertEqual(request.get_method(), "POST")
             url, payload = request.full_url, json.loads(request.data)
             self.calls.append((url, payload, request.timeout))
-            self.assertIsNone(request.get_header("Authorization"))
             if url == REVIEW_URL:
-                self.assertEqual(
-                    request.get_header("X-goog-api-key"), KEYS["GEMINI_API_KEY"]
-                )
+                auth = ("x-goog-api-key", environment["GEMINI_API_KEY"])
                 reply = self.review(payload)
-            elif url == DECISION_URL:
-                self.assertEqual(
-                    request.get_header("X-goog-api-key"), KEYS["DECISION_GEMINI_KEY"]
+            elif url == decision_url:
+                auth = (
+                    ("x-goog-api-key", environment["DECISION_GEMINI_KEY"])
+                    if url == DECISION_URL
+                    else ("authorization", "Bearer " + environment["SECONDARY_KEY"])
                 )
                 reply = self.decide(payload)
             else:
                 self.fail(f"unexpected destination: {url}")
+            sent = {k.lower(): v for k, v in request.header_items()}
+            self.assertEqual(sent.pop(auth[0], None), auth[1])
+            self.assertTrue({"authorization", "x-goog-api-key"}.isdisjoint(sent))
+            for sentinel in environment.values():
+                self.assertNotIn(sentinel, json.dumps([url, sent, payload]))
             headers = Message()
             status = 200
             if isinstance(reply, tuple):
@@ -160,7 +185,7 @@ class GeminiCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                 "4",
             ]
         with (
-            patch.dict(os.environ, KEYS if keys is None else keys, clear=True),
+            patch.dict(os.environ, environment, clear=True),
             patch(
                 "socket.socket.connect",
                 side_effect=AssertionError("unexpected network"),
@@ -174,7 +199,7 @@ class GeminiCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
             runpy.run_module("review_sensei", run_name="__main__")
         out, err = stdout.getvalue(), stderr.getvalue()
         for private in (
-            *KEYS.values(),
+            *environment.values(),
             "private-thought-marker",
             "private-refusal-marker",
         ):
@@ -227,6 +252,98 @@ class GeminiCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
             ],
         )
         self.assertNotIn("+count = step", json.dumps(receipt))
+
+    def test_cross_provider_verification_returns_to_review_key_and_model(self):
+        # A hosted GitHub credential binding is *not* assumed in the core CLI.
+        url = "https://openrouter.ai/api/v1/systemone"
+        config = REVIEW_CONFIG + (
+            "decision:\n  enabled: true\n  provider: openrouter\n"
+            "  model: typesafe/jev-1.13\n  upstream_provider: typesafe\n"
+            "  allow_remote: true\n  api_key_env: SECONDARY_KEY\n"
+        )
+
+        def decide(payload):
+            self.assertEqual(payload["model"], "typesafe/jev-1.13")
+            self.assertFalse(payload["provider"]["allow_fallbacks"])
+            self.assertEqual(payload["provider"]["order"], ["typesafe"])
+            self.assertTrue(payload["provider"]["require_parameters"])
+            self.assertTrue(payload["provider"]["zdr"])
+            self.assertEqual(payload["provider"]["data_collection"], "deny")
+            answers = decisions(payload, next="verify_further")["answers"]
+            return {
+                "model": "typesafe/jev-1.13",
+                "provider": "TypeSafe",
+                "answers": answers,
+                "usage": {"input_tokens": 30, "output_tokens": 0},
+            }
+
+        def review(payload):
+            if len(self.calls) == 1:
+                return generation(FINDING)
+            return witnessed_review(payload)
+
+        self.review, self.decide = review, decide
+        keys = {
+            **KEYS,
+            "SECONDARY_KEY": "synthetic-external",
+            "OPENROUTER_API_KEY": "synthetic-unused",
+        }
+        code, result, err = self.run_cli(config=config, keys=keys, decision_url=url)
+        self.assertEqual(code, 1, err)
+        self.assertEqual([c[0] for c in self.calls], [REVIEW_URL, url, REVIEW_URL])
+        self.assertTrue(result["comments"][0]["blocking"])
+        receipt = result["decision_pass"]
+        self.assertEqual((receipt["status"], receipt["calls"]), ("complete", 2))
+        self.assertEqual(receipt["models"][0]["provider"], "openrouter")
+
+    def test_cross_provider_redirect_and_missing_key_never_use_a_second_route(self):
+        keys = {
+            **KEYS,
+            "SECONDARY_KEY": "synthetic-external",
+            "OPENROUTER_API_KEY": "synthetic-unused-router",
+            "OLLAMA_API_KEY": "synthetic-unused-ollama",
+            "OPENAI_API_KEY": "synthetic-unused-openai",
+        }
+        routes = (
+            ("cloud-ollama", "clef", "https://ollama.com/v1/systemone", ""),
+            ("openai", "gpt-6-luna", "https://api.openai.com/v1/decisions", ""),
+            (
+                "openrouter",
+                "typesafe/jev-1.13",
+                "https://openrouter.ai/api/v1/systemone",
+                "  upstream_provider: typesafe\n",
+            ),
+        )
+        for provider, model, url, extra in routes:
+            with self.subTest(provider=provider):
+                config = REVIEW_CONFIG + (
+                    "decision:\n  enabled: true\n"
+                    f"  provider: {provider}\n  model: {model}\n"
+                    "  allow_remote: true\n  api_key_env: SECONDARY_KEY\n" + extra
+                )
+                without_key = {k: v for k, v in keys.items() if k != "SECONDARY_KEY"}
+                code, _, err = self.run_cli(
+                    config=config, keys=without_key, decision_url=url
+                )
+                self.assertEqual(code, 2, err)
+                self.assertEqual(self.calls, [])
+                # Redirect to the *configured* primary. Even a valid review host
+                # must not receive the secondary credential or the decision packet.
+                self.decide = lambda _: (302, REVIEW_URL)
+                code, result, err = self.run_cli(
+                    config=config, keys=keys, decision_url=url
+                )
+                self.assertEqual(code, 2, err)
+                self.assertEqual([c[0] for c in self.calls], [REVIEW_URL, url])
+                self.assertEqual(
+                    result["comments"][0]["body"], FINDING["comments"][0]["body"]
+                )
+                self.assertTrue(result["comments"][0]["blocking"])
+                receipt = result["decision_pass"]
+                self.assertEqual(
+                    (receipt["status"], receipt["calls"]), ("incomplete", 1)
+                )
+                self.assertEqual(receipt["candidates"][0]["action"], "human_review")
 
     def test_bad_or_refused_decisions_keep_blocker_and_make_no_fallback_call(self):
         def wrong_choice(payload):
@@ -403,18 +520,7 @@ class GeminiCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                     self.assertLessEqual(
                         payload["generationConfig"]["maxOutputTokens"], 1024
                     )
-                    packet = json.loads(payload["contents"][0]["parts"][0]["text"])[
-                        "candidates"
-                    ][0]
-                    witness = packet["evidence"][0]["sha256"] if valid else "0" * 64
-                    return generation(
-                        {
-                            packet["candidate_id"]: {
-                                "outcome": "supported",
-                                "evidence_sha256": [witness],
-                            }
-                        }
-                    )
+                    return witnessed_review(payload, valid=valid)
 
                 self.review = review
                 code, result, err = self.run_cli()
