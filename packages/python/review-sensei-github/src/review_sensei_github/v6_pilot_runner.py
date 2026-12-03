@@ -1790,13 +1790,32 @@ class V6PilotRunner:
             and not operation.review_remaining
             and not config.review_remaining
         )
+        explicit_full_rescan = (
+            config.event == GitHubEventKind.ISSUE_COMMENT
+            and config.analyze_fresh_pr
+            and resume is None
+            and operation is not None
+            and operation.operation == "review"
+            and operation.full_rescan
+            and operation.head_sha == config.head_sha
+            and not operation.review_remaining
+            and not config.review_remaining
+        )
         inspect_held_predecessor = (
             current_state == "HOLD"
-            and fresh_pull_request_review
             and slot_status.last_reason_code
             in {"v6_lease_hold", "v6_lease_reconciliation_evidence_invalid"}
             and slot_status.owner_head_sha is not None
-            and slot_status.owner_head_sha != config.head_sha
+            and (
+                (
+                    fresh_pull_request_review
+                    and slot_status.owner_head_sha != config.head_sha
+                )
+                or (
+                    explicit_full_rescan
+                    and slot_status.owner_head_sha == config.head_sha
+                )
+            )
         )
 
         if current_state in {"ACTIVE", "DRAINING"} or (
@@ -2001,6 +2020,7 @@ class V6PilotRunner:
                     operation_id=config.operation_id,
                     current_head_sha=config.head_sha,
                     fresh_pull_request_review=fresh_pull_request_review,
+                    allow_same_head_rescan=explicit_full_rescan,
                 )
             except _ThrottlePausedSignal as paused:
                 return self._write_outcome(
@@ -2102,8 +2122,8 @@ class V6PilotRunner:
                     return analyze_while_publication_held(takeover_recon.blocker)
                 if (
                     takeover_recon.prior_analysis_hold_comment_id is not None
-                    and operation is not None
-                ):
+                    or explicit_full_rescan
+                ) and operation is not None:
                     operation.verify()
                 if inspect_held_predecessor:
                     hold_cid = takeover_recon.prior_analysis_hold_comment_id

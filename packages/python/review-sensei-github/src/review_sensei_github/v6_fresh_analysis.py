@@ -3747,6 +3747,12 @@ def execute_v6_batch(
                 raise V6PartialBatchError(
                     f"{prefix}:{reason}", provider_calls=calls_made
                 )
+            if run.analysis_complete is False or run.pending_reasons:
+                raise V6FreshAnalysisError(
+                    "v6_batch_incomplete_coverage",
+                    f"batch {batch.batch_id} returned incomplete analysis before decision pass",
+                    provider_calls=calls_made,
+                )
         scoped_result = scope_v6_batch_result_to_paths(
             run.result,
             (*batch.paths, *batch.alias_paths),
@@ -3763,6 +3769,24 @@ def execute_v6_batch(
         diff_text=batch.diff_text,
     )
     return scoped_res, 1
+
+
+def is_decision_only_partial_result(result: ReviewResult) -> bool:
+    """Return True when analysis covered all text hunks and only decision_pass is incomplete."""
+
+    return (
+        result.review_status == "partial"
+        and result.persistence_status is None
+        and (result.coverage is None or result.coverage.fully_reviewed)
+        and isinstance(result.decision_pass, Mapping)
+        and result.decision_pass.get("status") == "incomplete"
+    )
+
+
+def batch_has_complete_analysis_coverage(result: ReviewResult) -> bool:
+    """Return True when a batch result established complete analysis coverage."""
+
+    return result.review_status == "complete" or is_decision_only_partial_result(result)
 
 
 def verify_expected_hunks_reviewed(
@@ -4076,7 +4100,7 @@ def analyze_v6_context(
                 exc.provider_calls += calls_used
             raise
         calls_used += batch_calls
-        if result.review_status != "complete":
+        if not batch_has_complete_analysis_coverage(result):
             raise V6FreshAnalysisError(
                 "v6_batch_incomplete_coverage",
                 f"batch {batch.batch_id} returned incomplete review_status={result.review_status!r}",
