@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, TypeGuard
@@ -36,11 +36,17 @@ from .errors import (
 )
 from .http import GitHubHttp
 from .trigger import issue_comment_requests_remaining, resolve_issue_comment
-from .v6_credential_matrix import CredentialKind, GitHubEventKind
+from .v6_credential_matrix import (
+    WORKFLOW_READ_ONLY_SCOPES,
+    CredentialKind,
+    GitHubEventKind,
+    RepositoryVisibility,
+)
 from .v6_fresh_analysis import (
     V6FreshAnalysisError,
     _load_trusted_configuration,
     filtered_hosted_environ,
+    materialize_v6_reassessment_diffs,
     v6_provider_settings,
 )
 from .v6_recovery_ledger import canonical_sha256
@@ -50,7 +56,7 @@ from .v6_reply_reassessment import (
     load_v6_reassessment_context,
     reassess_v6_human_reply,
 )
-from .v6_transport import classify_github_response
+from .v6_transport import DualCredentialTransport, classify_github_response
 
 COMMENT_EVENTS = {
     GitHubEventKind.ISSUE_COMMENT,
@@ -140,6 +146,8 @@ def resolve_workflow_event(
     ref: str,
     http: GitHubHttp,
     token: str,
+    workflow_token_transport: DualCredentialTransport | None = None,
+    visibility: RepositoryVisibility = RepositoryVisibility.PUBLIC,
 ) -> WorkflowOperation:
     repository_info = _object(payload.get("repository"))
     if (
@@ -428,6 +436,26 @@ def resolve_workflow_event(
             base_sha=base,
         )
 
+    def materialize(
+        live_base: str | None, required_paths: Sequence[str]
+    ) -> Mapping[str, str]:
+        if base is None or live_base != base:
+            raise refuse("v6_pr_base_mismatch")
+        if workflow_token_transport is None:
+            raise refuse("v6_reassessment_diff_unverified")
+        owner, repo = repository.split("/", 1)
+        return materialize_v6_reassessment_diffs(
+            workflow_token_transport=workflow_token_transport,
+            owner=owner,
+            repo=repo,
+            base_sha=base,
+            head_sha=head,
+            required_paths=required_paths,
+            event=event,
+            visibility=visibility,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+        )
+
     def load_reassessment() -> V6ReassessmentContext | None:
         return load_v6_reassessment_context(
             http=http,
@@ -438,6 +466,7 @@ def resolve_workflow_event(
             human_reply=body,
             app_slug=DEFAULT_APP_SLUG,
             include_published_reviews=False,
+            materialize=materialize if workflow_token_transport is not None else None,
         )
 
     return WorkflowOperation(
@@ -497,7 +526,7 @@ def analyze_mention(
         )
         if workflow_plan_digest(effective_plan) != expected:
             raise refuse("v6_workflow_plan_changed")
-    prepared = operation.conversation()
+    prepared = None
     tracker = ResourceBudgetTracker(
         ResourceBudget.create(
             max_provider_calls=configuration.advanced.resources.max_provider_calls
@@ -512,37 +541,28 @@ def analyze_mention(
         try:
             if reassessment_context is not None:
                 effective_reassessment_ctx = reassessment_context
-            elif (
-                http is not None
-                and token is not None
-                and repository
-                and type(
-                    effective_pr := (
-                        pull_request
-                        if pull_request is not None
-                        else getattr(
-                            getattr(prepared, "context", None),
-                            "pull_request_number",
-                            None,
-                        )
+            elif http is not None and token is not None and repository:
+                if pull_request is None:
+                    prepared = operation.conversation()
+                effective_pr = (
+                    pull_request
+                    if prepared is None
+                    else prepared.context.pull_request_number
+                )
+                if type(effective_pr) is int and effective_pr > 0:
+                    effective_reassessment_ctx = load_v6_reassessment_context(
+                        http=http,
+                        token=token,
+                        repository=repository,
+                        pull_request=effective_pr,
+                        head_sha=operation.head_sha,
+                        human_reply=human_reply,
+                        app_slug=app_slug,
+                        expected_app_id=expected_app_id,
+                        expected_bot_login=expected_bot_login,
+                        expected_bot_user_id=expected_bot_user_id,
+                        include_published_reviews=False,
                     )
-                )
-                is int
-                and effective_pr > 0
-            ):
-                effective_reassessment_ctx = load_v6_reassessment_context(
-                    http=http,
-                    token=token,
-                    repository=repository,
-                    pull_request=effective_pr,
-                    head_sha=operation.head_sha,
-                    human_reply=human_reply,
-                    app_slug=app_slug,
-                    expected_app_id=expected_app_id,
-                    expected_bot_login=expected_bot_login,
-                    expected_bot_user_id=expected_bot_user_id,
-                    include_published_reviews=False,
-                )
             elif operation.reassessment_context is not None:
                 effective_reassessment_ctx = operation.reassessment_context()
         except ReviewSenseiError as exc:
@@ -569,6 +589,9 @@ def analyze_mention(
                 provider_calls=tracker.provider_calls,
             )
         try:
+            # Recheck the live PR and source after materializing both Git blobs,
+            # before paying for inference or saving its evidence.
+            operation.verify()
             outcome = reassess_v6_human_reply(
                 provider=default_registry().create(settings),
                 context=effective_reassessment_ctx,
@@ -581,6 +604,13 @@ def analyze_mention(
                 getattr(exc, "diagnostic", None) or "v6_mention_analysis_failed",
                 provider_calls=tracker.provider_calls,
             ) from exc
+        if outcome.provider_calls == 0:
+            diagnostic = (
+                outcome.assessments[0].diagnostic if outcome.assessments else None
+            )
+            raise V6FreshAnalysisError(
+                diagnostic or "v6_reassessment_diff_unverified", provider_calls=0
+            )
         reassessment_text = escape_markdown_text(outcome.reply_body)
         reassessment_payload: dict[str, Any] = {
             "schema": "reviewsensei:v6:mention-reply:v1",
@@ -600,6 +630,8 @@ def analyze_mention(
         return (reassessment_payload,), (operation.source_digest,)
 
     try:
+        if prepared is None:
+            prepared = operation.conversation()
         reply = ConversationService(default_registry().create(settings)).reply(
             prepared.context,
             model=settings.model,
@@ -635,6 +667,8 @@ def read_workflow_event(
     expected_head: str,
     api_url: str,
     token: str,
+    workflow_token_transport: DualCredentialTransport | None = None,
+    visibility: RepositoryVisibility = RepositoryVisibility.PUBLIC,
 ) -> WorkflowOperation:
     if (
         os.environ.get("GITHUB_EVENT_NAME") != event.value
@@ -654,6 +688,8 @@ def read_workflow_event(
         ref=os.environ.get("GITHUB_REF", ""),
         http=workflow_reader(api_url, repository),
         token=token,
+        workflow_token_transport=workflow_token_transport,
+        visibility=visibility,
     )
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import io
 import json
 import os
@@ -131,6 +132,21 @@ class _Wave2BHarness(unittest.TestCase):
                 "patch": "@@ -1,2 +1,3 @@\n def validate(token):\n+    if not token: raise ValueError('missing token')\n     return token\n",
             },
         ]
+        self.reassessment_base = {
+            "src/a.py": "def check(data):\n    return data\n",
+            "src/b.py": "def validate(token):\n    return token\n",
+        }
+        self.reassessment_head = {
+            "src/a.py": (
+                "def check(data):\n    if len(data) > MAX_SIZE: raise ValueError('too big')\n"
+                "    return data\n"
+            ),
+            "src/b.py": (
+                "def validate(token):\n    if not token: raise ValueError('missing token')\n"
+                "    return token\n"
+            ),
+        }
+        self.reassessment_reads: list[tuple[str, str]] = []
         self.root_inline = {
             "id": 17,
             "updated_at": "2026-11-29T00:00:00Z",
@@ -197,6 +213,53 @@ class _Wave2BHarness(unittest.TestCase):
             patch(
                 "review_sensei_github.v6_pilot_runner.V6CoordinatorClient",
                 return_value=self.coordinator,
+            )
+        )
+
+        def immutable_inputs(**_kwargs):
+            from tests.test_v6_restartable_batching_and_delivery import (
+                _DictGitTransport,
+            )
+
+            trees = {}
+            blobs = {}
+            for ref, files in (
+                (self.pull["base"]["sha"], self.reassessment_base),
+                (self.pull["head"]["sha"], self.reassessment_head),
+            ):
+                entries = []
+                for path, content in files.items():
+                    raw = content.encode()
+                    blob = hashlib.sha1(
+                        f"blob {len(raw)}\0".encode() + raw, usedforsecurity=False
+                    ).hexdigest()
+                    blobs[blob] = raw
+                    entries.append(
+                        {"path": path, "type": "blob", "mode": "100644", "sha": blob}
+                    )
+                trees[ref, True] = {"truncated": False, "tree": entries}
+            transport = _DictGitTransport(
+                commits={},
+                trees=trees,
+                blobs=blobs,
+                pr_base_sha=self.pull["base"]["sha"],
+                pr_head_sha=self.pull["head"]["sha"],
+                compare_handler=lambda *_: (
+                    200,
+                    {},
+                    {
+                        "merge_base_commit": {"sha": self.pull["base"]["sha"]},
+                        "files": self.files,
+                    },
+                ),
+            )
+            transport.calls = self.reassessment_reads
+            return transport
+
+        self.sandbox.enter_context(
+            patch(
+                "review_sensei_github.v6_pilot_runner.UrllibGitHubTransport",
+                side_effect=immutable_inputs,
             )
         )
 

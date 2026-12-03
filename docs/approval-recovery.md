@@ -100,6 +100,17 @@ action. A required fix can also need a human decision. Inline findings can inclu
 an evidence reference or a suggested next step. GitHub shows **Approved** in a
 separate native review when ReviewSensei grants approval for that commit.
 
+### When v6 cannot reassess a pending finding
+
+A human reply cannot clear a finding without its complete current diff. If the
+runner reports `v6_reassessment_diff_unverified`, at least one required file's
+changed text was unavailable. If it reports `v6_reassessment_diff_does_not_fit`,
+the complete evidence did not fit one reassessment request. Neither starts
+inference or clears the finding. For a true size limit, review smaller changes
+or use the existing explicit maintainer process after inspecting the evidence.
+Replaying a saved assessment does not spend another model call; a changed head
+or base does not reuse it as current evidence.
+
 ## Read v6 batch checkpoints
 
 A push starts a review of the full merge-base-to-head diff. Checkpoint comments

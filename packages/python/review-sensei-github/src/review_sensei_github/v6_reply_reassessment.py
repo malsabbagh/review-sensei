@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any
@@ -77,7 +77,6 @@ MAX_EXCERPT_BYTES = 512
 MAX_REPLY_BODY_BYTES = 4096
 MAX_REASSESSMENT_PROMPT_BYTES = 48 * 1024
 MAX_REASSESSMENT_RESPONSE_BYTES = 16 * 1024
-MAX_REASSESSMENT_DIFF_BYTES = 24 * 1024
 
 VALID_DISPOSITIONS = frozenset({"addressed", "dismissed", "unresolved"})
 _CLOSED_FINDING_STATES = frozenset(
@@ -896,6 +895,7 @@ def load_v6_reassessment_context(
     expected_bot_login: str | None = None,
     expected_bot_user_id: int | None = None,
     include_published_reviews: bool = True,
+    materialize: Callable[[str | None, Sequence[str]], Mapping[str, str]] | None = None,
 ) -> V6ReassessmentContext:
     """Load verified pending ``needs_human`` findings and live PR diffs for ``head_sha``."""
 
@@ -1075,19 +1075,25 @@ def load_v6_reassessment_context(
             human_reply=human_reply,
         )
 
-    try:
-        file_diffs = _fetch_live_pr_file_diffs(
-            http=http,
-            token=token,
-            repository=repository,
-            pull_request=pull_request,
-            required_paths=[finding.path for finding in pending_findings],
-        )
-    except (GitHubHTTPError, ReviewInputError) as exc:
-        raise ReviewInputError(
-            "v6 reassessment live PR diff lookup failed",
-            diagnostic="v6_reassessment_context_failed",
-        ) from exc
+    required_paths = [finding.path for finding in pending_findings]
+    if materialize is not None:
+        # Installed v6 uses the exact base/head read shared with fresh analysis.
+        # Preserve its closed evidence and GitHub throttle diagnostics.
+        file_diffs = dict(materialize(base_sha, required_paths))
+    else:
+        try:
+            file_diffs = _fetch_live_pr_file_diffs(
+                http=http,
+                token=token,
+                repository=repository,
+                pull_request=pull_request,
+                required_paths=required_paths,
+            )
+        except (GitHubHTTPError, ReviewInputError) as exc:
+            raise ReviewInputError(
+                "v6 reassessment live PR diff lookup failed",
+                diagnostic="v6_reassessment_context_failed",
+            ) from exc
 
     return V6ReassessmentContext(
         head_sha=head_sha,
@@ -1120,52 +1126,19 @@ def _render_reassessment_prompt(
         "and diff_excerpt (verbatim literal substring of the live PR diff for that finding's path).\n"
         "Do not grant approval or emit <!-- reviewsensei: markers.\n"
     )
-    diff_sections: list[str] = []
-    seen_paths: set[str] = set()
-    used_diff_bytes = 0
-    for finding in pending:
-        if finding.path in seen_paths:
-            continue
-        seen_paths.add(finding.path)
-        patch = file_diffs.get(finding.path)
-        if not patch:
-            continue
-        section = f"path={finding.path}\n{patch}"
-        sep_bytes = 1 if diff_sections else 0
-        remaining = MAX_REASSESSMENT_DIFF_BYTES - used_diff_bytes - sep_bytes
-        if remaining <= 0:
-            break
-        bounded_section = _bounded_text(section, remaining)
-        if bounded_section:
-            diff_sections.append(bounded_section)
-            used_diff_bytes += len(bounded_section.encode("utf-8")) + sep_bytes
-
     reference: dict[str, Any] = {
         "head_sha": head_sha,
         "base_sha": base_sha,
         "pending_findings": [item.to_dict() for item in pending],
         "human_reply": human_reply,
-        "current_file_diffs": "\n".join(diff_sections),
+        "current_file_diffs": dict(file_diffs),
     }
     prompt = instructions + json.dumps(reference, ensure_ascii=False)
     if utf8_size(prompt, label="v6 reassessment prompt") > max_prompt_bytes:
-        # Shrink diff sections first while preserving pending_findings and human_reply.
-        overhead = len(
-            (
-                instructions
-                + json.dumps(
-                    {**reference, "current_file_diffs": ""}, ensure_ascii=False
-                )
-            ).encode("utf-8")
+        raise ReviewInputError(
+            "complete reassessment evidence exceeds the model request budget",
+            diagnostic="v6_reassessment_diff_does_not_fit",
         )
-        allowed_diff = max(0, max_prompt_bytes - overhead - 256)
-        reference["current_file_diffs"] = _bounded_text(
-            "\n".join(diff_sections), allowed_diff
-        )
-        prompt = instructions + json.dumps(reference, ensure_ascii=False)
-    validate_bounded_text(
-        prompt, max_prompt_bytes, label="v6 reassessment prompt", allow_empty=False
-    )
     return prompt
 
 
@@ -1456,6 +1429,31 @@ def reassess_v6_human_reply(
             resolved_inline_fingerprints=(),
         )
 
+    # Reassessment is atomic (ADR 0067). A trusted citation against a full
+    # patch does not certify that the model actually received the whole patch.
+    # Admit all required paths, or start no inference and retain the findings.
+    required = tuple(
+        dict.fromkeys(finding.path for finding in context.pending_findings)
+    )
+    file_diffs = {path: context.file_diffs.get(path, "") for path in required}
+    if any(not patch.strip() for patch in file_diffs.values()):
+        missing_diagnostic = "v6_reassessment_diff_unverified"
+        rationale = "Complete current diff evidence was unavailable; all findings remain pending."
+        return V6ReassessmentOutcome(
+            head_sha=context.head_sha,
+            assessments=tuple(
+                _build_fail_closed_assessment(
+                    finding, diagnostic=missing_diagnostic, rationale=rationale
+                )
+                for finding in context.pending_findings
+            ),
+            remaining_pending_fingerprints=tuple(
+                finding.fingerprint for finding in context.pending_findings
+            ),
+            reply_body=rationale,
+            provider_calls=tracker.provider_calls,
+        )
+
     max_prompt_bytes = min(
         MAX_REASSESSMENT_PROMPT_BYTES, tracker.budget.max_prompt_bytes
     )
@@ -1467,7 +1465,7 @@ def reassess_v6_human_reply(
         base_sha=context.base_sha,
         pending=context.pending_findings,
         human_reply=reply_text,
-        file_diffs=context.file_diffs,
+        file_diffs=file_diffs,
         max_prompt_bytes=max_prompt_bytes,
     )
     original_request = ProviderRequest(
@@ -1591,7 +1589,7 @@ def reassess_v6_human_reply(
             head_sha=context.head_sha,
             pending=context.pending_findings,
             human_reply=reply_text,
-            file_diffs=context.file_diffs,
+            file_diffs=file_diffs,
             provider_calls=tracker.provider_calls,
         )
 
