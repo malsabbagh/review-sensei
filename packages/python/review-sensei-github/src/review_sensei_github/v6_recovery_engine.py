@@ -1921,7 +1921,11 @@ def _native_review_writer(
         expected_app_id is None
         or _canonical_native_effect_kind(intent.effect_kind) != "pull_request_review"
         or not isinstance(comment, Mapping)
-        or comment.get("body") != format_v6_record_marker(intent)
+        or comment.get("body")
+        not in (
+            format_v6_record_marker(intent),
+            format_v6_record_comment(intent),
+        )
         or not verify_app_authored_record(
             comment,
             expected_app_id=expected_app_id,

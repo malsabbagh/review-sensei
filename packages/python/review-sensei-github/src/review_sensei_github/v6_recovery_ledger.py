@@ -2606,9 +2606,15 @@ def format_v6_record_comment(record: V6LedgerRecord) -> str:
     """Render a checkpoint for GitHub readers and keep its verified marker intact."""
     marker = format_v6_record_marker(record)
     if isinstance(record, WriteIntentRecord):
-        # Installed readers bind a writer to this exact standalone intent body.
-        return marker
-    if isinstance(record, BatchPlanRecord):
+        caption = {
+            "check_run": "ReviewSensei is publishing a GitHub check run.",
+            "pr_review_publish": "ReviewSensei is publishing a pull request review.",
+            "companion_prose_review_publish": "ReviewSensei is publishing a pull request review.",
+            "pull_request_review": "ReviewSensei is publishing a pull request review.",
+            "pr_approval_publish": "ReviewSensei is publishing a pull request approval.",
+            "issue_comment": "ReviewSensei is posting a review comment.",
+        }.get(record.effect_kind, "ReviewSensei recorded a planned GitHub write.")
+    elif isinstance(record, BatchPlanRecord):
         batches = _count_label(len(record.batches), "batch", "batches")
         hunks = _count_label(
             sum(len(batch["primary_hunk_ids"]) for batch in record.batches),

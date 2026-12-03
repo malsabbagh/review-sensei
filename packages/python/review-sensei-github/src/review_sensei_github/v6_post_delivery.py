@@ -1289,7 +1289,11 @@ def _review_intent_bot_id(
                 and record.target_location == review_path
                 and record.pr_head_sha == head_sha
                 and (intent is None or record == intent)
-                and body == format_v6_record_marker(record)
+                and body
+                in (
+                    format_v6_record_marker(record),
+                    format_v6_record_comment(record),
+                )
             ):
                 bot_ids.add(comment["user"]["id"])
     return bot_ids.pop() if len(bot_ids) == 1 else None
@@ -1431,7 +1435,7 @@ def _complete_visible_review_details(
     for operation_id, group in child_records.items():
         target = detail_operation_index(operation_id)
         receipts = [item for item in group if isinstance(item, CompletionReceiptRecord)]
-        if target is None or len(receipts) != 1:
+        if target is None or target[0] != record.operation_id or len(receipts) != 1:
             return False
         _, index = target
         payload_sha256 = receipts[0].payload_sha256

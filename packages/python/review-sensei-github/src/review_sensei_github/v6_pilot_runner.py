@@ -2908,6 +2908,8 @@ class V6PilotRunner:
                                         diag_code = exc.diagnostic
                                         skip_post_delivery = True
                                         post_delivery_diagnostics = (diag_code,)
+                            # Verify the latest review envelope and its visible continuations before
+                            # persisting human reassessment clearances so unverified details never activate them.
                             if not skip_post_delivery:
                                 try:
                                     post_review_payloads, post_inventory_sha256 = (

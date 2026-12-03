@@ -117,7 +117,9 @@ position. The native **Commented** review is published only after its parts are
 confirmed. On retry, existing parts are reused only when their original GitHub
 comment ID, App author and exact body still match. A missing or edited part
 holds delivery (`v6_review_detail_unverified`), and invalid parts after delivery
-withhold new approval or resolution (`approval_review_details_unverified`).
+withhold new approval, thread resolution and body-based prior-finding clearance
+(prior findings are retained rather than silently cleared)
+(`approval_review_details_unverified`).
 Earlier receipts are retained; an incomplete set is not replaced by a short
 summary or by an older review. The links are for navigation, not a separate store.
 
