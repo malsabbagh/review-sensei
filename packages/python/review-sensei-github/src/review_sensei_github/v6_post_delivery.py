@@ -116,7 +116,7 @@ from .v6_recovery_ledger import (
     verify_app_authored_record,
 )
 from .v6_review_presentation import ReviewStyle
-from .v6_throttle_resume import within_workflow_window
+from .v6_throttle_resume import throttle_rerun_target, within_workflow_window
 from .v6_transport import DualCredentialGitHubClient
 
 _MENTION_REPLY_SCHEMA = "reviewsensei:v6:mention-reply:v1"
@@ -1007,22 +1007,34 @@ def _resolve_threads(
     return tuple(resolved_ids), tuple(diagnostics)
 
 
-def _paused_check_outcome(paused: RecoveryPaused, *, policy: str) -> CheckOutcome:
+def _paused_check_outcome(
+    paused: RecoveryPaused, *, policy: str, repository: str
+) -> CheckOutcome:
     conclusion = "neutral" if policy == "advisory" else "action_required"
-    resume_iso = _utc_iso(paused.resume_after_epoch)
     reason = redact_secrets(paused.reason or "rate_limited")
-    rerun_cmd = redact_secrets(paused.rerun_command)
-    summary = (
-        f"Status: paused-rate-limited. Reason: {reason}. "
-        f"Rerun command: `{rerun_cmd}`. "
-        f"Resume window: after {resume_iso} (epoch {int(paused.resume_after_epoch)})."
-    )
-    if paused.workflow_checkpoint is not None and within_workflow_window(
-        paused.workflow_checkpoint
-    ):
+    ticket = paused.workflow_checkpoint
+    if ticket is not None and within_workflow_window(ticket):
+        resume_iso = _utc_iso(paused.resume_after_epoch)
         summary = (
             f"GitHub throttled this review. The workflow will attempt one resume after {resume_iso}. "
             f"If the workflow stops, rerun it after that time."
+        )
+    elif (
+        ticket is not None
+        and (target := throttle_rerun_target(ticket, repository=repository)) is not None
+    ):
+        # Publication precedes release. The original run summary confirms the
+        # rerun path only after release has been verified.
+        summary = target.notice + " See the Actions run's summary for recovery status."
+    elif paused.github_throttled:
+        summary = f"GitHub throttled this review ({reason}). See the Actions run for recovery status."
+    else:
+        resume_iso = _utc_iso(paused.resume_after_epoch)
+        rerun_cmd = redact_secrets(paused.rerun_command)
+        summary = (
+            f"Status: paused-rate-limited. Reason: {reason}. "
+            f"Rerun command: `{rerun_cmd}`. "
+            f"Resume window: after {resume_iso} (epoch {int(paused.resume_after_epoch)})."
         )
     if policy == "advisory":
         summary += " Advisory mode does not impose a merge gate."
@@ -1118,7 +1130,9 @@ def _publish_check_run(
                 check_outcome, summary=summary[:MAX_CHECK_SUMMARY_CHARS]
             )
     elif outcome_status == "paused" and isinstance(recovery_outcome, RecoveryPaused):
-        check_outcome = _paused_check_outcome(recovery_outcome, policy=policy)
+        check_outcome = _paused_check_outcome(
+            recovery_outcome, policy=policy, repository=native.repository
+        )
     else:
         hold = recovery_outcome if isinstance(recovery_outcome, RecoveryHold) else None
         check_outcome = _hold_check_outcome(hold, policy=policy)

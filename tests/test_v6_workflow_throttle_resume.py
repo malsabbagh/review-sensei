@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 from dataclasses import asdict, replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -31,6 +32,7 @@ from review_sensei_github.v6_recovery_ledger import (
     OwnerMarkerRecord,
     ResultManifestRecord,
     ResultPartRecord,
+    UnresolvedResultRecord,
     WriteIntentRecord,
     extract_v6_record_markers,
     format_v6_record_marker,
@@ -142,7 +144,7 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
     def _receipt_ids_with_native_checks(self):
         return sorted([r["id"] for r in (*self.pr.reviews, *self.pr.check_runs)])
 
-    def _reserve_after_first_output(self):
+    def _reserve_after_first_output(self, *, wait_seconds=600):
         send = self.pr.handle_app
 
         def limited(call):
@@ -157,7 +159,7 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
                     status,
                     {
                         "X-RateLimit-Remaining": "10",
-                        "X-RateLimit-Reset": str(int(self.start) + 600),
+                        "X-RateLimit-Reset": str(int(self.start) + wait_seconds),
                     },
                     body,
                 )
@@ -1008,6 +1010,8 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
             rc, outcome = self._invoke_cli("pull_request")
         self.assertEqual((rc, outcome["status"]), (0, "paused"), outcome)
         self.assertEqual(outcome["resume_after_epoch"], self.start + 610)
+        self.assertNotIn("throttle_rerun", outcome)
+        self.assertIsNone(outcome["rerun_command"])
         self.assertEqual(
             (read.call_count, self.store.generation, self.waits, self.calls),
             (1, 0, [], []),
@@ -2245,6 +2249,152 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
         self.assertIsNone(workflow_wait_seconds(ticket, self.now))
         self.assertEqual(self.store.generation, 1)
         self.assertEqual((self.waits, self.calls, self.pr.reviews), ([], [], []))
+
+    def _rerun(self, attempt):
+        with (
+            patch.dict(os.environ, {"GITHUB_RUN_ATTEMPT": str(attempt)}),
+            patch.object(self.pr, "run_attempt", attempt),
+        ):
+            return self._invoke_cli("pull_request")
+
+    def test_later_attempt_of_original_run_recovers_saved_result(self):
+        app = self.pr.handle_app
+
+        def limit_after_result(call):
+            status, headers, body = app(call)
+            if any(
+                isinstance(r, UnresolvedResultRecord)
+                for r in extract_v6_record_markers(
+                    (call.get("body") or {}).get("body", "")
+                )
+            ):
+                headers = {
+                    "X-RateLimit-Remaining": "10",
+                    "X-RateLimit-Reset": str(int(self.start) + 7200),
+                }
+            return status, headers, body
+
+        with (
+            patch.dict(os.environ, {"GITHUB_SERVER_URL": "https://mirror.invalid"}),
+            patch.object(self.pr, "handle_app", side_effect=limit_after_result),
+        ):
+            rc, first = self._invoke_cli("pull_request")
+        self.assertEqual((rc, first["status"]), (0, "paused"), first)
+        (ticket,) = self._records(GitHubThrottleCheckpoint)
+        (saved_result,) = self._records(UnresolvedResultRecord)
+        self.assertEqual(ticket.eligible_at, self.start + 7200)
+        run_url = f"https://github.com/{OWNER}/{REPO}/actions/runs/{ticket.run_id}"
+        eligible_utc = "2025-11-29T03:33:20Z"
+        expected_target = {"run_url": run_url, "eligible_at_utc": eligible_utc}
+        self.assertEqual(first["throttle_rerun"], expected_target)
+        self.assertIsNone(first["rerun_command"])
+        summary = (self.tmp / "summary").read_text(encoding="utf-8")
+        self.assertIn(run_url, summary)
+        self.assertIn(eligible_utc, summary)
+        self.assertIn("**Re-run job** on the ReviewSensei v6 job", summary)
+        self.assertNotIn("@reviewsensei verify", summary)
+        self.assertNotIn("mirror.invalid", summary)
+        (checkpoint_comment,) = (
+            c["body"]
+            for c in self.pr.comments
+            if ticket in extract_v6_record_markers(c["body"])
+        )
+        self.assertIn(run_url, checkpoint_comment)
+        self.assertIn(eligible_utc, checkpoint_comment)
+        self.assertNotIn("**Re-run job**", checkpoint_comment)
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.waits, [])
+
+        original_comments = self.pr.comments.copy()
+        self.now = ticket.eligible_at - 1
+        rc, early = self._rerun(ticket.run_attempt + 1)
+        self.assertEqual(
+            (rc, early["status"], early["diagnostic"]),
+            (0, "paused", "v6_throttle_resume_requires_rerun"),
+            early,
+        )
+        self.assertEqual(early["throttle_rerun"], expected_target)
+        self.assertIsNone(early["rerun_command"])
+        self.assertEqual(self.pr.comments, original_comments)
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self._receipt_ids_with_native_checks(), [])
+        self.assertEqual(self.store.generation, ticket.generation)
+
+        self.now = ticket.eligible_at
+        other_run = ticket.run_id + 1
+        with (
+            patch.dict(os.environ, {"GITHUB_RUN_ID": str(other_run)}),
+            patch.object(self.pr, "run_id", other_run),
+        ):
+            rc, wrong_run = self._rerun(ticket.run_attempt + 2)
+        self.assertEqual(
+            (rc, wrong_run["status"], wrong_run["diagnostic"]),
+            (0, "paused", "v6_throttle_resume_requires_rerun"),
+            wrong_run,
+        )
+        self.assertEqual(wrong_run["throttle_rerun"], expected_target)
+        self.assertEqual(self.pr.comments, original_comments)
+        self.assertEqual(self._receipt_ids_with_native_checks(), [])
+        self.assertEqual(len(self.calls), 2)
+
+        rc, resumed = self._rerun(ticket.run_attempt + 2)
+        self.assertEqual((rc, resumed["status"]), (0, "completed"), resumed)
+        self.assertEqual(resumed["model_calls_started"], 0)
+        self.assertEqual(resumed["operation_model_calls_total"], 2)
+        self.assertEqual(self._records(GitHubThrottleCheckpoint), [ticket])
+        self.assertEqual(self._records(UnresolvedResultRecord), [saved_result])
+        ids = self._receipt_ids_with_native_checks()
+        self.assertEqual(len(ids), 3)
+        self.assertEqual({r["commit_id"] for r in self.pr.reviews}, {HEAD_A})
+        rc, replay = self._rerun(ticket.run_attempt + 3)
+        self.assertEqual((rc, replay["status"]), (0, "completed"), replay)
+        self.assertEqual(replay["model_calls_started"], 0)
+        self.assertEqual(self._receipt_ids_with_native_checks(), ids)
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(
+            len([r for r in self.pr.reviews if r["state"] == "APPROVED"]), 1
+        )
+
+    def test_long_wait_does_not_extend_unfinished_review_deadline(self):
+        self._reserve_after_first_output(wait_seconds=7200)
+        rc, first = self._invoke_cli("pull_request")
+        self.assertEqual((rc, first["status"]), (0, "paused"), first)
+        (ticket,) = self._records(GitHubThrottleCheckpoint)
+        summary = (self.tmp / "summary").read_text(encoding="utf-8")
+        self.assertIn("rerunning cannot finish unfinished inference", summary)
+        self.assertIn("If a complete result was already saved", summary)
+        self.now = ticket.eligible_at
+        rc, held = self._rerun(ticket.run_attempt + 1)
+        self.assertEqual(
+            (rc, held["status"], held["diagnostic"]),
+            (1, "hold", "deadline_exceeded"),
+            held,
+        )
+        self.assertEqual(held["model_calls_started"], 0)
+        self.assertEqual(held["operation_model_calls_total"], 1)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.pr.reviews, [])
+        self.assertNotIn("throttle_rerun", held)
+
+    def test_unconfirmed_long_checkpoint_has_no_rerun_instruction(self):
+        self._reserve_after_first_output(wait_seconds=7200)
+        self.store.drain_revocation_outcome = "uncertain"
+        rc, outcome = self._invoke_cli("pull_request")
+        self.assertEqual(
+            (rc, outcome["status"], outcome["diagnostic"]),
+            (0, "paused", "v6_throttle_release_unconfirmed"),
+            outcome,
+        )
+        (ticket,) = self._records(GitHubThrottleCheckpoint)
+        self.assertEqual(ticket.eligible_at, self.start + 7200)
+        self.assertNotIn("throttle_rerun", outcome)
+        self.assertIsNone(outcome["rerun_command"])
+        self.assertEqual(self.waits, [])
+        for comment in self.pr.comments:
+            self.assertNotIn("**Re-run job**", comment["body"])
+        summary = self.tmp / "summary"
+        if summary.is_file():
+            self.assertNotIn("**Re-run job**", summary.read_text(encoding="utf-8"))
 
     def test_hard_app_throttle_cannot_authorize_a_checkpoint(self):
         send = self.pr.handle_app

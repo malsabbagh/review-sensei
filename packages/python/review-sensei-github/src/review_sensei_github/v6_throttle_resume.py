@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 from review_sensei.errors import ReviewInputError
@@ -60,6 +62,52 @@ def workflow_wait_seconds(
         return None
     delay = max(0.0, checkpoint.eligible_at - now)
     return delay if delay <= MAX_WORKFLOW_RESUME_WAIT_SECONDS else None
+
+
+@dataclass(frozen=True)
+class ThrottleRerunTarget:
+    """Operator guidance only; does not grant a new writer or model call."""
+
+    run_url: str
+    eligible_at_utc: str
+
+    @property
+    def notice(self) -> str:
+        return (
+            f"Earliest retry for the [original Actions run]({self.run_url}): "
+            f"`{self.eligible_at_utc}` (UTC). This wait exceeds the retained review "
+            "deadline; rerunning cannot finish unfinished inference."
+        )
+
+    def guidance(self) -> str:
+        return (
+            f"{self.notice} If a complete result was already saved and only "
+            "GitHub delivery or reconciliation remains, use **Re-run job** on "
+            "the ReviewSensei v6 job in that run, at or after the time above "
+            "and once the run has finished. Do not start a new workflow run to "
+            "replay this checkpoint."
+        )
+
+
+def throttle_rerun_target(
+    checkpoint: GitHubThrottleCheckpoint, *, repository: str
+) -> ThrottleRerunTarget | None:
+    """Describe an authenticated out-of-window checkpoint for the bound GitHub.com repo."""
+    if (
+        checkpoint.claimed
+        or within_workflow_window(checkpoint)
+        or re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", repository) is None
+        or {".", ".."}.intersection(repository.split("/"))
+    ):
+        return None
+    try:
+        utc = datetime.fromtimestamp(checkpoint.eligible_at, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return ThrottleRerunTarget(
+        run_url=f"https://github.com/{repository}/actions/runs/{checkpoint.run_id}",
+        eligible_at_utc=utc.isoformat(timespec="seconds").replace("+00:00", "Z"),
+    )
 
 
 @dataclass
