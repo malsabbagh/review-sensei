@@ -1819,7 +1819,7 @@ class _ReviewEvidence:
                 comments=self.comments,
                 expected_app_id=self.app_id,
                 expected_bot_login=self.expected_bot_login,
-                expected_bot_user_id=self.configured_bot_id,
+                expected_bot_user_id=self.bot_user_id,
             )
             self.by_review_proof[review_id] = proof
             self.by_review[review_id] = (
@@ -2980,20 +2980,17 @@ def load_latest_v6_review_envelope(
                 now_epoch=now_epoch,
             )
         matches = [review for review in reviews if review.get("id") == latest_review_id]
+        bot_id = expected_bot_user_id or _review_intent_bot_id(
+            resolved_comments,
+            app_id=expected_app_id,
+            bot_login=expected_bot_login or _DEFAULT_APP_SLUG,
+            review_path=review_path,
+            head_sha=head_sha,
+        )
         if (
             len(matches) != 1
             or not _owned_native_review(
-                matches[0],
-                expected_app_id,
-                expected_bot_login,
-                expected_bot_user_id
-                or _review_intent_bot_id(
-                    resolved_comments,
-                    app_id=expected_app_id,
-                    bot_login=expected_bot_login or _DEFAULT_APP_SLUG,
-                    review_path=review_path,
-                    head_sha=head_sha,
-                ),
+                matches[0], expected_app_id, expected_bot_login, bot_id
             )
             or not _complete_visible_review_details(
                 record=latest_result,
@@ -3004,7 +3001,7 @@ def load_latest_v6_review_envelope(
                 pull_request=pull_request,
                 app_id=expected_app_id,
                 bot_login=expected_bot_login,
-                bot_user_id=expected_bot_user_id,
+                bot_user_id=bot_id,
             )
         ):
             raise ReviewInputError(

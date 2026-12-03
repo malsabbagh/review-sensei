@@ -121,6 +121,7 @@ from .v6_recovery_ledger import (
     validate_owner_lineage,
     verify_app_authored_record,
 )
+from .v6_recovery_ledger import effect_tag as _effect_tag
 from .v6_remaining_review import (
     V6RetainedCoverageSummary,
     compute_plan_content_sha256,
@@ -1618,10 +1619,6 @@ def verify_write_response_readback(
 
 def _utc_now_iso() -> str:
     return datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _effect_tag(operation_id: str, payload_sha256: str) -> str:
-    return f"<!-- reviewsensei:v6:effect op={operation_id} sha256={payload_sha256} -->"
 
 
 _LEDGER_MARKER_PREFIXES: tuple[str, ...] = (
@@ -6160,8 +6157,14 @@ class V6RecoveryEngine:
                         existing_receipts=updated_receipts,
                         comment_ids_by_record_id=comment_ids_by_record_id,
                         operation_id=d_op_id,
+                        effect_writer_epoch=latest.writer_epoch,
                     )
-                except _AmbiguousReceiptOutcomeError:
+                except (_AmbiguousReceiptOutcomeError, ReviewInputError) as exc:
+                    if (
+                        isinstance(exc, ReviewInputError)
+                        and exc.diagnostic != "lost_write_outcome_unverified"
+                    ):
+                        raise
                     return (
                         tuple(updated_receipts),
                         summary,
@@ -8571,8 +8574,14 @@ class V6RecoveryEngine:
                             existing_receipts=updated_receipts,
                             comment_ids_by_record_id=comment_ids_by_record_id,
                             operation_id=d_op_id,
+                            effect_writer_epoch=existing_d_intent.writer_epoch,
                         )
-                    except _AmbiguousReceiptOutcomeError:
+                    except (_AmbiguousReceiptOutcomeError, ReviewInputError) as exc:
+                        if (
+                            isinstance(exc, ReviewInputError)
+                            and exc.diagnostic != "lost_write_outcome_unverified"
+                        ):
+                            raise
                         return (
                             tuple(detail_links),
                             tuple(detail_cids),

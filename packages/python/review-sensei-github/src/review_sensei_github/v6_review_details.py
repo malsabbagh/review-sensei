@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from .v6_recovery_ledger import canonical_sha256
+from .v6_recovery_ledger import canonical_sha256, effect_tag
 
 _DETAIL_HEADER = re.compile(
     r"## ReviewSensei Detail \(([1-9][0-9]*)/([1-9][0-9]*)\)\n\n"
@@ -54,9 +54,7 @@ def verified_detail_count(
     parent, index = target
     content, _, marker = body.rpartition("\n\n")
     header = _DETAIL_HEADER.match(content)
-    if header is None or marker != (
-        f"<!-- reviewsensei:v6:effect op={operation_id} sha256={payload_sha256} -->"
-    ):
+    if header is None or marker != effect_tag(operation_id, payload_sha256):
         return None
     try:
         number, count = map(int, header.groups())

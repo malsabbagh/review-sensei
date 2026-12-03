@@ -243,6 +243,11 @@ def canonical_sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(bytes(data)).hexdigest()
 
 
+def effect_tag(operation_id: str, payload_sha256: str) -> str:
+    """Identify a native PR effect without exposing the retained payload."""
+    return f"<!-- reviewsensei:v6:effect op={operation_id} sha256={payload_sha256} -->"
+
+
 def canonical_sha256(value: Any) -> str:
     """Return lowercase 64-hex SHA-256 digest of ``value``'s canonical JSON."""
 
