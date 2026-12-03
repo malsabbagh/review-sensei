@@ -18,3 +18,5 @@ Before this change, the accepted-`COMMENT` recovery on main `34bebda1` reused th
 Use the [installed-candidate command](v6-installed-acceptance-2026-12-02.md#repeat-a-candidate-not-a-different-build-with-the-same-version) with `--check-contract ledger` and the exact two candidate archive digests. This mode includes `tests.qualify_v6_cold_recovery.InstalledColdRecovery`; the historical release profile is unchanged. A POSIX environment is required for the actual kill cases.
 
 This does not qualify the entire issue: process kills between provider dispatch and durable output, between individual evidence parts and root activation, competing reply/command writers, and recovery on a deployed hosted service are outside these cases. GitHub does not supply an atomic compare-and-publish; this fixture proves the listed interleavings, not universal exactly-once delivery.
+
+A [separate same-head contention rehearsal](v6-same-head-assessment-contention.md) covers two competing replies and a competing verify command on either side of an assessment write. It explicitly redelivers held events; it does not cover live scheduling.
