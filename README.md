@@ -646,10 +646,11 @@ requests unless `--api-key-env` names it.
 
 ## Providers
 
-The shipped registry adapters are `ollama`, `openai-compatible`,
-`openrouter`, and the `fixture` test seam. Canonical backends — `local-ollama`,
-`cloud-ollama`, `openai-compatible`, `openrouter`, and `fixture` — are what
+The core registry adapters are `ollama`, `openai-compatible`,
+`openrouter`, `gemini`, and the `fixture` test seam. Canonical backends — `local-ollama`,
+`cloud-ollama`, `openai-compatible`, `openrouter`, `gemini`, and `fixture` — are what
 `--provider`, `REVIEWSENSEI_PROVIDER`, and inference configuration name.
+The core CLI accepts independent selections for [Gemini review and native decisions](docs/gemini.md).
 Operator defaults, workflow modes, named profiles, credentials, and hosted
 OpenRouter allowlists are documented in [`docs/installation.md`](docs/installation.md).
 The release-aware public matrix lives at

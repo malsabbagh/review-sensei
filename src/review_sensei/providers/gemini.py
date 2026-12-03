@@ -1,0 +1,243 @@
+"""Google Gemini text generation and destination-bound REST transport."""
+
+from __future__ import annotations
+
+import re
+import ssl
+from http.client import HTTPException, HTTPResponse
+from typing import Any, TypeGuard
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+import certifi
+
+from ..decision_provider import canonical
+from ..errors import ProviderError, ReviewInputError
+from ..models import ProviderRequest, ProviderResponse, ProviderTokenUsage
+from ..review_decision_contract import strict_json
+from .transport import (
+    DestinationBoundHTTPSHandler,
+    bounded_transport_timeout,
+    parse_retry_after_seconds,
+    read_bounded_body,
+    urllib_error_is_transient,
+)
+
+GEMINI_HOST = "generativelanguage.googleapis.com"
+GEMINI_BASE_URL = f"https://{GEMINI_HOST}/v1beta"
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+
+
+def valid_gemini_model(model: object) -> TypeGuard[str]:
+    """A model ID occupies exactly one segment of the generateContent URL."""
+    return (
+        isinstance(model, str)
+        and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}", model) is not None
+    )
+
+
+def require_gemini_endpoint(base_url: str) -> None:
+    if base_url not in (GEMINI_BASE_URL, GEMINI_BASE_URL + "/"):
+        raise ReviewInputError("Gemini requires its fixed HTTPS endpoint")
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, new):
+        fp.close()
+        raise ProviderError("Gemini endpoint redirected")
+
+
+class GeminiAPI:
+    """Transport shared by the two native APIs. Each POST is one physical call."""
+
+    def __init__(self, api_key: str | None) -> None:
+        if not isinstance(api_key, str) or not re.fullmatch(r"[!-~]{1,4096}", api_key):
+            raise ReviewInputError("Gemini credential is missing or invalid")
+        self._key = api_key
+        try:
+            context = ssl.create_default_context(cafile=certifi.where())
+        except OSError:
+            raise ProviderError("Gemini TLS trust store unavailable") from None
+        self._opener = build_opener(
+            ProxyHandler({}),
+            _NoRedirect(),
+            DestinationBoundHTTPSHandler(
+                context,
+                expected_hostname=GEMINI_HOST,
+                expected_port=443,
+                label="Gemini",
+            ),
+        )
+
+    def post(self, path: str, body: str, timeout: float, maximum: int) -> str:
+        request = Request(
+            f"{GEMINI_BASE_URL}/{path}",
+            data=body.encode("utf-8"),
+            headers={"Content-Type": "application/json", "x-goog-api-key": self._key},
+            method="POST",
+        )
+        try:
+            with self._opener.open(request, timeout=timeout) as response:
+                if response.status != 200:
+                    raise ProviderError("Gemini HTTP response was unsuccessful")
+                raw = read_bounded_body(response, maximum, label="Gemini response")
+                if isinstance(response, HTTPResponse) and response.length:
+                    raise ProviderError("Gemini HTTP response was truncated")
+                return raw.decode("utf-8", errors="strict")
+        except HTTPError as exc:
+            exc.close()
+            raise ProviderError(
+                f"Gemini request failed with HTTP {exc.code}",
+                transient=exc.code == 429 or 500 <= exc.code < 600,
+                retry_after_seconds=parse_retry_after_seconds(exc),
+            ) from None
+        except URLError as exc:
+            raise ProviderError(
+                "Gemini request failed", transient=urllib_error_is_transient(exc)
+            ) from None
+        except (TimeoutError, ConnectionError):
+            raise ProviderError(
+                "Gemini transport unavailable", transient=True
+            ) from None
+        except (HTTPException, OSError, UnicodeError):
+            raise ProviderError("Gemini response unavailable or incomplete") from None
+
+
+def _blocked_by_rating(container: dict[str, Any]) -> bool:
+    ratings = container.get("safetyRatings", [])
+    return not isinstance(ratings, list) or any(
+        not isinstance(rating, dict) or rating.get("blocked", False) is not False
+        for rating in ratings
+    )
+
+
+def _review_text(response: dict[str, Any]) -> str:
+    feedback = response.get("promptFeedback", {})
+    candidates = response.get("candidates")
+    if (
+        not isinstance(feedback, dict)
+        or "blockReason" in feedback
+        or _blocked_by_rating(feedback)
+        or not isinstance(candidates, list)
+        or len(candidates) != 1
+        or not isinstance(candidates[0], dict)
+        or candidates[0].get("finishReason") != "STOP"
+        or _blocked_by_rating(candidates[0])
+    ):
+        raise ProviderError("Gemini review was blocked or incomplete")
+    content = candidates[0].get("content")
+    if not isinstance(content, dict) or content.get("role", "model") != "model":
+        raise ProviderError("Gemini review content is invalid")
+    parts = content.get("parts")
+    if not isinstance(parts, list):
+        raise ProviderError("Gemini review parts are invalid")
+    texts: list[str] = []
+    for part in parts:
+        if (
+            not isinstance(part, dict)
+            or part.keys() - {"text", "thought", "thoughtSignature"}
+            or not isinstance(part.get("text"), str)
+            or type(part.get("thought", False)) is not bool
+        ):
+            raise ProviderError("Gemini review part is not text")
+        if not part.get("thought"):
+            texts.append(part["text"])
+    text = "".join(texts)
+    if not text.strip():
+        raise ProviderError("Gemini response did not contain review text")
+    return text
+
+
+class GeminiProvider:
+    name = "gemini"
+    base_url = GEMINI_BASE_URL
+    model: str | None
+
+    def __init__(
+        self,
+        *,
+        model: str = DEFAULT_GEMINI_MODEL,
+        api_key: str | None,
+        base_url: str = GEMINI_BASE_URL,
+        timeout_seconds: float = 120,
+        max_output_tokens: int = 2048,
+        allow_model_override: bool = True,
+    ) -> None:
+        require_gemini_endpoint(base_url)
+        if not valid_gemini_model(model):
+            raise ReviewInputError("Gemini requires a bare model ID")
+        if type(max_output_tokens) is not int or not 1 <= max_output_tokens <= 16_384:
+            raise ReviewInputError("Gemini output token bound is invalid")
+        self.model = model
+        self.allow_model_override = allow_model_override
+        self.max_output_tokens = max_output_tokens
+        self.timeout_seconds = bounded_transport_timeout(
+            timeout_seconds, None, label="Gemini"
+        )
+        self._api = GeminiAPI(api_key)
+
+    def complete(self, request: ProviderRequest) -> ProviderResponse:
+        model = (request.model if self.allow_model_override else None) or self.model
+        if not valid_gemini_model(model) or len(model) > request.limits.max_model_bytes:
+            raise ProviderError("Gemini review model ID is invalid")
+        timeout = bounded_transport_timeout(
+            self.timeout_seconds, request.timeout_seconds, label="Gemini"
+        )
+        output_limit = min(
+            self.max_output_tokens, request.max_output_tokens or self.max_output_tokens
+        )
+        config: dict[str, object] = {"maxOutputTokens": output_limit}
+        if request.json_mode:
+            config["responseMimeType"] = "application/json"
+        payload = {
+            "contents": [{"role": "user", "parts": [{"text": request.prompt}]}],
+            "generationConfig": config,
+        }
+        raw = self._api.post(
+            f"models/{model}:generateContent",
+            canonical(payload),
+            timeout,
+            request.max_response_bytes,
+        )
+        try:
+            value = strict_json(raw)
+            if not isinstance(value, dict) or "error" in value:
+                raise ProviderError("Gemini review response is invalid")
+            text = _review_text(value)
+            observed = value.get("modelVersion")
+            if observed is not None and (
+                not valid_gemini_model(observed)
+                or (observed != model and not observed.startswith(model + "-"))
+            ):
+                raise ProviderError(
+                    "Gemini review model version conflicts with the request"
+                )
+            usage = value.get("usageMetadata")
+            if usage is not None and not isinstance(usage, dict):
+                raise ProviderError("Gemini review usage is invalid")
+            tokens = (
+                None
+                if usage is None
+                else ProviderTokenUsage(
+                    prompt_tokens=usage.get("promptTokenCount"),
+                    completion_tokens=usage.get("candidatesTokenCount"),
+                    total_tokens=usage.get("totalTokenCount"),
+                )
+            )
+            if (
+                tokens is not None
+                and tokens.completion_tokens is not None
+                and tokens.completion_tokens > output_limit
+            ):
+                raise ProviderError("Gemini review exceeded its output token bound")
+            return ProviderResponse(
+                text=text,
+                provider=self.name,
+                model=model,
+                revision=observed,
+                observed_model=observed,
+                token_usage=tokens,
+                limits=request.limits,
+            )
+        except (ReviewInputError, UnicodeError):
+            raise ProviderError("Gemini review response is invalid") from None

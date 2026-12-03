@@ -62,6 +62,27 @@ class DecisionConfiguration:
             )
         ):
             return
+        if self.provider == "gemini":
+            from .providers.gemini import (
+                GEMINI_BASE_URL,
+                require_gemini_endpoint,
+                valid_gemini_model,
+            )
+
+            if self.base_url is None:
+                object.__setattr__(self, "base_url", GEMINI_BASE_URL)
+            require_gemini_endpoint(self.endpoint)
+            if (
+                not self.allow_remote
+                or self.upstream_provider is not None
+                or not valid_gemini_model(self.model)
+                or not isinstance(self.api_key_env, str)
+                or re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", self.api_key_env) is None
+            ):
+                raise ReviewInputError(
+                    "Gemini decisions require remote permission, a model ID and an explicit credential variable"
+                )
+            return
         if (
             not isinstance(self.provider, str)
             or re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", self.provider) is None

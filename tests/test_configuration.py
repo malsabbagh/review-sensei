@@ -306,7 +306,13 @@ class ConfigurationResolutionTests(unittest.TestCase):
     def test_backend_registry_is_documented_and_complete(self):
         self.assertEqual(
             documented_backend_names(),
-            ("local-ollama", "cloud-ollama", "openrouter", "openai-compatible"),
+            (
+                "local-ollama",
+                "cloud-ollama",
+                "openrouter",
+                "openai-compatible",
+                "gemini",
+            ),
         )
         for name in documented_backend_names():
             defaults = BACKEND_DEFAULTS[name]

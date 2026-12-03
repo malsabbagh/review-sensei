@@ -24,6 +24,7 @@ from ..review_decision_contract import (
     ReviewDecisionResponse,
     strict_json,
 )
+from .gemini_decision import GeminiDecisionProvider
 from .openrouter import OpenRouterRoutingPolicy
 from .transport import DestinationBoundHTTPSHandler, read_bounded_body
 
@@ -396,6 +397,12 @@ class DecisionRegistry:
 
 def default_decision_registry() -> DecisionRegistry:
     registry = DecisionRegistry()
+    registry.register(
+        "gemini",
+        lambda settings, env: GeminiDecisionProvider(
+            settings, key=env.get(settings.api_key_env or "")
+        ),
+    )
     registry.register("ollama", lambda settings, _: OllamaDecisionProvider(settings))
 
     def authenticated(

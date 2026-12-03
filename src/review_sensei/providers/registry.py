@@ -7,6 +7,7 @@ from pathlib import Path
 from ..errors import ProviderError
 from .base import ReviewProvider, validate_provider_contract
 from .fixture import FixtureProvider
+from .gemini import DEFAULT_GEMINI_MODEL, GEMINI_BASE_URL, GeminiProvider
 from .ollama import OllamaProvider
 from .openai_compatible import OpenAICompatibleProvider
 from .openrouter import (
@@ -201,6 +202,26 @@ def default_registry() -> ProviderRegistry:
         )
 
     registry.register("ollama", ollama_factory)
+
+    def gemini_factory(settings: ProviderSettings) -> ReviewProvider:
+        if settings.allow_custom_endpoint:
+            raise ProviderError("Gemini requires its fixed HTTPS endpoint")
+        return GeminiProvider(
+            allow_model_override=settings.profile is None,
+            model=DEFAULT_GEMINI_MODEL if settings.model is None else settings.model,
+            base_url=GEMINI_BASE_URL
+            if settings.base_url is None
+            else settings.base_url,
+            api_key=settings.api_key,
+            timeout_seconds=120
+            if settings.timeout_seconds is None
+            else settings.timeout_seconds,
+            max_output_tokens=2048
+            if settings.max_output_tokens is None
+            else settings.max_output_tokens,
+        )
+
+    registry.register("gemini", gemini_factory)
 
     def openai_compatible_factory(settings: ProviderSettings) -> ReviewProvider:
         if settings.api_key is None:

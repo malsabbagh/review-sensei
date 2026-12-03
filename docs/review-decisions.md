@@ -107,6 +107,9 @@ permissions, or repository defaults are introduced.
 or secret values. Installed older runners reject the new configuration; a source
 merge does not update a deployed runner.
 
+The core CLI also supports Google's native Decisions API, with independent
+selection of a Gemini primary reviewer. [Gemini configuration and wire contract](gemini.md).
+
 ## Bounds and conservative outcomes
 
 A request contains at most 16 named questions with at most eight choices each.
