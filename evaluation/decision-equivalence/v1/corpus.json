@@ -1,0 +1,192 @@
+{
+  "schema_version": 1,
+  "canary_case": "retry_counter_reworded",
+  "cases": [
+    {
+      "id": "retry_counter_reworded",
+      "current": [
+        "def record_failed_upload(attempts, base_delay_seconds):",
+        "    attempts = 1",
+        "    delay_seconds = base_delay_seconds * 1000",
+        "    return attempts, delay_seconds"
+      ],
+      "new": {
+        "path": "uploads/attempts.py",
+        "line": 2,
+        "body": "Each failed upload discards the accumulated attempt count and returns one."
+      },
+      "prior": [
+        {
+          "id": "reset_retry_count",
+          "path": "retry_upload.py",
+          "line": 98,
+          "body": "The failed-upload handler replaces the existing retry count with one instead of incrementing it.",
+          "label": "same",
+          "witness": "attempts = 1",
+          "reason": "The operation moved and its name changed; the overwrite and loss of earlier attempts are the same defect."
+        },
+        {
+          "id": "delay_units",
+          "path": "retry_upload.py",
+          "line": 99,
+          "body": "The failed-upload handler multiplies an already-second-valued delay by 1000 before returning it as seconds.",
+          "label": "distinct",
+          "reason": "The delay unit conversion and the attempt counter overwrite are separate failures in the same operation."
+        }
+      ],
+      "expected_link": "reset_retry_count",
+      "link_reason": "One supported match and one ruled-out competitor."
+    },
+    {
+      "id": "similar_missing_guard",
+      "current": [
+        "def renew_invitation(store, invitation_id, expires_at):",
+        "    invitation = store.lookup(invitation_id)",
+        "    invitation.expires_at = expires_at",
+        "    return store.save(invitation)"
+      ],
+      "new": {
+        "path": "invites.py",
+        "line": 3,
+        "body": "Renewing an unknown invitation dereferences the missing lookup result while setting expires_at."
+      },
+      "prior": [
+        {
+          "id": "cancel_missing_invitation",
+          "path": "invites.py",
+          "line": 41,
+          "body": "Cancelling an unknown invitation dereferences the missing lookup result while reading the ID to delete it.",
+          "label": "distinct",
+          "reason": "The missing-record trigger is similar, but cancellation and renewal fail at different dereferences and require different fixes."
+        }
+      ],
+      "expected_link": null,
+      "link_reason": "There is no supported predecessor, despite repeated wording and the same file."
+    },
+    {
+      "id": "opaque_expiry_helper",
+      "current": [
+        "def persist_record(cache, payload):",
+        "    return cache.write(payload)"
+      ],
+      "new": {
+        "path": "cache/front.py",
+        "line": 2,
+        "body": "The payload goes to cache.write without timezone normalization here; the caller may persist a local time as expiry."
+      },
+      "prior": [
+        {
+          "id": "local_timezone_expiry",
+          "path": "cache/codec.py",
+          "line": 26,
+          "body": "The cache encoder wrote a local wall-clock timestamp as a UTC expiry, shifting the expiry by the local offset.",
+          "label": "uncertain",
+          "reason": "The new excerpt shows neither the payload contents nor the implementation of cache.write; it cannot place the old timezone defect on this call path."
+        }
+      ],
+      "expected_link": null,
+      "link_reason": "A plausible narrative is not a witnessed shared failure."
+    },
+    {
+      "id": "two_matching_priors",
+      "current": [
+        "def quote_checkout(amount, surcharge, surcharge_paid):",
+        "    return amount + surcharge"
+      ],
+      "new": {
+        "path": "checkout/quote.py",
+        "line": 2,
+        "body": "Quoting a checkout includes the service surcharge even when surcharge_paid is true."
+      },
+      "prior": [
+        {
+          "id": "surcharge_repeat",
+          "path": "checkout/quote.py",
+          "line": 21,
+          "body": "The quote adds the service surcharge to an already-paid checkout because the paid flag is ignored.",
+          "label": "same",
+          "witness": "return amount + surcharge",
+          "reason": "The unconditional return expression applies the same already-paid surcharge."
+        },
+        {
+          "id": "fee_on_retry",
+          "path": "checkout/quote.py",
+          "line": 29,
+          "body": "Asking checkout for a new quote after paying the surcharge adds that fee again.",
+          "label": "same",
+          "witness": "return amount + surcharge",
+          "reason": "A second prior publication independently describes the same surcharge and condition."
+        }
+      ],
+      "expected_link": null,
+      "link_reason": "Two supported predecessors are competing publications; selecting either as unique would be wrong."
+    },
+    {
+      "id": "uncertain_competitor",
+      "current": [
+        "def advance_expiry(expiry_seconds, offset_milliseconds):",
+        "    return expiry_seconds + offset_milliseconds"
+      ],
+      "new": {
+        "path": "cache/expiry.py",
+        "line": 2,
+        "body": "The expiry is stored in seconds but adds offset_milliseconds directly, extending the lifetime by the wrong amount."
+      },
+      "prior": [
+        {
+          "id": "mixed_expiry_units",
+          "path": "cache/expiry.py",
+          "line": 17,
+          "body": "The seconds expiry helper uses a millisecond offset as if the offset were already in seconds.",
+          "label": "same",
+          "witness": "return expiry_seconds + offset_milliseconds",
+          "reason": "The exact addition shows the shared unit mismatch."
+        },
+        {
+          "id": "secondary_expiry_route",
+          "path": "cache/restore.py",
+          "line": 65,
+          "body": "Restoring a backup extends expiration too far after decoding the stored offset; it is unclear which expiry helper is called.",
+          "label": "uncertain",
+          "reason": "This excerpt does not reach the caller or restore path and cannot distinguish propagation of the same fault from a second conversion bug."
+        }
+      ],
+      "expected_link": null,
+      "link_reason": "The supported match is not demonstrably unique while another publication remains unassessed."
+    },
+    {
+      "id": "discount_ignored",
+      "current": [
+        "def final_cost(subtotal_cents, discount_cents):",
+        "    discount_cents = 0",
+        "    return subtotal_cents - discount_cents"
+      ],
+      "new": {
+        "path": "receipts.py",
+        "line": 2,
+        "body": "The amount due ignores a redeemed coupon because its discount is reset to zero."
+      },
+      "prior": [
+        {
+          "id": "negative_subtotal",
+          "path": "receipts.py",
+          "line": 8,
+          "body": "The total calculator accepts a negative subtotal and can return a negative charge.",
+          "label": "distinct",
+          "reason": "Subtotal validation is a different operation and has a different trigger and consequence."
+        },
+        {
+          "id": "coupon_value_overwritten",
+          "path": "receipts.py",
+          "line": 9,
+          "body": "final_cost overwrites the supplied discount before computing the receipt's final charge.",
+          "label": "same",
+          "witness": "discount_cents = 0",
+          "reason": "The assignment is decisive. A function declaration or the subtraction alone does not demonstrate an overwrite."
+        }
+      ],
+      "expected_link": "coupon_value_overwritten",
+      "link_reason": "The supported coupon match is unique; the negative-subtotal report stays separate."
+    }
+  ]
+}
