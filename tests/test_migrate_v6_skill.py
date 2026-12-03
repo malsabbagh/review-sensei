@@ -287,7 +287,7 @@ class MigrateRepoToV6Tests(unittest.TestCase):
             (ROOT / self.mod.CONTRACT["workflow_path"]).read_bytes().decode("utf-8")
         )
         tag, source = "a" * 40, "b" * 40
-        operator = "schema: 1\ngithub:\n  writes: false\n"
+        operator = (ROOT / "tests/fixtures/setup-v6/operator-policy.yml").read_text()
         bad_template = (
             Path(self.enterContext(tempfile.TemporaryDirectory())) / "caller.yml"
         )
@@ -299,8 +299,18 @@ class MigrateRepoToV6Tests(unittest.TestCase):
             "# ReviewSensei v6 repository ID: 34\n"
             f"# ReviewSensei v6 enrollment receipt: {'a' * 43}\n"
         )
+        released_switch = (
+            ROOT
+            / "deploy/cloudflare/fixtures/released-v4-resolve-trigger-runner-switch.yml"
+        ).read_text()
+        generic_runner = predecessor.replace(
+            "\n    with:\n", "\n    with:\n      hosted_runner: example-linux\n", 1
+        )
         for case, expected in (
             ("managed", "pr_created"),
+            ("released_switch", "manual_runner_migration"),
+            ("runner_switch_during_clone", "manual_runner_migration"),
+            ("generic_runner", "unmanaged_workflow"),
             ("current", "already_v6"),
             ("migrated_during_clone", "already_v6"),
             ("receipt_migrated_during_clone", "already_v6"),
@@ -317,11 +327,14 @@ class MigrateRepoToV6Tests(unittest.TestCase):
         ):
             workflow = {
                 "custom": predecessor + "# operator edit\n",
+                "released_switch": released_switch,
+                "generic_runner": generic_runner,
                 "future": predecessor.replace("setup version: 5", "setup version: 9"),
                 "current": canonical,
             }.get(case, predecessor)
             cloned_workflow = {
                 "edited_during_clone": workflow + "# changed\n",
+                "runner_switch_during_clone": released_switch,
                 "migrated_during_clone": canonical,
                 "receipt_migrated_during_clone": receipt_header + canonical,
                 "receipt_edited_during_clone": receipt_header
@@ -461,7 +474,10 @@ class MigrateRepoToV6Tests(unittest.TestCase):
                 redirect_stdout(io.StringIO()) as out,
             ):
                 code = self.mod.main(["--repo", "acme/widgets", "--apply", "--json"])
-                self.assertEqual(json.loads(out.getvalue())[0]["status"], expected)
+                item = json.loads(out.getvalue())[0]
+                self.assertEqual(item["status"], expected)
+                if expected == "manual_runner_migration":
+                    self.assertIn("with.hosted_runner", item["note"])
                 self.assertEqual(code, int(expected == "apply_error"))
                 self.assertEqual(bool(mutations), expected == "pr_created")
 

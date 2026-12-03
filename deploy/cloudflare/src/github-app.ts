@@ -356,6 +356,17 @@ function looksLikeManagedV4Setup(path: string, content: string): boolean {
   return false;
 }
 
+function needsManualV6RunnerMigration(content: string): boolean {
+  const tags = [...content.matchAll(PUBLIC_WORKFLOW_TAG_REFERENCE)];
+  const tag = tags[0]?.[1];
+  if (tags.length !== 1 || tag === undefined) return false;
+  try {
+    return content === releasedRunnerSwitchV4WorkflowTemplate(tag);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Recognize a released setup-v5 artifact that is not the current bytes.
  *
@@ -975,6 +986,11 @@ export class GitHubSetupService {
       const files = await this.readSetupFiles(repository, installationToken, baseSha);
       const caller = files[SETUP_WORKFLOW_PATH];
       if (caller === v6Caller.content) return { repository, status: "skipped_current" };
+      // The legacy runner switch applied only to trigger resolution. Do not
+      // drop it or apply it automatically to credential-bearing v6 jobs.
+      if (caller !== null && needsManualV6RunnerMigration(caller)) {
+        return { repository, status: "skipped_runner_selection_unverified" };
+      }
       if (!Object.values(files).every((content) => content === null)) {
         if (caller === null || !(await isRecognizedManagedSetupFile(SETUP_WORKFLOW_PATH, caller))) {
           return { repository, status: "skipped_unknown_setup" };

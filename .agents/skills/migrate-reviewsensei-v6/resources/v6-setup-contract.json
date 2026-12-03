@@ -7,7 +7,9 @@
     "merge-focused-v4-caller.yml": "ce69d43119e2573853545edf90e595cda93fc0f4a018ede87aa5b604f6ab7742",
     "released-v5-keyword-rescan-caller.yml": "cea8cc8e3905d30c973a76ec42afb1e999032f63c678e8f78e208ac110e7bbaf",
     "released-v5-pre-recovery-caller.yml": "a1728c81138d371c66b2d2693c3f09972f2e305aa23d16aa7d09e53ca82d9b8f",
-    "sensei-only-v5-caller.yml": "7a8351b7ef5537cc4c9549ae6752a0d7c9e320fee87832966596995c6a0d44e3",
+    "sensei-only-v5-caller.yml": "7a8351b7ef5537cc4c9549ae6752a0d7c9e320fee87832966596995c6a0d44e3"
+  },
+  "manual_runner_predecessors": {
     "released-v4-resolve-trigger-runner-switch.yml": "222c520f06ff3de44d57c5c4176ece68d0682e422c45df121c719438ec415f5e"
   }
 }
