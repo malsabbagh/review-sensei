@@ -24,7 +24,7 @@
         "name": "Reusable v6 runner",
         "path": ".github/workflows/review-sensei-v6.yml",
         "ref": "v6",
-        "notes": "Operator-gated v6 channel for admitted App installations; see docs/installation.md#first-review-on-github and docs/v6-new-install-onboarding.md."
+        "notes": "Standard v6 App installs do not require an enrollment receipt. See docs/installation.md#first-review-on-github for standard and receipt-gated callers."
       },
       {
         "name": "Example caller",

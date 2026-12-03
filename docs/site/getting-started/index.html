@@ -278,7 +278,13 @@ details.path-accordion .accordion-body{padding:0 18px 18px}
         <h4>Setup steps</h4>
         <ol class="steps">
           <li><strong>Provision inference.</strong> For the generated defaults, start Ollama and run <code>ollama pull qwen3.5:4b</code> on the labelled runner. For a hosted backend, select it in <code>.reviewsensei.yml</code>, remove the generated local model or select a compatible one, and configure its secret.</li>
-          <li><strong>Check the channel.</strong> For <code>review-sensei-v6.yml@v6</code> (operator-gated channel), confirm the setup PR's <code># ReviewSensei v6 enrollment receipt:</code> is admitted in <code>V6_NEW_INSTALL_ONBOARDING.activations</code> and the 1-hour drain completed before merging, and keep writes off for the first review. For <code>review-sensei-run.yml@v5</code> (available immediately without operator admission), set <code>github.writes: true</code> and choose <code>github.reviews: advisory</code> for publication without automatic approval.</li>
+          <li><strong>Check the generated caller.</strong> Read the <code>uses:</code> line and headers in the setup PR. Do not add or remove headers yourself.
+            <ul>
+              <li><strong>Standard v6:</strong> <code>review-sensei-v6.yml@v6</code> has no enrollment receipt or one-hour wait. Keep writes off for a read-only first review.</li>
+              <li><strong>Receipt-gated v6:</strong> If the caller includes <code># ReviewSensei v6 enrollment receipt:</code>, wait for the operator to verify its receipt, v5 writer fence and one-hour drain before merging.</li>
+              <li><strong>v5:</strong> For <code>review-sensei-run.yml@v5</code>, set <code>github.writes: true</code> and choose <code>github.reviews: advisory</code> for publication without automatic approval.</li>
+            </ul>
+          </li>
           <li><strong>Open a new, non-draft PR</strong> from the same repository after setup is on the default branch. Use a small text change and check the output for the channel above.</li>
         </ol>
         <div class="command-wrap">
@@ -293,12 +299,12 @@ github:
           <button class="copy" type="button" data-copy="cmd-app" aria-label="Copy v6 policy YAML">Copy</button>
         </div>
         <h4>Cleanup / disable / uninstall</h4>
-        <p style="color:#a4a8a5">For v6, coordinate the <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/v6-new-install-onboarding.md#rollout-sequence">drain and removal</a> with the App operator. Run the generated <strong>Remove ReviewSensei setup</strong> workflow and review its cleanup PR. Remove the installation and unused provider secrets in GitHub settings.</p>
+        <p style="color:#a4a8a5">For receipt-gated v6, coordinate the <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/v6-new-install-onboarding.md#rollout-sequence">drain and removal</a> with the App operator. Run the generated <strong>Remove ReviewSensei setup</strong> workflow and review its cleanup PR. Remove the installation and unused provider secrets in GitHub settings.</p>
       </section>
 
       <section class="path-panel" id="panel-actions" role="tabpanel" aria-labelledby="tab-actions" hidden>
         <h3>Manual Actions setup</h3>
-        <p style="color:#a4a8a5">To install the v5 caller manually, start on a setup branch in a repository that has no caller yet. Use the complete workflow below. The App installation, OIDC and broker are required for the PR session and publication. For v6, use the operator-admitted App proposal.</p>
+        <p style="color:#a4a8a5">To install the v5 caller manually, start on a setup branch in a repository that has no caller yet. Use the complete workflow below. The App installation, OIDC and broker are required for the PR session and publication. For v6, use the App-generated setup proposal; do not copy a caller from another repository.</p>
         <dl class="meta-grid">
           <div class="meta-item"><dt>Execution location</dt><dd>GitHub Actions. For local Ollama use the runner labels <code>self-hosted, linux, x64, ollama</code>.</dd></div>
           <div class="meta-item"><dt>Provider destination</dt><dd>Local Ollama on the runner by default, or the hosted endpoint you select. Use the same model and runner prerequisites as the App setup above.</dd></div>
@@ -356,10 +362,10 @@ review-sensei --version</pre>
           <button class="copy" type="button" data-copy="cmd-cli-pip" aria-label="Copy pip install commands">Copy</button>
         </div>
         <div class="command-wrap">
-          <pre class="command" id="cmd-cli-npm"><!-- release-installation:cli-npm:start -->npx --yes @reviewsensei/cli@0.9.2 --version
+          <pre class="command" id="cmd-cli-npm"><!--email_off--><!-- release-installation:cli-npm:start -->npx --yes @reviewsensei/cli@0.9.2 --version
 npx --yes @reviewsensei/cli@0.9.2 prepare-diff \
   --repository . --base-ref main --head-ref HEAD --output pr.patch
-npx --yes @reviewsensei/cli@0.9.2 --diff pr.patch --format json --output review.json<!-- release-installation:cli-npm:end --></pre>
+npx --yes @reviewsensei/cli@0.9.2 --diff pr.patch --format json --output review.json<!-- release-installation:cli-npm:end --><!--/email_off--></pre>
           <button class="copy" type="button" data-copy="cmd-cli-npm" aria-label="Copy npm launcher commands">Copy</button>
         </div>
         <p style="color:#a4a8a5">With the Python CLI installed, use your base branch in place of <code>main</code> if it differs. Both <code>doctor</code> and <code>plan</code> are offline: <code>plan</code> requires only <code>--diff</code> for a ready local preview (<code>--repository</code>, <code>--pull-request</code>, <code>--base-sha</code>, and <code>--head-sha</code> are optional). A fresh <code>review-sensei doctor --json</code> is expected to exit <code>2</code> with <code>package: pass</code> and <code>automation-admission: action</code> before any session ledger exists; a one-shot local review needs no ledger. See <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/diagnostics.md">session diagnostics</a> only for persistent multi-round local reviews.</p>
