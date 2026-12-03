@@ -1157,18 +1157,17 @@ def _held_mention_calls(
     }
     counts: list[int | None] = []
     for hold in collected.holds:
-        if hold.operation_id != operation_id:
+        if (
+            hold.operation_id != operation_id
+            or (hold.slot_key, hold.generation, hold.lease_epoch, hold.pr_head_sha)
+            not in owners
+        ):
             continue
-        for evidence in hold.missing_evidence:
-            if not evidence.startswith(_MISSING_MENTION_AFTER_CALLS):
-                continue
-            bound = (
-                hold.slot_key,
-                hold.generation,
-                hold.lease_epoch,
-                hold.pr_head_sha,
-            ) in owners
-            counts.append(_MENTION_COST_WITNESSES.get(evidence) if bound else None)
+        counts.extend(
+            _MENTION_COST_WITNESSES.get(e)
+            for e in hold.missing_evidence
+            if e.startswith(_MISSING_MENTION_AFTER_CALLS)
+        )
     return counts
 
 
@@ -1205,7 +1204,11 @@ def _summarize_operation_provider_calls(
             and all(type(count) is int and count == counts[0] for count in counts)
         ):
             return counts[0], False, counts[0]
-        if counts or any(o.operation_id == operation_id for o in collected.owners):
+        if (
+            counts
+            or any(o.operation_id == operation_id for o in collected.owners)
+            or any(h.operation_id == operation_id for h in collected.holds)
+        ):
             return None, True, 1
     dispatches = [
         d
@@ -9597,6 +9600,11 @@ class V6RecoveryEngine:
                     missing_evidence=validated.missing_evidence,
                 )
             pr_result = validated
+            delivery_calls = (
+                None
+                if op_calls_unknown
+                else (op_calls_total or 0) + model_calls_started
+            )
             payload_sha256 = pr_result.payload_sha256
 
             if (
@@ -9692,9 +9700,7 @@ class V6RecoveryEngine:
                         else "current_targeted_reassessment",
                     ),
                     model_calls_started=model_calls_started,
-                    operation_model_calls_total=(
-                        model_calls_started if new_mention_result else op_calls_total
-                    ),
+                    operation_model_calls_total=delivery_calls,
                     operation_model_calls_unknown=op_calls_unknown,
                 )
             if current_intent is not None and (
@@ -9783,11 +9789,7 @@ class V6RecoveryEngine:
                             prior_hint=prior_hint,
                             blocker=head_exc.diagnostic or "v6_pr_head_mismatch",
                             model_calls_started=model_calls_started,
-                            operation_model_calls_total=(
-                                model_calls_started
-                                if new_mention_result
-                                else op_calls_total
-                            ),
+                            operation_model_calls_total=delivery_calls,
                             missing_evidence=(
                                 f"pr_head_match:{request.ownership_proof.pr_head_sha}",
                             ),
@@ -10037,11 +10039,7 @@ class V6RecoveryEngine:
                 reconciled_after_lost_write=reconciled_after_lost_write,
                 detail_comment_ids=detail_cids,
                 detail_resolutions=detail_resolutions,
-                operation_model_calls_total=(
-                    None
-                    if op_calls_unknown
-                    else (op_calls_total or 0) + model_calls_started
-                ),
+                operation_model_calls_total=delivery_calls,
                 published_payloads=pr_result.findings_payload,
             )
         except _UnconfirmedLedgerRecord as exc:

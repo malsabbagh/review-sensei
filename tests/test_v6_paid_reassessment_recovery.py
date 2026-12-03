@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import multiprocessing
 import os
@@ -251,6 +252,34 @@ class PaidReassessmentRecovery(unittest.TestCase):
                 self.assertEqual(
                     replay["outcome"]["operation_model_calls_total"], "unknown"
                 )
+                self.assertEqual(replay["outcome"]["status"], "hold")
+                self.still_pending(replay)
+
+    def test_merge_only_costs_from_authenticated_bound_holds(self):
+        first = self.job("deadline")
+        (hold,) = self.records(first, DurableHoldRecord)
+        witness = hold.missing_evidence[0]
+        comment = next(
+            c
+            for c in first["pr"]["comments"]
+            if hold in extract_v6_record_markers(c["body"])
+        )
+        for fields, expected in [
+            ({"missing_evidence": ("retained_mention_result",)}, 1),
+            ({"slot_key": hold.slot_key.rsplit(":", 1)[0] + ":13"}, 1),
+            ({"missing_evidence": (witness[:-1] + "2",)}, "unknown"),
+        ]:
+            with self.subTest(fields=fields):
+                mixed = copy.deepcopy(first)
+                extra = replace(hold, record_id=hold.record_id + ":other", **fields)
+                mixed["pr"]["comments"].append(
+                    {**comment, "id": 99111, "body": format_v6_record_comment(extra)}
+                )
+                replay = self.job("replay", mixed, 5003)
+                self.assertEqual(
+                    replay["outcome"]["operation_model_calls_total"], expected
+                )
+                self.assertEqual(replay["calls"], [])
                 self.assertEqual(replay["outcome"]["status"], "hold")
                 self.still_pending(replay)
 
