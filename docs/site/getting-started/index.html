@@ -15,7 +15,7 @@
   --amber:#d9a24d;--radius:18px;--shadow:0 24px 70px rgba(0,0,0,.34);
 }
 *{box-sizing:border-box}
-html{scroll-behavior:smooth}
+html{scroll-behavior:smooth;scroll-padding-top:84px}
 body{
   margin:0;color:var(--paper);
   background:linear-gradient(180deg,#08090b 0%,#0a0b0e 48%,#090a0c 100%);
@@ -84,16 +84,17 @@ h4{font-size:14px;margin:20px 0 8px;color:#dedbd2}
 .path-tablist{display:flex;flex-wrap:wrap;gap:7px;border-bottom:1px solid #272c32}
 .path-tab{
   border:1px solid transparent;border-bottom:none;border-radius:8px 8px 0 0;
-  padding:10px 14px;background:transparent;color:#777d78;cursor:pointer;
+  padding:10px 14px;min-height:44px;background:transparent;color:#a4a8a5;cursor:pointer;
   font-size:13px;font-weight:650;margin-bottom:-1px;
 }
-.path-tab.active,.path-tab[aria-selected="true"]{
+.path-tab[aria-selected="true"]{
   background:#171a1e;color:#dedad1;border-color:#2c3137;
 }
 .path-tab:focus-visible{outline:2px solid var(--red-soft);outline-offset:2px}
-.path-panel{display:none;padding:24px 0 8px}
-.path-panel.active{display:block}
-.path-panel[hidden]{display:none !important}
+.path-panel{padding:24px 0 8px;overflow-wrap:anywhere}
+.path-panel[hidden],.copy[hidden]{display:none}
+.path-panel:focus-visible,.matrix-wrap:focus-visible,summary:focus-visible{outline:2px solid var(--red-soft);outline-offset:2px}
+.path-panel a,.troubleshooting a{text-decoration:underline;text-underline-offset:2px}
 .meta-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:12px;margin:20px 0}
 .meta-item{padding:14px 16px;border:1px solid #252a30;border-radius:11px;background:#101216}
 .meta-item dt{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:#777d78;margin:0 0 4px}
@@ -102,15 +103,17 @@ h4{font-size:14px;margin:20px 0 8px;color:#dedbd2}
 .command-wrap{position:relative;margin:12px 0 20px}
 .command{
   background:#07090b;border:1px solid #252a30;border-radius:11px;
-  padding:16px 54px 16px 16px;color:#b7bbb6;
+  padding:16px;color:#b7bbb6;
   font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;
   overflow:auto;white-space:pre-wrap;word-break:break-word;margin:0;
 }
+.command-wrap:has(.copy:not([hidden])) .command{padding-right:66px}
 .copy{
   position:absolute;right:9px;top:9px;border:1px solid #2b3036;background:#121419;
   color:#878d88;border-radius:7px;padding:7px 9px;cursor:pointer;font-size:12px;
 }
 .copy:hover{color:#fff}
+.copy-feedback{display:block;color:var(--jade-bright);font-size:13px}
 .copy:focus-visible{outline:2px solid var(--red-soft);outline-offset:2px}
 .matrix-wrap{overflow-x:auto;margin-top:16px}
 .matrix{width:100%;border-collapse:collapse;font-size:13px;min-width:720px}
@@ -131,16 +134,6 @@ ul.checks strong,ol.steps strong{color:#ece8de}
 .footer{border-top:1px solid #24282d;padding:28px 0 40px;color:#70756f;font-size:12px}
 .footer-inner{display:flex;justify-content:space-between;gap:20px;align-items:center;flex-wrap:wrap}
 .footer-links{display:flex;gap:18px;flex-wrap:wrap}
-.noscript-paths{display:none}
-noscript .noscript-paths{display:block}
-noscript .path-tabs{display:none}
-details.path-accordion{
-  border:1px solid #272c32;border-radius:12px;background:#0d0f12;margin-bottom:12px;
-}
-details.path-accordion summary{
-  padding:14px 18px;cursor:pointer;font-weight:700;color:#dedbd2;list-style:none;
-}
-details.path-accordion .accordion-body{padding:0 18px 18px}
 @media (max-width:980px){
   .nav-links a:not(.nav-cta){display:none}
   .meta-grid,.links-grid{grid-template-columns:1fr}
@@ -164,7 +157,7 @@ details.path-accordion .accordion-body{padding:0 18px 18px}
   </div>
 </header>
 
-<main id="main">
+<main id="main" tabindex="-1">
 <section class="hero">
   <div class="container">
     <div class="eyebrow"><span class="dot"></span> <!-- release-installation:release-heading:start -->Release 0.9.2<!-- release-installation:release-heading:end --> · Three installation routes</div>
@@ -186,7 +179,7 @@ details.path-accordion .accordion-body{padding:0 18px 18px}
       <h2>Setup-v5 control matrix</h2>
       <p>These settings live in <code>.reviewsensei.yml</code> on the default branch. For v6, see the <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/installation.md#first-review-on-github">first-review guide</a>.</p>
     </div>
-    <div class="card matrix-wrap">
+    <div class="card matrix-wrap" role="region" aria-label="Scrollable setup-v5 control matrix" tabindex="0">
       <table class="matrix" aria-label="ReviewSensei operational control matrix">
         <thead>
           <tr>
@@ -258,14 +251,14 @@ details.path-accordion .accordion-body{padding:0 18px 18px}
     </div>
 
     <div class="card path-tabs" id="path-tabs">
-      <div class="path-tablist" role="tablist" aria-label="Installation paths">
-        <button class="path-tab active" role="tab" id="tab-app" aria-selected="true" aria-controls="panel-app" tabindex="0">App-assisted GitHub reviews</button>
-        <button class="path-tab" role="tab" id="tab-actions" aria-selected="false" aria-controls="panel-actions" tabindex="-1">Manual Actions setup</button>
-        <button class="path-tab" role="tab" id="tab-cli" aria-selected="false" aria-controls="panel-cli" tabindex="-1">Local CLI</button>
-      </div>
+      <nav class="path-tablist" aria-label="Installation paths">
+        <a class="path-tab" id="tab-app" href="#panel-app">App-assisted GitHub reviews</a>
+        <a class="path-tab" id="tab-actions" href="#panel-actions">Manual Actions setup</a>
+        <a class="path-tab" id="tab-cli" href="#panel-cli">Local CLI</a>
+      </nav>
 
-      <section class="path-panel active" id="panel-app" role="tabpanel" aria-labelledby="tab-app">
-        <h3>App-assisted GitHub reviews</h3>
+      <section class="path-panel" id="panel-app" aria-labelledby="heading-app">
+        <h3 id="heading-app">App-assisted GitHub reviews</h3>
         <p style="color:#a4a8a5">Select your repository in the <a href="https://github.com/apps/reviewsensei">ReviewSensei GitHub App</a>. Inspect the generated caller, cleanup workflow and root policy in the setup PR. Review execution runs in your repository's Actions.</p>
         <dl class="meta-grid">
           <div class="meta-item"><dt>Execution location</dt><dd>Your repository's GitHub Actions runners — <code>ubuntu-latest</code> (cloud) or labelled self-hosted runner (<code>self-hosted, linux, x64, ollama</code>) for local mode.</dd></div>
@@ -296,14 +289,15 @@ github:
   automatic_reviews: true
   writes: false
 </pre>
-          <button class="copy" type="button" data-copy="cmd-app" aria-label="Copy v6 policy YAML">Copy</button>
+          <button class="copy" type="button" hidden data-copy="cmd-app" aria-label="Copy v6 policy YAML">Copy</button>
         </div>
+        <p><a href="#first-review-help">Troubleshoot a first review</a></p>
         <h4>Cleanup / disable / uninstall</h4>
-        <p style="color:#a4a8a5">For receipt-gated v6, coordinate the <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/v6-new-install-onboarding.md#rollout-sequence">drain and removal</a> with the App operator. Run the generated <strong>Remove ReviewSensei setup</strong> workflow and review its cleanup PR. Remove the installation and unused provider secrets in GitHub settings.</p>
+        <p style="color:#a4a8a5">For receipt-gated v6, coordinate the <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/v6-new-install-onboarding.md#rollout-sequence">drain and removal</a> with the App operator. Run the generated <strong>Remove ReviewSensei setup</strong> workflow and review its cleanup PR. Remove this repository from the installation (or uninstall for all selected repositories only if intended). Remove secrets only if no other workflow needs them. Existing PR reviews, comments, and artifacts are not erased by uninstalling.</p>
       </section>
 
-      <section class="path-panel" id="panel-actions" role="tabpanel" aria-labelledby="tab-actions" hidden>
-        <h3>Manual Actions setup</h3>
+      <section class="path-panel" id="panel-actions" aria-labelledby="heading-actions">
+        <h3 id="heading-actions">Manual Actions setup</h3>
         <p style="color:#a4a8a5">To install the v5 caller manually, start on a setup branch in a repository that has no caller yet. Use the complete workflow below. The App installation, OIDC and broker are required for the PR session and publication. For v6, use the App-generated setup proposal; do not copy a caller from another repository.</p>
         <dl class="meta-grid">
           <div class="meta-item"><dt>Execution location</dt><dd>GitHub Actions. For local Ollama use the runner labels <code>self-hosted, linux, x64, ollama</code>.</dd></div>
@@ -317,7 +311,7 @@ github:
           <pre class="command" id="cmd-actions">mkdir -p .github/workflows
 curl --fail --location --output .github/workflows/review-sensei-review.yml \
   https://raw.githubusercontent.com/malsabbagh/review-sensei/40b4f52face3402fc3a9cd51387bde7cf53c3951/examples/github-actions/review-sensei-review.yml</pre>
-          <button class="copy" type="button" data-copy="cmd-actions" aria-label="Copy v5 caller retrieval commands">Copy</button>
+          <button class="copy" type="button" hidden data-copy="cmd-actions" aria-label="Copy v5 caller retrieval commands">Copy</button>
         </div>
         <p style="color:#a4a8a5">The downloaded caller invokes <code>review-sensei-run.yml@v5</code> with the required inputs and permissions. Save the following as <code>.reviewsensei.yml</code> at the repository root.</p>
         <div class="command-wrap">
@@ -329,22 +323,23 @@ github:
   automatic_reviews: true
   writes: true
   reviews: advisory</pre>
-          <button class="copy" type="button" data-copy="cmd-v5-policy" aria-label="Copy v5 policy YAML">Copy</button>
+          <button class="copy" type="button" hidden data-copy="cmd-v5-policy" aria-label="Copy v5 policy YAML">Copy</button>
         </div>
         <details><summary>Optional workstation diagnostics</summary>
         <p>The Actions workflow installs its own runtime. To inspect your local CLI in an activated Python virtual environment, run these commands.</p>
         <div class="command-wrap">
           <pre class="command" id="cmd-actions-install"><!-- release-installation:actions-pip:start -->pip install review-sensei==0.9.2<!-- release-installation:actions-pip:end -->
 review-sensei doctor --json</pre>
-          <button class="copy" type="button" data-copy="cmd-actions-install" aria-label="Copy package install commands">Copy</button>
+          <button class="copy" type="button" hidden data-copy="cmd-actions-install" aria-label="Copy package install commands">Copy</button>
         </div>
         </details>
+        <p><a href="#first-review-help">Troubleshoot a first review</a></p>
         <h4>Cleanup / disable / uninstall</h4>
-        <p style="color:#a4a8a5">Delete or disable the workflow file and remove repository variables and secrets.</p>
+        <p style="color:#a4a8a5">Disable the caller in Actions to stop future runs, or remove it in a PR. Remove its policy, variables, and secrets only if unused. Existing reviews, repository learnings and retained Actions artifacts are separate from the caller.</p>
       </section>
 
-      <section class="path-panel" id="panel-cli" role="tabpanel" aria-labelledby="tab-cli" hidden>
-        <h3>Local CLI</h3>
+      <section class="path-panel" id="panel-cli" aria-labelledby="heading-cli">
+        <h3 id="heading-cli">Local CLI</h3>
         <p style="color:#a4a8a5">Start Ollama and run <code>ollama pull qwen3.5:4b</code> on your workstation. Use the published Python CLI in a virtual environment, or prefix each command with the versioned npm launcher. Run the review commands on a branch with a committed change relative to <code>main</code>.</p>
         <dl class="meta-grid">
           <div class="meta-item"><dt>Execution location</dt><dd>Your workstation. Python 3.11+ or Node.js 22+. External <code>git</code> required for <code>prepare-diff</code>.</dd></div>
@@ -359,47 +354,48 @@ review-sensei doctor --json</pre>
 source .venv/bin/activate
 <!-- release-installation:cli-pip:start -->python -m pip install review-sensei==0.9.2<!-- release-installation:cli-pip:end -->
 review-sensei --version</pre>
-          <button class="copy" type="button" data-copy="cmd-cli-pip" aria-label="Copy pip install commands">Copy</button>
+          <button class="copy" type="button" hidden data-copy="cmd-cli-pip" aria-label="Copy pip install commands">Copy</button>
         </div>
         <div class="command-wrap">
           <pre class="command" id="cmd-cli-npm"><!--email_off--><!-- release-installation:cli-npm:start -->npx --yes @reviewsensei/cli@0.9.2 --version
 npx --yes @reviewsensei/cli@0.9.2 prepare-diff \
   --repository . --base-ref main --head-ref HEAD --output pr.patch
 npx --yes @reviewsensei/cli@0.9.2 --diff pr.patch --format json --output review.json<!-- release-installation:cli-npm:end --><!--/email_off--></pre>
-          <button class="copy" type="button" data-copy="cmd-cli-npm" aria-label="Copy npm launcher commands">Copy</button>
+          <button class="copy" type="button" hidden data-copy="cmd-cli-npm" aria-label="Copy npm launcher commands">Copy</button>
         </div>
         <p style="color:#a4a8a5">With the Python CLI installed, use your base branch in place of <code>main</code> if it differs. Both <code>doctor</code> and <code>plan</code> are offline: <code>plan</code> requires only <code>--diff</code> for a ready local preview (<code>--repository</code>, <code>--pull-request</code>, <code>--base-sha</code>, and <code>--head-sha</code> are optional). A fresh <code>review-sensei doctor --json</code> is expected to exit <code>2</code> with <code>package: pass</code> and <code>automation-admission: action</code> before any session ledger exists; a one-shot local review needs no ledger. See <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/diagnostics.md">session diagnostics</a> only for persistent multi-round local reviews.</p>
         <div class="command-wrap">
           <pre class="command" id="cmd-cli-plan">review-sensei prepare-diff --repository . --base-ref main --head-ref HEAD --output pr.patch
 review-sensei plan --diff pr.patch --json</pre>
-          <button class="copy" type="button" data-copy="cmd-cli-plan" aria-label="Copy plan commands">Copy</button>
+          <button class="copy" type="button" hidden data-copy="cmd-cli-plan" aria-label="Copy plan commands">Copy</button>
         </div>
         <div class="command-wrap">
           <pre class="command" id="cmd-cli-review">review-sensei --diff pr.patch --format json --output review.json</pre>
-          <button class="copy" type="button" data-copy="cmd-cli-review" aria-label="Copy review command">Copy</button>
+          <button class="copy" type="button" hidden data-copy="cmd-cli-review" aria-label="Copy review command">Copy</button>
         </div>
+        <p><a href="#first-review-help">Troubleshoot a first review</a></p>
         <h4>Cleanup / disable / uninstall</h4>
-        <p style="color:#a4a8a5"><code>pip uninstall review-sensei</code> and delete local artifacts.</p>
+        <p style="color:#a4a8a5">To remove the Python CLI, run <code>python -m pip uninstall review-sensei</code> in the environment where you installed it. The one-shot npm launcher needs no repository workflow or App removal. Keep or remove the <code>pr.patch</code> and <code>review.json</code> files you created according to your retention policy; uninstalling does not erase them or a provider’s records.</p>
       </section>
     </div>
 
-    <noscript>
-      <div class="noscript-paths">
-        <p class="note" style="margin-top:24px"><strong>JavaScript is disabled.</strong> Expand each path below.</p>
-        <details class="path-accordion" open>
-          <summary>App-assisted GitHub reviews</summary>
-          <div class="accordion-body"><p style="color:#a4a8a5">Install the App on your repository, provision a runner and model, and inspect the caller channel in the setup PR. Follow the <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/installation.md#first-review-on-github">v5 or v6 first-review steps</a>.</p></div>
-        </details>
-        <details class="path-accordion">
-          <summary>Manual Actions setup</summary>
-          <div class="accordion-body"><p style="color:#a4a8a5">Use the <a href="https://github.com/malsabbagh/review-sensei/blob/40b4f52face3402fc3a9cd51387bde7cf53c3951/examples/github-actions/review-sensei-review.yml">complete v5 caller</a> with the App and broker. The optional workstation CLI installs with <code><!-- release-installation:fallback-actions:start -->pip install review-sensei==0.9.2<!-- release-installation:fallback-actions:end --></code>.</p></div>
-        </details>
-        <details class="path-accordion">
-          <summary>Local CLI</summary>
-          <div class="accordion-body"><p style="color:#a4a8a5">Start local Ollama, pull <code>qwen3.5:4b</code>, and use <code><!-- release-installation:fallback-cli:start -->npx --yes @reviewsensei/cli@0.9.2<!-- release-installation:fallback-cli:end --></code> to run <code>prepare-diff</code> and then <code>--diff pr.patch --format json --output review.json</code>. See <a href="https://github.com/malsabbagh/review-sensei/blob/main/README.md#review-a-local-branch">Review a local branch</a> for the Python commands.</p></div>
-        </details>
-      </div>
-    </noscript>
+    <article class="card troubleshooting" id="first-review-help" aria-labelledby="help-title">
+      <div class="kicker">Troubleshooting</div>
+      <h3 id="help-title">Why didn't my first review appear?</h3>
+      <p>Start with the caller on your default branch and the Actions summary for the current PR head. These checks do not need a new model call, a token exchange, or a change to your write settings.</p>
+      <dl>
+        <dt><strong>No review job, or the job is queued</strong></dt>
+        <dd>Check whether the PR is a draft, from another repository, or still on an older head. A draft or ineligible event is not an install failure. For an eligible PR, compare the caller's requested runner labels with an online runner and check <code>github.automatic_reviews</code> in the trusted root <code>.reviewsensei.yml</code>. Do not grant a fork more permissions to force a run. The matching job should start on the intended runner.</dd>
+        <dt><strong>Run completed, but there is no PR comment, approval, or artifact</strong></dt>
+        <dd>Compare the run SHA to the current PR head. A read-only v6 run puts the review in its Actions summary; a v5 caller with writes off skips its review jobs. An advisory policy does not approve, a partial review cannot approve, and diagnostic artifacts are opt-in. Check the <a href="#matrix">control matrix</a> and the <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/approval-recovery.md">approval and coverage diagnostics</a> before changing any policy.</dd>
+        <dt><strong>Runner started, but the model or credential is unavailable</strong></dt>
+        <dd>Read the run’s sanitized diagnostic and compare the selected backend and model in the default-branch policy with the model actually available on that runner. For hosted inference, check that the matching Actions <em>secret name</em> exists for this repository; do not print its value or put it in a repository variable or YAML. For a local review, check the environment where the CLI actually runs. If the model is unsupported or rejected by a strict policy, select a model and route that satisfy the existing policy, then recheck the effective configuration; do not turn off the policy. <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/installation.md#diagnose-installation-and-preview-a-review">Offline doctor and plan checks</a> can confirm configuration but not live provider access.</dd>
+        <dt><strong>A mention gets no reply</strong></dt>
+        <dd>Check the trusted policy’s <code>github.mentions</code> and <code>github.writes</code> settings and whether the caller accepts this event and actor. A disabled conversation or unauthorized author is an expected no-reply outcome, not a reason to grant more permissions. See <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/installation.md#canonical-mention-handle-and-caller-upgrades">mention and caller guidance</a>.</dd>
+        <dt><strong>Local command not found, or npm reports the wrong platform package</strong></dt>
+        <dd>This guide targets <code><!-- release-installation:fallback-actions:start -->review-sensei 0.9.2<!-- release-installation:fallback-actions:end --></code>. Run <code>review-sensei --version</code> in the environment where you intend to review and compare the version number. If you installed into a different Python environment, activate the intended one and use the <a href="#cmd-cli-pip">pinned Python instructions</a>. For <code><!--email_off--><!-- release-installation:fallback-cli:start -->@reviewsensei/cli@0.9.2<!-- release-installation:fallback-cli:end --><!--/email_off--></code>, check the <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/installation.md#from-npm-launcher">OS, architecture and native-package requirements</a>; the launcher and platform package must have matching versions. Verify the version before running inference.</dd>
+      </dl>
+    </article>
   </div>
 </section>
 
@@ -434,49 +430,89 @@ review-sensei plan --diff pr.patch --json</pre>
 
 <script>
 (function(){
-  const tabs = Array.from(document.querySelectorAll(".path-tab"));
-  const panels = {
-    "tab-app": document.getElementById("panel-app"),
-    "tab-actions": document.getElementById("panel-actions"),
-    "tab-cli": document.getElementById("panel-cli")
-  };
-  function selectTab(tab){
-    tabs.forEach(t=>{
-      const selected = t === tab;
-      t.classList.toggle("active", selected);
-      t.setAttribute("aria-selected", selected ? "true" : "false");
-      t.setAttribute("tabindex", selected ? "0" : "-1");
-      const panel = panels[t.id];
-      if(panel){ panel.classList.toggle("active", selected); panel.hidden = !selected; }
+  // The native links and all complete sections work until enhancement is ready.
+  const tablist = document.querySelector(".path-tablist");
+  const tabs = Array.from(tablist.querySelectorAll("a.path-tab"));
+  const panels = tabs.map(tab => document.getElementById(tab.hash.slice(1)));
+  if (!tabs.length || panels.some(panel => !panel)) return;
+
+  function activate(index) {
+    tabs.forEach((tab, i) => {
+      tab.setAttribute("aria-selected", String(i === index));
+      tab.tabIndex = i === index ? 0 : -1;
+      panels[i].hidden = i !== index;
     });
-    tab.focus();
   }
-  function selectLinkedPanel(){
-    const hash = window.location.hash;
-    const tab = tabs.find(t => "#" + t.getAttribute("aria-controls") === hash || "#" + t.id === hash);
-    if(tab) selectTab(tab);
+  function revealFragment() {
+    const target = document.getElementById(location.hash.slice(1));
+    if (!target) return false;
+    const index = tabs.findIndex((tab, i) => tab === target || panels[i].contains(target));
+    if (index < 0) return false;
+    activate(index);
+    for (let ancestor = target; ancestor; ancestor = ancestor.parentElement) {
+      if (ancestor.tagName === "DETAILS") ancestor.open = true;
+    }
+    // Native navigation may have targeted a hidden panel before it was revealed.
+    if (!target.hasAttribute("tabindex") && !target.matches("a[href],button,summary")) {
+      target.tabIndex = -1;
+    }
+    target.focus({preventScroll: true});
+    target.scrollIntoView();
+    return true;
   }
-  selectLinkedPanel();
-  window.addEventListener("hashchange", selectLinkedPanel);
-  tabs.forEach((tab,i)=>{
-    tab.addEventListener("click", ()=>selectTab(tab));
-    tab.addEventListener("keydown", e=>{
-      if(e.key==="ArrowRight"){e.preventDefault();selectTab(tabs[(i+1)%tabs.length]);}
-      if(e.key==="ArrowLeft"){e.preventDefault();selectTab(tabs[(i-1+tabs.length)%tabs.length]);}
-      if(e.key==="Home"){e.preventDefault();selectTab(tabs[0]);}
-      if(e.key==="End"){e.preventDefault();selectTab(tabs[tabs.length-1]);}
+  tabs.forEach((tab, i) => {
+    tab.setAttribute("role", "tab");
+    tab.setAttribute("aria-controls", panels[i].id);
+    panels[i].setAttribute("role", "tabpanel");
+    panels[i].setAttribute("aria-labelledby", tab.id);
+    panels[i].tabIndex = 0;
+    // Keep the fragment, selection and keyboard focus in agreement, without jumping to the panel.
+    function choose(index) {
+      activate(index);
+      tabs[index].focus();
+      history.replaceState(history.state, "", tabs[index].hash);
+    }
+    tab.addEventListener("click", event => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+      event.preventDefault();
+      choose(i);
+    });
+    tab.addEventListener("keydown", event => {
+      let next;
+      switch(event.key) {
+        case "ArrowRight": next = (i + 1) % tabs.length; break;
+        case "ArrowLeft": next = (i + tabs.length - 1) % tabs.length; break;
+        case "Home": next = 0; break;
+        case "End": next = tabs.length - 1; break;
+        case " ": next = i; break;
+        default: return;
+      }
+      event.preventDefault();
+      choose(next);
     });
   });
-  document.querySelectorAll(".copy").forEach(btn=>{
-    btn.addEventListener("click", async ()=>{
-      const target = document.getElementById(btn.dataset.copy);
-      if(!target) return;
-      try{
-        await navigator.clipboard.writeText(target.textContent.trim());
-        btn.textContent = "Copied";
-        setTimeout(()=>{ btn.textContent = "Copy"; }, 1200);
-      }catch{ btn.textContent = "Select"; }
+  tablist.setAttribute("role", "tablist");
+  if (!revealFragment()) activate(0);
+  window.addEventListener("hashchange", event => {
+    if (event.newURL === location.href) revealFragment();
+  });
+
+  document.querySelectorAll("button[data-copy]").forEach(button => {
+    const command = document.getElementById(button.dataset.copy);
+    if (!command || !navigator.clipboard || !navigator.clipboard.writeText) return;
+    const feedback = document.createElement("span");
+    feedback.className = "copy-feedback";
+    feedback.setAttribute("role", "status");
+    button.after(feedback);
+    button.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(command.textContent.trim());
+        feedback.textContent = "Copied to clipboard.";
+      } catch {
+        feedback.textContent = "Couldn’t copy. Select the command text and copy it manually.";
+      }
     });
+    button.hidden = false;
   });
 })();
 </script>
