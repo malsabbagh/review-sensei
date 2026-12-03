@@ -16,7 +16,13 @@ from review_sensei_github.v6_reassessment_evidence import (
 )
 from review_sensei_github.v6_recovery_ledger import (
     UnresolvedResultRecord,
+    canonical_sha256,
     extract_v6_record_markers,
+)
+from review_sensei_github.v6_reply_reassessment import (
+    V6PendingFinding,
+    V6ReassessmentContext,
+    reassess_v6_human_reply,
 )
 
 from review_sensei.errors import ReviewInputError
@@ -48,6 +54,58 @@ class EncodingTests(unittest.TestCase):
             "filé": "\r\n" * 7 + "no final newline",
         }
         self.assertEqual(_decode(dictionary_patches(src)), src)
+
+    def test_mixed_findings_do_not_borrow_each_others_witness_sets(self):
+        f1 = V6PendingFinding(
+            "a" * 64, "a", "Confirm both validators.", required_paths=("b",)
+        )
+        f2 = V6PendingFinding("b" * 64, "c", "Confirm the written record.")
+        witnesses = {p: "+current code " + p for p in ("a", "b", "c")}
+        context = V6ReassessmentContext(
+            HEAD_A,
+            "b" * 40,
+            (f1, f2),
+            {p: "@@ -0,0 +1 @@\n" + line + "\n" for p, line in witnesses.items()},
+            _REPLY,
+            immutable_evidence=True,
+        )
+
+        class Provider:
+            name = "fixture"
+            model = "fixture"
+
+            def complete(inner, request):
+                frame = json.loads(request.prompt.split("\n", 1)[1])
+                self.assertEqual(
+                    [it["required_paths"] for it in frame["pending_findings"]],
+                    [["a", "b"], ["c"]],
+                )
+                return ProviderResponse(
+                    provider="fixture",
+                    text=json.dumps(
+                        {
+                            "group_sha256": frame["group_sha256"],
+                            "reply_body": "Checked the three exact inputs together.",
+                            "assessments": [
+                                {
+                                    "fingerprint": f.fingerprint,
+                                    "disposition": "addressed",
+                                    "rationale": _REPLY,
+                                    "reply_excerpt": _REPLY,
+                                    "diff_excerpt": witnesses[f.path],
+                                    "path_witnesses": {
+                                        p: witnesses[p] for p in f.evidence_paths
+                                    },
+                                }
+                                for f in (f1, f2)
+                            ],
+                        }
+                    ),
+                )
+
+        result = reassess_v6_human_reply(provider=Provider(), context=context)
+        self.assertEqual(result.cleared_fingerprints, (f1.fingerprint, f2.fingerprint))
+        self.assertEqual(result.provider_calls, 1)
 
     def test_call_and_aggregate_prompt_limits_preflight_before_any_part(self):
         data = {
@@ -247,7 +305,10 @@ class JointReassessmentCLI(_Wave2BHarness):
             and r.operation_id.endswith("issue_reply:729")
         ]
         self.assertEqual(records[0]["joint_evidence_sha256"], self.joint)
-        self.assertEqual(records[0]["target"]["file_evidence_sha256"], self.joint)
+        self.assertEqual(
+            records[0]["target"]["file_evidence_sha256"],
+            canonical_sha256([_A, "".join(self.fragments[_A])]),
+        )
         self.assertEqual(dict(records[0]["assessments"][0]["path_witnesses"]), _WITNESS)
 
     def test_unchecked_last_part_cannot_reach_joint_or_clear(self):

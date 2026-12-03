@@ -1465,7 +1465,8 @@ def _validate_single_assessment(
             or any(
                 not isinstance(raw[path], str)
                 or len(raw[path].strip()) < MIN_DIFF_EXCERPT_CHARS
-                or len(raw[path].encode()) > MAX_EXCERPT_BYTES
+                or utf8_size(raw[path], label="joint evidence witness")
+                > MAX_EXCERPT_BYTES
                 or "<!-- reviewsensei:" in raw[path]
                 or not quotes_changed_code(
                     raw[path], file_diffs[path], MIN_DIFF_EXCERPT_CHARS
@@ -1507,7 +1508,7 @@ def _validate_provider_reassessment(
     human_reply: str,
     file_diffs: Mapping[str, str],
     provider_calls: int,
-    joint_paths: tuple[str, ...] = (),
+    joint: bool = False,
 ) -> V6ReassessmentOutcome:
     raw_assessments = raw_json.get("assessments")
     if not isinstance(raw_assessments, list) or len(raw_assessments) > max(
@@ -1566,7 +1567,7 @@ def _validate_provider_reassessment(
             continue
         assessment, downgraded = _validate_single_assessment(
             raw_item,
-            joint_paths=joint_paths,
+            joint_paths=finding.evidence_paths if joint else (),
             finding=finding,
             human_reply=human_reply,
             file_diffs=file_diffs,
@@ -1726,7 +1727,7 @@ def reassess_v6_human_reply(
             head=context.head_sha,
             base=context.base_sha,
             findings=[
-                {**f.to_dict(), "required_paths": list(required)}
+                {**f.to_dict(), "required_paths": list(f.evidence_paths)}
                 for f in context.pending_findings
             ],
             reply=reply_text,
@@ -1745,7 +1746,7 @@ def reassess_v6_human_reply(
         human_reply=reply_text,
         file_diffs=file_diffs,
         provider_calls=tracker.provider_calls,
-        joint_paths=required if joint else (),
+        joint=joint,
     )
     return (
         replace(outcome, joint_evidence_sha256=parsed["group_sha256"])
