@@ -7,12 +7,17 @@ import ssl
 from collections.abc import Callable, Mapping
 from http.client import HTTPException, HTTPResponse
 from typing import Any
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 import certifi
 
 from ..decision_configuration import REMOTE_DECISION_ROUTES, DecisionConfiguration
+from ..decision_diagnostics import (
+    DecisionAnswerError,
+    DecisionReason,
+    DecisionUnavailable,
+)
 from ..decision_execution import DecisionExecution
 from ..decision_provider import canonical
 from ..errors import ProviderError, ReviewInputError
@@ -102,7 +107,10 @@ class _DecisionHTTP:
                     timeout=timeout,
                 ) as response:
                     if getattr(response, "status", 200) != 200:
-                        raise ProviderError("decision HTTP response was unsuccessful")
+                        raise DecisionUnavailable(
+                            DecisionReason.HTTP_ERROR,
+                            "decision HTTP response was unsuccessful",
+                        )
                     raw = read_bounded_body(
                         response, maximum, label="decision response"
                     )
@@ -110,10 +118,29 @@ class _DecisionHTTP:
                     if isinstance(response, HTTPResponse) and response.length:
                         raise ProviderError("decision HTTP response was truncated")
                     return raw.decode("utf-8", errors="strict")
-            except (URLError, OSError, UnicodeError, HTTPException) as exc:
-                raise ProviderError("decision transport unavailable") from exc
+            except HTTPError as exc:
+                exc.close()
+                raise DecisionUnavailable(
+                    DecisionReason.HTTP_ERROR, "decision HTTP response was unsuccessful"
+                ) from exc
+            except UnicodeError as exc:
+                raise DecisionAnswerError(DecisionReason.INVALID_RESPONSE) from exc
+            except (URLError, OSError, HTTPException) as exc:
+                cause = exc.reason if isinstance(exc, URLError) else exc
+                reason = (
+                    DecisionReason.TRANSPORT_TIMEOUT
+                    if isinstance(cause, TimeoutError)
+                    else DecisionReason.TRANSPORT_ERROR
+                )
+                raise DecisionUnavailable(
+                    reason, "decision transport unavailable"
+                ) from exc
 
-        return strict_json(execution.execute(body, send))
+        raw = execution.execute(body, send)
+        try:
+            return strict_json(raw)
+        except ReviewInputError as exc:
+            raise DecisionAnswerError(DecisionReason.INVALID_RESPONSE) from exc
 
     def _bind(self, request: ReviewDecisionRequest) -> None:
         if request.provider != self.name or request.model != self.model:
@@ -252,6 +279,16 @@ class _SystemOneDecisionProvider(_RemoteDecisionHTTP):
             **self._routing(),
         }
         value = self._send(payload, execution)
+        try:
+            return self._decode(request, value)
+        except DecisionAnswerError:
+            raise
+        except (ReviewInputError, ValueError, TypeError) as exc:
+            raise DecisionAnswerError(DecisionReason.INVALID_RESPONSE) from exc
+
+    def _decode(
+        self, request: ReviewDecisionRequest, value: object
+    ) -> ReviewDecisionResponse:
         if not isinstance(value, dict) or not isinstance(value.get("answers"), dict):
             raise ReviewInputError("SystemOne decision envelope is incomplete")
         direct = self.name == "cloud-ollama"
@@ -259,6 +296,12 @@ class _SystemOneDecisionProvider(_RemoteDecisionHTTP):
             raise ReviewInputError("Ollama Cloud decision model conflicts")
         answers = []
         for name, answer in value["answers"].items():
+            if (
+                name in {q.name for q in request.questions}
+                and isinstance(answer, dict)
+                and answer.get("type") == "refusal"
+            ):
+                raise DecisionAnswerError(DecisionReason.REFUSAL)
             if not isinstance(answer, dict) or answer.get("type") != "choice":
                 raise ReviewInputError("SystemOne decision refused or is incomplete")
             probabilities = answer.get("probabilities")

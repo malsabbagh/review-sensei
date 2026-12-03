@@ -6,6 +6,7 @@ import json
 import re
 import unittest
 from dataclasses import replace
+from unittest.mock import patch
 
 from review_sensei.budgets import ReviewWorkBudgets
 from review_sensei.context import ReviewContextCache
@@ -291,6 +292,9 @@ class ReviewDecisionEngineTests(unittest.TestCase):
             run.result.decision_pass["candidates"][-1]["status"], "unprocessed"
         )
         self.assertEqual(run.result.review_status, "partial")
+        self.assertEqual(
+            run.result.decision_pass["unprocessed_reasons"], {"budget_exhausted": 1}
+        )
 
     def test_unknown_output_reservation_is_not_refunded_for_later_batch(self):
         originals = [comment(body=f"Distinct concern {i}.") for i in range(4)]
@@ -306,6 +310,32 @@ class ReviewDecisionEngineTests(unittest.TestCase):
         self.assertEqual(run.result.decision_pass["output_reserved"], 8192)
         self.assertEqual([c.to_dict() for c in run.result.comments], originals)
         self.assertEqual(run.result.review_status, "partial")
+
+        self.assertEqual(
+            run.result.decision_pass["unprocessed_reasons"],
+            {"unclassified": 3, "budget_exhausted": 1},
+        )
+
+    def test_diagnostic_cannot_evict_near_limit_legacy_receipt(self):
+        def run():
+            tracker = ResourceBudgetTracker(ResourceBudget(), monotonic=lambda: 0.0)
+            return (
+                self.service(ReviewFixture(), DecisionFixture(failure="transport"))
+                .run(self.request(), tracker=tracker)
+                .result
+            )
+
+        result = run()
+        legacy = dict(result.decision_pass, schema_version="1.0")
+        del legacy["unprocessed_reasons"]
+        with patch(
+            "review_sensei.review_decision.MAX_RECEIPT_BYTES",
+            len(canonical(legacy).encode()),
+        ):
+            near_limit = run()
+        self.assertEqual(near_limit.review_status, "partial")
+        self.assertEqual(near_limit.comments, result.comments)
+        self.assertEqual(near_limit.decision_pass, legacy)
 
     def test_oversized_extension_output_stops_later_dispatch_and_retains_charges(self):
         for unknown_first in (False, True):
@@ -376,6 +406,9 @@ class ReviewDecisionEngineTests(unittest.TestCase):
         self.assertEqual(run.outcome.provider_calls, 2)
         self.assertEqual(run.result.review_status, "partial")
         self.assertTrue(run.result.comments[0].blocks_approval)
+        self.assertEqual(
+            run.result.decision_pass["unprocessed_reasons"], {"deadline_exceeded": 1}
+        )
 
     def test_malformed_incomplete_and_transport_failures_retain_candidates(self):
         for failure in ("malformed", "incomplete", "transport"):

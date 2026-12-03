@@ -12,6 +12,25 @@ and the next step. A requested verification uses the configured review provider
 for at most one targeted batch. Original comments, blocking proposals and human
 dispositions survive. Model agreement and confidence are not evidence or approval.
 
+## Diagnosing a partial local review
+
+In the CLI JSON result, `decision_pass.unprocessed_reasons` counts **candidates**,
+not requests. One rejected decision batch can leave three candidates unprocessed.
+`transport_timeout` means the transport reported a timeout; `deadline_exceeded`
+means the host observed an expired work allowance, even if bytes arrived.
+`refusal` identifies a native System One refusal to a question sent;
+`invalid_response` means the reply could not be decoded or validated.
+Other closed reasons identify an unsuccessful HTTP request, transport failure, a
+budget or packet-size limit, incomplete primary analysis, or an unclassified
+adapter failure. Rejected wire data, credentials and exception text are not
+stored. The candidate, its original blocking status and human review are retained;
+diagnostics never retry, switch providers or authorize approval.
+
+The optional counts appear on v1.1 receipts only. Legacy v1.0 receipts, a
+decision pass that assessed all candidates and a receipt too close to its size
+bound may omit them. An incomplete status, elapsed time, call count or byte
+count alone does not establish why a past request failed.
+
 ## Configuration
 
 Add a `decision` section to the same trusted `.reviewsensei.yml` consumed by the

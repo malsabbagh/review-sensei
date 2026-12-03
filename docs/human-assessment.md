@@ -108,13 +108,34 @@ finding stays pending, and normal approval policy still applies. This is not
 the remaining findings. Activation requires a reviewed v6 package and workflow
 cutoff; it is not a claim about older installed versions.
 
+## Continue through many findings without naming a target
+
+On a current v6 review with a verified base and head, an ordinary authorized
+`@sensei` reply takes the next turn through the pending human findings. Each
+turn admits up to the existing per-request finding allowance, **not** a limit
+on the whole PR. If complete evidence for a group cannot fit, the runner tries
+a smaller group without starting a model call. An individually unassessable
+finding is reported and stays open; it does not hide the findings after it.
+The reply says how many were assessed, cleared and still pending.
+
+A distinct authorized reply continues from the last **delivered** turn for
+that exact review. Rerunning the same delivery reuses its saved result and
+original call count. If a preceding turn has a saved result but no confirmed
+delivery receipt, replay that original delivery before starting another turn.
+An uncertain dispatch without a saved result still holds.
+The PR stores the visited finding IDs and their review, base and remaining
+inventory bindings. Visiting is not clearing: only supported, confirmed
+dispositions remove findings. A new review starts its own traversal; once a
+pass ends, still-open findings can be revisited. Review Sensei does not schedule
+new model calls on its own or approve because a window is exhausted.
+
 ## Keep the workflows distinct
 
 | Action | Meaning |
 | --- | --- |
 | Ordinary discussion | Selected chat context: at most twenty messages, up to 1,024 bytes per message. It is not a complete feedback archive. |
 | Human reassessment | Complete admitted factual source and complete required current patches, validated against existing pending finding identities. |
-| Explicit targeted reassessment | V6 single-finding command on the current commit; scopes dispatch while preserving all other obligations. Ordered multi-comment selection and fair continuation require separate workflow integration. |
+| Explicit targeted reassessment | V6 single-finding command on the current commit; scopes dispatch while preserving all other obligations. This does not advance the untargeted turn. |
 | Broader discovery | A separate bounded discovery wave under trusted unified/automatic-review/write policy; omission cannot retire an earlier concern. |
 | Session disposition | A maintainer decision bound to the session/finding/head; it grants no blanket human-completion or approval authority. |
 | Thread resolution | Conversation state; independently maintained human obligations remain until valid reassessment. |
