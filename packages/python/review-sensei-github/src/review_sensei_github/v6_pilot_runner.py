@@ -834,6 +834,8 @@ class V6PilotRunner:
                 "approval_human_thread_open": "An unresolved App thread needs a human decision.",
                 "approval_thread_classification_unverified": "The original classification of an open App thread could not be verified.",
                 "approval_write_outcome_unverified": "The approval write has no verified native receipt. Reconcile the recorded intent before any further write.",
+                "v6_reassessment_target_unauthorized": "The reply was delivered, but repository write access for the targeted reassessment source could not be confirmed before activating clearance.",
+                "v6_reassessment_target_result_unverified": "The reply was delivered, but the targeted reassessment could not be verified against the current review inventory before activating clearance.",
             }
             details = "\n".join(
                 guidance[code]
@@ -2594,6 +2596,16 @@ class V6PilotRunner:
                         else None
                     )
                 ),
+                targeted_reassessment=(
+                    config.workflow_operation.targeted_reassessment
+                    if config.workflow_operation is not None
+                    else False
+                ),
+                verify_targeted_reassessment=(
+                    config.workflow_operation.verify_targeted_result
+                    if config.workflow_operation is not None
+                    else None
+                ),
                 base_sha=config.base_sha,
                 policy_digest=resolved_policy_digest,
                 configuration_digest=resolved_config_digest,
@@ -2850,58 +2862,104 @@ class V6PilotRunner:
                                 expected_bot_user_id=config.expected_bot_user_id,
                                 now_epoch=self.clock(),
                             )
-                            state_rec, updated_ms_state = (
-                                record_reassessed_human_fingerprints(
-                                    previous_state=current_ms_state,
-                                    operation_id=config.operation_id,
-                                    head_sha=config.head_sha,
-                                    cleared_fingerprints=cleared_fps,
-                                    actor=config.expected_bot_login
-                                    or "reviewsensei[bot]",
-                                    updated_at=_iso_utc_from_ms(
-                                        int(self.clock() * 1000)
-                                    ),
-                                )
+                            payload = (
+                                recovery_outcome.published_payloads[0]
+                                if recovery_outcome.published_payloads
+                                else None
                             )
-                            if state_rec is not None:
-                                dual_client.execute(
-                                    "write_intent_comment",
-                                    method="POST",
-                                    path=(
-                                        f"/repos/{config.owner}/{config.repo}/issues/"
-                                        f"{config.pull_request}/comments"
-                                    ),
-                                    event=config.event,
-                                    visibility=config.visibility,
-                                    granted_scopes=config.granted_scopes,
-                                    credential_kind=CredentialKind.APP_BROKER,
-                                    body={
-                                        "body": format_maintainer_state_comment(
-                                            state_rec
-                                        )
-                                    },
-                                    now_epoch=self.clock(),
+                            payload_targeted = (
+                                isinstance(payload, Mapping)
+                                and isinstance(
+                                    reassessment := payload.get("reassessment"),
+                                    Mapping,
                                 )
-                            post_maintainer_state = updated_ms_state
-                            post_reassessed_fps = cleared_fps
-                            post_review_payloads, post_inventory_sha256 = (
-                                load_latest_v6_review_envelope(
-                                    current_binding=current_binding,
-                                    dual_client=dual_client,
-                                    owner=config.owner,
-                                    repo=config.repo,
-                                    pull_request=config.pull_request,
-                                    head_sha=config.head_sha,
-                                    event=config.event,
-                                    visibility=config.visibility,
-                                    granted_scopes=config.granted_scopes,
-                                    expected_app_id=effective_expected_app_id
-                                    or grant.app_id,
-                                    expected_bot_login=config.expected_bot_login,
-                                    expected_bot_user_id=config.expected_bot_user_id,
-                                    now_epoch=self.clock(),
-                                )
+                                and "target" in reassessment
                             )
+                            operation = config.workflow_operation
+                            op_targeted = (
+                                operation is not None
+                                and operation.targeted_reassessment
+                            )
+                            if payload_targeted or op_targeted:
+                                if (
+                                    not payload_targeted
+                                    or not op_targeted
+                                    or payload is None
+                                    or operation is None
+                                    or operation.verify_targeted_result is None
+                                ):
+                                    diag_code = (
+                                        "v6_reassessment_target_result_unverified"
+                                    )
+                                    skip_post_delivery = True
+                                    post_delivery_diagnostics = (diag_code,)
+                                else:
+                                    try:
+                                        # Delivery is not permission to activate a stale
+                                        # target or one whose source has been revoked.
+                                        operation.verify()
+                                        operation.verify_targeted_result(payload)
+                                    except ReviewInputError as exc:
+                                        if not exc.diagnostic:
+                                            raise
+                                        # Keep the confirmed delivery receipt and its call
+                                        # accounting, but do not activate any clearance.
+                                        diag_code = exc.diagnostic
+                                        skip_post_delivery = True
+                                        post_delivery_diagnostics = (diag_code,)
+                            if not skip_post_delivery:
+                                state_rec, updated_ms_state = (
+                                    record_reassessed_human_fingerprints(
+                                        previous_state=current_ms_state,
+                                        operation_id=config.operation_id,
+                                        head_sha=config.head_sha,
+                                        cleared_fingerprints=cleared_fps,
+                                        actor=config.expected_bot_login
+                                        or "reviewsensei[bot]",
+                                        updated_at=_iso_utc_from_ms(
+                                            int(self.clock() * 1000)
+                                        ),
+                                    )
+                                )
+                                if state_rec is not None:
+                                    dual_client.execute(
+                                        "write_intent_comment",
+                                        method="POST",
+                                        path=(
+                                            f"/repos/{config.owner}/{config.repo}/issues/"
+                                            f"{config.pull_request}/comments"
+                                        ),
+                                        event=config.event,
+                                        visibility=config.visibility,
+                                        granted_scopes=config.granted_scopes,
+                                        credential_kind=CredentialKind.APP_BROKER,
+                                        body={
+                                            "body": format_maintainer_state_comment(
+                                                state_rec
+                                            )
+                                        },
+                                        now_epoch=self.clock(),
+                                    )
+                                post_maintainer_state = updated_ms_state
+                                post_reassessed_fps = cleared_fps
+                                post_review_payloads, post_inventory_sha256 = (
+                                    load_latest_v6_review_envelope(
+                                        current_binding=current_binding,
+                                        dual_client=dual_client,
+                                        owner=config.owner,
+                                        repo=config.repo,
+                                        pull_request=config.pull_request,
+                                        head_sha=config.head_sha,
+                                        event=config.event,
+                                        visibility=config.visibility,
+                                        granted_scopes=config.granted_scopes,
+                                        expected_app_id=effective_expected_app_id
+                                        or grant.app_id,
+                                        expected_bot_login=config.expected_bot_login,
+                                        expected_bot_user_id=config.expected_bot_user_id,
+                                        now_epoch=self.clock(),
+                                    )
+                                )
                     elif post_maintainer_state is None:
                         try:
                             post_maintainer_state = load_v6_maintainer_state(

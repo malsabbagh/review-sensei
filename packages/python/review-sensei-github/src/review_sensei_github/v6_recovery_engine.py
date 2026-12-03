@@ -427,6 +427,8 @@ class RecoveryRequest:
         Callable[[], tuple[Sequence[Mapping[str, Any]], Sequence[str]]] | None
     ) = None
     pre_publish_head_verifier: Callable[[], Any] | None = None
+    targeted_reassessment: bool = False
+    verify_targeted_reassessment: Callable[[Mapping[str, Any]], None] | None = None
     base_sha: str | None = None
     merge_base_sha: str | None = None
     inventory_sha256: str | None = None
@@ -500,6 +502,21 @@ def _owner_matches_prior_analysis_hold_operation(
     prefix = match.group(1)
     return hold.operation_id == f"{prefix}:{owner.pr_head_sha[:12]}:pr_review_publish"
 
+
+_TARGETED_REASSESSMENT_PLAN_DIAGNOSTICS = frozenset(
+    {
+        "v6_reassessment_target_result_unverified",
+        "v6_reassessment_target_inventory_unverified",
+        "v6_reassessment_target_ambiguous",
+        "v6_reassessment_target_not_pending",
+        "v6_reassessment_result_unverified",
+        "v6_reassessment_context_failed",
+        "v6_reassessment_malformed_pending_finding",
+        "v6_pr_head_mismatch",
+        "v6_pr_metadata_invalid",
+        "v6_pr_not_reviewable",
+    }
+)
 
 _ANALYSIS_STOP_HOLD_REASON_CODES = frozenset(
     {
@@ -2902,6 +2919,20 @@ def _plan_review_and_detail_comments(
                 "reply evidence differs from the authenticated event",
                 diagnostic="v6_mention_binding_invalid",
             )
+        reassessment = item.get("reassessment")
+        targeted = isinstance(reassessment, Mapping) and "target" in reassessment
+        if targeted != request.targeted_reassessment:
+            raise ReviewInputError(
+                "reply target scope differs from the authenticated event",
+                diagnostic="v6_reassessment_target_result_unverified",
+            )
+        if targeted:
+            if request.verify_targeted_reassessment is None:
+                raise ReviewInputError(
+                    "targeted reply verifier is missing",
+                    diagnostic="v6_reassessment_target_result_unverified",
+                )
+            request.verify_targeted_reassessment(item)
         return _PlannedDelivery((), body, (), payload_sha256)
     max_review_bytes = _native_review_body_limit(request)
     max_inline = max(0, request.max_native_review_inline_comments)
@@ -9500,14 +9531,32 @@ class V6RecoveryEngine:
                         ),
                     )
 
-            planned_delivery = _plan_review_and_detail_comments(
-                effective_request,
-                pr_result=pr_result,
-                payload_sha256=payload_sha256,
-                load_diff_files=lambda: self._read_native_review_files(
-                    effective_request, guard, prior_hint
-                ),
-            )
+            try:
+                planned_delivery = _plan_review_and_detail_comments(
+                    effective_request,
+                    pr_result=pr_result,
+                    payload_sha256=payload_sha256,
+                    load_diff_files=lambda: self._read_native_review_files(
+                        effective_request, guard, prior_hint
+                    ),
+                )
+            except ReviewInputError as exc:
+                if (
+                    not effective_request.targeted_reassessment
+                    or exc.diagnostic not in _TARGETED_REASSESSMENT_PLAN_DIAGNOSTICS
+                ):
+                    raise
+                return self._finalize_hold(
+                    request=effective_request,
+                    guard=guard,
+                    prior_hint=prior_hint,
+                    blocker=exc.diagnostic
+                    or "v6_reassessment_target_result_unverified",
+                    missing_evidence=("current_targeted_reassessment",),
+                    model_calls_started=model_calls_started,
+                    operation_model_calls_total=op_calls_total,
+                    operation_model_calls_unknown=op_calls_unknown,
+                )
             if current_intent is not None and (
                 intent_cid is None
                 or not _exact_ledger_marker_at(

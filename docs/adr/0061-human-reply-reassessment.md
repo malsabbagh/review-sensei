@@ -178,3 +178,20 @@ not establish that release.
 Installed and deployed verification remain separate. Rollback must retain readers
 that understand the additive replay binding or conservatively refuse accepted
 results; it must not re-infer or discard unresolved reservations to recover.
+
+### V6 one-finding intake amendment (#242)
+
+An explicit `reassess finding` reply selects one instance against the complete
+classified inventory on the specified full head and live base. Resolve printed
+IDs against the full review, including optional findings that can make an ID
+ambiguous. Require existing human access, and use the verified triggering
+comment as the sole explanation. A missing/unverified target refuses before
+inference and cannot become ordinary conversation.
+
+Keep unselected findings outside the model prompt and in the pending inventory.
+The existing PR reply result/intent/receipt carries the selected instance,
+review operation binding and source and file-evidence digests. Recheck the same
+inventory before delivery and immediately before the existing reassessed-state
+write. An unconfirmed result is not a clearance. No new store, scheduler or
+approval grant is introduced. Fair untargeted continuation and broader
+multi-comment dispatch remain separate qualifications.
