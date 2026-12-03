@@ -468,6 +468,26 @@ _NON_ANALYSIS_HOLD_BLOCKERS = frozenset(
 )
 
 _UNVERIFIED_BATCH_DEADLINE = "v6_batch_unverified:deadline_exceeded"
+_COMMAND_OWNER_OPERATION_RE = re.compile(
+    r"^(v6:[1-9][0-9]*:[1-9][0-9]*):command:[1-9][0-9]*$"
+)
+
+
+def _owner_matches_prior_analysis_hold_operation(
+    owner: OwnerMarkerRecord, hold: DurableHoldRecord
+) -> bool:
+    """Return True when a prior hold's operation belongs to the owner record."""
+
+    if owner.operation_id == hold.operation_id:
+        return True
+    if hold.operation_id == f"{owner.operation_id}:verify":
+        return True
+    match = _COMMAND_OWNER_OPERATION_RE.fullmatch(owner.operation_id)
+    if match is None:
+        return False
+    prefix = match.group(1)
+    return hold.operation_id == f"{prefix}:{owner.pr_head_sha[:12]}:pr_review_publish"
+
 
 _ANALYSIS_STOP_HOLD_REASON_CODES = frozenset(
     {
@@ -587,7 +607,7 @@ class _CollectedLedger:
             and owner.generation == hold.generation
             and owner.lease_epoch == hold.lease_epoch
             and owner.pr_head_sha == hold.pr_head_sha
-            and owner.operation_id == hold.operation_id
+            and _owner_matches_prior_analysis_hold_operation(owner, hold)
             for owner in self.owners
         ):
             return False
