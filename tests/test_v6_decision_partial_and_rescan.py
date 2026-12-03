@@ -180,6 +180,7 @@ def _fence_verifier(proof: WriterOwnershipProof) -> dict[str, Any]:
 def _build_prior_hold_pr(
     *,
     operation_id: str = "op-gen1",
+    owner_operation_id: str | None = None,
     batch_ids: tuple[str, ...] = ("batch-000-de3a16b316e9",),
     target_batch_id: str = "batch-000-de3a16b316e9",
     attempt_status: str = "partial",
@@ -200,7 +201,9 @@ def _build_prior_hold_pr(
     )
     owner = _make_owner_record(
         slot_key=slot_key,
-        operation_id=operation_id,
+        operation_id=owner_operation_id
+        if owner_operation_id is not None
+        else operation_id,
         generation=1,
         lease_epoch=1,
         pr_head_sha=head_sha,
@@ -1163,3 +1166,156 @@ class V6DecisionPartialAndRescanTests(unittest.TestCase):
                     )
                 else:
                     self.assertEqual(resolve_calls, [])
+
+    def test_command_suboperation_analysis_holds_recover_and_reject_mismatches(
+        self,
+    ) -> None:
+        command_owner_op = f"v6:{REPO_ID}:{PR_NUMBER}:command:7370216474"
+        verify_hold_op = f"{command_owner_op}:verify"
+        head_b = "b" * 40
+        default_review_hold_op = (
+            f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A[:12]}:pr_review_publish"
+        )
+
+        # 1. Both ':verify' and command-triggered default pr_review_publish holds recover
+        #    on same-head @reviewsensei rescan AND new-head fresh PR review, while
+        #    same-head non-rescan still stays held.
+        for label, hold_op in (
+            ("verify subop", verify_hold_op),
+            ("command default pr_review_publish subop", default_review_hold_op),
+        ):
+            with self.subTest(label=label):
+                pr, slot_key, hold_cid = _build_prior_hold_pr(
+                    operation_id=hold_op,
+                    owner_operation_id=command_owner_op,
+                    head_sha=HEAD_A,
+                )
+                ro_client = DualCredentialGitHubClient(
+                    workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                    broker_app_transport=_ScriptedTransport(
+                        lambda _c: (500, {}, {"message": "read-only"})
+                    ),
+                )
+                engine = V6RecoveryEngine(ro_client)
+
+                recon_rescan = engine.reconcile_takeover_read_only(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    slot_key=slot_key,
+                    event=GitHubEventKind.ISSUE_COMMENT,
+                    visibility=RepositoryVisibility.PUBLIC,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    old_generation=1,
+                    old_lease_epoch=1,
+                    expected_app_id=APP_ID,
+                    expected_bot_login=BOT_LOGIN,
+                    expected_bot_user_id=BOT_USER_ID,
+                    operation_id="op-rescan-after-verify",
+                    current_head_sha=HEAD_A,
+                    fresh_pull_request_review=False,
+                    allow_same_head_rescan=True,
+                )
+                self.assertEqual(recon_rescan.prior_analysis_hold_comment_id, hold_cid)
+                self.assertIsNone(recon_rescan.blocker)
+
+                recon_new_head = engine.reconcile_takeover_read_only(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    slot_key=slot_key,
+                    event=GitHubEventKind.PULL_REQUEST,
+                    visibility=RepositoryVisibility.PUBLIC,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    old_generation=1,
+                    old_lease_epoch=1,
+                    expected_app_id=APP_ID,
+                    expected_bot_login=BOT_LOGIN,
+                    expected_bot_user_id=BOT_USER_ID,
+                    operation_id="op-new-head",
+                    current_head_sha=head_b,
+                    fresh_pull_request_review=True,
+                    allow_same_head_rescan=False,
+                )
+                self.assertEqual(
+                    recon_new_head.prior_analysis_hold_comment_id, hold_cid
+                )
+                self.assertIsNone(recon_new_head.blocker)
+
+                recon_non_rescan = engine.reconcile_takeover_read_only(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    slot_key=slot_key,
+                    event=GitHubEventKind.ISSUE_COMMENT,
+                    visibility=RepositoryVisibility.PUBLIC,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    old_generation=1,
+                    old_lease_epoch=1,
+                    expected_app_id=APP_ID,
+                    expected_bot_login=BOT_LOGIN,
+                    expected_bot_user_id=BOT_USER_ID,
+                    operation_id="op-same-head-comment",
+                    current_head_sha=HEAD_A,
+                    fresh_pull_request_review=False,
+                    allow_same_head_rescan=False,
+                )
+                self.assertEqual(recon_non_rescan.blocker, "unresolved_durable_hold")
+                self.assertIsNone(recon_non_rescan.prior_analysis_hold_comment_id)
+
+        # 2. Negative tests: mismatched suffix, wrong repo/PR prefix, or wrong head prefix
+        #    remain fail-closed even for explicit rescan.
+        for label, bad_hold_op, bad_owner_op in (
+            ("wrong suffix", f"{command_owner_op}:override", command_owner_op),
+            (
+                "wrong PR prefix",
+                f"v6:{REPO_ID}:{PR_NUMBER + 1}:{HEAD_A[:12]}:pr_review_publish",
+                command_owner_op,
+            ),
+            (
+                "wrong head prefix",
+                f"v6:{REPO_ID}:{PR_NUMBER}:{head_b[:12]}:pr_review_publish",
+                command_owner_op,
+            ),
+            (
+                "non-command owner op",
+                default_review_hold_op,
+                f"v6:{REPO_ID}:{PR_NUMBER}:rescan:7370216474",
+            ),
+        ):
+            with self.subTest(label=label):
+                pr, slot_key, _hold_cid = _build_prior_hold_pr(
+                    operation_id=bad_hold_op,
+                    owner_operation_id=bad_owner_op,
+                    head_sha=HEAD_A,
+                )
+                ro_client = DualCredentialGitHubClient(
+                    workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                    broker_app_transport=_ScriptedTransport(
+                        lambda _c: (500, {}, {"message": "read-only"})
+                    ),
+                )
+                recon = V6RecoveryEngine(ro_client).reconcile_takeover_read_only(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    slot_key=slot_key,
+                    event=GitHubEventKind.ISSUE_COMMENT,
+                    visibility=RepositoryVisibility.PUBLIC,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    old_generation=1,
+                    old_lease_epoch=1,
+                    expected_app_id=APP_ID,
+                    expected_bot_login=BOT_LOGIN,
+                    expected_bot_user_id=BOT_USER_ID,
+                    operation_id="op-rescan-bad",
+                    current_head_sha=HEAD_A,
+                    fresh_pull_request_review=False,
+                    allow_same_head_rescan=True,
+                )
+                self.assertEqual(recon.blocker, "unresolved_durable_hold")
+                self.assertIsNone(recon.prior_analysis_hold_comment_id)
