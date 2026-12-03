@@ -413,6 +413,7 @@ class RecoveryRequest:
         Callable[[], tuple[Sequence[Mapping[str, Any]], Sequence[str]]] | None
     ) = None
     pre_publish_head_verifier: Callable[[], Any] | None = None
+    targeted_reassessment: bool = False
     verify_targeted_reassessment: Callable[[Mapping[str, Any]], None] | None = None
     base_sha: str | None = None
     merge_base_sha: str | None = None
@@ -467,6 +468,21 @@ _NON_ANALYSIS_HOLD_BLOCKERS = frozenset(
 )
 
 _UNVERIFIED_BATCH_DEADLINE = "v6_batch_unverified:deadline_exceeded"
+
+_TARGETED_REASSESSMENT_PLAN_DIAGNOSTICS = frozenset(
+    {
+        "v6_reassessment_target_result_unverified",
+        "v6_reassessment_target_inventory_unverified",
+        "v6_reassessment_target_ambiguous",
+        "v6_reassessment_target_not_pending",
+        "v6_reassessment_result_unverified",
+        "v6_reassessment_context_failed",
+        "v6_reassessment_malformed_pending_finding",
+        "v6_pr_head_mismatch",
+        "v6_pr_metadata_invalid",
+        "v6_pr_not_reviewable",
+    }
+)
 
 _ANALYSIS_STOP_HOLD_REASON_CODES = frozenset(
     {
@@ -2851,12 +2867,17 @@ def _plan_review_and_detail_comments(
             )
         reassessment = item.get("reassessment")
         targeted = isinstance(reassessment, Mapping) and "target" in reassessment
-        if targeted != (request.verify_targeted_reassessment is not None):
+        if targeted != request.targeted_reassessment:
             raise ReviewInputError(
                 "reply target scope differs from the authenticated event",
                 diagnostic="v6_reassessment_target_result_unverified",
             )
-        if request.verify_targeted_reassessment is not None:
+        if targeted:
+            if request.verify_targeted_reassessment is None:
+                raise ReviewInputError(
+                    "targeted reply verifier is missing",
+                    diagnostic="v6_reassessment_target_result_unverified",
+                )
             request.verify_targeted_reassessment(item)
         return _PlannedDelivery((), body, (), payload_sha256)
     max_review_bytes = _native_review_body_limit(request)
@@ -9422,7 +9443,10 @@ class V6RecoveryEngine:
                     ),
                 )
             except ReviewInputError as exc:
-                if effective_request.verify_targeted_reassessment is None:
+                if (
+                    not effective_request.targeted_reassessment
+                    or exc.diagnostic not in _TARGETED_REASSESSMENT_PLAN_DIAGNOSTICS
+                ):
                     raise
                 return self._finalize_hold(
                     request=effective_request,

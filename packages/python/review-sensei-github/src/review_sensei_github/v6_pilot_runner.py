@@ -807,6 +807,8 @@ class V6PilotRunner:
                 "approval_human_thread_open": "An unresolved App thread needs a human decision.",
                 "approval_thread_classification_unverified": "The original classification of an open App thread could not be verified.",
                 "approval_write_outcome_unverified": "The approval write has no verified native receipt. Reconcile the recorded intent before any further write.",
+                "v6_reassessment_target_unauthorized": "The reply was delivered, but repository write access for the targeted reassessment source could not be confirmed before activating clearance.",
+                "v6_reassessment_target_result_unverified": "The reply was delivered, but the targeted reassessment could not be verified against the current review inventory before activating clearance.",
             }
             details = "\n".join(
                 guidance[code]
@@ -2547,6 +2549,11 @@ class V6PilotRunner:
                         else None
                     )
                 ),
+                targeted_reassessment=(
+                    config.workflow_operation.targeted_reassessment
+                    if config.workflow_operation is not None
+                    else False
+                ),
                 verify_targeted_reassessment=(
                     config.workflow_operation.verify_targeted_result
                     if config.workflow_operation is not None
@@ -2808,26 +2815,51 @@ class V6PilotRunner:
                                 expected_bot_user_id=config.expected_bot_user_id,
                                 now_epoch=self.clock(),
                             )
+                            payload = (
+                                recovery_outcome.published_payloads[0]
+                                if recovery_outcome.published_payloads
+                                else None
+                            )
+                            payload_targeted = (
+                                isinstance(payload, Mapping)
+                                and isinstance(
+                                    reassessment := payload.get("reassessment"),
+                                    Mapping,
+                                )
+                                and "target" in reassessment
+                            )
                             operation = config.workflow_operation
-                            if (
+                            op_targeted = (
                                 operation is not None
-                                and operation.verify_targeted_result
-                            ):
-                                try:
-                                    # Delivery is not permission to activate a stale
-                                    # target or one whose source has been revoked.
-                                    operation.verify()
-                                    operation.verify_targeted_result(
-                                        recovery_outcome.published_payloads[0]
-                                    )
-                                except ReviewSenseiError as exc:
-                                    # Keep the confirmed delivery receipt and its call
-                                    # accounting, but do not activate any clearance.
+                                and operation.targeted_reassessment
+                            )
+                            if payload_targeted or op_targeted:
+                                if (
+                                    not payload_targeted
+                                    or not op_targeted
+                                    or payload is None
+                                    or operation is None
+                                    or operation.verify_targeted_result is None
+                                ):
                                     diag_code = (
-                                        getattr(exc, "diagnostic", None)
-                                        or "v6_reassessment_target_result_unverified"
+                                        "v6_reassessment_target_result_unverified"
                                     )
                                     skip_post_delivery = True
+                                    post_delivery_diagnostics = (diag_code,)
+                                else:
+                                    try:
+                                        # Delivery is not permission to activate a stale
+                                        # target or one whose source has been revoked.
+                                        operation.verify()
+                                        operation.verify_targeted_result(payload)
+                                    except ReviewInputError as exc:
+                                        if not exc.diagnostic:
+                                            raise
+                                        # Keep the confirmed delivery receipt and its call
+                                        # accounting, but do not activate any clearance.
+                                        diag_code = exc.diagnostic
+                                        skip_post_delivery = True
+                                        post_delivery_diagnostics = (diag_code,)
                             if not skip_post_delivery:
                                 state_rec, updated_ms_state = (
                                     record_reassessed_human_fingerprints(

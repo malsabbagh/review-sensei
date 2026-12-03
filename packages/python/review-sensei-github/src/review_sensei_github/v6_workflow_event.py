@@ -136,6 +136,7 @@ class WorkflowOperation:
     command_kind: str | None = None
     base_sha: str | None = None
     full_rescan: bool = False
+    targeted_reassessment: bool = False
     targeted_feedback: (
         Callable[
             [str, ResourceBudgetTracker], tuple[FeedbackSelection, Callable[[], None]]
@@ -574,6 +575,7 @@ def resolve_workflow_event(
         lambda: prepare(defer=target is not None),
         reassessment_context=load_reassessment,
         base_sha=base,
+        targeted_reassessment=target is not None,
         targeted_feedback=selected_feedback if target is not None else None,
         verify_targeted_result=verify_targeted_result if target is not None else None,
     )
