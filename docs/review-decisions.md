@@ -2,9 +2,9 @@
 
 Issue [#161](https://github.com/malsabbagh/review-sensei/issues/161) adds an
 experimental decision pass after aggregate review generation. It is disabled by
-default. Mocked tests qualify the contracts; neither adapter has been qualified
-with live inference by this change. No model-quality, cost or latency improvement
-has been demonstrated.
+default. The same closed-choice contract can use a local model or one of three
+opt-in remote routes. The tests exercise the wire contracts with synthetic
+responses, not live model availability, accuracy, cost or latency.
 
 The review provider generates findings. The decision provider answers bounded
 closed-choice questions about concern kind, evidence, supplied duplicate matches
@@ -62,19 +62,57 @@ combination is an unqualified example; an unavailable compliant route fails
 without downgrading privacy controls. Unknown configuration fields are rejected.
 Requested and returned model revisions are recorded separately.
 
+### Other native decision routes
+
+| `decision.provider` | Operation | Model example | Wire contract |
+| --- | --- | --- | --- |
+| `cloud-ollama` | `POST https://ollama.com/v1/systemone` | `clef` | Structured `state` and keyed `questions`; returns keyed choice answers. No upstream router. |
+| `openrouter` | `POST https://openrouter.ai/api/v1/systemone` | `typesafe/jev-1.13` | System One plus explicit upstream and privacy policy. |
+| `openai` | `POST https://api.openai.com/v1/decisions` | `gpt-6-luna` | User `input_json` plus a list of named choice questions; answers and probabilities are lists. No chat, Responses API, or generated-JSON fallback. |
+
+To pair an existing Ollama Cloud reviewer with Clef, **leave `inference`
+unchanged** and set only:
+
+```yaml
+decision:
+  enabled: true
+  provider: cloud-ollama
+  model: clef
+  allow_remote: true
+  api_key_env: OLLAMA_API_KEY
+```
+
+The direct Ollama Cloud API takes `clef`. The `:cloud` suffix belongs to a
+local Ollama daemon forwarding a request, not this route. The existing
+`decision.provider: ollama` still means loopback `/api/generate`.
+
+For native OpenAI Decisions, set `provider: openai`, `model: gpt-6-luna`,
+`allow_remote: true`, and `api_key_env: OPENAI_API_KEY`. The direct routes
+send only the bounded state and choice questions. They neither request storage
+nor attach tools, URLs, or media for the provider to fetch. Direct-provider
+retention and availability are separate operator/account checks; OpenRouter's
+ZDR routing flags are not a promise about other services.
+
 Core CLI deployments can explicitly configure hybrid review and decision routing.
-A named local-only review profile rejects remote decisions. The existing hosted
-workflow forwards its selected review credential: its OpenRouter decision route
-therefore requires the same explicitly named credential variable, while review
-and decision model/upstream selections remain independent. Local hosted decisions
-require the local runner route. Other runner/credential combinations are refused
-during planning. This change does not add secrets, permissions or workflow inputs.
+A named local-only review profile rejects remote decisions. On the hosted v6
+workflow **the single review credential is not shared across providers**. A remote
+decision route requires the matching review backend (`cloud-ollama`, `openrouter`,
+or `openai-compatible` on api.openai.com), the provider's HTTPS origin, and
+the same explicitly named credential. A different provider, custom origin or
+different credential variable is refused rather than silently rerouted. Local
+hosted decisions still require the local runner. No new workflow secrets,
+permissions, or repository defaults are introduced.
 
 `plan`, `doctor`, and `host-plan` display the decision settings without inference
 or secret values. Installed older runners reject the new configuration; a source
 merge does not update a deployed runner.
 
 ## Bounds and conservative outcomes
+
+A request contains at most 16 named questions with at most eight choices each.
+These stay below the native question limits for direct Ollama Cloud (64) and
+OpenAI (400). Responses are matched by the echoed question name, not array
+position. A refused or missing sibling makes that whole batch unresolved.
 
 The pass runs once after complete aggregate analysis, including chunked analysis.
 Zero candidates cause zero decision calls. Three candidates form a batch; the
@@ -144,15 +182,16 @@ Python isolated mode excludes the working directory and `PYTHONPATH`. The script
 checks that both product packages and the GitHub console script belong to their
 installed distributions, then loads the checkout's `tests` package explicitly.
 The fixtures drive the installed `review-sensei-github v6-run` command with
-synthetic review findings, GitHub state and HTTP responses. They exercise Ollama's loopback
-`/api/generate` route and the OpenRouter `/api/v1/systemone` route with
-`typesafe/jev-1.13`. For the hosted Jev fixture, both models use OpenRouter
-and the decision policy names the credential variable forwarded by that runner.
+synthetic review findings, GitHub state and HTTP responses. They exercise all
+four transports: local Ollama, direct Ollama Cloud, OpenRouter and native OpenAI.
+No live PR, credential, provider inference or model installation is needed.
 
 A unique match records `still_present` on the original thread. Conflicting
 matches, unknown answer IDs and truncated responses leave the finding unresolved.
-The System One adapter also rejects a response missing either required usage
-counter. [System One response schema](https://openrouter.ai/docs/api/api-reference/systemone/submit-a-system-one-request.md).
+Each remote route rejects a missing usage counter. A refusal, malformed
+distribution or non-unique answer is not evidence. The direct native routes
+require a matching returned model and complete choice probabilities; OpenRouter
+continues recording requested and observed model revisions separately. [System One response schema](https://openrouter.ai/docs/api/api-reference/systemone/submit-a-system-one-request.md).
 Live route availability and decision accuracy still need evaluation.
 
 ## Extension and qualification
@@ -167,5 +206,6 @@ no automatic plugin discovery or default adapter for an unknown provider.
 See [ADR 0124](adr/0124-review-engine-decision-providers.md) and the
 [frozen evaluation plan](review-decisions-evaluation.md). Relevant wire contracts:
 [Ollama structured outputs](https://docs.ollama.com/capabilities/structured-outputs),
-[Ollama generate](https://docs.ollama.com/api/generate), and
-[OpenRouter SystemOne](https://openrouter.ai/docs/api/api-reference/systemone/submit-a-system-one-request).
+[Ollama generate](https://docs.ollama.com/api/generate), [Ollama Cloud decision API](https://docs.ollama.com/capabilities/decision),
+[OpenRouter System One](https://openrouter.ai/docs/api/api-reference/systemone/submit-a-system-one-request),
+and [OpenAI Decisions](https://developers.openai.com/api/docs/guides/decisions).

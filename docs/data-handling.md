@@ -209,16 +209,35 @@ it does not authenticate live PR state. Enabling fork-triggered automation would
 require a separate security review of secrets, untrusted head behavior, and
 provider data egress.
 
-## OpenAI-compatible adapter
+## Optional review decisions
 
-The optional [review decision pass](review-decisions.md) sends bounded original
-candidate descriptions and relevant reviewed diff hunks to its separately selected
-adapter. It is disabled by default. Local mode disables environment proxies and
-uses literal loopback; OpenRouter requires explicit remote permission and an
-independently named credential/upstream. The receipt contains choices, hashes,
-model identities and usage metadata rather than source packets or raw responses.
-Live privacy and model qualification is pending; no activation accompanies the
-source change.
+The decision pass is disabled by default. When enabled, it sends bounded
+candidate finding descriptions, relevant reviewed diff hunks, and closed-choice
+questions to the selected decision provider. The v6 cross-push check can also
+send bounded excerpts of current code, references to prior findings and
+threads, and repository, pull request, and commit identifiers.
+
+Decision provider selection is separate from primary review provider selection
+and runner placement. Even on a local CLI or self-hosted runner, selecting a
+remote decision provider sends this data to its service:
+
+- `cloud-ollama`: direct Ollama Cloud at `https://ollama.com/v1/systemone`.
+- `openrouter`: OpenRouter at `https://openrouter.ai/api/v1/systemone`, with an
+  explicit upstream and privacy routing policy.
+- `openai`: native OpenAI Decisions at `https://api.openai.com/v1/decisions`,
+  separate from the OpenAI-compatible review adapter below.
+
+These remote routes require explicit remote permission and a named API key.
+The local `ollama` decision route instead uses literal loopback without
+credentials or environment proxies. See [review decision setup](review-decisions.md)
+for configuration and hosted runner restrictions.
+
+The decision receipt records choices, hashes, model identities, and usage
+metadata rather than source packets or raw provider responses. Provider-side
+data handling depends on the selected service and account terms; review them
+before sending private or regulated code.
+
+## OpenAI-compatible adapter
 
 The `openai-compatible` adapter and `fast-triage` profile send the same
 provider-facing review payload to `https://api.openai.com/v1` using a bearer

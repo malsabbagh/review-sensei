@@ -64,6 +64,8 @@ def main() -> None:
             defaultTest=(
                 "OllamaFindingEquivalenceTests",
                 "SystemOneFindingEquivalenceTests",
+                "CloudOllamaFindingEquivalenceTests",
+                "OpenAIFindingEquivalenceTests",
             ),
         )
 

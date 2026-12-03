@@ -52,7 +52,11 @@ from review_sensei.generated_mirrors import (
     VerifiedMirrorAttestation,
     verify_generated_mirrors,
 )
-from review_sensei.hosted import HostedPlan, plan_hosted_execution
+from review_sensei.hosted import (
+    HostedPlan,
+    plan_hosted_execution,
+    validate_hosted_decision_credential,
+)
 from review_sensei.hunk_subdivision import subdivide_hunk
 from review_sensei.learnings import load_repository_learnings
 from review_sensei.models import (
@@ -2950,6 +2954,13 @@ def v6_provider_settings(
         if isinstance(provider_base_url, str) and provider_base_url.strip()
         else plan.base_url
     )
+    if effective_base_url != plan.base_url:
+        validate_hosted_decision_credential(
+            configuration.decision,
+            backend=plan.backend,
+            base_url=effective_base_url,
+            credential_env=plan.credential_env,
+        )
     effective_allow_custom = bool(allow_custom_endpoint) or plan.allow_custom_endpoint
     if adapter_name == "openai-compatible":
         try:

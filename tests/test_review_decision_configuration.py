@@ -162,6 +162,58 @@ class ReviewDecisionConfigurationTests(unittest.TestCase):
         with self.assertRaises(ReviewInputError):
             plan_hosted_execution(configuration, environ={})
 
+    def test_hosted_remote_decisions_share_only_their_own_named_credential(self):
+        cases = (
+            ("cloud-ollama", "clef", "cloud-ollama", "OLLAMA_API_KEY", {}),
+            ("openai", "gpt-6-luna", "openai-compatible", "OPENAI_API_KEY", {}),
+            (
+                "openrouter",
+                "typesafe/jev",
+                "openrouter",
+                "OPENROUTER_API_KEY",
+                {"upstream_provider": "typesafe"},
+            ),
+        )
+        for provider, model, backend, key, extra in cases:
+            with self.subTest(provider=provider):
+                settings = {
+                    "enabled": True,
+                    "provider": provider,
+                    "model": model,
+                    "api_key_env": key,
+                    "allow_remote": True,
+                    **extra,
+                }
+                review_model = (
+                    "fixture/review" if backend == "openrouter" else "review-model"
+                )
+
+                def policy(options):
+                    return (
+                        configuration_text(options)
+                        .replace("local-ollama", backend)
+                        .replace("model: review-model", f"model: {review_model}")
+                    )
+
+                plan = plan_hosted_execution(
+                    parse_configuration_text(policy(settings)), environ={}
+                )
+                self.assertEqual(
+                    (plan.backend, plan.model, plan.credential_env),
+                    (backend, review_model, key),
+                )
+                self.assertEqual(plan.decision.model, model)
+                for text in (
+                    configuration_text(settings),
+                    policy({**settings, "api_key_env": "ANOTHER_KEY"}),
+                    policy(settings)
+                    + "advanced:\n  endpoint:\n    allow_custom_endpoint: true\n    base_url: https://example.invalid/v1\n",
+                ):
+                    with self.assertRaises(ReviewInputError):
+                        plan_hosted_execution(
+                            parse_configuration_text(text), environ={}
+                        )
+
 
 class FakeDecisionProvider:
     name = "ollama"

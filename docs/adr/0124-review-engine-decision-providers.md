@@ -78,6 +78,17 @@ enabled test. A live smoke requires an explicit runtime/model/privacy boundary a
 call/spend cap. Keep existing receipts
 and holds when disabling; do not rewrite prior results or reset accounting.
 
+## Addendum: native hosted decision protocols
+
+The explicit registry supports direct Ollama Cloud and OpenAI alongside local
+Ollama and the existing OpenRouter route. Ollama Cloud and OpenRouter share the
+System One mapping, not their routing or privacy settings. OpenAI uses its native
+Decisions API, not a System One proxy or generative Structured Outputs. Every
+adapter returns the same validated named choices. Current-head witness checks
+and publication authority remain outside the adapters. The hosted runner rejects
+cross-origin credential reuse; this does not add a secret or activate a route.
+See [configuration and offline qualification](../review-decisions.md).
+
 ## Follow-up work
 
 Complete the frozen paired evaluation, establish live adapter evidence and retain

@@ -11,6 +11,21 @@ from .errors import ReviewInputError
 
 
 @dataclass(frozen=True)
+class RemoteDecisionRoute:
+    hostname: str
+    prefix: str
+    review_backend: str
+
+
+# These are direct vendor endpoints, not arbitrary "compatible" servers.
+REMOTE_DECISION_ROUTES = {
+    "cloud-ollama": RemoteDecisionRoute("ollama.com", "/v1", "cloud-ollama"),
+    "openai": RemoteDecisionRoute("api.openai.com", "/v1", "openai-compatible"),
+    "openrouter": RemoteDecisionRoute("openrouter.ai", "/api/v1", "openrouter"),
+}
+
+
+@dataclass(frozen=True)
 class DecisionConfiguration:
     enabled: bool = False
     provider: str | None = None
@@ -54,6 +69,8 @@ class DecisionConfiguration:
             or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", self.model)
         ):
             raise ReviewInputError("decision requires an explicit provider and model")
+        if self.base_url is not None and not isinstance(self.base_url, str):
+            raise ReviewInputError("decision endpoint is invalid")
         endpoint = self.endpoint
         try:
             parsed = urlsplit(endpoint)
@@ -64,9 +81,9 @@ class DecisionConfiguration:
             parsed.username
             or parsed.password
             or "@" in parsed.netloc
-            or parsed.query
-            or parsed.fragment
-            or any(c.isspace() for c in endpoint)
+            or "?" in endpoint
+            or "#" in endpoint
+            or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in endpoint)
         ):
             raise ReviewInputError("decision endpoint carries unsupported fields")
         if self.provider == "ollama":
@@ -83,31 +100,45 @@ class DecisionConfiguration:
                 raise ReviewInputError(
                     "decision Ollama requires a literal loopback local endpoint and local model"
                 )
-        elif self.provider == "openrouter":
+        elif self.provider in REMOTE_DECISION_ROUTES:
+            route = REMOTE_DECISION_ROUTES[self.provider]
             if (
                 not self.allow_remote
                 or parsed.scheme != "https"
-                or parsed.hostname != "openrouter.ai"
+                or parsed.hostname != route.hostname
                 or port not in {None, 443}
-                or parsed.path.rstrip("/") != "/api/v1"
+                or parsed.path.rstrip("/") != route.prefix
             ):
                 raise ReviewInputError(
-                    "decision OpenRouter requires explicit remote permission and its fixed HTTPS endpoint"
+                    "remote decisions require explicit permission and the provider's fixed HTTPS endpoint"
                 )
             if not isinstance(self.api_key_env, str) or not re.fullmatch(
                 r"[A-Z][A-Z0-9_]{0,63}", self.api_key_env
             ):
                 raise ReviewInputError(
-                    "decision OpenRouter requires its own credential variable"
+                    "remote decisions require an explicit credential variable"
                 )
-            from .providers.openrouter import OpenRouterRoutingPolicy
+            if self.provider == "openrouter":
+                from .providers.openrouter import OpenRouterRoutingPolicy
 
-            try:
-                OpenRouterRoutingPolicy(upstream_provider=self.upstream_provider or "")
-            except (ValueError, TypeError) as exc:
+                try:
+                    OpenRouterRoutingPolicy(
+                        upstream_provider=self.upstream_provider or ""
+                    )
+                except (ValueError, TypeError) as exc:
+                    raise ReviewInputError(
+                        "decision OpenRouter requires explicit upstream routing"
+                    ) from exc
+            elif self.upstream_provider is not None:
                 raise ReviewInputError(
-                    "decision OpenRouter requires explicit upstream routing"
-                ) from exc
+                    "direct decision providers do not route to upstreams"
+                )
+            elif self.provider == "cloud-ollama" and (
+                self.model.endswith((":cloud", "-cloud"))
+            ):
+                raise ReviewInputError(
+                    "the direct Ollama decision API takes the model name, not a local daemon tag"
+                )
         else:
             if (
                 self.base_url is None
@@ -132,11 +163,15 @@ class DecisionConfiguration:
 
     @property
     def endpoint(self) -> str:
-        return self.base_url or (
-            "http://127.0.0.1:11434/api"
-            if self.provider == "ollama"
-            else "https://openrouter.ai/api/v1"
+        if self.base_url is not None:
+            return self.base_url
+        if self.provider == "ollama":
+            return "http://127.0.0.1:11434/api"
+        # The default object is disabled. Keep its historical inert endpoint.
+        route = REMOTE_DECISION_ROUTES.get(
+            self.provider or "", REMOTE_DECISION_ROUTES["openrouter"]
         )
+        return f"https://{route.hostname}{route.prefix}"
 
     def to_dict(self) -> dict:
         return asdict(self)
