@@ -9627,7 +9627,10 @@ class V6RecoveryEngine:
                     ),
                 )
             except ReviewInputError as exc:
-                fair_hold = exc.diagnostic == "v6_reassessment_queue_unverified"
+                fair_hold = exc.diagnostic in {
+                    "v6_reassessment_queue_unverified",
+                    "v6_reassessment_queue_delivery_unverified",
+                }
                 if not fair_hold and (
                     not effective_request.targeted_reassessment
                     or exc.diagnostic not in _TARGETED_REASSESSMENT_PLAN_DIAGNOSTICS

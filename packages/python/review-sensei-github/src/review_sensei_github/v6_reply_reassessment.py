@@ -1179,12 +1179,20 @@ def load_v6_reassessment_context(
                     or base_sha is None
                     or marker.get("authority_sha256") != fair_authority
                     or marker.get("base_sha") != base_sha
-                    or delivered.get(
+                ):
+                    continue
+                if (
+                    delivered.get(
                         (m_rec.operation_id, m_rec.payload_sha256), no_position
                     )
                     <= mention_position
                 ):
-                    continue
+                    # Distinct feedback must neither leap over an unconfirmed
+                    # turn nor dispatch that turn again. Replay its original delivery.
+                    raise ReviewInputError(
+                        "The preceding reassessment delivery is unconfirmed.",
+                        diagnostic="v6_reassessment_queue_delivery_unverified",
+                    )
                 prior_turn = AssessmentTurn.select(
                     base_sha,
                     fair_authority,

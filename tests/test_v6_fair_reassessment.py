@@ -112,8 +112,10 @@ class V6FairReassessmentTests(_Wave2BHarness):
         )
         visited: list[str] = []
 
+        self.assertGreater(count, 20)
+
         def provider(req: ProviderRequest) -> ProviderResponse:
-            ref = json.loads(req.prompt[req.prompt.index('{"head_sha":') :])
+            ref = json.loads(req.prompt.splitlines()[-1])
             items = ref["pending_findings"]
             self.assertNotIn("missing.txt", ref["current_file_diffs"])
             self.assertLessEqual(len(items), 20)
@@ -325,6 +327,7 @@ class V6FairReassessmentTests(_Wave2BHarness):
     def test_previous_model_configuration_never_starts_a_new_fair_turn(self) -> None:
         self._mixed()
         config = self.tmp / ".reviewsensei.yml"
+        self.assertNotIn("inference:", config.read_text(encoding="utf-8"))
         config.write_text(
             config.read_text(encoding="utf-8") + "inference:\n  model: fixture-model\n",
             encoding="utf-8",
@@ -335,4 +338,44 @@ class V6FairReassessmentTests(_Wave2BHarness):
         self.assertEqual(out["model_calls_started"], 0)
         self.provider.complete.assert_not_called()
         self.assertEqual(self._turns(), [])
+        self.assertIsNone(out.get("approval_review_id"))
+
+    def test_distinct_reply_cannot_jump_over_missing_delivery_receipt(self) -> None:
+        from review_sensei_github.v6_recovery_ledger import CompletionReceiptRecord
+
+        ids = self._mixed()
+        rc, first = self._invoke_cli("issue_comment")
+        self.assertEqual(rc, 0, first)
+        original = self._turns()[-1]
+        self.assertEqual(original["reassessment"]["cleared_fingerprints"], [ids[1]])
+        # A new runner only sees GitHub. Do not interpret a missing original
+        # receipt as a new queue or fabricate a second model charge.
+        self.pr.comments = [
+            c
+            for c in self.pr.comments
+            if not any(
+                isinstance(row, CompletionReceiptRecord)
+                and row.operation_id.endswith(":issue_reply:89995")
+                for row in extract_v6_record_markers(c["body"], strict=False)
+            )
+        ]
+        self.source_comment.update(id=89996)
+        rc, out = self._invoke_cli("issue_comment")
+        self.assertNotEqual(rc, 0, out)
+        self.assertEqual(out["diagnostic"], "v6_reassessment_queue_delivery_unverified")
+        self.assertEqual(out["model_calls_started"], 0)
+        self.assertEqual(self.provider.complete.call_count, 1)
+
+    def test_confirmed_clearance_is_subtracted_before_next_turn_is_verified(
+        self,
+    ) -> None:
+        ids = self._mixed()
+        self.assertEqual(self._invoke_cli("issue_comment")[0], 0)
+        self.source_comment.update(id=89998)
+        rc, out = self._invoke_cli("issue_comment")
+        self.assertEqual(rc, 0, out)
+        marker = self._turns()[-1]["reassessment"]
+        self.assertEqual(marker["progress"]["visited"], [ids[0]])
+        self.assertEqual(marker["remaining_pending_fingerprints"], [ids[0]])
+        self.assertEqual(out["model_calls_started"], 0)
         self.assertIsNone(out.get("approval_review_id"))

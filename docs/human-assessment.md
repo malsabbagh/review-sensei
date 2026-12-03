@@ -118,7 +118,9 @@ The reply says how many were assessed, cleared and still pending.
 
 A distinct authorized reply continues from the last **delivered** turn for
 that exact review. Rerunning the same delivery reuses its saved result and
-original call count; an uncertain dispatch without a saved result still holds.
+original call count. If a preceding turn has a saved result but no confirmed
+delivery receipt, replay that original delivery before starting another turn.
+An uncertain dispatch without a saved result still holds.
 The PR stores the visited finding IDs and their review, base and remaining
 inventory bindings. Visiting is not clearing: only supported, confirmed
 dispositions remove findings. A new review starts its own traversal; once a

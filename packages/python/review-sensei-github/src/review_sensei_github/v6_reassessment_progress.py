@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from itertools import islice
 from typing import Any
 
+from review_sensei.errors import ReviewInputError
 from review_sensei.human_assessment import MAX_HUMAN_FINDINGS
 
 from .v6_recovery_ledger import canonical_sha256
@@ -46,12 +47,19 @@ class AssessmentTurn:
         window = tuple(
             islice((i for i in inventory[pos:] if i in open_ids), MAX_HUMAN_FINDINGS)
         )
-        return cls(base_sha, authority, pending, window or pending[:MAX_HUMAN_FINDINGS])
+        if not window:
+            window = tuple(
+                islice(
+                    (i for i in inventory[:pos] if i in open_ids), MAX_HUMAN_FINDINGS
+                )
+            )
+        return cls(base_sha, authority, pending, window)
 
     def marker(self, visited: tuple[str, ...], deferred: bool) -> dict[str, Any]:
         if not visited or self.window[: len(visited)] != visited:
-            raise ValueError(
-                "a turn must visit a nonempty prefix of its admitted window"
+            raise ReviewInputError(
+                "a turn must visit a nonempty prefix of its admitted window",
+                diagnostic="v6_reassessment_queue_unverified",
             )
         return {
             "schema": _SCHEMA,

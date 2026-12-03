@@ -765,11 +765,12 @@ def _assess_fair_turn(
                 if candidate.provider_calls:
                     outcome = candidate
                     break
-                reason = (
-                    candidate.assessments[0].diagnostic
-                    if candidate.assessments
-                    else None
-                )
+                diagnostics = [row.diagnostic for row in candidate.assessments]
+                if len(diagnostics) != len(group) or any(
+                    code not in LOCAL_REFUSALS for code in diagnostics
+                ):
+                    raise refuse("v6_reassessment_queue_unverified")
+                reason = diagnostics[0]
             except ReviewInputError as exc:
                 if tracker.provider_calls or exc.diagnostic not in LOCAL_REFUSALS:
                     raise
@@ -797,8 +798,9 @@ def _assess_fair_turn(
     rows = (*deferred, *outcome.assessments)
     visited = tuple(item.fingerprint for item in rows)
     remaining = tuple(i for i in turn.pending if i not in outcome.cleared_fingerprints)
+    assessed = sum(row.diagnostic is None for row in outcome.assessments)
     body = (
-        f"Reassessed {len(outcome.assessments)} of {len(turn.pending)} pending findings on `{context.head_sha[:12]}`. "
+        f"Reassessed {assessed} of {len(turn.pending)} pending findings on `{context.head_sha[:12]}`. "
         f"{len(outcome.cleared_fingerprints)} cleared; {len(remaining)} still pending. "
         + (
             f"{len(deferred)} could not be assessed with complete evidence and remain open. "
