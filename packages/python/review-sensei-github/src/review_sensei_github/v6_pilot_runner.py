@@ -2876,15 +2876,21 @@ class V6PilotRunner:
                                 )
                                 and "target" in reassessment
                             )
+                            payload_fair = (
+                                isinstance(payload, Mapping)
+                                and isinstance(
+                                    block := payload.get("reassessment"), Mapping
+                                )
+                                and "progress" in block
+                            )
                             operation = config.workflow_operation
                             op_targeted = (
                                 operation is not None
                                 and operation.targeted_reassessment
                             )
-                            if payload_targeted or op_targeted:
+                            if payload_targeted or op_targeted or payload_fair:
                                 if (
-                                    not payload_targeted
-                                    or not op_targeted
+                                    payload_targeted != op_targeted
                                     or payload is None
                                     or operation is None
                                     or operation.verify_targeted_result is None

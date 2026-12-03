@@ -50,11 +50,13 @@ from .publication import (
     finding_instance_from_body,
     finding_publication_scope,
 )
+from .v6_reassessment_progress import AssessmentTurn
 from .v6_reassessment_target import V6ReassessmentTarget, v6_reassessment_authority
 from .v6_recovery_ledger import (
     _MARKER_RE,
     MAX_MARKER_ENCODED_BYTES,
     RESULT_MANIFEST_SCHEMA,
+    CompletionReceiptRecord,
     MaintainerStateRecord,
     ResultManifestRecord,
     ResultPartRecord,
@@ -299,6 +301,8 @@ class V6ReassessmentContext:
     file_diffs: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     human_reply: str | None = None
     targeted_inventory: V6TargetedInventory | None = None
+    fair_turn: AssessmentTurn | None = None
+    fair_review_digests: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -486,6 +490,9 @@ def _cleared_fingerprints_from_mention_record(
     entry = record.findings_payload[0]
     cleared: set[str] = set()
     reassessment = entry.get("reassessment")
+    if isinstance(reassessment, Mapping) and "progress" in reassessment:
+        # A turn is only consumed with its delivery and authority in the inventory loader.
+        return set()
     if isinstance(reassessment, Mapping) and "target" in reassessment:
         scope = reassessment["target"]
         instance = scope.get("instance") if isinstance(scope, Mapping) else None
@@ -943,6 +950,7 @@ def load_v6_reassessment_context(
     target: V6ReassessmentTarget | None = None,
     current_mention_digest: str | None = None,
     target_binding_only: bool = False,
+    fair_binding_only: bool = False,
     app_slug: str = DEFAULT_APP_SLUG,
     expected_app_id: int | None = None,
     expected_bot_login: str | None = None,
@@ -1005,6 +1013,7 @@ def load_v6_reassessment_context(
             diagnostic="v6_reassessment_context_failed",
         ) from exc
 
+    delivered: dict[tuple[str, str], _LedgerPosition] = {}
     review_records: list[tuple[_LedgerPosition, UnresolvedResultRecord]] = []
     mention_records: list[tuple[_LedgerPosition, UnresolvedResultRecord]] = []
     reassessment_confirmations: dict[
@@ -1080,6 +1089,8 @@ def load_v6_reassessment_context(
                 if rec.pr_head_sha != head_sha:
                     continue
                 manifests.append((position, rec))
+            elif isinstance(rec, CompletionReceiptRecord):
+                delivered[(rec.operation_id, rec.payload_sha256)] = position
             elif isinstance(rec, MaintainerStateRecord) and rec.pr_head_sha == head_sha:
                 reassessment_confirmations[rec.operation_id] = (position, rec)
 
@@ -1124,38 +1135,110 @@ def load_v6_reassessment_context(
 
     pending_findings: tuple[V6PendingFinding, ...] = ()
     latest_record: UnresolvedResultRecord | None = None
+    fair_turn = None
     if review_records:
         latest_position, latest_record = review_records[-1]
         authority_sha256 = v6_reassessment_authority(latest_record)
-        prior_cleared: set[str] = set()
-        for mention_position, m_rec in mention_records:
-            if (
-                target is not None
-                and current_mention_digest is not None
-                and m_rec.findings_payload[0].get("source") == current_mention_digest
-            ):
-                # A saved result for this operation is not another discussion.
-                # It must not retire its own target while its write is replayed.
-                continue
-            if mention_position > latest_position:
-                confirmation = reassessment_confirmations.get(m_rec.operation_id)
-                prior_cleared.update(
-                    _cleared_fingerprints_from_mention_record(
-                        m_rec,
-                        head_sha=head_sha,
-                        current_authority_sha256=authority_sha256,
-                        targeted_confirmation=(
-                            confirmation[1]
-                            if confirmation is not None
-                            and confirmation[0] > mention_position
-                            else None
-                        ),
-                    )
-                )
-        pending_findings = _extract_pending_from_unresolved_record(
-            latest_record,
-            extra_resolved=prior_cleared,
+        fair_authority = canonical_sha256(
+            [authority_sha256, list(latest_record.required_evidence_digests)]
         )
+        all_findings = _extract_pending_from_unresolved_record(
+            latest_record, extra_resolved=set()
+        )
+        inventory = tuple(f.fingerprint for f in all_findings)
+        prior_cleared: set[str] = set()
+        after: str | None = None
+
+        def active() -> tuple[V6PendingFinding, ...]:
+            return tuple(
+                f
+                for f in all_findings
+                if f.fingerprint not in prior_cleared
+                and f.concern_fingerprint not in prior_cleared
+            )
+
+        for mention_position, m_rec in mention_records:
+            entry = m_rec.findings_payload[0]
+            if mention_position <= latest_position or (
+                current_mention_digest is not None
+                and entry.get("source") == current_mention_digest
+            ):
+                # An unfinished operation never retires its own target or moves its own cursor.
+                continue
+            confirmation = reassessment_confirmations.get(m_rec.operation_id)
+            confirmed = (
+                confirmation[1]
+                if confirmation is not None and confirmation[0] > mention_position
+                else None
+            )
+            block = entry.get("reassessment")
+            if isinstance(block, Mapping) and "progress" in block:
+                marker = block["progress"]
+                if (
+                    not isinstance(marker, Mapping)
+                    or base_sha is None
+                    or marker.get("authority_sha256") != fair_authority
+                    or marker.get("base_sha") != base_sha
+                    or delivered.get(
+                        (m_rec.operation_id, m_rec.payload_sha256), no_position
+                    )
+                    <= mention_position
+                ):
+                    continue
+                prior_turn = AssessmentTurn.select(
+                    base_sha,
+                    fair_authority,
+                    inventory,
+                    tuple(f.fingerprint for f in active()),
+                    after,
+                )
+                if block.get("head_sha") != head_sha or not prior_turn.agrees(entry):
+                    raise ReviewInputError(
+                        "Saved reassessment turn could not be verified.",
+                        diagnostic="v6_reassessment_queue_unverified",
+                    )
+                after = str(marker["visited"][-1])
+                # A delivered turn rotates the queue. Only an activated,
+                # confirmed finding-specific clearance removes any obligation.
+                if confirmed is not None:
+                    prior_cleared.update(
+                        set(block["cleared_fingerprints"])
+                        & set(confirmed.reassessed_human_fingerprints)
+                    )
+                continue
+            prior_cleared.update(
+                _cleared_fingerprints_from_mention_record(
+                    m_rec,
+                    head_sha=head_sha,
+                    current_authority_sha256=authority_sha256,
+                    targeted_confirmation=confirmed,
+                )
+            )
+        pending_findings = active()
+        if (
+            target is None
+            and (len(pending_findings) > 1 or after is not None)
+            and pending_findings
+        ):
+            if (
+                base_sha is not None
+                and f"v6:base_sha:{base_sha}" in latest_record.required_evidence_digests
+            ):
+                pending_fps = tuple(f.fingerprint for f in pending_findings)
+                fair_turn = AssessmentTurn.select(
+                    base_sha, fair_authority, inventory, pending_fps, after
+                )
+                by_fp = {f.fingerprint: f for f in pending_findings}
+                pending_findings = tuple(by_fp[fp] for fp in fair_turn.window)
+            elif len(pending_findings) > MAX_HUMAN_FINDINGS:
+                raise ReviewInputError(
+                    "Large reassessment queue has no current base proof.",
+                    diagnostic="v6_reassessment_queue_unverified",
+                )
+        if fair_binding_only:
+            return V6ReassessmentContext(
+                head_sha=head_sha, base_sha=base_sha, fair_turn=fair_turn
+            )
     elif target is None:
         prior_cleared = set()
         for _, m_rec in mention_records:
@@ -1237,6 +1320,10 @@ def load_v6_reassessment_context(
         file_diffs=MappingProxyType(file_diffs),
         human_reply=human_reply,
         targeted_inventory=targeted_inventory,
+        fair_turn=fair_turn,
+        fair_review_digests=tuple(latest_record.required_evidence_digests)
+        if fair_turn is not None and latest_record is not None
+        else (),
     )
 
 

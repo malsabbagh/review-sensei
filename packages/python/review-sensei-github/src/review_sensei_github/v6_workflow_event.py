@@ -52,15 +52,19 @@ from .v6_credential_matrix import (
 from .v6_fresh_analysis import (
     V6FreshAnalysisError,
     _load_trusted_configuration,
+    compute_trusted_policy_and_config_digests,
     filtered_hosted_environ,
     materialize_v6_reassessment_diffs,
     v6_provider_settings,
 )
+from .v6_reassessment_progress import LOCAL_REFUSALS
 from .v6_reassessment_target import V6ReassessmentTarget
 from .v6_recovery_ledger import canonical_sha256
 from .v6_reply_reassessment import (
     DEFAULT_APP_SLUG,
+    V6ConcernAssessment,
     V6ReassessmentContext,
+    V6ReassessmentOutcome,
     load_v6_reassessment_context,
     reassess_v6_human_reply,
 )
@@ -594,6 +598,30 @@ def resolve_workflow_event(
         ):
             raise refuse("v6_reassessment_target_result_unverified")
 
+    def verify_scoped_result(result: Mapping[str, Any]) -> None:
+        if target is not None:
+            verify_targeted_result(result)
+            return
+        assessment = result.get("reassessment")
+        if (
+            not isinstance(assessment, Mapping)
+            or assessment.get("head_sha") != head
+            or result.get("source") != digest
+        ):
+            raise refuse("v6_reassessment_queue_unverified")
+        checked = load_v6_reassessment_context(
+            http=http,
+            token=token,
+            repository=repository,
+            pull_request=pull_request,
+            head_sha=head,
+            current_mention_digest=digest,
+            fair_binding_only=True,
+            include_published_reviews=False,
+        ).fair_turn
+        if checked is None or not checked.agrees(result):
+            raise refuse("v6_reassessment_queue_unverified")
+
     operation = WorkflowOperation(
         head,
         kind + "_reply",
@@ -606,7 +634,7 @@ def resolve_workflow_event(
         base_sha=base,
         targeted_reassessment=target is not None,
         targeted_feedback=selected_feedback if target is not None else None,
-        verify_targeted_result=verify_targeted_result if target is not None else None,
+        verify_targeted_result=verify_scoped_result,
     )
     return operation
 
@@ -708,6 +736,89 @@ def _analyze_targeted_mention(
     # The existing reply intent/receipt uses the exact source digest. Scope
     # and selected evidence are additional protected fields in its payload.
     return (payload,), (operation.source_digest,)
+
+
+def _assess_fair_turn(
+    context: V6ReassessmentContext,
+    provider: ReviewProvider,
+    human_reply: str,
+    model: str | None,
+    tracker: ResourceBudgetTracker,
+) -> tuple[V6ReassessmentOutcome, dict[str, Any]]:
+    """Admit whole findings only. Shrinking a rejected window never repeats a paid call."""
+    turn = context.fair_turn
+    assert turn is not None
+    window = context.pending_findings
+    deferred: list[V6ConcernAssessment] = []
+    outcome = V6ReassessmentOutcome(head_sha=context.head_sha)
+    while window:
+        group = window
+        while True:
+            try:
+                candidate = reassess_v6_human_reply(
+                    provider=provider,
+                    context=replace(context, pending_findings=group),
+                    human_reply=human_reply,
+                    model=model,
+                    tracker=tracker,
+                )
+                if candidate.provider_calls:
+                    outcome = candidate
+                    break
+                reason = (
+                    candidate.assessments[0].diagnostic
+                    if candidate.assessments
+                    else None
+                )
+            except ReviewInputError as exc:
+                if tracker.provider_calls or exc.diagnostic not in LOCAL_REFUSALS:
+                    raise
+                reason = exc.diagnostic
+            if reason not in LOCAL_REFUSALS:
+                raise refuse("v6_reassessment_queue_unverified")
+            if len(group) == 1:
+                deferred.append(
+                    V6ConcernAssessment(
+                        group[0].fingerprint,
+                        "unresolved",
+                        "Complete current evidence was not admitted; the finding remains pending.",
+                        "",
+                        "",
+                        diagnostic=reason,
+                    )
+                )
+                break
+            # No inference started. Isolate the first admissible whole group,
+            # or prove a particular singleton cannot fit. Never clip a patch.
+            group = group[: max(1, len(group) // 2)]
+        if outcome.provider_calls:
+            break
+        window = window[len(group) :]
+    rows = (*deferred, *outcome.assessments)
+    visited = tuple(item.fingerprint for item in rows)
+    remaining = tuple(i for i in turn.pending if i not in outcome.cleared_fingerprints)
+    body = (
+        f"Reassessed {len(outcome.assessments)} of {len(turn.pending)} pending findings on `{context.head_sha[:12]}`. "
+        f"{len(outcome.cleared_fingerprints)} cleared; {len(remaining)} still pending. "
+        + (
+            f"{len(deferred)} could not be assessed with complete evidence and remain open. "
+            if deferred
+            else ""
+        )
+        + (
+            "A new authorized reply continues with the next findings. "
+            if len(visited) < len(turn.pending)
+            else ""
+        )
+        + "All approval requirements still apply."
+    )
+    return replace(
+        outcome,
+        assessments=rows,
+        remaining_pending_fingerprints=remaining,
+        all_pending_cleared=not remaining,
+        reply_body=body,
+    ), turn.marker(visited, not outcome.provider_calls)
 
 
 def analyze_mention(
@@ -828,19 +939,46 @@ def analyze_mention(
             # Recheck the live PR and source after materializing both Git blobs,
             # before paying for inference or saving its evidence.
             operation.verify()
-            outcome = reassess_v6_human_reply(
-                provider=default_registry().create(settings),
-                context=effective_reassessment_ctx,
-                human_reply=effective_reply_text,
-                model=settings.model,
-                tracker=tracker,
-            )
+            progress = None
+            reviewer = default_registry().create(settings)
+            if effective_reassessment_ctx.fair_turn is not None:
+                policy_digest, config_digest = (
+                    compute_trusted_policy_and_config_digests(
+                        configuration,
+                        provider_name=provider,
+                        model_name=model,
+                        base_url=provider_base_url,
+                        allow_custom_endpoint=allow_custom_endpoint,
+                        environ=filtered_hosted_environ(),
+                    )
+                )
+                digests = effective_reassessment_ctx.fair_review_digests
+                if (
+                    f"v6:policy_digest:{policy_digest}" not in digests
+                    or f"v6:configuration_digest:{config_digest}" not in digests
+                ):
+                    raise refuse("v6_reassessment_queue_unverified")
+                outcome, progress = _assess_fair_turn(
+                    effective_reassessment_ctx,
+                    reviewer,
+                    effective_reply_text,
+                    settings.model,
+                    tracker,
+                )
+            else:
+                outcome = reassess_v6_human_reply(
+                    provider=reviewer,
+                    context=effective_reassessment_ctx,
+                    human_reply=effective_reply_text,
+                    model=settings.model,
+                    tracker=tracker,
+                )
         except ReviewSenseiError as exc:
             raise V6FreshAnalysisError(
                 getattr(exc, "diagnostic", None) or "v6_mention_analysis_failed",
                 provider_calls=tracker.provider_calls,
             ) from exc
-        if outcome.provider_calls == 0:
+        if outcome.provider_calls == 0 and progress is None:
             diagnostic = (
                 outcome.assessments[0].diagnostic if outcome.assessments else None
             )
@@ -857,7 +995,10 @@ def analyze_mention(
             "body": reassessment_text,
             "resolve": False,
             "provider_calls": outcome.provider_calls,
-            "reassessment": outcome.to_reassessment_dict(),
+            "reassessment": {
+                **outcome.to_reassessment_dict(),
+                **({"progress": progress} if progress is not None else {}),
+            },
         }
         if outcome.resolved_inline_fingerprints:
             reassessment_payload["resolved_finding_fingerprints"] = list(
