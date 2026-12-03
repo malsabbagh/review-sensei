@@ -17,9 +17,15 @@ from review_sensei.configuration import ProductConfiguration
 from review_sensei.conversation import ConversationService
 from review_sensei.disposition import parse_maintainer_command
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
+from review_sensei.feedback import (
+    FeedbackReference,
+    FeedbackSelection,
+    FeedbackSelector,
+)
 from review_sensei.hosted import HostedPlan, plan_hosted_execution
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.presentation import escape_markdown_text
+from review_sensei.providers.base import ReviewProvider
 from review_sensei.providers.registry import default_registry
 
 from .conversation import (
@@ -35,6 +41,7 @@ from .errors import (
     GitHubHTTPRateLimitError,
 )
 from .http import GitHubHttp
+from .human_assessment import FeedbackBudgetHttp
 from .trigger import issue_comment_requests_remaining, resolve_issue_comment
 from .v6_credential_matrix import CredentialKind, GitHubEventKind
 from .v6_fresh_analysis import (
@@ -43,6 +50,7 @@ from .v6_fresh_analysis import (
     filtered_hosted_environ,
     v6_provider_settings,
 )
+from .v6_reassessment_target import V6ReassessmentTarget
 from .v6_recovery_ledger import canonical_sha256
 from .v6_reply_reassessment import (
     DEFAULT_APP_SLUG,
@@ -57,6 +65,7 @@ COMMENT_EVENTS = {
     GitHubEventKind.PULL_REQUEST_REVIEW_COMMENT,
 }
 _SHA = re.compile("[0-9a-f]{40}")
+_SHA256 = re.compile("[0-9a-f]{64}")
 
 
 def refuse(reason: str) -> ReviewInputError:
@@ -127,6 +136,15 @@ class WorkflowOperation:
     command_kind: str | None = None
     base_sha: str | None = None
     full_rescan: bool = False
+    targeted_feedback: (
+        Callable[
+            [str, ResourceBudgetTracker], tuple[FeedbackSelection, Callable[[], None]]
+        ]
+        | None
+    ) = field(default=None, repr=False, compare=False)
+    verify_targeted_result: Callable[[Mapping[str, Any]], None] | None = field(
+        default=None, repr=False, compare=False
+    )
 
 
 def resolve_workflow_event(
@@ -359,6 +377,19 @@ def resolve_workflow_event(
         prepare(defer=True)
 
     prepare(defer=True)
+
+    def verify_target_actor() -> None:
+        try:
+            verify_maintainer()
+        except ReviewInputError:
+            raise refuse("v6_reassessment_target_unauthorized") from None
+
+    targeted = V6ReassessmentTarget.parse(body)
+    target = targeted[0] if targeted is not None else None
+    if target is not None:
+        if target.head_sha != head or base is None:
+            raise refuse("v6_reassessment_target_stale")
+        verify_target_actor()
     is_command = False
     if not inline:
         try:
@@ -436,21 +467,216 @@ def resolve_workflow_event(
             pull_request=pull_request,
             head_sha=head,
             human_reply=body,
+            target=target,
+            current_mention_digest=digest,
             app_slug=DEFAULT_APP_SLUG,
             include_published_reviews=False,
         )
 
-    return WorkflowOperation(
+    def selected_feedback(
+        instance: str, tracker: ResourceBudgetTracker
+    ) -> tuple[FeedbackSelection, Callable[[], None]]:
+        from .v6_feedback_sources import V6FeedbackSourceReader
+
+        if base is None:
+            raise refuse("v6_reassessment_target_stale")
+        trigger = FeedbackReference(kind, source_id, updated_at)
+        selector = FeedbackSelector(
+            repository, pull_request, base, head, trigger, (trigger,), (instance,)
+        )
+        reader = V6FeedbackSourceReader(
+            http=FeedbackBudgetHttp(
+                http=http, before_read=lambda: min(60.0, tracker.remaining_seconds())
+            )
+        )
+        feedback = reader.load(
+            token=token,
+            repository_id=repository_id,
+            operation=operation,
+            selector=selector,
+        )
+
+        def revalidate() -> None:
+            reader.revalidate(
+                token=token,
+                repository_id=repository_id,
+                operation=operation,
+                selector=selector,
+                feedback=feedback,
+            )
+
+        return feedback, revalidate
+
+    def verify_reply() -> None:
+        verify_source()
+        if target is not None:
+            verify_target_actor()
+
+    def verify_targeted_result(result: Mapping[str, Any]) -> None:
+        if target is None:
+            raise refuse("v6_reassessment_target_result_unverified")
+        reassessment = result.get("reassessment")
+        scope = (
+            reassessment.get("target") if isinstance(reassessment, Mapping) else None
+        )
+        if (
+            not isinstance(reassessment, Mapping)
+            or not isinstance(scope, Mapping)
+            or scope.get("base_sha") != base
+            or reassessment.get("head_sha") != head
+            or result.get("source") != digest
+            or any(
+                not isinstance(scope.get(key), str) or not _SHA256.fullmatch(scope[key])
+                for key in (
+                    "instance",
+                    "authority_sha256",
+                    "selection_sha256",
+                    "file_evidence_sha256",
+                )
+            )
+        ):
+            raise refuse("v6_reassessment_target_result_unverified")
+        checked = load_v6_reassessment_context(
+            http=http,
+            token=token,
+            repository=repository,
+            pull_request=pull_request,
+            head_sha=head,
+            target=target,
+            current_mention_digest=digest,
+            target_binding_only=True,
+            include_published_reviews=False,
+        ).targeted_inventory
+        if checked is None or (
+            checked.instance != scope.get("instance")
+            or checked.authority_sha256 != scope.get("authority_sha256")
+        ):
+            raise refuse("v6_reassessment_target_result_unverified")
+        cleared = reassessment.get("cleared_fingerprints")
+        resolved = result.get("resolved_finding_fingerprints", [])
+        if cleared not in ([], [checked.instance]) or resolved not in ([], cleared):
+            raise refuse("v6_reassessment_target_result_unverified")
+        remaining = [fp for fp in checked.pending_fingerprints if fp not in cleared]
+        if reassessment.get(
+            "remaining_pending_fingerprints"
+        ) != remaining or reassessment.get("all_pending_cleared") is not (
+            not remaining
+        ):
+            raise refuse("v6_reassessment_target_result_unverified")
+
+    operation = WorkflowOperation(
         head,
         kind + "_reply",
-        verify_source,
+        verify_reply,
         source_id,
         root,
         digest,
-        lambda: prepare(defer=False),
+        lambda: prepare(defer=target is not None),
         reassessment_context=load_reassessment,
         base_sha=base,
+        targeted_feedback=selected_feedback if target is not None else None,
+        verify_targeted_result=verify_targeted_result if target is not None else None,
     )
+    return operation
+
+
+def _analyze_targeted_mention(
+    operation: WorkflowOperation,
+    *,
+    create_provider: Callable[[], ReviewProvider],
+    model: str | None,
+    tracker: ResourceBudgetTracker,
+) -> tuple[tuple[dict[str, Any], ...], tuple[str, ...]]:
+    assert operation.source_digest is not None
+    try:
+        assert operation.reassessment_context is not None
+        assert operation.targeted_feedback is not None
+        context = operation.reassessment_context()
+        inventory = context.targeted_inventory if context is not None else None
+        if (
+            context is None
+            or inventory is None
+            or len(context.pending_findings) != 1
+            or context.pending_findings[0].fingerprint != inventory.instance
+        ):
+            raise refuse("v6_reassessment_target_inventory_unverified")
+        finding = context.pending_findings[0]
+        patch = context.file_diffs.get(finding.path)
+        if not patch:
+            raise refuse("v6_reassessment_diff_unverified")
+        feedback, revalidate = operation.targeted_feedback(inventory.instance, tracker)
+        parsed = V6ReassessmentTarget.parse(feedback.sources[0].body)
+        if parsed is None:
+            raise refuse("v6_reassessment_target_request_invalid")
+        outcome = reassess_v6_human_reply(
+            provider=create_provider(),
+            context=context,
+            human_reply=parsed[1],
+            model=model,
+            tracker=tracker,
+        )
+        if outcome.provider_calls == 0:
+            raise refuse(
+                (outcome.assessments[0].diagnostic if outcome.assessments else None)
+                or "v6_reassessment_diff_unverified"
+            )
+        revalidate()
+    except GitHubHTTPRateLimitError as exc:
+        if tracker.provider_calls:
+            raise V6FreshAnalysisError(
+                "v6_reassessment_source_recheck_throttled",
+                provider_calls=tracker.provider_calls,
+            ) from exc
+        raise
+    except ReviewSenseiError as exc:
+        raise V6FreshAnalysisError(
+            getattr(exc, "diagnostic", None)
+            or "v6_reassessment_target_result_unverified",
+            provider_calls=tracker.provider_calls,
+        ) from exc
+
+    remaining = tuple(
+        fp
+        for fp in inventory.pending_fingerprints
+        if fp not in outcome.cleared_fingerprints
+    )
+    selected = parsed[0].reference.upper()
+    replied = "cleared" if outcome.cleared_fingerprints else "still pending"
+    body = (
+        f"Reassessed `{selected}` on `{operation.head_sha[:12]}`: {replied}. "
+        f"{len(remaining)} human finding(s) remain pending on this commit. "
+        "The other findings were not reassessed. All approval requirements still apply."
+    )
+    reassessment = {
+        **outcome.to_reassessment_dict(),
+        "remaining_pending_fingerprints": list(remaining),
+        "all_pending_cleared": not remaining,
+        "target": {
+            "instance": inventory.instance,
+            "base_sha": context.base_sha,
+            "authority_sha256": inventory.authority_sha256,
+            "selection_sha256": feedback.digest,
+            "file_evidence_sha256": canonical_sha256([finding.path, patch]),
+        },
+    }
+    payload: dict[str, Any] = {
+        "schema": "reviewsensei:v6:mention-reply:v1",
+        "kind": operation.operation,
+        "source": operation.source_digest,
+        "source_id": operation.source_id,
+        "root_id": operation.root_id,
+        "body": body,
+        "resolve": False,
+        "provider_calls": outcome.provider_calls,
+        "reassessment": reassessment,
+    }
+    if outcome.resolved_inline_fingerprints:
+        payload["resolved_finding_fingerprints"] = list(
+            outcome.resolved_inline_fingerprints
+        )
+    # The existing reply intent/receipt uses the exact source digest. Scope
+    # and selected evidence are additional protected fields in its payload.
+    return (payload,), (operation.source_digest,)
 
 
 def analyze_mention(
@@ -504,6 +730,14 @@ def analyze_mention(
             or ResourceBudget.create().max_provider_calls
         )
     )
+
+    if operation.targeted_feedback is not None:
+        return _analyze_targeted_mention(
+            operation,
+            create_provider=lambda: default_registry().create(settings),
+            model=settings.model,
+            tracker=tracker,
+        )
 
     effective_reassessment_ctx: V6ReassessmentContext | None = None
     if operation.operation in {"issue_reply", "inline_reply"}:

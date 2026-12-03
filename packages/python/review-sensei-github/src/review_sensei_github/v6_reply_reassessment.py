@@ -50,10 +50,12 @@ from .publication import (
     finding_instance_from_body,
     finding_publication_scope,
 )
+from .v6_reassessment_target import V6ReassessmentTarget, v6_reassessment_authority
 from .v6_recovery_ledger import (
     _MARKER_RE,
     MAX_MARKER_ENCODED_BYTES,
     RESULT_MANIFEST_SCHEMA,
+    MaintainerStateRecord,
     ResultManifestRecord,
     ResultPartRecord,
     UnresolvedResultRecord,
@@ -282,6 +284,13 @@ class V6PendingFinding:
 
 
 @dataclass(frozen=True)
+class V6TargetedInventory:
+    instance: str
+    authority_sha256: str
+    pending_fingerprints: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class V6ReassessmentContext:
     """Read-only verified pending findings and live PR file diffs for ``head_sha``."""
 
@@ -290,6 +299,7 @@ class V6ReassessmentContext:
     pending_findings: tuple[V6PendingFinding, ...] = ()
     file_diffs: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     human_reply: str | None = None
+    targeted_inventory: V6TargetedInventory | None = None
 
 
 @dataclass(frozen=True)
@@ -464,7 +474,11 @@ def _unreadable_manifest_names_head(line: str, *, head_sha: str) -> bool:
 
 
 def _cleared_fingerprints_from_mention_record(
-    record: UnresolvedResultRecord, *, head_sha: str
+    record: UnresolvedResultRecord,
+    *,
+    head_sha: str,
+    targeted_confirmation: MaintainerStateRecord | None = None,
+    current_authority_sha256: str | None = None,
 ) -> set[str]:
     if record.pr_head_sha != head_sha or not _is_mention_reply_payload(
         record.findings_payload
@@ -473,6 +487,22 @@ def _cleared_fingerprints_from_mention_record(
     entry = record.findings_payload[0]
     cleared: set[str] = set()
     reassessment = entry.get("reassessment")
+    if isinstance(reassessment, Mapping) and "target" in reassessment:
+        scope = reassessment["target"]
+        instance = scope.get("instance") if isinstance(scope, Mapping) else None
+        if (
+            targeted_confirmation is not None
+            and isinstance(scope, Mapping)
+            and reassessment.get("head_sha") == head_sha
+            and current_authority_sha256 is not None
+            and scope.get("authority_sha256") == current_authority_sha256
+            and _is_hex(instance, 64)
+            and instance in targeted_confirmation.reassessed_human_fingerprints
+        ):
+            return {str(instance)}
+        # The selected result is written before the native reply. Its intent
+        # must not clear a finding until the writer records confirmed authority.
+        return set()
     if isinstance(reassessment, Mapping) and reassessment.get("head_sha") == head_sha:
         raw_cleared = reassessment.get("cleared_fingerprints")
         if isinstance(raw_cleared, Sequence) and not isinstance(
@@ -911,6 +941,9 @@ def load_v6_reassessment_context(
     pull_request: int,
     head_sha: str,
     human_reply: str | None = None,
+    target: V6ReassessmentTarget | None = None,
+    current_mention_digest: str | None = None,
+    target_binding_only: bool = False,
     app_slug: str = DEFAULT_APP_SLUG,
     expected_app_id: int | None = None,
     expected_bot_login: str | None = None,
@@ -974,6 +1007,9 @@ def load_v6_reassessment_context(
 
     review_records: list[tuple[_LedgerPosition, UnresolvedResultRecord]] = []
     mention_records: list[tuple[_LedgerPosition, UnresolvedResultRecord]] = []
+    reassessment_confirmations: dict[
+        str, tuple[_LedgerPosition, MaintainerStateRecord]
+    ] = {}
     result_parts: dict[tuple[str, str, str, int], ResultPartRecord] = {}
     final_part_positions: dict[tuple[str, str, str], _LedgerPosition] = {}
     manifests: list[tuple[_LedgerPosition, ResultManifestRecord]] = []
@@ -1044,6 +1080,8 @@ def load_v6_reassessment_context(
                 if rec.pr_head_sha != head_sha:
                     continue
                 manifests.append((position, rec))
+            elif isinstance(rec, MaintainerStateRecord) and rec.pr_head_sha == head_sha:
+                reassessment_confirmations[rec.operation_id] = (position, rec)
 
     for position, manifest in manifests:
         reconstructed = _reconstruct_partitioned_unresolved_record(
@@ -1085,19 +1123,40 @@ def load_v6_reassessment_context(
     mention_records.sort(key=lambda entry: entry[0])
 
     pending_findings: tuple[V6PendingFinding, ...] = ()
+    latest_record: UnresolvedResultRecord | None = None
     if review_records:
         latest_position, latest_record = review_records[-1]
+        authority_sha256 = v6_reassessment_authority(latest_record)
         prior_cleared: set[str] = set()
         for mention_position, m_rec in mention_records:
+            if (
+                target is not None
+                and current_mention_digest is not None
+                and m_rec.findings_payload[0].get("source") == current_mention_digest
+            ):
+                # A saved result for this operation is not another discussion.
+                # It must not retire its own target while its write is replayed.
+                continue
             if mention_position > latest_position:
+                confirmation = reassessment_confirmations.get(m_rec.operation_id)
                 prior_cleared.update(
-                    _cleared_fingerprints_from_mention_record(m_rec, head_sha=head_sha)
+                    _cleared_fingerprints_from_mention_record(
+                        m_rec,
+                        head_sha=head_sha,
+                        current_authority_sha256=authority_sha256,
+                        targeted_confirmation=(
+                            confirmation[1]
+                            if confirmation is not None
+                            and confirmation[0] > mention_position
+                            else None
+                        ),
+                    )
                 )
         pending_findings = _extract_pending_from_unresolved_record(
             latest_record,
             extra_resolved=prior_cleared,
         )
-    else:
+    elif target is None:
         prior_cleared = set()
         for _, m_rec in mention_records:
             prior_cleared.update(
@@ -1122,6 +1181,25 @@ def load_v6_reassessment_context(
                 "v6 reassessment published review lookup failed",
                 diagnostic="v6_reassessment_context_failed",
             ) from exc
+
+    targeted_inventory = None
+    if target is not None:
+        pending_fps = tuple(finding.fingerprint for finding in pending_findings)
+        selected = target.match(latest_record, base_sha=base_sha, pending=pending_fps)
+        assert latest_record is not None  # a successful match requires its review
+        targeted_inventory = V6TargetedInventory(
+            selected, v6_reassessment_authority(latest_record), pending_fps
+        )
+        pending_findings = tuple(
+            finding for finding in pending_findings if finding.fingerprint == selected
+        )
+        if target_binding_only:
+            return V6ReassessmentContext(
+                head_sha=head_sha,
+                base_sha=base_sha,
+                pending_findings=pending_findings,
+                targeted_inventory=targeted_inventory,
+            )
 
     if not pending_findings:
         return V6ReassessmentContext(
@@ -1152,6 +1230,7 @@ def load_v6_reassessment_context(
         pending_findings=pending_findings,
         file_diffs=MappingProxyType(file_diffs),
         human_reply=human_reply,
+        targeted_inventory=targeted_inventory,
     )
 
 

@@ -81,13 +81,38 @@ thread resolution do not clear that inventory. A changed head/base needs a fresh
 compatible current review. If a legacy review lacks its complete inventory, run
 a new full review; prose and short display IDs cannot reconstruct authority.
 
+## Reassess one pending finding (v6 source candidate)
+
+A contributor with verified repository write access can ask v6 to reassess one
+pending human finding. Use a new PR comment or inline reply. Put the command on
+the first line, replacing the ID and commit SHA with those of the **current**
+review, and put the complete factual explanation on the following lines:
+
+```text
+@reviewsensei reassess finding RS-ABC123 commit 0123456789abcdef0123456789abcdef01234567
+The new MAX_SIZE comparison rejects oversized input before reading the record.
+```
+
+The command accepts a printed `RS-` ID that identifies exactly one current
+instance, or that instance's full 64-character fingerprint. It requires the
+full head SHA. Unknown, ambiguous, already cleared or stale findings are
+refused, as are changed or unauthorized sources. The explanation comes from
+the complete authenticated triggering comment, not from clipped discussion.
+
+Only the named finding and its current file evidence go to the model. The reply
+reports whether it cleared and how many human findings remain; every other
+finding stays pending, and normal approval policy still applies. This is not
+`verify`, a maintainer override, a whole-PR rescan, or automatic traversal of
+the remaining findings. Activation requires a reviewed v6 package and workflow
+cutoff; it is not a claim about older installed versions.
+
 ## Keep the workflows distinct
 
 | Action | Meaning |
 | --- | --- |
 | Ordinary discussion | Selected chat context: at most twenty messages, up to 1,024 bytes per message. It is not a complete feedback archive. |
 | Human reassessment | Complete admitted factual source and complete required current patches, validated against existing pending finding identities. |
-| Explicit targeted reassessment | Trusted API selection of full finding IDs; scopes dispatch while preserving all other obligations. Target validation and durable operation accounting belong to the queue contract. |
+| Explicit targeted reassessment | V6 single-finding command on the current commit; scopes dispatch while preserving all other obligations. Ordered multi-comment selection and fair continuation require separate workflow integration. |
 | Broader discovery | A separate bounded discovery wave under trusted unified/automatic-review/write policy; omission cannot retire an earlier concern. |
 | Session disposition | A maintainer decision bound to the session/finding/head; it grants no blanket human-completion or approval authority. |
 | Thread resolution | Conversation state; independently maintained human obligations remain until valid reassessment. |

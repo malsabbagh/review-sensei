@@ -413,6 +413,7 @@ class RecoveryRequest:
         Callable[[], tuple[Sequence[Mapping[str, Any]], Sequence[str]]] | None
     ) = None
     pre_publish_head_verifier: Callable[[], Any] | None = None
+    verify_targeted_reassessment: Callable[[Mapping[str, Any]], None] | None = None
     base_sha: str | None = None
     merge_base_sha: str | None = None
     inventory_sha256: str | None = None
@@ -2848,6 +2849,15 @@ def _plan_review_and_detail_comments(
                 "reply evidence differs from the authenticated event",
                 diagnostic="v6_mention_binding_invalid",
             )
+        reassessment = item.get("reassessment")
+        targeted = isinstance(reassessment, Mapping) and "target" in reassessment
+        if targeted != (request.verify_targeted_reassessment is not None):
+            raise ReviewInputError(
+                "reply target scope differs from the authenticated event",
+                diagnostic="v6_reassessment_target_result_unverified",
+            )
+        if request.verify_targeted_reassessment is not None:
+            request.verify_targeted_reassessment(item)
         return _PlannedDelivery((), body, (), payload_sha256)
     max_review_bytes = _native_review_body_limit(request)
     max_inline = max(0, request.max_native_review_inline_comments)
@@ -9402,14 +9412,29 @@ class V6RecoveryEngine:
                         ),
                     )
 
-            planned_delivery = _plan_review_and_detail_comments(
-                effective_request,
-                pr_result=pr_result,
-                payload_sha256=payload_sha256,
-                load_diff_files=lambda: self._read_native_review_files(
-                    effective_request, guard, prior_hint
-                ),
-            )
+            try:
+                planned_delivery = _plan_review_and_detail_comments(
+                    effective_request,
+                    pr_result=pr_result,
+                    payload_sha256=payload_sha256,
+                    load_diff_files=lambda: self._read_native_review_files(
+                        effective_request, guard, prior_hint
+                    ),
+                )
+            except ReviewInputError as exc:
+                if effective_request.verify_targeted_reassessment is None:
+                    raise
+                return self._finalize_hold(
+                    request=effective_request,
+                    guard=guard,
+                    prior_hint=prior_hint,
+                    blocker=exc.diagnostic
+                    or "v6_reassessment_target_result_unverified",
+                    missing_evidence=("current_targeted_reassessment",),
+                    model_calls_started=model_calls_started,
+                    operation_model_calls_total=op_calls_total,
+                    operation_model_calls_unknown=op_calls_unknown,
+                )
             if current_intent is not None and (
                 intent_cid is None
                 or not _exact_ledger_marker_at(
