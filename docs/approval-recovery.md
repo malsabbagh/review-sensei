@@ -147,7 +147,9 @@ For a multi-request reassessment, compare these two workflow outcome fields:
 
 Only a matching App-authored result or an authenticated, writer-bound hold with
 a confirmed charge proves the count. Older holds without that charge cannot
-establish it. A hold is never a decision or permission to resume inference.
+establish it. A hold from a different writer is not evidence about this charge;
+contradictory or malformed counts from the bound writer report **unknown** rather
+than choosing one. A hold is never a decision or permission to resume inference.
 
 ## Read v6 batch checkpoints
 

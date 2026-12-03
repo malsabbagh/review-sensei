@@ -243,6 +243,7 @@ class PaidReassessmentRecovery(unittest.TestCase):
             ("legacy", {"missing_evidence": ("retained_mention_result",)}),
             ("wrong_epoch", {"lease_epoch": hold.lease_epoch + 1}),
             ("invalid", {"missing_evidence": (witness + "0000",)}),
+            ("mixed-invalid", {"missing_evidence": (witness, witness + "oops")}),
             ("conflict", {"missing_evidence": (witness, witness[:-1] + "2")}),
         ]:
             with self.subTest(label=label):
@@ -303,11 +304,12 @@ class PaidReassessmentRecovery(unittest.TestCase):
         self.assertEqual(self.records(killed, UnresolvedResultRecord), [])
         replay = self.job("replay", killed, 5003)
         self.assertNotEqual(replay["pid"], killed["pid"])
-        self.assertEqual(replay["calls"], [])
-        self.assertEqual(replay["outcome"]["status"], "hold")
-        self.assertEqual(replay["outcome"]["operation_model_calls_total"], "unknown")
-        self.assertEqual(self.records(replay, UnresolvedResultRecord), [])
-        self.still_pending(replay)
+        for row in (replay, self.job("replay", replay, 5004)):
+            self.assertEqual(row["calls"], [])
+            self.assertEqual(row["outcome"]["status"], "hold")
+            self.assertEqual(row["outcome"]["operation_model_calls_total"], "unknown")
+            self.assertEqual(self.records(row, UnresolvedResultRecord), [])
+            self.still_pending(row)
 
     def test_kill_after_durable_validated_joint_reuses_decision_once(self):
         killed = self.job("validated")
