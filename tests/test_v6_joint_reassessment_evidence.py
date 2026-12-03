@@ -79,6 +79,14 @@ class EncodingTests(unittest.TestCase):
         patch = "--- a/src/producer.py\n+++ b/src/producer.py\n@@ -1,2 +1,2 @@\n context line\n-old exact value\n+new exact value\n"
         self.assertFalse(quotes_changed_code("+++ b/src/producer.py", patch))
         self.assertFalse(quotes_changed_code(" context line", patch))
+        self.assertFalse(
+            quotes_changed_code(
+                "+++ b/src/producer.py\n@@ -1,2 +1,2 @@\n context line\n-o", patch
+            )
+        )
+        self.assertFalse(
+            quotes_changed_code("      +x      ", "@@ -1 +1 @@\n+      +x      \n")
+        )
         self.assertTrue(quotes_changed_code("new exact value", patch))
         self.assertTrue(quotes_changed_code("old exact value\n+new exact value", patch))
 
@@ -291,6 +299,16 @@ class JointReassessmentCLI(_Wave2BHarness):
         rc, result = self._invoke_cli("issue_comment")
         self.assertNotEqual(rc, 0, result)
         self.assertEqual(result["diagnostic"], "v6_reassessment_diff_unverified")
+        self.provider.complete.assert_not_called()
+        self._held()
+
+    def test_quoted_scope_alone_cannot_supply_a_factual_explanation(self):
+        self.source_comment["body"] = (
+            f'@sensei reassess finding {self.fp} commit {HEAD_A}\n  EVIDENCE PATHS: ["{_B}"]'
+        )
+        rc, result = self._invoke_cli("issue_comment")
+        self.assertNotEqual(rc, 0, result)
+        self.assertEqual(result["diagnostic"], "v6_reassessment_human_reply_missing")
         self.provider.complete.assert_not_called()
         self._held()
 

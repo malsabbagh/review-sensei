@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from bisect import bisect_right
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from itertools import groupby
@@ -34,13 +35,21 @@ def _hold(reason: str) -> ReviewInputError:
     )
 
 
+def _scope_line(line: str) -> bool:
+    return line.lstrip().lower().startswith("evidence paths:")
+
+
+def target_explanation(reply: str) -> str:
+    return "\n".join(line for line in reply.split("\n") if not _scope_line(line))
+
+
 def extra_target_paths(reply: str | None) -> tuple[str, ...]:
     """Opt-in additive scope on an authenticated targeted command, never on model prose."""
     prefix = "Evidence paths:"
     fields = [
-        line[len(prefix) :].strip()
+        line.lstrip()[len(prefix) :].strip()
         for line in (reply or "").splitlines()
-        if line.startswith(prefix)
+        if _scope_line(line)
     ]
     if not fields:
         return ()
@@ -63,30 +72,35 @@ def extra_target_paths(reply: str | None) -> tuple[str, ...]:
         raise _hold("v6_reassessment_evidence_scope_invalid") from None
 
 
-def quotes_changed_code(excerpt: str, patch: str) -> bool:
-    """Require actual +/- content at the same literal occurrence, not a header."""
-    if not excerpt:
+def quotes_changed_code(excerpt: str, patch: str, minimum: int = 10) -> bool:
+    """Count only non-whitespace +/- payload at one exact quote occurrence."""
+    if not excerpt or len(excerpt) < minimum:
         return False
     pos = patch.find(excerpt)
     if pos < 0:
         return False
+    starts, ends = [], []
     offset = 0
     in_hunk = False
     for line in patch.splitlines(keepends=True):
         if line.startswith("@@ "):
             in_hunk = True
         elif in_hunk and line.startswith(("+", "-")):
-            begin, end = offset + 1, offset + len(line.rstrip("\r\n"))
-            while pos + len(excerpt) <= begin:
-                pos = patch.find(excerpt, pos + 1)
-                if pos < 0:
-                    return False
-            if (
-                pos < end
-                and patch[max(pos, begin) : min(pos + len(excerpt), end)].strip()
-            ):
-                return True
+            starts.append(offset + 1)
+            ends.append(offset + len(line.rstrip("\r\n")))
         offset += len(line)
+    while pos >= 0:
+        stop = pos + len(excerpt)
+        i = bisect_right(ends, pos)
+        count = 0
+        while i < len(starts) and starts[i] < stop:
+            count += sum(
+                not c.isspace() for c in patch[max(starts[i], pos) : min(ends[i], stop)]
+            )
+            if count >= minimum:
+                return True
+            i += 1
+        pos = patch.find(excerpt, pos + 1)
     return False
 
 
@@ -207,21 +221,29 @@ def assess_group(
         "human_reply": reply,
     }
     final = _REVIEW + _json({**common, "literal_patches": patches})
-    if len(final.encode()) > limit:
+    needs_parts = len(final.encode()) > limit
+    if needs_parts:
         final = _REVIEW + _json(
             {**common, "dictionary_patches": dictionary_patches(patches)}
         )
         if len(final.encode()) > limit:
             raise _hold("v6_reassessment_diff_does_not_fit")
-        # Plan fully before spending. A leftover part or inadmissible joint decision
-        # yields no authoritative result. Runtime still charges the original tracker.
+    # Reserve the joint request before spending on any part. An invalid part
+    # does not consume extra retries from this reservation.
+    part_calls = available_calls - 1
+    part_bytes = available_bytes - len(final.encode())
+    if part_calls < 0:
+        raise _hold("provider_call_limit")
+    if part_bytes < 0:
+        raise _hold("prompt_budget")
+    if needs_parts:
         parts: list[tuple[str, str, str]] = []
-        total = len(final.encode())
         for identity, prompt, exact in _pieces(common, patches, limit):
-            if len(parts) + 2 > available_calls:
+            part_calls -= 1
+            part_bytes -= len(prompt.encode())
+            if part_calls < 0:
                 raise _hold("provider_call_limit")
-            total += len(prompt.encode())
-            if total > available_bytes:
+            if part_bytes < 0:
                 raise _hold("prompt_budget")
             parts.append((identity, prompt, exact))
         for identity, prompt, exact in parts:

@@ -54,6 +54,7 @@ from .v6_reassessment_evidence import (
     assess_group,
     extra_target_paths,
     quotes_changed_code,
+    target_explanation,
 )
 from .v6_reassessment_target import V6ReassessmentTarget, v6_reassessment_authority
 from .v6_recovery_ledger import (
@@ -1232,6 +1233,12 @@ def load_v6_reassessment_context(
         )
 
     if target is not None and (extra := extra_target_paths(human_reply)):
+        parsed_scope = V6ReassessmentTarget.parse(human_reply or "")
+        if parsed_scope is None or parsed_scope[0] != target:
+            raise ReviewInputError(
+                "Evidence paths must belong to the authenticated target command.",
+                diagnostic="v6_reassessment_evidence_scope_invalid",
+            )
         # Add to (never substitute for) the verified target's own requirements.
         pending_findings = tuple(
             replace(
@@ -1460,7 +1467,9 @@ def _validate_single_assessment(
                 or len(raw[path].strip()) < MIN_DIFF_EXCERPT_CHARS
                 or len(raw[path].encode()) > MAX_EXCERPT_BYTES
                 or "<!-- reviewsensei:" in raw[path]
-                or not quotes_changed_code(raw[path], file_diffs[path])
+                or not quotes_changed_code(
+                    raw[path], file_diffs[path], MIN_DIFF_EXCERPT_CHARS
+                )
                 for path in joint_paths
             )
         ):
@@ -1619,11 +1628,12 @@ def reassess_v6_human_reply(
     reply_text = human_reply if human_reply is not None else (context.human_reply or "")
     if context.targeted_inventory is not None:
         # Scope declarations are metadata, never a substantive human explanation.
-        reply_text = "\n".join(
-            line
-            for line in reply_text.split("\n")
-            if not line.startswith("Evidence paths:")
-        )
+        reply_text = target_explanation(reply_text)
+        if not reply_text.strip():
+            raise ReviewInputError(
+                "The targeted reassessment requires a factual explanation in addition to file paths.",
+                diagnostic="v6_reassessment_human_reply_missing",
+            )
     validate_bounded_text(
         reply_text, MAX_HUMAN_SOURCE_BYTES, label="human reply", allow_empty=False
     )
@@ -1827,6 +1837,7 @@ def _complete_reassessment_json(
         except json.JSONDecodeError:
             if (
                 attempt == 0
+                and field != "piece_sha256"
                 and tracker.structural_retries < tracker.budget.max_retry_attempts
             ):
                 corrected_prompt = original_request.prompt + "\n\n" + correction
@@ -1856,6 +1867,7 @@ def _complete_reassessment_json(
         ):
             if (
                 attempt == 0
+                and field != "piece_sha256"
                 and tracker.structural_retries < tracker.budget.max_retry_attempts
             ):
                 corrected_prompt = original_request.prompt + "\n\n" + correction
