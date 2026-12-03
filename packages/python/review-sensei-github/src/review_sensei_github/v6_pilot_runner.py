@@ -1123,6 +1123,7 @@ class V6PilotRunner:
                     expected_bot_user_id=config.expected_bot_user_id,
                     now_epoch=self.clock(),
                     comments=issue_comments,
+                    reviews=reviews,
                     current_binding=current_binding,
                 )
                 if cmd_result.action == "verify" and review_payloads:
@@ -2908,6 +2909,32 @@ class V6PilotRunner:
                                         skip_post_delivery = True
                                         post_delivery_diagnostics = (diag_code,)
                             if not skip_post_delivery:
+                                try:
+                                    post_review_payloads, post_inventory_sha256 = (
+                                        load_latest_v6_review_envelope(
+                                            current_binding=current_binding,
+                                            dual_client=dual_client,
+                                            owner=config.owner,
+                                            repo=config.repo,
+                                            pull_request=config.pull_request,
+                                            head_sha=config.head_sha,
+                                            event=config.event,
+                                            visibility=config.visibility,
+                                            granted_scopes=config.granted_scopes,
+                                            expected_app_id=effective_expected_app_id
+                                            or grant.app_id,
+                                            expected_bot_login=config.expected_bot_login,
+                                            expected_bot_user_id=config.expected_bot_user_id,
+                                            now_epoch=self.clock(),
+                                        )
+                                    )
+                                except ReviewInputError as exc:
+                                    if not exc.diagnostic:
+                                        raise
+                                    diag_code = exc.diagnostic
+                                    skip_post_delivery = True
+                                    post_delivery_diagnostics = (diag_code,)
+                            if not skip_post_delivery:
                                 state_rec, updated_ms_state = (
                                     record_reassessed_human_fingerprints(
                                         previous_state=current_ms_state,
@@ -2942,24 +2969,6 @@ class V6PilotRunner:
                                     )
                                 post_maintainer_state = updated_ms_state
                                 post_reassessed_fps = cleared_fps
-                                post_review_payloads, post_inventory_sha256 = (
-                                    load_latest_v6_review_envelope(
-                                        current_binding=current_binding,
-                                        dual_client=dual_client,
-                                        owner=config.owner,
-                                        repo=config.repo,
-                                        pull_request=config.pull_request,
-                                        head_sha=config.head_sha,
-                                        event=config.event,
-                                        visibility=config.visibility,
-                                        granted_scopes=config.granted_scopes,
-                                        expected_app_id=effective_expected_app_id
-                                        or grant.app_id,
-                                        expected_bot_login=config.expected_bot_login,
-                                        expected_bot_user_id=config.expected_bot_user_id,
-                                        now_epoch=self.clock(),
-                                    )
-                                )
                     elif post_maintainer_state is None:
                         try:
                             post_maintainer_state = load_v6_maintainer_state(

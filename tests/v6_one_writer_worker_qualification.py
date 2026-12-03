@@ -5313,6 +5313,275 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             sum_r1,
         )
 
+    def test_large_human_inventory_and_visible_parts_resume_exactly(self) -> None:
+        """Run the installed host at 100/250 findings with a mid-publication crash."""
+        from review_sensei_github.v6_fresh_analysis import (
+            _review_result_to_unresolved_payload,
+            restore_v6_finding,
+        )
+
+        from review_sensei.human_assessment import finding_instance_fingerprint
+        from review_sensei.models import ReviewComment, ReviewResult
+
+        policy = self.tmp_path / "publication-policy"
+        policy.mkdir()
+        (policy / ".reviewsensei.yml").write_text(
+            "schema: 1\ngithub:\n  writes: true\n  reviews: auto-approve\n",
+            encoding="utf-8",
+        )
+        for number, size, damage in (
+            (71, 100, None),
+            (72, 250, None),
+            (73, 250, "edited"),
+            (74, 250, "missing"),
+        ):
+            with self.subTest(size=size, damage=damage):
+                findings = tuple(
+                    ReviewComment(
+                        path=f"src/widgets/variant_{n:03}.py",
+                        line=None,
+                        side="FILE",
+                        body=(
+                            f"Finding {n:03}: verify the café widget’s stored label.\n\n"
+                            + " ".join(
+                                f"The display row {j} for variant {n} retains a literal `<label>`, "
+                                f'"quoted value", and an escaped pipe `a|b`. '
+                                f"Compare the résumé before storing row {j + 1}."
+                                for j in range(1 + n % 13)
+                            )
+                            + f"\n\nEvidence and expected behavior for variant {n:03}."
+                        ),
+                        blocking=n % 3 == 0,
+                        effective_blocking=n % 3 == 0,
+                        needs_human=n % 3 == 1,
+                        severity="medium",
+                        category="correctness",
+                    )
+                    for n in range(size)
+                )
+                pr = self.gh_state.ensure_pr(number)
+                operation = f"v6:{REPO_ID}:{number}:{HEAD_SHA[:12]}:pr_review_publish"
+                payloads, _ = _review_result_to_unresolved_payload(
+                    ReviewResult(
+                        summary="Verified widget label constraints.",
+                        comments=findings,
+                        provider="fixture",
+                        model="fixture",
+                        review_status="complete",
+                    ),
+                    diff_sha256="c" * 64,
+                )
+                findings_path = self.tmp_path / f"findings-{number}.json"
+                findings_path.write_text(
+                    json.dumps({"findings": payloads}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+
+                def publication_run(
+                    run: int, *, use_file: bool
+                ) -> tuple[list[str], Path, dict[str, str]]:
+                    self.gh_state.set_run_attempt(
+                        str(run), 1, status="in_progress", conclusion=None
+                    )
+                    outcome = self.tmp_path / f"outcome-{run}.json"
+                    return (
+                        self._runner_argv(
+                            pr_number=number,
+                            operation_id=operation,
+                            run_id=run,
+                            outcome_path=outcome,
+                            step_summary_path=self.tmp_path / f"summary-{run}.md",
+                            initial_findings_path=findings_path if use_file else None,
+                            policy_root=policy,
+                        ),
+                        outcome,
+                        self._runner_env(run_id=run, pr_number=number),
+                    )
+
+                def visible_parts() -> list[dict[str, Any]]:
+                    return [
+                        c
+                        for c in pr["comments"]
+                        if c["body"].startswith("## ReviewSensei Detail (")
+                    ]
+
+                run_id = number * 100
+                argv, outcome, env = publication_run(run_id, use_file=True)
+                if size == 100:
+                    completed = subprocess.run(
+                        argv,
+                        cwd=self.tmp_path,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=90,
+                    )
+                else:
+                    with subprocess.Popen(
+                        argv,
+                        cwd=self.tmp_path,
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    ) as proc:
+                        # Crash before part 3's intent. The earlier two writes were
+                        # both receipted; the absent next intent permits safe retry.
+                        with self.gh_state.lock:
+                            hook = _CrashHook(
+                                "POST",
+                                f"/repos/{REPO_FULL}/issues/{number}/comments",
+                                proc,
+                                body_contains=f"intent:{operation}:detail:2:",
+                            )
+                            self.gh_state.crash_hook = hook
+                        stdout, stderr = proc.communicate(timeout=90)
+                        self.assertTrue(hook.triggered, stdout + stderr)
+                        self.assertEqual(proc.returncode, -signal.SIGKILL)
+                    self.gh_state.set_run_attempt(
+                        str(run_id), 1, status="completed", conclusion="failure"
+                    )
+                    self.assertFalse(pr["reviews"])
+                    self.assertEqual(len(visible_parts()), 2)
+                    original_parts = [(c["id"], c["body"]) for c in visible_parts()]
+                    earlier_ledger = [
+                        (c["id"], c["body"])
+                        for c in pr["comments"]
+                        if c not in visible_parts()
+                    ]
+                    if damage == "edited":
+                        # Keep the receipt and hidden effect marker; alter only benign prose.
+                        first = visible_parts()[0]
+                        first["body"] = first["body"].replace("ré", "rè", 1)
+                        self.assertNotEqual(first["body"], original_parts[0][1])
+                    elif damage == "missing":
+                        pr["comments"].remove(visible_parts()[0])
+                    argv, outcome, env = publication_run(run_id + 1, use_file=False)
+                    completed = subprocess.run(
+                        argv,
+                        cwd=self.tmp_path,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=90,
+                    )
+                    actual_by_id = {c["id"]: c["body"] for c in pr["comments"]}
+                    self.assertTrue(
+                        all(
+                            actual_by_id.get(cid) == body
+                            for cid, body in earlier_ledger
+                        )
+                    )
+                    if damage:
+                        self.assertEqual(
+                            completed.returncode, 1, completed.stdout + completed.stderr
+                        )
+                        self.assertEqual(
+                            json.loads(outcome.read_text())["diagnostic"],
+                            "v6_review_detail_unverified",
+                        )
+                        self.assertFalse(pr["reviews"])
+                        self.assertLessEqual(len(visible_parts()), 2)
+                        self.assertEqual(self.gh_state.graphql_mutation_attempts, 0)
+                        continue
+                    self.assertEqual(
+                        [(c["id"], c["body"]) for c in visible_parts()[:2]],
+                        original_parts,
+                    )
+
+                self.assertEqual(
+                    completed.returncode, 0, completed.stdout + completed.stderr
+                )
+                # The synthetic initial-result loader is charged once on first use.
+                # The cold continuation must not charge the operation again.
+                self.assertEqual(
+                    json.loads(outcome.read_text())["model_calls_started"],
+                    int(size == 100),
+                )
+                (review,) = pr["reviews"]
+                self.assertEqual(review["state"], "COMMENTED")
+                self.assertEqual(review["commit_id"], HEAD_SHA)
+                details = visible_parts()
+                self.assertGreaterEqual(len(details), 1 if size == 100 else 3)
+                self.assertEqual(review["body"].count("#issuecomment-"), len(details))
+                self.assertTrue(
+                    all(len(c["body"].encode()) <= 65_536 for c in details + [review])
+                )
+                self.assertEqual(
+                    re.findall(
+                        r"\*\*(RS-[0-9A-F]{6,64}) —",
+                        review["body"] + "\n" + "\n".join(c["body"] for c in details),
+                    ),
+                    re.findall(
+                        r"\*\*(RS-[0-9A-F]{6,64}) —", str(payloads[0]["review_body"])
+                    ),
+                )
+                published = (
+                    review["body"] + "\n" + "\n".join(c["body"] for c in details)
+                )
+                for n in range(size):
+                    self.assertEqual(
+                        published.count(
+                            f"Evidence and expected behavior for variant {n:03}."
+                        ),
+                        1,
+                    )
+                records = [
+                    r
+                    for c in pr["comments"]
+                    for r in extract_v6_record_markers(c["body"], strict=True)
+                ]
+                phases = [r for r in records if isinstance(r, ResultManifestRecord)]
+                (manifest,) = phases
+                from review_sensei_github.v6_post_delivery import (
+                    _reconstruct_partitioned_review_result,
+                )
+
+                restored = _reconstruct_partitioned_review_result(
+                    repository=REPO_FULL,
+                    pull_request=number,
+                    manifest_rec=manifest,
+                    result_parts=[
+                        r for r in records if isinstance(r, ResultPartRecord)
+                    ],
+                )
+                assert restored is not None
+                recovered = [
+                    restore_v6_finding(row)
+                    for row in restored.findings_payload[0]["findings"]
+                ]
+                self.assertEqual(recovered, list(findings))
+                self.assertEqual(
+                    len({finding_instance_fingerprint(c) for c in recovered}), size
+                )
+                if size == 250:
+                    # The review is already visible. A later replay still must not
+                    # let a retained receipt hide a vanished visible continuation.
+                    self.gh_state.set_run_attempt(
+                        str(run_id + 1), 1, status="completed", conclusion="success"
+                    )
+                    pr["comments"].remove(details[-1])
+                    argv, outcome, env = publication_run(run_id + 2, use_file=False)
+                    replayed = subprocess.run(
+                        argv,
+                        cwd=self.tmp_path,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=90,
+                    )
+                    self.assertEqual(
+                        replayed.returncode, 0, replayed.stdout + replayed.stderr
+                    )
+                    replay = json.loads(outcome.read_text())
+                    self.assertEqual(replay["model_calls_started"], 0)
+                    self.assertIn(
+                        "approval_review_details_unverified",
+                        replay["post_delivery_diagnostics"],
+                    )
+                    self.assertEqual(pr["reviews"], [review])
+                    self.assertEqual(self.gh_state.graphql_mutation_attempts, 0)
+
     def test_large_pr_tree_split_partitioned_result_recovery_and_orphan_hold(
         self,
     ) -> None:
