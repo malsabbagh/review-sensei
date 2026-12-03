@@ -69,12 +69,35 @@ rounded for publication. A future authorized live test should check the sum of
 the probabilities at the precision returned on the wire.
 [Google's choice example](https://aistudio.google.com/docs/decisions-api#choice).
 
-Synthetic HTTP fixtures exercise the core CLI with both roles, either role
-alone, bad or blocked responses and evidence-bound verification. With a
-candidate core wheel installed in a fresh virtual environment, run the tests
-from outside the checkout. Live access, model quality, latency and cost remain
-unqualified.
+## Offline qualification and its limits
+
+The [CLI fixtures](../tests/test_gemini_cli.py) make no network connections.
+Each request must use only its selected credential in the expected header; no
+synthetic credential may appear elsewhere in the request or in CLI output.
+
+| Core CLI configuration | Captured requests | Required outcome |
+| --- | --- | --- |
+| Gemini review; decisions omitted | Google review only | No decision receipt |
+| Gemini review; OpenRouter decision requests verification | Google review → pinned OpenRouter upstream → original Google reviewer | The reviewer cites the supplied evidence; the blocking finding is preserved |
+| Gemini review; selected OpenRouter, direct Ollama Cloud or OpenAI decision key missing | None, even if each vendor's default key is present | Configuration fails before the review starts |
+| Same three decision routes redirect to the configured review host | One Google review and one decision request; no redirected request | Exit 2; original blocker remains, marked for human review |
+
+The hosted GitHub planner separately rejects Gemini in either role. A passing
+CLI test does not imply hosted credential forwarding. See the
+[hosted planner test](../tests/test_gemini_adapters.py) and
+[installed GitHub qualification](review-decisions.md#linking-a-new-finding-to-an-open-pr-thread).
+To reproduce the CLI and planner checks, install the candidate core wheel in a
+fresh virtual environment and run outside the checkout:
 
 ```sh
 /path/to/venv/bin/python -I -m unittest discover -s /path/to/checkout/tests -p 'test_gemini*.py'
 ```
+
+For live evidence, first identify the enabled account, model and permitted
+endpoint for each selected role, authorize the synthetic inputs and set hard
+call, time and spend caps for both services. An OpenRouter run also needs the
+pinned upstream to support the requested privacy settings. Check which request
+succeeded, the actual model where reported, usage and the returned probability
+precision. A successful request is not evidence of review quality: that requires
+the [paired evaluation](review-decisions-evaluation.md) against frozen labels.
+No live availability, billing, latency or quality claim follows from these tests.
