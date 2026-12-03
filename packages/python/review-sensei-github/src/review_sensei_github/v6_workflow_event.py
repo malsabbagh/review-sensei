@@ -687,7 +687,8 @@ def _analyze_targeted_mention(
             "base_sha": context.base_sha,
             "authority_sha256": inventory.authority_sha256,
             "selection_sha256": feedback.digest,
-            "file_evidence_sha256": canonical_sha256([finding.path, patch]),
+            "file_evidence_sha256": outcome.joint_evidence_sha256
+            or canonical_sha256([finding.path, patch]),
         },
     }
     payload: dict[str, Any] = {
