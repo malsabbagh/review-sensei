@@ -97,7 +97,7 @@ h4{font-size:14px;margin:20px 0 8px;color:#dedbd2}
 .path-panel a,.troubleshooting a{text-decoration:underline;text-underline-offset:2px}
 .meta-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:12px;margin:20px 0}
 .meta-item{padding:14px 16px;border:1px solid #252a30;border-radius:11px;background:#101216}
-.meta-item dt{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:#777d78;margin:0 0 4px}
+.meta-item dt{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin:0 0 4px}
 .meta-item dd{margin:0;font-size:14px;color:#c9c5ba}
 .meta-item code{font-size:12px;color:var(--red-soft)}
 .command-wrap{position:relative;margin:12px 0 20px}
@@ -339,7 +339,7 @@ review-sensei doctor --json</pre>
       </section>
 
       <section class="path-panel" id="panel-cli" aria-labelledby="heading-cli">
-        <h3 id="heading-cli">Local CLI</h3>
+        <h3 id="heading-cli"><span id="cli">Local CLI</span></h3>
         <p style="color:#a4a8a5">Start Ollama and run <code>ollama pull qwen3.5:4b</code> on your workstation. Use the published Python CLI in a virtual environment, or prefix each command with the versioned npm launcher. Run the review commands on a branch with a committed change relative to <code>main</code>.</p>
         <dl class="meta-grid">
           <div class="meta-item"><dt>Execution location</dt><dd>Your workstation. Python 3.11+ or Node.js 22+. External <code>git</code> required for <code>prepare-diff</code>.</dd></div>
