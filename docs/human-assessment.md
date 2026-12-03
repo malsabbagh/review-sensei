@@ -4,8 +4,9 @@
 
 A v6 reply reads the saved findings from the pull request before choosing between
 reassessment and ordinary conversation. If a newer saved result on the same
-commit is missing a part or its manifest, or a part does not match the
-manifest's digest or GitHub comment ID, the reply stops before calling a model.
+commit is missing a part or its manifest, a part does not match the manifest's
+digest or GitHub comment ID, or an unreadable App-authored manifest still
+identifies that commit, the reply stops before calling a model.
 The diagnostic is `v6_reassessment_result_unverified`. This is **missing
 evidence**, not “no findings”; posting the same reply again does not replace it.
 

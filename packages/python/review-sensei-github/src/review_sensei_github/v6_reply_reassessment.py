@@ -51,6 +51,9 @@ from .publication import (
     finding_publication_scope,
 )
 from .v6_recovery_ledger import (
+    _MARKER_RE,
+    MAX_MARKER_ENCODED_BYTES,
+    RESULT_MANIFEST_SCHEMA,
     ResultManifestRecord,
     ResultPartRecord,
     UnresolvedResultRecord,
@@ -64,6 +67,7 @@ from .v6_recovery_ledger import (
 DEFAULT_APP_SLUG = "reviewsensei[bot]"
 _REVIEW_ENVELOPE_VERSION = "reviewsensei:v6:review_envelope:v1"
 _MENTION_REPLY_SCHEMA = "reviewsensei:v6:mention-reply:v1"
+_LedgerPosition = tuple[int, int]  # comment index, marker line index
 _HEX_40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
 _MENTION_TOKEN_RE = re.compile(r"(?i)(?:@sensei|@reviewsensei)\b")
@@ -367,15 +371,13 @@ def _reconstruct_partitioned_unresolved_record(
         return None
 
     manifest_parts = manifest_dict.get("parts")
-    if not isinstance(manifest_parts, list) or len(manifest_parts) != len(
-        manifest_rec.part_record_ids
-    ):
+    part_count = len(manifest_rec.part_record_ids)
+    if not isinstance(manifest_parts, list) or len(manifest_parts) != part_count:
         return None
 
     storage_to_part: dict[str, ResultPartRecord] = {}
-    for idx, (part_rec_id, comment_id, manifest_ref) in enumerate(
-        zip(manifest_rec.part_record_ids, manifest_rec.part_comment_ids, manifest_parts)
-    ):
+    # ResultManifestRecord enforces one GitHub comment ID per logical part ID.
+    for idx, manifest_ref in enumerate(manifest_parts):
         if not isinstance(manifest_ref, Mapping):
             return None
         storage_id = manifest_ref.get("storage_id")
@@ -383,15 +385,13 @@ def _reconstruct_partitioned_unresolved_record(
             (
                 manifest_rec.operation_id,
                 manifest_rec.payload_sha256,
-                part_rec_id,
-                comment_id,
+                manifest_rec.part_record_ids[idx],
+                manifest_rec.part_comment_ids[idx],
             )
         )
         if not isinstance(storage_id, str) or part_rec is None:
             return None
-        if part_rec.part_index != idx or part_rec.part_count != len(
-            manifest_rec.part_record_ids
-        ):
+        if part_rec.part_index != idx or part_rec.part_count != part_count:
             return None
         if (
             canonical_sha256(_to_json_compatible(part_rec.part_payload))
@@ -441,6 +441,26 @@ def _reconstruct_partitioned_unresolved_record(
         )
     except ReviewSenseiError:
         return None
+
+
+def _unreadable_manifest_names_head(line: str, *, head_sha: str) -> bool:
+    """Identify a hold only; never restore evidence from a rejected marker."""
+    # App authorship was checked before parsing. Bind the hold to a recognizable
+    # current-head result; unrelated damage is not a finding-inventory signal.
+    try:
+        if utf8_size(line) > MAX_MARKER_ENCODED_BYTES:
+            return False
+        match = _MARKER_RE.fullmatch(line)
+        if match is None:
+            return False
+        payload = json.loads(match["payload"])
+    except (ReviewInputError, ValueError, RecursionError):
+        return False
+    return (
+        isinstance(payload, dict)
+        and payload.get("schema") == RESULT_MANIFEST_SCHEMA
+        and payload.get("pr_head_sha") == head_sha
+    )
 
 
 def _cleared_fingerprints_from_mention_record(
@@ -952,15 +972,15 @@ def load_v6_reassessment_context(
             diagnostic="v6_reassessment_context_failed",
         ) from exc
 
-    review_records: list[tuple[int, str, UnresolvedResultRecord]] = []
-    mention_records: list[tuple[int, str, UnresolvedResultRecord]] = []
+    review_records: list[tuple[_LedgerPosition, UnresolvedResultRecord]] = []
+    mention_records: list[tuple[_LedgerPosition, UnresolvedResultRecord]] = []
     result_parts: dict[tuple[str, str, str, int], ResultPartRecord] = {}
-    final_part_positions: dict[tuple[str, str, str], int] = {}
-    manifests: list[tuple[int, str, ResultManifestRecord]] = []
-    last_unverified_result = -1
-    idx = -1
+    final_part_positions: dict[tuple[str, str, str], _LedgerPosition] = {}
+    manifests: list[tuple[_LedgerPosition, ResultManifestRecord]] = []
+    no_position = (-1, -1)
+    last_unverified_result = no_position
 
-    for comment in issue_comments:
+    for comment_idx, comment in enumerate(issue_comments):
         if not isinstance(comment, dict):
             continue
         body = comment.get("body")
@@ -974,21 +994,23 @@ def load_v6_reassessment_context(
             expected_bot_user_id=expected_bot_user_id,
         ):
             continue
-        created_at = str(comment.get("created_at") or "")
-        parsed: list[V6LedgerRecord] = []
-        for raw_line in body.splitlines():
+        parsed: list[tuple[_LedgerPosition, V6LedgerRecord]] = []
+        for line_idx, raw_line in enumerate(body.splitlines()):
             stripped = raw_line.strip()
             if not (
                 stripped.startswith("<!-- reviewsensei:v6:")
                 or "<!-- reviewsensei:v6:record" in stripped
             ):
                 continue
+            position = (comment_idx, line_idx)
             try:
-                parsed.extend(extract_v6_record_markers(stripped, strict=True))
+                records = extract_v6_record_markers(stripped, strict=True)
             except ReviewSenseiError:
+                if _unreadable_manifest_names_head(stripped, head_sha=head_sha):
+                    last_unverified_result = max(last_unverified_result, position)
                 continue
-        for rec in parsed:
-            idx += 1
+            parsed.extend((position, record) for record in records)
+        for position, rec in parsed:
             if isinstance(rec, UnresolvedResultRecord):
                 if rec.pr_head_sha != head_sha:
                     continue
@@ -996,12 +1018,12 @@ def load_v6_reassessment_context(
                     canonical_sha256(_to_json_compatible(rec.findings_payload))
                     != rec.payload_sha256
                 ):
-                    last_unverified_result = idx
+                    last_unverified_result = max(last_unverified_result, position)
                     continue
                 if _is_mention_reply_payload(rec.findings_payload):
-                    mention_records.append((idx, created_at, rec))
+                    mention_records.append((position, rec))
                 else:
-                    review_records.append((idx, created_at, rec))
+                    review_records.append((position, rec))
             elif isinstance(rec, ResultPartRecord):
                 if rec.pr_head_sha != head_sha:
                     continue
@@ -1009,7 +1031,7 @@ def load_v6_reassessment_context(
                 # Batch checkpoints share this record type but do not declare
                 # a new final inventory. Only track the writer's final-part IDs.
                 if rec.record_id.startswith("result-part:"):
-                    final_part_positions[key] = idx
+                    final_part_positions[key] = position
                 comment_id = comment.get("id")
                 if (
                     type(comment_id) is int
@@ -1021,9 +1043,9 @@ def load_v6_reassessment_context(
             elif isinstance(rec, ResultManifestRecord):
                 if rec.pr_head_sha != head_sha:
                     continue
-                manifests.append((idx, created_at, rec))
+                manifests.append((position, rec))
 
-    for idx, created_at, manifest in manifests:
+    for position, manifest in manifests:
         reconstructed = _reconstruct_partitioned_unresolved_record(
             repository=repository,
             pull_request=pull_request,
@@ -1031,28 +1053,28 @@ def load_v6_reassessment_context(
             result_parts=result_parts,
         )
         if reconstructed is None:
-            last_unverified_result = max(last_unverified_result, idx)
+            last_unverified_result = max(last_unverified_result, position)
             continue
         for part_id in manifest.part_record_ids:
             final_part_positions.pop(
                 (manifest.operation_id, manifest.payload_sha256, part_id), None
             )
         if _is_mention_reply_payload(reconstructed.findings_payload):
-            mention_records.append((idx, created_at, reconstructed))
+            mention_records.append((position, reconstructed))
         else:
-            review_records.append((idx, created_at, reconstructed))
+            review_records.append((position, reconstructed))
 
     # A later reply is not a replacement inventory. Do not downgrade an
     # unreadable newer result to older findings, native threads, or ordinary Q&A.
     last_unverified_result = max(
-        last_unverified_result, max(final_part_positions.values(), default=-1)
+        last_unverified_result, max(final_part_positions.values(), default=no_position)
     )
-    if last_unverified_result >= 0 and not any(
+    if last_unverified_result != no_position and not any(
         position > last_unverified_result
         and len(record.findings_payload) == 1
         and record.findings_payload[0].get("_v6_review_envelope")
         == _REVIEW_ENVELOPE_VERSION
-        for position, _, record in review_records
+        for position, record in review_records
     ):
         raise ReviewInputError(
             "The latest saved assessment inventory could not be verified.",
@@ -1064,10 +1086,10 @@ def load_v6_reassessment_context(
 
     pending_findings: tuple[V6PendingFinding, ...] = ()
     if review_records:
-        latest_idx, _, latest_record = review_records[-1]
+        latest_position, latest_record = review_records[-1]
         prior_cleared: set[str] = set()
-        for m_idx, _, m_rec in mention_records:
-            if m_idx > latest_idx:
+        for mention_position, m_rec in mention_records:
+            if mention_position > latest_position:
                 prior_cleared.update(
                     _cleared_fingerprints_from_mention_record(m_rec, head_sha=head_sha)
                 )
@@ -1077,7 +1099,7 @@ def load_v6_reassessment_context(
         )
     else:
         prior_cleared = set()
-        for _, _, m_rec in mention_records:
+        for _, m_rec in mention_records:
             prior_cleared.update(
                 _cleared_fingerprints_from_mention_record(m_rec, head_sha=head_sha)
             )
