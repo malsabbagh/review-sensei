@@ -1922,6 +1922,9 @@ class V6PilotRunner:
                         status="hold",
                         diagnostic=getattr(exc, "diagnostic", None)
                         or "v6_throttle_checkpoint_unverified",
+                        # Admission spent no calls in this run, but could not
+                        # authenticate the prior operation's accounting.
+                        operation_model_calls_total="unknown",
                     ),
                 )
         elif resume is not None:
