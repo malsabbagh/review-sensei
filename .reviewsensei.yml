@@ -9,6 +9,13 @@ inference:
   # Model slug for the selected backend
   model: deepseek-v4.1-flash:cloud
 
+decision:
+  enabled: true
+  provider: cloud-ollama
+  model: clef
+  allow_remote: true
+  api_key_env: OLLAMA_API_KEY
+
 # GitHub publication and conversation policy.
 github:
   publication_inventory: complete
