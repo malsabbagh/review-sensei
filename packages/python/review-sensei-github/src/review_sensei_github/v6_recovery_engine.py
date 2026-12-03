@@ -84,6 +84,7 @@ from .v6_pagination import (
     PaginatedRecord,
     StabilityVerifiedPaginator,
 )
+from .v6_reassessment_progress import is_zero_call_deferral
 from .v6_recovery_ledger import (
     MAX_MARKER_ENCODED_BYTES,
     PARTIAL_BATCH_REASONS,
@@ -1150,6 +1151,8 @@ def _summarize_operation_provider_calls(
     if _MENTION_EFFECT.fullmatch(operation_id):
         counts = [
             entry.get("provider_calls")
+            if entry.get("provider_calls") != 0 or is_zero_call_deferral(entry)
+            else None
             for record in collected.unresolved_results
             if record.operation_id == operation_id
             for entry in record.findings_payload
@@ -1159,7 +1162,7 @@ def _summarize_operation_provider_calls(
         if (
             counts
             and type(counts[0]) is int
-            and counts[0] > 0
+            and counts[0] >= 0
             and all(type(count) is int and count == counts[0] for count in counts)
         ):
             return counts[0], False, counts[0]
@@ -2958,11 +2961,14 @@ def _plan_review_and_detail_comments(
                 "reply target scope differs from the authenticated event",
                 diagnostic="v6_reassessment_target_result_unverified",
             )
-        if targeted:
+        fair = isinstance(reassessment, Mapping) and "progress" in reassessment
+        if targeted or fair:
             if request.verify_targeted_reassessment is None:
                 raise ReviewInputError(
-                    "targeted reply verifier is missing",
-                    diagnostic="v6_reassessment_target_result_unverified",
+                    "scoped reply verifier is missing",
+                    diagnostic="v6_reassessment_queue_unverified"
+                    if fair
+                    else "v6_reassessment_target_result_unverified",
                 )
             request.verify_targeted_reassessment(item)
         return _PlannedDelivery((), body, (), payload_sha256)
@@ -9320,6 +9326,7 @@ class V6RecoveryEngine:
                     )
 
             # Effect not yet landed: recover from PR-resident result or execute restartable batch analysis.
+            new_mention_result = False
             model_calls_started = 0
             result_parts = collected.result_parts
             result_manifests = collected.result_manifests
@@ -9473,12 +9480,15 @@ class V6RecoveryEngine:
                             if len(raw_findings) == 1
                             else None
                         )
-                        if type(count) is not int or count < 1:
+                        if type(count) is not int or (
+                            count < 1 and not is_zero_call_deferral(raw_findings[0])
+                        ):
                             raise ReviewInputError(
                                 "missing mention provider call accounting"
                             )
                         model_calls_started = count
                         op_calls_total = count
+                        new_mention_result = True
                     findings_tuple = tuple(dict(entry) for entry in raw_findings)
                     try:
                         (
@@ -9617,7 +9627,11 @@ class V6RecoveryEngine:
                     ),
                 )
             except ReviewInputError as exc:
-                if (
+                fair_hold = exc.diagnostic in {
+                    "v6_reassessment_queue_unverified",
+                    "v6_reassessment_queue_delivery_unverified",
+                }
+                if not fair_hold and (
                     not effective_request.targeted_reassessment
                     or exc.diagnostic not in _TARGETED_REASSESSMENT_PLAN_DIAGNOSTICS
                 ):
@@ -9628,7 +9642,11 @@ class V6RecoveryEngine:
                     prior_hint=prior_hint,
                     blocker=exc.diagnostic
                     or "v6_reassessment_target_result_unverified",
-                    missing_evidence=("current_targeted_reassessment",),
+                    missing_evidence=(
+                        "current_fair_reassessment"
+                        if fair_hold
+                        else "current_targeted_reassessment",
+                    ),
                     model_calls_started=model_calls_started,
                     operation_model_calls_total=op_calls_total,
                     operation_model_calls_unknown=op_calls_unknown,
@@ -9958,7 +9976,8 @@ class V6RecoveryEngine:
                 receipt=receipt,
                 github_effect_id=effect_id,
                 reconciled_from_existing_effect=reconciled_after_lost_write,
-                used_pr_resident_result=model_calls_started == 0,
+                used_pr_resident_result=model_calls_started == 0
+                and not new_mention_result,
                 readback_gets_emitted=readback_gets + receipt_gets,
                 model_calls_started=model_calls_started,
                 owner_comment_id=owner_cid,
