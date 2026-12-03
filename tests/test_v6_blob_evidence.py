@@ -1,0 +1,253 @@
+"""Offline fresh V6 source inventory, before provider requests or native writes."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import unittest
+from collections.abc import Mapping
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
+
+from review_sensei_github.v6_credential_matrix import WORKFLOW_READ_ONLY_SCOPES
+from review_sensei_github.v6_fresh_analysis import (
+    V6FreshAnalysisContext,
+    prepare_v6_fresh_analysis_context,
+    verify_expected_hunks_reviewed,
+)
+
+from review_sensei.diff import analyze_diff, analyze_materialized_file_diff
+from review_sensei.errors import ReviewInputError
+from tests.test_v6_one_writer_runner import HEAD_A, OWNER, PR_NUMBER, REPO
+from tests.test_v6_restartable_batching_and_delivery import BASE_SHA, _DictGitTransport
+
+PATH = "atlas.txt"
+HEADER = f"diff --git a/{PATH} b/{PATH}\n--- a/{PATH}\n+++ b/{PATH}\n"
+EOF = "\\ No newline at end of file\n"
+
+
+def plan(base: str, head: str, patch: str) -> V6FreshAnalysisContext:
+    trees = {}
+    blobs = {}
+    for revision, source in ((BASE_SHA, base), (HEAD_A, head)):
+        raw = source.encode()
+        sha = hashlib.sha1(
+            f"blob {len(raw)}\0".encode() + raw, usedforsecurity=False
+        ).hexdigest()
+        blobs[sha] = raw
+        trees[revision, True] = {
+            "truncated": False,
+            "tree": [{"path": PATH, "type": "blob", "mode": "100644", "sha": sha}],
+        }
+
+    def compare(
+        _path: str, headers: Mapping[str, str]
+    ) -> tuple[int, dict[str, str], Any]:
+        if "v3.diff" in headers.get("Accept", ""):
+            return 200, {}, HEADER + patch if patch else ""
+        return (
+            200,
+            {},
+            {
+                "merge_base_commit": {"sha": BASE_SHA},
+                "files": [
+                    {"filename": PATH, "status": "modified", "patch": patch},
+                ],
+            },
+        )
+
+    transport = _DictGitTransport(
+        commits={}, trees=trees, blobs=blobs, compare_handler=compare
+    )
+    with TemporaryDirectory() as policy:
+        context = prepare_v6_fresh_analysis_context(
+            owner=OWNER,
+            repo=REPO,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            workflow_token_transport=transport,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            policy_root=Path(policy),
+        )
+    assert all(method == "GET" for method, _ in transport.calls)
+    return context
+
+
+class BlobEvidenceTests(unittest.TestCase):
+    def test_multi_hunk_rejects_wrong_head_coordinate_and_rebuilds_from_blobs(
+        self,
+    ) -> None:
+        gap = "".join(f"unchanged {n}\n" for n in range(16))
+        base, head = f"first\n{gap}last\n", f"first!\n{gap}last!\n"
+        patch = "@@ -1 +1 @@\n-first\n+first!\n@@ -18 +18 @@\n-last\n+last!\n"
+        for described_head, expected in (
+            (18, "compare_reconciled"),
+            (19, "blob_unified_diff"),
+        ):
+            with self.subTest(head_line=described_head):
+                ctx = plan(base, head, patch.replace("+18 @@", f"+{described_head} @@"))
+                self.assertEqual(ctx.inventory[0]["reason"], expected)
+                (batch,) = ctx.planned_batches
+                self.assertEqual(
+                    analyze_diff(batch.diff_text).changed_lines[PATH], {1, 18}
+                )
+                self.assertEqual(len(ctx.all_expected_hunk_ids), 2)
+                verify_expected_hunks_reviewed(ctx, ctx.all_expected_hunk_ids)
+                with self.assertRaises(ReviewInputError) as missing:
+                    verify_expected_hunks_reviewed(ctx, ctx.all_expected_hunk_ids[:1])
+                self.assertEqual(
+                    missing.exception.diagnostic, "v6_batch_incomplete_coverage"
+                )
+
+    def test_preserves_physical_git_lines_and_eof_in_compare_and_blob_fallback(
+        self,
+    ) -> None:
+        # A Unicode separator is part of a physical source line. CR changes
+        # and a final LF are edits too, even when the other text is identical.
+        cases = (
+            (
+                "one\u2028two\n",
+                "one\u2028tŵo",
+                "@@ -1 +1 @@\n-one\u2028two\n+one\u2028tŵo\n" + EOF,
+            ),
+            (
+                "one\r\ntwo\r\n",
+                "one\ntwo\r\n",
+                "@@ -1,2 +1,2 @@\n-one\r\n+one\n two\r\n",
+            ),
+            ("one", "one\n", "@@ -1 +1 @@\n-one\n" + EOF + "+one\n"),
+            ("\n", "\r", "@@ -1 +1 @@\n-\n+\r\n" + EOF),
+        )
+        for base, head, correct in cases:
+            for remote, reason in (
+                (correct, "compare_reconciled"),
+                ("", "blob_unified_diff"),
+            ):
+                with self.subTest(base=base, remote=bool(remote)):
+                    ctx = plan(base, head, remote)
+                    self.assertEqual(ctx.inventory[0]["reason"], reason)
+                    self.assertFalse(ctx.has_unsupported)
+                    self.assertEqual(ctx.planned_batches[0].diff_text, HEADER + correct)
+
+    def test_malformed_eof_framing_is_not_sufficient_evidence(self) -> None:
+        correct = "@@ -1 +1 @@\n-old\n+new\n" + EOF
+        for wrong in (
+            correct.removesuffix(EOF),
+            correct + EOF,
+            correct.replace("-old\n", "-old\n" + EOF),
+        ):
+            with self.subTest(patch=wrong):
+                ctx = plan("old\n", "new", wrong)
+                self.assertEqual(ctx.inventory[0]["reason"], "blob_unified_diff")
+                self.assertEqual(ctx.planned_batches[0].diff_text, HEADER + correct)
+
+    def test_empty_ranges_use_git_boundary_coordinates(self) -> None:
+        for old, new, patch in (
+            ("x\ny\n", "x\nmiddle\ny\n", "@@ -1,0 +2 @@\n+middle\n"),
+            ("new\nx\n", "x\n", "@@ -1 +0,0 @@\n-new\n"),
+            ("x\n", "x\nnew\n", "@@ -1,0 +2 @@\n+new\n"),
+        ):
+            with self.subTest(patch=patch):
+                ctx = plan(old, new, patch)
+                self.assertEqual(ctx.inventory[0]["reason"], "compare_reconciled")
+                self.assertEqual(ctx.planned_batches[0].diff_text, HEADER + patch)
+
+    def test_materialized_file_mode_remains_strict_and_single_file(self) -> None:
+        patch = "@@ -1 +1 @@\n-old\n+new\n"
+        for incorrect in (
+            HEADER + "@@ -1 +1,2 @@\n-old\n+new\n",
+            HEADER + "@@ -1 +99999999999999999 @@\n-old\n+new\n",
+            HEADER + patch + HEADER.replace(PATH, "second.txt") + patch,
+        ):
+            with self.subTest(diff=incorrect), self.assertRaises(ReviewInputError):
+                analyze_materialized_file_diff(incorrect)
+
+    def test_more_than_one_request_of_one_file_materializes_in_order(self) -> None:
+        before, after, patch = [], [], []
+        for number in range(40):
+            start = number * 8 + 1
+            prefix = [f"before {number}:{i}\n" for i in range(3)]
+            suffix = [f"after {number}:{i}\n" for i in range(4)]
+            body = f"{number} " + "é" * 7_000
+            old, new = body + "a\n", body + "b\n"
+            before.extend([*prefix, old, *suffix])
+            after.extend([*prefix, new, *suffix])
+            patch.append(
+                f"@@ -{start},7 +{start},7 @@\n"
+                + "".join(" " + line for line in prefix)
+                + "-"
+                + old
+                + "+"
+                + new
+                + "".join(" " + line for line in suffix[:3])
+            )
+        unified = "".join(patch)
+        self.assertGreater(len(unified.encode()), 1024 * 1024)
+        for remote in (unified, ""):
+            with self.subTest(compare_supplied=bool(remote)):
+                ctx = plan("".join(before), "".join(after), remote)
+                self.assertFalse(ctx.has_unsupported)
+                self.assertGreater(len(ctx.planned_batches), 1)
+                # The Compare fast path retains its bounded response parser.
+                # This file is rebuilt from immutable blobs in either case.
+                self.assertEqual(ctx.inventory[0]["reason"], "blob_unified_diff")
+                actual = [
+                    h.text
+                    for b in ctx.planned_batches
+                    for h in analyze_diff(b.diff_text).hunk_records
+                ]
+                self.assertEqual(actual, patch)
+                ids = tuple(
+                    hid for b in ctx.planned_batches for hid in b.primary_hunk_ids
+                )
+                self.assertEqual(len(set(ids)), len(patch))
+                verify_expected_hunks_reviewed(ctx, ids)
+                with self.assertRaises(ReviewInputError) as missing:
+                    verify_expected_hunks_reviewed(ctx, (*ids[:20], *ids[21:]))
+                self.assertEqual(
+                    missing.exception.diagnostic, "v6_batch_incomplete_coverage"
+                )
+        # Running the same unsplit input as a *single request* must still refuse it.
+        with self.assertRaises(ReviewInputError):
+            analyze_diff(HEADER + unified)
+
+    def test_one_giant_hunk_reassembles_by_exact_utf8_offsets(self) -> None:
+        before = [f"{n} " + "é" * 3_100 + "a\n" for n in range(90)]
+        after = [line[:-2] + "b\n" for line in before]
+        body = (
+            "".join("-" + line for line in before)
+            + "".join("+" + line for line in after)
+        ).encode()
+        self.assertGreater(len(body), 1024 * 1024)
+        source_hash = hashlib.sha256(b"@@ -1,90 +1,90 @@\n" + body).hexdigest()
+        ctx = plan("".join(before), "".join(after), "")
+        self.assertFalse(ctx.has_unsupported)
+        cursor = 0
+        ids = []
+        for batch in ctx.planned_batches:
+            ids.extend(batch.primary_hunk_ids)
+            for rec in analyze_diff(batch.diff_text).file_records:
+                marker = re.search(
+                    r"canonical-hunk-segment source=(\w+) body-bytes=(\d+):(\d+)/(\d+)\n",
+                    rec.header,
+                )
+                self.assertIsNotNone(marker)
+                assert marker is not None
+                start, end, total = map(int, marker.groups()[1:])
+                self.assertEqual(
+                    (marker[1], start, total), (source_hash, cursor, len(body))
+                )
+                (hunk,) = rec.hunks
+                piece = hunk.text.partition("\n")[2].encode()
+                self.assertGreater(end, start)
+                self.assertEqual(piece, body[start:end])
+                cursor = end
+        self.assertEqual(cursor, len(body))
+        self.assertGreater(len(ctx.planned_batches), 1)
+        verify_expected_hunks_reviewed(ctx, ids)
+        (parent,) = ctx.sub_hunks_by_parent
+        # Neither a parent label nor the adjacent fragments cover the missing middle.
+        with self.assertRaises(ReviewInputError) as missing:
+            verify_expected_hunks_reviewed(ctx, (*ids[:10], parent, *ids[11:]))
+        self.assertEqual(missing.exception.diagnostic, "v6_batch_incomplete_coverage")

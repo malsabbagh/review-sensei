@@ -276,6 +276,40 @@ def analyze_diff(
     truncating a review.
     """
 
+    return _analyze_diff(
+        diff,
+        limits=limits,
+        allow_incomplete=allow_incomplete,
+        max_bytes=max_bytes,
+        max_lines=max_lines,
+        max_files=max_files,
+        max_hunks=max_hunks,
+    )
+
+
+def analyze_materialized_file_diff(diff: str) -> DiffAnalysis:
+    """Enumerate one already-materialized file for subdivision, never a provider request.
+
+    Preserve strict syntax, source-path and line-number checks; the *complete*
+    file is not a model batch. Its individual batches still use analyze_diff.
+    """
+    analysis = _analyze_diff(diff, materialized_file=True)
+    if len(analysis.file_records) != 1:
+        raise _invalid("expected exactly one materialized file diff")
+    return analysis
+
+
+def _analyze_diff(
+    diff: str,
+    *,
+    limits: ReviewLimits = DEFAULT_REVIEW_LIMITS,
+    allow_incomplete: bool = False,
+    materialized_file: bool = False,
+    max_bytes: int | None = None,
+    max_lines: int | None = None,
+    max_files: int | None = None,
+    max_hunks: int | None = None,
+) -> DiffAnalysis:
     if not isinstance(limits, ReviewLimits):
         raise _invalid("diff limits must be a ReviewLimits value")
     if not isinstance(diff, str) or not diff.strip():
@@ -304,7 +338,7 @@ def analyze_diff(
         else limits.max_diff_hunks
     )
     enumeration_complete = True
-    if byte_count > byte_limit:
+    if not materialized_file and byte_count > byte_limit:
         if not allow_incomplete:
             raise _invalid("diff exceeds the configured byte limit")
         enumeration_complete = False
@@ -315,7 +349,7 @@ def analyze_diff(
     if lines[-1] == "":
         lines.pop()
     total_lines = len(lines)
-    if len(lines) > line_limit:
+    if not materialized_file and len(lines) > line_limit:
         if not allow_incomplete:
             raise _invalid("diff exceeds the configured line limit")
         enumeration_complete = False
@@ -669,7 +703,7 @@ def analyze_diff(
             if old_end > limits.max_line_number or new_end > limits.max_line_number:
                 raise _invalid("diff hunk header exceeds the line limit")
             hunk_count += 1
-            if hunk_count > hunk_limit:
+            if not materialized_file and hunk_count > hunk_limit:
                 if allow_incomplete:
                     enumeration_complete = False
                     stopped_for_budget = True
