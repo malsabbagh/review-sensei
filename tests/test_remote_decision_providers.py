@@ -137,6 +137,42 @@ class RemoteDecisionProviderTests(unittest.TestCase):
                 self.assertEqual(dict(answer.probabilities), _PROBABILITIES)
                 self.assertEqual(answer.confidence, 0.6)
 
+    def test_clef_accepts_documented_rounding_without_changing_confidence(self):
+        configuration = _configuration("cloud-ollama")
+        for total in (0.9999, 1.0001):
+            with self.subTest(total=total):
+                response, row = _response("cloud-ollama")
+                row["probabilities"] = {
+                    "behavioral_defect": 0.25,
+                    "uncertain": round(total - 0.25, 4),
+                }
+                result, _ = self.evaluate(configuration, Wire(response))
+                [answer] = result.answers
+                self.assertEqual(answer.choice, "uncertain")
+                self.assertEqual(answer.confidence, 0.6)
+                self.assertAlmostEqual(sum(dict(answer.probabilities).values()), 1.0)
+                self.assertAlmostEqual(
+                    dict(answer.probabilities)["behavioral_defect"], 0.25 / total
+                )
+
+    def test_clef_does_not_repair_invalid_distributions(self):
+        for distribution in (
+            {"behavioral_defect": 0.25, "uncertain": 0.7498},
+            {"behavioral_defect": 0.25, "uncertain": 0.74991},
+            {"unknown": 0.25, "uncertain": 0.7499},
+            {"behavioral_defect": -0.0001, "uncertain": 1.0},
+            {"behavioral_defect": False, "uncertain": 0.9999},
+        ):
+            with self.subTest(distribution=distribution):
+                response, row = _response("cloud-ollama")
+                row["probabilities"] = distribution
+                self.assert_rejected("cloud-ollama", Wire(response))
+
+    def test_openai_does_not_inherit_clef_rounding(self):
+        response, row = _response("openai")
+        row["probabilities"][1]["probability"] = 0.7499
+        self.assert_rejected("openai", Wire(response))
+
     def test_fixed_direct_endpoint_and_explicit_remote_opt_in(self):
         for provider, (_, url) in _ROUTES.items():
             base = url.rsplit("/", 1)[0]

@@ -105,6 +105,13 @@ The direct Ollama Cloud API takes `clef`. The `:cloud` suffix belongs to a
 local Ollama daemon forwarding a request, not this route. The existing
 `decision.provider: ollama` still means loopback `/api/generate`.
 
+Clef's native choice distributions are rounded on the wire. The direct cloud
+adapter normalizes only when every weight is valid at four decimal places or
+fewer and the total's drift is within the maximum rounding error for that
+number of choices. It still rejects missing labels, invalid values, and larger
+deviations. The selected choice and provider confidence are not changed. Other
+providers still use the shared strict distribution validation.
+
 For native OpenAI Decisions, set `provider: openai`, `model: gpt-6-luna`,
 `allow_remote: true`, and `api_key_env: OPENAI_API_KEY`. The direct routes
 send only the bounded state and choice questions. They neither request storage
