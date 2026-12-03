@@ -347,7 +347,7 @@ def _reconstruct_partitioned_unresolved_record(
     repository: str,
     pull_request: int,
     manifest_rec: ResultManifestRecord,
-    result_parts: Sequence[ResultPartRecord],
+    result_parts: Mapping[tuple[str, str, str, int], ResultPartRecord],
 ) -> UnresolvedResultRecord | None:
     manifest_dict = _to_json_compatible(manifest_rec.manifest)
     if not isinstance(manifest_dict, Mapping):
@@ -366,13 +366,6 @@ def _reconstruct_partitioned_unresolved_record(
     if not isinstance(producer, str) or not producer:
         return None
 
-    parts_by_id = {
-        part.record_id: part
-        for part in result_parts
-        if part.operation_id == manifest_rec.operation_id
-        and part.pr_head_sha == manifest_rec.pr_head_sha
-        and part.payload_sha256 == manifest_rec.payload_sha256
-    }
     manifest_parts = manifest_dict.get("parts")
     if not isinstance(manifest_parts, list) or len(manifest_parts) != len(
         manifest_rec.part_record_ids
@@ -380,13 +373,20 @@ def _reconstruct_partitioned_unresolved_record(
         return None
 
     storage_to_part: dict[str, ResultPartRecord] = {}
-    for idx, (part_rec_id, manifest_ref) in enumerate(
-        zip(manifest_rec.part_record_ids, manifest_parts)
+    for idx, (part_rec_id, comment_id, manifest_ref) in enumerate(
+        zip(manifest_rec.part_record_ids, manifest_rec.part_comment_ids, manifest_parts)
     ):
         if not isinstance(manifest_ref, Mapping):
             return None
         storage_id = manifest_ref.get("storage_id")
-        part_rec = parts_by_id.get(part_rec_id)
+        part_rec = result_parts.get(
+            (
+                manifest_rec.operation_id,
+                manifest_rec.payload_sha256,
+                part_rec_id,
+                comment_id,
+            )
+        )
         if not isinstance(storage_id, str) or part_rec is None:
             return None
         if part_rec.part_index != idx or part_rec.part_count != len(
@@ -954,10 +954,13 @@ def load_v6_reassessment_context(
 
     review_records: list[tuple[int, str, UnresolvedResultRecord]] = []
     mention_records: list[tuple[int, str, UnresolvedResultRecord]] = []
-    result_parts: list[ResultPartRecord] = []
+    result_parts: dict[tuple[str, str, str, int], ResultPartRecord] = {}
+    final_part_positions: dict[tuple[str, str, str], int] = {}
     manifests: list[tuple[int, str, ResultManifestRecord]] = []
+    last_unverified_result = -1
+    idx = -1
 
-    for idx, comment in enumerate(issue_comments):
+    for comment in issue_comments:
         if not isinstance(comment, dict):
             continue
         body = comment.get("body")
@@ -985,6 +988,7 @@ def load_v6_reassessment_context(
             except ReviewSenseiError:
                 continue
         for rec in parsed:
+            idx += 1
             if isinstance(rec, UnresolvedResultRecord):
                 if rec.pr_head_sha != head_sha:
                     continue
@@ -992,6 +996,7 @@ def load_v6_reassessment_context(
                     canonical_sha256(_to_json_compatible(rec.findings_payload))
                     != rec.payload_sha256
                 ):
+                    last_unverified_result = idx
                     continue
                 if _is_mention_reply_payload(rec.findings_payload):
                     mention_records.append((idx, created_at, rec))
@@ -1000,12 +1005,19 @@ def load_v6_reassessment_context(
             elif isinstance(rec, ResultPartRecord):
                 if rec.pr_head_sha != head_sha:
                     continue
+                key = (rec.operation_id, rec.payload_sha256, rec.record_id)
+                # Batch checkpoints share this record type but do not declare
+                # a new final inventory. Only track the writer's final-part IDs.
+                if rec.record_id.startswith("result-part:"):
+                    final_part_positions[key] = idx
+                comment_id = comment.get("id")
                 if (
-                    canonical_sha256(_to_json_compatible(rec.part_payload))
-                    != rec.part_sha256
+                    type(comment_id) is int
+                    and comment_id > 0
+                    and canonical_sha256(_to_json_compatible(rec.part_payload))
+                    == rec.part_sha256
                 ):
-                    continue
-                result_parts.append(rec)
+                    result_parts[(*key, comment_id)] = rec
             elif isinstance(rec, ResultManifestRecord):
                 if rec.pr_head_sha != head_sha:
                     continue
@@ -1018,11 +1030,34 @@ def load_v6_reassessment_context(
             manifest_rec=manifest,
             result_parts=result_parts,
         )
-        if reconstructed is not None:
-            if _is_mention_reply_payload(reconstructed.findings_payload):
-                mention_records.append((idx, created_at, reconstructed))
-            else:
-                review_records.append((idx, created_at, reconstructed))
+        if reconstructed is None:
+            last_unverified_result = max(last_unverified_result, idx)
+            continue
+        for part_id in manifest.part_record_ids:
+            final_part_positions.pop(
+                (manifest.operation_id, manifest.payload_sha256, part_id), None
+            )
+        if _is_mention_reply_payload(reconstructed.findings_payload):
+            mention_records.append((idx, created_at, reconstructed))
+        else:
+            review_records.append((idx, created_at, reconstructed))
+
+    # A later reply is not a replacement inventory. Do not downgrade an
+    # unreadable newer result to older findings, native threads, or ordinary Q&A.
+    last_unverified_result = max(
+        last_unverified_result, max(final_part_positions.values(), default=-1)
+    )
+    if last_unverified_result >= 0 and not any(
+        position > last_unverified_result
+        and len(record.findings_payload) == 1
+        and record.findings_payload[0].get("_v6_review_envelope")
+        == _REVIEW_ENVELOPE_VERSION
+        for position, _, record in review_records
+    ):
+        raise ReviewInputError(
+            "The latest saved assessment inventory could not be verified.",
+            diagnostic="v6_reassessment_result_unverified",
+        )
 
     review_records.sort(key=lambda entry: entry[0])
     mention_records.sort(key=lambda entry: entry[0])
