@@ -51,6 +51,14 @@ actual runtime/model digest and confirm the six-call cap. OpenRouter qualificati
 follows separately with a provisioned Jev route, explicit upstream/ZDR policy and
 an additional approved monetary cap; the local proposal does not authorize it.
 
+## Clef cross-push equivalence
+
+The [frozen V6 equivalence corpus](../evaluation/decision-equivalence/v1/README.md)
+isolates duplicate linking from primary review and triage. It scores both the
+selected witness and the resulting thread link, with disabled and deterministic
+offline controls. It also describes a separately approved one-call direct Clef
+canary. Neither the corpus nor its replay tool can make a live request.
+
 ## What this can and cannot close
 
 Classification can help candidate relevance, optional-versus-defect presentation,
