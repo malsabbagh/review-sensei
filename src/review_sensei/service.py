@@ -275,6 +275,7 @@ class ReviewRun:
     bounded_stop_execution: str | None = None
     pending_reasons: tuple[str, ...] = ()
     analysis_accounted: bool = False
+    analysis_complete: bool | None = None
 
 
 @dataclass
@@ -1124,6 +1125,9 @@ class ReviewService:
             base_sha=kwargs.get("trusted_base_sha") or request.base_sha,
             head_sha=kwargs.get("trusted_head_sha") or request.head_sha,
         )
+        analysis_complete = (
+            run.outcome.status == "reviewed" and run.result.review_status == "complete"
+        )
         result = run_decisions(
             snapshot_request,
             run.result,
@@ -1134,8 +1138,7 @@ class ReviewService:
             incremental=kwargs.get("incremental"),
             total_input_limit=self.work_budgets.max_total_prompt_bytes,
             total_output_limit=self.work_budgets.max_total_output_bytes,
-            analysis_complete=run.outcome.status == "reviewed"
-            and run.result.review_status == "complete",
+            analysis_complete=analysis_complete,
         )
         status, diagnostic = self._run_outcome_for_result(result)
         decision_status = (
@@ -1147,6 +1150,7 @@ class ReviewService:
             run,
             result=result,
             bounded_stop_execution=None,
+            analysis_complete=analysis_complete,
             outcome=replace(
                 run.outcome,
                 status=status,

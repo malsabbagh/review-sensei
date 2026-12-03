@@ -339,6 +339,7 @@ def _reconstruct_review_envelope_details(
                 "learning_proposals",
                 "coverage",
                 "review_verdict",
+                "decision_pass",
                 "persistence_status",
                 "coverage_only_partial",
             ):

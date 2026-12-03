@@ -20,6 +20,7 @@ from types import MappingProxyType
 from typing import Any, TypeAlias
 
 from review_sensei.errors import ReviewInputError
+from review_sensei.review_decision_receipt import canonical_decision_receipt
 
 
 class V6LedgerIntegrityError(ReviewInputError):
@@ -1062,6 +1063,7 @@ class BatchOutputRecord:
     review_status: str = "complete"
     attempt: int = 1
     provider_calls: int = 1
+    decision_pass: Mapping[str, Any] | None = None
     schema: str = BATCH_OUTPUT_SCHEMA
 
     def __post_init__(self) -> None:
@@ -1100,6 +1102,17 @@ class BatchOutputRecord:
         _require_non_empty_str(self.review_status, name="review_status")
         _require_strict_int(self.attempt, name="attempt", minimum=1)
         _require_strict_int(self.provider_calls, name="provider_calls", minimum=0)
+        if self.decision_pass is not None:
+            canonical_dp = canonical_decision_receipt(self.decision_pass)
+            object.__setattr__(self, "decision_pass", canonical_dp)
+            if (
+                canonical_dp["status"] == "incomplete"
+                and self.review_status == "complete"
+            ):
+                raise ReviewInputError(
+                    "incomplete decision_pass cannot authorize complete BatchOutputRecord",
+                    diagnostic="v6_invalid_ledger_field",
+                )
 
 
 @dataclass(frozen=True)
@@ -1647,7 +1660,7 @@ def record_to_dict(record: V6LedgerRecord) -> dict[str, Any]:
             "diagnostic": record.diagnostic,
         }
     if isinstance(record, BatchOutputRecord):
-        return {
+        out_doc: dict[str, Any] = {
             "schema": record.schema,
             "record_id": record.record_id,
             "operation_id": record.operation_id,
@@ -1662,6 +1675,9 @@ def record_to_dict(record: V6LedgerRecord) -> dict[str, Any]:
             "attempt": record.attempt,
             "provider_calls": record.provider_calls,
         }
+        if record.decision_pass is not None:
+            out_doc["decision_pass"] = _to_json_compatible(record.decision_pass)
+        return out_doc
     if isinstance(record, AdvisoryProgressHint):
         return {
             "schema": record.schema,
@@ -2322,7 +2338,7 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 "review_status",
                 "attempt",
             }
-            optional_keys = {"provider_calls"}
+            optional_keys = {"provider_calls", "decision_pass"}
             if not (
                 expected_keys <= set(payload.keys()) <= expected_keys | optional_keys
             ):
@@ -2351,6 +2367,32 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 if "provider_calls" in payload
                 else 1
             )
+            review_status = _require_mapping_str(payload, "review_status")
+            raw_decision_pass = payload.get("decision_pass")
+            validated_decision_pass: Mapping[str, Any] | None = None
+            if raw_decision_pass is not None:
+                if not isinstance(raw_decision_pass, Mapping):
+                    raise V6LedgerIntegrityError(
+                        "field 'decision_pass' must be a mapping",
+                        diagnostic="v6_malformed_marker",
+                    )
+                try:
+                    validated_decision_pass = canonical_decision_receipt(
+                        raw_decision_pass
+                    )
+                except ReviewInputError as exc:
+                    raise V6LedgerIntegrityError(
+                        "field 'decision_pass' is invalid",
+                        diagnostic="v6_malformed_marker",
+                    ) from exc
+                if (
+                    validated_decision_pass["status"] == "incomplete"
+                    and review_status == "complete"
+                ):
+                    raise V6LedgerIntegrityError(
+                        "incomplete decision_pass cannot authorize complete BatchOutputRecord",
+                        diagnostic="v6_malformed_marker",
+                    )
             return BatchOutputRecord(
                 schema=schema,
                 record_id=_require_mapping_str(payload, "record_id"),
@@ -2362,9 +2404,10 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 summary=_require_mapping_str(payload, "summary"),
                 provider=_require_mapping_str(payload, "provider"),
                 model=_require_mapping_opt_str(payload, "model"),
-                review_status=_require_mapping_str(payload, "review_status"),
+                review_status=review_status,
                 attempt=_require_mapping_int(payload, "attempt"),
                 provider_calls=provider_calls,
+                decision_pass=validated_decision_pass,
             )
 
         if schema == MAINTAINER_STATE_SCHEMA:

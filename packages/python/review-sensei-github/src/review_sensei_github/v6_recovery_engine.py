@@ -34,6 +34,7 @@ from review_sensei.configuration import default_configuration
 from review_sensei.diff import DiffFileRecord, analyze_diff
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
 from review_sensei.outcomes import DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS
+from review_sensei.review_decision_receipt import canonical_decision_receipt
 
 from . import v6_maintainer_commands
 from .errors import (
@@ -64,6 +65,7 @@ from .v6_fresh_analysis import (
     V6FreshAnalysisContext,
     V6FreshAnalysisError,
     V6PartialBatchError,
+    batch_has_complete_analysis_coverage,
     compute_trusted_policy_and_config_digests,
     execute_v6_batch,
     finalize_v6_fresh_analysis_result,
@@ -567,6 +569,7 @@ class _CollectedLedger:
         head_sha: str | None,
         operation_id: str,
         fresh_pull_request_review: bool,
+        allow_same_head_rescan: bool = False,
     ) -> bool:
         """Scope an old analysis stop to its own plan. Native writes reconcile separately."""
         if (
@@ -575,7 +578,7 @@ class _CollectedLedger:
             or generation is None
             or hold.generation > generation
             or head_sha is None
-            or hold.pr_head_sha == head_sha
+            or (hold.pr_head_sha == head_sha and not allow_same_head_rescan)
             or hold.operation_id == operation_id
         ):
             return False
@@ -590,11 +593,15 @@ class _CollectedLedger:
             return False
         # A later attested writer on another head keeps this historical marker
         # from blocking subsequent takeovers after the initial full review.
-        if not fresh_pull_request_review and not any(
-            owner.slot_key == slot_key
-            and hold.generation < owner.generation <= generation
-            and owner.pr_head_sha != hold.pr_head_sha
-            for owner in self.owners
+        if (
+            not fresh_pull_request_review
+            and not allow_same_head_rescan
+            and not any(
+                owner.slot_key == slot_key
+                and hold.generation < owner.generation <= generation
+                and owner.pr_head_sha != hold.pr_head_sha
+                for owner in self.owners
+            )
         ):
             return False
         if hold.reason_code == _UNVERIFIED_BATCH_DEADLINE:
@@ -760,11 +767,26 @@ class _CollectedLedger:
             if not 0 < dispatch_id < outcome_id < hold_id:
                 return False
             if isinstance(outcome, BatchOutputRecord):
-                if outcome.review_status != "complete":
+                if not _batch_output_has_complete_analysis_coverage(outcome):
                     return False
             elif outcome != stopped and not outcome.confirmed_analysis_stop:
                 return False
         return True
+
+
+def _batch_output_has_complete_analysis_coverage(record: BatchOutputRecord) -> bool:
+    """Return True when a BatchOutputRecord reflects complete analysis coverage."""
+
+    if record.review_status == "complete":
+        return True
+    if record.review_status != "partial":
+        return False
+    if (
+        isinstance(record.decision_pass, Mapping)
+        and record.decision_pass.get("status") == "incomplete"
+    ):
+        return True
+    return not record.findings and record.summary.startswith("__partitioned__:")
 
 
 def _attempt_plan(
@@ -982,7 +1004,7 @@ def _retain_prior_window(
         ):
             continue
         for out in outputs:
-            if out.review_status != "complete" or set(
+            if not _batch_output_has_complete_analysis_coverage(out) or set(
                 out.hunk_ids_reviewed
             ) != expected_hunks.get(out.batch_id):
                 return out.record_id
@@ -5314,6 +5336,7 @@ class V6RecoveryEngine:
         operation_id: str = "takeover-reconcile",
         current_head_sha: str | None = None,
         fresh_pull_request_review: bool = False,
+        allow_same_head_rescan: bool = False,
     ) -> TakeoverReconciliationResult:
         """Execute read-only takeover reconciliation strictly on ``GITHUB_TOKEN``."""
 
@@ -5558,6 +5581,7 @@ class V6RecoveryEngine:
                     head_sha=current_head_sha,
                     operation_id=operation_id,
                     fresh_pull_request_review=fresh_pull_request_review,
+                    allow_same_head_rescan=allow_same_head_rescan,
                 )
             ):
                 if same_generation:
@@ -5583,7 +5607,7 @@ class V6RecoveryEngine:
             )
             confirmed = (
                 isinstance(charge, BatchOutputRecord)
-                and charge.review_status == "complete"
+                and _batch_output_has_complete_analysis_coverage(charge)
             ) or (
                 isinstance(charge, BatchAttemptRecord)
                 and charge.confirmed_analysis_stop
@@ -6865,7 +6889,7 @@ class V6RecoveryEngine:
                     )
                     if (
                         out_rec.batch_id in outputs_by_id
-                        or out_rec.review_status != "complete"
+                        or not _batch_output_has_complete_analysis_coverage(out_rec)
                         or set(out_rec.hunk_ids_reviewed) != expected_hunks
                         or (
                             out_rec.attempt > 1
@@ -6907,7 +6931,7 @@ class V6RecoveryEngine:
                     if (
                         isinstance(adopted_rec, BatchOutputRecord)
                         and adopted_rec.batch_id in planned_by_id
-                        and adopted_rec.review_status == "complete"
+                        and _batch_output_has_complete_analysis_coverage(adopted_rec)
                         and set(adopted_rec.hunk_ids_reviewed)
                         == set(planned_by_id[adopted_rec.batch_id].primary_hunk_ids)
                     ):
@@ -7193,6 +7217,9 @@ class V6RecoveryEngine:
                 if existing_out is not None:
                     loaded_findings: Sequence[Mapping[str, Any]] = existing_out.findings
                     loaded_summary = existing_out.summary
+                    loaded_decision_pass: Mapping[str, Any] | None = (
+                        existing_out.decision_pass
+                    )
                     if not loaded_findings and loaded_summary.startswith(
                         "__partitioned__:"
                     ):
@@ -7208,6 +7235,19 @@ class V6RecoveryEngine:
                                 raise ReviewInputError(
                                     "invalid restored batch findings"
                                 )
+                            raw_restored_dp = restored.get("decision_pass")
+                            if raw_restored_dp is not None:
+                                canonical_dp = canonical_decision_receipt(
+                                    raw_restored_dp
+                                )
+                                if (
+                                    canonical_dp["status"] == "incomplete"
+                                    and existing_out.review_status == "complete"
+                                ):
+                                    raise ReviewInputError(
+                                        "incomplete restored batch decision_pass cannot authorize complete review"
+                                    )
+                                loaded_decision_pass = canonical_dp
                             loaded_findings = raw_restored_findings
                         except (ReviewInputError, ValueError, KeyError, IndexError):
                             return (
@@ -7271,6 +7311,7 @@ class V6RecoveryEngine:
                             provider=existing_out.provider,
                             model=existing_out.model,
                             review_status=existing_out.review_status,
+                            decision_pass=loaded_decision_pass,
                         ),
                         (*b.paths, *b.alias_paths),
                         batch_id=b.batch_id,
@@ -7726,7 +7767,7 @@ class V6RecoveryEngine:
                 pause_accounting["run_calls"] = calls_started_this_run
                 pause_accounting["op_calls_total"] = known_op_calls
                 pause_accounting["op_calls_unknown"] = op_calls_unknown
-                if batch_res.review_status != "complete":
+                if not batch_has_complete_analysis_coverage(batch_res):
                     terminal = _persist_incomplete_attempt(
                         attempt_status=(
                             batch_res.review_status
@@ -7771,6 +7812,7 @@ class V6RecoveryEngine:
                     review_status=batch_res.review_status,
                     attempt=attempt,
                     provider_calls=batch_calls,
+                    decision_pass=batch_res.decision_pass,
                 )
                 try:
                     format_v6_record_comment(output_rec)
@@ -7781,10 +7823,14 @@ class V6RecoveryEngine:
                     b_binding = _evidence_binding_for_request(
                         scoped_request, pr_head_sha=context.head_sha
                     )
-                    b_env = {
+                    b_env: dict[str, Any] = {
                         "summary": batch_res.summary,
                         "findings": _to_json_compatible(serialized_findings),
                     }
+                    if batch_res.decision_pass is not None:
+                        b_env["decision_pass"] = _to_json_compatible(
+                            dict(batch_res.decision_pass)
+                        )
                     b_sha = canonical_sha256(b_env)
                     raw_bparts = partition_evidence(
                         b_env,
@@ -7993,7 +8039,7 @@ class V6RecoveryEngine:
         reviewed_hunk_ids = [
             hid
             for b in context.planned_batches
-            if batch_results_by_id[b.batch_id].review_status == "complete"
+            if batch_has_complete_analysis_coverage(batch_results_by_id[b.batch_id])
             for hid in b.primary_hunk_ids
         ]
         try:
@@ -8877,6 +8923,7 @@ class V6RecoveryEngine:
                         head_sha=request.ownership_proof.pr_head_sha,
                         operation_id=request.operation_id,
                         fresh_pull_request_review=request.fresh_pull_request_review,
+                        allow_same_head_rescan=request.full_rescan,
                     )
                 )
             ]
