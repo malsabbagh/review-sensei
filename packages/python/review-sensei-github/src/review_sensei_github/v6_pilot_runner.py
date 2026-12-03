@@ -3495,6 +3495,10 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
             "GITHUB_TOKEN is required for read-only PR bulk scans",
             diagnostic="v6_missing_github_token",
         )
+    wf_transport = UrllibGitHubTransport(
+        token=gh_token,
+        api_url=options.github_api_url,
+    )
     operation = None
     if options.workflow_event_path is not None:
         if (
@@ -3515,6 +3519,8 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
             expected_head=options.head_sha,
             api_url=options.github_api_url,
             token=gh_token,
+            workflow_token_transport=wf_transport,
+            visibility=RepositoryVisibility(options.visibility),
         )
         options.head_sha = operation.head_sha
         if expected_plan := os.environ.get("V6_EXPECTED_PLAN_SHA"):
@@ -3574,10 +3580,6 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
                 "installed workflow operation identity differs from the event"
             )
     coordinator = V6CoordinatorClient(base_url=options.coordinator_url)
-    wf_transport = UrllibGitHubTransport(
-        token=gh_token,
-        api_url=options.github_api_url,
-    )
     writes_enabled = True
     if options.policy_root is not None:
         try:
@@ -3667,6 +3669,9 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
             config = replace(
                 config,
                 effect_kind=mention.operation,
+                # Validate saved reply evidence against the same verified base
+                # as the live analysis, before any published clearance.
+                base_sha=mention.base_sha,
                 effect_endpoint_id=mention.operation,
                 effect_path=target,
                 capabilities=mention_capabilities,

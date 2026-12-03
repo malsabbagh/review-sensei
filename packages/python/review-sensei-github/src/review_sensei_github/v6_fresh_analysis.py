@@ -1054,6 +1054,7 @@ def _build_authoritative_inventory_and_diffs(
     visibility: RepositoryVisibility,
     granted_scopes: Collection[str],
     clock: Callable[[], float],
+    required_paths: Collection[str] | None = None,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """Build authoritative tree/blob inventory and reconcile Compare fast-path against it."""
 
@@ -1123,7 +1124,9 @@ def _build_authoritative_inventory_and_diffs(
     inventory: list[dict[str, Any]] = []
 
     for path in all_paths:
-        if path in suppressed_deleted:
+        if path in suppressed_deleted or (
+            required_paths is not None and path not in required_paths
+        ):
             continue
         if path in pure_rename_pairs:
             inventory.append(
@@ -1325,6 +1328,74 @@ def _build_authoritative_inventory_and_diffs(
         inventory.append(inv_blob)
 
     return text_diffs, inventory
+
+
+def materialize_v6_reassessment_diffs(
+    *,
+    workflow_token_transport: DualCredentialTransport,
+    owner: str,
+    repo: str,
+    base_sha: str,
+    head_sha: str,
+    required_paths: Sequence[str],
+    event: GitHubEventKind,
+    visibility: RepositoryVisibility,
+    granted_scopes: Collection[str],
+    clock: Callable[[], float] = time.time,
+) -> dict[str, str]:
+    """Rebuild only pending paths from the same immutable inputs as a fresh review."""
+    wanted = frozenset(required_paths)
+    if not wanted:
+        return {}
+    read_client = DualCredentialGitHubClient(
+        workflow_token_transport=workflow_token_transport,
+        broker_app_transport=_ReadOnlyAppTransport(),
+    )
+    merge_base_sha, compare, oversized = _fetch_compare_and_merge_base(
+        read_client=read_client,
+        owner=owner,
+        repo=repo,
+        base_sha=base_sha,
+        head_sha=head_sha,
+        event=event,
+        visibility=visibility,
+        granted_scopes=granted_scopes,
+        clock=clock,
+    )
+    # Compare metadata can identify an edited rename. Compare patch bodies
+    # cannot establish completeness; the exact text comes from both Git blobs.
+    rename_hints: dict[str, Mapping[str, Any]] = {}
+    files = compare.get("files") if compare is not None and not oversized else None
+    if isinstance(files, list) and len(files) < _COMPARE_MAX_FILES_THRESHOLD:
+        for entry in files:
+            if isinstance(entry, Mapping) and isinstance(
+                path := entry.get("filename"), str
+            ):
+                rename_hints[path] = entry
+    diffs, _ = _build_authoritative_inventory_and_diffs(
+        read_client=read_client,
+        owner=owner,
+        repo=repo,
+        merge_base_sha=merge_base_sha,
+        head_sha=head_sha,
+        compare_files_by_path=rename_hints,
+        compare_diff_records_by_path={},
+        event=event,
+        visibility=visibility,
+        granted_scopes=granted_scopes,
+        clock=clock,
+        required_paths=wanted,
+    )
+    result: dict[str, str] = {}
+    for text in diffs:
+        path = analyze_materialized_file_diff(text).file_records[0].canonical_path
+        if path is None or path not in wanted or path in result:
+            raise ReviewInputError(
+                "v6 reassessment file evidence did not match the pending paths",
+                diagnostic="v6_reassessment_diff_unverified",
+            )
+        result[path] = text
+    return result
 
 
 def _file_group_identity(path: str) -> tuple[str, str, int]:

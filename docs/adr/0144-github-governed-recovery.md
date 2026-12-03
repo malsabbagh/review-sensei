@@ -89,6 +89,18 @@ evidence. Missing claims, conflicting identities, incomplete coverage and
 human-clearance requirements retain the finding and its policy effect.
 Publication replay uses the saved result and the thread's current resolved state.
 
+### Exact current evidence for a human reassessment
+
+The installed runner rebuilds the pending findings' file patches from the same
+merge-base and head tree/blob reads as fresh review. It does not use a possibly
+truncated PR Files patch or the historical inline hunk. Only pending paths'
+blobs are fetched. The exact path-to-patch map must fit one reassessment request
+under the existing rendered prompt budget. Missing or oversized evidence
+withholds before inference instead of submitting a prefix. Citation checks use
+that same map. The existing PR-resident result and base/head binding govern
+retry and clearance. This does not authorize separate fragment decisions as an
+atomic group, change approval policy, or introduce a PR-wide read budget.
+
 ## Consequences
 
 The Python runner decodes REST and GraphQL records incrementally, checks the
