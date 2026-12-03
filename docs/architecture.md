@@ -890,10 +890,11 @@ budgets. Mode adapters retain distinct prompts and validators. Complete file gro
 
 For the installed v6 reply path, the workflow token rebuilds pending files'
 complete diffs from the current immutable Git objects, with the same merge-base
-and blob reader as ordinary v6 discovery. The full rendered evidence map must
-fit one request. The runner does not truncate it to a prefix or treat a mutable
-PR Files listing as complete. The same per-path text supplies both the model
-input and citation validation. See [ADR 0144](adr/0144-github-governed-recovery.md).
+and blob reader as ordinary v6 discovery.
+The full rendered evidence map must fit one request.
+The runner does not truncate it to a prefix or treat a mutable PR Files listing
+as complete. The same per-path text supplies both the model input and citation
+validation. See [ADR 0144](adr/0144-github-governed-recovery.md).
 
 Unified reassessment permits one bounded structural correction per batch within
 the shared retry/call allowance. Citation, rationale and reserved-marker failures
