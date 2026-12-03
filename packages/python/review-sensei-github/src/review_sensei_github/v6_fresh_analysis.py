@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import difflib
 import hashlib
 import heapq
 import logging
@@ -44,7 +43,12 @@ from review_sensei.convergence import (
     resolve_review_convergence_policy,
 )
 from review_sensei.decision_provider import digest as decision_digest
-from review_sensei.diff import DiffFileRecord, DiffHunk, analyze_diff
+from review_sensei.diff import (
+    DiffFileRecord,
+    DiffHunk,
+    analyze_diff,
+    analyze_materialized_file_diff,
+)
 from review_sensei.document_context import SupplementalDocumentPolicy
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
 from review_sensei.evidence import EvidenceSnapshot
@@ -115,6 +119,7 @@ from .v6_batch_progress import (
     matches_discovery_receipt,
     run_batch_pass,
 )
+from .v6_blob_diff import BlobLineEvidence
 from .v6_credential_matrix import (
     CredentialKind,
     GitHubEventKind,
@@ -1036,64 +1041,6 @@ def _compute_hunk_id(path: str, hunk: DiffHunk) -> str:
     )
 
 
-def _diff_reconstructs_head(
-    base_text: str | None,
-    head_text: str | None,
-    file_rec: DiffFileRecord,
-) -> bool:
-    """Verify ``file_rec`` hunks reconstruct ``head_text`` line-for-line from ``base_text``."""
-
-    if file_rec.binary:
-        return False
-    base_lines = base_text.splitlines() if base_text is not None else []
-    head_lines = head_text.splitlines() if head_text is not None else []
-    if base_text is None:
-        base_lines = []
-    if head_text is None:
-        head_lines = []
-
-    if not file_rec.hunks:
-        return base_lines == head_lines
-
-    reconstructed: list[str] = []
-    old_cursor = 0  # 0-based index into base_lines
-    for hunk in file_rec.hunks:
-        target_start = (
-            0 if hunk.old_count == 0 and hunk.old_start == 0 else hunk.old_start - 1
-        )
-        if hunk.old_count == 0 and hunk.old_start > 0:
-            target_start = hunk.old_start
-        if target_start < old_cursor or target_start > len(base_lines):
-            return False
-        reconstructed.extend(base_lines[old_cursor:target_start])
-        old_cursor = target_start
-
-        lines = hunk.text.split("\n")[1:]
-        for line in lines:
-            if not line:
-                continue
-            if line.startswith("\\"):
-                continue
-            prefix = line[0]
-            content = line[1:]
-            if prefix == " ":
-                if old_cursor >= len(base_lines) or base_lines[old_cursor] != content:
-                    return False
-                reconstructed.append(content)
-                old_cursor += 1
-            elif prefix == "-":
-                if old_cursor >= len(base_lines) or base_lines[old_cursor] != content:
-                    return False
-                old_cursor += 1
-            elif prefix == "+":
-                reconstructed.append(content)
-            else:
-                return False
-
-    reconstructed.extend(base_lines[old_cursor:])
-    return reconstructed == head_lines
-
-
 def _build_authoritative_inventory_and_diffs(
     *,
     read_client: DualCredentialGitHubClient,
@@ -1317,17 +1264,14 @@ def _build_authoritative_inventory_and_diffs(
             )
             continue
 
+        blob_lines = BlobLineEvidence(base_text, head_text)
         # Reconcile Compare fast-path against authoritative base_text -> head_text.
         cmp_status_ok = True
         if cmp_entry is not None:
             raw_cmp_status = str(cmp_entry.get("status") or expected_status)
             if raw_cmp_status != expected_status:
                 cmp_status_ok = False
-        if (
-            cmp_rec is not None
-            and cmp_status_ok
-            and _diff_reconstructs_head(base_text, head_text, cmp_rec)
-        ):
+        if cmp_rec is not None and cmp_status_ok and blob_lines.matches(cmp_rec):
             hunk_ids = [_compute_hunk_id(path, h) for h in cmp_rec.hunks]
             text_diffs.append(cmp_rec.text)
             inv_row: dict[str, Any] = {
@@ -1342,21 +1286,11 @@ def _build_authoritative_inventory_and_diffs(
             inventory.append(inv_row)
             continue
 
-        old_lines = base_text.splitlines() if base_text is not None else []
-        new_lines = head_text.splitlines() if head_text is not None else []
         old_name = prev_path or path
         fromfile = "/dev/null" if base_text is None else f"a/{old_name}"
         tofile = "/dev/null" if head_text is None else f"b/{path}"
-        diff_lines = list(
-            difflib.unified_diff(
-                old_lines,
-                new_lines,
-                fromfile=fromfile,
-                tofile=tofile,
-                lineterm="",
-            )
-        )
-        if not diff_lines:
+        patch = blob_lines.unified_diff(fromfile, tofile)
+        if not patch:
             inventory.append(
                 {
                     "path": path,
@@ -1367,9 +1301,11 @@ def _build_authoritative_inventory_and_diffs(
                 }
             )
             continue
-        file_diff = f"diff --git a/{old_name} b/{path}\n" + "\n".join(diff_lines) + "\n"
-        parsed_blob = analyze_diff(file_diff)
-        if not parsed_blob.file_records or not parsed_blob.file_records[0].hunks:
+        file_diff = f"diff --git a/{old_name} b/{path}\n{patch}"
+        parsed_blob = analyze_materialized_file_diff(file_diff)
+        if not parsed_blob.file_records[0].hunks or not blob_lines.matches(
+            parsed_blob.file_records[0]
+        ):
             raise V6FreshAnalysisError(
                 "v6_diff_inventory_incomplete",
                 f"unable to parse authoritative unified diff for {path}",
@@ -2055,7 +1991,7 @@ def _split_and_group_diff_units(
 
     parsed_records: list[DiffFileRecord] = []
     for file_diff_text in text_diffs:
-        analysis = analyze_diff(file_diff_text)
+        analysis = analyze_materialized_file_diff(file_diff_text)
         parsed_records.extend(analysis.file_records)
 
     all_paths = [rec.canonical_path or rec.old_path or "" for rec in parsed_records]
@@ -3240,19 +3176,7 @@ def prepare_v6_fresh_analysis_context(
     deleted_lines_map: dict[str, frozenset[int]] = {}
     if combined_diff_text.strip():
         for file_diff_text in text_diffs:
-            file_analysis = analyze_diff(
-                file_diff_text,
-                limits=DEFAULT_REVIEW_LIMITS,
-                allow_incomplete=True,
-                max_bytes=max(
-                    DEFAULT_REVIEW_LIMITS.max_diff_bytes,
-                    len(file_diff_text.encode("utf-8")),
-                ),
-                max_lines=max(
-                    DEFAULT_REVIEW_LIMITS.max_diff_lines,
-                    file_diff_text.count("\n") + 1,
-                ),
-            )
+            file_analysis = analyze_materialized_file_diff(file_diff_text)
             for p, lines in file_analysis.changed_lines.items():
                 changed_lines_map[p] = changed_lines_map.get(p, frozenset()) | lines
             for p, lines in file_analysis.deleted_lines.items():
