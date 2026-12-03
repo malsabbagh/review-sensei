@@ -450,13 +450,22 @@ jobs:
             "$GITHUB_WORKSPACE"/dist/*.whl "$GITHUB_WORKSPACE"/dist/github/*.whl
 
       - name: Qualify finding lifecycle across pushes with installed v6 wheels
+        shell: bash
         env:
           SOURCE_SHA: ${{ github.sha }}
         run: |
+          shopt -s nullglob
+          core=(dist/review_sensei-*.whl)
+          hosted=(dist/github/review_sensei_github-*.whl)
+          if [[ ${#core[@]} != 1 || ${#hosted[@]} != 1 ]]; then
+            echo "Expected exactly one core and one hosted candidate wheel" >&2
+            exit 1
+          fi
+          core_sha=$(sha256sum "${core[0]}")
+          hosted_sha=$(sha256sum "${hosted[0]}")
           "$RUNNER_TEMP/review-sensei-wheel-venv/bin/python" -m tests.qualify_v6_installed_candidate \
-            --source "$SOURCE_SHA" --check-contract ledger --finding-lifecycle \
-            --core-sha256 "$(sha256sum dist/*.whl | cut -d' ' -f1)" \
-            --hosted-sha256 "$(sha256sum dist/github/*.whl | cut -d' ' -f1)"
+            --source "$SOURCE_SHA" --check-contract ledger --finding-lifecycle-only \
+            --core-sha256 "${core_sha%% *}" --hosted-sha256 "${hosted_sha%% *}"
 
   installed-shard:
     name: Installed dist-safe shard (${{ matrix.shard }}/6)

@@ -36,19 +36,20 @@ def main(argv=None):
         help="Expected first-publication records; neither profile permits duplicate checks",
     )
     parser.add_argument(
-        "--finding-lifecycle",
+        "--finding-lifecycle-only",
         action="store_true",
         help="Run only the contemporary three-head finding qualification (#557)",
     )
     args = parser.parse_args(argv)
-    if args.finding_lifecycle and args.check_contract != "ledger":
-        parser.error("--finding-lifecycle requires --check-contract ledger")
+    if args.finding_lifecycle_only and args.check_contract != "ledger":
+        parser.error("--finding-lifecycle-only requires --check-contract ledger")
     tests = unittest.TestSuite()
-    checks = [InstalledPriorFindingNegatives, InstalledConvergence]
-    if args.check_contract == "ledger":
-        checks.append(InstalledColdRecovery)
-    if args.finding_lifecycle:
+    if args.finding_lifecycle_only:
         checks = [InstalledFindingLifecycle, InstalledHumanFinding]
+    else:
+        checks = [InstalledPriorFindingNegatives, InstalledConvergence]
+        if args.check_contract == "ledger":
+            checks.append(InstalledColdRecovery)
     for check in checks:
         for case in unittest.defaultTestLoader.loadTestsFromTestCase(check):
             case.workflow_sha = args.source

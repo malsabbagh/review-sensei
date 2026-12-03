@@ -1,12 +1,18 @@
 """Installed candidate evidence must name the commit that supplied its runtime bytes."""
 
+import contextlib
 import io
 import tempfile
 import unittest
 from pathlib import Path
 from zipfile import ZipFile
 
-from tests.v6_qualification_transport import _git, _verify_candidate_source
+from tests.qualify_v6_installed_candidate import main as qualify_installed
+from tests.v6_qualification_transport import (
+    _git,
+    _verify_candidate_source,
+    run_installed,
+)
 
 
 def archive(members):
@@ -41,6 +47,42 @@ class V6QualificationSourceBinding(unittest.TestCase):
             "Candidate",
         )
         self.sha = _git(self.repo, "rev-parse", "HEAD").decode().strip()
+
+    def test_unknown_head_advance_fault_fails_before_execution(self):
+        with self.assertRaisesRegex(ValueError, "known interruption"):
+            run_installed(
+                launcher=self.repo / "not-installed",
+                repo=self.repo,
+                state_dir=self.repo,
+                head=self.sha,
+                base="c" * 40,
+                run_id=1,
+                scenario={},
+                workflow_sha=self.sha,
+                fault={"advance_after_thread_scam": "d" * 40},
+            )
+
+    def test_finding_lifecycle_only_cannot_claim_a_historical_contract(self):
+        message = io.StringIO()
+        with (
+            contextlib.redirect_stderr(message),
+            self.assertRaises(SystemExit) as caught,
+        ):
+            qualify_installed(
+                [
+                    "--source",
+                    self.sha,
+                    "--core-sha256",
+                    "b" * 64,
+                    "--hosted-sha256",
+                    "c" * 64,
+                    "--check-contract",
+                    "release-0.9.1",
+                    "--finding-lifecycle-only",
+                ]
+            )
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("requires --check-contract ledger", message.getvalue())
 
     def test_all_runtime_members_must_match_the_immutable_commit(self):
         base = {self.leaf: self.body, self.meta: b"test metadata"}
