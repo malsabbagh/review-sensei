@@ -9,8 +9,16 @@
     "decision_pass": {
       "type": "object", "additionalProperties": false,
       "required": ["schema_version", "policy_digest", "input_sha256", "inventory_sha256", "status", "provider", "model", "models", "candidates", "calls", "input_bytes", "output_bytes", "output_reserved", "elapsed_ms", "verification_called"],
+      "if": {"properties": {"schema_version": {"const": "1.1"}}},
+      "then": {"required": ["unprocessed_reasons"]},
+      "else": {"not": {"required": ["unprocessed_reasons"]}},
       "properties": {
-        "schema_version": {"const": "1.0"},
+        "schema_version": {"enum": ["1.0", "1.1"]},
+        "unprocessed_reasons": {
+          "type": "object", "minProperties": 1,
+          "propertyNames": {"enum": ["transport_timeout", "transport_error", "http_error", "refusal", "invalid_response", "deadline_exceeded", "budget_exhausted", "packet_too_large", "analysis_incomplete", "unclassified"]},
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 250}
+        },
         "policy_digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
         "input_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
         "inventory_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},

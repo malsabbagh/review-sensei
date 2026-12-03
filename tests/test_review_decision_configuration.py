@@ -8,20 +8,25 @@ import os
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 
 from isolated_working_directory import IsolatedWorkingDirectoryMixin
+from test_review_decision_adapters import Wire
 
 from review_sensei.cli import main
 from review_sensei.configuration import default_configuration, parse_configuration_text
 from review_sensei.decision_configuration import DecisionConfiguration
 from review_sensei.errors import ReviewInputError
 from review_sensei.hosted import plan_hosted_execution, render_hosted_plan
+from review_sensei.models import ReviewResult
 from review_sensei.providers.decision import DecisionRegistry, default_decision_registry
 from review_sensei.review_decision_contract import (
     ReviewDecisionAnswer,
     ReviewDecisionResponse,
 )
+from review_sensei.schemas import validate_public_document
 
 DIFF = """diff --git a/src/app.py b/src/app.py
 --- a/src/app.py
@@ -284,7 +289,7 @@ class ReviewDecisionCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
             status = main(arguments)
         return status, stdout.getvalue(), stderr.getvalue()
 
-    def review(self):
+    def review(self, *, environment=None):
         return self.invoke(
             [
                 "--config",
@@ -298,7 +303,8 @@ class ReviewDecisionCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                 "--no-learning-proposals",
                 "--format",
                 "json",
-            ]
+            ],
+            environment=environment,
         )
 
     def test_real_cli_route_dispatches_decision_adapter_and_preserves_blocker(self):
@@ -321,6 +327,137 @@ class ReviewDecisionCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
         self.assertEqual(receipt["candidates"][0]["action"], "continue")
         self.assertEqual(document["comments"][0]["severity"], "high")
         self.assertEqual(document["comments"][0]["path"], "src/app.py")
+
+    def test_cli_reports_only_observed_clef_failure_and_keeps_candidate(self):
+        sentinel = "DO_NOT_RECORD_PRIVATE_PROVIDER_TEXT"
+        self.config.write_text(
+            configuration_text(
+                {
+                    "enabled": True,
+                    "provider": "cloud-ollama",
+                    "model": "clef",
+                    "allow_remote": True,
+                    "api_key_env": "DECISION_TEST_KEY",
+                }
+            ),
+            encoding="utf-8",
+        )
+        cases = (
+            (Wire(error=TimeoutError(sentinel)), "transport_timeout"),
+            (Wire(error=URLError(TimeoutError(sentinel))), "transport_timeout"),
+            (Wire(error=URLError(sentinel + " timeout")), "transport_error"),
+            (
+                Wire(
+                    error=HTTPError(
+                        "https://synthetic.invalid",
+                        503,
+                        sentinel,
+                        {},
+                        io.BytesIO(sentinel.encode()),
+                    )
+                ),
+                "http_error",
+            ),
+            (
+                Wire(
+                    {
+                        "model": "clef",
+                        "answers": {
+                            "c0000_kind": {"type": "refusal", "message": sentinel}
+                        },
+                    }
+                ),
+                "refusal",
+            ),
+            (
+                Wire(
+                    {
+                        "model": "clef",
+                        "answers": {
+                            "other_id": {"type": "refusal", "message": sentinel}
+                        },
+                    }
+                ),
+                "invalid_response",
+            ),
+            (
+                Wire(
+                    {
+                        "model": "clef",
+                        "answers": {
+                            "c0000_kind": {"type": "unknown", "message": sentinel}
+                        },
+                    }
+                ),
+                "invalid_response",
+            ),
+            (
+                Wire(
+                    {
+                        "model": "other-model",
+                        "answers": {"c0000_kind": {"type": "refusal"}},
+                    }
+                ),
+                "invalid_response",
+            ),
+            (Wire(raw=sentinel.encode()), "invalid_response"),
+            (Wire(raw=b"\xff"), "invalid_response"),
+        )
+        for wire, expected in cases:
+            with (
+                self.subTest(expected=expected),
+                patch(
+                    "review_sensei.providers.decision.build_opener",
+                    return_value=SimpleNamespace(open=wire),
+                ),
+            ):
+                status, stdout, stderr = self.review(
+                    environment={"DECISION_TEST_KEY": sentinel}
+                )
+                self.assertEqual(status, 2, stderr)
+                self.assertNotIn(sentinel, stdout + stderr)
+                result = json.loads(stdout)
+                self.assertEqual(result["review_status"], "partial")
+                self.assertEqual(result["comments"][0]["severity"], "high")
+                receipt = result["decision_pass"]
+                self.assertEqual(receipt["unprocessed_reasons"], {expected: 1})
+                self.assertEqual(
+                    (receipt["schema_version"], receipt["provider"], receipt["model"]),
+                    ("1.1", "cloud-ollama", "clef"),
+                )
+                self.assertEqual(
+                    (
+                        receipt["status"],
+                        receipt["models"],
+                        receipt["verification_called"],
+                    ),
+                    ("incomplete", [], False),
+                )
+                self.assertEqual((len(wire.requests), receipt["calls"]), (1, 1))
+                self.assertEqual(receipt["candidates"][0]["action"], "human_review")
+                validate_public_document(result, "review-result")
+                self.assertEqual(
+                    ReviewResult.from_dict(result).to_dict()["decision_pass"], receipt
+                )
+                for bad in ({"arbitrary_message": 1}, {expected: True}, {expected: 2}):
+                    with self.assertRaises(ReviewInputError):
+                        ReviewResult.from_dict(
+                            {
+                                **result,
+                                "decision_pass": {
+                                    **receipt,
+                                    "unprocessed_reasons": bad,
+                                },
+                            }
+                        )
+                legacy = dict(receipt, schema_version="1.0")
+                legacy.pop("unprocessed_reasons")
+                self.assertEqual(
+                    ReviewResult.from_dict(
+                        {**result, "decision_pass": legacy}
+                    ).decision_pass,
+                    legacy,
+                )
 
     def test_disabled_cli_never_constructs_or_dispatches_decision_adapter(self):
         registry = DecisionRegistry()

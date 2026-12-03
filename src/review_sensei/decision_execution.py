@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 from .budgets import MAX_TOTAL_OUTPUT_BYTES, MAX_TOTAL_PROMPT_BYTES
 from .decision_configuration import DecisionConfiguration
-from .errors import ProviderError
+from .decision_diagnostics import DecisionReason, DecisionUnavailable
 from .outcomes import ResourceBudgetTracker
 
 
@@ -40,7 +40,9 @@ class DecisionExecution:
 
     def execute(self, payload: str, send: Callable[[float, int], str]) -> str:
         if self._output_bound_exceeded:
-            raise ProviderError("decision work budget exhausted")
+            raise DecisionUnavailable(
+                DecisionReason.BUDGET, "decision work budget exhausted"
+            )
         size = len(payload.encode("utf-8"))
         response_limit = min(
             8192,
@@ -50,17 +52,23 @@ class DecisionExecution:
             - self.tracker.response_bytes
             - self.tracker.response_bytes_reserved,
         )
+        admission = self.tracker.admit_call(payload)
+        if admission == "deadline_exceeded" or self.remaining_seconds() <= 0:
+            raise DecisionUnavailable(
+                DecisionReason.DEADLINE, "decision work budget exhausted"
+            )
         if (
-            self.tracker.admit_call(payload) is not None
+            admission is not None
             or self.calls >= self.settings.max_calls
             or self.tracker.provider_calls >= self.total_call_limit
             or self.input_bytes + size > self.settings.max_input_bytes
             or response_limit <= 0
-            or self.remaining_seconds() <= 0
             or self.tracker.prompt_bytes + size > self.total_input_limit
             or self.tracker.transport_retries > 0
         ):
-            raise ProviderError("decision work budget exhausted")
+            raise DecisionUnavailable(
+                DecisionReason.BUDGET, "decision work budget exhausted"
+            )
         # Retain the entire output allowance on an unknown attempt. No retries.
         self.calls += 1
         self.input_bytes += size
@@ -69,7 +77,9 @@ class DecisionExecution:
         self.tracker.record_call(payload)
         raw = send(self.remaining_seconds(), response_limit)
         if not isinstance(raw, str):
-            raise ProviderError("decision response is invalid")
+            raise DecisionUnavailable(
+                DecisionReason.INVALID_RESPONSE, "decision response is invalid"
+            )
         actual = len(raw.encode("utf-8"))
         self.tracker.record_response(raw)
         self.tracker.response_bytes_reserved -= response_limit
@@ -78,8 +88,12 @@ class DecisionExecution:
             # Preserve observed bytes and all prior unknown reservations. A
             # contract-violating adapter cannot reuse an understated allowance.
             self._output_bound_exceeded = True
-            raise ProviderError("decision response exceeded its work bound")
+            raise DecisionUnavailable(
+                DecisionReason.BUDGET, "decision response exceeded its work bound"
+            )
         if self.remaining_seconds() <= 0:
-            raise ProviderError("decision response exceeded its work bound")
+            raise DecisionUnavailable(
+                DecisionReason.DEADLINE, "decision response exceeded its work bound"
+            )
         self.output_reserved -= response_limit - actual
         return raw

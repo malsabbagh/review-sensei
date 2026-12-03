@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from .budgets import MAX_TOTAL_OUTPUT_BYTES, MAX_TOTAL_PROMPT_BYTES
 from .context import finding_lifecycle_for_comment
 from .decision_configuration import DecisionConfiguration
+from .decision_diagnostics import (
+    DecisionAnswerError,
+    DecisionReason,
+    DecisionUnavailable,
+)
 from .decision_execution import DecisionExecution
 from .decision_provider import canonical, digest
 from .diff import analyze_diff
@@ -22,6 +28,7 @@ from .review_decision_contract import (
     ReviewDecisionRequest,
     strict_json,
 )
+from .review_decision_receipt import MAX_RECEIPT_BYTES
 
 if TYPE_CHECKING:
     from .context import IncrementalReviewPlan
@@ -176,9 +183,13 @@ def run_decisions(
         if analysis_complete or result.coverage_only_partial
         else []
     )
+    reasons: Counter[str] = Counter()
+    if not batches and packets:
+        reasons[DecisionReason.ANALYSIS.value] = len(packets)
     for batch in batches:
         state = canonical({**context, "candidates": batch})
         if len(state.encode("utf-8")) > MAX_PACKET_BYTES:
+            reasons[DecisionReason.PACKET.value] += len(batch)
             continue
         questions = tuple(
             ReviewDecisionQuestion(
@@ -198,7 +209,13 @@ def run_decisions(
                 raise ReviewInputError(
                     "decision adapter did not use one admitted dispatch"
                 )
+        except (DecisionAnswerError, DecisionUnavailable) as exc:
+            reasons[exc.reason.value] += len(batch)
+            continue
         except (ProviderError, ReviewInputError, ValueError, TypeError):
+            # Untyped adapters may fail for many reasons. Never infer one from
+            # elapsed time, output size, or arbitrary exception text.
+            reasons[DecisionReason.UNKNOWN.value] += len(batch)
             continue
         native.append(response.metadata())
         answers = {a.name: a.choice for a in response.answers}
@@ -310,7 +327,7 @@ def run_decisions(
     preserve_coverage_only_partial = bool(
         result.coverage_only_partial and decisions_complete
     )
-    receipt = {
+    receipt: dict[str, object] = {
         "schema_version": "1.0",
         "policy_digest": settings.digest(),
         "input_sha256": result.content_digest(),
@@ -327,6 +344,15 @@ def run_decisions(
         "elapsed_ms": tracker.elapsed_ms() - work.started_ms,
         "verification_called": verification_called,
     }
+    if reasons:
+        diagnostic_receipt = {
+            **receipt,
+            "schema_version": "1.1",
+            "unprocessed_reasons": dict(reasons),
+        }
+        # A diagnostic cannot evict an otherwise valid existing receipt.
+        if len(canonical(diagnostic_receipt).encode("utf-8")) <= MAX_RECEIPT_BYTES:
+            receipt = diagnostic_receipt
     counts = {
         action: sum(r["action"] == action for r in records)
         for action in ("continue", "optional_suggestion", "human_review")

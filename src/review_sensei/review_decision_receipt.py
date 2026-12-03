@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 
+from .decision_diagnostics import DecisionReason
 from .decision_provider import canonical, sha256
 from .errors import ReviewInputError
 from .review_decision_contract import bounded_identity, bounded_name
+
+MAX_RECEIPT_BYTES = 65_536
 
 
 def validate_decision_receipt(value: object) -> None:
@@ -28,10 +31,12 @@ def validate_decision_receipt(value: object) -> None:
         "elapsed_ms",
         "verification_called",
     }
+    if isinstance(value, Mapping) and value.get("schema_version") == "1.1":
+        fields.add("unprocessed_reasons")
     if (
         not isinstance(value, Mapping)
         or set(value) != fields
-        or value["schema_version"] != "1.0"
+        or value["schema_version"] not in ("1.0", "1.1")
         or value["status"] not in {"complete", "incomplete"}
         or any(
             not sha256(value[k])
@@ -114,6 +119,21 @@ def validate_decision_receipt(value: object) -> None:
             or item["action"] not in {"continue", "optional_suggestion"}
         ):
             raise ReviewInputError("decision receipt completion is invalid")
+    if "unprocessed_reasons" in value:
+        reasons = value["unprocessed_reasons"]
+        allowed_reasons = {reason.value for reason in DecisionReason}
+        if (
+            not isinstance(reasons, dict)
+            or not reasons
+            or not reasons.keys() <= allowed_reasons
+            or any(
+                type(count) is not int or not 1 <= count <= 250
+                for count in reasons.values()
+            )
+            or sum(reasons.values())
+            != sum(item["status"] == "unprocessed" for item in candidates)
+        ):
+            raise ReviewInputError("decision receipt unprocessed reasons are invalid")
     models = value["models"]
     if not isinstance(models, list) or len(models) > 8:
         raise ReviewInputError("decision model inventory is invalid")
@@ -147,7 +167,7 @@ def validate_decision_receipt(value: object) -> None:
             )
         ):
             raise ReviewInputError("decision model metadata is invalid")
-    if len(canonical(dict(value)).encode("utf-8")) > 65_536:
+    if len(canonical(dict(value)).encode("utf-8")) > MAX_RECEIPT_BYTES:
         raise ReviewInputError("decision receipt exceeds its byte bound")
 
 
