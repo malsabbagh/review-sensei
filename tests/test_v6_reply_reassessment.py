@@ -16,11 +16,18 @@ from review_sensei_github.publication import (
     finding_marker,
 )
 from review_sensei_github.v6_credential_matrix import GitHubEventKind
-from review_sensei_github.v6_fresh_analysis import _review_result_to_unresolved_payload
+from review_sensei_github.v6_fresh_analysis import (
+    V6FreshAnalysisError,
+    _review_result_to_unresolved_payload,
+)
 from review_sensei_github.v6_recovery_ledger import (
+    RECORD_MARKER_PREFIX,
+    ResultManifestRecord,
+    ResultPartRecord,
     UnresolvedResultRecord,
     canonical_sha256,
     format_v6_record_marker,
+    record_to_dict,
 )
 from review_sensei_github.v6_reply_reassessment import (
     V6PendingFinding,
@@ -30,10 +37,12 @@ from review_sensei_github.v6_reply_reassessment import (
     reassess_v6_human_reply,
 )
 from review_sensei_github.v6_workflow_event import (
+    WorkflowOperation,
     analyze_mention,
     resolve_workflow_event,
 )
 
+from review_sensei.bounded_evidence import evidence_manifest, partition_evidence
 from review_sensei.configuration import ProductConfiguration, default_configuration
 from review_sensei.context import finding_lifecycle_for_comment
 from review_sensei.human_assessment import finding_instance_fingerprint
@@ -178,7 +187,7 @@ class _FakeGitHubServer:
 
 def _app_issue_comment(
     comment_id: int,
-    record: UnresolvedResultRecord,
+    record: UnresolvedResultRecord | ResultPartRecord | ResultManifestRecord,
     *,
     created_at: str = "2026-11-29T00:00:00Z",
 ) -> dict[str, Any]:
@@ -238,6 +247,92 @@ def _make_unresolved_record(
         findings_payload=tuple(dict(p) for p in payloads),
         required_evidence_digests=tuple(digests),
     )
+
+
+def _issue_operation(
+    server: _FakeGitHubServer, human_comment: dict[str, Any]
+) -> WorkflowOperation:
+    return resolve_workflow_event(
+        event=GitHubEventKind.ISSUE_COMMENT,
+        payload={
+            "action": "created",
+            "repository": {
+                "id": REPO_ID,
+                "full_name": REPOSITORY,
+                "fork": False,
+                "default_branch": "main",
+            },
+            "issue": {"number": PR_NUMBER, "pull_request": {"url": "..."}},
+            "comment": human_comment,
+            "sender": human_comment["user"],
+        },
+        repository=REPOSITORY,
+        repository_id=REPO_ID,
+        pull_request=PR_NUMBER,
+        expected_head=HEAD_SHA,
+        ref="refs/heads/main",
+        http=server.http(),
+        token="ghs_readonly",
+    )
+
+
+def _partitioned_result(
+    result: UnresolvedResultRecord,
+) -> tuple[ResultPartRecord, ResultManifestRecord]:
+    binding = {
+        "repository": REPOSITORY,
+        "repository_id": REPO_ID,
+        "pull_request": PR_NUMBER,
+        "head_sha": result.pr_head_sha,
+        "base_sha": BASE_SHA,
+        "generation": 0,
+        "policy_digest": "4" * 64,
+        "configuration_digest": "5" * 64,
+        "producer": f"github-bot:{APP_ID}",
+        "purpose": "evidence",
+        "schema_version": "1.0",
+    }
+    document = {"findings_payload": record_to_dict(result)["findings_payload"]}
+    (chunk,) = partition_evidence(document, binding=binding, item_count=1)
+    part = ResultPartRecord(
+        record_id=f"result-part:{result.operation_id}:000",
+        operation_id=result.operation_id,
+        pr_head_sha=result.pr_head_sha,
+        payload_sha256=result.payload_sha256,
+        part_index=0,
+        part_count=1,
+        part_sha256=canonical_sha256(chunk),
+        part_payload=chunk,
+    )
+    manifest = ResultManifestRecord(
+        record_id=f"manifest:{result.operation_id}",
+        operation_id=result.operation_id,
+        pr_head_sha=result.pr_head_sha,
+        payload_sha256=result.payload_sha256,
+        required_evidence_digests=result.required_evidence_digests,
+        part_record_ids=(part.record_id,),
+        part_comment_ids=(1002,),
+        manifest=evidence_manifest(
+            document,
+            binding=binding,
+            item_count=1,
+            parts=(chunk,),
+            storage_ids=("part_000_fixture",),
+        ),
+    )
+    return part, manifest
+
+
+def _damaged_manifest_comment(
+    comment_id: int,
+    manifest: ResultManifestRecord,
+) -> dict[str, Any]:
+    # Keep the wire digest valid but damage the manifest's part references.
+    payload = record_to_dict(manifest)
+    payload["part_comment_ids"] = []
+    digest = canonical_sha256(payload)
+    body = f"{RECORD_MARKER_PREFIX}sha256={digest} payload={json.dumps(payload)} -->"
+    return {**_app_issue_comment(comment_id, manifest), "body": body}
 
 
 def _config_with_mentions() -> ProductConfiguration:
@@ -303,29 +398,7 @@ class V6ReplyReassessmentTests(unittest.TestCase):
             files=[{"filename": "src/auth.py", "patch": live_diff}],
         )
 
-        event_payload = {
-            "action": "created",
-            "repository": {
-                "id": REPO_ID,
-                "full_name": REPOSITORY,
-                "fork": False,
-                "default_branch": "main",
-            },
-            "issue": {"number": PR_NUMBER, "pull_request": {"url": "..."}},
-            "comment": human_comment,
-            "sender": {"id": MAINTAINER_ID, "login": MAINTAINER_LOGIN, "type": "User"},
-        }
-        operation = resolve_workflow_event(
-            event=GitHubEventKind.ISSUE_COMMENT,
-            payload=event_payload,
-            repository=REPOSITORY,
-            repository_id=REPO_ID,
-            pull_request=PR_NUMBER,
-            expected_head=HEAD_SHA,
-            ref="refs/heads/main",
-            http=server.http(),
-            token="ghs_readonly",
-        )
+        operation = _issue_operation(server, human_comment)
 
         reply_excerpt = (
             "I updated decode_token to enforce exp validation before returning claims."
@@ -383,6 +456,198 @@ class V6ReplyReassessmentTests(unittest.TestCase):
         self.assertEqual(reassessment["assessments"][0]["disposition"], "addressed")
         self.assertEqual(reassessment["assessments"][0]["reply_excerpt"], reply_excerpt)
         self.assertEqual(reassessment["assessments"][0]["diff_excerpt"], diff_excerpt)
+
+    def test_unverifiable_newer_inventory_does_not_fall_back_to_older_inventory_or_chat(
+        self,
+    ) -> None:
+        old = _make_unresolved_record(head_sha=HEAD_SHA, comments=())
+        finding = ReviewComment(
+            "units.py", 4, "Confirm the units used for output.", needs_human=True
+        )
+        newer = _make_unresolved_record(
+            head_sha=HEAD_SHA, comments=(finding,), operation_id="new"
+        )
+        part, manifest = _partitioned_result(newer)
+        human = _human_issue_comment(9001, "@sensei Please reassess the output units.")
+        ack = ({"schema": "reviewsensei:v6:mention-reply:v1", "body": "Thanks."},)
+        mention = replace(
+            old, findings_payload=ack, payload_sha256=canonical_sha256(ack)
+        )
+        for case, records in (
+            ("missing part", (old, manifest)),
+            ("damaged part", (old, replace(part, part_sha256="0" * 64), manifest)),
+            ("no older inventory", (manifest,)),
+            (
+                "mismatched inner part count",
+                (
+                    old,
+                    part,
+                    replace(manifest, manifest={**manifest.manifest, "parts": []}),
+                ),
+            ),
+            ("missing manifest", (old, part)),
+            ("later discussion does not replace review", (old, manifest, mention)),
+            (
+                "manifest names another comment",
+                (old, part, replace(manifest, part_comment_ids=(1010,))),
+            ),
+        ):
+            with self.subTest(case=case):
+                server = _FakeGitHubServer(
+                    issue_comments=[
+                        *(
+                            _app_issue_comment(i, rec)
+                            for i, rec in enumerate(records, 1001)
+                        ),
+                        human,
+                    ]
+                )
+                operation = _issue_operation(server, human)
+                with (
+                    mock.patch.dict(os.environ, {"OPENAI_API_KEY": "unused"}),
+                    mock.patch(
+                        "review_sensei_github.v6_workflow_event.default_registry"
+                    ) as registry,
+                    mock.patch(
+                        "review_sensei_github.v6_workflow_event.ConversationService"
+                    ) as conversation,
+                    self.assertRaises(V6FreshAnalysisError) as caught,
+                ):
+                    conversation.return_value.reply.return_value = ConversationReply(
+                        body="Ordinary chat is not a current inventory.", resolve=False
+                    )
+                    analyze_mention(
+                        operation,
+                        _config_with_mentions(),
+                        provider="openai-compatible",
+                        model="fixture",
+                    )
+                self.assertEqual(
+                    caught.exception.diagnostic, "v6_reassessment_result_unverified"
+                )
+                self.assertEqual(caught.exception.provider_calls, 0)
+                conversation.assert_not_called()
+                registry.return_value.create.assert_not_called()
+                self.assertTrue(all(method == "GET" for method, _ in server.requests))
+
+    def test_reassessment_uses_complete_partition_or_subsequent_current_review(
+        self,
+    ) -> None:
+        finding = ReviewComment(
+            "units.py", 4, "Confirm the units used for output.", needs_human=True
+        )
+        result = _make_unresolved_record(head_sha=HEAD_SHA, comments=(finding,))
+        part, manifest = _partitioned_result(result)
+        historical = replace(manifest, pr_head_sha=OLD_HEAD_SHA)
+        for case, records in (
+            ("complete partition", (part, manifest)),
+            ("new complete review after incomplete partition", (manifest, result)),
+            ("other head missing part is irrelevant", (result, historical)),
+            (
+                "batch checkpoint does not claim a new inventory",
+                (result, replace(part, record_id="batch-part:fixture:000")),
+            ),
+        ):
+            with self.subTest(case=case):
+                server = _FakeGitHubServer(
+                    issue_comments=[
+                        _app_issue_comment(i, record)
+                        for i, record in enumerate(records, 1002)
+                    ]
+                )
+                context = load_v6_reassessment_context(
+                    http=server.http(),
+                    token="read",
+                    repository=REPOSITORY,
+                    pull_request=PR_NUMBER,
+                    head_sha=HEAD_SHA,
+                    include_published_reviews=False,
+                )
+                self.assertEqual(
+                    tuple(f.fingerprint for f in context.pending_findings),
+                    (finding_instance_fingerprint(finding),),
+                )
+
+    def test_unreadable_current_manifest_is_not_silently_dropped(self) -> None:
+        old = _make_unresolved_record(head_sha=HEAD_SHA, comments=())
+        current = _make_unresolved_record(
+            head_sha=HEAD_SHA, comments=(), operation_id="current"
+        )
+        _, manifest = _partitioned_result(current)
+        damaged = _damaged_manifest_comment(1003, manifest)
+        later_damaged = {
+            **damaged,
+            "body": f"{format_v6_record_marker(old)}\n\n{damaged['body']}",
+        }
+        human = _human_issue_comment(9001, "@sensei Please reassess the review.")
+        for case, comments in (
+            ("no prior inventory", [damaged]),
+            ("older inventory", [_app_issue_comment(1001, old), damaged]),
+            ("older inventory in same comment", [later_damaged]),
+        ):
+            with self.subTest(case=case):
+                server = _FakeGitHubServer(issue_comments=[*comments, human])
+                operation = _issue_operation(server, human)
+                with (
+                    mock.patch.dict(os.environ, {"OPENAI_API_KEY": "unused"}),
+                    mock.patch(
+                        "review_sensei_github.v6_workflow_event.default_registry"
+                    ) as registry,
+                    mock.patch(
+                        "review_sensei_github.v6_workflow_event.ConversationService"
+                    ) as conversation,
+                    self.assertRaises(V6FreshAnalysisError) as caught,
+                ):
+                    conversation.return_value.reply.return_value = ConversationReply(
+                        body="Ordinary chat is not a current inventory.", resolve=False
+                    )
+                    analyze_mention(
+                        operation,
+                        _config_with_mentions(),
+                        provider="openai-compatible",
+                        model="fixture",
+                    )
+                self.assertEqual(
+                    caught.exception.diagnostic, "v6_reassessment_result_unverified"
+                )
+                self.assertEqual(caught.exception.provider_calls, 0)
+                conversation.assert_not_called()
+                registry.return_value.create.assert_not_called()
+                self.assertTrue(all(method == "GET" for method, _ in server.requests))
+
+    def test_only_current_app_inventory_affects_ordering(self) -> None:
+        finding = ReviewComment(
+            "units.py", 4, "Confirm the units used for output.", needs_human=True
+        )
+        result = _make_unresolved_record(head_sha=HEAD_SHA, comments=(finding,))
+        _, manifest = _partitioned_result(result)
+        damaged = _damaged_manifest_comment(1001, manifest)
+        server = _FakeGitHubServer(
+            issue_comments=[
+                damaged,
+                _human_issue_comment(1002, "Unrelated discussion"),
+                {
+                    **_app_issue_comment(1003, result),
+                    "body": f"{damaged['body']}\n\n{format_v6_record_marker(result)}",
+                },
+                _damaged_manifest_comment(
+                    1004, replace(manifest, pr_head_sha=OLD_HEAD_SHA)
+                ),
+                _human_issue_comment(1005, damaged["body"]),
+            ]
+        )
+        context = load_v6_reassessment_context(
+            http=server.http(),
+            token="read",
+            repository=REPOSITORY,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_SHA,
+            include_published_reviews=False,
+        )
+        self.assertEqual(
+            tuple(f.fingerprint for f in context.pending_findings),
+            (finding_instance_fingerprint(finding),),
+        )
 
     def test_bare_dismissal_and_hallucinated_diff_citation_fail_closed(self) -> None:
         fp = "a" * 64
@@ -696,29 +961,7 @@ class V6ReplyReassessmentTests(unittest.TestCase):
             ],
             files=[{"filename": "src/app.py", "patch": "@@ -1,2 +1,2 @@\n+x = 1\n"}],
         )
-        event_payload = {
-            "action": "created",
-            "repository": {
-                "id": REPO_ID,
-                "full_name": REPOSITORY,
-                "fork": False,
-                "default_branch": "main",
-            },
-            "issue": {"number": PR_NUMBER, "pull_request": {"url": "..."}},
-            "comment": human_comment,
-            "sender": {"id": MAINTAINER_ID, "login": MAINTAINER_LOGIN, "type": "User"},
-        }
-        operation = resolve_workflow_event(
-            event=GitHubEventKind.ISSUE_COMMENT,
-            payload=event_payload,
-            repository=REPOSITORY,
-            repository_id=REPO_ID,
-            pull_request=PR_NUMBER,
-            expected_head=HEAD_SHA,
-            ref="refs/heads/main",
-            http=server.http(),
-            token="ghs_readonly",
-        )
+        operation = _issue_operation(server, human_comment)
 
         with (
             mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}, clear=False),
@@ -1255,7 +1498,6 @@ class V6ReplyReassessmentTests(unittest.TestCase):
     ) -> None:
         from types import SimpleNamespace
 
-        from review_sensei_github.v6_fresh_analysis import V6FreshAnalysisError
         from review_sensei_github.v6_workflow_event import WorkflowOperation
 
         from review_sensei.models import ConversationMessage

@@ -1,5 +1,21 @@
 # Human assessment and complete selected feedback
 
+## When a v6 reply cannot verify the current findings
+
+A v6 reply reads the saved findings from the pull request before choosing between
+reassessment and ordinary conversation. If a newer saved result on the same
+commit is missing a part or its manifest, a part does not match the manifest's
+digest or GitHub comment ID, or an unreadable App-authored manifest still
+identifies that commit, the reply stops before calling a model.
+The diagnostic is `v6_reassessment_result_unverified`. This is **missing
+evidence**, not “no findings”; posting the same reply again does not replace it.
+
+Recover the complete saved result, or complete a newer review on that commit.
+A complete later review supersedes the damaged one; a later discussion reply
+does not. [Approval verification and recovery](approval-recovery.md) remain
+separate. This check neither approves the PR nor treats earlier discussion
+comments as authenticated evidence for the triggering reply.
+
 ## Request reassessment on the current PR
 
 A human with OWNER, MEMBER or COLLABORATOR association can post an issue
