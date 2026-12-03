@@ -9,11 +9,6 @@ from datetime import datetime, timezone
 from functools import cached_property
 from typing import Any
 
-from review_sensei.bounded_evidence import (
-    AuthenticatedPart,
-    EvidenceReadBudget,
-    read_partitioned_evidence,
-)
 from review_sensei.configuration import ProductConfiguration, default_configuration
 from review_sensei.context import finding_lifecycle_for_comment
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
@@ -67,6 +62,7 @@ from .v6_credential_matrix import (
 )
 from .v6_finding_history import (
     PriorFinding,
+    _reconstruct_partitioned_unresolved_record,
     fixed_prior_rows,
     parse_carried_forward_findings,
 )
@@ -2680,107 +2676,18 @@ def _reconstruct_partitioned_review_result(
     manifest_rec: ResultManifestRecord,
     result_parts: Sequence[ResultPartRecord],
     physical_parts: Mapping[tuple[str, str, str], list[int]] | None = None,
+    expected_app_id: int | None = None,
 ) -> UnresolvedResultRecord | None:
-    manifest_dict = _to_json_compatible(manifest_rec.manifest)
-    if not isinstance(manifest_dict, Mapping):
-        return None
-    binding = manifest_dict.get("binding")
-    if not isinstance(binding, Mapping):
-        return None
-    if (
-        binding.get("repository") != repository
-        or binding.get("pull_request") != pull_request
-        or (binding.get("head_sha") or binding.get("pr_head_sha"))
-        != manifest_rec.pr_head_sha
-    ):
-        return None
-    producer = binding.get("producer")
-    if not isinstance(producer, str) or not producer:
-        return None
-
-    parts_by_id = {
-        part.record_id: part
-        for part in result_parts
-        if part.operation_id == manifest_rec.operation_id
-        and part.pr_head_sha == manifest_rec.pr_head_sha
-        and part.payload_sha256 == manifest_rec.payload_sha256
-    }
-    manifest_parts = manifest_dict.get("parts")
-    if not isinstance(manifest_parts, list) or len(manifest_parts) != len(
-        manifest_rec.part_record_ids
-    ):
-        return None
-
-    storage_to_part: dict[str, ResultPartRecord] = {}
-    for idx, (part_rec_id, expected_cid, manifest_ref) in enumerate(
-        zip(
-            manifest_rec.part_record_ids,
-            manifest_rec.part_comment_ids,
-            manifest_parts,
-            strict=True,
-        )
-    ):
-        if physical_parts is not None and physical_parts.get(
-            (manifest_rec.operation_id, manifest_rec.payload_sha256, part_rec_id)
-        ) != [expected_cid]:
-            return None
-        if not isinstance(manifest_ref, Mapping):
-            return None
-        storage_id = manifest_ref.get("storage_id")
-        part_rec = parts_by_id.get(part_rec_id)
-        if not isinstance(storage_id, str) or part_rec is None:
-            return None
-        if part_rec.part_index != idx or part_rec.part_count != len(
-            manifest_rec.part_record_ids
-        ):
-            return None
-        if (
-            canonical_sha256(_to_json_compatible(part_rec.part_payload))
-            != part_rec.part_sha256
-        ):
-            return None
-        storage_to_part[storage_id] = part_rec
-
-    def _read_part(sid: str) -> AuthenticatedPart:
-        part_rec = storage_to_part.get(sid)
-        if part_rec is None:
-            raise ReviewInputError(f"missing result part {sid!r}")
-        return AuthenticatedPart(
-            document=_to_json_compatible(part_rec.part_payload),
-            producer=producer,
-        )
-
-    try:
-        restored = read_partitioned_evidence(
-            manifest_dict,
-            reader=_read_part,
-            expected_binding=binding,
-            budget=EvidenceReadBudget(),
-        )
-    except ReviewSenseiError:
-        return None
-    if not isinstance(restored, Mapping) or not isinstance(
-        restored.get("findings_payload"), list
-    ):
-        return None
-    raw_findings = restored["findings_payload"]
-    if any(not isinstance(item, Mapping) for item in raw_findings):
-        return None
-    restored_findings = tuple(dict(item) for item in raw_findings)
-    if canonical_sha256(restored_findings) != manifest_rec.payload_sha256:
-        return None
-    try:
-        return UnresolvedResultRecord(
-            record_id=manifest_rec.record_id,
-            operation_id=manifest_rec.operation_id,
-            pr_head_sha=manifest_rec.pr_head_sha,
-            payload_sha256=manifest_rec.payload_sha256,
-            findings_payload=restored_findings,
-            required_evidence_digests=manifest_rec.required_evidence_digests,
-            artifact_cache_sha256=manifest_rec.artifact_cache_sha256,
-        )
-    except ReviewSenseiError:
-        return None
+    owner, repo = repository.split("/", 1)
+    return _reconstruct_partitioned_unresolved_record(
+        owner=owner,
+        repo=repo,
+        pull_request=pull_request,
+        manifest_rec=manifest_rec,
+        result_parts=result_parts,
+        physical_parts=physical_parts,
+        expected_app_id=expected_app_id,
+    )
 
 
 def load_latest_v6_review_envelope(
@@ -2906,6 +2813,7 @@ def load_latest_v6_review_envelope(
             manifest_rec=manifest,
             result_parts=result_parts,
             physical_parts=physical_parts,
+            expected_app_id=expected_app_id,
         )
         if restored is None:
             last_unverified_result = max(last_unverified_result, idx)

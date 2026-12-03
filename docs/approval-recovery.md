@@ -704,3 +704,17 @@ durable lifecycle retention and ordinary cold-process reconstruction remain
 unqualified; this correction does not supply them or establish historical
 settlement. Existing supported rescan/verify contracts are separate and do not
 implicitly grant missing lifecycle authority.
+
+### A prior published baseline cannot be verified (v6)
+
+On a new commit, `v6_prior_inventory_unverified` means an earlier operation
+both declared a partitioned finding list and receipted its native PR review,
+but the original PR evidence cannot be reconstructed unambiguously. An open
+finding might otherwise disappear and make a later clean result look eligible
+for approval. The affected evidence is not an old analysis hold: a prior
+staging attempt that never published a review does not block the new commit.
+
+Keep the referenced App-authored PR comments, including their original GitHub
+IDs. A pasted copy, an Actions artifact, or a previous clean review is not a
+replacement. The new-head reader can start in a clean process without any
+local cache. This check does not delete, restore, migrate, or schedule anything.

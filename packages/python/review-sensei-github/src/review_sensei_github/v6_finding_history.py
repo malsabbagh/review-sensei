@@ -462,6 +462,9 @@ def _reconstruct_partitioned_unresolved_record(
     pull_request: int,
     manifest_rec: ResultManifestRecord,
     result_parts: Sequence[ResultPartRecord],
+    physical_parts: Mapping[tuple[str, str, str], list[int]] | None = None,
+    repository_id: int | None = None,
+    expected_app_id: int | None = None,
 ) -> UnresolvedResultRecord | None:
     """Safely reconstruct a partitioned ``ResultManifestRecord``, or return ``None``."""
 
@@ -474,10 +477,29 @@ def _reconstruct_partitioned_unresolved_record(
     if (
         binding.get("repository") != f"{owner}/{repo}"
         or binding.get("pull_request") != pull_request
+        or (repository_id is not None and binding.get("repository_id") != repository_id)
+        or (
+            expected_app_id is not None
+            and binding.get("producer") != f"github-bot:{expected_app_id}"
+        )
+        or binding.get("purpose") != "evidence"
         or (binding.get("head_sha") or binding.get("pr_head_sha"))
         != manifest_rec.pr_head_sha
     ):
         return None
+    # Legacy records may lack input tags. Never accept a contradiction between
+    # the manifest snapshot and an independent input tag on its result record.
+    for name, alias in (
+        ("base_sha", "base"),
+        ("policy_digest", "policy"),
+        ("configuration_digest", "config"),
+    ):
+        if any(
+            tag.split(":", 2)[2] != binding.get(name)
+            for tag in manifest_rec.required_evidence_digests
+            if tag.startswith((f"v6:{name}:", f"v6:{alias}:"))
+        ):
+            return None
     producer = binding.get("producer")
     if not isinstance(producer, str) or not producer:
         return None
@@ -496,9 +518,18 @@ def _reconstruct_partitioned_unresolved_record(
         return None
 
     storage_to_part: dict[str, ResultPartRecord] = {}
-    for idx, (part_rec_id, manifest_ref) in enumerate(
-        zip(manifest_rec.part_record_ids, manifest_parts)
+    for idx, (part_rec_id, expected_cid, manifest_ref) in enumerate(
+        zip(
+            manifest_rec.part_record_ids,
+            manifest_rec.part_comment_ids,
+            manifest_parts,
+            strict=True,
+        )
     ):
+        if physical_parts is not None and physical_parts.get(
+            (manifest_rec.operation_id, manifest_rec.payload_sha256, part_rec_id)
+        ) != [expected_cid]:
+            return None
         if not isinstance(manifest_ref, Mapping):
             return None
         storage_id = manifest_ref.get("storage_id")
