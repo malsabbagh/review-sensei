@@ -93,6 +93,8 @@ review, and put the complete factual explanation on the following lines:
 The new MAX_SIZE comparison rejects oversized input before reading the record.
 ```
 
+For a cross-file claim, [include the exact additional changed paths](v6-joint-reassessment-evidence.md). Part checks alone cannot clear a finding.
+
 The command accepts a printed `RS-` ID that identifies exactly one current
 instance, or that instance's full 64-character fingerprint. It requires the
 full head SHA. Unknown, ambiguous, already cleared or stale findings are
