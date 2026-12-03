@@ -510,13 +510,16 @@ class HumanAssessmentPublisher:
         body = source.get("body")
         if not isinstance(body, str):
             raise FeedbackAdmissionError("feedback_source_invalid")
+        parent = source.get("in_reply_to_id")
+        if reference.kind == "inline" and parent == reference.comment_id:
+            raise FeedbackAdmissionError("feedback_source_association_invalid")
         return FeedbackSource(
             reference=reference,
             author=source["user"]["login"],
             author_id=source["user"].get("id"),
             association=source["author_association"].upper(),
             body=body,
-            root_comment_id=source.get("in_reply_to_id", reference.comment_id)
+            root_comment_id=(reference.comment_id if parent is None else parent)
             if reference.kind == "inline"
             else None,
         )

@@ -111,3 +111,14 @@ explicit selected context qualifies a separate cold library profile with
 history and accepted-replay delivery remain unqualified.
 These are implementation and qualification limits, not a permission
 request or a claim that the remaining work is impossible.
+
+### V6 source-only composition (#243)
+
+The hosted v6 adapter can apply the existing complete selector to an already
+authenticated v6 mention without loading ordinary discussion. It checks the
+exact current base/head, rereads all selected sources in order and verifies live
+repository access for their exact human authors. The same read transport and
+deadline are required for every revalidation. A successful read returns the
+existing `FeedbackSelection`; it adds no wire schema, grant or authoritative
+receipt. Target inventory, prompt and finalization integration remain explicitly
+separate. See the [v6 read-only handoff](../human-assessment.md#v6-read-only-selection-handoff).
