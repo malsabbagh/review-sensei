@@ -67,7 +67,8 @@ re-pinning a failed check, or copying a green job URL is not this process.
 
 * **Core wheel:** get the exact file from the [versioned PyPI index](https://pypi.org/pypi/review-sensei/0.9.2/json),
   match its sha256 to that index, then verify the [release workflow](https://github.com/malsabbagh/review-sensei/actions/runs/46830475080)
-  subject, source and signer. For the committed cutoff, run:
+  subject, source and signer. The IDs below replay the December 4 cutoff, not a future release. On an update,
+  use the independently verified source/run for the new release. For this cutoff, run:
 
   ```sh
   gh attestation verify review_sensei-0.9.2-py3-none-any.whl \

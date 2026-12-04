@@ -10,7 +10,9 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import re
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -26,13 +28,24 @@ class EvidenceError(ValueError):
 def _read(path: Path, digest: str, maximum: int) -> bytes:
     if not re.fullmatch("[a-f0-9]{64}", digest):
         raise EvidenceError("invalid retained evidence digest")
-    # Callers construct paths from fixed names or the validated digest only.
-    if path.is_symlink():
-        raise EvidenceError("retained evidence is not a regular file")
+    # Digest-addressed, repository-local inputs only. Refuse special files
+    # before reading, including when the directory entry changes during open.
     try:
-        if not path.is_file():
-            raise EvidenceError("missing retained evidence")
-        with path.open("rb") as handle:
+        declared = path.lstat()
+        if not stat.S_ISREG(declared.st_mode):
+            raise EvidenceError("retained evidence is not a regular file")
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        with os.fdopen(os.open(path, flags), "rb") as handle:
+            opened = os.fstat(handle.fileno())
+            if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(
+                declared, opened
+            ):
+                raise EvidenceError("retained evidence changed while opening")
             raw = handle.read(maximum + 1)
     except OSError as exc:
         raise EvidenceError("missing retained evidence") from exc
@@ -209,11 +222,12 @@ def _check(document: dict[str, Any], lock: dict[str, Any], folder: Path) -> None
                 )
         if observed is None and qualified is None:
             continue
+        if workflow is None:
+            raise EvidenceError("no installed deployment without a signed workflow")
         dep = lock["deployments"].get(row["id"])
         if (
             observed is None
             or not dep
-            or workflow is None
             or row["hosted_route"] != "eligible"
             or observed != dep["observation"]
             or observed["workflow_commit"] != workflow["commit"]
@@ -270,7 +284,9 @@ def validate(document: dict[str, Any], root: Path) -> None:
     ):
         # Manifest structure/consistency was checked first. Nothing beyond source is claimed.
         return
-    folder = root / "scripts" / "site_evidence"
+    folder = root.resolve() / "scripts" / "site_evidence"
+    if folder.resolve() != folder:
+        raise EvidenceError("retained evidence directory must be repository-local")
     lock = json.loads(_read(folder / "cutoff.json", CUTOFF_SHA256, 128 * 1024))
     try:
         _check_origins(document["support_snapshot"], lock, folder)

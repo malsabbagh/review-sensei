@@ -98,6 +98,24 @@ class SiteEvidenceTests(unittest.TestCase):
             row.update(wheel_contains_route=None, hosted_route="unverified")
         proof.validate(self.data, self.folder)
 
+    def test_evidence_directory_and_leaf_cannot_be_redirected(self):
+        scripts = self.folder / "scripts"
+        scripts.mkdir()
+        external = self.folder / "outside"
+        external.mkdir()
+        try:
+            (scripts / "site_evidence").symlink_to(external, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"symlink creation unavailable: {exc}")
+        with self.assertRaisesRegex(proof.EvidenceError, "directory"):
+            proof.validate(self.data, self.folder)
+        leaf = self.folder / "receipt.json"
+        blob = external / "old"
+        blob.write_bytes(b"old")
+        leaf.symlink_to(blob)
+        with self.assertRaisesRegex(proof.EvidenceError, "regular"):
+            proof._read(leaf, hashlib.sha256(b"old").hexdigest(), 100)
+
     def test_attestation_subject_and_gate_must_match_original_bytes(self):
         fixture = ROOT / "scripts/site_evidence"
         for name in ("wheel.sigstore.json", "gate.json"):
