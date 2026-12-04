@@ -195,7 +195,7 @@ def _app_writer(pr, original, events):
 
 
 def _accepted_boundary(call, event):
-    """Classify the synthetic GitHub write that actually committed, not the next effect."""
+    """Ledger records are top-level PR issue comments, not inline replies or reviews."""
     if event["kind"] != "issue_comment":
         return event.get("event", event["kind"])
     from review_sensei_github.v6_recovery_ledger import (

@@ -291,10 +291,19 @@ class InstalledColdRecovery(InstalledPRCase):
         )
         self.assertTrue(all(r["commit_id"] == head for r in recovered["pr"]["reviews"]))
         self.assertEqual([c["head_sha"] for c in recovered["pr"]["check_runs"]], [head])
+        self.assertEqual(
+            recovered["outcome"]["check_run_id"], self.effect_ids(recovered, "check")[0]
+        )
         if findings:
+            self.assertNotIn("approval_review_id", recovered["outcome"])
             (inline,) = recovered["pr"]["review_comments"]
             self.assertIn(D, inline["body"])
             self.assertEqual(inline["original_commit_id"], head)
+        else:
+            self.assertEqual(
+                recovered["outcome"]["approval_review_id"],
+                self.effect_ids(recovered, "APPROVE")[0],
+            )
         replay = self.job(head, label="redelivery after publishing the retained result")
         self.assertEqual((replay["rc"], replay["outcome"]["status"]), (0, "completed"))
         self.assert_no_new_inference(replay, original_calls)

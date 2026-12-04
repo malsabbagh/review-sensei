@@ -38,23 +38,25 @@ def main(argv=None):
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument(
         "--finding-lifecycle-only",
-        action="store_true",
+        dest="scope",
+        action="store_const",
+        const="finding-lifecycle-only",
         help="Run only the contemporary three-head finding qualification (#557)",
     )
     selection.add_argument(
         "--cold-write-recovery-only",
-        action="store_true",
+        dest="scope",
+        action="store_const",
+        const="cold-write-recovery-only",
         help="Run only the process-interrupted PR publication qualification (#245)",
     )
     args = parser.parse_args(argv)
-    if args.finding_lifecycle_only and args.check_contract != "ledger":
-        parser.error("--finding-lifecycle-only requires --check-contract ledger")
-    if args.cold_write_recovery_only and args.check_contract != "ledger":
-        parser.error("--cold-write-recovery-only requires --check-contract ledger")
+    if args.scope and args.check_contract != "ledger":
+        parser.error(f"--{args.scope} requires --check-contract ledger")
     tests = unittest.TestSuite()
-    if args.finding_lifecycle_only:
+    if args.scope == "finding-lifecycle-only":
         checks = [InstalledFindingLifecycle, InstalledHumanFinding]
-    elif args.cold_write_recovery_only:
+    elif args.scope == "cold-write-recovery-only":
         checks = [InstalledColdRecovery]
     else:
         checks = [InstalledPriorFindingNegatives, InstalledConvergence]
