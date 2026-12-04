@@ -440,6 +440,15 @@ jobs:
           # Publication proof tests also require these optional verifiers.
           "$wheel_venv/bin/python" -I -m unittest discover -s "$suite" -p 'test_quarantine_v3*.py' -v
           "$wheel_venv/bin/python" -I -m unittest discover -s "$suite/launcher_qualification" -v
+      - name: Qualify provider routing with installed v6 wheels
+        working-directory: ${{ github.workspace }}
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          "$RUNNER_TEMP/review-sensei-wheel-venv/bin/python" -m tests.test_v6_operation_provider_routes \
+            "$SOURCE_SHA" "$GITHUB_WORKSPACE"/dist/review_sensei-*.whl \
+            "$GITHUB_WORKSPACE"/dist/github/review_sensei_github-*.whl
+
       - name: Smoke the installed v6 workflow entry points
         env:
           SOURCE_SHA: ${{ github.sha }}
@@ -449,7 +458,7 @@ jobs:
             "$GITHUB_WORKSPACE/tests/published_cli/v6_workflow_smoke.py" "$SOURCE_SHA" \
             "$GITHUB_WORKSPACE"/dist/*.whl "$GITHUB_WORKSPACE"/dist/github/*.whl
 
-      - name: Qualify finding lifecycle and provider routing with installed v6 wheels
+      - name: Qualify finding lifecycle across pushes with installed v6 wheels
         shell: bash
         env:
           SOURCE_SHA: ${{ github.sha }}
@@ -466,8 +475,6 @@ jobs:
           "$RUNNER_TEMP/review-sensei-wheel-venv/bin/python" -m tests.qualify_v6_installed_candidate \
             --source "$SOURCE_SHA" --check-contract ledger --finding-lifecycle-only \
             --core-sha256 "${core_sha%% *}" --hosted-sha256 "${hosted_sha%% *}"
-          "$RUNNER_TEMP/review-sensei-wheel-venv/bin/python" -m tests.test_v6_operation_provider_routes \
-            "$SOURCE_SHA" "${core[0]}" "${hosted[0]}"
 
   installed-shard:
     name: Installed dist-safe shard (${{ matrix.shard }}/6)
