@@ -35,9 +35,18 @@ def _runner(pipe, mode, prior, scratch):
         if prior:
             vars(h.pr).update(prior["pr"])
             vars(h.store).update(prior["fence"])
-        rid = 5002 if prior is None else 5003
-        os.environ["GITHUB_RUN_ID"] = str(rid)
-        h.pr.run_id = rid
+        # GitHub re-runs the original event with the same run ID and a new
+        # attempt; a different-run delivery is not the operator rerun.
+        h.pr.run_attempt = 1 if prior is None else prior["attempt"] + 1
+        if mode == "new_comment":
+            # Same words at a new comment ID are not continuation. Stop at its
+            # new anchor before making any provider calls.
+            h.source_comment["id"] += 1
+            h.pr.run_id += 1
+            h.pr.run_attempt = 1
+        os.environ["GITHUB_RUN_ID"] = str(h.pr.run_id)
+        os.environ["GITHUB_RUN_ATTEMPT"] = str(h.pr.run_attempt)
+        summary = h.tmp / "summary"
         if mode == "changed_policy":
             policy = h.tmp / ".reviewsensei.yml"
             policy.write_text(
@@ -53,6 +62,9 @@ def _runner(pipe, mode, prior, scratch):
                 {
                     "where": where,
                     "pid": os.getpid(),
+                    "run_id": h.pr.run_id,
+                    "attempt": h.pr.run_attempt,
+                    "summary": summary.read_text() if summary.exists() else "",
                     "result": result,
                     "calls": used,
                     "pr": {
@@ -91,6 +103,8 @@ def _runner(pipe, mode, prior, scratch):
                 }
             else:
                 used.append(("joint", fixture._decode(r["dictionary_patches"])))
+                if mode == "joint_inflight":
+                    snapshot("joint_inflight")
                 value = {
                     "group_sha256": r["group_sha256"],
                     "reply_body": "Rechecked both implementations.",
@@ -113,6 +127,12 @@ def _runner(pipe, mode, prior, scratch):
         def after(call):
             out = app(call)
             markers = _records((call.get("body") or {}).get("body", ""))
+            if (
+                mode == "new_comment"
+                and call["method"] == "POST"
+                and any(r.record_id.endswith(":anchor") for r in markers)
+            ):
+                snapshot("new_comment")
             if (
                 mode == "confirmation_lost"
                 and call["method"] == "POST"
@@ -156,7 +176,14 @@ class JointColdRestart(unittest.TestCase):
             self.assertEqual(
                 row["where"],
                 mode
-                if mode in {"checkpoint", "inflight", "confirmation_lost"}
+                if mode
+                in {
+                    "checkpoint",
+                    "inflight",
+                    "joint_inflight",
+                    "confirmation_lost",
+                    "new_comment",
+                }
                 else "done",
                 row["result"],
             )
@@ -187,6 +214,13 @@ class JointColdRestart(unittest.TestCase):
         self.assertFalse(any(t["isResolved"] for t in first["pr"]["review_threads"]))
         second = self.job("resume", first)
         self.assertNotEqual(first["pid"], second["pid"])
+        self.assertEqual((first["run_id"], first["attempt"]), (5002, 1))
+        self.assertEqual((second["run_id"], second["attempt"]), (5002, 2))
+        _, original = self.find(first, "cursor")
+        _, resumed = self.find(second, "cursor")
+        self.assertEqual(resumed.operation_id, original.operation_id)
+        self.assertEqual(resumed.pr_head_sha, original.pr_head_sha)
+        self.assertTrue(original.operation_id.endswith(":729"), original.operation_id)
         self.assertEqual(second["result"]["status"], "completed", second["result"])
         self.assertTrue(
             second["pr"]["review_threads"][0]["isResolved"], second["result"]
@@ -194,7 +228,7 @@ class JointColdRestart(unittest.TestCase):
         all_calls = first["calls"] + second["calls"]
         self.assertEqual(all_calls[-1][0], "joint")
         pieces = all_calls[:-1]
-        self.assertGreaterEqual(len(pieces), 4)
+        self.assertEqual(len(pieces), 4)
         self.assertEqual(len({p[0] for p in pieces}), len(pieces))
         full = {}
         for _, offset, path, part in pieces:
@@ -219,16 +253,33 @@ class JointColdRestart(unittest.TestCase):
         )
         self.assertEqual(len(clean["calls"]), len(all_calls))
         third = self.job("replay", second)
+        self.assertEqual((third["run_id"], third["attempt"]), (5002, 3))
         self.assertEqual(third["calls"], [])
         self.assertEqual(third["result"]["operation_model_calls_total"], len(all_calls))
+
+    def test_reposting_the_same_command_does_not_resume_the_original_parts(self):
+        first = self.job("checkpoint")
+        repost = self.job("new_comment", first)
+        self.assertEqual((repost["run_id"], repost["attempt"]), (5003, 1))
+        self.assertEqual(repost["calls"], [])
+        old_cursor = self.find(first, "cursor")[1]
+        new_cursor = next(
+            r
+            for c in repost["pr"]["comments"]
+            for r in _records(c["body"])
+            if r.record_id.endswith(":cursor")
+            and r.operation_id != old_cursor.operation_id
+        )
+        self.assertTrue(new_cursor.operation_id.endswith(":730"))
+        self.assertEqual(len(old_cursor.part_payload["confirmed"]), 2)
+        self.assertEqual(new_cursor.part_payload["confirmed"], [])
 
     def test_lost_confirmation_never_authorizes_duplicate_dispatch_or_clearance(self):
         first = self.job("confirmation_lost")
         self.assertEqual(len(first["calls"]), 2)
         replay = self.job("resume", first)
         self.assertEqual(replay["calls"], [])
-        self.assertEqual(replay["result"]["status"], "hold", replay["result"])
-        self.assertFalse(replay["pr"]["review_threads"][0]["isResolved"])
+        self.assert_unconfirmed(replay, "part")
 
     def test_changed_policy_cannot_reuse_prior_part_evidence(self):
         first = self.job("checkpoint")
@@ -246,12 +297,43 @@ class JointColdRestart(unittest.TestCase):
         self.assertEqual(replay["result"]["operation_model_calls_total"], 2)
         self.assertFalse(replay["pr"]["review_threads"][0]["isResolved"])
 
+    def assert_unconfirmed(self, replay, kind):
+        result = replay["result"]
+        self.assertEqual(result["status"], "hold", result)
+        self.assertEqual(
+            result["blocker"], f"v6_reassessment_{kind}_dispatch_unconfirmed"
+        )
+        self.assertEqual(result["model_calls_started"], 0)
+        self.assertEqual(result["operation_model_calls_total"], "unknown")
+        self.assertIn("Do not retry", replay["summary"])
+        self.assertIn("manual review", replay["summary"])
+        self.assertFalse(replay["pr"]["review_threads"][0]["isResolved"])
+        self.assertFalse(any(r["state"] == "APPROVED" for r in replay["pr"]["reviews"]))
+
     def test_interrupted_unconfirmed_dispatch_stays_unknown_no_repeat(self):
+        for mode, kind in (("inflight", "part"), ("joint_inflight", "joint")):
+            with self.subTest(mode=mode):
+                first = self.job(mode)
+                replay = self.job("resume", first)
+                self.assertEqual(replay["calls"], [])
+                self.assert_unconfirmed(replay, kind)
+                again = self.job("replay", replay)
+                self.assertEqual(again["calls"], [])
+                self.assertEqual(again["result"]["status"], "hold")
+                self.assertFalse(again["pr"]["review_threads"][0]["isResolved"])
+
+    def test_mismatched_pending_identity_is_not_reported_as_a_known_dispatch(self):
         first = self.job("inflight")
+        c, r = self.find(first, "cursor")
+        c["body"] = format_v6_record_comment(
+            replace(r, part_payload={**r.part_payload, "pending": "f" * 64})
+        )
         replay = self.job("resume", first)
         self.assertEqual(replay["calls"], [])
-        self.assertEqual(replay["result"]["status"], "hold", replay["result"])
-        self.assertEqual(replay["result"]["operation_model_calls_total"], "unknown")
+        self.assertEqual(
+            replay["result"]["blocker"], "v6_reassessment_parts_unverified"
+        )
+        self.assertNotIn("records an outstanding provider dispatch", replay["summary"])
         self.assertFalse(replay["pr"]["review_threads"][0]["isResolved"])
 
     def test_missing_moved_duplicated_wrong_witness_and_expired_prefix_withhold(self):
