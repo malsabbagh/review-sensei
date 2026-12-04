@@ -1010,6 +1010,19 @@ class DualCredentialGitHubClient:
                 diagnostic="v6_invalid_path",
             )
 
+        if endpoint_id == "reassessment_dispatch_cursor" and (
+            method != authorized_rule.method
+            or re.fullmatch(
+                r"/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/comments/[1-9][0-9]*",
+                path,
+            )
+            is None
+        ):
+            raise ReviewInputError(
+                "invalid reassessment cursor target",
+                diagnostic="v6_invalid_cursor_target",
+            )
+
         request_bucket = (
             _normalize_quota_bucket(quota_bucket)
             if quota_bucket is not None

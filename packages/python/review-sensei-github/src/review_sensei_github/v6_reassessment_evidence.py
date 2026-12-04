@@ -212,6 +212,8 @@ def assess_group(
     journal: PartJournal | None = None,
     tracker: ResourceBudgetTracker | None = None,
 ) -> Mapping[str, Any]:
+    if journal is not None and tracker is None:
+        raise refused()
     if not base:
         raise _hold("v6_reassessment_diff_unverified")
     patches = dict(sorted(patches.items()))

@@ -30,6 +30,7 @@ class PartJournal:
     clock: Callable[[], float]
     restoring: bool
     authority: str = ""
+    provider_plan: str = ""
     binding: str = ""
     prior_calls: int = 0
     uncertain: bool = False
@@ -69,6 +70,7 @@ class PartJournal:
             [
                 self.policy_binding,
                 self.authority,
+                self.provider_plan,
                 group,
                 [
                     (p, hashlib.sha256(prompt.encode()).hexdigest())
@@ -191,12 +193,22 @@ class PartJournal:
     def confirm(
         self, identity: str, exact: str, answer: Mapping[str, Any], output_bytes: int
     ) -> None:
-        excerpt: str = answer["read_excerpt"]
+        excerpt = answer.get("read_excerpt")
+        # A receipt proves a read of this exact part, not selection of a unique
+        # source-code location. Canonicalize repeat literals to their first offset.
+        if (
+            not isinstance(excerpt, str)
+            or not min(10, len(exact)) <= len(excerpt) <= 160
+        ):
+            raise refused()
+        offset = exact.find(excerpt)
+        if offset < 0:
+            raise refused()
         proof = self.make(
             str(len(self.entries)),
             {
                 "piece": identity,
-                "offset": exact.index(excerpt),
+                "offset": offset,
                 "length": len(excerpt),
                 "witness": hashlib.sha256(excerpt.encode()).hexdigest(),
                 "observation": answer["observation"],

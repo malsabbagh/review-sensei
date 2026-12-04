@@ -37,7 +37,8 @@ budget is changed.
 
 ### If the targeted run stops midway
 
-Redeliver the same authenticated comment at the same commit. The new writer
+If the previous writer stopped **between confirmed requests**, redeliver the
+same authenticated comment at the same commit. The new writer
 rereads the PR and both Git snapshots. It reconstructs the exact prompts and
 checks previously confirmed parts against their original GitHub comment IDs,
 hashes, and literal witnesses. It sends only the remaining parts and the joint
@@ -48,6 +49,7 @@ A checkpoint is *not* a verdict. It contains no raw source or model response.
 A lost or ambiguous in-flight call, missing or changed checkpoint, changed
 authority, or expired original deadline cannot clear the finding. A lost
 in-flight response is not retried even if it might never have reached the
-provider. After a complete joint result is saved, ordinary V6 publication
+provider. This applies to the final joint dispatch too. A prior owner without a
+confirmed anchor cannot prove that no earlier call was made. After a complete joint result is saved, ordinary V6 publication
 can replay it without any new inference. This does not schedule a rerun,
 resume an untargeted review, or substitute part summaries for joint evidence.

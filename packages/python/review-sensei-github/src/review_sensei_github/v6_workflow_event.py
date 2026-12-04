@@ -670,7 +670,7 @@ def _analyze_targeted_mention(
         if parsed is None:
             raise refuse("v6_reassessment_target_request_invalid")
         if journal is not None:
-            journal.authority = canonical_sha256(
+            authority = canonical_sha256(
                 [
                     inventory.instance,
                     inventory.authority_sha256,
@@ -678,6 +678,9 @@ def _analyze_targeted_mention(
                     operation.source_digest,
                 ]
             )
+            if journal.authority and journal.authority != authority:
+                raise refuse("v6_reassessment_target_inventory_unverified")
+            journal.authority = authority
         outcome = reassess_v6_human_reply(
             journal=journal,
             provider=create_provider(),
@@ -882,9 +885,9 @@ def analyze_mention(
         if expected and effective_digest != expected:
             raise refuse("v6_workflow_plan_changed")
         if journal is not None:
-            journal.policy_binding = canonical_sha256(
-                [journal.policy_binding, effective_digest]
-            )
+            if journal.provider_plan and journal.provider_plan != effective_digest:
+                raise refuse("v6_workflow_plan_changed")
+            journal.provider_plan = effective_digest
     prepared = None
     tracker = ResourceBudgetTracker(
         ResourceBudget.create(

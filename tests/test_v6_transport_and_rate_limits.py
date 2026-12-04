@@ -414,6 +414,30 @@ class ResponseClassifierTests(unittest.TestCase):
 class DualCredentialTransportTests(unittest.TestCase):
     """Verify transport isolation, independent quotas, and checkpoint reserve."""
 
+    def test_reassessment_cursor_is_only_a_patch_to_a_physical_comment(self):
+        workflow, app = RecordingTransport(), RecordingTransport()
+        client = DualCredentialGitHubClient(
+            workflow_token_transport=workflow, broker_app_transport=app
+        )
+        for method, path in (
+            ("POST", "/repos/o/r/issues/comments/11"),
+            ("PATCH", "/repos/o/r/issues/11"),
+            ("PATCH", "/repos/o/r/issues/comments/0"),
+        ):
+            with (
+                self.subTest(method=method, path=path),
+                self.assertRaises(ReviewInputError),
+            ):
+                client.execute(
+                    "reassessment_dispatch_cursor",
+                    method=method,
+                    path=path,
+                    event=GitHubEventKind.ISSUE_COMMENT,
+                    visibility=RepositoryVisibility.PUBLIC,
+                    granted_scopes={"issues: write", "pull-requests: write"},
+                )
+        self.assertFalse(app.calls or workflow.calls)
+
     def test_permission_403_on_bulk_read_performs_zero_retries_and_zero_app_calls(
         self,
     ) -> None:
