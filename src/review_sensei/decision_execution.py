@@ -38,6 +38,14 @@ class DecisionExecution:
             ),
         )
 
+    def remaining_input_bytes(self) -> int:
+        """Maximum UTF-8 payload at this point, without spending or resetting a budget."""
+        return min(
+            self.tracker.budget.max_prompt_bytes,
+            self.settings.max_input_bytes - self.input_bytes,
+            self.total_input_limit - self.tracker.prompt_bytes,
+        )
+
     def execute(self, payload: str, send: Callable[[float, int], str]) -> str:
         if self._output_bound_exceeded:
             raise DecisionUnavailable(
@@ -61,9 +69,8 @@ class DecisionExecution:
             admission is not None
             or self.calls >= self.settings.max_calls
             or self.tracker.provider_calls >= self.total_call_limit
-            or self.input_bytes + size > self.settings.max_input_bytes
+            or size > self.remaining_input_bytes()
             or response_limit <= 0
-            or self.tracker.prompt_bytes + size > self.total_input_limit
             or self.tracker.transport_retries > 0
         ):
             raise DecisionUnavailable(

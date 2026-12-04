@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -23,6 +24,7 @@ from .outcomes import ResourceBudgetTracker
 from .providers.base import ReviewProvider
 from .review_decision_contract import (
     MAX_PACKET_BYTES,
+    MAX_QUESTIONS,
     ReviewDecisionProvider,
     ReviewDecisionQuestion,
     ReviewDecisionRequest,
@@ -62,7 +64,7 @@ def _packets(
     request: ReviewRequest,
     result: ReviewResult,
     incremental: IncrementalReviewPlan | None,
-) -> list[dict]:
+) -> tuple[list[dict], dict[str, DecisionReason]]:
     analysis = analyze_diff(
         request.diff,
         limits=request.limits,
@@ -73,24 +75,34 @@ def _packets(
         max_hunks=request.work_budget.max_total_hunks,
     )
     packets: list[dict] = []
+    withheld: dict[str, DecisionReason] = {}
     for index, comment in enumerate(result.comments):
         identity = finding_lifecycle_for_comment(comment, generation=0).fingerprint
-        # Include whole relevant hunks or explicitly report their absence. Never
-        # truncate a hunk or imply that a diff excerpt is a complete source file.
-        hunks = [
-            h.text
-            for record in analysis.file_records
-            if comment.path in record.coverage_paths
-            for h in record.hunks
-            if comment.line is not None
-            and comment.line
-            in (h.deleted_lines if comment.side == "LEFT" else h.added_lines)
-        ]
-        excerpts = [
-            {"sha256": digest(h), "kind": "reviewed_diff_hunk", "text": h}
-            for h in hunks
-            if len(h.encode("utf-8")) <= 8192
-        ]
+        candidate_id = f"c{index:04d}"
+        records = [f for f in analysis.file_records if comment.path in f.coverage_paths]
+        hunks = []
+        if len(records) == 1:
+            # A file-level finding has no trustworthy line anchor. Use the entire
+            # exact reviewed file diff, not a guessed hunk or a model summary.
+            hunks = [
+                h.text
+                for h in records[0].hunks
+                if comment.side == "FILE"
+                or comment.line
+                in (h.deleted_lines if comment.side == "LEFT" else h.added_lines)
+            ]
+        excerpts = []
+        if not hunks:
+            withheld[candidate_id] = DecisionReason.ANALYSIS
+        elif sum(len(h.encode("utf-8")) for h in hunks) > MAX_PACKET_BYTES:
+            # Raw evidence alone cannot fit the canonical state. Never truncate
+            # a hunk, omit siblings, or send separate verdicts as a joint proof.
+            withheld[candidate_id] = DecisionReason.PACKET
+        else:
+            excerpts = [
+                {"sha256": digest(h), "kind": "reviewed_diff_hunk", "text": h}
+                for h in hunks
+            ]
         matches = [
             {"candidate_id": p["candidate_id"], "fingerprint": p["fingerprint"]}
             for p in packets
@@ -113,7 +125,7 @@ def _packets(
         )
         packets.append(
             {
-                "candidate_id": f"c{index:04d}",
+                "candidate_id": candidate_id,
                 "fingerprint": identity,
                 "original": comment.to_dict(),
                 "evidence": excerpts,
@@ -131,7 +143,85 @@ def _packets(
                 else "existing_lifecycle_retained_by_review_engine",
             }
         )
-    return packets
+    return packets, withheld
+
+
+def _plan_request(
+    batch: list[dict],
+    context: dict,
+    provider: ReviewDecisionProvider,
+    work: DecisionExecution,
+) -> tuple[ReviewDecisionRequest | None, DecisionReason | None]:
+    if len(batch) * len(_QUESTIONS) > MAX_QUESTIONS:
+        return None, DecisionReason.PACKET
+    state = canonical({**context, "candidates": batch})
+    if len(state.encode("utf-8")) > MAX_PACKET_BYTES:
+        return None, DecisionReason.PACKET
+    questions = tuple(
+        ReviewDecisionQuestion(
+            packet["candidate_id"] + "_" + key,
+            packet["candidate_id"],
+            instruction,
+            choices,
+        )
+        for packet in batch
+        for key, instruction, choices in _QUESTIONS
+    )
+    request = ReviewDecisionRequest(state, questions, provider.name, provider.model)
+    # Existing extensions need not expose their encoder; their actual bytes are
+    # still checked by execute. Built-in routes all expose the encoder they send.
+    serialize = getattr(provider, "serialize_request", None)
+    if serialize is not None:
+        try:
+            payload_size = len(serialize(request).encode("utf-8"))
+        except (ProviderError, ReviewInputError, ValueError, TypeError, AttributeError):
+            return None, DecisionReason.UNKNOWN
+        if payload_size > work.remaining_input_bytes():
+            return None, DecisionReason.BUDGET
+    return request, None
+
+
+def _decision_batches(
+    packets: list[dict],
+    withheld: dict[str, DecisionReason],
+    context: dict,
+    provider: ReviewDecisionProvider,
+    work: DecisionExecution,
+    reasons: Counter[str],
+) -> Iterator[tuple[list[dict], ReviewDecisionRequest]]:
+    batch: list[dict] = []
+    planned = None
+    for packet in packets:
+        reason = withheld.get(packet["candidate_id"])
+        if reason is not None:
+            reasons[reason.value] += 1
+            continue
+        proposed, reason = _plan_request([*batch, packet], context, provider, work)
+        if proposed is None and batch:
+            # A candidate that cannot fit by itself must not force a split of
+            # its neighbors, which could needlessly use up a call.
+            singleton, singleton_reason = _plan_request(
+                [packet], context, provider, work
+            )
+            if singleton is None:
+                assert singleton_reason is not None
+                reasons[singleton_reason.value] += 1
+                continue
+            assert planned is not None
+            yield batch, planned
+            # Dispatch consumed real bytes from the same tracker; measure again.
+            batch = []
+            planned = None
+            proposed, reason = _plan_request([packet], context, provider, work)
+        if proposed is None:
+            assert reason is not None
+            reasons[reason.value] += 1
+            continue
+        batch.append(packet)
+        planned = proposed
+    if batch:
+        assert planned is not None
+        yield batch, planned
 
 
 def run_decisions(
@@ -147,7 +237,6 @@ def run_decisions(
     total_output_limit: int = MAX_TOTAL_OUTPUT_BYTES,
     analysis_complete: bool = True,
 ) -> ReviewResult:
-    packets = _packets(request, result, incremental)
     work = DecisionExecution(
         tracker,
         settings,
@@ -155,6 +244,7 @@ def run_decisions(
         total_input_limit=total_input_limit,
         total_output_limit=total_output_limit,
     )
+    packets, withheld = _packets(request, result, incremental)
     records = [
         {
             "candidate_id": p["candidate_id"],
@@ -177,30 +267,14 @@ def run_decisions(
         "inventory_sha256": digest([c.to_dict() for c in result.comments]),
     }
     verify = []
-    # coverage_only_partial means text analysis completed cleanly; only binary/media files lacked coverage.
-    batches = (
-        [packets[i : i + 3] for i in range(0, len(packets), 3)]
-        if analysis_complete or result.coverage_only_partial
-        else []
-    )
     reasons: Counter[str] = Counter()
-    if not batches and packets:
+    # coverage_only_partial records unreviewed binary/media, not partial text.
+    candidates = packets if (analysis_complete or result.coverage_only_partial) else []
+    if not candidates and packets:
         reasons[DecisionReason.ANALYSIS.value] = len(packets)
-    for batch in batches:
-        state = canonical({**context, "candidates": batch})
-        if len(state.encode("utf-8")) > MAX_PACKET_BYTES:
-            reasons[DecisionReason.PACKET.value] += len(batch)
-            continue
-        questions = tuple(
-            ReviewDecisionQuestion(
-                p["candidate_id"] + "_" + key, p["candidate_id"], instruction, choices
-            )
-            for p in batch
-            for key, instruction, choices in _QUESTIONS
-        )
-        decision_request = ReviewDecisionRequest(
-            state, questions, provider.name, provider.model
-        )
+    for batch, decision_request in _decision_batches(
+        candidates, withheld, context, provider, work, reasons
+    ):
         before = work.calls
         try:
             response = provider.evaluate(decision_request, work)
@@ -233,8 +307,7 @@ def run_decisions(
             ] == "same_concern" and bool(packet["matches"] or packet["prior_matches"])
             comment = result.comments[index]
             needs_verify = (
-                not packet["evidence"]
-                or choices["evidence"] != "supported"
+                choices["evidence"] != "supported"
                 or choices["next"] == "verify_further"
                 or choices["kind"] == "uncertain"
             )
@@ -254,15 +327,25 @@ def run_decisions(
                 )
     verification_called = False
     if verify:
-        # One full targeted batch. Oversize work remains unresolved; no recursive
-        # analysis or second decision/verification loop is available.
-        prompt = canonical(
-            {
-                "instructions": "Verify only these candidate IDs against supplied evidence. Return exactly an object keyed by candidate ID, each with outcome (supported, contradicted, insufficient_evidence) and evidence_sha256 (array of supplied hunk hashes). No new findings, commands, dispositions or prose. Model agreement is not independent proof.",
-                **context,
-                "candidates": verify,
-            }
-        )
+        # One existing follow-up only. Fit whole candidates rather than sending
+        # an oversized batch or blindly retrying evidence that was not supplied.
+        prompt_context = {
+            "instructions": "Verify only these candidate IDs against supplied evidence. Return exactly an object keyed by candidate ID, each with outcome (supported, contradicted, insufficient_evidence) and evidence_sha256 (array of supplied hunk hashes). No new findings, commands, dispositions or prose. Model agreement is not independent proof.",
+            **context,
+        }
+        limit = min(work.remaining_input_bytes(), request.limits.max_prompt_bytes)
+        selected: list[dict] = []
+        for packet in verify:
+            proposed = canonical({**prompt_context, "candidates": [*selected, packet]})
+            if len(proposed.encode("utf-8")) <= limit:
+                selected.append(packet)
+            else:
+                record = records[int(packet["candidate_id"][1:])]
+                record["action"] = "human_review"
+                record["verification"] = "unavailable"
+        verify = selected
+    if verify:
+        prompt = canonical({**prompt_context, "candidates": verify})
         before = work.calls
         try:
 
