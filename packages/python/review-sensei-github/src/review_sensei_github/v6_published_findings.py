@@ -204,6 +204,7 @@ def published_prior_findings(
     detail_path = f"{root_path}/issues/{pull_request}/comments"
     review_path = f"{root_path}/pulls/{pull_request}/reviews"
     comments = read_collection("pr_issue_comments", detail_path)
+    physical_parts: dict[tuple[str, str, str], list[int]] = defaultdict(list)
     records: list[V6LedgerRecord] = []
     detail_bodies: dict[int, str] = {}
     record_comments: list[Mapping[str, Any]] = []
@@ -223,7 +224,17 @@ def published_prior_findings(
                 or body == format_v6_record_comment(markers[0])
             ):
                 record_comments.append(item)
-                records.append(markers[0])
+                record = markers[0]
+                records.append(record)
+                cid = item.get("id")
+                if (
+                    isinstance(record, ResultPartRecord)
+                    and type(cid) is int
+                    and cid > 0
+                ):
+                    physical_parts[
+                        record.operation_id, record.payload_sha256, record.record_id
+                    ].append(cid)
         elif type(item.get("id")) is int and _DETAIL_HEADER.match(body):
             detail_bodies[item["id"]] = body
 
@@ -231,6 +242,8 @@ def published_prior_findings(
         return None, ()
     results: list[UnresolvedResultRecord] = []
     parts = [r for r in records if isinstance(r, ResultPartRecord)]
+    invalid_manifests: set[tuple[str, str, str]] = set()
+    admitted_manifests: Counter[tuple[str, str, str]] = Counter()
     for record in records:
         if isinstance(record, UnresolvedResultRecord):
             results.append(record)
@@ -241,11 +254,44 @@ def published_prior_findings(
                 pull_request=pull_request,
                 manifest_rec=record,
                 result_parts=parts,
+                physical_parts=physical_parts,
+                repository_id=repository_id,
+                expected_app_id=app_id,
             )
             if restored is not None:
+                admitted_manifests[
+                    record.operation_id, record.pr_head_sha, record.payload_sha256
+                ] += 1
                 results.append(restored)
+            else:
+                invalid_manifests.add(
+                    (record.operation_id, record.pr_head_sha, record.payload_sha256)
+                )
 
+    # A receipt is not the baseline itself. Only enforce this for operations
+    # which actually declare a partitioned result and published a native review.
+    # An abandoned staging attempt or an untracked historical review cannot
+    # block the new head.
+    declared = {
+        (r.operation_id, r.pr_head_sha, r.payload_sha256)
+        for r in records
+        if isinstance(r, (ResultPartRecord, ResultManifestRecord))
+        and r.pr_head_sha != head_sha
+    }
     by_op = Counter(r.operation_id for r in results)
+    for op, origin, digest in declared:
+        if (
+            (op, origin, digest) in invalid_manifests
+            or admitted_manifests[op, origin, digest] != 1
+            or by_op[op] != 1
+        ) and _completed_effect_id(
+            records, op, origin, digest, "pr_review_publish", review_path
+        ) is not None:
+            raise ReviewInputError(
+                "A published prior review's finding inventory could not be verified.",
+                diagnostic="v6_prior_inventory_unverified",
+            )
+
     login = bot_login or "reviewsensei[bot]"
     reviews: dict[int, Mapping[str, Any]] | None = None
     nodes: list[Mapping[str, Any]] | None = None
