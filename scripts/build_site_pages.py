@@ -18,15 +18,7 @@ SITE_ROOT = ROOT / "docs" / "site"
 PROVIDERS_PAGE = SITE_ROOT / "providers" / "index.html"
 RELEASES_PAGE = SITE_ROOT / "releases" / "index.html"
 
-STATUS_COLORS = {
-    "supported": ("var(--jade-bright)", "rgba(85,184,155,.08)"),
-    "implemented-on-main": ("var(--jade-bright)", "rgba(85,184,155,.08)"),
-    "available-in-distribution": ("#e0b665", "rgba(217,162,77,.08)"),
-    "experimental": ("#e0b665", "rgba(217,162,77,.08)"),
-    "planned": ("var(--red-soft)", "rgba(225,90,66,.08)"),
-    "source-only": ("var(--red-soft)", "rgba(225,90,66,.08)"),
-    "not-implemented": ("#ee7589", "rgba(223,95,115,.08)"),
-}
+REPOSITORY = "https://github.com/malsabbagh/review-sensei"
 
 
 def _load_manifest(path: Path) -> dict[str, Any]:
@@ -119,6 +111,17 @@ h2{font-size:clamp(28px,3vw,40px);line-height:1.08;letter-spacing:-.04em;margin:
 .release-panel dl{display:grid;grid-template-columns:180px 1fr;gap:10px 16px;margin:0}
 .release-panel dt{color:#dedbd2;font-size:12px;text-transform:uppercase;letter-spacing:.08em}
 .release-panel dd{margin:0;color:#a6aba7;font-size:14px;line-height:1.6}
+.support{margin:0 0 36px;color:#b4b8b4}
+.support p{max-width:78ch;line-height:1.55}
+.support a{text-decoration:underline;text-underline-offset:.15em;color:var(--jade-bright)}
+.snapshots dt{color:#dedbd2;font-weight:650;margin-top:10px}
+.snapshots dd{margin:4px 0;overflow-wrap:anywhere}
+.matrix-scroll{max-width:100%;overflow-x:auto;margin:20px 0}
+.support table{border-collapse:collapse;width:100%;text-align:left}
+.support caption{text-align:left;color:#dedbd2;font-weight:650;padding:4px 0 10px}
+.support th,.support td{border-bottom:1px solid #383d42;vertical-align:top;padding:9px 12px}
+.support code{overflow-wrap:anywhere}
+.card[id]{scroll-margin-top:90px}
 .footer{border-top:1px solid #24282d;padding:28px 0 40px;color:#70756f;font-size:12px}
 .footer-inner{display:flex;justify-content:space-between;gap:20px;align-items:center;flex-wrap:wrap}
 .footer-links{display:flex;gap:18px;flex-wrap:wrap}
@@ -132,29 +135,6 @@ h2{font-size:clamp(28px,3vw,40px);line-height:1.08;letter-spacing:-.04em;margin:
   .path-chip{max-width:100%}
 }
 """
-
-
-def _label_class(label: str) -> str:
-    if label in {"supported", "implemented-on-main", "available-in-distribution"}:
-        return "positive"
-    if label in {"experimental", "planned", "source-only"}:
-        return "warn"
-    return "muted"
-
-
-def _render_labels(labels: list[str]) -> str:
-    parts = []
-    for label in labels:
-        css = _label_class(label)
-        parts.append(
-            f'<span class="label {css}">{html.escape(label.replace("-", " "))}</span>'
-        )
-    return "".join(parts)
-
-
-def _render_support_row(name: str, enabled: bool) -> str:
-    state = "yes" if enabled else "no"
-    return f"<li><strong>{html.escape(name)}</strong><span>{state}</span></li>"
 
 
 def _page_shell(
@@ -217,69 +197,96 @@ def _page_shell(
 """
 
 
+def _source_link(commit: str, path: str, label: str) -> str:
+    return f'<a href="{REPOSITORY}/blob/{html.escape(commit)}/{html.escape(path)}">{html.escape(label)}</a>'
+
+
+def _evidence_summary(manifest: dict[str, Any]) -> str:
+    """A role's four columns are independent. Null means not verified."""
+    snap = manifest["support_snapshot"]
+    wheel, workflow = snap["wheel"], snap["workflow"]
+    rows = []
+    for route in manifest["providers"]:
+        name = html.escape(f"{route['title']} · {route['role']}")
+        src = route["source_path"]
+        source = (
+            _source_link(snap["source_commit"], src, "Implemented")
+            if src
+            else "Unverified"
+        )
+        installed = {True: "Present", False: "Absent", None: "Unverified"}[
+            route["wheel_contains_route"]
+        ]
+        hosted = {
+            "eligible": "Eligible",
+            "not-routed": "No route",
+            "unverified": "Unverified",
+        }[route["hosted_route"]]
+        obs = route["qualification"]
+        if obs is None:
+            observed = "Unverified"
+        else:
+            link = f"{REPOSITORY}/actions/runs/{obs['run_id']}/attempts/{obs['run_attempt']}"
+            observed = f'<a href="{link}">Observed run {obs["run_id"]}, attempt {obs["run_attempt"]}</a><br>Configuration SHA-256: <code>{html.escape(obs["config_sha256"])}</code>'
+        rows.append(
+            f'<tr><th scope="row"><a href="/providers/#{html.escape(route["id"])}">{name}</a></th><td>{source}</td><td>{installed}</td><td>{hosted}</td><td>{observed}</td></tr>'
+        )
+    artifact = html.escape(wheel["filename"])
+    digest = html.escape(wheel["sha256"])
+    package = (
+        f"https://pypi.org/project/review-sensei/{html.escape(wheel['version'])}/#files"
+    )
+    sha = workflow["commit"]
+    tag_object = html.escape(workflow["tag_object"])
+    tag_url = (
+        f"https://api.github.com/repos/malsabbagh/review-sensei/git/tags/{tag_object}"
+    )
+    return f"""<section class="support">
+  <h2>Evidence by role</h2>
+  <p>Access to a review model does not enable decisions. Each column answers a different question; eligibility does not mean a model ran successfully.</p>
+  <dl class="snapshots"><dt>Source inspected</dt><dd><a href="{REPOSITORY}/tree/{html.escape(snap["source_commit"])}"><code>{html.escape(snap["source_commit"])}</code></a></dd>
+    <dt>Published wheel inspected</dt><dd><a href="{package}">{artifact}</a><br>SHA-256: <code>{digest}</code>. Presence means adapter code in this wheel, not a live model test.</dd>
+    <dt>Signed workflow inspected</dt><dd><a href="{tag_url}">Signed {html.escape(workflow["tag"])} tag object</a> <code>{tag_object}</code> at {_source_link(sha, workflow["path"], sha)}. This snapshot does not follow later tag moves. First-available release and deployment history are not established by these snapshots.</dd>
+  </dl>
+  <div class="matrix-scroll" role="region" aria-label="Scrollable provider evidence" tabindex="0"><table>
+    <caption>Support evidence at these exact cutoffs</caption>
+    <thead><tr><th scope="col">Provider · role</th><th scope="col">Source</th><th scope="col">Published wheel</th><th scope="col">Signed workflow</th><th scope="col">Observed hosted qualification</th></tr></thead>
+    <tbody>{"".join(rows)}</tbody></table></div>
+  <p>Unverified means no matching evidence is recorded, not that the provider failed. A successful CLI call or an overall PR approval is not an observed hosted decision.</p>
+</section>"""
+
+
 def render_providers_page(manifest: dict[str, Any]) -> str:
     cards = []
     for entry in manifest["providers"]:
-        profile = entry.get("profile")
-        profile_text = profile if isinstance(profile, str) else "none"
-        credential = entry.get("credential_ref")
-        credential_text = credential if isinstance(credential, str) else "none"
-        destination = entry["inference_destination"]
-        model = destination.get("default_model")
-        model_text = model if isinstance(model, str) else "not fixed"
-        workflow = entry["workflow_support"]
-        provider_mode = workflow.get("provider_mode")
-        provider_mode_text = (
-            f"inference.backend: {provider_mode}"
-            if isinstance(provider_mode, str)
-            else "not applicable"
-        )
-        evidence = "".join(
-            f'<code class="path-chip">{html.escape(path)}</code>'
-            for path in entry["evidence"]
-        )
-        limitations = "".join(
-            f"<li>{html.escape(item)}</li>" for item in entry.get("limitations", ())
+        fields = {
+            "Adapter": entry["adapter"],
+            "Profile": entry["profile"],
+            "Model/example": entry["model"],
+            "Destination": entry["destination"],
+            "Credential name": entry["credential_ref"] or "None",
+            "Selection": entry["selection"],
+        }
+        details = "".join(
+            f"<li><strong>{key}</strong><span>{html.escape(value)}</span></li>"
+            for key, value in fields.items()
         )
         cards.append(
-            f"""
-<article class="card">
-  <h3>{html.escape(entry["title"])}</h3>
-  <div class="label-row">{_render_labels(entry["status_labels"])}</div>
-  <ul class="meta-list">
-    <li><strong>Provider</strong><span>{html.escape(entry["provider"])}</span></li>
-    <li><strong>Profile</strong><span>{html.escape(profile_text)}</span></li>
-    <li><strong>Destination</strong><span>{html.escape(destination["base_url"])} ({html.escape(destination["endpoint_scope"])})</span></li>
-    <li><strong>Model</strong><span>{html.escape(model_text)}</span></li>
-    <li><strong>Credential</strong><span>{html.escape(credential_text)}</span></li>
-    <li><strong>Workflow</strong><span>{html.escape(provider_mode_text)} · reusable workflow {"yes" if workflow["reusable_workflow"] else "no"}</span></li>
-  </ul>
-  <p>{html.escape(workflow["notes"])}</p>
-  <ul class="meta-list">
-    {_render_support_row("CLI", entry["engine_support"]["cli"])}
-    {_render_support_row("evaluate", entry["engine_support"]["evaluate"])}
-    {_render_support_row("npx launcher", entry["engine_support"]["npx_launcher"])}
-  </ul>
-  <div class="evidence"><strong style="color:#dedbd2;font-size:12px;text-transform:uppercase;letter-spacing:.08em">Evidence</strong><div>{evidence}</div></div>
-  <ul style="margin-top:12px;padding-left:18px">{limitations}</ul>
-</article>"""
+            f'<article class="card" id="{html.escape(entry["id"])}"><h3>{html.escape(entry["title"])} · {html.escape(entry["role"])}</h3><ul class="meta-list">{details}</ul><p>{html.escape(entry["limitation"])}</p></article>'
         )
     body = f"""
 <section class="section">
   <div class="container">
-    <div class="section-head">
-      <div class="kicker">Provider matrix</div>
+    <div class="section-head"><div class="kicker">Providers</div>
       <h1>Release-aware provider support</h1>
-      <p class="lede">Conservative labels derived from the shipped registry, named profiles, and installed workflow contract. Planned adapters stay explicitly not implemented.</p>
-    </div>
-    <div class="grid provider-grid">
-      {"".join(cards)}
-    </div>
+      <p class="lede">Find the primary reviewer or optional decision route you intend to use. Selection describes the fresh-install default, not your repository’s configuration.</p></div>
+    {_evidence_summary(manifest)}
+    <h2>Configuration and limits</h2><div class="grid provider-grid">{"".join(cards)}</div>
   </div>
 </section>"""
     return _page_shell(
         title="ReviewSensei providers",
-        description="CLI and workflow configuration, endpoints and credentials for local Ollama, Ollama Cloud, OpenAI-compatible and OpenRouter backends.",
+        description="Primary and decision routes: configuration, published distribution, signed workflow and observed qualification.",
         canonical_path="/providers/",
         current_nav="providers",
         body=body,
@@ -326,6 +333,7 @@ def render_releases_page(manifest: dict[str, Any]) -> str:
       <h1>Version {html.escape(release["version"])}</h1>
       <p class="lede">Manifest release facts stay aligned with pyproject.toml and the npm launcher package. Last updated {html.escape(manifest["last_updated"])}.</p>
     </div>
+    {_evidence_summary(manifest)}
     <div class="release-panel">
       <dl>
         <dt>Version</dt><dd>{html.escape(release["version"])}</dd>

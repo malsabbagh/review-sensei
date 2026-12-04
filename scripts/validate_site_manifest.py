@@ -19,11 +19,6 @@ DEFAULT_SCHEMA = ROOT / "docs" / "site" / "schemas" / "site-manifest.schema.json
 NPM_LAUNCHER_RELATIVE = Path("packages") / "npm" / "cli" / "package.json"
 REGISTRY_RELATIVE_PATH = Path("src") / "review_sensei" / "providers" / "registry.py"
 
-UNSUPPORTED_USER_FACING_LABELS = frozenset({"supported", "available-in-distribution"})
-UNSHIPPED_STATUS_LABELS = frozenset(
-    {"not-implemented", "planned", "source-only", "experimental"}
-)
-
 
 class SiteManifestError(ValueError):
     """Raised when the site manifest fails validation."""
@@ -103,9 +98,12 @@ def validate_schema(document: Any, schema: dict[str, Any]) -> None:
 def validate_evidence_paths(root: Path, document: dict[str, Any]) -> None:
     missing: list[str] = []
     for entry in document["providers"]:
-        for path_text in entry["evidence"]:
-            if not (root / path_text).exists():
-                missing.append(path_text)
+        path_text = entry["source_path"]
+        if path_text is not None and not (root / path_text).is_file():
+            missing.append(path_text)
+    workflow_path = document["support_snapshot"]["workflow"]["path"]
+    if not (root / workflow_path).is_file():
+        missing.append(workflow_path)
     release = document["release_facts"]
     for reference in release["workflow_references"]:
         if not (root / reference["path"]).exists():
@@ -153,62 +151,46 @@ def validate_release_alignment(root: Path, document: dict[str, Any]) -> None:
         )
 
 
-def _provider_is_shipped(entry: dict[str, Any], registered: frozenset[str]) -> bool:
-    engine = entry["engine_support"]
-    return entry["provider"] in registered and any(
-        bool(engine.get(surface)) for surface in ("cli", "evaluate", "npx_launcher")
-    )
-
-
 def validate_provider_consistency(root: Path, document: dict[str, Any]) -> None:
+    # Registry membership is a source fact for primary providers, never evidence
+    # about a wheel, the signed workflow, a different role, or a real model run.
     registered = registered_provider_names(root)
+    snapshot = document["support_snapshot"]
+    wheel = snapshot["wheel"]
+    if wheel["filename"] != f"review_sensei-{wheel['version']}-py3-none-any.whl":
+        raise SiteManifestError("package filename does not match its pinned version")
     seen_ids: set[str] = set()
+    seen_routes: set[tuple[str, str, str, str]] = set()
     for entry in document["providers"]:
-        provider_id = entry["id"]
-        provider = entry["provider"]
-        labels = set(entry["status_labels"])
-
-        if provider_id in seen_ids:
-            raise SiteManifestError(f"duplicate provider id {provider_id!r}")
-        seen_ids.add(provider_id)
-
-        if provider not in registered:
-            raise SiteManifestError(
-                f"provider {provider_id!r} references unknown registry key "
-                f"{provider!r}; registered keys: {', '.join(sorted(registered))}"
-            )
-
-        if not _provider_is_shipped(entry, registered):
-            if labels & UNSUPPORTED_USER_FACING_LABELS:
-                raise SiteManifestError(
-                    f"provider {provider_id!r} must not claim supported or "
-                    "distribution-ready status before a named profile and public "
-                    "operator path exist"
-                )
-            if not labels & UNSHIPPED_STATUS_LABELS:
-                raise SiteManifestError(
-                    f"provider {provider_id!r} must include at least one planned, "
-                    "source-only, experimental, or not-implemented label"
-                )
+        key, role = entry["id"], entry["role"]
+        if key in seen_ids:
+            raise SiteManifestError(f"duplicate provider role id {key!r}")
+        seen_ids.add(key)
+        identity = (role, entry["adapter"], entry["model"], entry["destination"])
+        if identity in seen_routes:
+            raise SiteManifestError(f"duplicate provider/model route for {key!r}")
+        seen_routes.add(identity)
+        if (
+            role == "primary"
+            and entry["source_path"]
+            and entry["adapter"] not in registered
+        ):
+            raise SiteManifestError(f"unknown primary adapter for {key!r}")
+        if role == "decision" and entry["selection"] != "opt-in":
+            raise SiteManifestError("decision routes must explicitly opt in")
+        observed = entry["qualification"]
+        if observed is None:
             continue
-
-        if "implemented-on-main" not in labels:
-            raise SiteManifestError(
-                f"shipped provider {provider_id!r} must include implemented-on-main"
+        if entry["hosted_route"] != "eligible" or (
+            observed["workflow_commit"] != snapshot["workflow"]["commit"]
+            or any(
+                observed[field] != entry[field]
+                for field in ("role", "model", "destination")
             )
-        workflow = entry["workflow_support"]
-        if entry["engine_support"]["cli"]:
-            if workflow.get("reusable_workflow"):
-                if "supported" not in labels:
-                    raise SiteManifestError(
-                        f"workflow-enabled provider {provider_id!r} must include "
-                        "supported"
-                    )
-            elif "available-in-distribution" not in labels:
-                raise SiteManifestError(
-                    f"CLI-only provider {provider_id!r} must include "
-                    "available-in-distribution"
-                )
+        ):
+            raise SiteManifestError(
+                f"hosted qualification does not match route {key!r}"
+            )
 
 
 def validate_site_manifest(
