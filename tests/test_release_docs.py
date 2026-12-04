@@ -465,10 +465,17 @@ class ReleaseDocsBuildTests(unittest.TestCase):
         site_version = json.loads(
             (ROOT / "docs/site/data/site-manifest.json").read_text(encoding="utf-8")
         )["release_facts"]["version"]
+        # Change the release being simulated, not the independently inspected
+        # wheel/workflow evidence carried forward by the actual release builder.
+        manifest_path = cls.root / "docs/site/data/site-manifest.json"
+        manifest = json.loads(manifest_path.read_bytes())
+        manifest["release_facts"].update(version="0.6.17", tag="v0.6.17")
+        manifest_path.write_text(
+            json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+        )
         paths = [
             cls.root / "pyproject.toml",
             cls.root / "CHANGELOG.md",
-            cls.root / "docs/site/data/site-manifest.json",
             cls.root / "docs/site/getting-started/index.html",
             *list((cls.root / "packages/npm").rglob("package.json")),
         ]

@@ -1,0 +1,32 @@
+{
+  "channel": "v6",
+  "event_sha": "99d4047a17b89323e30eb72de1c339660e1f50c1",
+  "after": "c04843abcbd30f7886cdadb9039b1b07d3847e2e",
+  "mode": "push",
+  "tag_object": "c04843abcbd30f7886cdadb9039b1b07d3847e2e",
+  "source_sha": "99d4047a17b89323e30eb72de1c339660e1f50c1",
+  "event_binding": "tag-object",
+  "event_object_bound": true,
+  "qualification": "workflow-source",
+  "version": "0.9.2",
+  "github_version": "0.3.37",
+  "source_data_sha256": {
+    "pyproject.toml": "cac5c7bacc4f1ee4bf3f4758b1012ff310248446487f888bc1d019c728111755",
+    "packages/python/review-sensei-github/pyproject.toml": "aefd8b29cbba8cd4e34d31b42d965ecde08f05d28502034ea1920dffbbd1ddf7",
+    ".github/workflows/review-sensei-review.yml": "5a998a6413429999db474ef2c390a26ffbe6dc888d8ab93a20a8c081c3cda499",
+    ".github/workflows/review-sensei-v6.yml": "dd10a555105b6e5b2b57c050818fb83f47f9546f1e93b1f719ab64f2d1f808b9"
+  },
+  "surface": {
+    "status": "PASS",
+    "data_only": true,
+    "caller_references": [
+      "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6"
+    ]
+  },
+  "status": "PASS",
+  "gaps": [
+    "No live provider, broker or PR publication execution",
+    "Push payloads exposing only a peeled source cannot identify a same-source re-sign before admission; dispatch binds the exact object",
+    "Installed CLI limits are representative; native/npm package execution is outside the installed CLI lane"
+  ]
+}

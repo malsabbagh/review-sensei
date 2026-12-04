@@ -80,16 +80,28 @@ class SiteManifestValidationTests(unittest.TestCase):
                 if self.current is not None:
                     self.current.append(text)
 
-        for wheel, hosted, expected in (
-            (None, "eligible", ["Implemented", "Unverified", "Eligible", "Unverified"]),
+        for row_index, wheel, hosted, expected in (
             (
+                0,
+                None,
+                "eligible",
+                ["Implemented", "Unverified", "Eligible", "Unverified", "Unverified"],
+            ),
+            (
+                3,
                 False,
                 "unverified",
-                ["Implemented", "Absent", "Unverified", "Unverified"],
+                ["Implemented", "Absent", "Unverified", "Unverified", "Unverified"],
             ),
-            (True, "not-routed", ["Implemented", "Present", "No route", "Unverified"]),
+            (
+                0,
+                True,
+                "eligible",
+                ["Implemented", "Present", "Eligible", "Unverified", "Unverified"],
+            ),
         ):
             with self.subTest(wheel=wheel, hosted=hosted):
+                row = data["providers"][row_index]
                 row.update(wheel_contains_route=wheel, hosted_route=hosted)
                 validate_module.validate_site_manifest(data)
                 for render in (
@@ -100,9 +112,11 @@ class SiteManifestValidationTests(unittest.TestCase):
                     parser.feed(render(data))
                     self.assertEqual(
                         next(
-                            r for r in parser.rows if r[0] == "Ollama (local) · primary"
+                            r
+                            for r in parser.rows
+                            if r[0] == f"{row['title']} · {row['role']}"
                         ),
-                        ["Ollama (local) · primary", *expected],
+                        [f"{row['title']} · {row['role']}", *expected],
                     )
 
     def test_observation_is_bound_to_role_model_destination_and_workflow(self):
@@ -121,10 +135,12 @@ class SiteManifestValidationTests(unittest.TestCase):
             destination=row["destination"],
         )
         row["qualification"] = obs
-        validate_module.validate_site_manifest(data)
-        rendered = build_module.render_releases_page(data)
-        self.assertIn("/actions/runs/1234/attempts/2", rendered)
-        self.assertIn("a" * 64, rendered)
+        # Previously the invented run and an arbitrary 64-digit config digest
+        # passed as hosted qualification. Plausible shape is not evidence.
+        with self.assertRaisesRegex(
+            validate_module.SiteManifestError, "installed deployment"
+        ):
+            validate_module.validate_site_manifest(data)
         for field, value in (
             ("role", "primary"),
             ("model", "other"),

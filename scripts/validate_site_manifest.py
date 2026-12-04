@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import importlib.util
 import json
 import sys
 import tomllib
@@ -270,6 +271,18 @@ def validate_site_manifest(
     validate_release_alignment(root, document)
     validate_evidence_paths(root, document)
     validate_provider_consistency(root, document)
+    # The same module is used by standalone validation, page generation and
+    # release staging (some invoke this script without scripts/ on sys.path).
+    helper = Path(__file__).with_name("site_claim_evidence.py")
+    spec = importlib.util.spec_from_file_location("site_claim_evidence", helper)
+    if spec is None or spec.loader is None:
+        raise SiteManifestError("website evidence verifier is unavailable")
+    verifier = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verifier)
+    try:
+        verifier.validate(document, root)
+    except verifier.EvidenceError as exc:
+        raise SiteManifestError(str(exc)) from exc
     return document
 
 
