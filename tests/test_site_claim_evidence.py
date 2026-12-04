@@ -84,6 +84,11 @@ class SiteEvidenceTests(unittest.TestCase):
                 ):
                     validate_module.validate_site_manifest(doc)
 
+    def test_unknown_runner_marker_does_not_imply_eligibility(self):
+        self.lock["plans"][0]["runner"] = "something-new"
+        with self.assertRaisesRegex(proof.EvidenceError, "signed runner"):
+            proof._check(self.data, self.lock, self.folder)
+
     def test_manifest_cannot_repin_evidence_or_reach_test_artifacts(self):
         directory = self.folder / "scripts/site_evidence"
         directory.mkdir(parents=True)

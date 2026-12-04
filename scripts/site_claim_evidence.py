@@ -212,14 +212,23 @@ def _check(document: dict[str, Any], lock: dict[str, Any], folder: Path) -> None
                 raise EvidenceError(
                     "wheel registry does not support the claimed status"
                 )
-            if row["hosted_route"] != "unverified" and (
-                workflow is None
-                or row["hosted_route"]
-                != ("eligible" if plans[0]["runner"] else "not-routed")
-            ):
-                raise EvidenceError(
-                    "signed runner contract does not support the claimed status"
-                )
+            if row["hosted_route"] != "unverified":
+                # "local" is a supported self-hosted workflow runner, not an
+                # external hosted provider. New runner kinds require inspection.
+                route_states = {
+                    "local": "eligible",
+                    "hosted": "eligible",
+                    None: "not-routed",
+                }
+                runner = plans[0]["runner"]
+                if (
+                    workflow is None
+                    or runner not in route_states
+                    or row["hosted_route"] != route_states[runner]
+                ):
+                    raise EvidenceError(
+                        "signed runner contract does not support the claimed status"
+                    )
         if observed is None and qualified is None:
             continue
         if workflow is None:

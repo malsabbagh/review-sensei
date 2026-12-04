@@ -266,7 +266,7 @@ def _evidence_summary(manifest: dict[str, Any]) -> str:
     <caption id="role-evidence-caption">Support evidence at these exact cutoffs</caption>
     <thead><tr><th scope="col">Provider · role</th><th scope="col">Source</th><th scope="col">Published wheel</th><th scope="col">Signed workflow</th><th scope="col">Observed installation</th><th scope="col">Observed hosted qualification</th></tr></thead>
     <tbody>{"".join(rows)}</tbody></table></div>
-  <p>Unverified means no matching qualification evidence is recorded, not that the provider failed. Qualification needs a hosted run that met the expected behavior for its role. Transport success, a CLI call, or an overall PR approval is not enough.</p>
+  <p>Unverified means that column lacks matching evidence, not that the provider failed. An installation needs an observed installed run; qualification also needs checked quality evidence for that exact role. Transport success, a CLI call, or an overall PR approval is not enough.</p>
 </section>"""
 
 
