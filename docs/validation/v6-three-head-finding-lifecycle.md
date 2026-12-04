@@ -13,3 +13,5 @@ This deterministic installed qualification covers [issue #557](https://github.co
 The **Verify distributions outside checkout** CI job runs this lane on the exact built wheel pair. To reproduce locally, follow the [candidate wheel build and installation instructions](v6-installed-acceptance-2026-12-02.md#repeat-a-candidate-not-a-different-build-with-the-same-version). Add `--finding-lifecycle-only` to the documented `--check-contract ledger` invocation. The launcher verifies both wheel digests, installed product files and their Git source.
 
 A green run proves these transitions for scripted responses and the modeled event order. It does not establish real-provider judgment, qualify the deployed App, or make GitHub's final read/write interval atomic. Live qualification remains separate; this test does not close #557 on its own.
+
+For a separately authorized disposable GitHub run, use the [A/B/C hosted observation protocol](v6-hosted-finding-lifecycle.md). Its offline checker does not attest that the App ran.
