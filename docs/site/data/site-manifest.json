@@ -110,7 +110,7 @@
       "role": "primary",
       "adapter": "openai-compatible",
       "model": "gpt-4o-mini",
-      "profile": "fast-triage (CLI preset)",
+      "profile": "fast-triage",
       "destination": "https://api.openai.com/v1",
       "credential_ref": "OPENAI_API_KEY",
       "selection": "opt-in",
@@ -142,7 +142,7 @@
       "role": "primary",
       "adapter": "openrouter",
       "model": "deepseek/deepseek-v4.1-flash",
-      "profile": "Hosted allowlist; CLI presets are separate",
+      "profile": null,
       "destination": "https://openrouter.ai/api/v1",
       "credential_ref": "OPENROUTER_API_KEY",
       "selection": "opt-in",
@@ -150,7 +150,7 @@
       "wheel_contains_route": true,
       "hosted_route": "eligible",
       "qualification": null,
-      "limitation": "Hosted default pins Morph, denies data collection, requires ZDR and disallows fallbacks. Experimental CLI presets are not hosted endorsements."
+      "limitation": "Hosted default pins Morph, denies data collection, requires ZDR and disallows fallbacks. The openrouter-sonnet/openrouter-gpt CLI presets are experimental and do not inherit that eligibility."
     },
     {
       "id": "openrouter-decision",

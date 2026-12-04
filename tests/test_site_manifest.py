@@ -4,6 +4,7 @@ import importlib.util
 import json
 import tempfile
 import unittest
+from html.parser import HTMLParser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -60,7 +61,6 @@ class SiteManifestValidationTests(unittest.TestCase):
     def test_independent_states_render_in_both_tables(self):
         data = self.load()
         row = data["providers"][0]
-        from html.parser import HTMLParser
 
         class TableRows(HTMLParser):
             def __init__(self):
@@ -149,9 +149,38 @@ class SiteManifestValidationTests(unittest.TestCase):
         self.assertFalse(rows["ollama-cloud-decision"]["wheel_contains_route"])
         self.assertEqual(rows["gemini-decision"]["hosted_route"], "not-routed")
         self.assertIsNone(rows["ollama-cloud-decision"]["qualification"])
-        rows["ollama-cloud-decision"]["status_labels"] = ["supported"]
-        with self.assertRaises(validate_module.SiteManifestError):
-            validate_module.validate_site_manifest(data)
+        for key in ("ollama-cloud-decision", "openrouter-decision"):
+            with self.subTest(key=key):
+                rows[key]["status_labels"] = ["supported"]
+                with self.assertRaisesRegex(
+                    validate_module.SiteManifestError, "status_labels"
+                ):
+                    validate_module.validate_site_manifest(data)
+                del rows[key]["status_labels"]
+
+    def test_missing_snapshot_never_inherits_release_identity(self):
+        data = self.load()
+        data["support_snapshot"].update(wheel=None, workflow=None)
+        for row in data["providers"]:
+            row.update(wheel_contains_route=None, hosted_route="unverified")
+        validate_module.validate_site_manifest(data)
+        rendered = build_module.render_releases_page(data)
+        self.assertIn("<dt>Published wheel inspected</dt><dd>Unverified</dd>", rendered)
+        self.assertIn("<dt>Signed workflow inspected</dt><dd>Unverified</dd>", rendered)
+        row = data["providers"][0]
+        for mutation, error in (
+            ({"wheel_contains_route": True}, "requires an exact wheel"),
+            ({"wheel_contains_route": False}, "requires an exact wheel"),
+            ({"hosted_route": "eligible"}, "requires a signed workflow"),
+            ({"hosted_route": "not-routed"}, "requires a signed workflow"),
+        ):
+            with (
+                self.subTest(mutation=mutation),
+                self.assertRaisesRegex(validate_module.SiteManifestError, error),
+            ):
+                row.update(wheel_contains_route=None, hosted_route="unverified")
+                row.update(mutation)
+                validate_module.validate_site_manifest(data)
 
     def test_invalid_identity_and_contradictory_states_rejected(self):
         for mutation in (

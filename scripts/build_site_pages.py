@@ -231,28 +231,36 @@ def _evidence_summary(manifest: dict[str, Any]) -> str:
         rows.append(
             f'<tr><th scope="row"><a href="/providers/#{html.escape(route["id"])}">{name}</a></th><td>{source}</td><td>{installed}</td><td>{hosted}</td><td>{observed}</td></tr>'
         )
-    artifact = html.escape(wheel["filename"])
-    digest = html.escape(wheel["sha256"])
-    package = (
-        f"https://pypi.org/project/review-sensei/{html.escape(wheel['version'])}/#files"
-    )
-    sha = workflow["commit"]
-    tag_object = html.escape(workflow["tag_object"])
-    tag_url = (
-        f"https://api.github.com/repos/malsabbagh/review-sensei/git/tags/{tag_object}"
-    )
+    wheel_evidence = "Unverified"
+    if wheel is not None:
+        version = html.escape(wheel["version"])
+        wheel_evidence = (
+            f'<a href="https://pypi.org/project/review-sensei/{version}/#files">'
+            f"{html.escape(wheel['filename'])}</a><br>SHA-256: <code>{html.escape(wheel['sha256'])}</code>. "
+            "Presence means adapter code in this wheel, not a live model test."
+        )
+    workflow_evidence = "Unverified"
+    if workflow is not None:
+        sha = workflow["commit"]
+        tag_object = html.escape(workflow["tag_object"])
+        tag_url = f"https://api.github.com/repos/malsabbagh/review-sensei/git/tags/{tag_object}"
+        workflow_evidence = (
+            f'<a href="{tag_url}">Signed {html.escape(workflow["tag"])} tag object</a> '
+            f"<code>{tag_object}</code> at {_source_link(sha, workflow['path'], sha)}. "
+            "This snapshot does not follow later tag moves."
+        )
     return f"""<section class="support">
   <h2>Evidence by role</h2>
-  <p>Access to a review model does not enable decisions. Each column answers a different question; eligibility does not mean a model ran successfully.</p>
+  <p>Access to a review model does not enable decisions. Each column answers a different question; eligibility does not mean a model ran successfully. First-available release and deployment history are not established here.</p>
   <dl class="snapshots"><dt>Source inspected</dt><dd><a href="{REPOSITORY}/tree/{html.escape(snap["source_commit"])}"><code>{html.escape(snap["source_commit"])}</code></a></dd>
-    <dt>Published wheel inspected</dt><dd><a href="{package}">{artifact}</a><br>SHA-256: <code>{digest}</code>. Presence means adapter code in this wheel, not a live model test.</dd>
-    <dt>Signed workflow inspected</dt><dd><a href="{tag_url}">Signed {html.escape(workflow["tag"])} tag object</a> <code>{tag_object}</code> at {_source_link(sha, workflow["path"], sha)}. This snapshot does not follow later tag moves. First-available release and deployment history are not established by these snapshots.</dd>
+    <dt>Published wheel inspected</dt><dd>{wheel_evidence}</dd>
+    <dt>Signed workflow inspected</dt><dd>{workflow_evidence}</dd>
   </dl>
   <div class="matrix-scroll" role="region" aria-labelledby="role-evidence-caption" tabindex="0"><table>
     <caption id="role-evidence-caption">Support evidence at these exact cutoffs</caption>
     <thead><tr><th scope="col">Provider · role</th><th scope="col">Source</th><th scope="col">Published wheel</th><th scope="col">Signed workflow</th><th scope="col">Observed hosted qualification</th></tr></thead>
     <tbody>{"".join(rows)}</tbody></table></div>
-  <p>Unverified means no matching evidence is recorded, not that the provider failed. A successful CLI call or an overall PR approval is not an observed hosted decision.</p>
+  <p>Unverified means no matching qualification evidence is recorded, not that the provider failed. Qualification needs a hosted run that met the expected behavior for its role. Transport success, a CLI call, or an overall PR approval is not enough.</p>
 </section>"""
 
 

@@ -97,57 +97,71 @@
           "pattern": "^[0-9a-f]{40}$"
         },
         "wheel": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "project",
-            "version",
-            "filename",
-            "sha256"
-          ],
-          "properties": {
-            "project": {
-              "const": "review-sensei"
+          "anyOf": [
+            {
+              "type": "null"
             },
-            "version": {
-              "type": "string",
-              "pattern": "^\\d+\\.\\d+\\.\\d+$"
-            },
-            "filename": {
-              "type": "string",
-              "pattern": "^review_sensei-[0-9.]+-py3-none-any\\.whl$"
-            },
-            "sha256": {
-              "type": "string",
-              "pattern": "^[0-9a-f]{64}$"
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "project",
+                "version",
+                "filename",
+                "sha256"
+              ],
+              "properties": {
+                "project": {
+                  "const": "review-sensei"
+                },
+                "version": {
+                  "type": "string",
+                  "pattern": "^\\d+\\.\\d+\\.\\d+$"
+                },
+                "filename": {
+                  "type": "string",
+                  "pattern": "^review_sensei-[0-9.]+-py3-none-any\\.whl$"
+                },
+                "sha256": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                }
+              }
             }
-          }
+          ]
         },
         "workflow": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "tag",
-            "tag_object",
-            "commit",
-            "path"
-          ],
-          "properties": {
-            "tag": {
-              "const": "v6"
+          "anyOf": [
+            {
+              "type": "null"
             },
-            "tag_object": {
-              "type": "string",
-              "pattern": "^[0-9a-f]{40}$"
-            },
-            "commit": {
-              "type": "string",
-              "pattern": "^[0-9a-f]{40}$"
-            },
-            "path": {
-              "const": ".github/workflows/review-sensei-v6.yml"
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "tag",
+                "tag_object",
+                "commit",
+                "path"
+              ],
+              "properties": {
+                "tag": {
+                  "const": "v6"
+                },
+                "tag_object": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$"
+                },
+                "commit": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$"
+                },
+                "path": {
+                  "const": ".github/workflows/review-sensei-v6.yml"
+                }
+              }
             }
-          }
+          ]
         }
       }
     }
@@ -225,7 +239,7 @@
             "string",
             "null"
           ],
-          "minLength": 1
+          "pattern": "^[a-z][a-z0-9-]*$"
         },
         "destination": {
           "type": "string",
@@ -332,7 +346,7 @@
                     "string",
                     "null"
                   ],
-                  "minLength": 1
+                  "pattern": "^[a-z][a-z0-9-]*$"
                 },
                 "credential_ref": {
                   "anyOf": [

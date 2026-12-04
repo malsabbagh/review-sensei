@@ -24,8 +24,10 @@ For a change to the setup routes, run the [onboarding browser regression](../../
 2. Schema 2 replaces `status_labels`, `engine_support` and `workflow_support`. In the
    existing manifest, `support_snapshot` pins the source SHA, core wheel filename,
    version and SHA-256, and the signed workflow's tag object and peeled commit.
-   Keep this separate from `release_facts`: a new site/package version is not a
-   qualification, a first-available release, or a tag promotion.
+   Either release identity may be null when unverified; leave all dependent
+   status cells unverified in that case. Keep this separate from `release_facts`:
+   a site/package version is not a qualification, a first-available release,
+   or a tag promotion.
 3. Inspect the actual wheel from the official versioned package index, compare
    its SHA-256, then inspect the adapter/registry and endpoint **for that role**.
    Mark `wheel_contains_route` true, false (inspected and absent), or null (unverified).
@@ -36,8 +38,10 @@ For a change to the setup routes, run the [onboarding browser regression](../../
    the pinned workflow for these distinct registries and policy. Neither
    presence nor eligibility promises a model is available.
 4. Leave `qualification` null unless a real hosted run for that exact role and
-   destination records the role-specific adapter, model, profile, named credential, workflow commit, configuration digest, run and
-   attempt. A replay, mock, local CLI or green overall CI is not that evidence.
+   destination meets the expected review/decision behavior. Record the adapter,
+   model, profile, named credential, workflow commit, configuration digest,
+   run and attempt. A successful transport call alone does not qualify a role;
+   neither does a replay, mock, local CLI result, or green overall CI.
    Check binding before adding a reference; the validator checks its structure
    and consistency, not the authenticity of external evidence (see
    [#125](https://github.com/malsabbagh/review-sensei/issues/125)). Do not add a

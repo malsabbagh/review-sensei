@@ -102,9 +102,9 @@ def validate_evidence_paths(root: Path, document: dict[str, Any]) -> None:
         path_text = entry["source_path"]
         if path_text is not None and not (root / path_text).is_file():
             missing.append(path_text)
-    workflow_path = document["support_snapshot"]["workflow"]["path"]
-    if not (root / workflow_path).is_file():
-        missing.append(workflow_path)
+    workflow = document["support_snapshot"]["workflow"]
+    if workflow is not None and not (root / workflow["path"]).is_file():
+        missing.append(workflow["path"])
     release = document["release_facts"]
     for reference in release["workflow_references"]:
         if not (root / reference["path"]).is_file():
@@ -153,7 +153,9 @@ def validate_release_alignment(root: Path, document: dict[str, Any]) -> None:
 
 
 def _declared_decision_names(path: Path) -> set[str]:
-    # Inspect source, never import/execute a checkout during documentation builds.
+    # Decision adapters referenced by the site declare a literal class name
+    # field. Like the primary registry check, this is a source sanity check;
+    # it does not import candidate code or establish package/run provenance.
     try:
         tree = ast.parse(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, SyntaxError) as exc:
@@ -177,7 +179,11 @@ def validate_provider_consistency(root: Path, document: dict[str, Any]) -> None:
     registered = registered_provider_names(root)
     snapshot = document["support_snapshot"]
     wheel = snapshot["wheel"]
-    if wheel["filename"] != f"review_sensei-{wheel['version']}-py3-none-any.whl":
+    workflow = snapshot["workflow"]
+    if (
+        wheel is not None
+        and wheel["filename"] != f"review_sensei-{wheel['version']}-py3-none-any.whl"
+    ):
         raise SiteManifestError("package filename does not match its pinned version")
     decision_names: dict[Path, set[str]] = {}
     seen_ids: set[str] = set()
@@ -223,12 +229,22 @@ def validate_provider_consistency(root: Path, document: dict[str, Any]) -> None:
             raise SiteManifestError(f"unknown primary adapter for {key!r}")
         if role == "decision" and entry["selection"] != "opt-in":
             raise SiteManifestError("decision routes must explicitly opt in")
+        if wheel is None and entry["wheel_contains_route"] is not None:
+            raise SiteManifestError(f"wheel status requires an exact wheel for {key!r}")
+        if workflow is None and entry["hosted_route"] != "unverified":
+            raise SiteManifestError(
+                f"hosted status requires a signed workflow for {key!r}"
+            )
         observed = entry["qualification"]
         if observed is None:
             continue
-        if entry["hosted_route"] != "eligible" or (
-            observed["workflow_commit"] != snapshot["workflow"]["commit"]
-            or any(observed[field] != entry[field] for field in identity_fields)
+        if (
+            workflow is None
+            or entry["hosted_route"] != "eligible"
+            or (
+                observed["workflow_commit"] != workflow["commit"]
+                or any(observed[field] != entry[field] for field in identity_fields)
+            )
         ):
             raise SiteManifestError(
                 f"hosted qualification does not match route {key!r}"
