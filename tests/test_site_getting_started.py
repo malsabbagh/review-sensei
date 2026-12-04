@@ -211,6 +211,90 @@ class GettingStartedSiteTests(unittest.TestCase):
                 validate_public_document(result, "review-result")
                 self.assertIn("Adds greeting text.", result["summary"])
 
+    def test_first_review_diagnostics_never_probe_or_expose_credentials(self) -> None:
+        section = re.search(
+            r'<section id="review-provider">(.*?)</section>', self.html, re.S
+        )
+        self.assertIsNotNone(section)
+        commands = [
+            shlex.split(unescape(text))
+            for text in re.findall(r"<code>([^<]+)</code>", section[1])
+            if "review-sensei" in text
+        ]
+        self.assertEqual(
+            commands,
+            [
+                ["review-sensei", "doctor", "--json"],
+                ["review-sensei", "plan", "--diff", "pr.patch", "--json"],
+            ],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            fixture = "first-review-test-value"
+            env = {
+                **clean_host_environment(work),
+                "REVIEWSENSEI_PROVIDER": "openrouter",
+                "REVIEWSENSEI_MODEL": "example/fixture",
+                # A credential for a different route cannot satisfy this one.
+                "OLLAMA_API_KEY": fixture + "-other",
+            }
+            with (
+                chdir(work),
+                patch("socket.socket.connect", side_effect=AssertionError("network")),
+                patch(
+                    "socket.socket.connect_ex", side_effect=AssertionError("network")
+                ),
+            ):
+                Path("pr.patch").write_bytes(
+                    (
+                        REPO_ROOT
+                        / "tests/fixtures/standalone-smoke/blocking-review.patch"
+                    ).read_bytes()
+                )
+                for present in (False, True):
+                    selected = {"OPENROUTER_API_KEY": fixture} if present else {}
+                    for _, *args in commands:
+                        with (
+                            self.subTest(command=args[0], credential=present),
+                            patch.dict(os.environ, env | selected, clear=True),
+                        ):
+                            with (
+                                redirect_stdout(io.StringIO()) as out,
+                                redirect_stderr(io.StringIO()) as err,
+                            ):
+                                status = main(args)
+                            report = json.loads(out.getvalue())
+                            if args[0] == "doctor":
+                                # No persistent session was created for this check.
+                                self.assertEqual(status, 2)
+                                self.assertIn(
+                                    ("automation-admission", "action"),
+                                    {
+                                        (c["name"], c["status"])
+                                        for c in report["checks"]
+                                    },
+                                )
+                            else:
+                                self.assertEqual(status, 0)
+                                self.assertEqual(report["status"], "ready")
+                                self.assertIs(report["diff"]["supplied"], True)
+                                self.assertEqual(report["diff"]["status"], "ready")
+                                self.assertGreater(report["diff"]["files"], 0)
+                                self.assertEqual(
+                                    report["operations"]["provider_calls"], 0
+                                )
+                                self.assertEqual(
+                                    report["operations"]["github_writes"], 0
+                                )
+                            cfg = report["provider_configuration"]
+                            self.assertEqual(cfg["model"], "example/fixture")
+                            self.assertEqual(
+                                cfg["credential_env"], "OPENROUTER_API_KEY"
+                            )
+                            self.assertIs(cfg["credential_present"], present)
+                            self.assertNotIn(fixture, out.getvalue() + err.getvalue())
+                self.assertEqual({p.name for p in work.iterdir()}, {"pr.patch"})
+
     def test_no_credential_values(self) -> None:
         for pattern in CREDENTIAL_VALUE_PATTERNS:
             self.assertIsNone(

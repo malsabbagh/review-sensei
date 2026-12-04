@@ -94,6 +94,9 @@ h4{font-size:14px;margin:20px 0 8px;color:#dedbd2}
 .path-panel{padding:24px 0 8px;overflow-wrap:anywhere}
 .path-panel[hidden],.copy[hidden]{display:none}
 .path-panel:focus-visible,.matrix-wrap:focus-visible,summary:focus-visible{outline:2px solid var(--red-soft);outline-offset:2px}
+.troubleshooting section{margin-top:1.5rem}
+.troubleshooting section h4{margin-bottom:.3rem}
+.troubleshooting section p{margin:.3rem 0}
 .path-panel a,.troubleshooting a{text-decoration:underline;text-underline-offset:2px}
 .meta-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:12px;margin:20px 0}
 .meta-item{padding:14px 16px;border:1px solid #252a30;border-radius:11px;background:#101216}
@@ -292,7 +295,7 @@ github:
           <button class="copy" type="button" hidden data-copy="cmd-app" aria-label="Copy v6 policy YAML">Copy</button>
         </div>
         <p><a href="#first-review-help">Troubleshoot a first review</a></p>
-        <h4>Cleanup / disable / uninstall</h4>
+        <h4 id="cleanup-app">Cleanup / disable / uninstall</h4>
         <p style="color:#a4a8a5">For receipt-gated v6, coordinate the <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/v6-new-install-onboarding.md#rollout-sequence">drain and removal</a> with the App operator. Run the generated <strong>Remove ReviewSensei setup</strong> workflow and review its cleanup PR. Remove this repository from the installation (or uninstall for all selected repositories only if intended). Remove secrets only if no other workflow needs them. Existing PR reviews, comments, and artifacts are not erased by uninstalling.</p>
       </section>
 
@@ -334,7 +337,7 @@ review-sensei doctor --json</pre>
         </div>
         </details>
         <p><a href="#first-review-help">Troubleshoot a first review</a></p>
-        <h4>Cleanup / disable / uninstall</h4>
+        <h4 id="cleanup-actions">Cleanup / disable / uninstall</h4>
         <p style="color:#a4a8a5">Disable the caller in Actions to stop future runs, or remove it in a PR. Remove its policy, variables, and secrets only if unused. Existing reviews, repository learnings and retained Actions artifacts are separate from the caller.</p>
       </section>
 
@@ -374,7 +377,7 @@ review-sensei plan --diff pr.patch --json</pre>
           <button class="copy" type="button" hidden data-copy="cmd-cli-review" aria-label="Copy review command">Copy</button>
         </div>
         <p><a href="#first-review-help">Troubleshoot a first review</a></p>
-        <h4>Cleanup / disable / uninstall</h4>
+        <h4 id="cleanup-cli">Cleanup / disable / uninstall</h4>
         <p style="color:#a4a8a5">To remove the Python CLI, run <code>python -m pip uninstall review-sensei</code> in the environment where you installed it. The one-shot npm launcher needs no repository workflow or App removal. Keep or remove the <code>pr.patch</code> and <code>review.json</code> files you created according to your retention policy; uninstalling does not erase them or a provider’s records.</p>
       </section>
     </div>
@@ -382,19 +385,47 @@ review-sensei plan --diff pr.patch --json</pre>
     <article class="card troubleshooting" id="first-review-help" aria-labelledby="help-title">
       <div class="kicker">Troubleshooting</div>
       <h3 id="help-title">Why didn't my first review appear?</h3>
-      <p>Start with the caller on your default branch and the Actions summary for the current PR head. These checks do not need a new model call, a token exchange, or a change to your write settings.</p>
-      <dl>
-        <dt><strong>No review job, or the job is queued</strong></dt>
-        <dd>Check whether the PR is a draft, from another repository, or still on an older head. A draft or ineligible event is not an install failure. For an eligible PR, compare the caller's requested runner labels with an online runner and check <code>github.automatic_reviews</code> in the trusted root <code>.reviewsensei.yml</code>. Do not grant a fork more permissions to force a run. The matching job should start on the intended runner.</dd>
-        <dt><strong>Run completed, but there is no PR comment, approval, or artifact</strong></dt>
-        <dd>Compare the run SHA to the current PR head. A read-only v6 run puts the review in its Actions summary; a v5 caller with writes off skips its review jobs. An advisory policy does not approve, a partial review cannot approve, and diagnostic artifacts are opt-in. Check the <a href="#matrix">control matrix</a> and the <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/approval-recovery.md">approval and coverage diagnostics</a> before changing any policy.</dd>
-        <dt><strong>Runner started, but the model or credential is unavailable</strong></dt>
-        <dd>Read the run’s sanitized diagnostic and compare the selected backend and model in the default-branch policy with the model actually available on that runner. For hosted inference, check that the matching Actions <em>secret name</em> exists for this repository; do not print its value or put it in a repository variable or YAML. For a local review, check the environment where the CLI actually runs. If the model is unsupported or rejected by a strict policy, select a model and route that satisfy the existing policy, then recheck the effective configuration; do not turn off the policy. <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/installation.md#diagnose-installation-and-preview-a-review">Offline doctor and plan checks</a> can confirm configuration but not live provider access.</dd>
-        <dt><strong>A mention gets no reply</strong></dt>
-        <dd>Check the trusted policy’s <code>github.mentions</code> and <code>github.writes</code> settings and whether the caller accepts this event and actor. A disabled conversation or unauthorized author is an expected no-reply outcome, not a reason to grant more permissions. See <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/installation.md#canonical-mention-handle-and-caller-upgrades">mention and caller guidance</a>.</dd>
-        <dt><strong>Local command not found, or npm reports the wrong platform package</strong></dt>
-        <dd>This guide targets <code><!-- release-installation:fallback-actions:start -->review-sensei 0.9.2<!-- release-installation:fallback-actions:end --></code>. Run <code>review-sensei --version</code> in the environment where you intend to review and compare the version number. If you installed into a different Python environment, activate the intended one and use the <a href="#cmd-cli-pip">pinned Python instructions</a>. For <code><!--email_off--><!-- release-installation:fallback-cli:start -->@reviewsensei/cli@0.9.2<!-- release-installation:fallback-cli:end --><!--/email_off--></code>, check the <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/installation.md#from-npm-launcher">OS, architecture and native-package requirements</a>; the launcher and platform package must have matching versions. Verify the version before running inference.</dd>
-      </dl>
+      <p>Open the original Actions run beside the PR. Note the PR head SHA, the caller’s <code>uses:</code> revision and the first skipped or failed job. These checks need no new model call, token exchange or policy change.</p>
+      <nav aria-label="First-review symptoms">
+        <ul>
+          <li><a href="#review-event">No run, skipped, or an older commit</a> · <a href="#review-runner">Queued or unable to start</a></li>
+          <li><a href="#review-provider">Missing credential or model</a> · <a href="#review-support">Unsupported caller or provider</a></li>
+          <li><a href="#review-read-only">Green run, no comment or artifact</a> · <a href="#review-evidence">No approval or incomplete review</a></li>
+          <li><a href="#review-throttle">GitHub rate limit</a> · <a href="#review-denied">GitHub permission denied</a></li>
+          <li><a href="#review-mention">No mention reply</a> · <a href="#review-cli">CLI or native package not found</a></li>
+        </ul>
+      </nav>
+      <section id="review-event"><h4>No run, skipped review, or wrong commit</h4>
+        <p>Compare the PR’s current head (not the test merge SHA) with the head named by the review. Check the event, draft status, source repository and default-branch <code>.reviewsensei.yml</code>. With <code>github.automatic_reviews: false</code>, no automatic review is expected. A draft or fork may be skipped. Keep those boundaries. For an eligible change, look for the current-head run after marking the PR ready or pushing the change; rerunning an older event does not review the new head.</p>
+      </section>
+      <section id="review-runner"><h4>Job queued or unable to start</h4>
+        <p>Read the waiting job’s runner labels and check for an online runner matching every requested label. For local Ollama check the analysis runner, not just the hosted planning job. Bring the intended matching runner online; the same job leaving the queue confirms scheduling, not model access. If the caller requested the wrong label, correct it and check the next eligible run; the already queued job keeps its original labels. If the run was rejected before queuing, check the caller below.</p>
+      </section>
+      <section id="review-provider"><h4>Missing credential or unavailable model</h4>
+        <p>Read the planner’s selected backend and model. Compare the trusted root policy to any <code>REVIEWSENSEI_PROVIDER</code> or <code>REVIEWSENSEI_MODEL</code> repository variable overrides. For hosted review, check the selected backend’s Actions <em>secret name</em> and its binding in the caller; repair only that mapping. Do not print the key or store it in a variable or tracked file. For local Ollama, check the model is installed on the analysis runner, not just on your laptop; for the CLI, check its own environment. For an offline check, use <code>review-sensei doctor --json</code> and, with a <a href="#cmd-cli-plan">prepared patch</a>, <code>review-sensei plan --diff pr.patch --json</code>. Check the selected model and whether its credential is present; this does not prove provider access. Actual success is the intended model producing review output for this head.</p>
+      </section>
+      <section id="review-support"><h4>Unsupported provider, model, or caller</h4>
+        <p>Check the reusable workflow file and revision that the run used. The v6 callable builds its own runtime; your published CLI version and today’s <code>main</code> are not evidence that this caller supports a route. Compare the <a href="/providers/">provider support evidence</a> and <a href="#panel-app">generated caller types</a>. Use the supported mapping for your installed route; if none exists under your strict policy, stop there. A receipt-gated caller needs its operator’s confirmation; do not strip the receipt or relax privacy settings. Success is admission on the intended caller and backend.</p>
+      </section>
+      <section id="review-read-only"><h4>Green run, no review comment, check or artifact</h4>
+        <p>For admitted v6 with <code>github.writes: false</code>, the expected result is <strong>ReviewSensei read-only review</strong> in the Actions job summary with the current head SHA and review text. No PR review is required; keep writes off. On v5, writes off skips the review jobs instead. With <code>github.artifacts: none</code> no diagnostic artifact is expected. A green job or an absent artifact alone proves neither coverage nor approval. See the <a href="#matrix">control matrix</a>.</p>
+      </section>
+      <section id="review-evidence"><h4>Approval withheld, partial review, or missing receipt</h4>
+        <p>First check whether the trusted policy is advisory: it never promises approval. Otherwise read the original run summary and current-head PR records for incomplete coverage, unresolved findings, or missing publication evidence. Keep the run link, head SHA and PR ledger intact. Follow the <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/approval-recovery.md#choose-the-operation-from-the-retained-evidence">recovery path for the retained evidence</a>. A partial result stays partial; clearing a thread, deleting a comment, or starting a new run does not prove the missing work. Verify the actual current-head review and its receipt, not just a green job.</p>
+      </section>
+      <section id="review-throttle"><h4>GitHub says rate limited</h4>
+        <p>Read the original job’s sanitized diagnostic. HTTP 429, or 403 with a rate-limit signal such as <code>Retry-After</code>, zero remaining quota, or a secondary-limit message, indicates throttling. Follow the reported UTC retry time. If the original v6 job explicitly offers <strong>Re-run job</strong> for a verified checkpoint with a completed review awaiting delivery, wait for the run to finish, then rerun only that downstream <code>v6</code> job when eligible, not <code>plan</code> or the whole workflow. For unfinished inference or an unconfirmed checkpoint, use the evidence path above instead. Check the delivery receipt; a new dispatch or more permissions is not the repair.</p>
+      </section>
+      <section id="review-denied"><h4>GitHub says permission denied</h4>
+        <p>HTTP 403 alone does not mean quota. For an access denial such as <code>FORBIDDEN</code> or “Resource not accessible by integration” without a limit signal, identify the failed step and credential: workflow reader or App writer. Compare the repository selection, caller’s declared permissions and intended operation with the <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/installation.md">installation contract</a>. Do not retry unchanged or grant broader access. If the operation is intended, have the owner correct the specific mismatch. Verify the original denied step now succeeds on a supported run; otherwise leave it blocked.</p>
+      </section>
+      <section id="review-mention"><h4>An authorized mention gets no reply</h4>
+        <p>Check the event and author against the caller and the trusted <code>github.mentions</code> and <code>github.writes</code> settings. An unauthorized author or disabled conversation means no reply by design. For enabled conversations, use the <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/installation.md#canonical-mention-handle-and-caller-upgrades">documented handle and supported event</a>; the reply belongs on that PR or thread. Do not broaden fork or author permissions to force a response.</p>
+      </section>
+      <section id="review-cli"><h4>Local command or native platform package not found</h4>
+        <p>This guide targets <code><!-- release-installation:fallback-actions:start -->review-sensei 0.9.2<!-- release-installation:fallback-actions:end --></code>. Check <code>review-sensei --version</code> in the environment where you intend to review. Activate the intended Python environment and use the <a href="#cmd-cli-pip">pinned Python instructions</a> if needed. For <code><!--email_off--><!-- release-installation:fallback-cli:start -->@reviewsensei/cli@0.9.2<!-- release-installation:fallback-cli:end --><!--/email_off--></code>, match the <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/installation.md#from-npm-launcher">native platform, architecture and launcher versions</a>. A matching version verifies installation, not inference.</p>
+      </section>
+      <p id="review-cleanup"><strong>Stopping after the test?</strong> Follow the cleanup for <a href="#cleanup-app">the App</a>, <a href="#cleanup-actions">manual Actions</a>, or <a href="#cleanup-cli">the local CLI</a>. Removing that integration stops future activity through it; it does not erase earlier PR records, completed runs or provider records. Preserve the evidence needed for recovery.</p>
     </article>
   </div>
 </section>
