@@ -163,6 +163,9 @@ class SiteManifestValidationTests(unittest.TestCase):
             lambda d: d["providers"][1].update(selection="default"),
             lambda d: d["providers"][1].update(adapter="missing-decision"),
             lambda d: d["providers"][1].update(
+                destination="https://example.com:99999/path"
+            ),
+            lambda d: d["providers"][1].update(
                 destination="https://token@wrong.example"
             ),
             lambda d: d["support_snapshot"]["workflow"].update(tag_object="v6"),

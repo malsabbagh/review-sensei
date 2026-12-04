@@ -163,8 +163,8 @@ def _declared_decision_names(path: Path) -> set[str]:
         for cls in tree.body
         if isinstance(cls, ast.ClassDef)
         for node in cls.body
-        if isinstance(node, ast.Assign)
-        for target in node.targets
+        if isinstance(node, (ast.Assign, ast.AnnAssign))
+        for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
         if isinstance(target, ast.Name) and target.id == "name"
         if isinstance(value := node.value, ast.Constant)
         and isinstance(value.value, str)
@@ -179,6 +179,7 @@ def validate_provider_consistency(root: Path, document: dict[str, Any]) -> None:
     wheel = snapshot["wheel"]
     if wheel["filename"] != f"review_sensei-{wheel['version']}-py3-none-any.whl":
         raise SiteManifestError("package filename does not match its pinned version")
+    decision_names: dict[Path, set[str]] = {}
     seen_ids: set[str] = set()
     seen_routes: set[tuple[Any, ...]] = set()
     for entry in document["providers"]:
@@ -195,35 +196,22 @@ def validate_provider_consistency(root: Path, document: dict[str, Any]) -> None:
             "credential_ref",
         )
         identity = tuple(entry[field] for field in identity_fields)
+        # The schema restricts URL shape (including no userinfo/query); parsing
+        # also rejects malformed or out-of-range numeric ports.
         try:
-            dst = urlsplit(entry["destination"])
-            valid_origin = dst.scheme == "https" or (
-                dst.scheme == "http"
-                and dst.hostname == "127.0.0.1"
-                and dst.port is not None
-            )
-            if (
-                not valid_origin
-                or not dst.hostname
-                or dst.username is not None
-                or dst.password is not None
-                or dst.query
-                or dst.fragment
-            ):
-                raise ValueError("invalid origin")
+            port = urlsplit(entry["destination"]).port
+            if port == 0:
+                raise ValueError("port cannot be zero")
         except ValueError as exc:
-            raise SiteManifestError(
-                f"invalid inference destination for {key!r}"
-            ) from exc
-        if (
-            role == "decision"
-            and entry["source_path"] is not None
-            and (
-                entry["adapter"]
-                not in _declared_decision_names(root / entry["source_path"])
-            )
-        ):
-            raise SiteManifestError(f"unknown decision adapter in source for {key!r}")
+            raise SiteManifestError(f"invalid inference port for {key!r}") from exc
+        if role == "decision" and entry["source_path"] is not None:
+            path = root / entry["source_path"]
+            if path not in decision_names:
+                decision_names[path] = _declared_decision_names(path)
+            if entry["adapter"] not in decision_names[path]:
+                raise SiteManifestError(
+                    f"unknown decision adapter in source for {key!r}"
+                )
         if identity in seen_routes:
             raise SiteManifestError(f"duplicate provider/model route for {key!r}")
         seen_routes.add(identity)
