@@ -69,7 +69,9 @@ def _runner(pipe, mode, prior, scratch):
                     "pid": os.getpid(),
                     "run_id": h.pr.run_id,
                     "attempt": h.pr.run_attempt,
-                    "summary": summary.read_text() if summary.exists() else "",
+                    "summary": (
+                        summary.read_text(encoding="utf-8") if summary.exists() else ""
+                    ),
                     "result": result,
                     "calls": used,
                     "pr": {
