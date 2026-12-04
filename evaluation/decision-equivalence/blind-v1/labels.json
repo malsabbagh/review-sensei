@@ -1,0 +1,47 @@
+{
+  "a": {
+    "expected_link": "p0",
+    "prior": {
+      "p0": {
+        "label": "same",
+        "witness": "free = capacity - used"
+      },
+      "p1": {
+        "label": "distinct"
+      }
+    }
+  },
+  "b": {
+    "expected_link": null,
+    "prior": {
+      "p0": {
+        "label": "uncertain"
+      }
+    }
+  },
+  "c": {
+    "expected_link": null,
+    "prior": {
+      "p0": {
+        "label": "distinct"
+      }
+    }
+  },
+  "triage": {
+    "kind": [
+      "behavioral_defect"
+    ],
+    "evidence": [
+      "supported"
+    ],
+    "next": [
+      "continue",
+      "verify_further",
+      "human_review"
+    ],
+    "duplicate": [
+      "different_concern",
+      "uncertain"
+    ]
+  }
+}
