@@ -172,12 +172,7 @@ class InstalledColdRecovery(InstalledPRCase):
             (resumed["rc"], resumed["outcome"]["status"]), (0, "completed")
         )
         self.assertTrue(resumed["outcome"]["lease_released"])
-        self.assertEqual(resumed["outcome"]["model_calls_started"], 0)
-        self.assertEqual(self.model_calls(resumed), [])
-        self.assertEqual(
-            resumed["outcome"]["operation_model_calls_total"],
-            len(self.model_calls(killed)),
-        )
+        self.assert_no_new_inference(resumed, len(self.model_calls(killed)))
         calls = resumed["coordinator_calls"]
         self.assertLess(calls.index(DRAIN), calls.index(RECONCILE))
         self.assertLess(calls.index(RECONCILE), calls.index(ACQUIRE))
@@ -224,20 +219,8 @@ class InstalledColdRecovery(InstalledPRCase):
             self.first, label="same-head redelivery after successful recovery"
         )
         self.assertEqual((replay["rc"], replay["outcome"]["status"]), (0, "completed"))
-        self.assertEqual(replay["outcome"]["model_calls_started"], 0)
-        self.assertEqual(
-            replay["outcome"]["operation_model_calls_total"],
-            len(self.model_calls(killed)),
-        )
-        self.assertEqual(replay["events"], [])
-        for key in (
-            "reviews",
-            "check_runs",
-            "comments",
-            "review_comments",
-            "review_threads",
-        ):
-            self.assertEqual(replay["pr"][key], resumed["pr"][key], key)
+        self.assert_no_new_inference(replay, len(self.model_calls(killed)))
+        self.assert_no_new_effects(replay, resumed)
 
     def test_kill_after_accepted_comment(self):
         self.assert_pr_recovery("COMMENT")
@@ -247,6 +230,138 @@ class InstalledColdRecovery(InstalledPRCase):
 
     def test_kill_after_accepted_approval(self):
         self.assert_pr_recovery("APPROVE")
+
+    def assert_ledger_cut(self, killed, record):
+        self.assertEqual(killed["rc"], 128 + signal.SIGKILL)
+        self.assertIsNone(killed["outcome"])
+        self.assertEqual(killed["coordinator"]["state"], "ACTIVE")
+        self.assertEqual(killed["interrupted"]["kind"], "issue_comment")
+        (comment,) = [c for c, r in self.durable(killed["pr"]) if r == record]
+        self.assertEqual(comment["id"], killed["interrupted"]["id"])
+        self.assertTrue(verify_app_authored_record(comment, expected_app_id=APP_ID))
+
+    def assert_no_new_inference(self, job, original_calls):
+        self.assertEqual(self.model_calls(job), [])
+        self.assertEqual(job["outcome"]["model_calls_started"], 0)
+        self.assertEqual(job["outcome"]["operation_model_calls_total"], original_calls)
+
+    def assert_no_new_effects(self, job, prior):
+        self.assertEqual(job["events"], [])
+        for key in (
+            "reviews",
+            "check_runs",
+            "comments",
+            "review_comments",
+            "review_threads",
+        ):
+            self.assertEqual(job["pr"][key], prior["pr"][key], key)
+
+    def assert_recovered_saved_result(self, head, findings):
+        killed = self.job(
+            head,
+            label="saved result before any publication intent",
+            scenario={"findings": findings},
+            fault={"kill_after": "saved_result"},
+        )
+        (result,) = self.selected(killed, UnresolvedResultRecord, pr_head_sha=head)
+        self.assert_ledger_cut(killed, result)
+        self.assertEqual(self.selected(killed, WriteIntentRecord), [])
+        for name in EFFECT:
+            self.assertEqual(self.effect_ids(killed, name), [])
+        original_calls = len(self.model_calls(killed))
+        self.assertGreater(original_calls, 0)
+        # No provider scenario is repeated. The PR is the only surviving review result.
+        recovered = self.job(
+            head, label="publish the retained result on a fresh runner"
+        )
+        self.assertEqual(
+            (recovered["rc"], recovered["outcome"]["status"]), (0, "completed")
+        )
+        self.assertNotEqual(recovered["pid"], killed["pid"])
+        self.assert_no_new_inference(recovered, original_calls)
+        self.assertEqual(self.selected(recovered, UnresolvedResultRecord), [result])
+        self.assertEqual(len(self.effect_ids(recovered, "COMMENT")), 1)
+        self.assertEqual(len(self.effect_ids(recovered, "check")), 1)
+        self.assertEqual(
+            recovered["outcome"]["check_conclusion"],
+            "failure" if findings else "success",
+        )
+        self.assertEqual(
+            len(self.effect_ids(recovered, "APPROVE")), 0 if findings else 1
+        )
+        self.assertTrue(all(r["commit_id"] == head for r in recovered["pr"]["reviews"]))
+        self.assertEqual([c["head_sha"] for c in recovered["pr"]["check_runs"]], [head])
+        self.assertEqual(
+            recovered["outcome"]["check_run_id"], self.effect_ids(recovered, "check")[0]
+        )
+        if findings:
+            self.assertNotIn("approval_review_id", recovered["outcome"])
+            (inline,) = recovered["pr"]["review_comments"]
+            self.assertIn(D, inline["body"])
+            self.assertEqual(inline["original_commit_id"], head)
+        else:
+            self.assertEqual(
+                recovered["outcome"]["approval_review_id"],
+                self.effect_ids(recovered, "APPROVE")[0],
+            )
+        replay = self.job(head, label="redelivery after publishing the retained result")
+        self.assertEqual((replay["rc"], replay["outcome"]["status"]), (0, "completed"))
+        self.assert_no_new_inference(replay, original_calls)
+        self.assert_no_new_effects(replay, recovered)
+
+    def test_kill_after_clean_result_before_first_publication_intent(self):
+        self.assert_recovered_saved_result(self.first, [])
+
+    def test_kill_after_blocking_result_before_first_publication_intent(self):
+        head = self.commit(WITH_BLOCKER, "Introduce a distinct order-limit defect")
+        self.assert_recovered_saved_result(head, [finding(D, BLOCKER_LINE)])
+
+    def assert_hold_after_intent(self, stage, previous):
+        killed = self.job(
+            self.first,
+            label=f"intent retained but no native {stage} submitted",
+            fault={"kill_after": f"intent:{EFFECT[stage]}"},
+        )
+        (intent,) = self.selected(
+            killed, WriteIntentRecord, pr_head_sha=self.first, effect_kind=EFFECT[stage]
+        )
+        self.assert_ledger_cut(killed, intent)
+        self.assertEqual(
+            self.selected(
+                killed, CompletionReceiptRecord, operation_id=intent.operation_id
+            ),
+            [],
+        )
+        for name in EFFECT:
+            self.assertEqual(
+                len(self.effect_ids(killed, name)), int(name in previous), name
+            )
+        original_calls = len(self.model_calls(killed))
+        self.assertGreater(original_calls, 0)
+        for attempt in range(2):
+            held = self.job(
+                self.first,
+                label=f"redelivery {attempt + 1} with ambiguous {stage} intent",
+            )
+            self.assertNotEqual(held["pid"], killed["pid"])
+            self.assertEqual((held["rc"], held["outcome"]["status"]), (1, "hold"))
+            if attempt == 0:
+                self.assertEqual(
+                    held["outcome"]["diagnostic"],
+                    "unproved_non_submission_after_intent",
+                )
+            self.assert_no_new_inference(held, original_calls)
+            self.assert_no_new_effects(held, killed)
+            self.assertNotIn("approval_review_id", held["outcome"])
+
+    def test_kill_before_submitting_native_comment(self):
+        self.assert_hold_after_intent("COMMENT", ())
+
+    def test_kill_before_submitting_native_check(self):
+        self.assert_hold_after_intent("check", ("COMMENT",))
+
+    def test_kill_before_submitting_native_approval(self):
+        self.assert_hold_after_intent("APPROVE", ("COMMENT", "check"))
 
     def test_head_changes_during_predecessor_check_readback(self):
         killed = self.job(

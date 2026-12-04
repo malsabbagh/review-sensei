@@ -194,6 +194,26 @@ def _app_writer(pr, original, events):
     return write
 
 
+def _accepted_boundary(call, event):
+    """Ledger records are top-level PR issue comments, not inline replies or reviews."""
+    if event["kind"] != "issue_comment":
+        return event.get("event", event["kind"])
+    from review_sensei_github.v6_recovery_ledger import (
+        UnresolvedResultRecord,
+        WriteIntentRecord,
+        extract_v6_record_markers,
+    )
+
+    records = extract_v6_record_markers(call["body"]["body"], strict=False)
+    if len(records) == 1:
+        record = records[0]
+        if isinstance(record, UnresolvedResultRecord):
+            return "saved_result"
+        if isinstance(record, WriteIntentRecord):
+            return f"intent:{record.effect_kind}"
+    return None
+
+
 def _verify_candidate_source(archive, project, source_sha, source_repo):
     """Bind shipped code and resources to the declared Git commit, not its version."""
     if not isinstance(source_sha, str) or not re.fullmatch("[a-f0-9]{40}", source_sha):
@@ -382,10 +402,10 @@ def _worker(request_file, mode, argv):
             start = len(events)
             response = write(call)
             for entry in events[start:]:
-                marker = (
-                    entry.get("event") if entry["kind"] == "review" else entry["kind"]
-                )
-                if marker == kill_after and entry["status"] in (200, 201):
+                if (
+                    entry.get("status") in (200, 201)
+                    and _accepted_boundary(call, entry) == kill_after
+                ):
                     # Only the fake GitHub service received success. The
                     # runner never sees this response or writes a receipt.
                     if h.store.state != "ACTIVE":
@@ -493,6 +513,10 @@ def run_installed(
             "COMMENT",
             "check",
             "APPROVE",
+            "saved_result",
+            "intent:pr_review_publish",
+            "intent:check_run",
+            "intent:pr_approval_publish",
         }:
             if not hasattr(signal, "SIGKILL"):
                 raise ValueError("the crash fixture requires a POSIX runner")
