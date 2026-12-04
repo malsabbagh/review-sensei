@@ -177,3 +177,37 @@ for (const width of [320, 390]) {
     }
   });
 }
+
+for (const javascript of [true, false]) {
+  test('first-review triage from setup to evidence and cleanup, JS ' + javascript, async t => {
+    const page = await fixture(t, {javascript, width: 390});
+    for (const route of routes) {
+      await page.goto(url + '#panel-' + route);
+      await page.locator('#panel-' + route + ' a[href="#first-review-help"]').click();
+      const help = page.locator('#first-review-help');
+      const menu = help.getByRole('navigation', {name: 'First-review symptoms'});
+      for (const [id, clues] of [
+        ['review-event', [/draft/i, /current head/i, /automatic_reviews/]],
+        ['review-runner', [/runner label/i, /same job/i]],
+        ['review-provider', [/secret name/i, /repository variable/i, /offline/i]],
+        ['review-support', [/callable/i, /published/i, /strict/i]],
+        ['review-read-only', [/writes: false/, /read-only review/i, /artifact/i]],
+        ['review-evidence', [/original run/i, /PR (records|ledger)/i, /approval/i]],
+        ['review-throttle', [/retry.time/i, /Re-run job/i, /unfinished/i]],
+        ['review-denied', [/403/, /FORBIDDEN/, /do not retry/i]],
+        ['review-mention', [/authorized/i, /no reply/i]],
+        ['review-cli', [/--version/, /platform/i]],
+      ]) {
+        await menu.locator('a[href="#' + id + '"]').click();
+        assert.equal(new URL(page.url()).hash, '#' + id);
+        await visible(help.locator('#' + id + ' > h4'), id);
+        const text = await help.locator('#' + id).innerText();
+        for (const clue of clues) assert.match(text, clue, id);
+      }
+      const retained = help.locator('#review-cleanup');
+      assert.match(await retained.innerText(), /does not erase/i);
+      await retained.locator('a[href="#cleanup-' + route + '"]').click();
+      await visible(page.locator('#cleanup-' + route), route + ' cleanup');
+    }
+  });
+}
