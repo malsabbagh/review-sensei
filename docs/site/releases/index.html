@@ -90,6 +90,17 @@ h2{font-size:clamp(28px,3vw,40px);line-height:1.08;letter-spacing:-.04em;margin:
 .release-panel dl{display:grid;grid-template-columns:180px 1fr;gap:10px 16px;margin:0}
 .release-panel dt{color:#dedbd2;font-size:12px;text-transform:uppercase;letter-spacing:.08em}
 .release-panel dd{margin:0;color:#a6aba7;font-size:14px;line-height:1.6}
+.support{margin:0 0 36px;color:#b4b8b4}
+.support p{max-width:78ch;line-height:1.55}
+.support a{text-decoration:underline;text-underline-offset:.15em;color:var(--jade-bright)}
+.snapshots dt{color:#dedbd2;font-weight:650;margin-top:10px}
+.snapshots dd{margin:4px 0;overflow-wrap:anywhere}
+.matrix-scroll{max-width:100%;overflow-x:auto;margin:20px 0}
+.support table{border-collapse:collapse;width:100%;text-align:left}
+.support caption{text-align:left;color:#dedbd2;font-weight:650;padding:4px 0 10px}
+.support th,.support td{border-bottom:1px solid #383d42;vertical-align:top;padding:9px 12px}
+.support code{overflow-wrap:anywhere}
+.card[id]{scroll-margin-top:90px}
 .footer{border-top:1px solid #24282d;padding:28px 0 40px;color:#70756f;font-size:12px}
 .footer-inner{display:flex;justify-content:space-between;gap:20px;align-items:center;flex-wrap:wrap}
 .footer-links{display:flex;gap:18px;flex-wrap:wrap}
@@ -125,8 +136,21 @@ h2{font-size:clamp(28px,3vw,40px);line-height:1.08;letter-spacing:-.04em;margin:
     <div class="section-head">
       <div class="kicker">Release facts</div>
       <h1>Version 0.9.2</h1>
-      <p class="lede">Manifest release facts stay aligned with pyproject.toml and the npm launcher package. Last updated 2026-12-02.</p>
+      <p class="lede">Manifest release facts stay aligned with pyproject.toml and the npm launcher package. Last updated 2026-12-04.</p>
     </div>
+    <section class="support">
+  <h2>Evidence by role</h2>
+  <p>Access to a review model does not enable decisions. Each column answers a different question; eligibility does not mean a model ran successfully. First-available release and deployment history are not established here.</p>
+  <dl class="snapshots"><dt>Source inspected</dt><dd><a href="https://github.com/malsabbagh/review-sensei/tree/99d4047a17b89323e30eb72de1c339660e1f50c1"><code>99d4047a17b89323e30eb72de1c339660e1f50c1</code></a></dd>
+    <dt>Published wheel inspected</dt><dd><a href="https://pypi.org/project/review-sensei/0.9.2/#files">review_sensei-0.9.2-py3-none-any.whl</a><br>SHA-256: <code>e306e2682b0754455ff109f79056217ac96a2101276ef73f277789bb827a8575</code>. Presence means adapter code in this wheel, not a live model test.</dd>
+    <dt>Signed workflow inspected</dt><dd><a href="https://api.github.com/repos/malsabbagh/review-sensei/git/tags/c04843abcbd30f7886cdadb9039b1b07d3847e2e">Signed v6 tag object</a> <code>c04843abcbd30f7886cdadb9039b1b07d3847e2e</code> at <a href="https://github.com/malsabbagh/review-sensei/blob/99d4047a17b89323e30eb72de1c339660e1f50c1/.github/workflows/review-sensei-v6.yml">99d4047a17b89323e30eb72de1c339660e1f50c1</a>. This snapshot does not follow later tag moves.</dd>
+  </dl>
+  <div class="matrix-scroll" role="region" aria-labelledby="role-evidence-caption" tabindex="0"><table>
+    <caption id="role-evidence-caption">Support evidence at these exact cutoffs</caption>
+    <thead><tr><th scope="col">Provider · role</th><th scope="col">Source</th><th scope="col">Published wheel</th><th scope="col">Signed workflow</th><th scope="col">Observed hosted qualification</th></tr></thead>
+    <tbody><tr><th scope="row"><a href="/providers/#ollama-local-primary">Ollama (local) · primary</a></th><td><a href="https://github.com/malsabbagh/review-sensei/blob/99d4047a17b89323e30eb72de1c339660e1f50c1/src/review_sensei/providers/ollama.py">Implemented</a></td><td>Present</td><td>Eligible</td><td>Unverified</td></tr><tr><th scope="row"><a href="/providers/#ollama-local-decision">Ollama (local) · decision</a></th><td><a href="https://github.com/malsabbagh/review-sensei/blob/99d4047a17b89323e30eb72de1c339660e1f50c1/src/review_sensei/providers/decision.py">Implemented</a></td><td>Present</td><td>Eligible</td><td>Unverified</td></tr><tr><th scope="row"><a href="/providers/#ollama-cloud-primary">Ollama Cloud · primary</a></th><td><a href="https://github.com/malsabbagh/review-sensei/blob/99d4047a17b89323e30eb72de1c339660e1f50c1/src/review_sensei/providers/ollama.py">Implemented</a></td><td>Present</td><td>Eligible</td><td>Unverified</td></tr><tr><th scope="row"><a href="/providers/#ollama-cloud-decision">Ollama Cloud · decision</a></th><td><a href="https://github.com/malsabbagh/review-sensei/blob/99d4047a17b89323e30eb72de1c339660e1f50c1/src/review_sensei/providers/decision.py">Implemented</a></td><td>Absent</td><td>Eligible</td><td>Unverified</td></tr><tr><th scope="row"><a href="/providers/#openai-compatible-primary">OpenAI-compatible · primary</a></th><td><a href="https://github.com/malsabbagh/review-sensei/blob/99d4047a17b89323e30eb72de1c339660e1f50c1/src/review_sensei/providers/openai_compatible.py">Implemented</a></td><td>Present</td><td>Eligible</td><td>Unverified</td></tr><tr><th scope="row"><a href="/providers/#openai-compatible-decision">OpenAI-compatible · decision</a></th><td><a href="https://github.com/malsabbagh/review-sensei/blob/99d4047a17b89323e30eb72de1c339660e1f50c1/src/review_sensei/providers/decision.py">Implemented</a></td><td>Absent</td><td>Eligible</td><td>Unverified</td></tr><tr><th scope="row"><a href="/providers/#openrouter-primary">OpenRouter · primary</a></th><td><a href="https://github.com/malsabbagh/review-sensei/blob/99d4047a17b89323e30eb72de1c339660e1f50c1/src/review_sensei/providers/openrouter.py">Implemented</a></td><td>Present</td><td>Eligible</td><td>Unverified</td></tr><tr><th scope="row"><a href="/providers/#openrouter-decision">OpenRouter · decision</a></th><td><a href="https://github.com/malsabbagh/review-sensei/blob/99d4047a17b89323e30eb72de1c339660e1f50c1/src/review_sensei/providers/decision.py">Implemented</a></td><td>Present</td><td>Eligible</td><td>Unverified</td></tr><tr><th scope="row"><a href="/providers/#gemini-primary">Google Gemini · primary</a></th><td><a href="https://github.com/malsabbagh/review-sensei/blob/99d4047a17b89323e30eb72de1c339660e1f50c1/src/review_sensei/providers/gemini.py">Implemented</a></td><td>Absent</td><td>No route</td><td>Unverified</td></tr><tr><th scope="row"><a href="/providers/#gemini-decision">Google Gemini · decision</a></th><td><a href="https://github.com/malsabbagh/review-sensei/blob/99d4047a17b89323e30eb72de1c339660e1f50c1/src/review_sensei/providers/gemini_decision.py">Implemented</a></td><td>Absent</td><td>No route</td><td>Unverified</td></tr></tbody></table></div>
+  <p>Unverified means no matching qualification evidence is recorded, not that the provider failed. Qualification needs a hosted run that met the expected behavior for its role. Transport success, a CLI call, or an overall PR approval is not enough.</p>
+</section>
     <div class="release-panel">
       <dl>
         <dt>Version</dt><dd>0.9.2</dd>

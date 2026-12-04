@@ -7,7 +7,7 @@
 <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg" />
 <link rel="canonical" href="https://reviewsensei.dev/providers/" />
 <title>ReviewSensei providers</title>
-<meta name="description" content="CLI and workflow configuration, endpoints and credentials for local Ollama, Ollama Cloud, OpenAI-compatible and OpenRouter backends." />
+<meta name="description" content="Primary and decision routes: configuration, published distribution, signed workflow and observed qualification." />
 <style>
 :root{
   --ink:#090a0c;--paper:#f2efe7;--muted:#8f928f;--line:#262a2f;
@@ -90,6 +90,17 @@ h2{font-size:clamp(28px,3vw,40px);line-height:1.08;letter-spacing:-.04em;margin:
 .release-panel dl{display:grid;grid-template-columns:180px 1fr;gap:10px 16px;margin:0}
 .release-panel dt{color:#dedbd2;font-size:12px;text-transform:uppercase;letter-spacing:.08em}
 .release-panel dd{margin:0;color:#a6aba7;font-size:14px;line-height:1.6}
+.support{margin:0 0 36px;color:#b4b8b4}
+.support p{max-width:78ch;line-height:1.55}
+.support a{text-decoration:underline;text-underline-offset:.15em;color:var(--jade-bright)}
+.snapshots dt{color:#dedbd2;font-weight:650;margin-top:10px}
+.snapshots dd{margin:4px 0;overflow-wrap:anywhere}
+.matrix-scroll{max-width:100%;overflow-x:auto;margin:20px 0}
+.support table{border-collapse:collapse;width:100%;text-align:left}
+.support caption{text-align:left;color:#dedbd2;font-weight:650;padding:4px 0 10px}
+.support th,.support td{border-bottom:1px solid #383d42;vertical-align:top;padding:9px 12px}
+.support code{overflow-wrap:anywhere}
+.card[id]{scroll-margin-top:90px}
 .footer{border-top:1px solid #24282d;padding:28px 0 40px;color:#70756f;font-size:12px}
 .footer-inner{display:flex;justify-content:space-between;gap:20px;align-items:center;flex-wrap:wrap}
 .footer-links{display:flex;gap:18px;flex-wrap:wrap}
@@ -122,94 +133,23 @@ h2{font-size:clamp(28px,3vw,40px);line-height:1.08;letter-spacing:-.04em;margin:
 
 <section class="section">
   <div class="container">
-    <div class="section-head">
-      <div class="kicker">Provider matrix</div>
+    <div class="section-head"><div class="kicker">Providers</div>
       <h1>Release-aware provider support</h1>
-      <p class="lede">Conservative labels derived from the shipped registry, named profiles, and installed workflow contract. Planned adapters stay explicitly not implemented.</p>
-    </div>
-    <div class="grid provider-grid">
-      
-<article class="card">
-  <h3>Ollama (local)</h3>
-  <div class="label-row"><span class="label positive">implemented on main</span><span class="label positive">available in distribution</span><span class="label positive">supported</span></div>
-  <ul class="meta-list">
-    <li><strong>Provider</strong><span>ollama</span></li>
-    <li><strong>Profile</strong><span>local-private</span></li>
-    <li><strong>Destination</strong><span>http://127.0.0.1:11434/api (local)</span></li>
-    <li><strong>Model</strong><span>qwen3.5:4b</span></li>
-    <li><strong>Credential</strong><span>none</span></li>
-    <li><strong>Workflow</strong><span>inference.backend: local-ollama · reusable workflow yes</span></li>
-  </ul>
-  <p>Default installed workflow path: inference.backend: local-ollama in .reviewsensei.yml, with the packaged local model unless inference.model names another one.</p>
-  <ul class="meta-list">
-    <li><strong>CLI</strong><span>yes</span></li>
-    <li><strong>evaluate</strong><span>yes</span></li>
-    <li><strong>npx launcher</strong><span>yes</span></li>
-  </ul>
-  <div class="evidence"><strong style="color:#dedbd2;font-size:12px;text-transform:uppercase;letter-spacing:.08em">Evidence</strong><div><code class="path-chip">src/review_sensei/providers/registry.py</code><code class="path-chip">src/review_sensei/providers/profiles.py</code><code class="path-chip">docs/installation.md</code></div></div>
-  <ul style="margin-top:12px;padding-left:18px"><li>Requires a reachable local Ollama runner on loopback.</li><li>No bearer credential is used for the default local-private profile.</li></ul>
-</article>
-<article class="card">
-  <h3>Ollama Cloud</h3>
-  <div class="label-row"><span class="label positive">implemented on main</span><span class="label positive">available in distribution</span><span class="label positive">supported</span></div>
-  <ul class="meta-list">
-    <li><strong>Provider</strong><span>ollama</span></li>
-    <li><strong>Profile</strong><span>deep-verification</span></li>
-    <li><strong>Destination</strong><span>https://ollama.com/api (remote)</span></li>
-    <li><strong>Model</strong><span>deepseek-v4.1-flash:cloud</span></li>
-    <li><strong>Credential</strong><span>OLLAMA_API_KEY</span></li>
-    <li><strong>Workflow</strong><span>inference.backend: cloud-ollama · reusable workflow yes</span></li>
-  </ul>
-  <p>Installed workflows opt in with inference.backend: cloud-ollama in .reviewsensei.yml and the repository OLLAMA_API_KEY secret.</p>
-  <ul class="meta-list">
-    <li><strong>CLI</strong><span>yes</span></li>
-    <li><strong>evaluate</strong><span>yes</span></li>
-    <li><strong>npx launcher</strong><span>yes</span></li>
-  </ul>
-  <div class="evidence"><strong style="color:#dedbd2;font-size:12px;text-transform:uppercase;letter-spacing:.08em">Evidence</strong><div><code class="path-chip">src/review_sensei/providers/registry.py</code><code class="path-chip">src/review_sensei/providers/profiles.py</code><code class="path-chip">docs/installation.md</code><code class="path-chip">docs/data-handling.md</code></div></div>
-  <ul style="margin-top:12px;padding-left:18px"><li>Requires a provisioned Ollama Cloud account and OLLAMA_API_KEY.</li><li>Cloud egress is explicit opt-in; local runs cannot silently fail over to Ollama Cloud.</li></ul>
-</article>
-<article class="card">
-  <h3>OpenAI-compatible</h3>
-  <div class="label-row"><span class="label positive">implemented on main</span><span class="label positive">available in distribution</span><span class="label positive">supported</span></div>
-  <ul class="meta-list">
-    <li><strong>Provider</strong><span>openai-compatible</span></li>
-    <li><strong>Profile</strong><span>fast-triage (CLI profile)</span></li>
-    <li><strong>Destination</strong><span>https://api.openai.com/v1 (remote)</span></li>
-    <li><strong>Model</strong><span>gpt-4o-mini</span></li>
-    <li><strong>Credential</strong><span>OPENAI_API_KEY</span></li>
-    <li><strong>Workflow</strong><span>inference.backend: openai-compatible · reusable workflow yes</span></li>
-  </ul>
-  <p>Installed workflows opt in with inference.backend: openai-compatible in .reviewsensei.yml and the repository OPENAI_API_KEY secret.</p>
-  <ul class="meta-list">
-    <li><strong>CLI</strong><span>yes</span></li>
-    <li><strong>evaluate</strong><span>yes</span></li>
-    <li><strong>npx launcher</strong><span>yes</span></li>
-  </ul>
-  <div class="evidence"><strong style="color:#dedbd2;font-size:12px;text-transform:uppercase;letter-spacing:.08em">Evidence</strong><div><code class="path-chip">src/review_sensei/providers/registry.py</code><code class="path-chip">src/review_sensei/providers/openai_compatible.py</code><code class="path-chip">.github/workflows/review-sensei-run.yml</code><code class="path-chip">.github/workflows/review-sensei-v6.yml</code><code class="path-chip">tests/test_openai_configuration.py</code><code class="path-chip">tests/test_v6_one_writer_runner.py</code><code class="path-chip">docs/installation.md</code><code class="path-chip">docs/public-contracts.md</code><code class="path-chip">docs/adr/0041-production-provider-adapters-and-per-stage-profiles.md</code></div></div>
-  <ul style="margin-top:12px;padding-left:18px"><li>Named fast-triage profile is an immutable CLI/evaluate preset; installed workflows select inference.backend: openai-compatible rather than --profile, and custom endpoints require unprofiled openai-compatible configuration.</li><li>The reusable workflow supports canonical openai-compatible settings with OPENAI_API_KEY; custom HTTPS endpoints require permission from the frozen trusted policy commit.</li><li>The npx launcher forwards argv to the Python CLI; local/CLI runs select it with --provider openai-compatible (or --profile fast-triage) plus OPENAI_API_KEY, whereas installed workflows select inference.backend: openai-compatible.</li></ul>
-</article>
-<article class="card">
-  <h3>OpenRouter</h3>
-  <div class="label-row"><span class="label positive">implemented on main</span><span class="label positive">available in distribution</span><span class="label positive">supported</span><span class="label warn">experimental</span></div>
-  <ul class="meta-list">
-    <li><strong>Provider</strong><span>openrouter</span></li>
-    <li><strong>Profile</strong><span>openrouter-sonnet / openrouter-gpt (CLI profiles)</span></li>
-    <li><strong>Destination</strong><span>https://openrouter.ai/api/v1 (remote)</span></li>
-    <li><strong>Model</strong><span>deepseek/deepseek-v4.1-flash</span></li>
-    <li><strong>Credential</strong><span>OPENROUTER_API_KEY</span></li>
-    <li><strong>Workflow</strong><span>inference.backend: openrouter · reusable workflow yes</span></li>
-  </ul>
-  <p>Installed workflows opt in with inference.backend: openrouter in .reviewsensei.yml and the repository OPENROUTER_API_KEY secret. The supported label applies to this hosted workflow path with allowlisted models only.</p>
-  <ul class="meta-list">
-    <li><strong>CLI</strong><span>yes</span></li>
-    <li><strong>evaluate</strong><span>yes</span></li>
-    <li><strong>npx launcher</strong><span>yes</span></li>
-  </ul>
-  <div class="evidence"><strong style="color:#dedbd2;font-size:12px;text-transform:uppercase;letter-spacing:.08em">Evidence</strong><div><code class="path-chip">src/review_sensei/providers/registry.py</code><code class="path-chip">src/review_sensei/providers/openrouter.py</code><code class="path-chip">src/review_sensei/providers/profiles.py</code><code class="path-chip">src/review_sensei/provider_config.py</code><code class="path-chip">packages/npm/cli/README.md</code><code class="path-chip">tests/test_cli.py</code><code class="path-chip">docs/installation.md</code><code class="path-chip">docs/data-handling.md</code><code class="path-chip">docs/adr/0045-openrouter-trusted-configuration.md</code></div></div>
-  <ul style="margin-top:12px;padding-left:18px"><li>Hosted OpenRouter accepts only the published allowlist in provider_config.HOSTED_OPENROUTER_DEFAULTS; the default model deepseek/deepseek-v4.1-flash is pinned to Morph with no fallback, data collection denied, and ZDR required.</li><li>CLI profiles openrouter-sonnet and openrouter-gpt remain unqualified and require --allow-unqualified-profile for live review; tests/test_cli.py covers the opt-in and fail-closed paths.</li><li>The npx launcher forwards argv to the Python CLI; reaching OpenRouter still requires explicit --provider openrouter (or --profile) plus OPENROUTER_API_KEY.</li><li>Hosted workflows reject allow_unqualified_profile=true; use the CLI for unqualified profile runs.</li></ul>
-</article>
-    </div>
+      <p class="lede">Find the primary reviewer or optional decision route you intend to use. Selection describes the fresh-install default, not your repository’s configuration.</p></div>
+    <section class="support">
+  <h2>Evidence by role</h2>
+  <p>Access to a review model does not enable decisions. Each column answers a different question; eligibility does not mean a model ran successfully. First-available release and deployment history are not established here.</p>
+  <dl class="snapshots"><dt>Source inspected</dt><dd><a href="https://github.com/malsabbagh/review-sensei/tree/99d4047a17b89323e30eb72de1c339660e1f50c1"><code>99d4047a17b89323e30eb72de1c339660e1f50c1</code></a></dd>
+    <dt>Published wheel inspected</dt><dd><a href="https://pypi.org/project/review-sensei/0.9.2/#files">review_sensei-0.9.2-py3-none-any.whl</a><br>SHA-256: <code>e306e2682b0754455ff109f79056217ac96a2101276ef73f277789bb827a8575</code>. Presence means adapter code in this wheel, not a live model test.</dd>
+    <dt>Signed workflow inspected</dt><dd><a href="https://api.github.com/repos/malsabbagh/review-sensei/git/tags/c04843abcbd30f7886cdadb9039b1b07d3847e2e">Signed v6 tag object</a> <code>c04843abcbd30f7886cdadb9039b1b07d3847e2e</code> at <a href="https://github.com/malsabbagh/review-sensei/blob/99d4047a17b89323e30eb72de1c339660e1f50c1/.github/workflows/review-sensei-v6.yml">99d4047a17b89323e30eb72de1c339660e1f50c1</a>. This snapshot does not follow later tag moves.</dd>
+  </dl>
+  <div class="matrix-scroll" role="region" aria-labelledby="role-evidence-caption" tabindex="0"><table>
+    <caption id="role-evidence-caption">Support evidence at these exact cutoffs</caption>
+    <thead><tr><th scope="col">Provider · role</th><th scope="col">Source</th><th scope="col">Published wheel</th><th scope="col">Signed workflow</th><th scope="col">Observed hosted qualification</th></tr></thead>
+    <tbody><tr><th scope="row"><a href="/providers/#ollama-local-primary">Ollama (local) · primary</a></th><td><a href="https://github.com/malsabbagh/review-sensei/blob/99d4047a17b89323e30eb72de1c339660e1f50c1/src/review_sensei/providers/ollama.py">Implemented</a></td><td>Present</td><td>Eligible</td><td>Unverified</td></tr><tr><th scope="row"><a href="/providers/#ollama-local-decision">Ollama (local) · decision</a></th><td><a href="https://github.com/malsabbagh/review-sensei/blob/99d4047a17b89323e30eb72de1c339660e1f50c1/src/review_sensei/providers/decision.py">Implemented</a></td><td>Present</td><td>Eligible</td><td>Unverified</td></tr><tr><th scope="row"><a href="/providers/#ollama-cloud-primary">Ollama Cloud · primary</a></th><td><a href="https://github.com/malsabbagh/review-sensei/blob/99d4047a17b89323e30eb72de1c339660e1f50c1/src/review_sensei/providers/ollama.py">Implemented</a></td><td>Present</td><td>Eligible</td><td>Unverified</td></tr><tr><th scope="row"><a href="/providers/#ollama-cloud-decision">Ollama Cloud · decision</a></th><td><a href="https://github.com/malsabbagh/review-sensei/blob/99d4047a17b89323e30eb72de1c339660e1f50c1/src/review_sensei/providers/decision.py">Implemented</a></td><td>Absent</td><td>Eligible</td><td>Unverified</td></tr><tr><th scope="row"><a href="/providers/#openai-compatible-primary">OpenAI-compatible · primary</a></th><td><a href="https://github.com/malsabbagh/review-sensei/blob/99d4047a17b89323e30eb72de1c339660e1f50c1/src/review_sensei/providers/openai_compatible.py">Implemented</a></td><td>Present</td><td>Eligible</td><td>Unverified</td></tr><tr><th scope="row"><a href="/providers/#openai-compatible-decision">OpenAI-compatible · decision</a></th><td><a href="https://github.com/malsabbagh/review-sensei/blob/99d4047a17b89323e30eb72de1c339660e1f50c1/src/review_sensei/providers/decision.py">Implemented</a></td><td>Absent</td><td>Eligible</td><td>Unverified</td></tr><tr><th scope="row"><a href="/providers/#openrouter-primary">OpenRouter · primary</a></th><td><a href="https://github.com/malsabbagh/review-sensei/blob/99d4047a17b89323e30eb72de1c339660e1f50c1/src/review_sensei/providers/openrouter.py">Implemented</a></td><td>Present</td><td>Eligible</td><td>Unverified</td></tr><tr><th scope="row"><a href="/providers/#openrouter-decision">OpenRouter · decision</a></th><td><a href="https://github.com/malsabbagh/review-sensei/blob/99d4047a17b89323e30eb72de1c339660e1f50c1/src/review_sensei/providers/decision.py">Implemented</a></td><td>Present</td><td>Eligible</td><td>Unverified</td></tr><tr><th scope="row"><a href="/providers/#gemini-primary">Google Gemini · primary</a></th><td><a href="https://github.com/malsabbagh/review-sensei/blob/99d4047a17b89323e30eb72de1c339660e1f50c1/src/review_sensei/providers/gemini.py">Implemented</a></td><td>Absent</td><td>No route</td><td>Unverified</td></tr><tr><th scope="row"><a href="/providers/#gemini-decision">Google Gemini · decision</a></th><td><a href="https://github.com/malsabbagh/review-sensei/blob/99d4047a17b89323e30eb72de1c339660e1f50c1/src/review_sensei/providers/gemini_decision.py">Implemented</a></td><td>Absent</td><td>No route</td><td>Unverified</td></tr></tbody></table></div>
+  <p>Unverified means no matching qualification evidence is recorded, not that the provider failed. Qualification needs a hosted run that met the expected behavior for its role. Transport success, a CLI call, or an overall PR approval is not enough.</p>
+</section>
+    <h2>Configuration and limits</h2><div class="grid provider-grid"><article class="card" id="ollama-local-primary"><h3>Ollama (local) · primary</h3><ul class="meta-list"><li><strong>Adapter</strong><span>ollama</span></li><li><strong>Profile</strong><span>local-private</span></li><li><strong>Model/example</strong><span>qwen3.5:4b</span></li><li><strong>Destination</strong><span>http://127.0.0.1:11434/api</span></li><li><strong>Credential name</strong><span>None</span></li><li><strong>Selection</strong><span>default</span></li></ul><p>Default setup uses a loopback Ollama server with a local model; no automatic network fallback.</p></article><article class="card" id="ollama-local-decision"><h3>Ollama (local) · decision</h3><ul class="meta-list"><li><strong>Adapter</strong><span>ollama</span></li><li><strong>Profile</strong><span>No named preset</span></li><li><strong>Model/example</strong><span>qwen3.5:4b</span></li><li><strong>Destination</strong><span>http://127.0.0.1:11434/api/generate</span></li><li><strong>Credential name</strong><span>None</span></li><li><strong>Selection</strong><span>opt-in</span></li></ul><p>Explicitly choose an installed model. Hosted decisions need the local runner; loopback cannot attest how the server is operated.</p></article><article class="card" id="ollama-cloud-primary"><h3>Ollama Cloud · primary</h3><ul class="meta-list"><li><strong>Adapter</strong><span>ollama</span></li><li><strong>Profile</strong><span>deep-verification</span></li><li><strong>Model/example</strong><span>deepseek-v4.1-flash:cloud</span></li><li><strong>Destination</strong><span>https://ollama.com/api</span></li><li><strong>Credential name</strong><span>OLLAMA_API_KEY</span></li><li><strong>Selection</strong><span>opt-in</span></li></ul><p>Select cloud-ollama and supply the named secret. Cloud egress is opt-in.</p></article><article class="card" id="ollama-cloud-decision"><h3>Ollama Cloud · decision</h3><ul class="meta-list"><li><strong>Adapter</strong><span>cloud-ollama</span></li><li><strong>Profile</strong><span>No named preset</span></li><li><strong>Model/example</strong><span>clef</span></li><li><strong>Destination</strong><span>https://ollama.com/v1/systemone</span></li><li><strong>Credential name</strong><span>OLLAMA_API_KEY</span></li><li><strong>Selection</strong><span>opt-in</span></li></ul><p>Hosted use requires cloud-ollama primary, matching HTTPS origin and secret. Use clef directly, not clef:cloud; a local replay is not hosted qualification.</p></article><article class="card" id="openai-compatible-primary"><h3>OpenAI-compatible · primary</h3><ul class="meta-list"><li><strong>Adapter</strong><span>openai-compatible</span></li><li><strong>Profile</strong><span>fast-triage</span></li><li><strong>Model/example</strong><span>gpt-4o-mini</span></li><li><strong>Destination</strong><span>https://api.openai.com/v1</span></li><li><strong>Credential name</strong><span>OPENAI_API_KEY</span></li><li><strong>Selection</strong><span>opt-in</span></li></ul><p>A custom hosted HTTPS origin needs explicit trusted policy. The primary adapter is not evidence for native OpenAI Decisions.</p></article><article class="card" id="openai-compatible-decision"><h3>OpenAI-compatible · decision</h3><ul class="meta-list"><li><strong>Adapter</strong><span>openai</span></li><li><strong>Profile</strong><span>No named preset</span></li><li><strong>Model/example</strong><span>gpt-6-luna</span></li><li><strong>Destination</strong><span>https://api.openai.com/v1/decisions</span></li><li><strong>Credential name</strong><span>OPENAI_API_KEY</span></li><li><strong>Selection</strong><span>opt-in</span></li></ul><p>Native OpenAI only: hosted decisions require the official origin and the same named credential as the primary. This does not qualify third-party compatible endpoints.</p></article><article class="card" id="openrouter-primary"><h3>OpenRouter · primary</h3><ul class="meta-list"><li><strong>Adapter</strong><span>openrouter</span></li><li><strong>Profile</strong><span>No named preset</span></li><li><strong>Model/example</strong><span>deepseek/deepseek-v4.1-flash</span></li><li><strong>Destination</strong><span>https://openrouter.ai/api/v1</span></li><li><strong>Credential name</strong><span>OPENROUTER_API_KEY</span></li><li><strong>Selection</strong><span>opt-in</span></li></ul><p>Hosted default pins Morph, denies data collection, requires ZDR and disallows fallbacks. The openrouter-sonnet/openrouter-gpt CLI presets are experimental and do not inherit that eligibility.</p></article><article class="card" id="openrouter-decision"><h3>OpenRouter · decision</h3><ul class="meta-list"><li><strong>Adapter</strong><span>openrouter</span></li><li><strong>Profile</strong><span>No named preset</span></li><li><strong>Model/example</strong><span>typesafe/jev-1.13</span></li><li><strong>Destination</strong><span>https://openrouter.ai/api/v1/systemone</span></li><li><strong>Credential name</strong><span>OPENROUTER_API_KEY</span></li><li><strong>Selection</strong><span>opt-in</span></li></ul><p>Opt-in example, not a qualified model. Hosted routing requires a matching OpenRouter review credential, explicit upstream (here typesafe), ZDR, denied data collection and no fallback.</p></article><article class="card" id="gemini-primary"><h3>Google Gemini · primary</h3><ul class="meta-list"><li><strong>Adapter</strong><span>gemini</span></li><li><strong>Profile</strong><span>No named preset</span></li><li><strong>Model/example</strong><span>gemini-3.8-flash</span></li><li><strong>Destination</strong><span>https://generativelanguage.googleapis.com/v1beta</span></li><li><strong>Credential name</strong><span>GEMINI_API_KEY</span></li><li><strong>Selection</strong><span>opt-in</span></li></ul><p>CLI generateContent route. No Gemini credential route in this signed GitHub workflow.</p></article><article class="card" id="gemini-decision"><h3>Google Gemini · decision</h3><ul class="meta-list"><li><strong>Adapter</strong><span>gemini</span></li><li><strong>Profile</strong><span>No named preset</span></li><li><strong>Model/example</strong><span>gemini-decision-1</span></li><li><strong>Destination</strong><span>https://generativelanguage.googleapis.com/v1beta/decisions</span></li><li><strong>Credential name</strong><span>DECISION_GEMINI_KEY</span></li><li><strong>Selection</strong><span>opt-in</span></li></ul><p>Named CLI credential (example). The signed workflow rejects Gemini for either role before inference.</p></article></div>
   </div>
 </section>
 </main>

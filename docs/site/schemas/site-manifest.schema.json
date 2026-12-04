@@ -4,11 +4,17 @@
   "title": "ReviewSensei site manifest",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_version", "last_updated", "release_facts", "providers"],
+  "required": [
+    "schema_version",
+    "last_updated",
+    "release_facts",
+    "providers",
+    "support_snapshot"
+  ],
   "properties": {
     "schema_version": {
       "type": "string",
-      "const": "1.0"
+      "const": "2.0"
     },
     "last_updated": {
       "type": "string",
@@ -76,25 +82,98 @@
       "items": {
         "$ref": "#/$defs/provider_entry"
       }
+    },
+    "support_snapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source_commit",
+        "wheel",
+        "workflow"
+      ],
+      "properties": {
+        "source_commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "wheel": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "project",
+                "version",
+                "filename",
+                "sha256"
+              ],
+              "properties": {
+                "project": {
+                  "const": "review-sensei"
+                },
+                "version": {
+                  "type": "string",
+                  "pattern": "^\\d+\\.\\d+\\.\\d+$"
+                },
+                "filename": {
+                  "type": "string",
+                  "pattern": "^review_sensei-[0-9.]+-py3-none-any\\.whl$"
+                },
+                "sha256": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                }
+              }
+            }
+          ]
+        },
+        "workflow": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "tag",
+                "tag_object",
+                "commit",
+                "path"
+              ],
+              "properties": {
+                "tag": {
+                  "const": "v6"
+                },
+                "tag_object": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$"
+                },
+                "commit": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$"
+                },
+                "path": {
+                  "const": ".github/workflows/review-sensei-v6.yml"
+                }
+              }
+            }
+          ]
+        }
+      }
     }
   },
   "$defs": {
-    "status_label": {
-      "type": "string",
-      "enum": [
-        "implemented-on-main",
-        "available-in-distribution",
-        "experimental",
-        "supported",
-        "not-implemented",
-        "planned",
-        "source-only"
-      ]
-    },
     "workflow_reference": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "path"],
+      "required": [
+        "name",
+        "path"
+      ],
       "properties": {
         "name": {
           "type": "string",
@@ -119,14 +198,18 @@
       "required": [
         "id",
         "title",
-        "provider",
-        "inference_destination",
+        "role",
+        "adapter",
+        "model",
+        "profile",
+        "destination",
         "credential_ref",
-        "engine_support",
-        "workflow_support",
-        "status_labels",
-        "evidence",
-        "limitations"
+        "selection",
+        "source_path",
+        "wheel_contains_route",
+        "hosted_route",
+        "qualification",
+        "limitation"
       ],
       "properties": {
         "id": {
@@ -137,85 +220,152 @@
           "type": "string",
           "minLength": 1
         },
-        "provider": {
+        "role": {
+          "enum": [
+            "primary",
+            "decision"
+          ]
+        },
+        "adapter": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+        },
+        "model": {
           "type": "string",
           "minLength": 1
         },
         "profile": {
-          "type": ["string", "null"],
-          "minLength": 1
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-z][a-z0-9-]*$"
         },
-        "inference_destination": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["endpoint_scope", "base_url"],
-          "properties": {
-            "endpoint_scope": {
-              "type": "string",
-              "enum": ["local", "remote"]
-            },
-            "base_url": {
-              "type": "string",
-              "minLength": 1
-            },
-            "default_model": {
-              "type": ["string", "null"]
-            }
-          }
+        "destination": {
+          "type": "string",
+          "pattern": "^(?:https://[A-Za-z0-9.-]+(?::[0-9]+)?|http://127\\.0\\.0\\.1:[0-9]+)(?:/[^\\s?#]*)?$"
         },
         "credential_ref": {
-          "type": ["string", "null"],
-          "minLength": 1
-        },
-        "engine_support": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["cli", "evaluate", "npx_launcher"],
-          "properties": {
-            "cli": { "type": "boolean" },
-            "evaluate": { "type": "boolean" },
-            "npx_launcher": { "type": "boolean" }
-          }
-        },
-        "workflow_support": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["reusable_workflow", "notes"],
-          "properties": {
-            "reusable_workflow": { "type": "boolean" },
-            "provider_mode": {
-              "type": ["string", "null"]
+          "anyOf": [
+            {
+              "type": "null"
             },
-            "notes": {
+            {
               "type": "string",
-              "minLength": 1
+              "pattern": "^[A-Z][A-Z0-9_]*$"
             }
-          }
+          ]
         },
-        "status_labels": {
-          "type": "array",
-          "minItems": 1,
-          "items": {
-            "$ref": "#/$defs/status_label"
-          },
-          "uniqueItems": true
+        "selection": {
+          "enum": [
+            "default",
+            "opt-in"
+          ]
         },
-        "evidence": {
-          "type": "array",
-          "minItems": 1,
-          "items": {
-            "type": "string",
-            "minLength": 1
-          },
-          "uniqueItems": true
+        "source_path": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^(?!.*(?:^|/)\\.\\.(?:/|$))(?!/)[A-Za-z0-9_./-]+$"
+            }
+          ]
         },
-        "limitations": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "minLength": 1
-          },
-          "uniqueItems": true
+        "wheel_contains_route": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "hosted_route": {
+          "enum": [
+            "eligible",
+            "not-routed",
+            "unverified"
+          ]
+        },
+        "qualification": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "run_id",
+                "run_attempt",
+                "workflow_commit",
+                "config_sha256",
+                "role",
+                "model",
+                "destination",
+                "adapter",
+                "profile",
+                "credential_ref"
+              ],
+              "properties": {
+                "run_id": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "run_attempt": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "workflow_commit": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$"
+                },
+                "config_sha256": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                },
+                "role": {
+                  "enum": [
+                    "primary",
+                    "decision"
+                  ]
+                },
+                "model": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "destination": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "adapter": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+                },
+                "profile": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "pattern": "^[a-z][a-z0-9-]*$"
+                },
+                "credential_ref": {
+                  "anyOf": [
+                    {
+                      "type": "null"
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^[A-Z][A-Z0-9_]*$"
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "limitation": {
+          "type": "string",
+          "minLength": 1
         }
       }
     }

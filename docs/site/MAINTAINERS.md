@@ -17,20 +17,36 @@ For a change to the setup routes, run the [onboarding browser regression](../../
 
 ## Update checklist
 
-1. Read `src/review_sensei/providers/registry.py` and `profiles.py` before
-   changing provider labels. Only registered adapters may claim
-   `implemented-on-main`.
-2. Keep `release_facts.version` and `release_facts.tag` aligned with
-   `pyproject.toml` and `packages/npm/cli/package.json`.
-3. Use conservative status labels. A provider is **shipped** only when its
-   registry key is registered and at least one engine surface (`cli`,
-   `evaluate`, or `npx_launcher`) is enabled. Shipped providers must include
-   `implemented-on-main`. Workflow-enabled shipped providers must also include
-   `supported`; CLI-only shipped providers must include
-   `available-in-distribution` instead. Unshipped providers (including
-   source-only adapters) must stay `not-implemented` and must not be labeled
-   `supported`.
-4. Point `evidence` entries at repository paths that exist on main.
+1. Add one row per provider route and role. A primary reviewer generates findings;
+   a decision adapter evaluates candidates and is always opt-in. Record the
+   model, named profile (null for explicit configuration), destination, credential **name** (never the key), and limitation.
+   `source_path` refers to the adapter in the inspected source commit; null means unknown.
+2. Schema 2 replaces `status_labels`, `engine_support` and `workflow_support`. In the
+   existing manifest, `support_snapshot` pins the source SHA, core wheel filename,
+   version and SHA-256, and the signed workflow's tag object and peeled commit.
+   Either release identity may be null when unverified; leave all dependent
+   status cells unverified in that case. Keep this separate from `release_facts`:
+   a site/package version is not a qualification, a first-available release,
+   or a tag promotion.
+3. Inspect the actual wheel from the official versioned package index, compare
+   its SHA-256, then inspect the adapter/registry and endpoint **for that role**.
+   Mark `wheel_contains_route` true, false (inspected and absent), or null (unverified).
+   Inspect the signed tag's exact workflow and frozen routing/secret policy
+   before setting `hosted_route` to eligible or not-routed. Use unverified
+   otherwise. See `src/review_sensei/providers/{registry,profiles,decision}.py`,
+   `src/review_sensei/decision_configuration.py`, `docs/review-decisions.md` and
+   the pinned workflow for these distinct registries and policy. Neither
+   presence nor eligibility promises a model is available.
+4. Leave `qualification` null unless a real hosted run for that exact role and
+   destination meets the expected review/decision behavior. Record the adapter,
+   model, profile, named credential, workflow commit, configuration digest,
+   run and attempt. A successful transport call alone does not qualify a role;
+   neither does a replay, mock, local CLI result, or green overall CI.
+   Check binding before adding a reference; the validator checks its structure
+   and consistency, not the authenticity of external evidence (see
+   [#125](https://github.com/malsabbagh/review-sensei/issues/125)). Do not add a
+   blanket “supported” badge. Keep source/distribution/hosted/observed facts
+   independent and don't infer first-release or deployment history.
 5. Run:
 
    ```bash
@@ -77,8 +93,7 @@ environment approval, that job uses the pinned trusted default-branch helper
 to recheck the cutoff and newer-release high-water mark immediately before
 deploying. Main and
 released docs may intentionally differ: provider facts on the site describe
-the released source, even when their source manifest label is
-`implemented-on-main`.
+the explicitly recorded evidence cutoffs, not a claim that every role is qualified.
 
 See [the release docs procedure](../releasing.md#tag-driven-documentation-starting-with-0617)
 for bootstrap, retry, supersession, historical snapshots and rollback policy.

@@ -1,6 +1,6 @@
 {
-  "schema_version": "1.0",
-  "last_updated": "2026-12-02",
+  "schema_version": "2.0",
+  "last_updated": "2026-12-04",
   "release_facts": {
     "version": "0.9.2",
     "tag": "v0.9.2",
@@ -41,165 +41,179 @@
   },
   "providers": [
     {
-      "id": "ollama-local",
+      "id": "ollama-local-primary",
       "title": "Ollama (local)",
-      "provider": "ollama",
+      "role": "primary",
+      "adapter": "ollama",
+      "model": "qwen3.5:4b",
       "profile": "local-private",
-      "inference_destination": {
-        "endpoint_scope": "local",
-        "base_url": "http://127.0.0.1:11434/api",
-        "default_model": "qwen3.5:4b"
-      },
+      "destination": "http://127.0.0.1:11434/api",
       "credential_ref": null,
-      "engine_support": {
-        "cli": true,
-        "evaluate": true,
-        "npx_launcher": true
-      },
-      "workflow_support": {
-        "reusable_workflow": true,
-        "provider_mode": "local-ollama",
-        "notes": "Default installed workflow path: inference.backend: local-ollama in .reviewsensei.yml, with the packaged local model unless inference.model names another one."
-      },
-      "status_labels": [
-        "implemented-on-main",
-        "available-in-distribution",
-        "supported"
-      ],
-      "evidence": [
-        "src/review_sensei/providers/registry.py",
-        "src/review_sensei/providers/profiles.py",
-        "docs/installation.md"
-      ],
-      "limitations": [
-        "Requires a reachable local Ollama runner on loopback.",
-        "No bearer credential is used for the default local-private profile."
-      ]
+      "selection": "default",
+      "source_path": "src/review_sensei/providers/ollama.py",
+      "wheel_contains_route": true,
+      "hosted_route": "eligible",
+      "qualification": null,
+      "limitation": "Default setup uses a loopback Ollama server with a local model; no automatic network fallback."
     },
     {
-      "id": "ollama-cloud",
+      "id": "ollama-local-decision",
+      "title": "Ollama (local)",
+      "role": "decision",
+      "adapter": "ollama",
+      "model": "qwen3.5:4b",
+      "profile": null,
+      "destination": "http://127.0.0.1:11434/api/generate",
+      "credential_ref": null,
+      "selection": "opt-in",
+      "source_path": "src/review_sensei/providers/decision.py",
+      "wheel_contains_route": true,
+      "hosted_route": "eligible",
+      "qualification": null,
+      "limitation": "Explicitly choose an installed model. Hosted decisions need the local runner; loopback cannot attest how the server is operated."
+    },
+    {
+      "id": "ollama-cloud-primary",
       "title": "Ollama Cloud",
-      "provider": "ollama",
+      "role": "primary",
+      "adapter": "ollama",
+      "model": "deepseek-v4.1-flash:cloud",
       "profile": "deep-verification",
-      "inference_destination": {
-        "endpoint_scope": "remote",
-        "base_url": "https://ollama.com/api",
-        "default_model": "deepseek-v4.1-flash:cloud"
-      },
+      "destination": "https://ollama.com/api",
       "credential_ref": "OLLAMA_API_KEY",
-      "engine_support": {
-        "cli": true,
-        "evaluate": true,
-        "npx_launcher": true
-      },
-      "workflow_support": {
-        "reusable_workflow": true,
-        "provider_mode": "cloud-ollama",
-        "notes": "Installed workflows opt in with inference.backend: cloud-ollama in .reviewsensei.yml and the repository OLLAMA_API_KEY secret."
-      },
-      "status_labels": [
-        "implemented-on-main",
-        "available-in-distribution",
-        "supported"
-      ],
-      "evidence": [
-        "src/review_sensei/providers/registry.py",
-        "src/review_sensei/providers/profiles.py",
-        "docs/installation.md",
-        "docs/data-handling.md"
-      ],
-      "limitations": [
-        "Requires a provisioned Ollama Cloud account and OLLAMA_API_KEY.",
-        "Cloud egress is explicit opt-in; local runs cannot silently fail over to Ollama Cloud."
-      ]
+      "selection": "opt-in",
+      "source_path": "src/review_sensei/providers/ollama.py",
+      "wheel_contains_route": true,
+      "hosted_route": "eligible",
+      "qualification": null,
+      "limitation": "Select cloud-ollama and supply the named secret. Cloud egress is opt-in."
     },
     {
-      "id": "openai-compatible",
+      "id": "ollama-cloud-decision",
+      "title": "Ollama Cloud",
+      "role": "decision",
+      "adapter": "cloud-ollama",
+      "model": "clef",
+      "profile": null,
+      "destination": "https://ollama.com/v1/systemone",
+      "credential_ref": "OLLAMA_API_KEY",
+      "selection": "opt-in",
+      "source_path": "src/review_sensei/providers/decision.py",
+      "wheel_contains_route": false,
+      "hosted_route": "eligible",
+      "qualification": null,
+      "limitation": "Hosted use requires cloud-ollama primary, matching HTTPS origin and secret. Use clef directly, not clef:cloud; a local replay is not hosted qualification."
+    },
+    {
+      "id": "openai-compatible-primary",
       "title": "OpenAI-compatible",
-      "provider": "openai-compatible",
-      "profile": "fast-triage (CLI profile)",
-      "inference_destination": {
-        "endpoint_scope": "remote",
-        "base_url": "https://api.openai.com/v1",
-        "default_model": "gpt-4o-mini"
-      },
+      "role": "primary",
+      "adapter": "openai-compatible",
+      "model": "gpt-4o-mini",
+      "profile": "fast-triage",
+      "destination": "https://api.openai.com/v1",
       "credential_ref": "OPENAI_API_KEY",
-      "engine_support": {
-        "cli": true,
-        "evaluate": true,
-        "npx_launcher": true
-      },
-      "workflow_support": {
-        "reusable_workflow": true,
-        "provider_mode": "openai-compatible",
-        "notes": "Installed workflows opt in with inference.backend: openai-compatible in .reviewsensei.yml and the repository OPENAI_API_KEY secret."
-      },
-      "status_labels": [
-        "implemented-on-main",
-        "available-in-distribution",
-        "supported"
-      ],
-      "evidence": [
-        "src/review_sensei/providers/registry.py",
-        "src/review_sensei/providers/openai_compatible.py",
-        ".github/workflows/review-sensei-run.yml",
-        ".github/workflows/review-sensei-v6.yml",
-        "tests/test_openai_configuration.py",
-        "tests/test_v6_one_writer_runner.py",
-        "docs/installation.md",
-        "docs/public-contracts.md",
-        "docs/adr/0041-production-provider-adapters-and-per-stage-profiles.md"
-      ],
-      "limitations": [
-        "Named fast-triage profile is an immutable CLI/evaluate preset; installed workflows select inference.backend: openai-compatible rather than --profile, and custom endpoints require unprofiled openai-compatible configuration.",
-        "The reusable workflow supports canonical openai-compatible settings with OPENAI_API_KEY; custom HTTPS endpoints require permission from the frozen trusted policy commit.",
-        "The npx launcher forwards argv to the Python CLI; local/CLI runs select it with --provider openai-compatible (or --profile fast-triage) plus OPENAI_API_KEY, whereas installed workflows select inference.backend: openai-compatible."
-      ]
+      "selection": "opt-in",
+      "source_path": "src/review_sensei/providers/openai_compatible.py",
+      "wheel_contains_route": true,
+      "hosted_route": "eligible",
+      "qualification": null,
+      "limitation": "A custom hosted HTTPS origin needs explicit trusted policy. The primary adapter is not evidence for native OpenAI Decisions."
     },
     {
-      "id": "openrouter",
+      "id": "openai-compatible-decision",
+      "title": "OpenAI-compatible",
+      "role": "decision",
+      "adapter": "openai",
+      "model": "gpt-6-luna",
+      "profile": null,
+      "destination": "https://api.openai.com/v1/decisions",
+      "credential_ref": "OPENAI_API_KEY",
+      "selection": "opt-in",
+      "source_path": "src/review_sensei/providers/decision.py",
+      "wheel_contains_route": false,
+      "hosted_route": "eligible",
+      "qualification": null,
+      "limitation": "Native OpenAI only: hosted decisions require the official origin and the same named credential as the primary. This does not qualify third-party compatible endpoints."
+    },
+    {
+      "id": "openrouter-primary",
       "title": "OpenRouter",
-      "provider": "openrouter",
-      "profile": "openrouter-sonnet / openrouter-gpt (CLI profiles)",
-      "inference_destination": {
-        "endpoint_scope": "remote",
-        "base_url": "https://openrouter.ai/api/v1",
-        "default_model": "deepseek/deepseek-v4.1-flash"
-      },
+      "role": "primary",
+      "adapter": "openrouter",
+      "model": "deepseek/deepseek-v4.1-flash",
+      "profile": null,
+      "destination": "https://openrouter.ai/api/v1",
       "credential_ref": "OPENROUTER_API_KEY",
-      "engine_support": {
-        "cli": true,
-        "evaluate": true,
-        "npx_launcher": true
-      },
-      "workflow_support": {
-        "reusable_workflow": true,
-        "provider_mode": "openrouter",
-        "notes": "Installed workflows opt in with inference.backend: openrouter in .reviewsensei.yml and the repository OPENROUTER_API_KEY secret. The supported label applies to this hosted workflow path with allowlisted models only."
-      },
-      "status_labels": [
-        "implemented-on-main",
-        "available-in-distribution",
-        "supported",
-        "experimental"
-      ],
-      "evidence": [
-        "src/review_sensei/providers/registry.py",
-        "src/review_sensei/providers/openrouter.py",
-        "src/review_sensei/providers/profiles.py",
-        "src/review_sensei/provider_config.py",
-        "packages/npm/cli/README.md",
-        "tests/test_cli.py",
-        "docs/installation.md",
-        "docs/data-handling.md",
-        "docs/adr/0045-openrouter-trusted-configuration.md"
-      ],
-      "limitations": [
-        "Hosted OpenRouter accepts only the published allowlist in provider_config.HOSTED_OPENROUTER_DEFAULTS; the default model deepseek/deepseek-v4.1-flash is pinned to Morph with no fallback, data collection denied, and ZDR required.",
-        "CLI profiles openrouter-sonnet and openrouter-gpt remain unqualified and require --allow-unqualified-profile for live review; tests/test_cli.py covers the opt-in and fail-closed paths.",
-        "The npx launcher forwards argv to the Python CLI; reaching OpenRouter still requires explicit --provider openrouter (or --profile) plus OPENROUTER_API_KEY.",
-        "Hosted workflows reject allow_unqualified_profile=true; use the CLI for unqualified profile runs."
-      ]
+      "selection": "opt-in",
+      "source_path": "src/review_sensei/providers/openrouter.py",
+      "wheel_contains_route": true,
+      "hosted_route": "eligible",
+      "qualification": null,
+      "limitation": "Hosted default pins Morph, denies data collection, requires ZDR and disallows fallbacks. The openrouter-sonnet/openrouter-gpt CLI presets are experimental and do not inherit that eligibility."
+    },
+    {
+      "id": "openrouter-decision",
+      "title": "OpenRouter",
+      "role": "decision",
+      "adapter": "openrouter",
+      "model": "typesafe/jev-1.13",
+      "profile": null,
+      "destination": "https://openrouter.ai/api/v1/systemone",
+      "credential_ref": "OPENROUTER_API_KEY",
+      "selection": "opt-in",
+      "source_path": "src/review_sensei/providers/decision.py",
+      "wheel_contains_route": true,
+      "hosted_route": "eligible",
+      "qualification": null,
+      "limitation": "Opt-in example, not a qualified model. Hosted routing requires a matching OpenRouter review credential, explicit upstream (here typesafe), ZDR, denied data collection and no fallback."
+    },
+    {
+      "id": "gemini-primary",
+      "title": "Google Gemini",
+      "role": "primary",
+      "adapter": "gemini",
+      "model": "gemini-3.8-flash",
+      "profile": null,
+      "destination": "https://generativelanguage.googleapis.com/v1beta",
+      "credential_ref": "GEMINI_API_KEY",
+      "selection": "opt-in",
+      "source_path": "src/review_sensei/providers/gemini.py",
+      "wheel_contains_route": false,
+      "hosted_route": "not-routed",
+      "qualification": null,
+      "limitation": "CLI generateContent route. No Gemini credential route in this signed GitHub workflow."
+    },
+    {
+      "id": "gemini-decision",
+      "title": "Google Gemini",
+      "role": "decision",
+      "adapter": "gemini",
+      "model": "gemini-decision-1",
+      "profile": null,
+      "destination": "https://generativelanguage.googleapis.com/v1beta/decisions",
+      "credential_ref": "DECISION_GEMINI_KEY",
+      "selection": "opt-in",
+      "source_path": "src/review_sensei/providers/gemini_decision.py",
+      "wheel_contains_route": false,
+      "hosted_route": "not-routed",
+      "qualification": null,
+      "limitation": "Named CLI credential (example). The signed workflow rejects Gemini for either role before inference."
     }
-  ]
+  ],
+  "support_snapshot": {
+    "source_commit": "99d4047a17b89323e30eb72de1c339660e1f50c1",
+    "wheel": {
+      "project": "review-sensei",
+      "version": "0.9.2",
+      "filename": "review_sensei-0.9.2-py3-none-any.whl",
+      "sha256": "e306e2682b0754455ff109f79056217ac96a2101276ef73f277789bb827a8575"
+    },
+    "workflow": {
+      "tag": "v6",
+      "tag_object": "c04843abcbd30f7886cdadb9039b1b07d3847e2e",
+      "commit": "99d4047a17b89323e30eb72de1c339660e1f50c1",
+      "path": ".github/workflows/review-sensei-v6.yml"
+    }
+  }
 }

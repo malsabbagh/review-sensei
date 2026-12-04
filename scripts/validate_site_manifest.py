@@ -10,6 +10,7 @@ import sys
 import tomllib
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from jsonschema import Draft202012Validator, ValidationError
 
@@ -18,11 +19,6 @@ DEFAULT_MANIFEST = ROOT / "docs" / "site" / "data" / "site-manifest.json"
 DEFAULT_SCHEMA = ROOT / "docs" / "site" / "schemas" / "site-manifest.schema.json"
 NPM_LAUNCHER_RELATIVE = Path("packages") / "npm" / "cli" / "package.json"
 REGISTRY_RELATIVE_PATH = Path("src") / "review_sensei" / "providers" / "registry.py"
-
-UNSUPPORTED_USER_FACING_LABELS = frozenset({"supported", "available-in-distribution"})
-UNSHIPPED_STATUS_LABELS = frozenset(
-    {"not-implemented", "planned", "source-only", "experimental"}
-)
 
 
 class SiteManifestError(ValueError):
@@ -103,12 +99,15 @@ def validate_schema(document: Any, schema: dict[str, Any]) -> None:
 def validate_evidence_paths(root: Path, document: dict[str, Any]) -> None:
     missing: list[str] = []
     for entry in document["providers"]:
-        for path_text in entry["evidence"]:
-            if not (root / path_text).exists():
-                missing.append(path_text)
+        path_text = entry["source_path"]
+        if path_text is not None and not (root / path_text).is_file():
+            missing.append(path_text)
+    workflow = document["support_snapshot"]["workflow"]
+    if workflow is not None and not (root / workflow["path"]).is_file():
+        missing.append(workflow["path"])
     release = document["release_facts"]
     for reference in release["workflow_references"]:
-        if not (root / reference["path"]).exists():
+        if not (root / reference["path"]).is_file():
             missing.append(reference["path"])
     for path_text in release.get("documentation", ()):
         if not (root / path_text).exists():
@@ -153,62 +152,103 @@ def validate_release_alignment(root: Path, document: dict[str, Any]) -> None:
         )
 
 
-def _provider_is_shipped(entry: dict[str, Any], registered: frozenset[str]) -> bool:
-    engine = entry["engine_support"]
-    return entry["provider"] in registered and any(
-        bool(engine.get(surface)) for surface in ("cli", "evaluate", "npx_launcher")
-    )
+def _declared_decision_names(path: Path) -> set[str]:
+    # Decision adapters referenced by the site declare a literal class name
+    # field. Like the primary registry check, this is a source sanity check;
+    # it does not import candidate code or establish package/run provenance.
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, SyntaxError) as exc:
+        raise SiteManifestError("could not inspect decision adapter source") from exc
+    return {
+        value.value
+        for cls in tree.body
+        if isinstance(cls, ast.ClassDef)
+        for node in cls.body
+        if isinstance(node, (ast.Assign, ast.AnnAssign))
+        for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
+        if isinstance(target, ast.Name) and target.id == "name"
+        if isinstance(value := node.value, ast.Constant)
+        and isinstance(value.value, str)
+    }
 
 
 def validate_provider_consistency(root: Path, document: dict[str, Any]) -> None:
+    # Registry membership is a source fact for primary providers, never evidence
+    # about a wheel, the signed workflow, a different role, or a real model run.
     registered = registered_provider_names(root)
+    snapshot = document["support_snapshot"]
+    wheel = snapshot["wheel"]
+    workflow = snapshot["workflow"]
+    if (
+        wheel is not None
+        and wheel["filename"] != f"review_sensei-{wheel['version']}-py3-none-any.whl"
+    ):
+        raise SiteManifestError("package filename does not match its pinned version")
+    decision_names: dict[Path, set[str]] = {}
     seen_ids: set[str] = set()
+    seen_routes: set[tuple[Any, ...]] = set()
     for entry in document["providers"]:
-        provider_id = entry["id"]
-        provider = entry["provider"]
-        labels = set(entry["status_labels"])
-
-        if provider_id in seen_ids:
-            raise SiteManifestError(f"duplicate provider id {provider_id!r}")
-        seen_ids.add(provider_id)
-
-        if provider not in registered:
+        key, role = entry["id"], entry["role"]
+        if key in seen_ids:
+            raise SiteManifestError(f"duplicate provider role id {key!r}")
+        seen_ids.add(key)
+        identity_fields = (
+            "role",
+            "adapter",
+            "profile",
+            "model",
+            "destination",
+            "credential_ref",
+        )
+        identity = tuple(entry[field] for field in identity_fields)
+        # The schema restricts URL shape (including no userinfo/query); parsing
+        # also rejects malformed or out-of-range numeric ports.
+        try:
+            port = urlsplit(entry["destination"]).port
+            if port == 0:
+                raise ValueError("port cannot be zero")
+        except ValueError as exc:
+            raise SiteManifestError(f"invalid inference port for {key!r}") from exc
+        if role == "decision" and entry["source_path"] is not None:
+            path = root / entry["source_path"]
+            if path not in decision_names:
+                decision_names[path] = _declared_decision_names(path)
+            if entry["adapter"] not in decision_names[path]:
+                raise SiteManifestError(
+                    f"unknown decision adapter in source for {key!r}"
+                )
+        if identity in seen_routes:
+            raise SiteManifestError(f"duplicate provider/model route for {key!r}")
+        seen_routes.add(identity)
+        if (
+            role == "primary"
+            and entry["source_path"]
+            and entry["adapter"] not in registered
+        ):
+            raise SiteManifestError(f"unknown primary adapter for {key!r}")
+        if role == "decision" and entry["selection"] != "opt-in":
+            raise SiteManifestError("decision routes must explicitly opt in")
+        if wheel is None and entry["wheel_contains_route"] is not None:
+            raise SiteManifestError(f"wheel status requires an exact wheel for {key!r}")
+        if workflow is None and entry["hosted_route"] != "unverified":
             raise SiteManifestError(
-                f"provider {provider_id!r} references unknown registry key "
-                f"{provider!r}; registered keys: {', '.join(sorted(registered))}"
+                f"hosted status requires a signed workflow for {key!r}"
             )
-
-        if not _provider_is_shipped(entry, registered):
-            if labels & UNSUPPORTED_USER_FACING_LABELS:
-                raise SiteManifestError(
-                    f"provider {provider_id!r} must not claim supported or "
-                    "distribution-ready status before a named profile and public "
-                    "operator path exist"
-                )
-            if not labels & UNSHIPPED_STATUS_LABELS:
-                raise SiteManifestError(
-                    f"provider {provider_id!r} must include at least one planned, "
-                    "source-only, experimental, or not-implemented label"
-                )
+        observed = entry["qualification"]
+        if observed is None:
             continue
-
-        if "implemented-on-main" not in labels:
-            raise SiteManifestError(
-                f"shipped provider {provider_id!r} must include implemented-on-main"
+        if (
+            workflow is None
+            or entry["hosted_route"] != "eligible"
+            or (
+                observed["workflow_commit"] != workflow["commit"]
+                or any(observed[field] != entry[field] for field in identity_fields)
             )
-        workflow = entry["workflow_support"]
-        if entry["engine_support"]["cli"]:
-            if workflow.get("reusable_workflow"):
-                if "supported" not in labels:
-                    raise SiteManifestError(
-                        f"workflow-enabled provider {provider_id!r} must include "
-                        "supported"
-                    )
-            elif "available-in-distribution" not in labels:
-                raise SiteManifestError(
-                    f"CLI-only provider {provider_id!r} must include "
-                    "available-in-distribution"
-                )
+        ):
+            raise SiteManifestError(
+                f"hosted qualification does not match route {key!r}"
+            )
 
 
 def validate_site_manifest(
