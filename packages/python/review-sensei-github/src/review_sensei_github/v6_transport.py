@@ -1058,7 +1058,11 @@ class DualCredentialGitHubClient:
                 and endpoint_id
                 in {"write_intent_comment", "completion_receipt_comment"}
             )
-            or (method == "PATCH" and endpoint_id == "advisory_progress_hint")
+            or (
+                method == "PATCH"
+                and endpoint_id
+                in {"advisory_progress_hint", "reassessment_dispatch_cursor"}
+            )
         ):
             comment_body = (body or {}).get("body")
             if isinstance(comment_body, str):

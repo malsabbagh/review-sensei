@@ -56,6 +56,7 @@ from .v6_reassessment_evidence import (
     quotes_changed_code,
     target_explanation,
 )
+from .v6_reassessment_parts import PartJournal, refused
 from .v6_reassessment_progress import AssessmentTurn
 from .v6_reassessment_target import V6ReassessmentTarget, v6_reassessment_authority
 from .v6_recovery_ledger import (
@@ -1716,6 +1717,7 @@ def reassess_v6_human_reply(
     human_reply: str | None = None,
     model: str | None = None,
     tracker: ResourceBudgetTracker | None = None,
+    journal: PartJournal | None = None,
 ) -> V6ReassessmentOutcome:
     """Run evidence-backed reassessment of pending v6 ``needs_human`` findings."""
 
@@ -1828,11 +1830,15 @@ def reassess_v6_human_reply(
             reply=reply_text,
             patches=file_diffs,
             limit=max_prompt_bytes,
+            journal=journal,
+            tracker=tracker,
             dispatch=dispatch,
             available_calls=tracker.budget.max_provider_calls - tracker.provider_calls,
             available_bytes=tracker.budget.max_prompt_bytes - tracker.prompt_bytes,
         )
     else:
+        if journal is not None and journal.restoring:
+            raise refused()
         parsed = dispatch(prompt, "assessments")
     outcome = _validate_provider_reassessment(
         parsed,

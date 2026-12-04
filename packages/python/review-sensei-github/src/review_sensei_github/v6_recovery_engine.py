@@ -87,6 +87,8 @@ from .v6_pagination import (
     PaginatedRecord,
     StabilityVerifiedPaginator,
 )
+from .v6_reassessment_parts import PartJournal
+from .v6_reassessment_parts import refused as refuse_part_recovery
 from .v6_reassessment_progress import is_zero_call_deferral
 from .v6_recovery_ledger import (
     MAX_MARKER_ENCODED_BYTES,
@@ -105,6 +107,7 @@ from .v6_recovery_ledger import (
     GitHubThrottleCheckpoint,
     NonSubmissionProofRecord,
     OwnerMarkerRecord,
+    ReassessmentPartRecord,
     ResultManifestRecord,
     ResultPartRecord,
     UnresolvedResultRecord,
@@ -436,6 +439,10 @@ class RecoveryRequest:
     initial_result_loader: (
         Callable[[], tuple[Sequence[Mapping[str, Any]], Sequence[str]]] | None
     ) = None
+    part_result_loader: (
+        Callable[[PartJournal], tuple[Sequence[Mapping[str, Any]], Sequence[str]]]
+        | None
+    ) = None
     pre_publish_head_verifier: Callable[[], Any] | None = None
     targeted_reassessment: bool = False
     verify_targeted_reassessment: Callable[[Mapping[str, Any]], None] | None = None
@@ -581,6 +588,7 @@ class _CollectedLedger:
     anchor_comment_id: int | None
     comment_ids_by_record_id: Mapping[str, int]
     owner_comment_ids_by_generation: Mapping[int, int]
+    assessment_parts: tuple[ReassessmentPartRecord, ...] = ()
     result_parts: tuple[ResultPartRecord, ...] = ()
     result_manifests: tuple[ResultManifestRecord, ...] = ()
     batch_plans: tuple[BatchPlanRecord, ...] = ()
@@ -4002,6 +4010,7 @@ class V6RecoveryEngine:
         non_submissions: list[NonSubmissionProofRecord] = []
         holds: list[DurableHoldRecord] = []
         unresolved_results: list[UnresolvedResultRecord] = []
+        assessment_parts: list[ReassessmentPartRecord] = []
         result_parts: list[ResultPartRecord] = []
         result_manifests: list[ResultManifestRecord] = []
         batch_plans: list[BatchPlanRecord] = []
@@ -4086,6 +4095,8 @@ class V6RecoveryEngine:
                     holds.append(rec)
                 elif isinstance(rec, UnresolvedResultRecord):
                     unresolved_results.append(rec)
+                elif isinstance(rec, ReassessmentPartRecord):
+                    assessment_parts.append(rec)
                 elif isinstance(rec, ResultPartRecord):
                     result_parts.append(rec)
                 elif isinstance(rec, ResultManifestRecord):
@@ -4124,6 +4135,7 @@ class V6RecoveryEngine:
             anchor_comment_id=anchor_comment_id,
             comment_ids_by_record_id=comment_ids_by_record_id,
             owner_comment_ids_by_generation=owner_comment_ids_by_generation,
+            assessment_parts=tuple(assessment_parts),
             result_parts=tuple(result_parts),
             result_manifests=tuple(result_manifests),
             batch_plans=tuple(batch_plans),
@@ -5233,6 +5245,110 @@ class V6RecoveryEngine:
             raise _AmbiguousWriteOutcomeError(
                 f"ledger marker write unconfirmed for {effect_kind_label}"
             ) from exc
+
+    def _mention_part_journal(
+        self,
+        request: RecoveryRequest,
+        collected: _CollectedLedger,
+        guard: NoProgressGuard,
+        prior_hint: AdvisoryProgressHint | None,
+        restoring: bool,
+    ) -> PartJournal:
+        def store(record: ReassessmentPartRecord) -> int:
+            return self._post_ledger_marker_with_rescan(
+                request=request,
+                guard=guard,
+                prior_hint=prior_hint,
+                record=record,
+                effect_kind_label="reassessment_part",
+                find_existing_cid=lambda snapshot: (
+                    snapshot.comment_ids_by_record_id.get(record.record_id)
+                ),
+            )
+
+        def update(cid: int, record: ReassessmentPartRecord) -> None:
+            # cid comes ONLY from our verified creation response or from a complete
+            # PR scan of the authenticated cursor matching the immutable anchor.
+            path = f"/repos/{request.owner}/{request.repo}/issues/comments/{cid}"
+            endpoint = "reassessment_dispatch_cursor"
+            self.mutation_bound.consume(endpoint, "reassessment_part")
+            result = self._execute_with_throttle(
+                request=request,
+                guard=guard,
+                prior_durable_hint=prior_hint,
+                pre_attempt_hook=self._make_write_pre_attempt_hook(
+                    request=request,
+                    guard=guard,
+                    prior_durable_hint=prior_hint,
+                    endpoint_id=endpoint,
+                    target_path=path,
+                ),
+                call_fn=lambda ts: self.client.execute(
+                    endpoint,
+                    method="PATCH",
+                    path=path,
+                    event=request.event,
+                    visibility=request.visibility,
+                    granted_scopes=request.granted_scopes,
+                    credential_kind=CredentialKind.APP_BROKER,
+                    body={"body": format_v6_record_comment(record)},
+                    now_epoch=ts,
+                ),
+            )
+            if (
+                verify_write_response_readback(
+                    result,
+                    expected_marker=record,
+                    expected_app_id=request.expected_app_id,
+                    expected_bot_login=request.expected_bot_login,
+                    expected_bot_user_id=request.expected_bot_user_id,
+                )
+                != cid
+            ):
+                raise refuse_part_recovery()
+
+        records: dict[str, tuple[int, ReassessmentPartRecord]] = {}
+        for record in collected.assessment_parts:
+            if not record.record_id.startswith(
+                PartJournal.prefix(request.operation_id)
+            ):
+                continue
+            cid = collected.comment_ids_by_record_id.get(record.record_id)
+            if (
+                record.record_id in records
+                or not cid
+                or not _exact_ledger_marker_at(
+                    collected.app_marker_comments,
+                    request=request,
+                    record=record,
+                    comment_id=cid,
+                )
+            ):
+                raise refuse_part_recovery()
+            records[record.record_id] = (cid, record)
+        if records and not restoring:
+            raise refuse_part_recovery()
+        return PartJournal(
+            request.operation_id,
+            request.ownership_proof.pr_head_sha,
+            canonical_sha256(
+                [
+                    request.repository_id,
+                    request.pull_request,
+                    request.operation_id,
+                    request.owner_marker.workflow_sha if request.owner_marker else None,
+                    _input_binding_tags(
+                        request, pr_head_sha=request.ownership_proof.pr_head_sha
+                    ),
+                ]
+            ),
+            records,
+            store,
+            update,
+            self.now_fn,
+            restoring,
+            uncertain=restoring,
+        )
 
     def _persist_initial_result(
         self,
@@ -9470,9 +9586,19 @@ class V6RecoveryEngine:
                     and request.initial_result_loader is not None
                     and request.has_active_write_lease
                 ):
-                    if _MENTION_EFFECT.fullmatch(request.operation_id) and any(
-                        o.operation_id == request.operation_id for o in owners
-                    ):
+                    prior_mention = bool(
+                        _MENTION_EFFECT.fullmatch(request.operation_id)
+                    ) and any(o.operation_id == request.operation_id for o in owners)
+                    can_resume = (
+                        request.targeted_reassessment
+                        and request.part_result_loader is not None
+                        and any(
+                            r.record_id
+                            == PartJournal.prefix(request.operation_id) + "anchor"
+                            for r in collected.assessment_parts
+                        )
+                    )
+                    if prior_mention and not can_resume:
                         return self._finalize_hold(
                             request=request,
                             guard=guard,
@@ -9494,8 +9620,22 @@ class V6RecoveryEngine:
                             and request.owner_marker not in owners
                         ):
                             owners = (*owners, request.owner_marker)
+                    journal = None
                     try:
-                        raw_findings, raw_digests = request.initial_result_loader()
+                        if (
+                            request.targeted_reassessment
+                            and request.part_result_loader is not None
+                        ):
+                            journal = self._mention_part_journal(
+                                request, collected, guard, prior_hint, prior_mention
+                            )
+                            raw_findings, raw_digests = request.part_result_loader(
+                                journal
+                            )
+                            if prior_mention and not journal.cursor_id:
+                                raise refuse_part_recovery()
+                        else:
+                            raw_findings, raw_digests = request.initial_result_loader()
                     except ReviewSenseiError as exc:
                         if not _MENTION_EFFECT.fullmatch(request.operation_id):
                             raise
@@ -9504,13 +9644,22 @@ class V6RecoveryEngine:
                             if isinstance(exc, V6FreshAnalysisError)
                             else 0
                         )
+                        # The current process has not called the provider if recovery
+                        # failed validating prior evidence; unknown is the lifetime charge.
+                        started = (
+                            None
+                            if used is None
+                            else max(0, used - (journal.prior_calls if journal else 0))
+                        )
+                        if prior_mention and (journal is None or journal.uncertain):
+                            used = None
                         return self._finalize_hold(
                             request=request,
                             guard=guard,
                             prior_hint=prior_hint,
                             blocker=getattr(exc, "diagnostic", None)
                             or "v6_mention_analysis_failed",
-                            model_calls_started=used,
+                            model_calls_started=started,
                             operation_model_calls_total=used,
                             missing_evidence=(
                                 f"{_MISSING_MENTION_AFTER_CALLS}{used}"
@@ -9532,7 +9681,10 @@ class V6RecoveryEngine:
                             raise ReviewInputError(
                                 "missing mention provider call accounting"
                             )
-                        model_calls_started = count
+                        previous = journal.prior_calls if journal is not None else 0
+                        if previous:
+                            op_calls_total, op_calls_unknown = previous, False
+                        model_calls_started = count - previous
                         # op_calls_total counts PRIOR work from the scan. The
                         # current loader's calls are added once when reporting.
                         new_mention_result = True

@@ -16,8 +16,11 @@ from itertools import groupby
 from typing import Any
 
 from review_sensei.errors import ReviewInputError
+from review_sensei.outcomes import ResourceBudgetTracker
 from review_sensei.unchanged_source import _excluded_path, _secret_like
 from review_sensei.validation import validate_repository_path
+
+from .v6_reassessment_parts import PartJournal, refused
 
 
 def _json(value: object) -> str:
@@ -206,6 +209,8 @@ def assess_group(
     dispatch: Callable[[str, str], Mapping[str, Any]],
     available_calls: int,
     available_bytes: int,
+    journal: PartJournal | None = None,
+    tracker: ResourceBudgetTracker | None = None,
 ) -> Mapping[str, Any]:
     if not base:
         raise _hold("v6_reassessment_diff_unverified")
@@ -246,7 +251,14 @@ def assess_group(
             if part_bytes < 0:
                 raise _hold("prompt_budget")
             parts.append((identity, prompt, exact))
-        for identity, prompt, exact in parts:
+        skip = 0
+        if journal is not None:
+            assert tracker is not None
+            skip = journal.open(group, parts, final, tracker)
+        for identity, prompt, exact in parts[skip:]:
+            before = tracker.response_bytes if tracker is not None else 0
+            if journal is not None:
+                journal.claim(identity)
             checked = dispatch(prompt, "piece_sha256")
             excerpt = checked.get("read_excerpt")
             if (
@@ -263,6 +275,15 @@ def assess_group(
                 raise _hold("v6_reassessment_piece_unverified")
             if checked["observation"] == "contradiction":
                 raise _hold("v6_reassessment_piece_conflict")
+            if journal is not None:
+                assert tracker is not None
+                journal.confirm(
+                    identity, exact, checked, tracker.response_bytes - before
+                )
+        if journal is not None:
+            journal.claim(group)
+    elif journal is not None and journal.restoring:
+        raise refused()
     result = dispatch(final, "group_sha256")
     if result.get("group_sha256") != group:
         raise _hold("v6_reassessment_joint_unverified")

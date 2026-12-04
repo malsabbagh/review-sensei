@@ -35,6 +35,7 @@ RECEIPT_SCHEMA = "reviewsensei:v6:receipt:v1"
 NON_SUBMISSION_SCHEMA = "reviewsensei:v6:non-submission:v1"
 HOLD_SCHEMA = "reviewsensei:v6:hold:v1"
 UNRESOLVED_RESULT_SCHEMA = "reviewsensei:v6:unresolved:v1"
+REASSESSMENT_PART_SCHEMA = "reviewsensei:v6:reassessment-part:v1"
 RESULT_PART_SCHEMA = "reviewsensei:v6:result-part:v1"
 RESULT_MANIFEST_SCHEMA = "reviewsensei:v6:result-manifest:v1"
 BATCH_PLAN_SCHEMA = "reviewsensei:v6:batch-plan:v1"
@@ -79,6 +80,7 @@ VALID_V6_RECORD_SCHEMAS: frozenset[str] = frozenset(
         NON_SUBMISSION_SCHEMA,
         HOLD_SCHEMA,
         UNRESOLVED_RESULT_SCHEMA,
+        REASSESSMENT_PART_SCHEMA,
         RESULT_PART_SCHEMA,
         RESULT_MANIFEST_SCHEMA,
         BATCH_PLAN_SCHEMA,
@@ -614,6 +616,35 @@ class UnresolvedResultRecord:
         object.__setattr__(self, "required_evidence_digests", validated_digests)
         if self.artifact_cache_sha256 is not None:
             _require_sha256_64(self.artifact_cache_sha256, name="artifact_cache_sha256")
+
+
+@dataclass(frozen=True)
+class ReassessmentPartRecord:
+    """Exact part-read evidence or its physically pinned dispatch cursor. Never a review result."""
+
+    record_id: str
+    operation_id: str
+    pr_head_sha: str
+    binding: str
+    part_payload: Mapping[str, Any]
+    schema: str = REASSESSMENT_PART_SCHEMA
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.record_id, name="record_id")
+        _require_non_empty_str(self.operation_id, name="operation_id")
+        _require_sha1_40(self.pr_head_sha, name="pr_head_sha")
+        _require_sha256_64(self.binding, name="binding")
+        if self.schema != REASSESSMENT_PART_SCHEMA or not isinstance(
+            self.part_payload, Mapping
+        ):
+            raise ReviewInputError(
+                "invalid reassessment evidence", diagnostic="v6_invalid_ledger_field"
+            )
+        object.__setattr__(
+            self,
+            "part_payload",
+            MappingProxyType(_to_json_compatible(dict(self.part_payload))),
+        )
 
 
 @dataclass(frozen=True)
@@ -1464,6 +1495,7 @@ V6LedgerRecord: TypeAlias = (
     | NonSubmissionProofRecord
     | DurableHoldRecord
     | UnresolvedResultRecord
+    | ReassessmentPartRecord
     | ResultPartRecord
     | ResultManifestRecord
     | BatchPlanRecord
@@ -1570,6 +1602,15 @@ def record_to_dict(record: V6LedgerRecord) -> dict[str, Any]:
             "findings_payload": _to_json_compatible(record.findings_payload),
             "required_evidence_digests": list(record.required_evidence_digests),
             "artifact_cache_sha256": record.artifact_cache_sha256,
+        }
+    if isinstance(record, ReassessmentPartRecord):
+        return {
+            "schema": record.schema,
+            "record_id": record.record_id,
+            "operation_id": record.operation_id,
+            "pr_head_sha": record.pr_head_sha,
+            "binding": record.binding,
+            "part_payload": _to_json_compatible(record.part_payload),
         }
     if isinstance(record, ResultPartRecord):
         return {
@@ -2027,6 +2068,26 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 ),
             )
 
+        if schema == REASSESSMENT_PART_SCHEMA:
+            if set(payload) != {
+                "schema",
+                "record_id",
+                "operation_id",
+                "pr_head_sha",
+                "binding",
+                "part_payload",
+            }:
+                raise ReviewInputError(
+                    "invalid reassessment record fields",
+                    diagnostic="v6_invalid_ledger_field",
+                )
+            return ReassessmentPartRecord(
+                payload["record_id"],
+                payload["operation_id"],
+                payload["pr_head_sha"],
+                payload["binding"],
+                payload["part_payload"],
+            )
         if schema == RESULT_PART_SCHEMA:
             expected_keys = {
                 "schema",
@@ -2643,6 +2704,7 @@ def format_v6_record_comment(record: V6LedgerRecord) -> str:
             OWNER_SCHEMA: "ReviewSensei recorded which workflow run owns this review.",
             HOLD_SCHEMA: "ReviewSensei put this review on hold. Open the review workflow for details.",
             UNRESOLVED_RESULT_SCHEMA: "ReviewSensei saved the review result for publication.",
+            REASSESSMENT_PART_SCHEMA: "ReviewSensei recorded progress reading part of a cross-file finding; this is not a verdict.",
             RESULT_PART_SCHEMA: "ReviewSensei saved part of the review result.",
             RESULT_MANIFEST_SCHEMA: "ReviewSensei recorded the parts of the saved review result.",
             RECEIPT_SCHEMA: "ReviewSensei confirmed a GitHub write and saved its receipt.",
