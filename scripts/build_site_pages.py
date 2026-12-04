@@ -248,8 +248,8 @@ def _evidence_summary(manifest: dict[str, Any]) -> str:
     <dt>Published wheel inspected</dt><dd><a href="{package}">{artifact}</a><br>SHA-256: <code>{digest}</code>. Presence means adapter code in this wheel, not a live model test.</dd>
     <dt>Signed workflow inspected</dt><dd><a href="{tag_url}">Signed {html.escape(workflow["tag"])} tag object</a> <code>{tag_object}</code> at {_source_link(sha, workflow["path"], sha)}. This snapshot does not follow later tag moves. First-available release and deployment history are not established by these snapshots.</dd>
   </dl>
-  <div class="matrix-scroll" role="region" aria-label="Scrollable provider evidence" tabindex="0"><table>
-    <caption>Support evidence at these exact cutoffs</caption>
+  <div class="matrix-scroll" role="region" aria-labelledby="role-evidence-caption" tabindex="0"><table>
+    <caption id="role-evidence-caption">Support evidence at these exact cutoffs</caption>
     <thead><tr><th scope="col">Provider · role</th><th scope="col">Source</th><th scope="col">Published wheel</th><th scope="col">Signed workflow</th><th scope="col">Observed hosted qualification</th></tr></thead>
     <tbody>{"".join(rows)}</tbody></table></div>
   <p>Unverified means no matching evidence is recorded, not that the provider failed. A successful CLI call or an overall PR approval is not an observed hosted decision.</p>
@@ -261,7 +261,7 @@ def render_providers_page(manifest: dict[str, Any]) -> str:
     for entry in manifest["providers"]:
         fields = {
             "Adapter": entry["adapter"],
-            "Profile": entry["profile"],
+            "Profile": entry["profile"] or "No named preset",
             "Model/example": entry["model"],
             "Destination": entry["destination"],
             "Credential name": entry["credential_ref"] or "None",

@@ -99,7 +99,10 @@ class SiteManifestValidationTests(unittest.TestCase):
                     parser = TableRows()
                     parser.feed(render(data))
                     self.assertEqual(
-                        parser.rows[1], ["Ollama (local) · primary", *expected]
+                        next(
+                            r for r in parser.rows if r[0] == "Ollama (local) · primary"
+                        ),
+                        ["Ollama (local) · primary", *expected],
                     )
 
     def test_observation_is_bound_to_role_model_destination_and_workflow(self):
@@ -111,6 +114,9 @@ class SiteManifestValidationTests(unittest.TestCase):
             workflow_commit=data["support_snapshot"]["workflow"]["commit"],
             config_sha256="a" * 64,
             role=row["role"],
+            adapter=row["adapter"],
+            profile=row["profile"],
+            credential_ref=row["credential_ref"],
             model=row["model"],
             destination=row["destination"],
         )
@@ -122,6 +128,7 @@ class SiteManifestValidationTests(unittest.TestCase):
         for field, value in (
             ("role", "primary"),
             ("model", "other"),
+            ("profile", "other"),
             ("destination", "https://other.example"),
             ("workflow_commit", "f" * 40),
             ("config_sha256", "missing"),
@@ -154,6 +161,10 @@ class SiteManifestValidationTests(unittest.TestCase):
             lambda d: d["providers"][0].update(source_path="../outside.py"),
             lambda d: d["providers"][0].update(adapter="missing-adapter"),
             lambda d: d["providers"][1].update(selection="default"),
+            lambda d: d["providers"][1].update(adapter="missing-decision"),
+            lambda d: d["providers"][1].update(
+                destination="https://token@wrong.example"
+            ),
             lambda d: d["support_snapshot"]["workflow"].update(tag_object="v6"),
             lambda d: d["support_snapshot"]["wheel"].update(sha256="0.9.2"),
             lambda d: d["support_snapshot"]["wheel"].update(version="0.8.0"),

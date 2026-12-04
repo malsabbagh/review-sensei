@@ -221,7 +221,10 @@
           "minLength": 1
         },
         "profile": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "minLength": 1
         },
         "destination": {
@@ -284,7 +287,10 @@
                 "config_sha256",
                 "role",
                 "model",
-                "destination"
+                "destination",
+                "adapter",
+                "profile",
+                "credential_ref"
               ],
               "properties": {
                 "run_id": {
@@ -316,6 +322,28 @@
                 "destination": {
                   "type": "string",
                   "minLength": 1
+                },
+                "adapter": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+                },
+                "profile": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "minLength": 1
+                },
+                "credential_ref": {
+                  "anyOf": [
+                    {
+                      "type": "null"
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^[A-Z][A-Z0-9_]*$"
+                    }
+                  ]
                 }
               }
             }

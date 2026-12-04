@@ -19,7 +19,7 @@ For a change to the setup routes, run the [onboarding browser regression](../../
 
 1. Add one row per provider route and role. A primary reviewer generates findings;
    a decision adapter evaluates candidates and is always opt-in. Record the
-   model, profile, destination, credential **name** (never the key), and limitation.
+   model, named profile (null for explicit configuration), destination, credential **name** (never the key), and limitation.
    `source_path` refers to the adapter in the inspected source commit; null means unknown.
 2. Schema 2 replaces `status_labels`, `engine_support` and `workflow_support`. In the
    existing manifest, `support_snapshot` pins the source SHA, core wheel filename,
@@ -31,9 +31,12 @@ For a change to the setup routes, run the [onboarding browser regression](../../
    Mark `wheel_contains_route` true, false (inspected and absent), or null (unverified).
    Inspect the signed tag's exact workflow and frozen routing/secret policy
    before setting `hosted_route` to eligible or not-routed. Use unverified
-   otherwise. Neither presence nor eligibility promises a model is available.
+   otherwise. See `src/review_sensei/providers/{registry,profiles,decision}.py`,
+   `src/review_sensei/decision_configuration.py`, `docs/review-decisions.md` and
+   the pinned workflow for these distinct registries and policy. Neither
+   presence nor eligibility promises a model is available.
 4. Leave `qualification` null unless a real hosted run for that exact role and
-   destination records the model, workflow commit, configuration digest, run and
+   destination records the role-specific adapter, model, profile, named credential, workflow commit, configuration digest, run and
    attempt. A replay, mock, local CLI or green overall CI is not that evidence.
    Check binding before adding a reference; the validator checks its structure
    and consistency, not the authenticity of external evidence (see

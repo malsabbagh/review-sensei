@@ -10,6 +10,7 @@ import sys
 import tomllib
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from jsonschema import Draft202012Validator, ValidationError
 
@@ -106,7 +107,7 @@ def validate_evidence_paths(root: Path, document: dict[str, Any]) -> None:
         missing.append(workflow_path)
     release = document["release_facts"]
     for reference in release["workflow_references"]:
-        if not (root / reference["path"]).exists():
+        if not (root / reference["path"]).is_file():
             missing.append(reference["path"])
     for path_text in release.get("documentation", ()):
         if not (root / path_text).exists():
@@ -151,6 +152,25 @@ def validate_release_alignment(root: Path, document: dict[str, Any]) -> None:
         )
 
 
+def _declared_decision_names(path: Path) -> set[str]:
+    # Inspect source, never import/execute a checkout during documentation builds.
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, SyntaxError) as exc:
+        raise SiteManifestError("could not inspect decision adapter source") from exc
+    return {
+        value.value
+        for cls in tree.body
+        if isinstance(cls, ast.ClassDef)
+        for node in cls.body
+        if isinstance(node, ast.Assign)
+        for target in node.targets
+        if isinstance(target, ast.Name) and target.id == "name"
+        if isinstance(value := node.value, ast.Constant)
+        and isinstance(value.value, str)
+    }
+
+
 def validate_provider_consistency(root: Path, document: dict[str, Any]) -> None:
     # Registry membership is a source fact for primary providers, never evidence
     # about a wheel, the signed workflow, a different role, or a real model run.
@@ -160,13 +180,50 @@ def validate_provider_consistency(root: Path, document: dict[str, Any]) -> None:
     if wheel["filename"] != f"review_sensei-{wheel['version']}-py3-none-any.whl":
         raise SiteManifestError("package filename does not match its pinned version")
     seen_ids: set[str] = set()
-    seen_routes: set[tuple[str, str, str, str]] = set()
+    seen_routes: set[tuple[Any, ...]] = set()
     for entry in document["providers"]:
         key, role = entry["id"], entry["role"]
         if key in seen_ids:
             raise SiteManifestError(f"duplicate provider role id {key!r}")
         seen_ids.add(key)
-        identity = (role, entry["adapter"], entry["model"], entry["destination"])
+        identity_fields = (
+            "role",
+            "adapter",
+            "profile",
+            "model",
+            "destination",
+            "credential_ref",
+        )
+        identity = tuple(entry[field] for field in identity_fields)
+        try:
+            dst = urlsplit(entry["destination"])
+            valid_origin = dst.scheme == "https" or (
+                dst.scheme == "http"
+                and dst.hostname == "127.0.0.1"
+                and dst.port is not None
+            )
+            if (
+                not valid_origin
+                or not dst.hostname
+                or dst.username is not None
+                or dst.password is not None
+                or dst.query
+                or dst.fragment
+            ):
+                raise ValueError("invalid origin")
+        except ValueError as exc:
+            raise SiteManifestError(
+                f"invalid inference destination for {key!r}"
+            ) from exc
+        if (
+            role == "decision"
+            and entry["source_path"] is not None
+            and (
+                entry["adapter"]
+                not in _declared_decision_names(root / entry["source_path"])
+            )
+        ):
+            raise SiteManifestError(f"unknown decision adapter in source for {key!r}")
         if identity in seen_routes:
             raise SiteManifestError(f"duplicate provider/model route for {key!r}")
         seen_routes.add(identity)
@@ -183,10 +240,7 @@ def validate_provider_consistency(root: Path, document: dict[str, Any]) -> None:
             continue
         if entry["hosted_route"] != "eligible" or (
             observed["workflow_commit"] != snapshot["workflow"]["commit"]
-            or any(
-                observed[field] != entry[field]
-                for field in ("role", "model", "destination")
-            )
+            or any(observed[field] != entry[field] for field in identity_fields)
         ):
             raise SiteManifestError(
                 f"hosted qualification does not match route {key!r}"
