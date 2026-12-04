@@ -3,7 +3,10 @@
 import copy
 import io
 import json
+import os
+import shutil
 import socket
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -283,3 +286,71 @@ class ClefBlindEvaluationTests(unittest.TestCase):
                     self.assertEqual(bench.main(["--score", str(path)]), 2)
                 self.assertFalse(out.getvalue())
                 self.assertNotIn("private-token", err.getvalue())
+
+    def test_pinned_blind_fixtures_survive_windows_style_git_checkout(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkout = root / "checkout"
+            checkout.mkdir()
+            target = checkout / "evaluation/decision-equivalence/blind-v1"
+            shutil.copytree(bench.ROOT, target)
+            (checkout / ".gitattributes").write_bytes(
+                (Path(__file__).resolve().parents[1] / ".gitattributes").read_bytes()
+            )
+            environment = {
+                key: os.environ[key]
+                for key in (
+                    "PATH",
+                    "SYSTEMROOT",
+                    "WINDIR",
+                    "COMSPEC",
+                    "PATHEXT",
+                    "TMP",
+                    "TEMP",
+                )
+                if key in os.environ
+            }
+            environment.update(
+                HOME=str(root), USERPROFILE=str(root), GIT_CONFIG_NOSYSTEM="1"
+            )
+
+            def git(*arguments):
+                return subprocess.run(
+                    ["git", "-C", str(checkout), *arguments],
+                    check=True,
+                    capture_output=True,
+                    env=environment,
+                )
+
+            git("init", "-q")
+            git("config", "core.autocrlf", "false")
+            git(
+                "add",
+                "--",
+                ".gitattributes",
+                "evaluation/decision-equivalence/blind-v1",
+            )
+            git(
+                "-c",
+                "user.name=Synthetic Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "Synthetic pinned blind Clef fixtures",
+            )
+            git("config", "core.autocrlf", "true")
+            git("config", "core.eol", "crlf")
+            shutil.rmtree(checkout / "evaluation")
+            git("checkout", "--", "evaluation/decision-equivalence/blind-v1")
+            for name in ("inputs.json", "labels.json"):
+                self.assertEqual(
+                    (target / name).read_bytes(), (bench.ROOT / name).read_bytes()
+                )
+            with patch.object(bench, "ROOT", target):
+                inputs = bench.frozen("inputs.json", bench.INPUTS)
+                labels = bench.frozen("labels.json", bench.LABELS)
+            self.assertEqual(set(inputs), {"a", "b", "c"})
+            self.assertEqual(set(labels), {"a", "b", "c", "triage"})
