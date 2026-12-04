@@ -1,0 +1,332 @@
+"""Offline v6 workflow plan → operation → provider wire → PR-effect qualification."""
+
+import hashlib
+import io
+import json
+import os
+import sys
+import unittest
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
+from unittest.mock import patch
+
+from review_sensei_github import v6_pilot_runner
+from review_sensei_github.v6_workflow_event import plan_workflow
+
+from review_sensei.providers.ollama import OllamaProvider
+from review_sensei.providers.openai_compatible import OpenAICompatibleProvider
+from review_sensei.providers.openrouter import OpenRouterProvider
+from review_sensei.providers.registry import default_registry
+from tests.test_v6_wave2b_integration import HEAD_A, PR_NUMBER, REPO_ID, _Wave2BHarness
+
+
+@dataclass(frozen=True)
+class Route:
+    backend: str
+    model: str
+    endpoint: str
+    credential: str
+
+
+ROUTES = (
+    Route(
+        "cloud-ollama",
+        "deepseek-v4.1-flash:cloud",
+        "https://ollama.com/api/generate",
+        "OLLAMA_API_KEY",
+    ),
+    Route("local-ollama", "qwen3.5:4b", "http://127.0.0.1:11434/api/generate", ""),
+    Route(
+        "openrouter",
+        "deepseek/deepseek-v4.1-flash",
+        "https://openrouter.ai/api/v1/chat/completions",
+        "OPENROUTER_API_KEY",
+    ),
+    Route(
+        "openai-compatible",
+        "gpt-4o-mini",
+        "https://api.openai.com/v1/chat/completions",
+        "OPENAI_API_KEY",
+    ),
+)
+REVIEWS = ("pull_request", "workflow_dispatch")
+MENTIONS = ("issue_comment", "pull_request_review_comment")
+EVENTS = REVIEWS + MENTIONS
+KEYS = {
+    route.credential: f"fixture-only-{route.backend}-sentinel"
+    for route in ROUTES
+    if route.credential
+}
+
+
+class InstalledOperationProviderRoutesTest(unittest.TestCase):
+    @contextmanager
+    def fixture(self, route, kind):
+        h = _Wave2BHarness()
+        try:
+            h.setUp()
+            question = "@sensei What does the validation change?"
+            h.source_comment["body"] = question
+            # Re-enable the real registry for conversations; the shared harness
+            # otherwise supplies a stub provider. Only replace HTTP at the wire.
+            h.registry.side_effect = default_registry
+            # The fixture already supplies immutable blobs to the CLI entry. Use
+            # that same snapshot for the coordinator's subsequent workflow reads.
+            git_transport = v6_pilot_runner.UrllibGitHubTransport()
+            old_read = h.pr.handle_wf
+
+            def workflow_read(call):
+                if "/compare/" in call["path"] or "/git/" in call["path"]:
+                    return git_transport.request(**call)
+                return old_read(call)
+
+            h.pr.handle_wf = workflow_read
+            h.sandbox.enter_context(
+                patch(
+                    "socket.socket.connect",
+                    side_effect=AssertionError("unexpected network"),
+                )
+            )
+            h.sandbox.enter_context(patch.dict(os.environ, KEYS))
+            h.cli_streams = []
+
+            def capture(redirect):
+                def opened(stream):
+                    h.cli_streams.append(stream)
+                    return redirect(stream)
+
+                return opened
+
+            for name, redirect in (
+                ("redirect_stdout", redirect_stdout),
+                ("redirect_stderr", redirect_stderr),
+            ):
+                h.sandbox.enter_context(
+                    patch(f"tests.test_v6_wave2b_integration.{name}", capture(redirect))
+                )
+            policy = (
+                f"schema: 1\ninference:\n  backend: {route.backend}\n  model: {route.model}\n"
+                "github:\n  writes: true\n  automatic_reviews: true\n  reviews: auto-approve\n  mentions: true\n"
+                "advanced:\n  egress:\n    allow_data_egress: true\n"
+            )
+            if route.backend == "openrouter":
+                policy += "  routing:\n    upstream_provider: morph\n"
+            (h.tmp / ".reviewsensei.yml").write_text(policy, encoding="utf-8")
+            requests = []
+
+            def respond(request, **kwargs):
+                body = json.loads(request.data)
+                requests.append(request.full_url)
+                self.assertEqual(request.full_url, route.endpoint)
+                self.assertEqual(request.method, "POST")
+                self.assertEqual(body["model"], route.model)
+                self.assertEqual(
+                    request.get_header("Authorization"),
+                    f"Bearer {KEYS[route.credential]}" if route.credential else None,
+                )
+                for sentinel in KEYS.values():
+                    self.assertNotIn(sentinel, request.data.decode())
+                if route.backend == "openrouter":
+                    self.assertEqual(
+                        body["provider"],
+                        {
+                            "order": ["morph"],
+                            "allow_fallbacks": False,
+                            "require_parameters": True,
+                            "data_collection": "deny",
+                            "zdr": True,
+                        },
+                    )
+                prompt = body.get("prompt") or json.dumps(body["messages"])
+                if kind in REVIEWS:
+                    self.assertIn("src/a.py", prompt)
+                    answer = {"summary": "Checked the route fixture.", "comments": []}
+                else:
+                    self.assertIn("What does the validation change?", prompt)
+                    answer = {
+                        "body": "The route fixture was checked.",
+                        "resolve": False,
+                    }
+                encoded = json.dumps(answer)
+                envelope = (
+                    {
+                        "model": route.model,
+                        "response": encoded,
+                        "done": True,
+                        "done_reason": "stop",
+                        "eval_count": 1,
+                    }
+                    if route.backend in {"cloud-ollama", "local-ollama"}
+                    else {
+                        "model": route.model,
+                        "choices": [
+                            {"finish_reason": "stop", "message": {"content": encoded}}
+                        ],
+                    }
+                )
+                return io.BytesIO(json.dumps(envelope).encode())
+
+            for cls, seam in (
+                (OllamaProvider, "opener"),
+                (OpenRouterProvider, "_test_opener"),
+                (OpenAICompatibleProvider, "opener"),
+            ):
+                h.sandbox.enter_context(
+                    patch(
+                        f"review_sensei.providers.registry.{cls.__name__}",
+                        partial(cls, **{seam: respond}),
+                    )
+                )
+            yield h, requests
+        finally:
+            h.doCleanups()
+
+    def plan(self, h, kind):
+        event = h.tmp / "planning-event.json"
+        event.write_text(json.dumps(h._event(kind)), encoding="utf-8")
+        output = h.tmp / "planning-output"
+        env = {
+            "GITHUB_EVENT_NAME": kind,
+            "EVENT_KIND": kind,
+            "REPOSITORY": h.slug,
+            "REPOSITORY_ID": str(REPO_ID),
+            "PULL_REQUEST": str(PR_NUMBER),
+            "HEAD_SHA": ""
+            if kind in {"issue_comment", "workflow_dispatch"}
+            else HEAD_A,
+            "GITHUB_EVENT_PATH": str(event),
+            "GITHUB_REF": "refs/heads/main"
+            if kind in {"issue_comment", "workflow_dispatch"}
+            else f"refs/pull/{PR_NUMBER}/merge",
+            "POLICY_ROOT": str(h.tmp),
+            "GITHUB_OUTPUT": str(output),
+        }
+        with patch.dict(os.environ, env):
+            plan_workflow()
+        return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+    def test_reviews_and_mentions_use_only_the_selected_route(self):
+        for route in ROUTES:
+            for kind in EVENTS:
+                with (
+                    self.subTest(backend=route.backend, event=kind),
+                    self.fixture(route, kind) as (h, requests),
+                ):
+                    plan = self.plan(h, kind)
+                    self.assertEqual(plan["enabled"], "true")
+                    self.assertEqual(plan["credential"], route.credential)
+                    self.assertEqual(plan["head_sha"], HEAD_A)
+                    with patch.dict(
+                        os.environ, {"V6_EXPECTED_PLAN_SHA": plan["plan_sha"]}
+                    ):
+                        rc, outcome = h._invoke_cli(kind)
+                    self.assertEqual(rc, 0, outcome)
+                    self.assertEqual(outcome["status"], "completed", outcome)
+                    self.assertEqual(requests, [route.endpoint], outcome)
+                    effects = (
+                        h.pr.comments
+                        if kind == "issue_comment"
+                        else h.pr.review_comments
+                    )
+                    if kind in REVIEWS:
+                        self.assertIn(
+                            "Checked the route fixture.", h.pr.reviews[0]["body"]
+                        )
+                        # Routing is not live qualification: never mint OpenRouter approval here.
+                        if route.backend == "openrouter":
+                            self.assertEqual(
+                                [r["state"] for r in h.pr.reviews], ["COMMENTED"]
+                            )
+                            self.assertIn(
+                                "qualification_unverified",
+                                outcome["post_delivery_diagnostics"],
+                            )
+                        else:
+                            self.assertEqual(
+                                [r["state"] for r in h.pr.reviews],
+                                ["COMMENTED", "APPROVED"],
+                            )
+                    else:
+                        self.assertTrue(
+                            any(
+                                c["body"].startswith("The route fixture was checked.")
+                                for c in effects
+                            ),
+                            outcome,
+                        )
+                    self.assert_no_secret_outputs(h, outcome)
+
+    def test_missing_selected_key_never_falls_back(self):
+        for route in (route for route in ROUTES if route.credential):
+            for kind in EVENTS:
+                with (
+                    self.subTest(backend=route.backend, event=kind),
+                    self.fixture(route, kind) as (h, requests),
+                ):
+                    # Leave all unrelated credentials in the process.
+                    del os.environ[route.credential]
+                    _, outcome = h._invoke_cli(kind)
+                    self.assertEqual(requests, [])
+                    self.assertIn("v6_missing_provider_credential", json.dumps(outcome))
+                    self.assertFalse(h.pr.reviews)
+                    self.assertFalse(h.pr.review_comments)
+                    self.assert_no_secret_outputs(h, outcome)
+
+    def test_unauthorized_mentions_have_no_provider_or_write(self):
+        for kind in MENTIONS:
+            with (
+                self.subTest(event=kind),
+                self.fixture(ROUTES[0], kind) as (h, requests),
+            ):
+                h.source_comment["author_association"] = "NONE"
+                rc, outcome = h._invoke_cli(kind)
+                self.assertNotEqual(rc, 0)
+                self.assertIn("v6_mention_unauthorized", outcome["stderr"])
+                self.assertEqual(requests, [])
+                self.assertEqual(h.store.calls, [])
+                self.assertEqual(
+                    (h.pr.comments, h.pr.review_comments, h.pr.reviews), ([], [], [])
+                )
+
+    def assert_no_secret_outputs(self, h, outcome):
+        retained = json.dumps(
+            [outcome, h.pr.comments, h.pr.review_comments, h.pr.reviews, h.store.calls]
+        )
+        retained += "".join(stream.getvalue() for stream in h.cli_streams)
+        for file in h.tmp.iterdir():
+            if file.is_file():
+                retained += file.read_text(encoding="utf-8")
+        for secret in KEYS.values():
+            self.assertNotIn(secret, retained)
+
+
+if __name__ == "__main__":
+    # The CI entry point must exercise these exact non-editable wheels, not an
+    # editable checkout or whichever release happens to be installed.
+    import review_sensei_github
+
+    import review_sensei
+    from tests.v6_qualification_transport import _qualification_artifacts
+
+    source, core_wheel, hosted_wheel = sys.argv[1:]
+    for package in (review_sensei, review_sensei_github):
+        if (
+            not Path(package.__file__)
+            .resolve()
+            .is_relative_to(Path(sys.prefix).resolve())
+        ):
+            raise RuntimeError(
+                "Provider qualification must import the candidate wheels"
+            )
+    _qualification_artifacts(
+        {
+            "review-sensei": hashlib.sha256(Path(core_wheel).read_bytes()).hexdigest(),
+            "review-sensei-github": hashlib.sha256(
+                Path(hosted_wheel).read_bytes()
+            ).hexdigest(),
+        },
+        source,
+    )
+    unittest.main(argv=[sys.argv[0]], verbosity=2)
