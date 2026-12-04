@@ -1,0 +1,33 @@
+# Read only. One immutable observation per push, before advancing the disposable PR.
+query HostedFindingLifecycle($owner: String!, $repo: String!, $pr: Int!) {
+  repository(owner: $owner, name: $repo) {
+    id nameWithOwner
+    pullRequest(number: $pr) {
+      id number state isDraft baseRefOid headRefOid headRepository { id }
+      baseRef { target { ... on Commit { oid tree { ...RootFiles } } } }
+      headRef { target { ... on Commit {
+        oid tree { ...RootFiles } parents(first: 2) { totalCount nodes { oid } }
+        statusCheckRollup { contexts(first: 100) {
+          totalCount pageInfo { hasNextPage } nodes {
+            __typename ... on CheckRun {
+              id name externalId status conclusion text checkSuite { app { id } }
+            }
+          }
+        } }
+      } } }
+      reviewThreads(first: 100) {
+        totalCount pageInfo { hasNextPage } nodes {
+          id path diffSide originalLine isResolved resolvedBy { login databaseId }
+          comments(first: 1) { nodes { id body author { ...ActorID }
+            originalCommit { oid } pullRequestReview { id commit { oid } }
+          } }
+        }
+      }
+      reviews(first: 100) {
+        totalCount pageInfo { hasNextPage } nodes { id fullDatabaseId state commit { oid } author { ...ActorID } }
+      }
+    }
+  }
+}
+fragment RootFiles on Tree { entries { name type mode oid } }
+fragment ActorID on Actor { __typename login ... on Bot { databaseId } }

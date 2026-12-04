@@ -1,0 +1,11 @@
+# gh api graphql --paginate supplies endCursor. Collect only the disposable PR.
+query HostedFindingLedger($owner: String!, $repo: String!, $pr: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $repo) {
+    id pullRequest(number: $pr) {
+      id number headRefOid baseRefOid comments(first: 100, after: $endCursor) {
+        totalCount pageInfo { hasNextPage endCursor }
+        nodes { id body author { __typename login ... on Bot { databaseId } } }
+      }
+    }
+  }
+}
