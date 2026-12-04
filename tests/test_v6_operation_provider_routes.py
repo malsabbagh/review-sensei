@@ -267,6 +267,7 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                 ):
                     # Leave all unrelated credentials in the process.
                     del os.environ[route.credential]
+                    self.assertTrue(set(KEYS) - {route.credential} <= set(os.environ))
                     _, outcome = h._invoke_cli(kind)
                     self.assertEqual(requests, [])
                     self.assertIn("v6_missing_provider_credential", json.dumps(outcome))
@@ -295,9 +296,9 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
             [outcome, h.pr.comments, h.pr.review_comments, h.pr.reviews, h.store.calls]
         )
         retained += "".join(stream.getvalue() for stream in h.cli_streams)
-        for file in h.tmp.iterdir():
+        for file in h.tmp.rglob("*"):
             if file.is_file():
-                retained += file.read_text(encoding="utf-8")
+                retained += file.read_text(encoding="utf-8", errors="replace")
         for secret in KEYS.values():
             self.assertNotIn(secret, retained)
 
