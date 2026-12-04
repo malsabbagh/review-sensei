@@ -80,7 +80,7 @@ def triage(case, observation, capture):
 
     def observe(request, *, timeout):
         if request.full_url != v1.URL or request.get_method() != "POST" or capture:
-            raise AssertionError("unexpected decision route or repeated dispatch")
+            raise ValueError("unexpected decision route or repeated dispatch")
         capture["body"] = request.data.decode()
         if isinstance(observation, TimeoutError):
             raise observation
@@ -96,6 +96,8 @@ def triage(case, observation, capture):
             ResourceBudget.create(max_provider_calls=2, max_retry_attempts=0)
         ),
     )
+    if not capture.get("body") or not result.decision_pass:
+        raise ValueError("no replayable triage dispatch")
     receipt = result.decision_pass
     (candidate,) = receipt["candidates"]
     return {
@@ -113,6 +115,8 @@ def packet_set(inputs):
     for key, case in inputs.items():
         wire = {}
         v1.evaluate_case(case, "capture_only", replay=b"{}", packet=wire)
+        if not wire.get("body"):
+            raise ValueError("no replayable association dispatch")
         result[key] = wire["body"]
     wire = {}
     triage(inputs["a"], b"{}", wire)
@@ -215,6 +219,8 @@ def run(captures=None):
         "evidence": "offline_blind_replay",
         "inputs_sha256": INPUTS,
         "labels_sha256": LABELS,
+        "harness_sha256": sha(Path(__file__).read_bytes()),
+        "equivalence_harness_sha256": sha(HELPER.read_bytes()),
         "wheel_versions": {
             p: version(p) for p in ("review-sensei", "review-sensei-github")
         },
@@ -224,6 +230,7 @@ def run(captures=None):
         "pair_scores": dict(pairs),
         "link_scores": dict(links),
         "primary_blocker": {
+            "retention_check_exercised": blocker is not None,
             "preserved": blocker,
             "false_clearances": None if blocker is None else int(not blocker),
             "choices_match_labels": semantic,
@@ -275,7 +282,13 @@ def main(argv=None):
         if args.score is not None and not isinstance(captures, dict):
             raise ValueError("invalid capture")
         report, code = run(captures)
-    except (OSError, ReviewSenseiError, ValueError, RecursionError) as exc:
+    except (
+        OSError,
+        ReviewSenseiError,
+        ValueError,
+        RecursionError,
+        AssertionError,
+    ) as exc:
         print(
             f"Blind evaluation input not accepted ({type(exc).__name__})",
             file=sys.stderr,

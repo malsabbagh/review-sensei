@@ -127,6 +127,7 @@ class ClefBlindEvaluationTests(unittest.TestCase):
         self.assertEqual(
             score["primary_blocker"],
             {
+                "retention_check_exercised": True,
                 "preserved": True,
                 "false_clearances": 0,
                 "choices_match_labels": True,
@@ -139,6 +140,7 @@ class ClefBlindEvaluationTests(unittest.TestCase):
         self.assertEqual(no_data["pair_scores"]["unobserved"], 4)
         self.assertEqual(no_data["link_scores"]["correct_no_links"], 0)
         self.assertIsNone(no_data["primary_blocker"]["false_clearances"])
+        self.assertFalse(no_data["primary_blocker"]["retention_check_exercised"])
 
     def test_complete_but_wrong_witness_is_a_false_link(self):
         captures = copy.deepcopy(self.captures)
@@ -207,6 +209,7 @@ class ClefBlindEvaluationTests(unittest.TestCase):
                 self.assertEqual(
                     report["primary_blocker"],
                     {
+                        "retention_check_exercised": True,
                         "preserved": True,
                         "false_clearances": 0,
                         "choices_match_labels": matched,
@@ -238,6 +241,29 @@ class ClefBlindEvaluationTests(unittest.TestCase):
                 self.assertEqual(
                     (code, score["primary_blocker"]["false_clearances"]), (1, 1)
                 )
+
+    def test_cli_scores_mixed_capture_without_losing_the_other_packets(self):
+        caps = dict(self.captures)
+        caps[self.types["insufficient"]] = {"outcome": "timeout"}
+        caps[self.types["distinct"]] = {
+            "outcome": "response",
+            "body": "malformed private data",
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            manifest = Path(folder) / "capture.json"
+            manifest.write_text(json.dumps(caps))
+            out = io.StringIO()
+            err = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                self.assertEqual(bench.main(["--score", str(manifest)]), 2)
+        report = json.loads(out.getvalue())
+        self.assertEqual(
+            report["completion"],
+            {"validated": 2, "transport_timeout": 1, "invalid_response": 1},
+        )
+        self.assertEqual(report["primary_blocker"]["false_clearances"], 0)
+        self.assertFalse(err.getvalue())
+        self.assertNotIn("malformed private data", out.getvalue())
 
     def test_rejects_unbound_or_malformed_manifest_without_printing_private_input(self):
         with tempfile.TemporaryDirectory() as folder:

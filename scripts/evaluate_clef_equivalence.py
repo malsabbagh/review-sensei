@@ -254,6 +254,8 @@ def evaluate_case(case, control, *, replay=None, packet=None):
                 choices[prior_id] = (answer.choice, witness)
         except (DecisionAnswerError, DecisionUnavailable) as exc:
             receipt["reason"] = exc.reason.value
+            # The installed assess_associations catches ReviewSenseiError and
+            # leaves this question unobserved, which the grader counts below.
             raise
         finally:
             receipt.update(
