@@ -978,6 +978,15 @@ class _SimulatedPRSurface:
             )
             return 201, {"X-RateLimit-Remaining": "4996"}, dict(created_rev)
         if method == "PATCH" and parsed.path.startswith(
+            f"/repos/{OWNER}/{REPO}/issues/comments/"
+        ):
+            cid = int(parsed.path.rsplit("/", 1)[-1])
+            for comment in self.comments:
+                if comment["id"] == cid:
+                    comment.update(body)
+                    return 200, {"X-RateLimit-Remaining": "4995"}, dict(comment)
+            return 404, {}, {}
+        if method == "PATCH" and parsed.path.startswith(
             f"/repos/{OWNER}/{REPO}/check-runs/"
         ):
             for check in self.check_runs:

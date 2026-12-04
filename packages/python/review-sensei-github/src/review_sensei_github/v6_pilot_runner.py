@@ -69,6 +69,7 @@ from .v6_post_delivery import (
     load_latest_v6_review_envelope,
     run_v6_post_delivery,
 )
+from .v6_reassessment_parts import PartJournal
 from .v6_recovery_engine import (
     DEFAULT_CLOCK_MARGIN_MS,
     DEFAULT_MUTATION_SANITY_MAX_WRITES,
@@ -525,6 +526,10 @@ class V6PilotRunConfig:
     initial_findings_path: Path | None = None
     initial_result_loader: (
         Callable[[], tuple[Sequence[Mapping[str, Any]], Sequence[str]]] | None
+    ) = None
+    part_result_loader: (
+        Callable[[PartJournal], tuple[Sequence[Mapping[str, Any]], Sequence[str]]]
+        | None
     ) = None
     analyze_fresh_pr: bool = False
     workflow_operation: WorkflowOperation | None = None
@@ -2565,6 +2570,7 @@ class V6PilotRunner:
                 fresh_pull_request_review=fresh_pull_request_review,
                 emit_durable_hold_on_pr=True,
                 step_summary_sink=config.step_summary_sink,
+                part_result_loader=config.part_result_loader,
                 initial_result_loader=(
                     None
                     if fresh_context_loader is not None
@@ -3683,6 +3689,20 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
                 if writes_enabled
                 else (mention.operation,)
             )
+
+            def load_mention(
+                journal: PartJournal | None = None,
+            ) -> tuple[tuple[dict[str, Any], ...], tuple[str, ...]]:
+                return analyze_mention(
+                    mention,
+                    _load_trusted_configuration(options.policy_root),
+                    provider=options.provider,
+                    model=options.model,
+                    provider_base_url=options.provider_base_url,
+                    allow_custom_endpoint=options.allow_custom_endpoint,
+                    journal=journal,
+                )
+
             config = replace(
                 config,
                 effect_kind=mention.operation,
@@ -3697,14 +3717,10 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
                 source_kind="inline"
                 if mention.operation == "inline_reply"
                 else "issue",
-                initial_result_loader=lambda: analyze_mention(
-                    mention,
-                    _load_trusted_configuration(options.policy_root),
-                    provider=options.provider,
-                    model=options.model,
-                    provider_base_url=options.provider_base_url,
-                    allow_custom_endpoint=options.allow_custom_endpoint,
-                ),
+                initial_result_loader=load_mention,
+                part_result_loader=load_mention
+                if mention.targeted_reassessment
+                else None,
             )
     outcome = run_v6_pilot(
         config,

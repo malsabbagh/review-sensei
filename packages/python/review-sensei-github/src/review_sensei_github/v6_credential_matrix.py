@@ -484,6 +484,16 @@ _MATRIX_ENTRIES: tuple[tuple[str, EndpointCredentialRule], ...] = (
         ),
     ),
     _broker_mutation(
+        "reassessment_dispatch_cursor",
+        "/repos/{owner}/{repo}/issues/comments/{comment_id}",
+        supported_events=frozenset(
+            {GitHubEventKind.ISSUE_COMMENT, GitHubEventKind.PULL_REQUEST_REVIEW_COMMENT}
+        ),
+        method="PATCH",
+        required_permissions=("issues: write", "pull-requests: write"),
+        rationale="Advance the physically pinned App-owned dispatch cursor; immutable part proofs remain on the PR.",
+    ),
+    _broker_mutation(
         "advisory_progress_hint",
         "/repos/{owner}/{repo}/issues/{pull_number}/comments/{comment_id}",
         supported_events=ALL_EVENTS,

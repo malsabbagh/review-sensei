@@ -1010,6 +1010,19 @@ class DualCredentialGitHubClient:
                 diagnostic="v6_invalid_path",
             )
 
+        if endpoint_id == "reassessment_dispatch_cursor" and (
+            method != authorized_rule.method
+            or re.fullmatch(
+                r"/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/comments/[1-9][0-9]*",
+                path,
+            )
+            is None
+        ):
+            raise ReviewInputError(
+                "invalid reassessment cursor target",
+                diagnostic="v6_invalid_cursor_target",
+            )
+
         request_bucket = (
             _normalize_quota_bucket(quota_bucket)
             if quota_bucket is not None
@@ -1058,7 +1071,11 @@ class DualCredentialGitHubClient:
                 and endpoint_id
                 in {"write_intent_comment", "completion_receipt_comment"}
             )
-            or (method == "PATCH" and endpoint_id == "advisory_progress_hint")
+            or (
+                method == "PATCH"
+                and endpoint_id
+                in {"advisory_progress_hint", "reassessment_dispatch_cursor"}
+            )
         ):
             comment_body = (body or {}).get("body")
             if isinstance(comment_body, str):

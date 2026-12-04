@@ -57,6 +57,7 @@ from .v6_fresh_analysis import (
     materialize_v6_reassessment_diffs,
     v6_provider_settings,
 )
+from .v6_reassessment_parts import PartJournal
 from .v6_reassessment_progress import LOCAL_REFUSALS
 from .v6_reassessment_target import V6ReassessmentTarget
 from .v6_recovery_ledger import canonical_sha256
@@ -645,6 +646,7 @@ def _analyze_targeted_mention(
     create_provider: Callable[[], ReviewProvider],
     model: str | None,
     tracker: ResourceBudgetTracker,
+    journal: PartJournal | None = None,
 ) -> tuple[tuple[dict[str, Any], ...], tuple[str, ...]]:
     assert operation.source_digest is not None
     try:
@@ -667,7 +669,20 @@ def _analyze_targeted_mention(
         parsed = V6ReassessmentTarget.parse(feedback.sources[0].body)
         if parsed is None:
             raise refuse("v6_reassessment_target_request_invalid")
+        if journal is not None:
+            authority = canonical_sha256(
+                [
+                    inventory.instance,
+                    inventory.authority_sha256,
+                    feedback.digest,
+                    operation.source_digest,
+                ]
+            )
+            if journal.authority and journal.authority != authority:
+                raise refuse("v6_reassessment_target_inventory_unverified")
+            journal.authority = authority
         outcome = reassess_v6_human_reply(
+            journal=journal,
             provider=create_provider(),
             context=context,
             human_reply=parsed[1],
@@ -832,6 +847,7 @@ def analyze_mention(
     provider_base_url: str | None = None,
     allow_custom_endpoint: bool = False,
     expected_plan_sha: str | None = None,
+    journal: PartJournal | None = None,
     reassessment_context: V6ReassessmentContext | None = None,
     http: GitHubHttp | None = None,
     token: str | None = None,
@@ -857,7 +873,7 @@ def analyze_mention(
         if expected_plan_sha is not None
         else os.environ.get("V6_EXPECTED_PLAN_SHA")
     )
-    if expected:
+    if expected or journal is not None:
         effective_plan = replace(
             plan,
             base_url=settings.base_url
@@ -865,8 +881,13 @@ def analyze_mention(
             else plan.base_url,
             allow_custom_endpoint=settings.allow_custom_endpoint,
         )
-        if workflow_plan_digest(effective_plan) != expected:
+        effective_digest = workflow_plan_digest(effective_plan)
+        if expected and effective_digest != expected:
             raise refuse("v6_workflow_plan_changed")
+        if journal is not None:
+            if journal.provider_plan and journal.provider_plan != effective_digest:
+                raise refuse("v6_workflow_plan_changed")
+            journal.provider_plan = effective_digest
     prepared = None
     tracker = ResourceBudgetTracker(
         ResourceBudget.create(
@@ -878,6 +899,7 @@ def analyze_mention(
     if operation.targeted_feedback is not None:
         return _analyze_targeted_mention(
             operation,
+            journal=journal,
             create_provider=lambda: default_registry().create(settings),
             model=settings.model,
             tracker=tracker,

@@ -132,6 +132,17 @@ The installed runner qualification covers the review of changed text past
 - Stale or overlapping runners cannot overwrite active intents or receipts, and lost write responses reconcile idempotently without duplicate reviews or fallback model calls.
 - Because `checks: read` and `actions: read` are new read-only `GITHUB_TOKEN` scopes, the v6 reusable workflow and `tests/test_ci_policy.py` must admit them explicitly while preserving zero `contents: write` on `GITHUB_TOKEN`.
 
+### Targeted check of a cross-file finding
+
+A multipart targeted reassessment uses `reviewsensei:v6:reassessment-part:v1` on
+the PR. An immutable anchor pins the App's dispatch-cursor comment ID and original
+deadline. Before a paid dispatch the fenced writer records the pending request
+in that cursor. After validating the response it creates an immutable, hash-only
+part proof and confirms that physical comment ID and content digest in the cursor.
+The cursor can veto replay; by itself it cannot attest coverage or clear a finding.
+Restoring requires both the proofs and exact current source. Partial checks are
+not result-inventory parts or native approval authority.
+
 ## Validation and rollout
 
 Rollout keeps `PUBLIC_WORKFLOW_TAG` pinned to `v5` on `caller-requests-v2` until the v6 release gates pass and proceeds in gated phases:

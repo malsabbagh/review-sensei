@@ -63,6 +63,7 @@ EXPECTED_MUTATION_ENDPOINTS = frozenset(
         "write_intent_comment",
         "completion_receipt_comment",
         "advisory_progress_hint",
+        "reassessment_dispatch_cursor",
         "pr_review_publish",
         "companion_prose_review_publish",
         "review_thread_mutation",

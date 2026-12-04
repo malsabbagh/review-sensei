@@ -33,6 +33,23 @@ If even the lossless joint representation or the permitted operation budget
 cannot fit, nothing is cleared. In particular, unrelated independent verdicts,
 file prefixes and a model summary do not prove a cross-file contract. This is
 a per-decision model constraint, not an admission limit on a PR. No model or
-budget is changed. A complete saved decision is replayable from the PR at the
-same authority; partial checks are not independent receipts or approval. This
-change does not introduce cross-run resumption of individual part reads.
+budget is changed.
+
+### If the targeted run stops midway
+
+If the previous writer stopped **between confirmed requests**, redeliver the
+same authenticated comment at the same commit. The new writer
+rereads the PR and both Git snapshots. It reconstructs the exact prompts and
+checks previously confirmed parts against their original GitHub comment IDs,
+hashes, and literal witnesses. It sends only the remaining parts and the joint
+request. Original call, byte and time allowances still apply; redelivery does
+not buy another budget. There is no separate database or artifact to restore.
+
+A checkpoint is *not* a verdict. It contains no raw source or model response.
+A lost or ambiguous in-flight call, missing or changed checkpoint, changed
+authority, or expired original deadline cannot clear the finding. A lost
+in-flight response is not retried even if it might never have reached the
+provider. This applies to the final joint dispatch too. A prior owner without a
+confirmed anchor cannot prove that no earlier call was made. After a complete joint result is saved, ordinary V6 publication
+can replay it without any new inference. This does not schedule a rerun,
+resume an untargeted review, or substitute part summaries for joint evidence.
