@@ -681,6 +681,54 @@ class ReviewDecisionEngineTests(unittest.TestCase):
         self.assertEqual(result.review_status, "partial")
         self.assertLessEqual(result.decision_pass["input_bytes"], cap)
 
+    def test_primary_followup_obeys_its_stricter_prompt_limit(self):
+        request = replace(
+            self.request(),
+            diff=diff_for("src/a.py", "src/b.py").replace(
+                "+new\n", "+x='" + "é" * 1_500 + "'\n"
+            ),
+        )
+        initial = ReviewResult(
+            "Fixture",
+            tuple(ReviewComment(**comment(path)) for path in ("src/a.py", "src/b.py")),
+            "fixture",
+            review_status="complete",
+        )
+        decision = DecisionFixture(answers={"next": "verify_further"})
+        baseline = ReviewFixture()
+        run_decisions(
+            request,
+            initial,
+            provider=decision,
+            review_provider=baseline,
+            settings=configuration(),
+            tracker=ResourceBudgetTracker(ResourceBudget.create()),
+        )
+        cap = len(baseline.verification_requests[0].prompt.encode("utf-8")) - 1
+        strict = replace(request, limits=replace(request.limits, max_prompt_bytes=cap))
+        review = ReviewFixture()
+        result = run_decisions(
+            strict,
+            initial,
+            provider=DecisionFixture(answers={"next": "verify_further"}),
+            review_provider=review,
+            settings=configuration(),
+            tracker=ResourceBudgetTracker(ResourceBudget.create()),
+        )
+        self.assertEqual(len(review.verification_requests), 1)
+        self.assertLessEqual(
+            len(review.verification_requests[0].prompt.encode("utf-8")), cap
+        )
+        self.assertEqual(
+            [c["verification"] for c in result.decision_pass["candidates"]],
+            ["supported", "unavailable"],
+        )
+        self.assertIn(
+            "verification evidence did not fit for 1 candidate", result.summary
+        )
+        self.assertNotIn("unprocessed_reasons", result.decision_pass)
+        self.assertEqual(result.comments, initial.comments)
+
     def test_failed_verification_does_not_retry_or_clear_candidates(self):
         for outcome in (
             "malformed",

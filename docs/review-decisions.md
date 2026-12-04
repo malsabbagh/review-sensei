@@ -164,8 +164,10 @@ can still run. Unprocessed candidates stay visible and the review stays partial.
 
 All batches and the one targeted verification call use the original run tracker
 and deadline. Verification selects whole evidence-bearing candidates that fit
-what remains; omitted candidates stay pending. Exhausting decision calls can
-leave no allowance for verification. Unknown decision output retains its reserved byte
+what remains; omitted candidates stay pending and the summary identifies a
+verification-size hold. That is separate from `unprocessed_reasons`, which only
+counts candidates that never received a validated decision. Exhausting decision
+calls can leave no allowance for verification. Unknown decision output retains its reserved byte
 allowance. No retry or provider fallback is available. Decision processing is
 withheld after partial analysis or an analysis transport retry, because this
 first integration does not import unknown output reservations from that analysis.

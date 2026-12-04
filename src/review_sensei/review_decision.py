@@ -326,6 +326,7 @@ def run_decisions(
                     else "continue"
                 )
     verification_called = False
+    verification_did_not_fit = 0
     if verify:
         # One existing follow-up only. Fit whole candidates rather than sending
         # an oversized batch or blindly retrying evidence that was not supplied.
@@ -333,6 +334,8 @@ def run_decisions(
             "instructions": "Verify only these candidate IDs against supplied evidence. Return exactly an object keyed by candidate ID, each with outcome (supported, contradicted, insufficient_evidence) and evidence_sha256 (array of supplied hunk hashes). No new findings, commands, dispositions or prose. Model agreement is not independent proof.",
             **context,
         }
+        # The separate primary review ProviderRequest can have a tighter limit
+        # than the tracker used to charge the decision adapter. Respect both.
         limit = min(work.remaining_input_bytes(), request.limits.max_prompt_bytes)
         selected: list[dict] = []
         for packet in verify:
@@ -340,6 +343,7 @@ def run_decisions(
             if len(proposed.encode("utf-8")) <= limit:
                 selected.append(packet)
             else:
+                verification_did_not_fit += 1
                 record = records[int(packet["candidate_id"][1:])]
                 record["action"] = "human_review"
                 record["verification"] = "unavailable"
@@ -446,6 +450,11 @@ def run_decisions(
         + ", ".join(f"{key}={value}" for key, value in counts.items())
         + ". Original candidates and blocking proposals retained."
     )
+    if verification_did_not_fit:
+        summary += (
+            f" Complete verification evidence did not fit for "
+            f"{verification_did_not_fit} candidate(s)."
+        )
     try:
         return replace(
             result,
