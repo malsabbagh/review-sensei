@@ -167,6 +167,14 @@ Keep the artifact, source, platform and inventory provenance with a refresh.
 See [the November 14 runtime audit](docs/ci-runtime-audit-2026-11-14.md) for the
 current measurement limits and preserved CI contracts.
 
+The installed v6 provider-routing check uses synthetic PRs and credentials.
+It checks the destination, model and credential on automatic and manual reviews
+and both mention surfaces. Missing credentials must not fall back, and an
+unauthorized mention must not reach a provider. This does not qualify a live
+provider or a release. To replay against both candidate wheels installed with
+pip, run from the checkout with the wheel environment's Python:
+`python -m tests.test_v6_operation_provider_routes <source-sha> <core-wheel> <hosted-wheel>`.
+
 CI's Python jobs cache public pip downloads using all pinned requirements
 and both package manifests as cache inputs; they reinstall the current checkout and
 run every gate. Compatibility, schemas, npm and Worker IPC lanes install

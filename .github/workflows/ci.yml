@@ -440,6 +440,15 @@ jobs:
           # Publication proof tests also require these optional verifiers.
           "$wheel_venv/bin/python" -I -m unittest discover -s "$suite" -p 'test_quarantine_v3*.py' -v
           "$wheel_venv/bin/python" -I -m unittest discover -s "$suite/launcher_qualification" -v
+      - name: Qualify provider routing with installed v6 wheels
+        working-directory: ${{ github.workspace }}
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          "$RUNNER_TEMP/review-sensei-wheel-venv/bin/python" -m tests.test_v6_operation_provider_routes \
+            "$SOURCE_SHA" "$GITHUB_WORKSPACE"/dist/review_sensei-*.whl \
+            "$GITHUB_WORKSPACE"/dist/github/review_sensei_github-*.whl
+
       - name: Smoke the installed v6 workflow entry points
         env:
           SOURCE_SHA: ${{ github.sha }}
