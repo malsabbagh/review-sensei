@@ -5,6 +5,9 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -280,3 +283,63 @@ class SiteEvidenceTests(unittest.TestCase):
         path.unlink()
         with self.assertRaisesRegex(proof.EvidenceError, "missing"):
             proof._check(self.data, self.lock, self.folder)
+
+    def test_pinned_site_evidence_bytes_survive_windows_style_git_checkout(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkout = root / "checkout"
+            checkout.mkdir()
+            source = ROOT / "scripts/site_evidence"
+            target = checkout / "scripts/site_evidence"
+            shutil.copytree(source, target)
+            (checkout / ".gitattributes").write_bytes(
+                (ROOT / ".gitattributes").read_bytes()
+            )
+            environment = {
+                key: os.environ[key]
+                for key in (
+                    "PATH",
+                    "SYSTEMROOT",
+                    "WINDIR",
+                    "COMSPEC",
+                    "PATHEXT",
+                    "TMP",
+                    "TEMP",
+                )
+                if key in os.environ
+            }
+            environment.update(
+                HOME=str(root), USERPROFILE=str(root), GIT_CONFIG_NOSYSTEM="1"
+            )
+
+            def git(*arguments):
+                return subprocess.run(
+                    ["git", "-C", str(checkout), *arguments],
+                    check=True,
+                    capture_output=True,
+                    env=environment,
+                )
+
+            git("init", "-q")
+            git("config", "core.autocrlf", "false")
+            git("add", "--", ".gitattributes", "scripts/site_evidence")
+            git(
+                "-c",
+                "user.name=Synthetic Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "Synthetic pinned site evidence fixtures",
+            )
+            git("config", "core.autocrlf", "true")
+            git("config", "core.eol", "crlf")
+            shutil.rmtree(checkout / "scripts")
+            git("checkout", "--", "scripts/site_evidence")
+            for original in sorted(source.iterdir()):
+                self.assertEqual(
+                    (target / original.name).read_bytes(), original.read_bytes()
+                )
+            proof.validate(self.data, checkout)

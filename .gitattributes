@@ -19,3 +19,5 @@ packages/python/review-sensei-github/src/review_sensei_github/fixtures/v6-caller
 deploy/cloudflare/fixtures/*caller.yml text eol=lf
 deploy/cloudflare/fixtures/released-v4-resolve-trigger-runner-switch.yml text eol=lf
 examples/github-actions/review-sensei-review.yml text eol=lf
+# Preserve the byte-pinned website support claim evidence across Windows checkouts.
+scripts/site_evidence/** text eol=lf

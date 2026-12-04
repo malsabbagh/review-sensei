@@ -99,6 +99,12 @@ class SiteManifestValidationTests(unittest.TestCase):
                 "eligible",
                 ["Implemented", "Present", "Eligible", "Unverified", "Unverified"],
             ),
+            (
+                8,
+                False,
+                "not-routed",
+                ["Implemented", "Absent", "No route", "Unverified", "Unverified"],
+            ),
         ):
             with self.subTest(wheel=wheel, hosted=hosted):
                 row = data["providers"][row_index]
