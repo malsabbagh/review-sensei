@@ -18,6 +18,7 @@ from review_sensei_github.v6_finding_history import PriorFinding
 from review_sensei_github.v6_fresh_analysis import V6PlannedBatch
 
 from review_sensei.decision_configuration import DecisionConfiguration
+from review_sensei.decision_diagnostics import DecisionAnswerError, DecisionUnavailable
 from review_sensei.decision_provider import canonical, digest
 from review_sensei.errors import ReviewSenseiError
 from review_sensei.human_assessment import finding_instance_fingerprint
@@ -230,6 +231,8 @@ def evaluate_case(case, control, *, replay=None, packet=None):
             receipt["wire_sha256"] = _sha(sent.data)
             if packet is not None:
                 packet["body"] = sent.data.decode()
+            if isinstance(replay, TimeoutError):
+                raise replay
             raw = (
                 replay
                 if replay is not None
@@ -249,6 +252,9 @@ def evaluate_case(case, control, *, replay=None, packet=None):
                 prior_id = labels[fingerprint]["id"]
                 witness = state["new_finding"]["witnesses"].get(answer.choice)
                 choices[prior_id] = (answer.choice, witness)
+        except (DecisionAnswerError, DecisionUnavailable) as exc:
+            receipt["reason"] = exc.reason.value
+            raise
         finally:
             receipt.update(
                 calls=execution.calls,
@@ -273,6 +279,10 @@ def evaluate_case(case, control, *, replay=None, packet=None):
     )
     if calls != (0 if control == "disabled" else 1):
         raise AssertionError("expected exactly one offline request per enabled fixture")
+
+    if control == "capture_only":
+        # Export actual production wire bytes without any grader labels or oracle.
+        return None
 
     pair_counts = Counter(dict.fromkeys(PAIR_COUNTERS, 0))
     pairs = []

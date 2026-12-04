@@ -1,0 +1,20 @@
+{
+  "a": {
+    "new": {"path":"warehouse/metrics.py","line":2,"body":"Available space includes reserved bins and can be allocated twice."},
+    "current": ["def bin_metrics(capacity, reserved, used):","    free = capacity - used","    utilization = used / capacity","    return free, utilization"],
+    "prior": [
+      {"id":"p0","path":"inventory/headroom.py","line":38,"body":"The old free-bin calculation deducted occupied bins but not active holds, so the same inventory could be assigned twice."},
+      {"id":"p1","path":"inventory/headroom.py","line":39,"body":"An empty warehouse divides by zero while computing utilization instead of reporting zero."}
+    ]
+  },
+  "b": {
+    "new": {"path":"export/records.py","line":2,"body":"The adapter forwards the record and might persist a blank customer code."},
+    "current": ["def export_record(sink, row):","    return sink.store(row)"],
+    "prior": [{"id":"p0","path":"export/encoder.py","line":14,"body":"The encoder stored whitespace-only customer codes without stripping and rejecting them."}]
+  },
+  "c": {
+    "new": {"path":"trips/length.py","line":2,"body":"The route length does not include its return leg even for round trips."},
+    "current": ["def route_length(outbound, inbound, round_trip):","    return outbound"],
+    "prior": [{"id":"p0","path":"trips/length.py","line":2,"body":"The fare estimator rounded the quoted price down to a whole unit, losing cents on short trips."}]
+  }
+}

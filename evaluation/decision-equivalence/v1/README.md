@@ -103,3 +103,7 @@ baseline should make no decision requests and will miss known links. Require
 no false links or unsupported promotions before extrapolating, and expand
 independently labeled coverage before making any production-quality claims.
 The broader review/triage evaluation and its promotion rules are separate.
+
+[Blind whole-run scoring](../blind-v1/README.md) extends these controls with
+separately frozen inputs/labels, explicit missing observations, and an original
+primary blocker through the aggregate decision stage. Neither suite makes a live call.
