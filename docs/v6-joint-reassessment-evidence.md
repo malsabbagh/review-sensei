@@ -38,10 +38,18 @@ budget is changed.
 ### If the targeted run stops midway
 
 Open the **original Actions run triggered by the targeted comment** on the PR.
-If the writer was interrupted, use **Re-run job** on its ReviewSensei job. This
-keeps the original event, GitHub run ID and comment ID and increments the run
-attempt. The PR head and comparison must still match. A new comment (even with
-identical text) has a new comment ID. **Run workflow** starts a separate
+If the writer was interrupted **after the planner completed**, use **Re-run
+job** on the downstream ReviewSensei **`v6`** job, not `plan`, **Re-run all
+jobs**, or another CI job. The downstream job consumes the original planner’s
+trusted policy commit. A new plan can resolve a newer default-branch policy.
+For a reusable workflow, GitHub pins a specific-job rerun to the original
+workflow SHA; rerunning all jobs can resolve a moving tag again
+([GitHub’s rerun behavior](https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations#behavior-of-reusable-workflows-when-re-running-jobs)).
+
+The correct rerun keeps the original event, GitHub run ID and comment ID and
+increments the run attempt. The PR comparison, reusable workflow SHA, effective
+policy and model plan must still match the bound evidence, not just the run ID.
+A new comment (even with identical text) has a new comment ID. **Run workflow** starts a separate
 dispatch. Neither is a way to resume or reset the budget of the original
 operation.
 

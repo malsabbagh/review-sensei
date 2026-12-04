@@ -10,6 +10,7 @@ from dataclasses import replace
 from unittest.mock import patch
 
 from review_sensei_github.v6_recovery_ledger import (
+    OwnerMarkerRecord,
     ReassessmentPartRecord,
     extract_v6_record_markers,
     format_v6_record_comment,
@@ -47,6 +48,10 @@ def _runner(pipe, mode, prior, scratch):
         os.environ["GITHUB_RUN_ID"] = str(h.pr.run_id)
         os.environ["GITHUB_RUN_ATTEMPT"] = str(h.pr.run_attempt)
         summary = h.tmp / "summary"
+        if mode == "changed_workflow":
+            h.enterContext(
+                patch("tests.test_v6_wave2b_integration.WORKFLOW_SHA", "f" * 40)
+            )
         if mode == "changed_policy":
             policy = h.tmp / ".reviewsensei.yml"
             policy.write_text(
@@ -208,6 +213,15 @@ class JointColdRestart(unittest.TestCase):
             if r.record_id.endswith(":" + key)
         )
 
+    @staticmethod
+    def owners(row):
+        return [
+            r
+            for c in row["pr"]["comments"]
+            for r in extract_v6_record_markers(c["body"], strict=True)
+            if isinstance(r, OwnerMarkerRecord)
+        ]
+
     def test_fresh_process_skips_only_validated_prefix_and_preserves_cost(self):
         first = self.job("checkpoint")
         self.assertEqual(len(first["calls"]), 2)
@@ -220,7 +234,16 @@ class JointColdRestart(unittest.TestCase):
         _, resumed = self.find(second, "cursor")
         self.assertEqual(resumed.operation_id, original.operation_id)
         self.assertEqual(resumed.pr_head_sha, original.pr_head_sha)
+        self.assertEqual(resumed.binding, original.binding)
         self.assertTrue(original.operation_id.endswith(":729"), original.operation_id)
+        before, after = self.owners(second)
+        self.assertEqual((before.run_id, before.run_attempt), ("5002", 1))
+        self.assertEqual((after.run_id, after.run_attempt), ("5002", 2))
+        self.assertEqual(before.workflow_sha, after.workflow_sha)
+        self.assertEqual(
+            (before.operation_id, after.operation_id), (original.operation_id,) * 2
+        )
+        self.assertGreater(after.generation, before.generation)
         self.assertEqual(second["result"]["status"], "completed", second["result"])
         self.assertTrue(
             second["pr"]["review_threads"][0]["isResolved"], second["result"]
@@ -273,6 +296,11 @@ class JointColdRestart(unittest.TestCase):
         self.assertTrue(new_cursor.operation_id.endswith(":730"))
         self.assertEqual(len(old_cursor.part_payload["confirmed"]), 2)
         self.assertEqual(new_cursor.part_payload["confirmed"], [])
+        before, after = self.owners(repost)
+        self.assertEqual((before.run_id, before.run_attempt), ("5002", 1))
+        self.assertEqual((after.run_id, after.run_attempt), ("5003", 1))
+        self.assertGreater(after.generation, before.generation)
+        self.assertNotEqual(after.reservation_id, before.reservation_id)
 
     def test_lost_confirmation_never_authorizes_duplicate_dispatch_or_clearance(self):
         first = self.job("confirmation_lost")
@@ -281,12 +309,14 @@ class JointColdRestart(unittest.TestCase):
         self.assertEqual(replay["calls"], [])
         self.assert_unconfirmed(replay, "part")
 
-    def test_changed_policy_cannot_reuse_prior_part_evidence(self):
+    def test_changed_policy_or_workflow_cannot_reuse_prior_part_evidence(self):
         first = self.job("checkpoint")
-        replay = self.job("changed_policy", first)
-        self.assertEqual(replay["calls"], [])
-        self.assertEqual(replay["result"]["status"], "hold", replay["result"])
-        self.assertFalse(replay["pr"]["review_threads"][0]["isResolved"])
+        for mode in ("changed_policy", "changed_workflow"):
+            with self.subTest(mode=mode):
+                replay = self.job(mode, first)
+                self.assertEqual(replay["calls"], [])
+                self.assertEqual(replay["result"]["status"], "hold", replay["result"])
+                self.assertFalse(replay["pr"]["review_threads"][0]["isResolved"])
 
     def test_redelivery_after_original_deadline_never_receives_fresh_budget(self):
         first = self.job("checkpoint")
@@ -321,6 +351,24 @@ class JointColdRestart(unittest.TestCase):
                 self.assertEqual(again["calls"], [])
                 self.assertEqual(again["result"]["status"], "hold")
                 self.assertFalse(again["pr"]["review_threads"][0]["isResolved"])
+
+    def test_unexplained_extra_receipt_on_joint_claim_is_not_a_confirmed_result(self):
+        first = self.job("joint_inflight")
+        c, part = self.find(first, "0")
+        # The final joint result is not another numbered part. A surplus
+        # authenticated part record cannot stand in for it.
+        extra = replace(part, record_id=part.record_id[:-1] + "4")
+        first["pr"]["comments"].append(
+            {**c, "id": 900100, "body": format_v6_record_comment(extra)}
+        )
+        replay = self.job("resume", first)
+        self.assertEqual(replay["calls"], [])
+        self.assertEqual(replay["result"]["status"], "hold")
+        self.assertEqual(
+            replay["result"]["blocker"], "v6_reassessment_parts_unverified"
+        )
+        self.assertFalse(replay["pr"]["review_threads"][0]["isResolved"])
+        self.assertFalse(any(r["state"] == "APPROVED" for r in replay["pr"]["reviews"]))
 
     def test_mismatched_pending_identity_is_not_reported_as_a_known_dispatch(self):
         first = self.job("inflight")
