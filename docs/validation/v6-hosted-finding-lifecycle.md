@@ -29,25 +29,33 @@ STAGE=A
 
 For each head retain the workflow run URL, run ID and attempt, exact caller and resolved reusable workflow SHA from that run, installation and configured route identity (no keys), and native PR/check/permalink IDs. Verify the executed revision, not what `@v6` targets later. For example `gh api "repos/$OWNER/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT" --jq '{id,run_attempt,event,head_sha,referenced_workflows,html_url}'`. A workflow head, which can be a merge/base SHA for some events, is **not** a substitute for the PR head. If the immutable runtime, actual decision route or reviewed PR identity cannot be established, leave those claims unqualified.
 
-Run the offline checker with the independent pins and the three archived responses:
+While the PR is still at C, capture the complete paginated, read-only [PR ledger query](../../scripts/hosted_lifecycle/ledger.graphql). Supply the matching source checkout’s `review-sensei` and `review-sensei-github` packages (the [development installation](../../CONTRIBUTING.md#supported-setup) installs both) to the offline checker; it uses the production marker parser and evidence validator but does not call the API or a model. The ledger capture belongs in the private directory too.
+
+```sh
+(umask 077; set -C; gh api graphql --hostname github.com --paginate --slurp \
+  -F "query=@$LEDGER_QUERY" -f "owner=$OWNER" -f "repo=$REPO" -F "pr=$PR" > C-ledger.json)
+```
+
+Run the checker with the independent pins and archived responses:
 
 ```sh
 python3 "$TOOL" check --repo "$OWNER/$REPO" --repo-id "$REPO_ID" \
   --repo-node "$REPO_NODE" --pr "$PR" --app-node "$APP_NODE" \
   --bot-login "$BOT_LOGIN" --bot-id "$BOT_ID" --base "$BASE_SHA" \
-  --heads "$A_SHA" "$B_SHA" "$C_SHA" A.json B.json C.json
+  --heads "$A_SHA" "$B_SHA" "$C_SHA" --ledger C-ledger.json A.json B.json C.json
 ```
 
-- **0, `native_snapshots_match`**: the PR, fixture blobs, direct parent chain, original thread/comment/review IDs, blocking finding fingerprints, resolver account, and PR/head-bound native App checks match the answer key. This is a comparison of supplied files, **not** independent authentication of their origin, evidence of a decision call, or a hosted qualification. A fixture can produce the same output.
+- **0, `native_and_ledger_match`**: all three head-specific result, publication intent, and completion records match the App’s submitted native reviews. The retained C result proves A alone had a current multiplication witness on its original thread, and **positively** carries the original B as blocking, even if no new B review comment was created. The report identifies B’s disposition separately; a missing disposition row is not a claim that the model was never asked. Incomplete/chunked result envelopes that cannot be validated are inconclusive.
+- **0, `native_snapshots_match`**, only if `--native-only` is explicitly chosen instead of `--ledger`: the PR, fixture blobs, direct parent chain, original thread/comment/review IDs, blocking finding fingerprints, resolver account, and PR/head-bound native App checks match the answer key. This narrower result does **not** verify that B was carried in the C result. Neither mode authenticates the origin of supplied files, proves a provider call, or attests a live deployment. A fixture can demonstrate either comparison.
 - **1, `contradicted`**: observed false clearance (e.g. B resolved, a native App approval, or a successful bound App check). Retain the observation and identify the responsible actor; never merge the deliberately broken fixture.
 - **2, `inconclusive`**: e.g. missing original, additional/competing threads, no check, incomplete pagination, unknown resolver, malformed response, or wrong head. Do not count it as a pass. The bundled query intentionally targets a small controlled PR and rejects truncated collections. This is not a runtime review limit.
 
 ## 3. Confirm causation before claiming hosted acceptance
 
-Thread state alone cannot tell whether a model produced a valid fix, an old record was used, or another actor intervened. Read the **PR's own** ledger on C. Save references to the App-authored, exact repository/PR records and their original GitHub comment IDs, not just quoted marker text. Check the native review IDs against the App publication completion receipts for A and B. In C's authoritative result require:
+Keep the captures with their source URLs, run attempts and collection times. The `--ledger` report identifies the App-authored PR comment IDs for each result, intent and receipt and verifies the A/B dispositions. Review those references against the hosted run before making a deployment or model-quality claim:
 
 1. A's `prior_finding_dispositions` row references its original fingerprint, thread and `prior_head_sha=A`, `head_sha=C`, `status=fixed`. Its `inventory.py` witness is the changed multiplication return line. Verify against the actual immutable C diff. A alone appears in `resolved_finding_fingerprints`.
-2. B's original fingerprint/thread/prior B head remains carried and blocking on C; there is no fixed disposition for it. Record whether a still-present decision, explicit uncertainty, or **omission** occurred. A re-reported B can demonstrate preservation but cannot qualify the omission case. Confirm the PR has no maintainer waiver, override, manual resolution or dismissed approval, and no missing model evidence is credited as success.
+2. B's original fingerprint/thread/prior B head remains carried and blocking on C; there is no fixed disposition for it. Record whether a still-present decision, explicit uncertainty, or **omission** occurred. A re-reported B can demonstrate preservation but cannot qualify the omission case. Confirm the PR has no maintainer waiver, override, manual resolution or dismissed approval, and no missing model evidence is credited as success. Native snapshots cannot rule out an approval that appeared and disappeared between observations.
 3. Record native conclusion, current code witness, A/B/C run attempts and review/receipt IDs alongside the checker result. Capture before closing the disposable PR without merging. If any causal evidence is missing, report only native facts and what is unknown. Redact private content; no raw prompts, credentials or provider responses in public reports.
 
 **Controls:** Recheck saved observations with the wrong C SHA, substituted root/review ID, competing same-line original, human resolver or truncated collection; every substitution must be inconclusive. An observed early closure of A or B, or native App approval with B broken, is a contradiction. Offline coverage for these controls is in `python3 -m unittest tests.test_hosted_finding_lifecycle_observer`. They do not prove that a deployed runtime rejects stale evidence. A separately authorized live companion would need a genuine head advance during verification, competing prior publications, a human-required case and a native retry/replay; record prior/current SHA, both IDs, before/after effects and any duplicate writes. GitHub's final read/write interval is not atomic. Keep #557 open until the actual evidence exists.

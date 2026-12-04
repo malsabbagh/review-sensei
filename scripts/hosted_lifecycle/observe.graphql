@@ -24,7 +24,7 @@ query HostedFindingLifecycle($owner: String!, $repo: String!, $pr: Int!) {
         }
       }
       reviews(first: 100) {
-        totalCount pageInfo { hasNextPage } nodes { id state commit { oid } author { ...ActorID } }
+        totalCount pageInfo { hasNextPage } nodes { id fullDatabaseId state commit { oid } author { ...ActorID } }
       }
     }
   }

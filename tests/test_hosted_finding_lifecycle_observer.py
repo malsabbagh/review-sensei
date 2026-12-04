@@ -58,6 +58,7 @@ def patch(path, value):
 def review(ix):
     return {
         "id": f"REVIEW{ix}",
+        "fullDatabaseId": str(10_000_000_001 + ix),
         "commit": {"oid": HEADS[ix]},
         "author": BOT,
         "state": "COMMENTED",
@@ -159,6 +160,99 @@ def capture(ix, sources):
     }
 
 
+def ledger_pages(*, change_envelope=lambda env: None, damage=None):
+    from review_sensei_github.v6_recovery_ledger import (
+        CompletionReceiptRecord,
+        UnresolvedResultRecord,
+        WriteIntentRecord,
+        format_v6_record_marker,
+    )
+
+    a, b = (str(i) * 64 for i in (1, 2))
+    env = {
+        "review_status": "complete",
+        "resolved_finding_fingerprints": [a],
+        "prior_finding_dispositions": [
+            {
+                "fingerprint": a,
+                "instance": "3" * 64,
+                "status": "fixed",
+                "thread_id": "THREAD0",
+                "prior_head_sha": HEADS[0],
+                "head_sha": HEADS[2],
+                "evidence_path": "inventory.py",
+                "evidence_excerpt": "+    return price * quantity",
+                "reason": "Multiplication charges the price once for each unit.",
+                "new_finding_id": None,
+            }
+        ],
+        "carried_forward_findings": [
+            {
+                "fingerprint": b,
+                "path": "inventory.py",
+                "line": 11,
+                "side": "RIGHT",
+                "body": "Selling stock incorrectly increases the available supply.",
+                "prior_head_sha": HEADS[1],
+                "thread_id": "THREAD1",
+                "blocking": True,
+                "severity": "high",
+            }
+        ],
+    }
+    change_envelope(env)
+    nodes = []
+    for i, head in enumerate(HEADS):
+        op, digest = f"v6:{REPO_ID}:{PR}:{head}:review", str(i + 1) * 64
+        result = UnresolvedResultRecord(
+            f"result-{i}",
+            op,
+            head,
+            digest,
+            (env if i == 2 else {"review_status": "complete"},),
+            (),
+        )
+        intent = WriteIntentRecord(
+            f"intent-{i}", op, 1, head, "pr_review_publish", digest, digest
+        )
+        receipt = CompletionReceiptRecord(
+            f"receipt-{i}", op, 1, 10_000_000_001 + i, digest, "2026-01-01T00:00:00Z"
+        )
+        for r in (result, intent, receipt):
+            nodes.append(
+                {
+                    "id": "comment-" + r.record_id,
+                    "body": format_v6_record_marker(r),
+                    "author": BOT,
+                }
+            )
+
+    def page(subset, more, cursor):
+        return {
+            "data": {
+                "repository": {
+                    "id": "REPO",
+                    "pullRequest": {
+                        "id": "PR",
+                        "number": PR,
+                        "baseRefOid": BASE,
+                        "headRefOid": HEADS[2],
+                        "comments": {
+                            "nodes": subset,
+                            "totalCount": len(nodes),
+                            "pageInfo": {"hasNextPage": more, "endCursor": cursor},
+                        },
+                    },
+                }
+            }
+        }
+
+    pages = [page(nodes[:4], True, "cursor1"), page(nodes[4:], False, "cursor2")]
+    if damage:
+        damage(pages)
+    return pages
+
+
 class HostedFindingLifecycleObserverTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -170,7 +264,7 @@ class HostedFindingLifecycleObserverTest(unittest.TestCase):
         }
         cls.docs = [capture(i, cls.sources) for i in range(3)]
 
-    def run_check(self, change=None, docs=None):
+    def run_check(self, change=None, docs=None, ledger=None):
         args = copy.deepcopy(self.docs if docs is None else docs)
         if change:
             change(args)
@@ -178,8 +272,13 @@ class HostedFindingLifecycleObserverTest(unittest.TestCase):
             paths = [Path(root) / f"{s}.json" for s in "ABC"]
             for path, doc in zip(paths, args, strict=True):
                 path.write_text(json.dumps(doc))
+            proof = ["--native-only"]
+            if ledger is not None:
+                stored = Path(root) / "ledger.json"
+                stored.write_text(json.dumps(ledger))
+                proof = ["--ledger", str(stored)]
             run = subprocess.run(
-                [sys.executable, str(TOOL), "check", *SCOPE, *paths],
+                [sys.executable, str(TOOL), "check", *SCOPE, *proof, *paths],
                 cwd=root,
                 text=True,
                 capture_output=True,
@@ -212,15 +311,34 @@ class HostedFindingLifecycleObserverTest(unittest.TestCase):
 
     def test_contradictions_are_not_an_incomplete_run(self):
         checks = ("headRef", "target", "statusCheckRollup", "contexts", "nodes", 0)
-        for path, value in [
-            ((2, "reviewThreads", "nodes", 1, "isResolved"), True),
-            ((1, "reviewThreads", "nodes", 0, "isResolved"), True),
-            ((2, "reviews", "nodes", 2, "state"), "APPROVED"),
-            ((2, *checks, "conclusion"), "SUCCESS"),
+        for path, value, reason in [
+            (
+                (2, "reviewThreads", "nodes", 1, "isResolved"),
+                True,
+                "C: original B resolved while still broken",
+            ),
+            (
+                (1, "reviewThreads", "nodes", 0, "isResolved"),
+                True,
+                "B: original A resolved while still broken",
+            ),
+            (
+                (2, "reviews", "nodes", 2, "state"),
+                "APPROVED",
+                "C: native approval on head with planted defect",
+            ),
+            (
+                (2, *checks, "conclusion"),
+                "SUCCESS",
+                "App check succeeded with an unresolved planted defect",
+            ),
         ]:
             with self.subTest(path=path):
                 status, report = self.run_check(patch(path, value))
-                self.assertEqual((status, report["result"]), (1, "contradicted"))
+                self.assertEqual(
+                    (status, report["result"], report["reason"]),
+                    (1, "contradicted", reason),
+                )
 
     def test_stale_ambiguous_partial_untrusted_malformed_are_inconclusive(self):
         threads = ("reviewThreads", "nodes")
@@ -252,10 +370,65 @@ class HostedFindingLifecycleObserverTest(unittest.TestCase):
             with self.subTest(path=path):
                 status, report = self.run_check(patch(path, value))
                 self.assertEqual((status, report["result"]), (2, "inconclusive"))
-        self.assertEqual(
-            self.run_check(
-                docs=[{"errors": [{"message": "private sentinel must not be echoed"}]}]
-                * 3
-            )[0],
-            2,
+        status, report = self.run_check(
+            docs=[{"errors": [{"message": "private sentinel must not be echoed"}]}] * 3
         )
+        self.assertEqual(status, 2)
+        self.assertEqual(report["reason"], "GitHub returned GraphQL errors")
+        self.assertNotIn("private sentinel", json.dumps(report))
+
+    def test_current_c_ledger_receipts_and_positive_carried_blocker(self):
+        status, report = self.run_check(ledger=ledger_pages())
+        self.assertEqual(
+            (status, report["result"]), (0, "native_and_ledger_match"), report
+        )
+        self.assertEqual(report["ledger"]["b_disposition"], "no_disposition_row")
+        self.assertEqual(
+            report["ledger"]["publications"][2]["receipt_comment"], "comment-receipt-2"
+        )
+        self.assertEqual(report["hosted_qualification"], "not_attested")
+
+    def test_native_match_cannot_mask_missing_blocker_or_wrong_c_witness(self):
+        for change, reason in [
+            (
+                lambda env: env["carried_forward_findings"].clear(),
+                "expected exactly one C carried B",
+            ),
+            (
+                lambda env: env["carried_forward_findings"][0].update(blocking=False),
+                "C lost the original B blocker",
+            ),
+            (
+                lambda env: env["prior_finding_dispositions"][0].update(
+                    evidence_excerpt="+    return stock + int(quantity)"
+                ),
+                "C verified wrong A target or witness",
+            ),
+            (
+                lambda env: env["prior_finding_dispositions"][0].update(
+                    thread_id="THREAD1"
+                ),
+                "C verified wrong A target or witness",
+            ),
+        ]:
+            with self.subTest(reason=reason):
+                status, report = self.run_check(
+                    ledger=ledger_pages(change_envelope=change)
+                )
+                self.assertEqual((status, report["reason"]), (2, reason))
+
+    def test_untrusted_truncated_or_cross_pr_ledger_does_not_qualify(self):
+        valid = ledger_pages()
+        untrusted = copy.deepcopy(valid)
+        untrusted[1]["data"]["repository"]["pullRequest"]["comments"]["nodes"][-1][
+            "author"
+        ] = {"__typename": "User", "login": "maintainer"}
+        stale = copy.deepcopy(valid)
+        stale[1]["data"]["repository"]["pullRequest"]["headRefOid"] = HEADS[1]
+        for bad, reason in [
+            (valid[:1], "incomplete or repeated ledger page"),
+            (untrusted, "expected exactly one C publication receipt"),
+            (stale, "ledger read across different PR or commit"),
+        ]:
+            status, report = self.run_check(ledger=bad)
+            self.assertEqual((status, report["reason"]), (2, reason))

@@ -259,7 +259,25 @@ def verdict(docs, s):
                 all(x != y for x, y in zip(pins["A"], pins["B"], strict=True)),
                 "A and B reused an original identity",
             )
-        reports.append({"stage": stage, "head": head, "check": check_gate(commit, s)})
+        pubs = [
+            {"node": r["id"], "database_id": str(r["fullDatabaseId"])}
+            for r in reviews
+            if r["commit"]["oid"] == head
+            and bot(r["author"], s)
+            and r["state"] in {"CHANGES_REQUESTED", "COMMENTED"}
+        ]
+        require(
+            all(re.fullmatch(r"[1-9][0-9]*", p["database_id"]) for p in pubs),
+            "missing native review database ID",
+        )
+        reports.append(
+            {
+                "stage": stage,
+                "head": head,
+                "check": check_gate(commit, s),
+                "published_reviews": pubs,
+            }
+        )
     return {
         "result": "native_snapshots_match",
         "repository": s.repo,
@@ -287,6 +305,17 @@ def main():
     for name in ("repo-id", "pr", "bot-id"):
         check.add_argument(f"--{name}", type=int, required=True)
     check.add_argument("--heads", nargs=3, metavar=("A", "B", "C"), required=True)
+    proof = check.add_mutually_exclusive_group(required=True)
+    proof.add_argument(
+        "--native-only",
+        action="store_true",
+        help="Compare only visible state; cannot prove B was carried on C.",
+    )
+    proof.add_argument(
+        "--ledger",
+        type=Path,
+        help="Also require the complete PR ledger at C (gh --paginate --slurp).",
+    )
     check.add_argument("observations", nargs=3, type=Path)
     args = p.parse_args()
     if args.command == "fixture":
@@ -296,6 +325,28 @@ def main():
         out = verdict(
             [json.loads(path.read_bytes()) for path in args.observations], args
         )
+        if args.ledger is not None:
+            from ledger import compare
+
+            out["ledger"] = compare(
+                json.loads(args.ledger.read_bytes()),
+                out,
+                args,
+                require=require,
+                unique=unique,
+                bot=bot,
+            )
+            out["result"] = "native_and_ledger_match"
+    except ImportError:
+        print(
+            json.dumps(
+                {
+                    "result": "inconclusive",
+                    "reason": "ledger check requires the matching ReviewSensei core and hosted packages",
+                }
+            )
+        )
+        return 2
     except Contradiction as exc:
         print(json.dumps({"result": "contradicted", "reason": str(exc)}))
         return 1
