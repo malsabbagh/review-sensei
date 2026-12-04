@@ -62,27 +62,29 @@ class V6QualificationSourceBinding(unittest.TestCase):
                 fault={"advance_after_thread_scam": "d" * 40},
             )
 
-    def test_finding_lifecycle_only_cannot_claim_a_historical_contract(self):
-        message = io.StringIO()
-        with (
-            contextlib.redirect_stderr(message),
-            self.assertRaises(SystemExit) as caught,
-        ):
-            qualify_installed(
-                [
-                    "--source",
-                    self.sha,
-                    "--core-sha256",
-                    "b" * 64,
-                    "--hosted-sha256",
-                    "c" * 64,
-                    "--check-contract",
-                    "release-0.9.1",
-                    "--finding-lifecycle-only",
-                ]
-            )
-        self.assertEqual(caught.exception.code, 2)
-        self.assertIn("requires --check-contract ledger", message.getvalue())
+    def test_ledger_qualifications_cannot_claim_a_historical_contract(self):
+        for scope in ("--finding-lifecycle-only", "--cold-write-recovery-only"):
+            with self.subTest(scope=scope):
+                message = io.StringIO()
+                with (
+                    contextlib.redirect_stderr(message),
+                    self.assertRaises(SystemExit) as caught,
+                ):
+                    qualify_installed(
+                        [
+                            "--source",
+                            self.sha,
+                            "--core-sha256",
+                            "b" * 64,
+                            "--hosted-sha256",
+                            "c" * 64,
+                            "--check-contract",
+                            "release-0.9.1",
+                            scope,
+                        ]
+                    )
+                self.assertEqual(caught.exception.code, 2)
+                self.assertIn("requires --check-contract ledger", message.getvalue())
 
     def test_all_runtime_members_must_match_the_immutable_commit(self):
         base = {self.leaf: self.body, self.meta: b"test metadata"}
