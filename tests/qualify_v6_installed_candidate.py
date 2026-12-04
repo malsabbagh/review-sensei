@@ -7,6 +7,10 @@ import unittest
 from tests.qualify_v6_cold_recovery import InstalledColdRecovery
 from tests.qualify_v6_installed_convergence import InstalledConvergence
 from tests.qualify_v6_installed_dispositions import InstalledPriorFindingNegatives
+from tests.qualify_v6_installed_finding_lifecycle import (
+    InstalledFindingLifecycle,
+    InstalledHumanFinding,
+)
 
 
 def _digest(length):
@@ -31,11 +35,21 @@ def main(argv=None):
         required=True,
         help="Expected first-publication records; neither profile permits duplicate checks",
     )
+    parser.add_argument(
+        "--finding-lifecycle-only",
+        action="store_true",
+        help="Run only the contemporary three-head finding qualification (#557)",
+    )
     args = parser.parse_args(argv)
+    if args.finding_lifecycle_only and args.check_contract != "ledger":
+        parser.error("--finding-lifecycle-only requires --check-contract ledger")
     tests = unittest.TestSuite()
-    checks = [InstalledPriorFindingNegatives, InstalledConvergence]
-    if args.check_contract == "ledger":
-        checks.append(InstalledColdRecovery)
+    if args.finding_lifecycle_only:
+        checks = [InstalledFindingLifecycle, InstalledHumanFinding]
+    else:
+        checks = [InstalledPriorFindingNegatives, InstalledConvergence]
+        if args.check_contract == "ledger":
+            checks.append(InstalledColdRecovery)
     for check in checks:
         for case in unittest.defaultTestLoader.loadTestsFromTestCase(check):
             case.workflow_sha = args.source

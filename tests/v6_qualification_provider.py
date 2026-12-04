@@ -58,6 +58,9 @@ def install(stack, scenario, events):
                         else "distinct_operations"
                     )
                 event["assignments"] = result
+                event["prior_targets"] = [
+                    prior["thread_id"] for prior in state["prior_findings"].values()
+                ]
             else:
                 choices = {
                     "kind": "behavioral_defect",

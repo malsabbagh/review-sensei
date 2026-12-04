@@ -395,10 +395,35 @@ def _worker(request_file, mode, argv):
                     raise AssertionError("SIGKILL did not interrupt the job")
             return response
 
+        after_scan = fault.get("advance_after_thread_scan")
+
         def read_at_head_change(call):
             response = read(call)
             if (
-                h.store.state == "RECONCILING"
+                after_scan
+                and h.pr.head_sha == head
+                and (call.get("body") or {}).get("operationName")
+                == "V6PostDeliveryThreads"
+                and any(
+                    e["kind"] == "review" and e["commit_id"] == head for e in events
+                )
+            ):
+                # GitHub accepted this exact head for the read. Push a real later
+                # commit before the caller can use the returned thread targets.
+                _git(repo, "cat-file", "-e", f"{after_scan}^{{commit}}")
+                h.pr.head_sha = h.store.live_head_sha = h.pull["head"]["sha"] = (
+                    after_scan
+                )
+                events.append(
+                    {
+                        "kind": "head_advanced_after_thread_scan",
+                        "old_head": head,
+                        "new_head": after_scan,
+                    }
+                )
+            if (
+                advance_to
+                and h.store.state == "RECONCILING"
                 and h.store.token_cleared
                 and h.pr.head_sha == head
                 and urlsplit(call["path"]).path.endswith(f"/commits/{head}/check-runs")
@@ -423,7 +448,11 @@ def _worker(request_file, mode, argv):
             return response
 
         h.sandbox.enter_context(
-            patch.object(h.pr, "handle_wf", read_at_head_change if advance_to else read)
+            patch.object(
+                h.pr,
+                "handle_wf",
+                read_at_head_change if advance_to or after_scan else read,
+            )
         )
         h.sandbox.enter_context(
             patch.object(
@@ -468,9 +497,9 @@ def run_installed(
             if not hasattr(signal, "SIGKILL"):
                 raise ValueError("the crash fixture requires a POSIX runner")
         elif (
-            set(fault) == {"advance_during_check_read"}
-            and re.fullmatch(r"[0-9a-f]{40}", fault["advance_during_check_read"])
-            and fault["advance_during_check_read"] != head
+            set(fault) in ({"advance_during_check_read"}, {"advance_after_thread_scan"})
+            and re.fullmatch(r"[0-9a-f]{40}", next(iter(fault.values())))
+            and next(iter(fault.values())) != head
         ):
             pass
         else:
