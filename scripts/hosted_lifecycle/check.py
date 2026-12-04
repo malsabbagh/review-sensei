@@ -260,7 +260,11 @@ def verdict(docs, s):
                 "A and B reused an original identity",
             )
         pubs = [
-            {"node": r["id"], "database_id": str(r["fullDatabaseId"])}
+            {
+                "node": r["id"],
+                "database_id": str(r["fullDatabaseId"]),
+                "state": r["state"],
+            }
             for r in reviews
             if r["commit"]["oid"] == head
             and bot(r["author"], s)

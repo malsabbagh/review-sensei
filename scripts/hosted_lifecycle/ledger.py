@@ -91,7 +91,19 @@ def compare(pages, observed, scope, *, require, unique, bot):
             f"{stage} receipted exact-head native review",
         )
         require(
-            stage == "C" or native == observed["originals"][stage]["review"],
+            native
+            == (
+                unique(
+                    [
+                        r["node"]
+                        for r in obs["published_reviews"]
+                        if r["state"] == "COMMENTED"
+                    ],
+                    "C target publication review",
+                )
+                if stage == "C"
+                else observed["originals"][stage]["review"]
+            ),
             f"{stage} original not the receipted review",
         )
         pubs.append(

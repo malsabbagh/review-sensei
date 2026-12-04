@@ -160,7 +160,7 @@ def capture(ix, sources):
     }
 
 
-def ledger_pages(*, change_envelope=lambda env: None, damage=None):
+def ledger_pages(*, change_envelope=lambda env: None, c_effect_id=10_000_000_003):
     from review_sensei_github.v6_recovery_ledger import (
         CompletionReceiptRecord,
         UnresolvedResultRecord,
@@ -216,7 +216,12 @@ def ledger_pages(*, change_envelope=lambda env: None, damage=None):
             f"intent-{i}", op, 1, head, "pr_review_publish", digest, digest
         )
         receipt = CompletionReceiptRecord(
-            f"receipt-{i}", op, 1, 10_000_000_001 + i, digest, "2026-01-01T00:00:00Z"
+            f"receipt-{i}",
+            op,
+            1,
+            (c_effect_id if i == 2 else 10_000_000_001 + i),
+            digest,
+            "2026-01-01T00:00:00Z",
         )
         for r in (result, intent, receipt):
             nodes.append(
@@ -248,8 +253,6 @@ def ledger_pages(*, change_envelope=lambda env: None, damage=None):
         }
 
     pages = [page(nodes[:4], True, "cursor1"), page(nodes[4:], False, "cursor2")]
-    if damage:
-        damage(pages)
     return pages
 
 
@@ -384,6 +387,10 @@ class HostedFindingLifecycleObserverTest(unittest.TestCase):
         )
         self.assertEqual(report["ledger"]["b_disposition"], "no_disposition_row")
         self.assertEqual(
+            [p["native_review"] for p in report["ledger"]["publications"]],
+            ["REVIEW0", "REVIEW1", "REVIEW2"],
+        )
+        self.assertEqual(
             report["ledger"]["publications"][2]["receipt_comment"], "comment-receipt-2"
         )
         self.assertEqual(report["hosted_qualification"], "not_attested")
@@ -432,3 +439,21 @@ class HostedFindingLifecycleObserverTest(unittest.TestCase):
         ]:
             status, report = self.run_check(ledger=bad)
             self.assertEqual((status, report["reason"]), (2, reason))
+
+    def test_c_receipt_cannot_borrow_b_review_or_choose_between_two_c_reviews(self):
+        status, report = self.run_check(ledger=ledger_pages(c_effect_id=10_000_000_002))
+        self.assertEqual(
+            (status, report["reason"]),
+            (2, "expected exactly one C receipted exact-head native review"),
+        )
+
+        def competing(docs):
+            pr = docs[2]["data"]["repository"]["pullRequest"]
+            alternate = {**review(2), "id": "SECOND_C", "fullDatabaseId": "10000000009"}
+            pr["reviews"] = connection([*pr["reviews"]["nodes"], alternate])
+
+        status, report = self.run_check(competing, ledger=ledger_pages())
+        self.assertEqual(
+            (status, report["reason"]),
+            (2, "expected exactly one C target publication review"),
+        )
