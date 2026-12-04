@@ -11,6 +11,7 @@ manifest whenever provider or release boundaries change.
 | `docs/site/data/site-manifest.json` | Source of truth for provider labels and release facts |
 | `docs/site/schemas/site-manifest.schema.json` | JSON Schema for the manifest |
 | `scripts/validate_site_manifest.py` | Schema, evidence, version, and registry checks |
+| `scripts/site_claim_evidence.py`, `scripts/site_evidence/` | Offline validation of a separately reviewed cutoff and its original public evidence |
 | `scripts/build_site_pages.py` | Generates `providers/index.html` and `releases/index.html` |
 
 For a change to the setup routes, run the [onboarding browser regression](../../tests/site-browser/README.md) in addition to the source-site tests. It covers the static page without scripting, keyboard and touch navigation, fragment links and clipboard behavior, without a live App installation.
@@ -37,25 +38,79 @@ For a change to the setup routes, run the [onboarding browser regression](../../
    `src/review_sensei/decision_configuration.py`, `docs/review-decisions.md` and
    the pinned workflow for these distinct registries and policy. Neither
    presence nor eligibility promises a model is available.
-4. Leave `qualification` null unless a real hosted run for that exact role and
-   destination meets the expected review/decision behavior. Record the adapter,
-   model, profile, named credential, workflow commit, configuration digest,
-   run and attempt. A successful transport call alone does not qualify a role;
-   neither does a replay, mock, local CLI result, or green overall CI.
-   Check binding before adding a reference; the validator checks its structure
-   and consistency, not the authenticity of external evidence (see
-   [#125](https://github.com/malsabbagh/review-sensei/issues/125)). Do not add a
-   blanket “supported” badge. Keep source/distribution/hosted/observed facts
-   independent and don't infer first-release or deployment history.
-5. Run:
+4. An observed deployment is a stronger claim than a signed route. Leave
+   `deployment` absent/null unless a retained **installed** run identifies the
+   role, adapter, model, destination, credential **name**, workflow commit,
+   caller bytes, run/attempt, configuration digest and exact Worker version.
+   Leave `qualification` null unless independent quality evidence additionally
+   matches that deployment. A transport call, fixture, local review, or green
+   job alone establishes neither.
+5. Run from the repo root:
 
-   ```bash
+   ```sh
    python scripts/validate_site_manifest.py
    python scripts/build_site_pages.py
-   python -m unittest tests.test_site_manifest -v
+   python scripts/build_site_pages.py --check
+   python -m unittest tests.test_site_manifest tests.test_site_claim_evidence
    ```
 
-6. Commit the manifest and regenerated HTML pages together.
+6. Commit the manifest and regenerated HTML together. A mismatch is an error;
+   missing evidence can be represented honestly using unverified states.
+
+### Updating or rolling back support evidence
+
+A normal build is offline: the manifest cannot choose the trusted digest, a
+filesystem path, or an external URL. A maintainer explicitly reviews new external
+records **before** changing the cutoff in `scripts/site_evidence/cutoff.json`
+and its SHA-256 in `scripts/site_claim_evidence.py`. Hashing a draft manifest,
+re-pinning a failed check, or copying a green job URL is not this process.
+
+* **Core wheel:** get the exact file from the [versioned PyPI index](https://pypi.org/pypi/review-sensei/0.9.2/json),
+  match its sha256 to that index, then verify the [release workflow](https://github.com/malsabbagh/review-sensei/actions/runs/46830475080)
+  subject, source and signer. The IDs below replay the December 4 cutoff, not a future release. On an update,
+  use the independently verified source/run for the new release. For this cutoff, run:
+
+  ```sh
+  gh attestation verify review_sensei-0.9.2-py3-none-any.whl \
+    --bundle scripts/site_evidence/wheel.sigstore.json \
+    --repo malsabbagh/review-sensei --source-ref refs/tags/v0.9.2 \
+    --signer-workflow malsabbagh/review-sensei/.github/workflows/release.yml \
+    --source-digest 783f4ff2ec936f92efcb40891fcb98d8b19706c7 --deny-self-hosted-runners
+  ```
+
+  For a new release obtain a newly verified attestation bundle and inspect
+  `review_sensei/providers/registry.py` and `providers/decision.py` **inside
+  the wheel** for separately registered role adapters. Retain the original
+  Sigstore bundle; routine validation checks its pinned bytes and the subject,
+  workflow, release run and source in its signed statement. Signature
+  verification happens at cutoff admission, not on every PR.
+* **Workflow:** download the [green major-channel run](https://github.com/malsabbagh/review-sensei/actions/runs/47245749121)'s
+  exact artifact (`15793171675` for this cutoff). Compare the archive SHA-256
+  with the digest from GitHub's artifacts API; retain its original `gate.json`.
+  Require an object-bound signed tag, peeled commit, and passing data-only
+  caller check. Compare the two YAML files at that commit with
+  `source_data_sha256`. In an isolated checkout at that SHA, run
+  `plan_hosted_execution` with an empty environment for each role and configuration.
+  Check its runner, model, key name and endpoint against the corresponding
+  signed profile/decision adapter and caller secret inputs. Capture refusals
+  as `not-routed`, not as a deployment. This procedure does not invoke models.
+* **Installed deployment / qualification:** retain sanitized receipts and original
+  report bytes under `scripts/site_evidence/<sha256>.json`; put their independently
+  obtained digests and expected identities in the cutoff, not the public manifest.
+  A receipt must come from the installed run and match the trusted deployment,
+  including the actual Worker UUID. For OpenRouter primary, the existing checked
+  quality loader must accept the retained original reports with distinct live
+  invocation IDs, expected model, upstream, endpoint, routing policy, configuration,
+  engine, prompt, corpus, evaluation time and reproducibility settings.
+  Only this role currently has a website quality verifier; other roles remain
+  unverified until an appropriate checked loader exists. Neither [a fixture](../../tests/test_site_claim_evidence.py)
+  nor another model's success is a deployable observation. Never commit
+  credentials, source payloads or unredacted provider output.
+* **Rollback:** remove the unsupported observation(s); use null for wheel
+  evidence and `unverified` for workflow evidence that cannot be substantiated.
+  Keep any *independently* proven weaker facts. Regenerate and run the commands
+  above. Revert the cutoff as well if the original evidence was wrong. This
+  changes the site source, not a tag, Worker, release or deployed Pages site.
 
 CI validates the manifest and checks that committed HTML matches the manifest in
 the `Schemas and Action pins` job. These are reviewable source files, including

@@ -287,87 +287,93 @@
           ]
         },
         "qualification": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "object",
-              "additionalProperties": false,
-              "required": [
-                "run_id",
-                "run_attempt",
-                "workflow_commit",
-                "config_sha256",
-                "role",
-                "model",
-                "destination",
-                "adapter",
-                "profile",
-                "credential_ref"
-              ],
-              "properties": {
-                "run_id": {
-                  "type": "integer",
-                  "minimum": 1
-                },
-                "run_attempt": {
-                  "type": "integer",
-                  "minimum": 1
-                },
-                "workflow_commit": {
-                  "type": "string",
-                  "pattern": "^[0-9a-f]{40}$"
-                },
-                "config_sha256": {
-                  "type": "string",
-                  "pattern": "^[0-9a-f]{64}$"
-                },
-                "role": {
-                  "enum": [
-                    "primary",
-                    "decision"
-                  ]
-                },
-                "model": {
-                  "type": "string",
-                  "minLength": 1
-                },
-                "destination": {
-                  "type": "string",
-                  "minLength": 1
-                },
-                "adapter": {
-                  "type": "string",
-                  "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
-                },
-                "profile": {
-                  "type": [
-                    "string",
-                    "null"
-                  ],
-                  "pattern": "^[a-z][a-z0-9-]*$"
-                },
-                "credential_ref": {
-                  "anyOf": [
-                    {
-                      "type": "null"
-                    },
-                    {
-                      "type": "string",
-                      "pattern": "^[A-Z][A-Z0-9_]*$"
-                    }
-                  ]
-                }
-              }
-            }
-          ]
+          "$ref": "#/$defs/observed_route"
         },
         "limitation": {
           "type": "string",
           "minLength": 1
+        },
+        "deployment": {
+          "$ref": "#/$defs/observed_route"
         }
       }
+    },
+    "observed_route": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "run_id",
+            "run_attempt",
+            "workflow_commit",
+            "config_sha256",
+            "role",
+            "model",
+            "destination",
+            "adapter",
+            "profile",
+            "credential_ref"
+          ],
+          "properties": {
+            "run_id": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "run_attempt": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "workflow_commit": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "config_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "role": {
+              "enum": [
+                "primary",
+                "decision"
+              ]
+            },
+            "model": {
+              "type": "string",
+              "minLength": 1
+            },
+            "destination": {
+              "type": "string",
+              "minLength": 1
+            },
+            "adapter": {
+              "type": "string",
+              "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+            },
+            "profile": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[a-z][a-z0-9-]*$"
+            },
+            "credential_ref": {
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^[A-Z][A-Z0-9_]*$"
+                }
+              ]
+            }
+          }
+        }
+      ]
     }
   }
 }

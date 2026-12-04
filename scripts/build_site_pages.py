@@ -202,7 +202,7 @@ def _source_link(commit: str, path: str, label: str) -> str:
 
 
 def _evidence_summary(manifest: dict[str, Any]) -> str:
-    """A role's four columns are independent. Null means not verified."""
+    """A role's evidence columns are independent. Null means not verified."""
     snap = manifest["support_snapshot"]
     wheel, workflow = snap["wheel"], snap["workflow"]
     rows = []
@@ -222,6 +222,12 @@ def _evidence_summary(manifest: dict[str, Any]) -> str:
             "not-routed": "No route",
             "unverified": "Unverified",
         }[route["hosted_route"]]
+        deployment = route.get("deployment")
+        deployed = "Unverified"
+        if deployment is not None:
+            run = deployment["run_id"]
+            attempt = deployment["run_attempt"]
+            deployed = f'<a href="{REPOSITORY}/actions/runs/{run}/attempts/{attempt}">Run {run}, attempt {attempt}</a>'
         obs = route["qualification"]
         if obs is None:
             observed = "Unverified"
@@ -229,7 +235,7 @@ def _evidence_summary(manifest: dict[str, Any]) -> str:
             link = f"{REPOSITORY}/actions/runs/{obs['run_id']}/attempts/{obs['run_attempt']}"
             observed = f'<a href="{link}">Observed run {obs["run_id"]}, attempt {obs["run_attempt"]}</a><br>Configuration SHA-256: <code>{html.escape(obs["config_sha256"])}</code>'
         rows.append(
-            f'<tr><th scope="row"><a href="/providers/#{html.escape(route["id"])}">{name}</a></th><td>{source}</td><td>{installed}</td><td>{hosted}</td><td>{observed}</td></tr>'
+            f'<tr><th scope="row"><a href="/providers/#{html.escape(route["id"])}">{name}</a></th><td>{source}</td><td>{installed}</td><td>{hosted}</td><td>{deployed}</td><td>{observed}</td></tr>'
         )
     wheel_evidence = "Unverified"
     if wheel is not None:
@@ -258,9 +264,9 @@ def _evidence_summary(manifest: dict[str, Any]) -> str:
   </dl>
   <div class="matrix-scroll" role="region" aria-labelledby="role-evidence-caption" tabindex="0"><table>
     <caption id="role-evidence-caption">Support evidence at these exact cutoffs</caption>
-    <thead><tr><th scope="col">Provider · role</th><th scope="col">Source</th><th scope="col">Published wheel</th><th scope="col">Signed workflow</th><th scope="col">Observed hosted qualification</th></tr></thead>
+    <thead><tr><th scope="col">Provider · role</th><th scope="col">Source</th><th scope="col">Published wheel</th><th scope="col">Signed workflow</th><th scope="col">Observed installation</th><th scope="col">Observed hosted qualification</th></tr></thead>
     <tbody>{"".join(rows)}</tbody></table></div>
-  <p>Unverified means no matching qualification evidence is recorded, not that the provider failed. Qualification needs a hosted run that met the expected behavior for its role. Transport success, a CLI call, or an overall PR approval is not enough.</p>
+  <p>Unverified means that column lacks matching evidence, not that the provider failed. An installation needs an observed installed run; qualification also needs checked quality evidence for that exact role. Transport success, a CLI call, or an overall PR approval is not enough.</p>
 </section>"""
 
 
