@@ -23,3 +23,18 @@ all forms of browser zoom. Clipboard success, rejection and absence use controll
 API responses; this does not certify system clipboard permissions or assistive-technology
 speech. These tests are local-page evidence, not tests of production Pages, the other five
 public routes, provider calls, App installation, or the release process.
+
+For the homepage’s **Try the CLI** link (including its older bookmark with or
+without JavaScript) and small-text contrast on the diff preview and all three
+setup paths, also run the focused acceptance test. Install its two developer
+dependencies outside the checkout:
+
+```sh
+tools_dir="$(mktemp -d)"
+npm install --prefix "$tools_dir" --no-save playwright@1.63.0 axe-core@4.14.0
+"$tools_dir/node_modules/.bin/playwright" install chromium
+NODE_PATH="$tools_dir/node_modules" node --test tests/site-browser/onboarding_acceptance.cjs
+```
+
+It serves local site files only. The contrast checks are not a full accessibility
+audit, physical-device test, or evidence that the same pages are deployed.
