@@ -275,6 +275,11 @@ class GettingStartedSiteTests(unittest.TestCase):
                                     },
                                 )
                             else:
+                                self.assertEqual(status, 0)
+                                self.assertEqual(report["status"], "ready")
+                                self.assertIs(report["diff"]["supplied"], True)
+                                self.assertEqual(report["diff"]["status"], "ready")
+                                self.assertGreater(report["diff"]["files"], 0)
                                 self.assertEqual(
                                     report["operations"]["provider_calls"], 0
                                 )
