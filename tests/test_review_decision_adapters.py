@@ -126,6 +126,40 @@ class ReviewDecisionAdapterTests(unittest.TestCase):
         self.assertEqual(dispatches, [7])
         self.assertEqual(tracker.provider_calls, 1)
 
+    def test_preflight_serializer_matches_metered_wire_on_every_builtin_http_route(
+        self,
+    ):
+        for name, model, cls in (
+            ("ollama", "local-small:1", decision.OllamaDecisionProvider),
+            ("cloud-ollama", "clef", decision.OllamaCloudDecisionProvider),
+            ("openrouter", "typesafe/jev-1.13", decision.OpenRouterDecisionProvider),
+            ("openai", "gpt-6-luna", decision.OpenAIDecisionProvider),
+        ):
+            with self.subTest(provider=name):
+                remote = (
+                    {"allow_remote": True, "api_key_env": "DECISION_TEST_KEY"}
+                    if name != "ollama"
+                    else {}
+                )
+                config = settings(name, model=model, **remote)
+                wire = Wire(raw=b"{}")
+                kwargs = {"key": "synthetic-secret"} if remote else {}
+                provider = cls(config, opener=wire, **kwargs)
+                request = replace(
+                    request_for(config),
+                    state=json.dumps({"text": "é\\quoted\n"}, ensure_ascii=False),
+                )
+                payload = provider.serialize_request(request).encode("utf-8")
+                self.assertFalse(wire.requests)
+                self.assertNotIn(b"synthetic-secret", payload)
+                self.assertGreater(len(payload), len(request.state.encode("utf-8")))
+                work = self.execution(config)
+                with self.assertRaises((ProviderError, ReviewInputError)):
+                    provider.evaluate(request, work)
+                [(sent, _timeout)] = wire.requests
+                self.assertEqual(sent.data, payload)
+                self.assertEqual(work.input_bytes, len(payload))
+
     def test_tls_setup_failure_is_bounded_unavailable_work(self):
         configuration = settings("openrouter")
         tracker = ResourceBudgetTracker(ResourceBudget.create())

@@ -15,14 +15,18 @@ dispositions survive. Model agreement and confidence are not evidence or approva
 ## Diagnosing a partial local review
 
 In the CLI JSON result, `decision_pass.unprocessed_reasons` counts **candidates**,
-not requests. One rejected decision batch can leave three candidates unprocessed.
+not requests. One rejected decision batch can leave several candidates unprocessed.
 `transport_timeout` means the transport reported a timeout; `deadline_exceeded`
 means the host observed an expired work allowance, even if bytes arrived.
 `refusal` identifies a native System One refusal to a question sent;
 `invalid_response` means the reply could not be decoded or validated.
-Other closed reasons identify an unsuccessful HTTP request, transport failure, a
-budget or packet-size limit, incomplete primary analysis, or an unclassified
-adapter failure. Rejected wire data, credentials and exception text are not
+`packet_too_large` means one whole candidate did not fit the decision packet,
+not that it happened to be grouped with others. `analysis_incomplete` includes
+candidates without exact eligible evidence from the reviewed diff. Neither is an
+API refusal or an assessed `insufficient_evidence` answer. `budget_exhausted`
+includes not enough remaining bytes, calls or output allowance. Other closed
+reasons identify an HTTP or transport failure or unclassified adapter failure.
+Rejected wire data, credentials and exception text are not
 stored. The candidate, its original blocking status and human review are retained;
 diagnostics never retry, switch providers or authorize approval.
 
@@ -144,15 +148,26 @@ OpenAI (400). Responses are matched by the echoed question name, not array
 position. A refused or missing sibling makes that whole batch unresolved.
 
 The pass runs once after complete aggregate analysis, including chunked analysis.
-Zero candidates cause zero decision calls. Three candidates form a batch; the
-whole structured state has a 16 KiB ceiling. Whole relevant diff hunks are supplied
-when bounded, and absent evidence is explicitly marked. No source packet is
-silently shortened to obtain a successful decision. Unprocessed candidates remain
-visible and the review stays partial.
+Zero candidates cause zero decision calls. The host packs whole candidates in the
+original order under the 16-question and 16 KiB UTF-8 **state** bounds and the
+remaining input allowance for the exact built-in adapter payload. A group that
+cannot fit is split before dispatch. The host measures the next request again
+after actual bytes are charged. This is not a change in PR-size policy or a
+provider token-count estimate.
 
-All batches and the single verification batch use the original run tracker and
-deadline. The subordinate limits include verification: exhausting decision calls
-can leave no allowance for it. Unknown decision output retains its reserved byte
+For a line finding, use the exact reviewed hunk anchored on that side. For a
+file-level finding, use all reviewed hunks for its one unambiguous file, not an
+invented anchor. An unanchored line or unavailable diff remains pending. If a
+single complete candidate still cannot fit, it remains pending; the host does
+not substitute a model summary for the missing joint evidence. Later candidates
+can still run. Unprocessed candidates stay visible and the review stays partial.
+
+All batches and the one targeted verification call use the original run tracker
+and deadline. Verification selects whole evidence-bearing candidates that fit
+what remains; omitted candidates stay pending and the summary identifies a
+verification-size hold. That is separate from `unprocessed_reasons`, which only
+counts candidates that never received a validated decision. Exhausting decision
+calls can leave no allowance for verification. Unknown decision output retains its reserved byte
 allowance. No retry or provider fallback is available. Decision processing is
 withheld after partial analysis or an analysis transport retry, because this
 first integration does not import unknown output reservations from that analysis.
@@ -229,7 +244,11 @@ Live route availability and decision accuracy still need evaluation.
 inactive comment-intent protocol. Register an explicit factory with
 `DecisionRegistry`, or inject an adapter into `ReviewService` together with matching
 `DecisionConfiguration`. Extensions use `DecisionExecution.execute` for each
-physical attempt and retain closed-choice/request identity validation. There is
+physical attempt and retain closed-choice/request identity validation. To include
+an extension's wire bytes in preflight packing, provide a side-effect-free
+`serialize_request(request)` returning exactly the string passed to `execute`.
+Without that hook, the host can preflight the shared state/question bounds only;
+`execute` still applies all original limits. There is
 no automatic plugin discovery or default adapter for an unknown provider.
 
 See [ADR 0124](adr/0124-review-engine-decision-providers.md) and the

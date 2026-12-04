@@ -65,8 +65,15 @@ class _DecisionHTTP:
         self.key = key
         self._opener = opener
 
-    def _send(self, payload: dict, execution: DecisionExecution) -> object:
-        body = canonical(payload)
+    def serialize_request(self, request: ReviewDecisionRequest) -> str:
+        """Return the exact JSON sent and charged by ``evaluate`` without I/O."""
+        self._bind(request)
+        return canonical(self._payload(request))
+
+    def _payload(self, request: ReviewDecisionRequest) -> dict:
+        raise NotImplementedError
+
+    def _send(self, body: str, execution: DecisionExecution) -> object:
         endpoint = self.settings.endpoint.rstrip("/") + self.path
         headers = {"Content-Type": "application/json"}
         if self.key is not None:
@@ -153,10 +160,7 @@ class OllamaDecisionProvider(_DecisionHTTP):
     name = "ollama"
     path = "/generate"
 
-    def evaluate(
-        self, request: ReviewDecisionRequest, execution: DecisionExecution
-    ) -> ReviewDecisionResponse:
-        self._bind(request)
+    def _payload(self, request: ReviewDecisionRequest) -> dict:
         schema = {
             "type": "object",
             "properties": {
@@ -166,7 +170,7 @@ class OllamaDecisionProvider(_DecisionHTTP):
             "required": [q.name for q in request.questions],
             "additionalProperties": False,
         }
-        payload = {
+        return {
             "model": self.model,
             "stream": False,
             "format": schema,
@@ -179,7 +183,11 @@ class OllamaDecisionProvider(_DecisionHTTP):
             ),
             "options": {"temperature": 0, "num_predict": 1024},
         }
-        value = self._send(payload, execution)
+
+    def evaluate(
+        self, request: ReviewDecisionRequest, execution: DecisionExecution
+    ) -> ReviewDecisionResponse:
+        value = self._send(self.serialize_request(request), execution)
         if (
             not isinstance(value, dict)
             or value.get("done") is not True
@@ -280,11 +288,8 @@ class _SystemOneDecisionProvider(_RemoteDecisionHTTP):
     def _routing(self) -> dict:
         return {}
 
-    def evaluate(
-        self, request: ReviewDecisionRequest, execution: DecisionExecution
-    ) -> ReviewDecisionResponse:
-        self._bind(request)
-        payload = {
+    def _payload(self, request: ReviewDecisionRequest) -> dict:
+        return {
             "model": self.model,
             "state": strict_json(request.state),
             "questions": {
@@ -299,7 +304,11 @@ class _SystemOneDecisionProvider(_RemoteDecisionHTTP):
             },
             **self._routing(),
         }
-        value = self._send(payload, execution)
+
+    def evaluate(
+        self, request: ReviewDecisionRequest, execution: DecisionExecution
+    ) -> ReviewDecisionResponse:
+        value = self._send(self.serialize_request(request), execution)
         try:
             return self._decode(request, value)
         except DecisionAnswerError:
@@ -370,13 +379,10 @@ class OpenAIDecisionProvider(_RemoteDecisionHTTP):
     name = "openai"
     path = "/decisions"
 
-    def evaluate(
-        self, request: ReviewDecisionRequest, execution: DecisionExecution
-    ) -> ReviewDecisionResponse:
-        self._bind(request)
+    def _payload(self, request: ReviewDecisionRequest) -> dict:
         # Nest the complete structured evidence in user data. A field named
         # "role", "image_url", etc. in the evidence is not an API input item.
-        payload = {
+        return {
             "model": self.model,
             "input": [
                 {
@@ -399,7 +405,11 @@ class OpenAIDecisionProvider(_RemoteDecisionHTTP):
                 for q in request.questions
             ],
         }
-        value = self._send(payload, execution)
+
+    def evaluate(
+        self, request: ReviewDecisionRequest, execution: DecisionExecution
+    ) -> ReviewDecisionResponse:
+        value = self._send(self.serialize_request(request), execution)
         if (
             not isinstance(value, dict)
             or value.get("model") != self.model

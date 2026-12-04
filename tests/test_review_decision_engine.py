@@ -13,8 +13,14 @@ from review_sensei.context import ReviewContextCache
 from review_sensei.decision_configuration import DecisionConfiguration
 from review_sensei.decision_provider import canonical
 from review_sensei.errors import ProviderError
-from review_sensei.models import ProviderResponse, ReviewRequest, ReviewResult
+from review_sensei.models import (
+    ProviderResponse,
+    ReviewComment,
+    ReviewRequest,
+    ReviewResult,
+)
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
+from review_sensei.review_decision import run_decisions
 from review_sensei.review_decision_contract import (
     ReviewDecisionAnswer,
     ReviewDecisionResponse,
@@ -120,10 +126,13 @@ class DecisionFixture:
         self.executions = []
         self.dispatches = []
 
+    def serialize_request(self, request):
+        return canonical(request.to_dict())
+
     def evaluate(self, request, execution):
         self.requests.append(request)
         self.executions.append(execution)
-        payload = canonical(request.to_dict())
+        payload = self.serialize_request(request)
 
         def send(timeout, maximum):
             self.dispatches.append((payload, timeout, maximum))
@@ -276,8 +285,167 @@ class ReviewDecisionEngineTests(unittest.TestCase):
         self.assertEqual(run.outcome.provider_calls, 1)
         self.assertEqual(run.result.review_status, "partial")
 
+    def test_split_three_candidates_when_exact_state_overflows(self):
+        paths = [f"src/item_{i}.py" for i in range(3)]
+        # Three independently bounded, genuine hunks reproduce the #639 HOLD shape.
+        diff = diff_for(*paths).replace("+new\n", "+field = '" + "é" * 2_900 + "'\n")
+        decision = DecisionFixture()
+        originals = [comment(path) for path in paths]
+        run = self.service(ReviewFixture(comments=originals), decision).run(
+            replace(self.request(), diff=diff)
+        )
+        self.assertEqual(
+            run.result.comments, tuple(ReviewComment(**c) for c in originals)
+        )
+        sizes = [len(request.state.encode("utf-8")) for request in decision.requests]
+        self.assertEqual(len(sizes), 2)
+        self.assertTrue(all(n <= 16_384 for n in sizes))
+        packets = [
+            p for req in decision.requests for p in json.loads(req.state)["candidates"]
+        ]
+        self.assertEqual(
+            [p["candidate_id"] for p in packets], ["c0000", "c0001", "c0002"]
+        )
+        self.assertTrue(all("é" * 2_900 in p["evidence"][0]["text"] for p in packets))
+        self.assertEqual(run.result.decision_pass["status"], "complete")
+
+    def test_wire_bytes_beyond_state_limit_split_at_configured_prompt_bound(self):
+        request = self.request("src/a.py", "src/b.py")
+        decision = DecisionFixture()
+        self.service(ReviewFixture(), decision).run(request)
+        (joined,) = decision.requests
+        # The aggregate state still fits exactly. Its wire envelope does not.
+        limit = len(decision.serialize_request(joined).encode("utf-8")) - 1
+        self.assertLess(len(joined.state.encode("utf-8")), limit)
+        result = ReviewResult(
+            "Fixture",
+            (
+                ReviewComment(**comment("src/a.py")),
+                ReviewComment(**comment("src/b.py")),
+            ),
+            "fixture",
+            review_status="complete",
+        )
+        tracker = ResourceBudgetTracker(ResourceBudget(max_prompt_bytes=limit))
+        decision = DecisionFixture()
+        out = run_decisions(
+            request,
+            result,
+            provider=decision,
+            review_provider=ReviewFixture(),
+            settings=configuration(),
+            tracker=tracker,
+        )
+        self.assertEqual(out.review_status, "complete")
+        self.assertEqual(len(decision.dispatches), 2)
+        self.assertTrue(
+            all(
+                len(payload.encode("utf-8")) <= limit
+                for payload, _, _ in decision.dispatches
+            )
+        )
+        self.assertEqual(out.decision_pass["input_bytes"], tracker.prompt_bytes)
+
+    def test_singleton_within_frame_preflight_uses_total_remaining_bytes(self):
+        specimens = ["src/a.py", "src/b.py", "src/c.py"]
+        request = replace(
+            self.request(),
+            diff="".join(
+                diff_for(path).replace("+new\n", "+" + "x" * size + "\n")
+                for path, size in zip(specimens, (9_000, 8_500, 150), strict=True)
+            ),
+        )
+        decisions = DecisionFixture()
+        result = (
+            self.service(
+                ReviewFixture(comments=[comment(path) for path in specimens]),
+                decisions,
+                settings=configuration(max_input_bytes=13_500),
+            )
+            .run(request)
+            .result
+        )
+        self.assertEqual(
+            [c["status"] for c in result.decision_pass["candidates"]],
+            ["assessed", "unprocessed", "assessed"],
+        )
+        self.assertEqual(
+            result.decision_pass["unprocessed_reasons"], {"budget_exhausted": 1}
+        )
+        self.assertEqual(result.decision_pass["calls"], 2)
+        self.assertLessEqual(result.decision_pass["input_bytes"], 13_500)
+        self.assertIn("x" * 9_000, decisions.dispatches[0][0])
+
+    def test_singleton_beyond_state_does_not_consume_or_split_neighbors(self):
+        specimens = ["src/a.py", "src/b.py", "src/c.py"]
+        request = replace(
+            self.request(),
+            diff=diff_for(specimens[0])
+            + diff_for(specimens[1]).replace("+new\n", "+" + "\\" * 8_000 + "\n")
+            + diff_for(specimens[2]),
+        )
+        decisions = DecisionFixture()
+        result = (
+            self.service(
+                ReviewFixture(
+                    comments=[comment(path, blocking=True) for path in specimens]
+                ),
+                decisions,
+            )
+            .run(request)
+            .result
+        )
+        self.assertEqual(
+            result.decision_pass["unprocessed_reasons"], {"packet_too_large": 1}
+        )
+        self.assertEqual(len(decisions.dispatches), 1)
+        self.assertEqual(
+            [
+                c["candidate_id"]
+                for c in json.loads(decisions.requests[0].state)["candidates"]
+            ],
+            ["c0000", "c0002"],
+        )
+        self.assertEqual(result.decision_pass["candidates"][1]["status"], "unprocessed")
+        self.assertEqual(result.review_status, "partial")
+        self.assertTrue(result.comments[1].blocks_approval)
+
+    def test_no_exact_anchor_cannot_be_repaired_by_guessing_or_retry(self):
+        file_level = ReviewComment(
+            "src/whole.py", None, "A file-level issue", blocking=True, side="FILE"
+        )
+        missing = ReviewComment(
+            "src/whole.py", 7, "No exact evidence here", blocking=True
+        )
+        request = replace(
+            self.request(),
+            diff=diff_for("src/whole.py").rstrip()
+            + "\n@@ -18 +18 @@\n-before\n+after\n",
+        )
+        decisions = DecisionFixture()
+        primary = ReviewFixture()
+        run = run_decisions(
+            request,
+            ReviewResult("Fixture", (file_level, missing), "fixture"),
+            provider=decisions,
+            review_provider=primary,
+            settings=configuration(),
+            tracker=ResourceBudgetTracker(ResourceBudget.create()),
+        )
+        self.assertEqual(run.comments, (file_level, missing))
+        self.assertEqual(
+            run.decision_pass["unprocessed_reasons"], {"analysis_incomplete": 1}
+        )
+        (packet,) = json.loads(decisions.requests[0].state)["candidates"]
+        self.assertEqual(packet["original"]["side"], "FILE")
+        self.assertEqual(len(packet["evidence"]), 2)
+        self.assertIn("+new", packet["evidence"][0]["text"])
+        self.assertIn("+after", packet["evidence"][1]["text"])
+        self.assertFalse(primary.verification_requests)
+        self.assertEqual(run.review_status, "partial")
+
     def test_subordinate_batch_budget_retains_every_unprocessed_candidate(self):
-        originals = [comment(body=f"Distinct concern {i}.") for i in range(4)]
+        originals = [comment(body=f"Distinct concern {i}.") for i in range(5)]
         decision = DecisionFixture()
         run = self.service(
             ReviewFixture(comments=originals),
@@ -287,7 +455,7 @@ class ReviewDecisionEngineTests(unittest.TestCase):
         self.assertEqual(len(decision.dispatches), 1)
         self.assertEqual(run.outcome.provider_calls, 2)
         self.assertEqual([c.to_dict() for c in run.result.comments], originals)
-        self.assertEqual(len(run.result.decision_pass["candidates"]), 4)
+        self.assertEqual(len(run.result.decision_pass["candidates"]), 5)
         self.assertEqual(
             run.result.decision_pass["candidates"][-1]["status"], "unprocessed"
         )
@@ -297,7 +465,7 @@ class ReviewDecisionEngineTests(unittest.TestCase):
         )
 
     def test_unknown_output_reservation_is_not_refunded_for_later_batch(self):
-        originals = [comment(body=f"Distinct concern {i}.") for i in range(4)]
+        originals = [comment(body=f"Distinct concern {i}.") for i in range(5)]
         decision = DecisionFixture(failure="transport")
         run = self.service(
             ReviewFixture(comments=originals),
@@ -313,7 +481,7 @@ class ReviewDecisionEngineTests(unittest.TestCase):
 
         self.assertEqual(
             run.result.decision_pass["unprocessed_reasons"],
-            {"unclassified": 3, "budget_exhausted": 1},
+            {"unclassified": 4, "budget_exhausted": 1},
         )
 
     def test_diagnostic_cannot_evict_near_limit_legacy_receipt(self):
@@ -473,6 +641,93 @@ class ReviewDecisionEngineTests(unittest.TestCase):
         self.assertTrue(all(c.blocks_approval for c in run.result.comments))
         self.assertTrue(run.result.decision_pass["verification_called"])
         self.assertEqual(run.result.review_status, "complete")
+
+    def test_bounded_followup_keeps_candidate_that_does_not_fit_pending(self):
+        request = replace(
+            self.request(),
+            diff=diff_for("src/a.py", "src/b.py").replace(
+                "+new\n", "+data = '" + "é" * 1_500 + "'\n"
+            ),
+        )
+        baseline_review = ReviewFixture()
+        baseline_result = (
+            self.service(
+                baseline_review, DecisionFixture(answers={"next": "verify_further"})
+            )
+            .run(request)
+            .result
+        )
+        baseline_prompt = baseline_review.verification_requests[0].prompt
+        # Leave enough for one whole candidate, not enough for both.
+        cap = baseline_result.decision_pass["input_bytes"] - 500
+        review = ReviewFixture()
+        result = (
+            self.service(
+                review,
+                DecisionFixture(answers={"next": "verify_further"}),
+                settings=configuration(max_input_bytes=cap),
+            )
+            .run(request)
+            .result
+        )
+        self.assertEqual(len(review.verification_requests), 1)
+        fitted = json.loads(review.verification_requests[0].prompt)["candidates"]
+        self.assertEqual(fitted, json.loads(baseline_prompt)["candidates"][:1])
+        self.assertEqual(
+            [c["verification"] for c in result.decision_pass["candidates"]],
+            ["supported", "unavailable"],
+        )
+        self.assertEqual(result.comments, baseline_result.comments)
+        self.assertEqual(result.review_status, "partial")
+        self.assertLessEqual(result.decision_pass["input_bytes"], cap)
+
+    def test_primary_followup_obeys_its_stricter_prompt_limit(self):
+        request = replace(
+            self.request(),
+            diff=diff_for("src/a.py", "src/b.py").replace(
+                "+new\n", "+x='" + "é" * 1_500 + "'\n"
+            ),
+        )
+        initial = ReviewResult(
+            "Fixture",
+            tuple(ReviewComment(**comment(path)) for path in ("src/a.py", "src/b.py")),
+            "fixture",
+            review_status="complete",
+        )
+        decision = DecisionFixture(answers={"next": "verify_further"})
+        baseline = ReviewFixture()
+        run_decisions(
+            request,
+            initial,
+            provider=decision,
+            review_provider=baseline,
+            settings=configuration(),
+            tracker=ResourceBudgetTracker(ResourceBudget.create()),
+        )
+        cap = len(baseline.verification_requests[0].prompt.encode("utf-8")) - 1
+        strict = replace(request, limits=replace(request.limits, max_prompt_bytes=cap))
+        review = ReviewFixture()
+        result = run_decisions(
+            strict,
+            initial,
+            provider=DecisionFixture(answers={"next": "verify_further"}),
+            review_provider=review,
+            settings=configuration(),
+            tracker=ResourceBudgetTracker(ResourceBudget.create()),
+        )
+        self.assertEqual(len(review.verification_requests), 1)
+        self.assertLessEqual(
+            len(review.verification_requests[0].prompt.encode("utf-8")), cap
+        )
+        self.assertEqual(
+            [c["verification"] for c in result.decision_pass["candidates"]],
+            ["supported", "unavailable"],
+        )
+        self.assertIn(
+            "verification evidence did not fit for 1 candidate", result.summary
+        )
+        self.assertNotIn("unprocessed_reasons", result.decision_pass)
+        self.assertEqual(result.comments, initial.comments)
 
     def test_failed_verification_does_not_retry_or_clear_candidates(self):
         for outcome in (

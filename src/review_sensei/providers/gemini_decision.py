@@ -27,12 +27,11 @@ class GeminiDecisionProvider:
         self.model = settings.model
         self._api = GeminiAPI(key)
 
-    def evaluate(
-        self, request: ReviewDecisionRequest, execution: DecisionExecution
-    ) -> ReviewDecisionResponse:
+    def serialize_request(self, request: ReviewDecisionRequest) -> str:
+        """Return the same UTF-8 body that execute meters and Gemini receives."""
         if request.provider != self.name or request.model != self.model:
             raise ReviewInputError("Gemini decision request identity conflicts")
-        payload = canonical(
+        return canonical(
             {
                 "model": self.model,
                 "input": request.state,
@@ -52,6 +51,11 @@ class GeminiDecisionProvider:
                 },
             }
         )
+
+    def evaluate(
+        self, request: ReviewDecisionRequest, execution: DecisionExecution
+    ) -> ReviewDecisionResponse:
+        payload = self.serialize_request(request)
         raw = execution.execute(
             payload,
             lambda timeout, maximum: self._api.post(

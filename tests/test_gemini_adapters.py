@@ -83,8 +83,13 @@ class GeminiAdapterTests(unittest.TestCase):
                     "review_sensei.providers.gemini.GeminiAPI.post",
                     return_value=json.dumps({"answers": {"prior_1": answer}}),
                 ) as post:
-                    result = self.adapter.evaluate(self.request, self.work())
+                    prepared = self.adapter.serialize_request(self.request)
+                    post.assert_not_called()
+                    work = self.work()
+                    result = self.adapter.evaluate(self.request, work)
                 path, body, _, _ = post.call_args.args
+                self.assertEqual(body, prepared)
+                self.assertEqual(work.input_bytes, len(prepared.encode("utf-8")))
                 wire = json.loads(body)
                 self.assertEqual(path, "decisions")
                 self.assertEqual(wire["input"], self.request.state)
