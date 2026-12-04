@@ -33,7 +33,10 @@ from review_sensei.bounded_evidence import (
 from review_sensei.configuration import default_configuration
 from review_sensei.diff import DiffFileRecord, analyze_diff
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
-from review_sensei.outcomes import DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS
+from review_sensei.outcomes import (
+    DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS,
+    RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING,
+)
 from review_sensei.review_decision_receipt import canonical_decision_receipt
 
 from . import v6_maintainer_commands
@@ -1134,6 +1137,40 @@ def _normalize_hold_blocker(
     return default
 
 
+# Qualify the missing result with the tracker's confirmed dispatch count. This
+# is an accounting witness in the existing checksummed hold, not a new result
+# or authority to continue. Older readers still recognize the exact hold schema.
+_MISSING_MENTION_AFTER_CALLS = "retained_mention_result:after_provider_calls:"
+_MENTION_COST_WITNESSES = {
+    f"{_MISSING_MENTION_AFTER_CALLS}{n}": n
+    for n in range(1, RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING + 1)
+}
+
+
+def _held_mention_calls(
+    collected: _CollectedLedger, operation_id: str
+) -> list[int | None]:
+    owners = {
+        (o.slot_key, o.generation, o.lease_epoch, o.pr_head_sha)
+        for o in collected.owners
+        if o.operation_id == operation_id
+    }
+    counts: list[int | None] = []
+    for hold in collected.holds:
+        if (
+            hold.operation_id != operation_id
+            or (hold.slot_key, hold.generation, hold.lease_epoch, hold.pr_head_sha)
+            not in owners
+        ):
+            continue
+        counts.extend(
+            _MENTION_COST_WITNESSES.get(e)
+            for e in hold.missing_evidence
+            if e.startswith(_MISSING_MENTION_AFTER_CALLS)
+        )
+    return counts
+
+
 def _summarize_operation_provider_calls(
     collected: _CollectedLedger,
     *,
@@ -1159,6 +1196,7 @@ def _summarize_operation_provider_calls(
             if isinstance(entry, Mapping)
             and entry.get("schema") == "reviewsensei:v6:mention-reply:v1"
         ]
+        counts.extend(_held_mention_calls(collected, operation_id))
         if (
             counts
             and type(counts[0]) is int
@@ -1166,7 +1204,11 @@ def _summarize_operation_provider_calls(
             and all(type(count) is int and count == counts[0] for count in counts)
         ):
             return counts[0], False, counts[0]
-        if any(o.operation_id == operation_id for o in collected.owners):
+        if (
+            counts
+            or any(o.operation_id == operation_id for o in collected.owners)
+            or any(h.operation_id == operation_id for h in collected.holds)
+        ):
             return None, True, 1
     dispatches = [
         d
@@ -9470,7 +9512,11 @@ class V6RecoveryEngine:
                             or "v6_mention_analysis_failed",
                             model_calls_started=used,
                             operation_model_calls_total=used,
-                            missing_evidence=("retained_mention_result",),
+                            missing_evidence=(
+                                f"{_MISSING_MENTION_AFTER_CALLS}{used}"
+                                if used is not None and used > 0
+                                else "retained_mention_result",
+                            ),
                             operation_model_calls_unknown=used is None,
                         )
                     model_calls_started = 1
@@ -9487,7 +9533,8 @@ class V6RecoveryEngine:
                                 "missing mention provider call accounting"
                             )
                         model_calls_started = count
-                        op_calls_total = count
+                        # op_calls_total counts PRIOR work from the scan. The
+                        # current loader's calls are added once when reporting.
                         new_mention_result = True
                     findings_tuple = tuple(dict(entry) for entry in raw_findings)
                     try:
@@ -9553,6 +9600,11 @@ class V6RecoveryEngine:
                     missing_evidence=validated.missing_evidence,
                 )
             pr_result = validated
+            delivery_calls = (
+                None
+                if op_calls_unknown
+                else (op_calls_total or 0) + model_calls_started
+            )
             payload_sha256 = pr_result.payload_sha256
 
             if (
@@ -9648,7 +9700,7 @@ class V6RecoveryEngine:
                         else "current_targeted_reassessment",
                     ),
                     model_calls_started=model_calls_started,
-                    operation_model_calls_total=op_calls_total,
+                    operation_model_calls_total=delivery_calls,
                     operation_model_calls_unknown=op_calls_unknown,
                 )
             if current_intent is not None and (
@@ -9737,7 +9789,7 @@ class V6RecoveryEngine:
                             prior_hint=prior_hint,
                             blocker=head_exc.diagnostic or "v6_pr_head_mismatch",
                             model_calls_started=model_calls_started,
-                            operation_model_calls_total=op_calls_total,
+                            operation_model_calls_total=delivery_calls,
                             missing_evidence=(
                                 f"pr_head_match:{request.ownership_proof.pr_head_sha}",
                             ),
@@ -9987,11 +10039,7 @@ class V6RecoveryEngine:
                 reconciled_after_lost_write=reconciled_after_lost_write,
                 detail_comment_ids=detail_cids,
                 detail_resolutions=detail_resolutions,
-                operation_model_calls_total=(
-                    None
-                    if op_calls_unknown
-                    else (op_calls_total or 0) + model_calls_started
-                ),
+                operation_model_calls_total=delivery_calls,
                 published_payloads=pr_result.findings_payload,
             )
         except _UnconfirmedLedgerRecord as exc:
