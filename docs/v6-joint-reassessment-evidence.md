@@ -37,19 +37,40 @@ budget is changed.
 
 ### If the targeted run stops midway
 
-If the previous writer stopped **between confirmed requests**, redeliver the
-same authenticated comment at the same commit. The new writer
-rereads the PR and both Git snapshots. It reconstructs the exact prompts and
-checks previously confirmed parts against their original GitHub comment IDs,
-hashes, and literal witnesses. It sends only the remaining parts and the joint
-request. Original call, byte and time allowances still apply; redelivery does
-not buy another budget. There is no separate database or artifact to restore.
+Open the **original Actions run triggered by the targeted comment** on the PR.
+If the writer was interrupted **after the planner completed**, use **Re-run
+job** on the downstream ReviewSensei **`v6`** job, not `plan`, **Re-run all
+jobs**, or another CI job. The downstream job consumes the original planner’s
+trusted policy commit. A new plan can resolve a newer default-branch policy.
+For a reusable workflow, GitHub pins a specific-job rerun to the original
+workflow SHA; rerunning all jobs can resolve a moving tag again
+([GitHub’s rerun behavior](https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations#behavior-of-reusable-workflows-when-re-running-jobs)).
 
-A checkpoint is *not* a verdict. It contains no raw source or model response.
-A lost or ambiguous in-flight call, missing or changed checkpoint, changed
-authority, or expired original deadline cannot clear the finding. A lost
-in-flight response is not retried even if it might never have reached the
-provider. This applies to the final joint dispatch too. A prior owner without a
-confirmed anchor cannot prove that no earlier call was made. After a complete joint result is saved, ordinary V6 publication
-can replay it without any new inference. This does not schedule a rerun,
-resume an untargeted review, or substitute part summaries for joint evidence.
+The correct rerun keeps the original event, GitHub run ID and comment ID and
+increments the run attempt. The PR comparison, reusable workflow SHA, effective
+policy and model plan must still match the bound evidence, not just the run ID.
+A new comment (even with identical text) has a new comment ID. **Run workflow** starts a separate
+dispatch. Neither is a way to resume or reset the budget of the original
+operation.
+
+With the GitHub CLI, identify the job in that original run and rerun only it:
+
+```sh
+gh run view RUN_ID -R OWNER/REPO --json jobs --jq '.jobs[] | {name, databaseId}'
+gh run rerun --job JOB_DATABASE_ID -R OWNER/REPO
+```
+
+What the next attempt can prove from the PR determines what it does:
+
+| What the PR can prove | What happens |
+| --- | --- |
+| Every completed part has a confirmed receipt; no provider request was in flight. | Re-read both Git snapshots, rebuild the prompts, verify the receipts and literal witnesses, then send only the outstanding parts and the final joint request. Keep the original call, byte and time allowances. |
+| The completed joint result was durably saved. | Replay publication as needed; do not call the model again. |
+| A part or the joint request was claimed, but its outcome was not confirmed. | The job reports `v6_reassessment_part_dispatch_unconfirmed` or `v6_reassessment_joint_dispatch_unconfirmed`. **Stop.** This attempt made zero calls; the lifetime charge is unknown. Even a part receipt whose cursor confirmation was lost cannot authorize replay. Keep the finding open for manual review; do not re-post or rerun hoping the charge disappears. |
+| The original deadline expired, authority changed, or the anchor, cursor or a proof is missing or invalid. | Withhold the decision. Do not grant a fresh budget, recreate ledger evidence, or assume a previous writer did no work. |
+
+The cursor is not a verdict. No raw source or response is stored in these
+checkpoints. No external database, artifact, or automatic rerun is required.
+A GitHub rate-limit pause during delivery of an **already retained** result is
+a different case: follow the eligible time and original-run link in its
+throttle summary. That link is not permission to repeat missing inference.

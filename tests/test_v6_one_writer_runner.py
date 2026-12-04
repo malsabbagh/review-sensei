@@ -652,7 +652,7 @@ class _SimulatedCoordinatorStore:
             self.reservation_id = f"res-{self.generation}-{self.lease_epoch}"
             self.owner_head_sha = payload["head_sha"]
             self.owner_run_id = str(self.pr.run_id) if self.pr is not None else "5002"
-            self.owner_run_attempt = 1
+            self.owner_run_attempt = self.pr.run_attempt if self.pr is not None else 1
             now_ms = int(self.clock() * 1000)
             self.acquired_at_ms = now_ms
             self.token_expires_at_ms = now_ms + 3_600_000

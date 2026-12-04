@@ -87,7 +87,11 @@ from .v6_pagination import (
     PaginatedRecord,
     StabilityVerifiedPaginator,
 )
-from .v6_reassessment_parts import PartJournal
+from .v6_reassessment_parts import (
+    JOINT_DISPATCH_UNCONFIRMED,
+    PART_DISPATCH_UNCONFIRMED,
+    PartJournal,
+)
 from .v6_reassessment_parts import refused as refuse_part_recovery
 from .v6_reassessment_progress import is_zero_call_deferral
 from .v6_recovery_ledger import (
@@ -4628,6 +4632,13 @@ class V6RecoveryEngine:
             ):
                 pass
 
+        if blocker in (PART_DISPATCH_UNCONFIRMED, JOINT_DISPATCH_UNCONFIRMED):
+            step_summary_detail = (
+                "Do not retry this dispatch or repost the reassessment command. "
+                "The PR records an outstanding provider dispatch but no confirmed outcome. "
+                "The lifetime call count is unknown; another request could be charged twice. "
+                "Keep the finding open for manual review."
+            )
         if (
             step_summary_detail is not None
             or not request.has_active_write_lease

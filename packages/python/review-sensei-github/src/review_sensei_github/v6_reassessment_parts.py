@@ -12,6 +12,9 @@ from review_sensei.outcomes import ResourceBudgetTracker
 
 from .v6_recovery_ledger import ReassessmentPartRecord, canonical_sha256
 
+PART_DISPATCH_UNCONFIRMED = "v6_reassessment_part_dispatch_unconfirmed"
+JOINT_DISPATCH_UNCONFIRMED = "v6_reassessment_joint_dispatch_unconfirmed"
+
 
 def refused(code: str = "v6_reassessment_parts_unverified") -> ReviewInputError:
     return ReviewInputError(
@@ -118,8 +121,6 @@ class PartJournal:
             )
             or len({v[0] for v in ids}) != len(ids)
             or len(ids) > len(parts)
-            or cursor["pending"] is not None
-            or len(self.records) != 2 + len(ids)
         ):
             raise refused()
         self.expires_ms = exp
@@ -154,6 +155,27 @@ class PartJournal:
             ):
                 raise refused()
             response_bytes += out
+        pending = cursor["pending"]
+        if pending is not None:
+            # A proof POST can survive its writer while the corresponding cursor
+            # confirmation does not. It is not authority to skip or repeat a call.
+            next_index = len(ids)
+            has_next_part = next_index < len(parts)
+            next_dispatch = parts[next_index][0] if has_next_part else group
+            extra = len(self.records) - (2 + next_index)
+            if pending != next_dispatch or extra not in (0, 1):
+                raise refused()
+            if extra:
+                if not has_next_part:
+                    raise refused()
+                self.data(str(next_index))  # reject unrelated or misbound records
+            raise refused(
+                PART_DISPATCH_UNCONFIRMED
+                if has_next_part
+                else JOINT_DISPATCH_UNCONFIRMED
+            )
+        if len(self.records) != 2 + len(ids):
+            raise refused()
         self.entries = list(ids)
         self.prior_calls = len(ids)
         self.uncertain = False
