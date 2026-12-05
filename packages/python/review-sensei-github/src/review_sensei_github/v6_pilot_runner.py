@@ -3307,7 +3307,7 @@ class V6PilotRunner:
             operation_model_calls_total = (
                 recovery_outcome.operation_model_calls_total
                 if recovery_outcome.operation_model_calls_total is not None
-                else model_calls_started
+                else "unknown"  # This run's count is not the cost of a recovered operation.
             )
         elif isinstance(recovery_outcome, RecoveryPaused):
             model_calls_started = recovery_outcome.model_calls_started

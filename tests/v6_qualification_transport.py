@@ -513,6 +513,7 @@ def run_installed(
             "COMMENT",
             "check",
             "APPROVE",
+            "resolve_thread",
             "saved_result",
             "intent:pr_review_publish",
             "intent:check_run",
