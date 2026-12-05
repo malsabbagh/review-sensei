@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import unittest
+from typing import Any
 from unittest import mock
 
+from review_sensei.context import PromptContextOverflow, admit_prompt_context
 from review_sensei.diff import analyze_materialized_file_diff
 from review_sensei.errors import ReviewInputError
 from review_sensei.models import (
@@ -305,15 +307,28 @@ class CorePrimaryDiffPlannerTests(unittest.TestCase):
 
         # PromptContextOverflow returns rendered_prompt_bytes (> ceiling) cleanly without calling model.
         tiny_ceiling = 200
+        raised_overflow: list[PromptContextOverflow] = []
+
+        def _tracking_admit(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return admit_prompt_context(*args, **kwargs)
+            except PromptContextOverflow as exc:
+                raised_overflow.append(exc)
+                raise
+
         with mock.patch(
             "review_sensei.service.admit_prompt_context",
-            wraps=__import__(
-                "review_sensei.context", fromlist=["admit_prompt_context"]
-            ).admit_prompt_context,
-        ):
+            side_effect=_tracking_admit,
+        ) as mock_admit:
             overflow_bytes = measure_review_prompt_bytes(
                 req, stages=stages, max_prompt_bytes=tiny_ceiling
             )
+        self.assertGreater(mock_admit.call_count, 0)
+        self.assertTrue(raised_overflow)
+        self.assertEqual(
+            overflow_bytes,
+            max(exc.rendered_prompt_bytes for exc in raised_overflow),
+        )
         self.assertGreater(overflow_bytes, tiny_ceiling)
 
         # Default stages baseline check works standalone without any provider instance.
