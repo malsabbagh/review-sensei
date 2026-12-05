@@ -1181,6 +1181,32 @@ class EvaluateConvergenceCliTests(unittest.TestCase):
             payload["evidence_identity"]["workflow_identity"], "workflow-sha"
         )
 
+    def test_observed_event_and_report_schema_enforce_64_provider_call_ceiling(self):
+        event = ObservedSequenceEvent(
+            label="high-call-run",
+            provider_calls=64,
+            baseline_loaded=False,
+            publication_status="published",
+        )
+        self.assertEqual(event.provider_calls, 64)
+        with self.assertRaises(ReviewInputError):
+            ObservedSequenceEvent(
+                label="over-limit-run",
+                provider_calls=65,
+                baseline_loaded=False,
+                publication_status="published",
+            )
+        fixture_path = (
+            Path(__file__).resolve().parent
+            / "fixtures/schemas/golden/observed-convergence-report.json"
+        )
+        doc = json.loads(fixture_path.read_text(encoding="utf-8"))
+        doc["events"][0]["provider_calls"] = 64
+        validate_public_document(doc, "observed-convergence-report")
+        doc["events"][0]["provider_calls"] = 65
+        with self.assertRaises(ReviewInputError):
+            validate_public_document(doc, "observed-convergence-report")
+
     def test_cli_observed_default_identities_are_not_ready(self):
         stdout = io.StringIO()
         stderr = io.StringIO()

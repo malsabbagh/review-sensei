@@ -234,9 +234,9 @@ class ConfigurationDocumentTests(unittest.TestCase):
     def test_provider_calls_and_review_deadline_accept_their_ceilings(self):
         resources = parse(
             "schema: 1\nadvanced:\n  resources:\n"
-            "    max_provider_calls: 32\n    review_deadline_seconds: 600\n"
+            "    max_provider_calls: 64\n    review_deadline_seconds: 600\n"
         ).advanced.resources
-        self.assertEqual(resources.max_provider_calls, 32)
+        self.assertEqual(resources.max_provider_calls, 64)
         self.assertEqual(resources.review_deadline_seconds, 600)
         self.assertIsNone(parse(MINIMAL).advanced.resources.review_deadline_seconds)
 
@@ -250,7 +250,7 @@ class ConfigurationDocumentTests(unittest.TestCase):
             parse("schema: 1\nadvanced:\n  resources:\n    timeout_seconds: 99999\n")
         self.assertIn("packaged ceiling", str(timeout.exception))
         for field, value in (
-            ("max_provider_calls", 33),
+            ("max_provider_calls", 65),
             ("review_deadline_seconds", 601),
         ):
             with (
@@ -1061,23 +1061,23 @@ class RaisedResourceCeilingTests(unittest.TestCase):
         self.assertEqual((work.max_chunks, work.max_provider_calls), (8, 8))
 
     def test_calls_chunks_and_deadline_may_rise_to_their_ceilings_only(self):
-        ResourceBudget.create(max_provider_calls=32, timeout_ms=600_000)
-        TotalWorkBudget(max_chunks=32, max_provider_calls=32)
-        for overrides in ({"max_provider_calls": 33}, {"timeout_ms": 600_001}):
+        ResourceBudget.create(max_provider_calls=64, timeout_ms=600_000)
+        TotalWorkBudget(max_chunks=64, max_provider_calls=64)
+        for overrides in ({"max_provider_calls": 65}, {"timeout_ms": 600_001}):
             with self.subTest(overrides=overrides), self.assertRaises(ReviewInputError):
                 ResourceBudget.create(**overrides)
-        for overrides in ({"max_chunks": 33}, {"max_provider_calls": 33}):
+        for overrides in ({"max_chunks": 65}, {"max_provider_calls": 65}):
             with self.subTest(overrides=overrides), self.assertRaises(ReviewInputError):
                 TotalWorkBudget(**overrides)
 
     def test_configured_call_cap_applies_only_to_unified_work(self):
-        for mode, expected_calls in (("unified", 32), ("legacy", 8)):
+        for mode, expected_calls in (("unified", 64), ("legacy", 8)):
             with self.subTest(mode=mode):
                 configuration = parse(
                     "schema: 1\nadvanced:\n"
                     f"  review_work:\n    mode: {mode}\n"
                     "  resources:\n"
-                    "    max_provider_calls: 32\n    review_deadline_seconds: 600\n"
+                    "    max_provider_calls: 64\n    review_deadline_seconds: 600\n"
                 )
                 budget = _configured_resource_budget(
                     ResourceBudget.create(), configuration

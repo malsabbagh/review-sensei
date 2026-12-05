@@ -28,7 +28,7 @@
         ],
         "properties": {
           "label": {"type": "string", "minLength": 1, "maxLength": 128},
-          "provider_calls": {"type": "integer", "minimum": 0, "maximum": 32},
+          "provider_calls": {"type": "integer", "minimum": 0, "maximum": 64},
           "baseline_loaded": {"type": "boolean"},
           "publication_status": {"type": "string", "enum": ["published", "handoff", "disabled", "already_published"]},
           "handoff_reason": {
