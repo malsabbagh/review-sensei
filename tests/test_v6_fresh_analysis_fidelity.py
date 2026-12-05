@@ -70,6 +70,7 @@ from review_sensei.outcomes import (
     ResourceBudget,
     RunOutcome,
 )
+from review_sensei.planning import plan_work
 from review_sensei.providers.base import ReviewProvider
 from review_sensei.providers.decision import (
     ReviewDecisionAnswer,
@@ -310,6 +311,128 @@ def _sample_decision_pass(
         "elapsed_ms": 15,
         "verification_called": False,
     }
+
+
+class V6FragmentDiscoveryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _git(root, "init")
+            (root / ".reviewsensei.yml").write_text(
+                "schema: 1\nadvanced:\n  review_work:\n    mode: unified\n",
+                encoding="utf-8",
+            )
+            _git(root, "add", ".")
+            _git(root, "commit", "-m", "base")
+            base = _git(root, "rev-parse", "HEAD")
+            # Unequal line lengths put two middle segments of a.txt in one batch.
+            (root / "a.txt").write_text(
+                "".join(
+                    str(i) + " " * (8 if 5 <= i < 10 else 280) + "x\n"
+                    for i in range(16)
+                ),
+                encoding="utf-8",
+            )
+            (root / "z.txt").write_text("ordinary\n", encoding="utf-8")
+            _git(root, "add", ".")
+            _git(root, "commit", "-m", "head")
+            head = _git(root, "rev-parse", "HEAD")
+            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "fixture"}):
+                self.ctx = prepare_v6_fresh_analysis_context(
+                    owner=OWNER,
+                    repo=REPO,
+                    pull_request=PR_NUMBER,
+                    head_sha=head,
+                    workflow_token_transport=_export_repo_transport(
+                        root, base_sha=base, head_sha=head
+                    ),
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    policy_root=root,
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    batch_max_bytes=1400,
+                )
+
+        self.paired = next(
+            b for b in self.ctx.planned_batches if len(b.primary_hunk_ids) == 2
+        )
+        self.ordinary = next(
+            b for b in self.ctx.planned_batches if b.paths == ("z.txt",)
+        )
+        response = ProviderResponse(
+            text='{"summary":"Reviewed","comments":[]}', provider=self.ctx.provider_name
+        )
+        self.send = self.enterContext(
+            mock.patch.object(
+                self.ctx.service.provider, "complete", return_value=response
+            )
+        )
+
+    def test_authenticated_sections_retain_exact_hunks_in_one_call(self) -> None:
+        records = analyze_diff(self.paired.diff_text).file_records
+        self.assertEqual(
+            [record.canonical_path for record in records], ["a.txt", "a.txt"]
+        )
+        self.assertEqual(
+            [i.rsplit("#", 1)[1] for i in self.paired.primary_hunk_ids], ["s1", "s2"]
+        )
+        with mock.patch(
+            "review_sensei.discovery_work.plan_work", wraps=plan_work
+        ) as plans:
+            result, calls = execute_v6_batch(
+                self.ctx, self.paired, remaining_provider_calls=1
+            )
+        self.assertEqual(
+            (result.review_status, calls, self.send.call_count), ("complete", 1, 1)
+        )
+        self.assertTrue(result.coverage.fully_reviewed)
+        combined = next(c for c in plans.call_args_list if len(c.args[1].records) == 2)
+        evidence = combined.args[1].records
+        self.assertCountEqual([r.diff for r in evidence], [r.text for r in records])
+        self.assertTrue(
+            all(
+                r.provenance == "discovery-hunk" and not r.supplied_complete
+                for r in evidence
+            )
+        )
+        self.assertEqual(len({r.identity for r in combined.args[2]}), 2)
+
+    def test_ordinary_file_retains_whole_file_evidence(self) -> None:
+        with mock.patch(
+            "review_sensei.discovery_work.plan_work", wraps=plan_work
+        ) as plans:
+            result, calls = execute_v6_batch(
+                self.ctx, self.ordinary, remaining_provider_calls=1
+            )
+        self.assertEqual(
+            (result.review_status, calls, self.send.call_count), ("complete", 1, 1)
+        )
+        self.assertTrue(
+            all(
+                r.provenance == "canonical-diff"
+                for c in plans.call_args_list
+                for r in c.args[1].records
+            )
+        )
+
+    def test_copied_segment_headers_and_conflicting_file_records_stay_untrusted(
+        self,
+    ) -> None:
+        for diff in (
+            self.paired.diff_text.replace("x\n", "y\n", 1),
+            self.ordinary.diff_text
+            + self.ordinary.diff_text.replace("+ordinary", "+different"),
+        ):
+            with self.subTest(diff_sha256=hashlib.sha256(diff.encode()).hexdigest()):
+                with self.assertRaisesRegex(
+                    ReviewInputError, "evidence record paths conflict"
+                ):
+                    execute_v6_batch(
+                        self.ctx,
+                        replace(self.paired, diff_text=diff),
+                        remaining_provider_calls=1,
+                    )
+                self.send.assert_not_called()
 
 
 class V6FreshAnalysisFidelityTests(unittest.TestCase):

@@ -546,6 +546,8 @@ class ReviewService:
         from .evidence import evidence_digest
 
         scope_request = asdict(replace(request, metadata=dict(request.metadata)))
+        if not request.discovery_hunk_record_digests:
+            scope_request.pop("discovery_hunk_record_digests")
         if request.decision_whole_diff_paths is None:
             scope_request.pop("decision_whole_diff_paths")
         return evidence_digest(
