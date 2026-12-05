@@ -4108,6 +4108,101 @@ class V6PostDeliveryTests(unittest.TestCase):
         )
         self.assertIsNone(out_carried.approval_review_id)
 
+    def test_approval_pre_dispatch_head_mismatch_uses_non_submission_before_write(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_coordinator_client import build_v6_slot_key
+        from review_sensei_github.v6_recovery_ledger import NonSubmissionProofRecord
+
+        from review_sensei.errors import ReviewInputError
+
+        envelope = {
+            "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
+            "review_body": "Clean.",
+            "event": "COMMENT",
+            "comments": [],
+            "finding_classification": V6_FINDING_CLASSIFICATION,
+            "findings": [],
+            "provider": "openai",
+            "model": "gpt-4o",
+            "review_status": "complete",
+        }
+        digest = canonical_sha256((envelope,))
+        gh = _FakeGitHub()
+        client, _, _ = gh.client()
+        slot_key = build_v6_slot_key(
+            host="github.com",
+            app_id=APP_ID,
+            installation_id=1,
+            base_repo_id=REPO_ID,
+            pr_number=PR_NUMBER,
+        )
+        non_sub_calls: list[tuple[str, str]] = []
+
+        def _before_write(endpoint: str, _path: str) -> None:
+            if endpoint == "pr_approval_publish":
+                raise ReviewInputError(
+                    "PR head moved before approval", diagnostic="v6_pr_head_mismatch"
+                )
+
+        def _non_sub_before_write(endpoint: str, path: str) -> None:
+            non_sub_calls.append((endpoint, path))
+
+        writer = V6ApprovalWriter(
+            1,
+            1,
+            _before_write,
+            slot_key=slot_key,
+            non_submission_before_write=_non_sub_before_write,
+        )
+        out = run_v6_post_delivery(
+            approval_writer=writer,
+            dual_client=client,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-app-head-move",
+                pr_head_sha=HEAD_A,
+                receipt=replace(
+                    _receipt("op-app-head-move"),
+                    github_effect_id=8501,
+                    payload_sha256=digest,
+                ),
+                github_effect_id=8501,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                published_payloads=(envelope,),
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertIsNone(out.approval_review_id)
+        self.assertIn("v6_pr_head_mismatch", out.diagnostics)
+        self.assertFalse(writer.unresolved_intent)
+        self.assertIsNotNone(writer.resolution)
+        self.assertEqual(writer.resolution["resolution"], "proved_not_submitted")
+        self.assertEqual(len(non_sub_calls), 1)
+        self.assertEqual(non_sub_calls[0][0], "write_intent_comment")
+        proofs = [
+            rec
+            for c in gh.comments
+            for rec in extract_v6_record_markers(c["body"], strict=True)
+            if isinstance(rec, NonSubmissionProofRecord)
+        ]
+        self.assertEqual(len(proofs), 1)
+        self.assertEqual(proofs[0].proof_kind, "pre_dispatch_terminal_abort")
+        self.assertEqual(proofs[0].diagnostic, "v6_pr_head_mismatch")
+
 
 if __name__ == "__main__":
     unittest.main()
