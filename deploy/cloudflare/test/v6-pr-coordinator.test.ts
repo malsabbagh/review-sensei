@@ -6502,7 +6502,7 @@ describe("v6 resumable Gate 2 reconciliation", () => {
       ["op-stale-rc", "inline_reply", `/repos/${PILOT_REPO}/pulls/42/comments/99/replies`, ["review_publish"]],
       ["op-stale-ck", "check_run", `/repos/${PILOT_REPO}/check-runs`, ["check_publish"]],
     ] as const) {
-      const { env, engine, provider, store, slotKey42, ownerCommentId, intentCommentId } =
+      const { env, engine, provider, store, slotKey42, ownerCommentId, intentCommentId, payloadSha } =
         await setupOrphanedHeldSlot(op, kind, loc, [...caps]);
       provider.prBindings.set(42, {
         head_sha: HEAD_SHA_2,
@@ -6511,6 +6511,21 @@ describe("v6 resumable Gate 2 reconciliation", () => {
         head_repo_id: 987654321,
         is_fork_pr: false,
       });
+      if (kind === "check_run") {
+        // Foreign-app check runs with a matching marker must not block stale-head recovery.
+        provider.checkRuns.set(8899, {
+          id: 8899,
+          appId: 99999,
+          head_sha: HEAD_SHA_1,
+          external_id: null,
+          name: "Foreign Check",
+          status: "completed",
+          conclusion: "success",
+          outputTitle: "Foreign",
+          outputSummary: `<!-- reviewsensei:v6:effect op=${op} sha256=${payloadSha} -->`,
+          outputText: null,
+        });
+      }
 
       const resolved = await engine.handleResolveHold(env, {
         oidc_token: "oidc-run-2",
@@ -6648,11 +6663,12 @@ describe("v6 resumable Gate 2 reconciliation", () => {
       "landed_review",
       "landed_check_run",
       "truncated_reviews",
+      "truncated_check_runs",
       "missing_reviews_adapter",
       "explicit_false",
       "both_proof_and_stale",
     ] as const) {
-      const isCheck = mode === "landed_check_run";
+      const isCheck = mode === "landed_check_run" || mode === "truncated_check_runs";
       const op = `op-neg-cr-${mode}`;
       const { env, engine, provider, store, slotKey42, ownerCommentId, intentCommentId, payloadSha } =
         await setupOrphanedHeldSlot(
@@ -6708,6 +6724,8 @@ describe("v6 resumable Gate 2 reconciliation", () => {
         });
       } else if (mode === "truncated_reviews") {
         provider.reviewsCompleteOverride = false;
+      } else if (mode === "truncated_check_runs") {
+        provider.checkRunsCompleteOverride = false;
       } else if (mode === "missing_reviews_adapter") {
         provider.pullRequestReviews = undefined as never;
       }

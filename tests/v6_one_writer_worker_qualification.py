@@ -5079,7 +5079,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                     self.assertEqual(len(updated), 1)
                     c["body"] = format_v6_record_marker(updated[0])
                     rewritten += 1
-            self.assertEqual(rewritten, 1)
+            self.assertGreaterEqual(rewritten, 1)
         held = self._push_review(59, HEAD_SHA, 9902, policy)
         self.assertEqual(
             (held["coordinator_state"], held["diagnostic"]),

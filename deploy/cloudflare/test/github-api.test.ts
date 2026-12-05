@@ -2066,5 +2066,17 @@ describe("GitHubApi v6 coordinator read and revocation helpers", () => {
       reviews: [],
       complete: false,
     });
+
+    // Item missing a positive safe-integer id fails closed without partial return
+    request.mockReset();
+    request.mockResolvedValueOnce({
+      status: 200,
+      hasNextPage: false,
+      data: [{ ...mkReview(1), id: "1" }],
+    });
+    expect(await client.pullRequestReviews("acme/widgets", 42, "read-tok")).toEqual({
+      reviews: [],
+      complete: false,
+    });
   });
 });

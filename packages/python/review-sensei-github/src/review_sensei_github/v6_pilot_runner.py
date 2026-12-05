@@ -1846,6 +1846,8 @@ class V6PilotRunner:
                     fresh_pull_request_review
                     and slot_status.owner_head_sha != config.head_sha
                 )
+                # Explicit @reviewsensei rescan inspects held predecessors on either the
+                # same head (prior analysis stop) or a moved head (stale-head recovery).
                 or explicit_full_rescan
             )
         )

@@ -1796,13 +1796,14 @@ export class GitHubApi {
         } catch {
           return { items: [], complete: false };
         }
-        const rawId = isObject(raw) && Number.isSafeInteger(raw.id) ? Number(raw.id) : null;
-        if (rawId !== null && seenIds.has(rawId)) {
+        if (!isObject(raw) || !Number.isSafeInteger(raw.id) || Number(raw.id) <= 0) {
+          return { items: [], complete: false };
+        }
+        const rawId = Number(raw.id);
+        if (seenIds.has(rawId)) {
           continue;
         }
-        if (rawId !== null) {
-          seenIds.add(rawId);
-        }
+        seenIds.add(rawId);
         items.push(parsed);
         if (items.length > 1000) {
           return { items: [], complete: false };
