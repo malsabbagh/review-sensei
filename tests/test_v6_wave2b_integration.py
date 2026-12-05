@@ -37,6 +37,7 @@ from review_sensei_github.v6_finding_history import (
 from review_sensei_github.v6_fresh_analysis import (
     V6FreshAnalysisContext,
     V6PlannedBatch,
+    _decision_whole_diff_paths,
     _load_trusted_configuration,
     _review_result_to_unresolved_payload,
     compute_trusted_policy_and_config_digests,
@@ -580,7 +581,9 @@ class _Wave2BHarness(unittest.TestCase):
 
 
 class V6DecisionWholeFileEvidenceTests(_Wave2BHarness):
-    def _exercise_file_level_finding(self, *, line_bytes: int, split: bool) -> None:
+    def _exercise_file_level_finding(
+        self, *, line_bytes: int, split: bool, compare_diff: bool = False
+    ) -> None:
         path = "src/split.py"
         old = ['first = ""\n', *[f"# filler {n}\n" for n in range(43)], 'last = ""\n']
         new = [
@@ -588,10 +591,18 @@ class V6DecisionWholeFileEvidenceTests(_Wave2BHarness):
             *old[1:-1],
             'last = "END_MARKER' + "y" * line_bytes + '"\n',
         ]
-        self.reassessment_base = {path: "".join(old)}
-        self.reassessment_head = {path: "".join(new)}
+        self.reassessment_base = {"src/a.py": "a = 0\n", path: "".join(old)}
+        self.reassessment_head = {"src/a.py": "a = 1\n", path: "".join(new)}
         patch_text = "".join(list(difflib.unified_diff(old, new))[2:])
-        self.files = [{"filename": path, "status": "modified", "patch": patch_text}]
+        prefix_patch = "@@ -1 +1 @@\n-a = 0\n+a = 1\n"
+        self.files = [
+            {
+                "filename": "src/a.py",
+                "status": "modified",
+                "patch": prefix_patch,
+            },
+            {"filename": path, "status": "modified", "patch": patch_text},
+        ]
         (self.tmp / ".reviewsensei.yml").write_text(
             "schema: 1\n"
             "inference:\n"
@@ -685,8 +696,19 @@ class V6DecisionWholeFileEvidenceTests(_Wave2BHarness):
 
         git = v6_pilot_runner.UrllibGitHubTransport(token="fixture")
         original_read = self.pr.handle_wf
+        compare_text = (
+            "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n"
+            f"{prefix_patch}diff --git a/{path} b/{path}\n"
+            f"--- a/{path}\n+++ b/{path}\n{patch_text}"
+        )
 
         def workflow_read(call):
+            if (
+                compare_diff
+                and "/compare/" in call["path"]
+                and call["headers"].get("Accept") == "application/vnd.github.v3.diff"
+            ):
+                return 200, {}, compare_text
             if "/compare/" in call["path"] or "/git/" in call["path"]:
                 return git.request(**call)
             return original_read(call)
@@ -741,7 +763,9 @@ class V6DecisionWholeFileEvidenceTests(_Wave2BHarness):
             self.assertEqual(primary, [(True, True)])
             self.assertEqual(len(decisions), 1)
             [followup] = followups
-            self.assertEqual(len(followup["evidence"]), 2)
+            texts = [e["text"] for e in followup["evidence"]]
+            self.assertEqual(len(texts), 2)
+            self.assertEqual("".join(texts), patch_text)
             self.assertEqual(candidate["verification"], "supported")
 
     def test_split_file_refuses_a_file_level_verdict_on_one_hunk(self) -> None:
@@ -749,6 +773,59 @@ class V6DecisionWholeFileEvidenceTests(_Wave2BHarness):
 
     def test_whole_file_keeps_both_hunks_in_targeted_verification(self) -> None:
         self._exercise_file_level_finding(line_bytes=4_500, split=False)
+
+    def test_later_compare_file_refuses_a_verdict_on_one_hunk(self) -> None:
+        self._exercise_file_level_finding(
+            line_bytes=10_500, split=True, compare_diff=True
+        )
+
+    def test_later_compare_file_keeps_both_hunks_in_targeted_verification(self) -> None:
+        self._exercise_file_level_finding(
+            line_bytes=4_500, split=False, compare_diff=True
+        )
+        [plan] = [
+            record
+            for comment in self.pr.comments
+            for record in extract_v6_record_markers(comment["body"])
+            if isinstance(record, BatchPlanRecord)
+        ]
+        # Existing plans bind the document-wide Compare ordinals for these exact files.
+        self.assertEqual(
+            plan.inventory_sha256,
+            "08a08e9099d07ac14366f69d7ab17d0b4b2e6b9257546b6a2888c3f79fe2f96c",
+        )
+
+    def test_each_original_is_required_exactly_once_for_file_decisions(self) -> None:
+        path = "src/later#h.py"
+        first, second = (f"{path}#h{i}:1,1+1,1:original" for i in (1, 2))
+        inventory = ({"path": path, "disposition": "text", "hunk_ids": ["legacy"]},)
+        originals = {path: (first, second)}
+        batch = V6PlannedBatch(
+            batch_id="fixture",
+            diff_text="",
+            diff_sha256="",
+            prompt_bytes=0,
+            paths=(path,),
+            primary_hunk_ids=(first, second),
+            parent_hunk_ids=(first, second),
+        )
+        self.assertIsNone(_decision_whole_diff_paths(inventory, batch, originals))
+        for primary in (
+            (first,),
+            (first, first),
+            (first, first, second),
+            (first, second + "#s0", second + "#s1"),
+            (first, second, second + "#s0"),
+            (second, first),
+            (first, second.replace("original", "other")),
+        ):
+            with self.subTest(primary=primary):
+                self.assertEqual(
+                    _decision_whole_diff_paths(
+                        inventory, replace(batch, primary_hunk_ids=primary), originals
+                    ),
+                    (),
+                )
 
 
 class V6Wave2BIntegrationTests(_Wave2BHarness):
