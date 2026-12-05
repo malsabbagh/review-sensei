@@ -5324,6 +5324,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             restore_v6_finding,
         )
 
+        from review_sensei.context import finding_lifecycle_for_comment
         from review_sensei.human_assessment import finding_instance_fingerprint
         from review_sensei.models import ReviewComment, ReviewResult
 
@@ -5593,6 +5594,102 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                 self.assertEqual(
                     len({finding_instance_fingerprint(c) for c in recovered}), size
                 )
+                if size == 250 and damage is None:
+                    # A new commit gets a cold reader, not the staged input or any
+                    # in-memory ledger objects from the writer above.
+                    def read_next_head(comments):
+                        with patch.dict(
+                            pr, {"head_sha": HEAD_SHA_B, "comments": comments}
+                        ):
+                            result = subprocess.run(
+                                [
+                                    str(self.venv_python),
+                                    "-I",
+                                    str(
+                                        ROOT
+                                        / "tests/fixtures/v6_cold_prior_inventory.py"
+                                    ),
+                                ],
+                                cwd=self.tmp_path,
+                                env=env,
+                                capture_output=True,
+                                text=True,
+                                input=json.dumps(
+                                    dict(
+                                        owner=OWNER,
+                                        repo=REPO,
+                                        repository_id=REPO_ID,
+                                        pull_request=number,
+                                        current_head_sha=HEAD_SHA_B,
+                                        expected_app_id=APP_ID,
+                                        expected_bot_login=BOT_LOGIN,
+                                        expected_bot_user_id=BOT_USER_ID,
+                                    )
+                                ),
+                                timeout=90,
+                            )
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        return json.loads(result.stdout)
+
+                    baseline = read_next_head(pr["comments"])
+                    self.assertEqual(
+                        baseline.get("head"), HEAD_SHA, baseline.get("diagnostic")
+                    )
+                    rows = baseline["findings"]
+                    self.assertEqual(len(rows), size)
+                    for source, row in zip(
+                        findings, sorted(rows, key=lambda r: r["path"]), strict=True
+                    ):
+                        self.assertEqual(
+                            (
+                                row["prior_head_sha"],
+                                row["instance"],
+                                row["fingerprint"],
+                                row["path"],
+                                row["body"],
+                                row["blocking"],
+                                row["effective_blocking"],
+                                row.get("needs_human", False),
+                            ),
+                            (
+                                HEAD_SHA,
+                                finding_instance_fingerprint(source),
+                                finding_lifecycle_for_comment(source).fingerprint,
+                                source.path,
+                                source.body,
+                                source.blocking,
+                                source.effective_blocking,
+                                source.needs_human,
+                            ),
+                        )
+                    for missing in (
+                        manifest.part_comment_ids[-1],
+                        details[1]["id"],
+                        details[-1]["id"],
+                    ):
+                        with self.subTest(missing=missing):
+                            broken = read_next_head(
+                                [c for c in pr["comments"] if c["id"] != missing]
+                            )
+                            self.assertEqual(
+                                broken.get("diagnostic"),
+                                "v6_prior_inventory_unverified",
+                                f"new head restored {len(broken.get('findings', []))}/{size} after the part was removed",
+                            )
+                    for reviews in (
+                        [],
+                        [{**review, "body": "Edited lead.\n\n" + review["body"]}],
+                    ):
+                        with (
+                            self.subTest(native_present=bool(reviews)),
+                            patch.dict(pr, {"reviews": reviews}),
+                        ):
+                            self.assertEqual(
+                                read_next_head(pr["comments"]).get("diagnostic"),
+                                "v6_prior_inventory_unverified",
+                            )
+                    self.assertEqual(pr["reviews"], [review])
+                    self.assertEqual(self.gh_state.graphql_mutation_attempts, 0)
                 if damage != "lost_response":
                     # A later replay must not accept a vanished visible continuation
                     # or an inventory part copied to a different GitHub comment ID.

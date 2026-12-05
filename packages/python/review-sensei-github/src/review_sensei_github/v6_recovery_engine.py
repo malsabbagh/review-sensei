@@ -2927,6 +2927,77 @@ def _native_review_body_limit(request: RecoveryRequest) -> int:
     )
 
 
+_CONTINUATION_NOTE = "\n\n_(Review output exceeded native review limits; full details continue in linked PR detail comment(s) below.)_"
+
+
+def _detail_content_budget(operation_id: str) -> int:
+    marker = _effect_tag(f"{operation_id}:detail:999", "0" * 64)
+    return max(1024, MAX_MARKER_ENCODED_BYTES - len(marker.encode("utf-8")) - 64)
+
+
+def confirmed_continued_review_body(
+    record: UnresolvedResultRecord, native_text: str, details: Sequence[str]
+) -> str | None:
+    """Recover split rows only by proving the writer emitted the complete report.
+
+    The native byte cut and further UTF-8 detail cuts can fall inside a row.
+    Guessing the stripped whitespace (or trusting an unseen ledger row) is not
+    sufficient. Replay the original packing against the authenticated, ordered
+    readback; only surplus, separately delimited overflow sections may follow.
+    """
+    native, sep, _ = ("\n\n" + native_text).rpartition("\n\n### Detail Comments\n")
+    if not sep or not details:
+        return None
+    native = native.removeprefix("\n\n")
+    lead = native.removesuffix(_CONTINUATION_NOTE).rstrip()
+    if native == _CONTINUATION_NOTE.strip():
+        lead = ""
+    raw, comments, envelope = _extract_review_components(record)
+    style = ReviewStyle.from_envelope(envelope)
+    guidance = unsupported_hunk_guidance(envelope.get("file_inventory"))
+    if style is ReviewStyle.PLAIN and guidance:
+        raw = f"{guidance}\n\n{raw}"
+
+    def verify(body: str) -> str | None:
+        rendered = github_review_body(envelope, body, guidance)
+        if not rendered.startswith(lead):
+            return None
+        remainder = rendered[len(lead) :].lstrip()
+        if not remainder:
+            return None
+        chunks = _build_detail_comment_bodies(
+            [f"### Review Body (Continued)\n\n{remainder}\n"],
+            max_content_bytes=_detail_content_budget(record.operation_id),
+        )
+        if len(chunks) > len(details):
+            return None
+        for index, chunk in enumerate(chunks):
+            content = details[index].partition("\n\n")[2]
+            if content != chunk and not (
+                index == len(chunks) - 1
+                and content.startswith((chunk + "\n\n---\n\n", chunk + "\n\n\n---\n\n"))
+            ):
+                return None
+        return rendered
+
+    if verified := verify(raw):
+        return verified
+    if comments:
+        # Placement can append unanchored candidates absent from older summaries.
+        # This is only a proposed rendering: every byte must still pass readback.
+        unanchored, _, _ = place_review_comments(
+            raw,
+            comments,
+            saved_findings=envelope.get("findings"),
+            load_diff_files=None,
+            max_inline=0,
+            style=style,
+        )
+        if raw != unanchored:
+            return verify(unanchored)
+    return None
+
+
 def _render_native_review_with_detail_links(
     *,
     request: RecoveryRequest,
@@ -3053,13 +3124,7 @@ def _plan_review_and_detail_comments(
             "utf-8"
         )
     )
-    detail_effect_overhead = (
-        len(_effect_tag(f"{request.operation_id}:detail:999", "0" * 64).encode("utf-8"))
-        + 64
-    )
-    max_detail_content_bytes = max(
-        1024, MAX_MARKER_ENCODED_BYTES - detail_effect_overhead
-    )
+    max_detail_content_bytes = _detail_content_budget(request.operation_id)
     issue_comments_path = (
         f"/repos/{request.owner}/{request.repo}/issues/{request.pull_request}/comments"
     )
@@ -3070,7 +3135,7 @@ def _plan_review_and_detail_comments(
     ]
 
     # Converge lead body prefix + detail comments so final native review fits even with all links.
-    continuation_note = "\n\n_(Review output exceeded native review limits; full details continue in linked PR detail comment(s) below.)_"
+    continuation_note = _CONTINUATION_NOTE
     note_bytes = len(continuation_note.encode("utf-8"))
     raw_body_bytes = len(raw_review_body.encode("utf-8"))
     estimated_detail_count = len(overflow_sections)
