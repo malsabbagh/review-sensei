@@ -3441,6 +3441,673 @@ class V6PostDeliveryTests(unittest.TestCase):
             )
         )
 
+    def test_overridden_carried_forward_thread_resolved_and_cleared_for_approval(
+        self,
+    ) -> None:
+        prior_head = "9" * 40
+        prior_blocker = ReviewComment(
+            path="src/old.py",
+            line=12,
+            side="RIGHT",
+            body="Prior head blocker",
+            severity="medium",
+            blocking=True,
+        )
+        fp = finding_instance_fingerprint(prior_blocker)
+        clean_envelope = {
+            "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
+            "review_body": "Clean on current head.",
+            "event": "COMMENT",
+            "comments": [],
+            "finding_classification": V6_FINDING_CLASSIFICATION,
+            "findings": [],
+            "carried_forward_findings": [
+                {
+                    "fingerprint": fp,
+                    "thread_id": "THREAD-CARRIED",
+                    "path": prior_blocker.path,
+                    "line": prior_blocker.line,
+                    "side": prior_blocker.side,
+                    "body": prior_blocker.body,
+                    "blocking": True,
+                    "severity": "medium",
+                    "prior_head_sha": prior_head,
+                }
+            ],
+            "provider": "openai",
+            "model": "gpt-4o",
+            "review_status": "complete",
+        }
+        payload_digest = canonical_sha256((clean_envelope,))
+
+        def _setup_gh() -> _FakeGitHub:
+            gh = _FakeGitHub()
+            gh.head_sha = prior_head
+            gh.add_receipted_thread(
+                prior_blocker, thread_id="THREAD-CARRIED", root_id=401
+            )
+            gh.head_sha = HEAD_A
+            return gh
+
+        def _recovery(op_id: str, effect_id: int) -> RecoveryCompleted:
+            return RecoveryCompleted(
+                operation_id=op_id,
+                pr_head_sha=HEAD_A,
+                receipt=replace(
+                    _receipt(op_id),
+                    github_effect_id=effect_id,
+                    payload_sha256=payload_digest,
+                ),
+                github_effect_id=effect_id,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                published_payloads=(clean_envelope,),
+            )
+
+        # Without maintainer override, carried thread stays open and blocks approval.
+        gh_open = _setup_gh()
+        c_open, _, _ = gh_open.client()
+        out_open = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            dual_client=c_open,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish", "thread_resolve"),
+            outcome_status="completed",
+            recovery_outcome=_recovery("op-cf-open", 8401),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual(out_open.resolved_thread_ids, ())
+        self.assertFalse(gh_open.threads[0]["isResolved"])
+        self.assertIsNone(out_open.approval_review_id)
+
+        # With maintainer override, carried thread is cleared for approval even without thread_resolve.
+        gh_no_resolve = _setup_gh()
+        c_no_resolve, _, _ = gh_no_resolve.client()
+        disp_state = V6MaintainerState(
+            head_sha=HEAD_A,
+            dispositions=(
+                V6MaintainerDisposition(
+                    fingerprint=fp,
+                    action="accept-risk",
+                    reason="Confirmed false positive",
+                    actor="maintainer",
+                    head_sha=HEAD_A,
+                    recorded_at="2026-12-04T00:00:00Z",
+                ),
+            ),
+        )
+        out_no_resolve = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            dual_client=c_no_resolve,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=_recovery("op-cf-no-resolve", 8402),
+            maintainer_state=disp_state,
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual(out_no_resolve.check_conclusion, "success")
+        self.assertIsNotNone(out_no_resolve.approval_review_id)
+        self.assertNotIn("approval_blocking_thread_open", out_no_resolve.diagnostics)
+
+        # Without extra_resolved_fingerprints, thread_resolve leaves carried thread untouched.
+        gh_no_cmd = _setup_gh()
+        c_no_cmd, _, _ = gh_no_cmd.client()
+        out_no_cmd = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            dual_client=c_no_cmd,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish", "thread_resolve"),
+            outcome_status="completed",
+            recovery_outcome=_recovery("op-cf-no-cmd", 8404),
+            maintainer_state=disp_state,
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual(out_no_cmd.resolved_thread_ids, ())
+        self.assertFalse(gh_no_cmd.threads[0]["isResolved"])
+
+        # Mismatched prior_head_sha does NOT allow carried-forward thread resolution.
+        mismatched_envelope = {
+            **clean_envelope,
+            "carried_forward_findings": [
+                {
+                    **clean_envelope["carried_forward_findings"][0],
+                    "prior_head_sha": "8" * 40,
+                }
+            ],
+        }
+        gh_mismatch = _setup_gh()
+        c_mismatch, _, _ = gh_mismatch.client()
+        out_mismatch = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            dual_client=c_mismatch,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish", "thread_resolve"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-cf-mismatch",
+                pr_head_sha=HEAD_A,
+                receipt=replace(
+                    _receipt("op-cf-mismatch"),
+                    github_effect_id=8405,
+                    payload_sha256=canonical_sha256((mismatched_envelope,)),
+                ),
+                github_effect_id=8405,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                published_payloads=(mismatched_envelope,),
+            ),
+            maintainer_state=disp_state,
+            extra_resolved_fingerprints=(fp,),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual(out_mismatch.resolved_thread_ids, ())
+        self.assertFalse(gh_mismatch.threads[0]["isResolved"])
+
+        # With thread_resolve and extra_resolved_fingerprints, the overridden carried-forward thread is resolved cleanly.
+        gh_disp = _setup_gh()
+        c_disp, _, _ = gh_disp.client()
+        out_disp = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            dual_client=c_disp,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish", "thread_resolve"),
+            outcome_status="completed",
+            recovery_outcome=_recovery("op-cf-disp", 8403),
+            maintainer_state=disp_state,
+            extra_resolved_fingerprints=(fp,),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual(out_disp.resolved_thread_ids, ("THREAD-CARRIED",))
+        self.assertTrue(gh_disp.threads[0]["isResolved"])
+        self.assertEqual(out_disp.check_conclusion, "success")
+        self.assertIsNotNone(out_disp.approval_review_id)
+
+    def test_superseded_same_head_review_thread_cleared_only_by_newer_receipted_review(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_post_delivery import _ReviewEvidence
+
+        old_blocker = ReviewComment(
+            path="src/rescan.py",
+            line=24,
+            side="RIGHT",
+            body="Transient blocker from earlier same-head review",
+            severity="medium",
+            blocking=True,
+        )
+        new_blocker = ReviewComment(
+            path="src/rescan.py",
+            line=48,
+            side="RIGHT",
+            body="Remaining blocker in newer same-head review",
+            severity="medium",
+            blocking=True,
+        )
+
+        def _publish_receipted_clean_review(
+            gh: _FakeGitHub,
+            *,
+            op_id: str,
+            review_id: int,
+            review_status: str = "complete",
+            carried_forward_findings: tuple[dict[str, Any], ...] = (),
+        ) -> tuple[RecoveryCompleted, dict[str, Any]]:
+            payload, digests = _review_result_to_unresolved_payload(
+                replace(_dummy_result(), comments=(), review_status=review_status),
+                diff_sha256="d" * 64,
+                publication_scope=(REPO_ID, PR_NUMBER, HEAD_A, BASE_A),
+            )
+            if carried_forward_findings:
+                payload = (
+                    {
+                        **payload[0],
+                        "carried_forward_findings": list(carried_forward_findings),
+                    },
+                )
+            digest = canonical_sha256(payload)
+            native_review = {
+                "commit_id": HEAD_A,
+                "event": "COMMENT",
+                "body": f"{payload[0]['review_body'].rstrip()}\n\n{_effect_tag(op_id, digest)}",
+                "comments": [],
+            }
+            for rec in (
+                UnresolvedResultRecord(
+                    record_id=f"result-{review_id}",
+                    operation_id=op_id,
+                    pr_head_sha=HEAD_A,
+                    payload_sha256=digest,
+                    findings_payload=tuple(payload),
+                    required_evidence_digests=tuple(digests),
+                ),
+                WriteIntentRecord(
+                    record_id=f"intent-{review_id}",
+                    operation_id=op_id,
+                    writer_epoch=1,
+                    pr_head_sha=HEAD_A,
+                    effect_kind="pr_review_publish",
+                    payload_sha256=digest,
+                    target_digest=canonical_sha256(native_review),
+                    target_location=f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews",
+                ),
+                replace(
+                    _receipt(op_id), github_effect_id=review_id, payload_sha256=digest
+                ),
+            ):
+                gh.comments.append(
+                    {
+                        "id": len(gh.comments) + 1,
+                        "body": format_v6_record_marker(rec),
+                        **_app_meta(),
+                    }
+                )
+            gh.reviews.append(
+                {
+                    "id": review_id,
+                    "state": "COMMENTED",
+                    "commit_id": HEAD_A,
+                    **_app_meta(),
+                    "body": native_review["body"],
+                }
+            )
+            outcome = RecoveryCompleted(
+                operation_id=op_id,
+                pr_head_sha=HEAD_A,
+                receipt=replace(
+                    _receipt(op_id), github_effect_id=review_id, payload_sha256=digest
+                ),
+                github_effect_id=review_id,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                published_payloads=tuple(payload),
+            )
+            return outcome, payload[0]
+
+        def _base_gh_with_old_thread() -> _FakeGitHub:
+            gh = _FakeGitHub()
+            gh.head_sha = HEAD_A
+            gh.add_receipted_thread(
+                old_blocker, thread_id="THREAD-OLD-RESCAN", root_id=501
+            )
+            return gh
+
+        def _make_evidence(gh: _FakeGitHub) -> _ReviewEvidence:
+            return _ReviewEvidence(
+                repository=f"{OWNER}/{REPO}",
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                app_id=APP_ID,
+                app_slug=BOT_LOGIN,
+                configured_bot_id=BOT_USER_ID,
+                fetch_comments=lambda: gh.comments,
+                fetch_reviews=lambda: gh.reviews,
+                expected_bot_login=BOT_LOGIN,
+            )
+
+        # 1. Newer receipted clean same-head review supersedes older same-head thread.
+        old_fp = finding_instance_fingerprint(old_blocker)
+        gh_superseded = _base_gh_with_old_thread()
+        outcome_sup, _ = _publish_receipted_clean_review(
+            gh_superseded, op_id="op-rescan-502", review_id=502
+        )
+        ev_sup = _make_evidence(gh_superseded)
+        self.assertTrue(ev_sup.is_superseded_same_head_review(501, instance=old_fp))
+        # Missing instance guard must never mark a thread as superseded.
+        self.assertFalse(ev_sup.is_superseded_same_head_review(501, instance=None))
+        c_sup, _, _ = gh_superseded.client()
+        out_sup = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            dual_client=c_sup,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=outcome_sup,
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual(out_sup.check_conclusion, "success")
+        self.assertNotIn("approval_blocking_thread_open", out_sup.diagnostics)
+        self.assertIsNotNone(out_sup.approval_review_id)
+
+        # 2. Un-receipted (intent without completion receipt) review does NOT supersede older thread.
+        gh_unreceipted = _base_gh_with_old_thread()
+        clean_payload, clean_digests = _review_result_to_unresolved_payload(
+            replace(_dummy_result(), comments=()),
+            diff_sha256="d" * 64,
+            publication_scope=(REPO_ID, PR_NUMBER, HEAD_A, BASE_A),
+        )
+        unrec_digest = canonical_sha256(clean_payload)
+        unrec_native = {
+            "commit_id": HEAD_A,
+            "event": "COMMENT",
+            "body": f"{clean_payload[0]['review_body'].rstrip()}\n\n{_effect_tag('op-unreceipted-503', unrec_digest)}",
+            "comments": [],
+        }
+        for rec in (
+            UnresolvedResultRecord(
+                record_id="result-503",
+                operation_id="op-unreceipted-503",
+                pr_head_sha=HEAD_A,
+                payload_sha256=unrec_digest,
+                findings_payload=tuple(clean_payload),
+                required_evidence_digests=tuple(clean_digests),
+            ),
+            WriteIntentRecord(
+                record_id="intent-503",
+                operation_id="op-unreceipted-503",
+                writer_epoch=1,
+                pr_head_sha=HEAD_A,
+                effect_kind="pr_review_publish",
+                payload_sha256=unrec_digest,
+                target_digest=canonical_sha256(unrec_native),
+                target_location=f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews",
+            ),
+        ):
+            gh_unreceipted.comments.append(
+                {
+                    "id": len(gh_unreceipted.comments) + 1,
+                    "body": format_v6_record_marker(rec),
+                    **_app_meta(),
+                }
+            )
+        gh_unreceipted.reviews.append(
+            {
+                "id": 503,
+                "state": "COMMENTED",
+                "commit_id": HEAD_A,
+                **_app_meta(),
+                "body": unrec_native["body"],
+            }
+        )
+        self.assertFalse(
+            _make_evidence(gh_unreceipted).is_superseded_same_head_review(
+                501, instance=old_fp
+            )
+        )
+        c_unrec, _, _ = gh_unreceipted.client()
+        out_unrec = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            dual_client=c_unrec,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-clean-external",
+                pr_head_sha=HEAD_A,
+                receipt=replace(
+                    _receipt("op-clean-external"),
+                    github_effect_id=503,
+                    payload_sha256=canonical_sha256(clean_payload),
+                ),
+                github_effect_id=503,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                published_payloads=tuple(clean_payload),
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertIn("approval_blocking_thread_open", out_unrec.diagnostics)
+        self.assertIsNone(out_unrec.approval_review_id)
+
+        # 3. Same-operation duplicate review does NOT supersede older thread.
+        gh_same_op = _base_gh_with_old_thread()
+        prior_op = _make_evidence(gh_same_op)._proof_for_review(501).operation_id
+        self.assertEqual(prior_op, "review-501")
+        same_op_receipt = replace(
+            _receipt("review-501"),
+            record_id="receipt:review-501:dup",
+            github_effect_id=504,
+            payload_sha256=unrec_digest,
+        )
+        gh_same_op.comments.append(
+            {
+                "id": len(gh_same_op.comments) + 1,
+                "body": format_v6_record_marker(same_op_receipt),
+                **_app_meta(),
+            }
+        )
+        gh_same_op.reviews.append(
+            {
+                "id": 504,
+                "state": "COMMENTED",
+                "commit_id": HEAD_A,
+                **_app_meta(),
+                "body": f"Duplicate\n\n{_effect_tag('review-501', same_op_receipt.payload_sha256)}",
+            }
+        )
+        self.assertFalse(
+            _make_evidence(gh_same_op).is_superseded_same_head_review(
+                501, instance=old_fp
+            )
+        )
+        c_same_op, _, _ = gh_same_op.client()
+        out_same_op = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            dual_client=c_same_op,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-clean-same-op",
+                pr_head_sha=HEAD_A,
+                receipt=replace(
+                    _receipt("op-clean-same-op"),
+                    github_effect_id=504,
+                    payload_sha256=canonical_sha256(clean_payload),
+                ),
+                github_effect_id=504,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                published_payloads=tuple(clean_payload),
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertIn("approval_blocking_thread_open", out_same_op.diagnostics)
+        self.assertIsNone(out_same_op.approval_review_id)
+
+        # 4. Newer receipted review with its own open blocker still blocks approval.
+        gh_new_blk = _base_gh_with_old_thread()
+        gh_new_blk.add_receipted_thread(
+            new_blocker, thread_id="THREAD-NEW-BLOCKER", root_id=505
+        )
+        c_new_blk, _, _ = gh_new_blk.client()
+        out_new_blk = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            dual_client=c_new_blk,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="review-505",
+                pr_head_sha=HEAD_A,
+                receipt=replace(
+                    _receipt("review-505"),
+                    github_effect_id=505,
+                    payload_sha256=canonical_sha256(clean_payload),
+                ),
+                github_effect_id=505,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                published_payloads=tuple(clean_payload),
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertIn("approval_blocking_thread_open", out_new_blk.diagnostics)
+        self.assertIsNone(out_new_blk.approval_review_id)
+
+        # 5. Newer receipted same-head review with partial coverage does NOT supersede older thread.
+        gh_partial = _base_gh_with_old_thread()
+        outcome_partial, _ = _publish_receipted_clean_review(
+            gh_partial,
+            op_id="op-rescan-partial-506",
+            review_id=506,
+            review_status="partial",
+        )
+        self.assertFalse(
+            _make_evidence(gh_partial).is_superseded_same_head_review(
+                501, instance=old_fp
+            )
+        )
+        c_partial, _, _ = gh_partial.client()
+        out_partial = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            dual_client=c_partial,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=outcome_partial,
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertIsNone(out_partial.approval_review_id)
+
+        # 6. Newer complete receipted review carrying old_blocker in carried_forward_findings does NOT supersede it.
+        gh_carried = _base_gh_with_old_thread()
+        outcome_carried, _ = _publish_receipted_clean_review(
+            gh_carried,
+            op_id="op-rescan-carried-507",
+            review_id=507,
+            carried_forward_findings=(
+                {
+                    "fingerprint": old_fp,
+                    "thread_id": "THREAD-OLD-RESCAN",
+                    "path": old_blocker.path,
+                    "line": old_blocker.line,
+                    "side": old_blocker.side,
+                    "body": old_blocker.body,
+                    "blocking": True,
+                    "severity": "medium",
+                    "prior_head_sha": HEAD_A,
+                },
+            ),
+        )
+        self.assertFalse(
+            _make_evidence(gh_carried).is_superseded_same_head_review(
+                501, instance=old_fp
+            )
+        )
+        c_carried, _, _ = gh_carried.client()
+        out_carried = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            dual_client=c_carried,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=outcome_carried,
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertIsNone(out_carried.approval_review_id)
+
 
 if __name__ == "__main__":
     unittest.main()

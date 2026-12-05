@@ -176,6 +176,8 @@ class _PreparedReview:
     cf_blocking: bool = False
     cf_needs_human: bool = False
     approval_evidence_diagnostic: str | None = None
+    carried_instances: frozenset[str] = frozenset()
+    carried_threads: frozenset[tuple[str, str, str]] = frozenset()
 
 
 @dataclass
@@ -731,6 +733,7 @@ def _resolve_threads(
     extra_resolved_fingerprints: Collection[str] = (),
     targets: FindingTargets,
     automatic_thread_before_write: Callable[[], None] | None,
+    carried_threads: frozenset[tuple[str, str, str]] = frozenset(),
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Resolve App-authored threads requested by inline reply or resolved fingerprints."""
 
@@ -868,15 +871,27 @@ def _resolve_threads(
         thread_reply_instances = effective_targets.cleared_instances(reply_human_fps)
         thread_targeted = thread_cmd_instances | thread_reply_instances
 
+        original_commit = root.get("originalCommit")
+        original_oid = (
+            original_commit.get("oid") if isinstance(original_commit, Mapping) else None
+        )
+        carried_targeted = (
+            not finding.current_head
+            and finding.classified
+            and finding.receipted
+            and finding.instance is not None
+            and isinstance(original_oid, str)
+            and (thread_id, finding.instance, original_oid) in carried_threads
+            and finding.instance in thread_cmd_instances
+        )
         instance_targeted = (
-            finding.current_head
+            (finding.current_head or carried_targeted)
             and finding.instance is not None
             and finding.instance in thread_targeted
         )
         matches = finding.fingerprints & review_resolved_fps
         ambiguous.update(matches & seen_review_fps)
         seen_review_fps.update(matches)
-        original_commit = root.get("originalCommit")
         review_resolved = False
         if len(matches) == 1 and finding.classified and finding.receipted:
             fp = next(iter(matches))
@@ -914,7 +929,7 @@ def _resolve_threads(
 
         if finding.needs_human:
             if not (
-                finding.current_head
+                (finding.current_head or carried_targeted)
                 and finding.instance is not None
                 and finding.instance in authorized_human_clearances
                 and (instance_targeted or review_resolved)
@@ -1482,6 +1497,9 @@ class _ReceiptedReviewProof:
     targets: FindingTargets
     classified: bool
     native_anchors: frozenset[_InlineAnchor] = frozenset()
+    review_status: str | None = None
+    carried_instances: frozenset[str] = frozenset()
+    operation_id: str | None = None
 
 
 def _receipted_review_proof(
@@ -1620,6 +1638,8 @@ def _receipted_review_proof(
             targets=FindingTargets(()),
             classified=False,
             native_anchors=frozenset(native_anchors),
+            review_status=result.review_status,
+            operation_id=receipt.operation_id,
         )
     from_findings: dict[_InlineAnchor, ReviewComment | None] = {}
     style = ReviewStyle.from_envelope(record.findings_payload[0])
@@ -1639,11 +1659,23 @@ def _receipted_review_proof(
         result,
         [row for row in native_rows if isinstance(row, Mapping)],
     )
+    carried_rows = parse_carried_forward_findings(
+        record.findings_payload[0].get("carried_forward_findings")
+    )
+    carried_instances = frozenset(
+        inst
+        for pf, row in carried_rows
+        for inst in (pf.instance, FindingTarget.for_comment(pf.comment, row).instance)
+        if inst
+    )
     return _ReceiptedReviewProof(
         inline_findings=published,
         targets=review_targets,
         classified=True,
         native_anchors=frozenset(native_anchors),
+        review_status=result.review_status,
+        carried_instances=carried_instances,
+        operation_id=receipt.operation_id,
     )
 
 
@@ -1829,6 +1861,50 @@ class _ReviewEvidence:
 
     def review_targets(self, review_id: int) -> FindingTargets:
         return self._proof_for_review(review_id).targets
+
+    @cached_property
+    def _latest_complete_same_head_review(
+        self,
+    ) -> tuple[int, _ReceiptedReviewProof] | None:
+        latest: tuple[int, _ReceiptedReviewProof] | None = None
+        for other_id, other in self.owned_reviews.items():
+            if other.get("commit_id") != self.head_sha:
+                continue
+            other_proof = self._proof_for_review(other_id)
+            if (
+                other_proof.classified
+                and other_proof.review_status == "complete"
+                and other_proof.operation_id is not None
+                and (latest is None or other_id > latest[0])
+            ):
+                latest = (other_id, other_proof)
+        return latest
+
+    def is_superseded_same_head_review(
+        self, review_id: int, *, instance: str | None = None
+    ) -> bool:
+        """Return True only when a newer complete receipted review supersedes ``review_id`` on ``head_sha``."""
+        if instance is None:
+            return False
+        older = self.owned_reviews.get(review_id)
+        if older is None or older.get("commit_id") != self.head_sha:
+            return False
+        older_proof = self._proof_for_review(review_id)
+        if not older_proof.classified or older_proof.operation_id is None:
+            return False
+        latest = self._latest_complete_same_head_review
+        if latest is None:
+            return False
+        latest_id, latest_proof = latest
+        if (
+            latest_id <= review_id
+            or latest_proof.operation_id == older_proof.operation_id
+        ):
+            return False
+        return (
+            instance not in latest_proof.targets.instances
+            and instance not in latest_proof.carried_instances
+        )
 
     def _thread_anchor(
         self, node: Mapping[str, Any], root: Mapping[str, Any]
@@ -2025,6 +2101,16 @@ def _evaluate_open_app_blocking_threads(
             continue
         finding = evidence.classify_thread(node, root, targets=targets)
         if finding.current_head:
+            if (
+                finding.classified
+                and finding.receipted
+                and finding.review_id is not None
+                and finding.instance is not None
+                and evidence.is_superseded_same_head_review(
+                    finding.review_id, instance=finding.instance
+                )
+            ):
+                continue
             if finding.instance is not None and finding.instance in disposed_instances:
                 continue
             if finding.blocking:
@@ -2202,6 +2288,16 @@ def _maybe_publish_approval(
 
     try:
         disposed_instances = targets.cleared_instances(disposed_fps)
+        # Carried-forward findings use the same canonical instance fingerprint as
+        # finding_instance_fingerprint(comment), so an overridden carried blocker
+        # whose prior-head thread stays open still clears the approval gate.
+        current_disposed_instances = disposed_instances.intersection(
+            {
+                finding_instance_fingerprint(comment)
+                for comment in effective_result.comments
+            }
+            | prepared.carried_instances
+        )
         thread_diagnostic = _evaluate_open_app_blocking_threads(
             dual_client,
             owner=owner,
@@ -2213,10 +2309,7 @@ def _maybe_publish_approval(
             app_slug=app_slug,
             now_epoch=now_epoch,
             disposed_fps=disposed_fps,
-            current_disposed_instances=disposed_instances.intersection(
-                finding_instance_fingerprint(comment)
-                for comment in effective_result.comments
-            ),
+            current_disposed_instances=current_disposed_instances,
             cleared_human_fps=cleared_human_fps,
             targets=targets,
             evidence=evidence,
@@ -3210,6 +3303,25 @@ def run_v6_post_delivery(
             ):
                 cf_blocking = True
                 diagnostics.append("prior_finding_verification_unconfirmed")
+        carried_instances = frozenset(
+            inst
+            for pf, row in carried
+            for inst in (
+                pf.instance,
+                FindingTarget.for_comment(pf.comment, row).instance,
+            )
+            if inst
+        )
+        carried_threads = frozenset(
+            (pf.thread_id, inst, pf.prior_head_sha)
+            for pf, row in carried
+            if isinstance(pf.thread_id, str) and pf.thread_id and pf.prior_head_sha
+            for inst in (
+                pf.instance,
+                FindingTarget.for_comment(pf.comment, row).instance,
+            )
+            if inst
+        )
         prepared = _PreparedReview(
             cleared,
             targets,
@@ -3218,6 +3330,8 @@ def run_v6_post_delivery(
             cf_blocking=cf_blocking,
             cf_needs_human=cf_needs_human,
             approval_evidence_diagnostic=approval_evidence_diagnostic,
+            carried_instances=carried_instances,
+            carried_threads=carried_threads,
         )
 
     if (
@@ -3254,6 +3368,7 @@ def run_v6_post_delivery(
             automatic_thread_before_write=approval_writer.thread_before_write
             if approval_writer is not None
             else None,
+            carried_threads=prepared.carried_threads,
         )
         diagnostics.extend(thread_diags)
 
