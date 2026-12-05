@@ -1139,6 +1139,34 @@ def _sanitize_attempt_diagnostic(raw_diagnostic: Any) -> str:
     return collapsed[:256].strip() or "v6_batch_inference_failed"
 
 
+def _ambiguous_batch_dispatch_guidance(exc: Exception | None = None) -> str:
+    """Describe the boundary without leaking arbitrary exception text or inferring spend."""
+    if exc is None:
+        cause = "No cause was recorded for this attempt."
+    else:
+        if isinstance(exc, TimeoutError):
+            category = "timeout_exception"
+        elif isinstance(exc, ConnectionError):
+            category = "connection_exception"
+        elif isinstance(exc, RuntimeError):
+            category = "runtime_error"
+        elif isinstance(exc, ValueError):
+            category = "value_error"
+        else:
+            category = "unexpected_exception"
+        cause = (
+            f"Cause category: `{category}` while executing the dispatched batch. "
+            "This does not establish whether a model request started."
+        )
+    return (
+        "The PR records a batch dispatch but no verified terminal result. "
+        f"{cause} "
+        "Do not retry this dispatch or accept the missing coverage as verified. "
+        "Check the original Actions run and PR ledger for a matching terminal record. "
+        "If none can be verified, keep the hold and review the uncovered changes manually."
+    )
+
+
 def _normalize_hold_blocker(
     raw_code: Any, *, default: str = "v6_batch_inference_failed"
 ) -> str:
@@ -4701,6 +4729,7 @@ class V6RecoveryEngine:
         operation_model_calls_unknown: bool = False,
         analysis_checkpoint: BatchAttemptRecord | None = None,
         step_summary_detail: str | None = None,
+        batch_execution_error: Exception | None = None,
     ) -> RecoveryHold:
         if (
             request.emit_durable_hold_on_pr
@@ -4787,6 +4816,14 @@ class V6RecoveryEngine:
                 "The PR records an outstanding provider dispatch but no confirmed outcome. "
                 "The lifetime call count is unknown; another request could be charged twice. "
                 "Keep the finding open for manual review."
+            )
+        if (
+            blocker == "ambiguous_batch_inference_outcome"
+            and step_summary_detail is None
+            and any(item.startswith("batch_dispatch:") for item in missing_evidence)
+        ):
+            step_summary_detail = _ambiguous_batch_dispatch_guidance(
+                batch_execution_error
             )
         if (
             step_summary_detail is not None
@@ -8175,7 +8212,7 @@ class V6RecoveryEngine:
                     )
                 except _ThrottlePausedSignal:
                     raise
-                except Exception:
+                except Exception as batch_exc:
                     pause_accounting["op_calls_total"] = None
                     pause_accounting["op_calls_unknown"] = True
                     return (
@@ -8199,6 +8236,7 @@ class V6RecoveryEngine:
                             model_calls_started=None,
                             operation_model_calls_total=None,
                             operation_model_calls_unknown=True,
+                            batch_execution_error=batch_exc,
                         ),
                     )
 
