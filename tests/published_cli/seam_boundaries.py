@@ -28,6 +28,7 @@ def main():
     p.add_argument("--report", type=Path, required=True)
     a = p.parse_args()
     assert importlib.metadata.version("review-sensei") == a.expected_version
+    max_calls_ceiling = 32 if a.expected_version == "0.6.23" else 64
     a.report.mkdir(parents=True, exist_ok=True)
     rows = []
     inventory = []
@@ -56,10 +57,15 @@ def main():
         defaults = dataclasses.asdict(cls())
         ceilings = {**defaults}
         if cls is TotalWorkBudget:
-            ceilings.update(max_chunks=32, max_provider_calls=32)
+            ceilings.update(
+                max_chunks=max_calls_ceiling,
+                max_provider_calls=max_calls_ceiling,
+            )
         if cls is ResourceBudget:
             ceilings.update(
-                max_provider_calls=32, timeout_ms=600000, max_prompt_bytes=4194304
+                max_provider_calls=max_calls_ceiling,
+                timeout_ms=600000,
+                max_prompt_bytes=4194304,
             )
         for field, default in defaults.items():
             maximum = ceilings[field]
