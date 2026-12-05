@@ -418,20 +418,37 @@ class V6FragmentDiscoveryTests(unittest.TestCase):
     def test_copied_segment_headers_and_conflicting_file_records_stay_untrusted(
         self,
     ) -> None:
+        sections = analyze_diff(self.paired.diff_text).file_records
         for diff in (
             self.paired.diff_text.replace("x\n", "y\n", 1),
+            # Both section digests still match, but this is not the planned batch.
+            "".join(record.text for record in reversed(sections)),
             self.ordinary.diff_text
             + self.ordinary.diff_text.replace("+ordinary", "+different"),
         ):
             with self.subTest(diff_sha256=hashlib.sha256(diff.encode()).hexdigest()):
-                with self.assertRaisesRegex(
-                    ReviewInputError, "evidence record paths conflict"
+                with (
+                    mock.patch(
+                        "review_sensei.discovery_work.plan_work", wraps=plan_work
+                    ) as plans,
+                    self.assertRaisesRegex(
+                        ReviewInputError, "evidence record paths conflict"
+                    ),
                 ):
                     execute_v6_batch(
                         self.ctx,
                         replace(self.paired, diff_text=diff),
                         remaining_provider_calls=1,
                     )
+                # Observe both whole-file probes before the conflicting bundle is refused.
+                probes = [
+                    r for call in plans.call_args_list for r in call.args[1].records
+                ]
+                self.assertCountEqual(
+                    [r.diff for r in probes],
+                    [r.text for r in analyze_diff(diff).file_records],
+                )
+                self.assertTrue(all(r.provenance == "canonical-diff" for r in probes))
                 self.send.assert_not_called()
 
 
