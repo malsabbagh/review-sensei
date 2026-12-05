@@ -4729,6 +4729,7 @@ class V6RecoveryEngine:
         operation_model_calls_unknown: bool = False,
         analysis_checkpoint: BatchAttemptRecord | None = None,
         step_summary_detail: str | None = None,
+        batch_execution_error: Exception | None = None,
     ) -> RecoveryHold:
         if (
             request.emit_durable_hold_on_pr
@@ -4821,7 +4822,9 @@ class V6RecoveryEngine:
             and step_summary_detail is None
             and any(item.startswith("batch_dispatch:") for item in missing_evidence)
         ):
-            step_summary_detail = _ambiguous_batch_dispatch_guidance()
+            step_summary_detail = _ambiguous_batch_dispatch_guidance(
+                batch_execution_error
+            )
         if (
             step_summary_detail is not None
             or not request.has_active_write_lease
@@ -8233,9 +8236,7 @@ class V6RecoveryEngine:
                             model_calls_started=None,
                             operation_model_calls_total=None,
                             operation_model_calls_unknown=True,
-                            step_summary_detail=_ambiguous_batch_dispatch_guidance(
-                                batch_exc
-                            ),
+                            batch_execution_error=batch_exc,
                         ),
                     )
 

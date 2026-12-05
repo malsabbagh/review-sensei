@@ -54,6 +54,7 @@ from review_sensei_github.v6_recovery_engine import (
     StaleWriterOwnershipError,
     TakeoverReconciliationResult,
     V6RecoveryEngine,
+    _ambiguous_batch_dispatch_guidance,
     _evidence_binding_for_request,
 )
 from review_sensei_github.v6_recovery_ledger import (
@@ -2819,6 +2820,26 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
         self.assertEqual(res_b2.blocker, "review_provider_call_budget_exhausted")
         self.assertEqual(res_b2.missing_evidence, ("batch_budget:4/3",))
         self.assertEqual(fail_calls, 1)
+
+    def test_ambiguous_batch_guidance_reports_only_bounded_exception_categories(
+        self,
+    ) -> None:
+        for exc_type, category in (
+            (TimeoutError, "timeout_exception"),
+            (ConnectionError, "connection_exception"),
+            (RuntimeError, "runtime_error"),
+            (ValueError, "value_error"),
+            (KeyError, "unexpected_exception"),
+        ):
+            with self.subTest(category=category):
+                detail = _ambiguous_batch_dispatch_guidance(
+                    exc_type("synthetic-private-provider-body")
+                )
+                self.assertIn(f"Cause category: `{category}`", detail)
+                self.assertNotIn("synthetic-private-provider-body", detail)
+                self.assertIn(
+                    "does not establish whether a model request started", detail
+                )
 
     def test_real_provider_adapter_and_service_incomplete_and_unexpected_exception(
         self,
