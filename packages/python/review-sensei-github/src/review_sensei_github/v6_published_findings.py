@@ -34,13 +34,18 @@ from .v6_post_delivery import (
     _complete_visible_review_details,
     _completed_effect_id,
     _completed_review_id,
+    _has_detail_records,
     _owned_native_review,
     _receipted_inline_findings,
     _reconstruct_review_result,
     _review_intent_bot_id,
     _scan_review_threads,
 )
-from .v6_recovery_engine import _effect_tag, _format_overflow_finding_section
+from .v6_recovery_engine import (
+    _effect_tag,
+    _format_overflow_finding_section,
+    confirmed_continued_review_body,
+)
 from .v6_recovery_ledger import (
     CompletionReceiptRecord,
     ResultManifestRecord,
@@ -98,8 +103,13 @@ def _confirmed_detail_text(
             )
             is not None
         ):
-            bodies.append(body.rpartition("\n\n")[0])
-    return bodies
+            bodies.append(
+                (
+                    int(receipt.operation_id.rsplit(":", 1)[1]),
+                    body.rpartition("\n\n")[0],
+                )
+            )
+    return [body for _, body in sorted(bodies)]
 
 
 def _original_threads(
@@ -349,6 +359,15 @@ def published_prior_findings(
                 )
             ):
                 native = candidate
+        if (
+            native is None
+            and review_id is not None
+            and _has_detail_records(records, result.operation_id)
+        ):
+            raise ReviewInputError(
+                "The native review for a completed prior continuation set is missing or unverified.",
+                diagnostic="v6_prior_inventory_unverified",
+            )
         if native is None and not details:
             continue
         review, valid = _reconstruct_review_result(result.findings_payload)
@@ -356,17 +375,22 @@ def published_prior_findings(
             continue
         require_classified_review_findings(env)
         latest = origin
-        if native is not None and _complete_visible_review_details(
-            record=result,
-            review=native,
-            records=records,
-            comments=comments,
-            repository=repository,
-            pull_request=pull_request,
-            app_id=app_id,
-            bot_login=bot_login,
-            bot_user_id=bot_user_id,
-        ):
+        if native is not None:
+            if not _complete_visible_review_details(
+                record=result,
+                review=native,
+                records=records,
+                comments=comments,
+                repository=repository,
+                pull_request=pull_request,
+                app_id=app_id,
+                bot_login=bot_login,
+                bot_user_id=bot_user_id,
+            ):
+                raise ReviewInputError(
+                    "A published prior review's visible continuations could not be verified.",
+                    diagnostic="v6_prior_inventory_unverified",
+                )
             for fixed in fixed_prior_rows(env, origin).values():
                 # A native thread stays active until GitHub confirms its resolution.
                 if fixed.get("thread_id") is None:
@@ -387,6 +411,9 @@ def published_prior_findings(
             else ""
         )
         published_text = [*details, native_text]
+        if details and native is not None:
+            if logical := confirmed_continued_review_body(result, native_text, details):
+                published_text.append(logical)
         style = ReviewStyle.from_envelope(env)
         section_break = (
             ICON_SECTION_BREAK if style is ReviewStyle.METADATA else PLAIN_SECTION_BREAK
@@ -478,6 +505,14 @@ def published_prior_findings(
                 active[origin, instance, None] = pf
                 if len(associations[instance]) == 1 and native is not None:
                     linked.append((associations[instance][0], origin, pf))
+            elif native is not None and details:
+                # Bare staged rows are not publication evidence. A parent that
+                # completed a split review must not silently lose an obligation
+                # if its row cannot be proved in the authenticated display.
+                raise ReviewInputError(
+                    "Not every finding in the published prior inventory can be verified.",
+                    diagnostic="v6_prior_inventory_unverified",
+                )
 
     for row, origin, current in linked:
         original_head, original_instance, thread = (
