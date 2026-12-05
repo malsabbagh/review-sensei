@@ -1212,21 +1212,37 @@ def _retained_post_batch_cost(
         ]
         if not tags:
             # Legacy reviews did not record post-batch verification spend.
-            # Don't infer the charge from how many findings the model resolved.
+            # verify_context_carried_forward_fixes returns ({}, 0) unless prior
+            # findings exist, so an inline validated-inputs-v1 first-review
+            # envelope (no prior_head_sha or prior-finding history fields) has
+            # 0 post-batch spend; any prior-finding inline review, non-v6/empty
+            # inline batch result, or partition root without a witness is unknown.
+            has_batch_plan = any(
+                r.operation_id == operation_id for r in collected.batch_plans
+            ) or any(
+                r.operation_id == operation_id for r in collected.batch_plan_manifests
+            )
             if isinstance(record, UnresolvedResultRecord):
-                unknown |= any(
-                    row.get("finding_classification") == V6_FINDING_CLASSIFICATION
-                    and bool(row.get("prior_head_sha"))
+                has_v6_rows = bool(record.findings_payload) and all(
+                    isinstance(row, Mapping)
+                    and row.get("finding_classification") == V6_FINDING_CLASSIFICATION
                     for row in record.findings_payload
                 )
+                has_prior_context = any(
+                    isinstance(row, Mapping)
+                    and (
+                        bool(row.get("prior_head_sha"))
+                        or bool(row.get("prior_finding_dispositions"))
+                        or bool(row.get("carried_forward_findings"))
+                    )
+                    for row in record.findings_payload
+                )
+                if has_v6_rows and not has_prior_context:
+                    continue
+                unknown |= has_prior_context or has_batch_plan
             else:
                 # A legacy partition root alone cannot prove there were no prior findings.
-                unknown |= any(
-                    r.operation_id == operation_id for r in collected.batch_plans
-                ) or any(
-                    r.operation_id == operation_id
-                    for r in collected.batch_plan_manifests
-                )
+                unknown |= has_batch_plan
             continue
         if len(tags) != 1 or tags[0] not in _POST_BATCH_COST_WITNESSES:
             unknown = True
