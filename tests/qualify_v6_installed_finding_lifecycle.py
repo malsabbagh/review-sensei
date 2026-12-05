@@ -2,11 +2,15 @@
 
 import json
 import runpy
+import signal
+import unittest
+from dataclasses import replace
 
 from review_sensei_github.v6_recovery_ledger import (
     CompletionReceiptRecord,
     UnresolvedResultRecord,
     extract_v6_record_markers,
+    format_v6_record_comment,
 )
 
 from review_sensei.context import finding_lifecycle_for_comment
@@ -82,14 +86,7 @@ class InstalledFindingLifecycle(InstalledPRCase):
         self.assertEqual(inventory["remaining_stock"](5, 3), 8)  # Should be 2.
         return head
 
-    def test_explicit_fix_only_on_third_push_and_inert_replay(self):
-        self.publish_originals()
-        head = self.edited_head()
-        scenario = {"assessments": [PRICE_FIXED]}
-        output, env = self.run_head("fix only A", head, scenario, run_id=5103)
-        (verification,) = [e for e in output["events"] if e["kind"] == "infer_verify"]
-        self.assertCountEqual(verification["candidates"], [self.a, self.b])
-        self.assertEqual(verification["assessed"], [self.a])
+    def assert_c_dispositions(self, head, env):
         rows = {r["fingerprint"]: r for r in env["prior_finding_dispositions"]}
         ap, bp = self.originals
         self.assertEqual(
@@ -112,17 +109,153 @@ class InstalledFindingLifecycle(InstalledPRCase):
         self.assertEqual(
             [f["fingerprint"] for f in env["carried_forward_findings"]], [self.b]
         )
+
+    def assert_c_threads(self, out):
+        a, b = self.originals
         self.assertEqual(
-            [e["thread_id"] for e in output["events"] if e["kind"] == "resolve_thread"],
-            [ap],
+            {n["id"]: n["isResolved"] for n in out["pr"]["review_threads"]},
+            {a: True, b: False},
         )
-        self.assertEqual(
-            {n["id"]: n["isResolved"] for n in output["pr"]["review_threads"]},
-            {ap: True, bp: False},
-        )
+
+    def test_explicit_fix_only_on_third_push_and_inert_replay(self):
+        self.publish_originals()
+        head = self.edited_head()
+        scenario = {"assessments": [PRICE_FIXED]}
+        output, env = self.run_head("fix only A", head, scenario, run_id=5103)
+        (verification,) = [e for e in output["events"] if e["kind"] == "infer_verify"]
+        self.assertCountEqual(verification["candidates"], [self.a, self.b])
+        self.assertEqual(verification["assessed"], [self.a])
+        self.assert_c_dispositions(head, env)
+        (resolution,) = [e for e in output["events"] if e["kind"] == "resolve_thread"]
+        self.assertEqual(resolution["thread_id"], self.originals[0])
+        self.assert_c_threads(output)
         self.assert_verdict(output, head, eligible=False)
         replay, _ = self.run_head("replay C", head, scenario, run_id=5104)
         self.assert_replay(output, replay)
+
+    @unittest.skipUnless(
+        hasattr(signal, "SIGKILL"), "requires POSIX process interruption"
+    )
+    def test_recover_partial_fix_after_accepted_c_review_or_resolution(self):
+        self.publish_originals()
+        head = self.edited_head()
+        ledger = self.state / "host.json"
+        before_c = ledger.read_bytes()
+        for boundary in ("COMMENT", "resolve_thread"):
+            with self.subTest(boundary=boundary):
+                ledger.write_bytes(before_c)
+                killed = run_installed(
+                    launcher=self.launcher,
+                    repo=self.repo,
+                    state_dir=self.state,
+                    head=head,
+                    base=self.base,
+                    run_id=5103,
+                    workflow_sha=self.workflow_sha,
+                    candidate_archives=self.candidate_archives,
+                    scenario={"assessments": [PRICE_FIXED]},
+                    fault={"kill_after": boundary},
+                )
+                self.assertEqual(killed["rc"], 128 + signal.SIGKILL)
+                self.assertIsNone(killed["outcome"])
+                self.assertEqual(killed["coordinator"]["state"], "ACTIVE")
+                events = killed["events"]
+                actual_calls = [e for e in events if e["kind"].startswith("infer_")]
+                (verification,) = [
+                    e for e in actual_calls if e["kind"] == "infer_verify"
+                ]
+                self.assertCountEqual(verification["candidates"], [self.a, self.b])
+                self.assertEqual(verification["assessed"], [self.a])
+                (c_review,) = [
+                    r for r in killed["pr"]["reviews"] if r["commit_id"] == head
+                ]
+                if boundary == "COMMENT":
+                    self.assertEqual(killed["interrupted"]["id"], c_review["id"])
+                    self.assertFalse(
+                        any(t["isResolved"] for t in killed["pr"]["review_threads"])
+                    )
+                else:
+                    self.assertEqual(
+                        killed["interrupted"]["thread_id"], self.originals[0]
+                    )
+                    self.assert_c_threads(killed)
+
+                # A new process gets only the synthetic remote state; no model answers.
+                resumed, env = self.run_head(
+                    "recover C: " + boundary, head, {}, run_id=5104
+                )
+                self.assertNotEqual(killed["pid"], resumed["pid"])
+                self.assertEqual(
+                    resumed["coordinator"]["generation"],
+                    killed["coordinator"]["generation"] + 1,
+                )
+                self.assert_c_dispositions(head, env)
+                self.assert_c_threads(resumed)
+                self.assert_verdict(resumed, head, eligible=False)
+                self.assertEqual(resumed["outcome"]["model_calls_started"], 0)
+                self.assertEqual(
+                    resumed["outcome"]["operation_model_calls_total"], len(actual_calls)
+                )
+                self.assertFalse(
+                    any(e["kind"].startswith("infer_") for e in resumed["events"])
+                )
+                self.assertEqual(resumed["pr"]["reviews"], killed["pr"]["reviews"])
+                self.assertEqual(
+                    resumed["pr"]["review_comments"], killed["pr"]["review_comments"]
+                )
+                effects = events + resumed["events"]
+                self.assertEqual(
+                    [e["thread_id"] for e in effects if e["kind"] == "resolve_thread"],
+                    [self.originals[0]],
+                )
+                self.assertEqual(
+                    [e["id"] for e in effects if e["kind"] == "review"],
+                    [c_review["id"]],
+                )
+                checks = [
+                    c for c in resumed["pr"]["check_runs"] if c["head_sha"] == head
+                ]
+                self.assertEqual(
+                    [c["id"] for c in checks], [resumed["outcome"]["check_run_id"]]
+                )
+                replay, _ = self.run_head("replay recovered C", head, {}, run_id=5105)
+                self.assert_replay(resumed, replay)
+                self.assertEqual(
+                    replay["outcome"]["operation_model_calls_total"], len(actual_calls)
+                )
+                if boundary == "COMMENT":
+                    # Emulate the pre-witness result, without changing native findings,
+                    # its payload digest, receipts or owner. Old charges are unknowable.
+                    saved = json.loads(ledger.read_text())
+                    ((comment, result),) = [
+                        (c, r)
+                        for c in saved["pr"]["comments"]
+                        for r in extract_v6_record_markers(c["body"])
+                        if isinstance(r, UnresolvedResultRecord)
+                        and r.pr_head_sha == head
+                    ]
+                    comment["body"] = format_v6_record_comment(
+                        replace(
+                            result,
+                            required_evidence_digests=tuple(
+                                t
+                                for t in result.required_evidence_digests
+                                if not t.startswith("v6:post_batch_provider_calls:")
+                            ),
+                        )
+                    )
+                    ledger.write_text(json.dumps(saved))
+                    legacy, _ = self.run_head("replay legacy C", head, {}, run_id=5106)
+                    self.assertEqual(
+                        legacy["outcome"]["operation_model_calls_total"], "unknown"
+                    )
+                    self.assertEqual(legacy["outcome"]["model_calls_started"], 0)
+                    self.assertFalse(legacy["events"])
+                    self.assert_c_threads(legacy)
+                    self.assertEqual(legacy["pr"]["reviews"], replay["pr"]["reviews"])
+                    self.assertEqual(
+                        legacy["pr"]["check_runs"], replay["pr"]["check_runs"]
+                    )
 
     def test_stale_provider_verdict_cannot_clear(self):
         self.publish_originals()

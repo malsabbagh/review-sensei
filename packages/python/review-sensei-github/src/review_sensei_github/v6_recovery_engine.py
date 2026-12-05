@@ -1183,6 +1183,80 @@ def _held_mention_calls(
     return counts
 
 
+# This App-authored result metadata records the verifier/association calls made
+# *after* all batch outputs were sealed. It is not an input-evidence requirement
+# and confers no authority to submit, clear a finding, retry or approve.
+_POST_BATCH_CALLS = "v6:post_batch_provider_calls:"
+_POST_BATCH_COST_WITNESSES = {
+    f"{_POST_BATCH_CALLS}{n}": n
+    for n in range(RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING + 1)
+}
+
+
+def _retained_post_batch_cost(
+    collected: _CollectedLedger, operation_id: str
+) -> tuple[int, bool]:
+    charges: dict[tuple[str, str], int] = {}
+    unknown = False
+    results: tuple[UnresolvedResultRecord | ResultManifestRecord, ...] = (
+        *collected.unresolved_results,
+        *collected.result_manifests,
+    )
+    for record in results:
+        if record.operation_id != operation_id:
+            continue
+        tags = [
+            t
+            for t in record.required_evidence_digests
+            if t.startswith(_POST_BATCH_CALLS)
+        ]
+        if not tags:
+            # Legacy reviews did not record post-batch verification spend.
+            # verify_context_carried_forward_fixes returns ({}, 0) unless prior
+            # findings exist, so an inline validated-inputs-v1 first-review
+            # envelope (no prior_head_sha or prior-finding history fields) has
+            # 0 post-batch spend; any prior-finding inline review, non-v6/empty
+            # inline batch result, or partition root without a witness is unknown.
+            has_batch_plan = any(
+                r.operation_id == operation_id for r in collected.batch_plans
+            ) or any(
+                r.operation_id == operation_id for r in collected.batch_plan_manifests
+            )
+            if isinstance(record, UnresolvedResultRecord):
+                has_v6_rows = bool(record.findings_payload) and all(
+                    isinstance(row, Mapping)
+                    and row.get("finding_classification") == V6_FINDING_CLASSIFICATION
+                    for row in record.findings_payload
+                )
+                has_prior_context = any(
+                    isinstance(row, Mapping)
+                    and (
+                        bool(row.get("prior_head_sha"))
+                        or bool(row.get("prior_finding_dispositions"))
+                        or bool(row.get("carried_forward_findings"))
+                    )
+                    for row in record.findings_payload
+                )
+                if has_v6_rows and not has_prior_context:
+                    continue
+                unknown |= has_prior_context or has_batch_plan
+            else:
+                # A legacy partition root alone cannot prove there were no prior findings.
+                unknown |= has_batch_plan
+            continue
+        if len(tags) != 1 or tags[0] not in _POST_BATCH_COST_WITNESSES:
+            unknown = True
+            continue
+        # Inline records and partition roots represent the same logical result.
+        # Their IDs differ only by the storage prefix. Identical copies are not spend.
+        key = (record.pr_head_sha, record.record_id.partition(":")[2])
+        count = _POST_BATCH_COST_WITNESSES[tags[0]]
+        if key in charges and charges[key] != count:
+            unknown = True
+        charges[key] = max(charges.get(key, 0), count)
+    return sum(charges.values()), unknown
+
+
 def _summarize_operation_provider_calls(
     collected: _CollectedLedger,
     *,
@@ -1258,7 +1332,15 @@ def _summarize_operation_provider_calls(
     dispatch_keys = {(d.batch_id, d.attempt) for d in dispatches}
     unknown_dispatch_keys = dispatch_keys - set(recorded_calls_by_key)
     known_sum = sum(recorded_calls_by_key.values())
-    if unknown_dispatch_keys:
+    # Batch-window accounting is intentionally batch-only. An already retained
+    # result is reused before the engine ever considers additional batch work.
+    post_calls, post_unknown = (
+        _retained_post_batch_cost(collected, operation_id)
+        if plan_sha256 is None
+        else (0, False)
+    )
+    known_sum += post_calls
+    if unknown_dispatch_keys or post_unknown:
         return None, True, known_sum + len(unknown_dispatch_keys)
     return known_sum, False, known_sum
 
@@ -2363,6 +2445,8 @@ def _split_v6_binding_tags(
     binding_map: dict[str, str] = {}
     plain: list[str] = []
     for item in digests:
+        if item.startswith(_POST_BATCH_CALLS):
+            continue
         if item.startswith("v6:"):
             parts = item.split(":", 2)
             if len(parts) == 3 and parts[1] in {
@@ -8398,6 +8482,9 @@ class V6RecoveryEngine:
             assessments=assessments,
             merged_result=merged_result,
         )
+        # Reuse the existing checksummed inline/manifest result: no second
+        # charge, API write, client-side cache or ledger schema on restart.
+        raw_digests = (*raw_digests, f"{_POST_BATCH_CALLS}{verify_calls}")
         findings_tuple = tuple(dict(entry) for entry in raw_findings)
         persisted_collected = replace(
             collected,
