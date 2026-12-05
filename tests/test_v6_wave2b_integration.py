@@ -37,9 +37,11 @@ from review_sensei_github.v6_finding_history import (
 from review_sensei_github.v6_fresh_analysis import (
     V6FreshAnalysisContext,
     V6PlannedBatch,
+    _decision_whole_diff_paths,
     _load_trusted_configuration,
     _review_result_to_unresolved_payload,
     compute_trusted_policy_and_config_digests,
+    execute_v6_batch,
     filtered_hosted_environ,
 )
 from review_sensei_github.v6_maintainer_commands import (
@@ -82,8 +84,11 @@ from review_sensei_github.v6_workflow_event import resolve_workflow_event
 from review_sensei.bounded_evidence import evidence_manifest, partition_evidence
 from review_sensei.context import finding_lifecycle_for_comment
 from review_sensei.decision_provider import canonical
+from review_sensei.diff import analyze_diff
+from review_sensei.errors import ReviewInputError
 from review_sensei.human_assessment import finding_instance_fingerprint
 from review_sensei.models import ProviderResponse, ReviewComment, ReviewResult
+from review_sensei.planning import plan_work
 from review_sensei.presentation import assign_finding_identifiers
 from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.validation import DEFAULT_REVIEW_LIMITS
@@ -580,7 +585,9 @@ class _Wave2BHarness(unittest.TestCase):
 
 
 class V6DecisionWholeFileEvidenceTests(_Wave2BHarness):
-    def _exercise_file_level_finding(self, *, line_bytes: int, split: bool) -> None:
+    def _exercise_file_level_finding(
+        self, *, line_bytes: int, split: bool, compare_diff: bool = False
+    ) -> None:
         path = "src/split.py"
         old = ['first = ""\n', *[f"# filler {n}\n" for n in range(43)], 'last = ""\n']
         new = [
@@ -588,10 +595,18 @@ class V6DecisionWholeFileEvidenceTests(_Wave2BHarness):
             *old[1:-1],
             'last = "END_MARKER' + "y" * line_bytes + '"\n',
         ]
-        self.reassessment_base = {path: "".join(old)}
-        self.reassessment_head = {path: "".join(new)}
+        self.reassessment_base = {"src/a.py": "a = 0\n", path: "".join(old)}
+        self.reassessment_head = {"src/a.py": "a = 1\n", path: "".join(new)}
         patch_text = "".join(list(difflib.unified_diff(old, new))[2:])
-        self.files = [{"filename": path, "status": "modified", "patch": patch_text}]
+        prefix_patch = "@@ -1 +1 @@\n-a = 0\n+a = 1\n"
+        self.files = [
+            {
+                "filename": "src/a.py",
+                "status": "modified",
+                "patch": prefix_patch,
+            },
+            {"filename": path, "status": "modified", "patch": patch_text},
+        ]
         (self.tmp / ".reviewsensei.yml").write_text(
             "schema: 1\n"
             "inference:\n"
@@ -685,8 +700,19 @@ class V6DecisionWholeFileEvidenceTests(_Wave2BHarness):
 
         git = v6_pilot_runner.UrllibGitHubTransport(token="fixture")
         original_read = self.pr.handle_wf
+        compare_text = (
+            "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n"
+            f"{prefix_patch}diff --git a/{path} b/{path}\n"
+            f"--- a/{path}\n+++ b/{path}\n{patch_text}"
+        )
 
         def workflow_read(call):
+            if (
+                compare_diff
+                and "/compare/" in call["path"]
+                and call["headers"].get("Accept") == "application/vnd.github.v3.diff"
+            ):
+                return 200, {}, compare_text
             if "/compare/" in call["path"] or "/git/" in call["path"]:
                 return git.request(**call)
             return original_read(call)
@@ -741,7 +767,9 @@ class V6DecisionWholeFileEvidenceTests(_Wave2BHarness):
             self.assertEqual(primary, [(True, True)])
             self.assertEqual(len(decisions), 1)
             [followup] = followups
-            self.assertEqual(len(followup["evidence"]), 2)
+            texts = [e["text"] for e in followup["evidence"]]
+            self.assertEqual(len(texts), 2)
+            self.assertEqual("".join(texts), patch_text)
             self.assertEqual(candidate["verification"], "supported")
 
     def test_split_file_refuses_a_file_level_verdict_on_one_hunk(self) -> None:
@@ -749,6 +777,59 @@ class V6DecisionWholeFileEvidenceTests(_Wave2BHarness):
 
     def test_whole_file_keeps_both_hunks_in_targeted_verification(self) -> None:
         self._exercise_file_level_finding(line_bytes=4_500, split=False)
+
+    def test_later_compare_file_refuses_a_verdict_on_one_hunk(self) -> None:
+        self._exercise_file_level_finding(
+            line_bytes=10_500, split=True, compare_diff=True
+        )
+
+    def test_later_compare_file_keeps_both_hunks_in_targeted_verification(self) -> None:
+        self._exercise_file_level_finding(
+            line_bytes=4_500, split=False, compare_diff=True
+        )
+        [plan] = [
+            record
+            for comment in self.pr.comments
+            for record in extract_v6_record_markers(comment["body"])
+            if isinstance(record, BatchPlanRecord)
+        ]
+        # Existing plans bind the document-wide Compare ordinals for these exact files.
+        self.assertEqual(
+            plan.inventory_sha256,
+            "08a08e9099d07ac14366f69d7ab17d0b4b2e6b9257546b6a2888c3f79fe2f96c",
+        )
+
+    def test_each_original_is_required_exactly_once_for_file_decisions(self) -> None:
+        path = "src/later#h.py"
+        first, second = (f"{path}#h{i}:1,1+1,1:original" for i in (1, 2))
+        inventory = ({"path": path, "disposition": "text", "hunk_ids": ["legacy"]},)
+        originals = {path: (first, second)}
+        batch = V6PlannedBatch(
+            batch_id="fixture",
+            diff_text="",
+            diff_sha256="",
+            prompt_bytes=0,
+            paths=(path,),
+            primary_hunk_ids=(first, second),
+            parent_hunk_ids=(first, second),
+        )
+        self.assertIsNone(_decision_whole_diff_paths(inventory, batch, originals))
+        for primary in (
+            (first,),
+            (first, first),
+            (first, first, second),
+            (first, second + "#s0", second + "#s1"),
+            (first, second, second + "#s0"),
+            (second, first),
+            (first, second.replace("original", "other")),
+        ):
+            with self.subTest(primary=primary):
+                self.assertEqual(
+                    _decision_whole_diff_paths(
+                        inventory, replace(batch, primary_hunk_ids=primary), originals
+                    ),
+                    (),
+                )
 
 
 class V6Wave2BIntegrationTests(_Wave2BHarness):
@@ -3553,6 +3634,120 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         )
         self.assertEqual(ms_count_before, ms_count_after)
         self.assertEqual(len(self.pr.reviews), reviews_before)
+
+
+class V6MixedFragmentDiscoveryTests(_Wave2BHarness):
+    def test_split_sections_and_intact_hunk_preserve_complete_batch_evidence(
+        self,
+    ) -> None:
+        unchanged = "".join(f"keep {i}\n" for i in range(10))
+        # Two long insertions split the first hunk. The unchanged lines separate
+        # the short replacement into its own intact hunk.
+        inserted = "".join(
+            f"{i} " + ("x" * 8000 if i < 2 else "y") + "\n" for i in range(8)
+        )
+        self.reassessment_base = {"mixed.txt": unchanged + "old\n"}
+        self.reassessment_head = {
+            "mixed.txt": inserted + unchanged + "new\n",
+            "other.txt": "ordinary\n",
+        }
+        self.files = [
+            {"filename": "mixed.txt", "status": "modified"},
+            {"filename": "other.txt", "status": "added"},
+        ]
+        (self.tmp / ".reviewsensei.yml").write_text(
+            "schema: 1\ninference:\n  backend: local-ollama\n  model: fixture\n"
+            "github:\n  writes: true\n  reviews: auto-approve\n"
+            "advanced:\n  review_work:\n    mode: unified\n    batch_prompt_bytes: 20000\n",
+            encoding="utf-8",
+        )
+        git = v6_pilot_runner.UrllibGitHubTransport()
+        original_read = self.pr.handle_wf
+
+        def workflow_read(call):
+            if "/compare/" in call["path"] or "/git/" in call["path"]:
+                return git.request(**call)
+            return original_read(call)
+
+        self.pr.handle_wf = workflow_read
+        response = ProviderResponse(
+            text='{"summary":"Reviewed","comments":[]}', provider="ollama"
+        )
+        with (
+            patch.object(OllamaProvider, "complete", return_value=response) as send,
+            patch(
+                "review_sensei_github.v6_recovery_engine.execute_v6_batch",
+                wraps=execute_v6_batch,
+            ) as executions,
+            patch("review_sensei.discovery_work.plan_work", wraps=plan_work) as plans,
+        ):
+            rc, outcome = self._invoke_cli("pull_request")
+            self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
+            [first, mixed] = executions.call_args_list
+            context, batch = mixed.args
+            self.assertEqual(context.non_text_changes, ())
+            parent = "mixed.txt#h1:1,3+1,11:e76516dc8123a350"
+            self.assertEqual(first.args[1].primary_hunk_ids, (parent + "#s0",))
+            self.assertEqual(
+                batch.primary_hunk_ids,
+                (
+                    parent + "#s1",
+                    parent + "#s2",
+                    parent + "#s3",
+                    "mixed.txt#h2:8,4+16,4:79aca08cb4535c41",
+                    "other.txt#h1:0,0+1,1:acf971f1bfc39719",
+                ),
+            )
+            self.assertEqual(
+                hashlib.sha256(batch.diff_text.encode()).hexdigest(),
+                "7a46e18ef0fc0f125ea6784bbb56bdcbe812eb441eeb3a2a9ed90f93e8b0e07a",
+            )
+            sections = analyze_diff(batch.diff_text).file_records
+            self.assertEqual(
+                [r.canonical_path for r in sections], ["mixed.txt"] * 4 + ["other.txt"]
+            )
+            self.assertEqual(
+                context.discovery_hunk_records[batch.diff_sha256],
+                tuple(
+                    hashlib.sha256(r.text.encode()).hexdigest() for r in sections[:4]
+                ),
+            )
+            [combined] = [
+                call for call in plans.call_args_list if len(call.args[1].records) == 5
+            ]
+            self.assertCountEqual(
+                [
+                    (r.diff, r.provenance, r.supplied_complete)
+                    for r in combined.args[1].records
+                ],
+                [(r.text, "discovery-hunk", False) for r in sections[:4]]
+                + [(sections[4].text, "canonical-diff", True)],
+            )
+            for section in sections:
+                self.assertIn(section.text, send.call_args.args[0].prompt)
+            terminals = [
+                record
+                for comment in self.pr.comments
+                for record in extract_v6_record_markers(comment["body"])
+                if isinstance(record, BatchOutputRecord)
+            ]
+            self.assertCountEqual(
+                [(r.batch_id, r.hunk_ids_reviewed, r.review_status) for r in terminals],
+                [
+                    (b.batch_id, b.primary_hunk_ids, "complete")
+                    for b in context.planned_batches
+                ],
+            )
+            # Copying every authentic section under the old batch ID, in a
+            # different order, must still reject the conflicting same-path records.
+            forged = replace(
+                batch, diff_text="".join(r.text for r in reversed(sections))
+            )
+            with self.assertRaisesRegex(
+                ReviewInputError, "evidence record paths conflict"
+            ):
+                execute_v6_batch(context, forged, remaining_provider_calls=1)
+            self.assertEqual(send.call_count, 2)
 
 
 if __name__ == "__main__":

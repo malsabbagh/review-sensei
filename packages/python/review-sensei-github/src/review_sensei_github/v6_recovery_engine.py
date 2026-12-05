@@ -1139,6 +1139,34 @@ def _sanitize_attempt_diagnostic(raw_diagnostic: Any) -> str:
     return collapsed[:256].strip() or "v6_batch_inference_failed"
 
 
+def _ambiguous_batch_dispatch_guidance(exc: Exception | None = None) -> str:
+    """Describe the boundary without leaking arbitrary exception text or inferring spend."""
+    if exc is None:
+        cause = "No cause was recorded for this attempt."
+    else:
+        if isinstance(exc, TimeoutError):
+            category = "timeout_exception"
+        elif isinstance(exc, ConnectionError):
+            category = "connection_exception"
+        elif isinstance(exc, RuntimeError):
+            category = "runtime_error"
+        elif isinstance(exc, ValueError):
+            category = "value_error"
+        else:
+            category = "unexpected_exception"
+        cause = (
+            f"Cause category: `{category}` while executing the dispatched batch. "
+            "This does not establish whether a model request started."
+        )
+    return (
+        "The PR records a batch dispatch but no verified terminal result. "
+        f"{cause} "
+        "Do not retry this dispatch or accept the missing coverage as verified. "
+        "Check the original Actions run and PR ledger for a matching terminal record. "
+        "If none can be verified, keep the hold and review the uncovered changes manually."
+    )
+
+
 def _normalize_hold_blocker(
     raw_code: Any, *, default: str = "v6_batch_inference_failed"
 ) -> str:
@@ -1495,6 +1523,7 @@ def verify_writer_ownership(
     active_run_id: int | None = None,
     active_run_attempt: int | None = None,
     run_status: str | None = None,
+    allow_head_mismatch: bool = False,
 ) -> None:
     """Fail closed unless ``proof`` proves exclusive ownership against live PR state."""
 
@@ -1520,7 +1549,7 @@ def verify_writer_ownership(
             f"refusing write to non-open PR state {pr_state!r}",
             diagnostic="v6_pr_not_open",
         )
-    if proof.pr_head_sha != live_pr_head_sha:
+    if not allow_head_mismatch and proof.pr_head_sha != live_pr_head_sha:
         raise StaleWriterOwnershipError(
             f"stale writer head SHA {proof.pr_head_sha} != live {live_pr_head_sha}",
             diagnostic="v6_stale_writer_head",
@@ -3593,6 +3622,7 @@ class V6RecoveryEngine:
         prior_durable_hint: AdvisoryProgressHint | None,
         endpoint_id: str,
         target_path: str | None = None,
+        allow_head_mismatch: bool = False,
     ) -> Callable[[], None]:
         """Build a pre-attempt authority and write-policy recheck hook."""
 
@@ -3617,6 +3647,7 @@ class V6RecoveryEngine:
                 guard=guard,
                 prior_durable_hint=prior_durable_hint,
                 target_path=target_path,
+                allow_head_mismatch=allow_head_mismatch,
             )
 
         return _hook
@@ -3631,6 +3662,7 @@ class V6RecoveryEngine:
         allow_throttle_pause: bool = True,
         fence_verifier: Callable[[WriterOwnershipProof], Mapping[str, Any]]
         | None = None,
+        allow_head_mismatch: bool = False,
     ) -> None:
         if not request.has_active_write_lease:
             raise StaleWriterOwnershipError(
@@ -3690,6 +3722,7 @@ class V6RecoveryEngine:
                 active_run_id=fence.get("active_run_id"),
                 active_run_attempt=fence.get("active_run_attempt"),
                 run_status=fence.get("run_status"),
+                allow_head_mismatch=allow_head_mismatch,
             )
             return
 
@@ -3786,6 +3819,7 @@ class V6RecoveryEngine:
             active_run_id=active_run_id,
             active_run_attempt=active_attempt,
             run_status=run_status,
+            allow_head_mismatch=allow_head_mismatch,
         )
 
     def verify_throttle_claim(
@@ -4701,6 +4735,8 @@ class V6RecoveryEngine:
         operation_model_calls_unknown: bool = False,
         analysis_checkpoint: BatchAttemptRecord | None = None,
         step_summary_detail: str | None = None,
+        batch_execution_error: Exception | None = None,
+        non_submission_proof_comment_id: int | None = None,
     ) -> RecoveryHold:
         if (
             request.emit_durable_hold_on_pr
@@ -4789,6 +4825,14 @@ class V6RecoveryEngine:
                 "Keep the finding open for manual review."
             )
         if (
+            blocker == "ambiguous_batch_inference_outcome"
+            and step_summary_detail is None
+            and any(item.startswith("batch_dispatch:") for item in missing_evidence)
+        ):
+            step_summary_detail = _ambiguous_batch_dispatch_guidance(
+                batch_execution_error
+            )
+        if (
             step_summary_detail is not None
             or not request.has_active_write_lease
             or request.step_summary_sink is not None
@@ -4817,6 +4861,7 @@ class V6RecoveryEngine:
             model_calls_started=model_calls_started,
             operation_model_calls_total=operation_model_calls_total,
             operation_model_calls_unknown=operation_model_calls_unknown,
+            non_submission_proof_comment_id=non_submission_proof_comment_id,
         )
 
     def summarize_operation_provider_calls_read_only(
@@ -5054,6 +5099,14 @@ class V6RecoveryEngine:
             f"/repos/{request.owner}/{request.repo}/issues/"
             f"{request.pull_request}/comments"
         )
+        allow_head_mismatch = (
+            proof_kind == "pre_dispatch_terminal_abort"
+            and diagnostic
+            in (
+                "v6_pr_head_mismatch",
+                "v6_pr_base_mismatch",
+            )
+        )
         self.mutation_bound.consume("write_intent_comment", "non_submission_proof")
         resp = self._execute_with_throttle(
             request=request,
@@ -5065,6 +5118,7 @@ class V6RecoveryEngine:
                 prior_durable_hint=prior_hint,
                 endpoint_id="write_intent_comment",
                 target_path=proof_path,
+                allow_head_mismatch=allow_head_mismatch,
             ),
             call_fn=lambda ts: self.client.execute(
                 "write_intent_comment",
@@ -8175,7 +8229,7 @@ class V6RecoveryEngine:
                     )
                 except _ThrottlePausedSignal:
                     raise
-                except Exception:
+                except Exception as batch_exc:
                     pause_accounting["op_calls_total"] = None
                     pause_accounting["op_calls_unknown"] = True
                     return (
@@ -8199,6 +8253,7 @@ class V6RecoveryEngine:
                             model_calls_started=None,
                             operation_model_calls_total=None,
                             operation_model_calls_unknown=True,
+                            batch_execution_error=batch_exc,
                         ),
                     )
 
@@ -9034,13 +9089,14 @@ class V6RecoveryEngine:
                     request.pre_publish_head_verifier()
                 except ReviewInputError as head_exc:
                     blocker = head_exc.diagnostic or "v6_pr_head_mismatch"
+                    proof_cid: int | None = None
                     if (
                         request.has_active_write_lease
                         and request.slot_key is not None
                         and request.generation is not None
                     ):
                         try:
-                            self._persist_non_submission_proof(
+                            proof_cid = self._persist_non_submission_proof(
                                 request=request,
                                 guard=guard,
                                 prior_hint=prior_hint,
@@ -9066,6 +9122,7 @@ class V6RecoveryEngine:
                             missing_evidence=(
                                 f"non_submission_proof:{d_op_id}:{detail.payload_sha256}",
                             ),
+                            non_submission_proof_comment_id=proof_cid,
                         ),
                     )
 
@@ -10158,13 +10215,14 @@ class V6RecoveryEngine:
                     missing = (
                         f"non_submission_proof:{request.operation_id}:{payload_sha256}",
                     )
+                    proof_cid: int | None = None
                     if (
                         request.has_active_write_lease
                         and request.slot_key is not None
                         and request.generation is not None
                     ):
                         try:
-                            self._persist_non_submission_proof(
+                            proof_cid = self._persist_non_submission_proof(
                                 request=request,
                                 guard=guard,
                                 prior_hint=prior_hint,
@@ -10181,6 +10239,7 @@ class V6RecoveryEngine:
                         prior_hint=prior_hint,
                         blocker=blocker,
                         missing_evidence=missing,
+                        non_submission_proof_comment_id=proof_cid,
                     )
 
             self.mutation_bound.consume(request.effect_endpoint_id, request.effect_kind)

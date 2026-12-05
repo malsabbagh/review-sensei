@@ -194,6 +194,7 @@ class V6ApprovalWriter:
     check_resolution: dict[str, Any] | None = None
     check_before_write: Callable[[str, str], None] | None = None
     thread_before_write: Callable[[], None] | None = None
+    non_submission_before_write: Callable[[str, str], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -2534,7 +2535,15 @@ def _publish_eligible_approval(
         record: WriteIntentRecord | CompletionReceiptRecord | NonSubmissionProofRecord,
     ) -> int:
         nonlocal bound_bot_id
-        writer.before_write(endpoint, comment_path)
+        if (
+            isinstance(record, NonSubmissionProofRecord)
+            and record.proof_kind == "pre_dispatch_terminal_abort"
+            and record.diagnostic in ("v6_pr_head_mismatch", "v6_pr_base_mismatch")
+            and writer.non_submission_before_write is not None
+        ):
+            writer.non_submission_before_write(endpoint, comment_path)
+        else:
+            writer.before_write(endpoint, comment_path)
         if isinstance(record, WriteIntentRecord):
             writer.unresolved_intent = True
         confirmed = confirm_publication_record(

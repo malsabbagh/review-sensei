@@ -539,8 +539,15 @@ class ReviewRequest:
     # Trusted host restriction: None means that the request owns its full diff.
     # A batched host instead lists paths with all original hunks in this request.
     decision_whole_diff_paths: tuple[str, ...] | None = None
+    # Exact file sections a trusted host derived from subdivided diff evidence.
+    discovery_hunk_record_digests: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        if not isinstance(self.discovery_hunk_record_digests, tuple) or any(
+            not isinstance(digest, str) or not _SHA256.fullmatch(digest)
+            for digest in self.discovery_hunk_record_digests
+        ):
+            raise ReviewInputError("discovery hunk record digests are invalid")
         if not isinstance(self.diff, str) or not self.diff.strip():
             raise ReviewInputError("diff must be a non-empty string")
         # Encode once here so lone surrogates and other invalid Unicode fail

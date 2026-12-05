@@ -4951,6 +4951,331 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         self.assertEqual(len(proofs), 1)
         self.assertEqual(proofs[0].proof_kind, "pre_dispatch_terminal_abort")
 
+    def test_head_move_persists_non_submission_proof_and_next_head_completes(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_recovery_ledger import (
+            NonSubmissionProofRecord,
+        )
+
+        from review_sensei.errors import ReviewInputError
+
+        now = 1_700_096_100.0
+        pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        coord = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr)
+        client = V6CoordinatorClient(
+            base_url="https://coordinator.example",
+            oidc_token_provider=lambda: "oidc.jwt.run1",
+            opener=coord.opener,
+            clock=lambda: now,
+        )
+        checks = 0
+        pr_state = "open"
+        epoch_bump = 0
+
+        def _move_head_after_intent() -> None:
+            nonlocal checks
+            checks += 1
+            if checks >= 2:
+                pr.head_sha = HEAD_B
+                coord.live_head_sha = HEAD_B
+                raise ReviewInputError(
+                    "PR head moved mid-run", diagnostic="v6_pr_head_mismatch"
+                )
+
+        runner1 = V6PilotRunner(
+            coordinator=client,
+            workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+            app_transport_factory=lambda _grant: _ScriptedTransport(pr.handle_app),
+            clock=lambda: now,
+            sleeper=lambda _sec: None,
+            broker_fence_verifier=lambda _proof: {
+                "repository_id": REPO_ID,
+                "pull_request": PR_NUMBER,
+                "pr_head_sha": pr.head_sha,
+                "pr_state": pr_state,
+                "active_writer_epoch": coord.lease_epoch + epoch_bump,
+                "active_run_id": 5026,
+                "active_run_attempt": 1,
+                "run_status": "in_progress",
+                "verified_by_broker": True,
+            },
+        )
+        out1 = runner1.run(
+            V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id="op-head-move-a",
+                run_id=5026,
+                run_attempt=1,
+                workflow_sha=WORKFLOW_SHA,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                expected_bot_user_id=BOT_USER_ID,
+                initial_result_loader=lambda: (
+                    _make_unresolved(
+                        operation_id="op-head-move-a", head_sha=HEAD_A
+                    ).findings_payload,
+                    (),
+                ),
+                pre_publish_head_verifier=_move_head_after_intent,
+            )
+        )
+        self.assertEqual(out1.status, "hold")
+        self.assertEqual(out1.diagnostic, "v6_pr_head_mismatch")
+        self.assertIsNotNone(out1.recovery_outcome)
+        self.assertIsNotNone(out1.recovery_outcome.non_submission_proof_comment_id)
+        proofs = [
+            rec
+            for c in pr.comments
+            for rec in extract_v6_record_markers(c["body"], strict=True)
+            if isinstance(rec, NonSubmissionProofRecord)
+        ]
+        self.assertEqual(len(proofs), 1)
+        self.assertEqual(proofs[0].proof_kind, "pre_dispatch_terminal_abort")
+        self.assertEqual(proofs[0].diagnostic, "v6_pr_head_mismatch")
+        self.assertEqual(proofs[0].pr_head_sha, HEAD_A)
+        self.assertEqual(pr.reviews, [])
+
+        # Subsequent run on HEAD_B cleanly reconciles generation 1 as proved_not_submitted and completes.
+        runner2 = V6PilotRunner(
+            coordinator=V6CoordinatorClient(
+                base_url="https://coordinator.example",
+                oidc_token_provider=lambda: "oidc.jwt.run2",
+                opener=coord.opener,
+                clock=lambda: now + 5.0,
+            ),
+            workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+            app_transport_factory=lambda _grant: _ScriptedTransport(pr.handle_app),
+            clock=lambda: now + 5.0,
+            sleeper=lambda _sec: None,
+            broker_fence_verifier=lambda _proof: {
+                "repository_id": REPO_ID,
+                "pull_request": PR_NUMBER,
+                "pr_head_sha": HEAD_B,
+                "pr_state": "open",
+                "active_writer_epoch": coord.lease_epoch,
+                "active_run_id": 5027,
+                "active_run_attempt": 1,
+                "run_status": "in_progress",
+                "verified_by_broker": True,
+            },
+        )
+        out2 = runner2.run(
+            V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_B,
+                operation_id="op-head-move-b",
+                run_id=5027,
+                run_attempt=1,
+                workflow_sha=WORKFLOW_SHA,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                expected_bot_user_id=BOT_USER_ID,
+                initial_result_loader=lambda: (
+                    _make_unresolved(
+                        operation_id="op-head-move-b", head_sha=HEAD_B
+                    ).findings_payload,
+                    (),
+                ),
+            )
+        )
+        self.assertEqual(out2.status, "completed")
+        self.assertEqual(len(pr.reviews), 1)
+        self.assertEqual(pr.reviews[0]["commit_id"], HEAD_B)
+
+        # Negative controls: superseded epoch or closed PR still fails closed even on pre_dispatch_terminal_abort,
+        # and verify_writer_ownership without allow_head_mismatch still rejects head mismatch.
+        from review_sensei_github.v6_recovery_engine import (
+            StaleWriterOwnershipError,
+            verify_writer_ownership,
+        )
+        from review_sensei_github.v6_recovery_ledger import WriterOwnershipProof
+
+        proof_sample = WriterOwnershipProof(
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            operation_id="op-ctrl",
+            run_id=5099,
+            run_attempt=1,
+            writer_epoch=1,
+            pr_head_sha=HEAD_A,
+            verified_by_broker=True,
+        )
+        with self.assertRaises(StaleWriterOwnershipError) as ctx_head:
+            verify_writer_ownership(
+                proof_sample,
+                live_repository_id=REPO_ID,
+                live_pull_request=PR_NUMBER,
+                live_pr_head_sha=HEAD_B,
+                active_writer_epoch=1,
+                pr_state="open",
+                active_run_id=5099,
+                active_run_attempt=1,
+                run_status="in_progress",
+            )
+        self.assertEqual(ctx_head.exception.diagnostic, "v6_stale_writer_head")
+
+        # Superseded epoch during head mismatch must NOT persist NonSubmissionProofRecord.
+        pr_sup = _SimulatedPRSurface(head_sha=HEAD_A)
+        coord_sup = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr_sup)
+        sup_checks = 0
+
+        def _move_and_supersede() -> None:
+            nonlocal sup_checks, epoch_bump
+            sup_checks += 1
+            if sup_checks >= 2:
+                pr_sup.head_sha = HEAD_B
+                coord_sup.live_head_sha = HEAD_B
+                epoch_bump = 1
+                raise ReviewInputError(
+                    "PR head moved and epoch superseded",
+                    diagnostic="v6_pr_head_mismatch",
+                )
+
+        epoch_bump = 0
+        runner_sup = V6PilotRunner(
+            coordinator=V6CoordinatorClient(
+                base_url="https://coordinator.example",
+                oidc_token_provider=lambda: "oidc.jwt.sup",
+                opener=coord_sup.opener,
+                clock=lambda: now,
+            ),
+            workflow_token_transport=_ScriptedTransport(pr_sup.handle_wf),
+            app_transport_factory=lambda _grant: _ScriptedTransport(pr_sup.handle_app),
+            clock=lambda: now,
+            sleeper=lambda _sec: None,
+            broker_fence_verifier=lambda _proof: {
+                "repository_id": REPO_ID,
+                "pull_request": PR_NUMBER,
+                "pr_head_sha": pr_sup.head_sha,
+                "pr_state": "open",
+                "active_writer_epoch": coord_sup.lease_epoch + epoch_bump,
+                "active_run_id": 5028,
+                "active_run_attempt": 1,
+                "run_status": "in_progress",
+                "verified_by_broker": True,
+            },
+        )
+        out_sup = runner_sup.run(
+            V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id="op-sup-head",
+                run_id=5028,
+                run_attempt=1,
+                workflow_sha=WORKFLOW_SHA,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                expected_bot_user_id=BOT_USER_ID,
+                initial_result_loader=lambda: (
+                    _make_unresolved(
+                        operation_id="op-sup-head", head_sha=HEAD_A
+                    ).findings_payload,
+                    (),
+                ),
+                pre_publish_head_verifier=_move_and_supersede,
+            )
+        )
+        self.assertEqual(out_sup.status, "hold")
+        self.assertIsNone(out_sup.recovery_outcome.non_submission_proof_comment_id)
+        self.assertEqual(
+            [
+                rec
+                for c in pr_sup.comments
+                for rec in extract_v6_record_markers(c["body"], strict=True)
+                if isinstance(rec, NonSubmissionProofRecord)
+            ],
+            [],
+        )
+
+        # Closed PR during head mismatch must NOT persist NonSubmissionProofRecord.
+        epoch_bump = 0
+        pr_closed = _SimulatedPRSurface(head_sha=HEAD_A)
+        coord_closed = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr_closed)
+        closed_checks = 0
+        closed_state = "open"
+
+        def _move_and_close() -> None:
+            nonlocal closed_checks, closed_state
+            closed_checks += 1
+            if closed_checks >= 2:
+                pr_closed.head_sha = HEAD_B
+                coord_closed.live_head_sha = HEAD_B
+                closed_state = "closed"
+                raise ReviewInputError(
+                    "PR moved and closed", diagnostic="v6_pr_head_mismatch"
+                )
+
+        runner_closed = V6PilotRunner(
+            coordinator=V6CoordinatorClient(
+                base_url="https://coordinator.example",
+                oidc_token_provider=lambda: "oidc.jwt.closed",
+                opener=coord_closed.opener,
+                clock=lambda: now,
+            ),
+            workflow_token_transport=_ScriptedTransport(pr_closed.handle_wf),
+            app_transport_factory=lambda _grant: _ScriptedTransport(
+                pr_closed.handle_app
+            ),
+            clock=lambda: now,
+            sleeper=lambda _sec: None,
+            broker_fence_verifier=lambda _proof: {
+                "repository_id": REPO_ID,
+                "pull_request": PR_NUMBER,
+                "pr_head_sha": pr_closed.head_sha,
+                "pr_state": closed_state,
+                "active_writer_epoch": coord_closed.lease_epoch,
+                "active_run_id": 5029,
+                "active_run_attempt": 1,
+                "run_status": "in_progress",
+                "verified_by_broker": True,
+            },
+        )
+        out_closed = runner_closed.run(
+            V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id="op-closed-head",
+                run_id=5029,
+                run_attempt=1,
+                workflow_sha=WORKFLOW_SHA,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                expected_bot_user_id=BOT_USER_ID,
+                initial_result_loader=lambda: (
+                    _make_unresolved(
+                        operation_id="op-closed-head", head_sha=HEAD_A
+                    ).findings_payload,
+                    (),
+                ),
+                pre_publish_head_verifier=_move_and_close,
+            )
+        )
+        self.assertEqual(out_closed.status, "hold")
+        self.assertIsNone(out_closed.recovery_outcome.non_submission_proof_comment_id)
+        self.assertEqual(
+            [
+                rec
+                for c in pr_closed.comments
+                for rec in extract_v6_record_markers(c["body"], strict=True)
+                if isinstance(rec, NonSubmissionProofRecord)
+            ],
+            [],
+        )
+
     def test_trusted_policy_enforcement_skips_before_coordinator(self) -> None:
         from unittest import mock
 

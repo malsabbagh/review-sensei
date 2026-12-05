@@ -2681,7 +2681,13 @@ class V6PilotRunner:
                     fence_verifier=checkpoint_fence,
                 )
 
-            def verify_post_write(effect_kind: str, endpoint: str, path: str) -> None:
+            def verify_post_write(
+                effect_kind: str,
+                endpoint: str,
+                path: str,
+                *,
+                allow_head_mismatch: bool = False,
+            ) -> None:
                 engine.mutation_bound.consume(endpoint, effect_kind)
                 engine._make_write_pre_attempt_hook(
                     request=request,
@@ -2689,6 +2695,7 @@ class V6PilotRunner:
                     prior_durable_hint=None,
                     endpoint_id=endpoint,
                     target_path=path,
+                    allow_head_mismatch=allow_head_mismatch,
                 )()
 
             approval_writer = V6ApprovalWriter(
@@ -2703,6 +2710,9 @@ class V6PilotRunner:
                 ),
                 thread_before_write=lambda: verify_post_write(
                     "thread_resolve", "review_thread_mutation", "/graphql"
+                ),
+                non_submission_before_write=lambda endpoint, path: verify_post_write(
+                    "non_submission_proof", endpoint, path, allow_head_mismatch=True
                 ),
             )
             if takeover_recon is not None and takeover_recon.adopted_effects:

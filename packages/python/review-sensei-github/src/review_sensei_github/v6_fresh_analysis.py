@@ -10,9 +10,9 @@ import os
 import subprocess
 import time
 import unicodedata
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -381,6 +381,10 @@ class V6FreshAnalysisContext:
     incremental_diff_covered_paths: tuple[str, ...] | None = None
     incremental_renames: Mapping[str, str] | None = None
     batch_inventory_max_bytes: int | None = None
+    # Runtime-only originals for Decision. Inventory and recovery keep their published IDs.
+    decision_file_hunk_ids: Mapping[str, tuple[str, ...]] | None = None
+    # Runtime-only evidence derived from immutable Git inputs, keyed by the exact batch diff.
+    discovery_hunk_records: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
     @property
     def budgeted_discovery(self) -> bool:
@@ -2948,9 +2952,21 @@ def prepare_v6_fresh_analysis_context(
     combined_analysis = None
     changed_lines_map: dict[str, frozenset[int]] = {}
     deleted_lines_map: dict[str, frozenset[int]] = {}
+    decision_file_hunk_ids: dict[str, tuple[str, ...]] | None = (
+        {} if configuration.decision.enabled else None
+    )
     if combined_diff_text.strip():
         for file_diff_text in text_diffs:
             file_analysis = analyze_materialized_file_diff(file_diff_text)
+            if decision_file_hunk_ids is not None:
+                # Reconciled Compare inventory IDs use document-wide ordinals.
+                # Batches use the immutable file's own ordinals before subdivision.
+                record = file_analysis.file_records[0]
+                file_path = record.canonical_path
+                if file_path is not None:
+                    decision_file_hunk_ids[file_path] = tuple(
+                        _compute_hunk_id(file_path, hunk) for hunk in record.hunks
+                    )
             for p, lines in file_analysis.changed_lines.items():
                 changed_lines_map[p] = changed_lines_map.get(p, frozenset()) | lines
             for p, lines in file_analysis.deleted_lines.items():
@@ -3277,11 +3293,13 @@ def prepare_v6_fresh_analysis_context(
         head_sha=head_sha,
         inventory_sha256=inventory_sha256,
         inventory=inventory_tuple,
+        decision_file_hunk_ids=decision_file_hunk_ids,
         non_text_changes=tuple(non_text_changes),
         policy_digest=policy_digest,
         configuration_digest=configuration_digest,
         max_provider_calls=max_provider_calls,
         planned_batches=planned_batches,
+        discovery_hunk_records=_discovery_hunk_records(review_units, planned_batches),
         all_expected_hunk_ids=all_expected_hunk_ids,
         sub_hunks_by_parent=sub_hunks_by_parent,
         combined_diff_sha256=combined_diff_sha256,
@@ -3381,8 +3399,41 @@ def _run_budgeted_discovery(
         prior = result
 
 
+def _discovery_hunk_records(
+    units: Sequence[V6DiffUnit], batches: Sequence[V6PlannedBatch]
+) -> dict[str, tuple[str, ...]]:
+    fragment_paths = {
+        unit.hunk_id: unit.file_path for unit in units if unit.is_fragment
+    }
+    if not fragment_paths:
+        return {}
+    result = {}
+    for batch in batches:
+        paths = {
+            fragment_paths[unit_id]
+            for unit_id in batch.primary_hunk_ids
+            if unit_id in fragment_paths
+        }
+        if not paths or len(batch.primary_hunk_ids) < 2:
+            continue
+        # The packer can emit several sections for one file, including intact
+        # hunks next to fragments. Bind only those sections, including their headers.
+        records = analyze_diff(batch.diff_text).file_records
+        counts = Counter(r.canonical_path for r in records)
+        digests = tuple(
+            hashlib.sha256(r.text.encode("utf-8")).hexdigest()
+            for r in records
+            if r.canonical_path in paths and counts[r.canonical_path] > 1
+        )
+        if digests:
+            result[batch.diff_sha256] = digests
+    return result
+
+
 def _decision_whole_diff_paths(
-    inventory: tuple[dict[str, Any], ...], batch: V6PlannedBatch
+    inventory: tuple[dict[str, Any], ...],
+    batch: V6PlannedBatch,
+    file_hunk_ids: Mapping[str, tuple[str, ...]] | None,
 ) -> tuple[str, ...] | None:
     """Admit file-level decisions only over complete original diff hunks."""
     admitted: set[str] = set()
@@ -3391,10 +3442,22 @@ def _decision_whole_diff_paths(
     for entry in inventory:
         if entry.get("path") not in batch_paths or entry.get("disposition") != "text":
             continue
-        required = entry.get("hunk_ids")
-        # A fragment's primary ID differs from its original parent ID.
-        if required and primary.issuperset(required):
-            admitted.add(entry["path"])
+        path = entry["path"]
+        if file_hunk_ids is None:
+            # Preserve the request scope bound into existing discovery checkpoints.
+            required = entry.get("hunk_ids")
+            complete = required and primary.issuperset(required)
+        else:
+            # _compute_hunk_id appends the final "#h" after the entire path.
+            # Keep fragment suffixes and multiplicity when matching the originals.
+            present = tuple(
+                hunk_id
+                for hunk_id in batch.primary_hunk_ids
+                if hunk_id.rpartition("#h")[0] == path
+            )
+            complete = bool(present) and present == file_hunk_ids.get(path)
+        if complete:
+            admitted.add(path)
             if entry.get("previous_path") in batch.alias_paths:
                 admitted.add(entry["previous_path"])
     return (
@@ -3470,7 +3533,16 @@ def execute_v6_batch(
         source_context=context.source_context,
         untrusted_head_sha=context.untrusted_head_sha,
         verified_mirrors=context.verified_mirrors,
-        decision_whole_diff_paths=_decision_whole_diff_paths(context.inventory, batch),
+        decision_whole_diff_paths=_decision_whole_diff_paths(
+            context.inventory, batch, context.decision_file_hunk_ids
+        ),
+        discovery_hunk_record_digests=(
+            context.discovery_hunk_records.get(
+                hashlib.sha256(batch.diff_text.encode("utf-8")).hexdigest(), ()
+            )
+            if context.discovery_hunk_records
+            else ()
+        ),
     )
     if hasattr(context.service, "run") and callable(context.service.run):
         budget_kwargs: dict[str, Any] = {
