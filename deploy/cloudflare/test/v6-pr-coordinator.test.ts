@@ -149,6 +149,9 @@ class FakeV6Provider implements V6ProviderAdapter {
   reviewComments = new Map<number, LivePullRequestReviewComment | null>();
   checkRuns = new Map<number, LiveCheckRun | null>();
   commentsSinceOverride: LiveIssueCommentPage | null = null;
+  reviewsCompleteOverride: boolean | null = null;
+  reviewCommentsCompleteOverride: boolean | null = null;
+  checkRunsCompleteOverride: boolean | null = null;
   issueCommentsSinceArgs: string[] = [];
   issueCommentsSinceOptions: Array<IssueCommentsScanOptions | undefined> = [];
   readOnlyTokenScopes: Array<string | undefined> = [];
@@ -289,6 +292,19 @@ class FakeV6Provider implements V6ProviderAdapter {
     return this.reviews.get(reviewId) ?? null;
   }
 
+  async pullRequestReviews(): Promise<{ reviews: LivePullRequestReview[]; complete: boolean }> {
+    if (this.reviewsCompleteOverride === false) {
+      return { reviews: [], complete: false };
+    }
+    const list: LivePullRequestReview[] = [];
+    for (const [id, review] of this.reviews.entries()) {
+      if (review !== null) {
+        list.push({ ...review, id });
+      }
+    }
+    return { reviews: list, complete: true };
+  }
+
   async pullRequestReviewComment(
     _repo: string,
     _pullRequest: number,
@@ -297,9 +313,43 @@ class FakeV6Provider implements V6ProviderAdapter {
     return this.reviewComments.get(commentId) ?? null;
   }
 
+  async pullRequestReviewComments(): Promise<{
+    comments: LivePullRequestReviewComment[];
+    complete: boolean;
+  }> {
+    if (this.reviewCommentsCompleteOverride === false) {
+      return { comments: [], complete: false };
+    }
+    const list: LivePullRequestReviewComment[] = [];
+    for (const [id, comment] of this.reviewComments.entries()) {
+      if (comment !== null) {
+        list.push({ ...comment, id });
+      }
+    }
+    return { comments: list, complete: true };
+  }
+
   async checkRun(_repo: string, checkRunId: number, token: string): Promise<LiveCheckRun | null> {
     this.checkRunTokens.push(token);
     return this.checkRuns.get(checkRunId) ?? null;
+  }
+
+  async commitCheckRuns(
+    _repo: string,
+    headSha: string,
+    token: string,
+  ): Promise<{ checkRuns: LiveCheckRun[]; complete: boolean }> {
+    this.checkRunTokens.push(token);
+    if (this.checkRunsCompleteOverride === false) {
+      return { checkRuns: [], complete: false };
+    }
+    const list: LiveCheckRun[] = [];
+    for (const [id, run] of this.checkRuns.entries()) {
+      if (run !== null && run.head_sha === headSha) {
+        list.push({ ...run, id });
+      }
+    }
+    return { checkRuns: list, complete: true };
   }
 
   async mintInstallationToken(
@@ -6341,6 +6391,362 @@ describe("v6 resumable Gate 2 reconciliation", () => {
               resolution: "adopted_effect",
               native_effect_kind: "check_run",
               native_effect_id: 7102,
+            },
+          ],
+        },
+      });
+      expect(rec.status).toBe(409);
+      expect(rec.body.diagnostic).toMatchObject({
+        code: "v6_lease_reconciliation_evidence_invalid",
+      });
+      expect((await store.getSlot(slotKey42))?.state).toBe("HOLD");
+    }
+  });
+
+  it("recovers post-revocation HOLD/RECONCILING orphaned intents via holdless enter_reconcile and stale_head_zero_effect, and fails closed on negatives", async () => {
+    const crypto = new V6EscrowCrypto(SIGNING_KEY);
+
+    const setupOrphanedHeldSlot = async (
+      operationId: string,
+      effectKind: string,
+      targetLocation: string,
+      capabilities: string[],
+    ) => {
+      const harness = createHarness();
+      const { env, engine, provider, store, slotKey42 } = harness;
+      const acq = await engine.handleAcquire(env, {
+        oidc_token: "oidc-run-1",
+        pull_request: 42,
+        head_sha: HEAD_SHA_1,
+        capabilities,
+        operation_id: operationId,
+      });
+      expect(acq.status).toBe(200);
+
+      const ownerComment = await buildLedgerComment(crypto, {
+        schema: "reviewsensei:v6:owner:v1",
+        record_id: `owner:${operationId}:1`,
+        slot_key: slotKey42,
+        generation: 1,
+        lease_epoch: 1,
+        reservation_id: acq.body.reservation_id,
+        run_id: "10001",
+        run_attempt: 1,
+        pr_head_sha: HEAD_SHA_1,
+        workflow_sha: WORKFLOW_SHA,
+        operation_id: operationId,
+        acquired_at: new Date(1_795_000_000_000).toISOString(),
+        expires_at: new Date(1_795_003_600_000).toISOString(),
+        coordinator_attestation_mac: acq.body.coordinator_attestation_mac,
+      });
+      provider.comments.set(5001, { ...ownerComment, id: 5001 });
+
+      const payloadSha = "f".repeat(64);
+      const intentComment = await buildLedgerComment(crypto, {
+        schema: "reviewsensei:v6:intent:v1",
+        record_id: `intent:${operationId}:1`,
+        operation_id: operationId,
+        writer_epoch: 1,
+        generation: 1,
+        pr_head_sha: HEAD_SHA_1,
+        effect_kind: effectKind,
+        payload_sha256: payloadSha,
+        target_digest: "e".repeat(64),
+        target_location: targetLocation,
+      });
+      provider.comments.set(5101, { ...intentComment, id: 5101 });
+
+      const rel = await engine.handleRelease(env, {
+        oidc_token: "oidc-run-1",
+        slot_key: slotKey42,
+        generation: 1,
+        lease_epoch: 1,
+        reservation_id: acq.body.reservation_id,
+      });
+      expect(rel.status).toBe(200);
+      expect(rel.body.state).toBe("RECONCILING");
+
+      // Incomplete reconcile transitions the slot to HOLD (v6_lease_hold) with token_cleared=true and no HoldRecord.
+      const holdRec = await engine.handleCompleteReconcile(env, {
+        oidc_token: "oidc-run-1",
+        slot_key: slotKey42,
+        generation: 1,
+        reconciliation_outcome: "ambiguous_hold",
+        anchor_comment_id: 5001,
+        head_sha: HEAD_SHA_1,
+        reconciliation_evidence: {
+          old_generation: 1,
+          old_owner_comment_id: 5001,
+          intent_resolutions: [
+            {
+              operation_id: operationId,
+              intent_comment_id: 5101,
+              resolution: "ambiguous_hold",
+            },
+          ],
+        },
+      });
+      expect(holdRec.status).toBe(200);
+      expect(holdRec.body.state).toBe("HOLD");
+      const slotAfterHold = await store.getSlot(slotKey42);
+      expect(slotAfterHold?.state).toBe("HOLD");
+      expect(slotAfterHold?.token_cleared).toBe(true);
+      expect(slotAfterHold?.last_reason_code).toBe("v6_lease_hold");
+      return { ...harness, payloadSha, ownerCommentId: 5001, intentCommentId: 5101 };
+    };
+
+    // 1. Positive flow across all 4 surface categories (plus alias pr_review_publish), moving PR head to HEAD_SHA_2.
+    for (const [op, kind, loc, caps] of [
+      ["op-stale-rev", "pr_review_publish", `/repos/${PILOT_REPO}/pulls/42/reviews`, ["review_publish"]],
+      ["op-stale-ic", "issue_comment", `/repos/${PILOT_REPO}/issues/42/comments`, ["review_publish"]],
+      ["op-stale-rc", "inline_reply", `/repos/${PILOT_REPO}/pulls/42/comments/99/replies`, ["review_publish"]],
+      ["op-stale-ck", "check_run", `/repos/${PILOT_REPO}/check-runs`, ["check_publish"]],
+    ] as const) {
+      const { env, engine, provider, store, slotKey42, ownerCommentId, intentCommentId } =
+        await setupOrphanedHeldSlot(op, kind, loc, [...caps]);
+      provider.prBindings.set(42, {
+        head_sha: HEAD_SHA_2,
+        base_repo_id: 987654321,
+        state: "open",
+        head_repo_id: 987654321,
+        is_fork_pr: false,
+      });
+
+      const resolved = await engine.handleResolveHold(env, {
+        oidc_token: "oidc-run-2",
+        slot_key: slotKey42,
+        generation: 1,
+        resolution_kind: "enter_reconcile",
+        anchor_comment_id: ownerCommentId,
+      });
+      expect(resolved.status).toBe(200);
+      expect(resolved.body.state).toBe("RECONCILING");
+
+      const completed = await engine.handleCompleteReconcile(env, {
+        oidc_token: "oidc-run-2",
+        slot_key: slotKey42,
+        generation: 1,
+        anchor_comment_id: ownerCommentId,
+        head_sha: HEAD_SHA_1,
+        reconciliation_outcome: "proved_not_submitted",
+        reconciliation_evidence: {
+          old_generation: 1,
+          old_owner_comment_id: ownerCommentId,
+          intent_resolutions: [
+            {
+              operation_id: op,
+              intent_comment_id: intentCommentId,
+              resolution: "proved_not_submitted",
+              stale_head_zero_effect: true,
+            },
+          ],
+        },
+      });
+      expect(completed.status).toBe(200);
+      expect(completed.body.state).toBe("IDLE");
+      expect((await store.getSlot(slotKey42))?.state).toBe("IDLE");
+      if (kind === "check_run") {
+        expect(provider.readOnlyTokenScopes).toContain("checks");
+        expect(provider.checkRunTokens).toContain("ghs_internal_checks_readonly_never_disclosed");
+      }
+      expect(provider.calls.writes).toBe(0);
+    }
+
+    // 2. Negative /resolve-hold controls: same head, closed PR, token_cleared=false, non-owner anchor,
+    // reconciled_clean without hold_record_comment_id, and non-v6_lease_hold last_reason_code.
+    {
+      const { env, engine, provider, store, slotKey42, ownerCommentId, intentCommentId } =
+        await setupOrphanedHeldSlot("op-neg-rh", "pr_review_publish", `/repos/${PILOT_REPO}/pulls/42/reviews`, [
+          "review_publish",
+        ]);
+
+      // Same head -> 409 continuity unproved
+      const sameHead = await engine.handleResolveHold(env, {
+        oidc_token: "oidc-run-2",
+        slot_key: slotKey42,
+        generation: 1,
+        resolution_kind: "enter_reconcile",
+        anchor_comment_id: ownerCommentId,
+      });
+      expect(sameHead.status).toBe(409);
+      expect(sameHead.body.diagnostic).toMatchObject({ code: "v6_lease_slot_continuity_unproved" });
+
+      // Closed PR on HEAD_SHA_2 -> 409 continuity unproved
+      provider.prBindings.set(42, {
+        head_sha: HEAD_SHA_2,
+        base_repo_id: 987654321,
+        state: "closed",
+        head_repo_id: 987654321,
+        is_fork_pr: false,
+      });
+      const closedPr = await engine.handleResolveHold(env, {
+        oidc_token: "oidc-run-2",
+        slot_key: slotKey42,
+        generation: 1,
+        resolution_kind: "enter_reconcile",
+        anchor_comment_id: ownerCommentId,
+      });
+      expect(closedPr.status).toBe(409);
+
+      // Reopen on HEAD_SHA_2, test non-owner anchor (intentCommentId) -> 409
+      provider.prBindings.set(42, {
+        head_sha: HEAD_SHA_2,
+        base_repo_id: 987654321,
+        state: "open",
+        head_repo_id: 987654321,
+        is_fork_pr: false,
+      });
+      const nonOwnerAnchor = await engine.handleResolveHold(env, {
+        oidc_token: "oidc-run-2",
+        slot_key: slotKey42,
+        generation: 1,
+        resolution_kind: "enter_reconcile",
+        anchor_comment_id: intentCommentId,
+      });
+      expect(nonOwnerAnchor.status).toBe(409);
+      expect(nonOwnerAnchor.body.diagnostic).toMatchObject({ code: "v6_lease_slot_continuity_unproved" });
+
+      // reconciled_clean without hold_record_comment_id -> 400
+      const missingHoldId = await engine.handleResolveHold(env, {
+        oidc_token: "oidc-run-2",
+        slot_key: slotKey42,
+        generation: 1,
+        resolution_kind: "reconciled_clean",
+        anchor_comment_id: ownerCommentId,
+      });
+      expect(missingHoldId.status).toBe(400);
+
+      // token_cleared = false -> 409, stays HOLD
+      const current = await store.getSlot(slotKey42);
+      await store.putSlot({ ...current!, token_cleared: false });
+      const uncleared = await engine.handleResolveHold(env, {
+        oidc_token: "oidc-run-2",
+        slot_key: slotKey42,
+        generation: 1,
+        resolution_kind: "enter_reconcile",
+        anchor_comment_id: ownerCommentId,
+      });
+      expect(uncleared.status).toBe(409);
+
+      // non-v6_lease_hold last_reason_code -> 409
+      await store.putSlot({ ...current!, token_cleared: true, last_reason_code: "v6_lease_escrow_lost" });
+      const wrongReason = await engine.handleResolveHold(env, {
+        oidc_token: "oidc-run-2",
+        slot_key: slotKey42,
+        generation: 1,
+        resolution_kind: "enter_reconcile",
+        anchor_comment_id: ownerCommentId,
+      });
+      expect(wrongReason.status).toBe(409);
+      expect((await store.getSlot(slotKey42))?.state).toBe("HOLD");
+    }
+
+    // 3. Negative /complete-reconcile controls for stale_head_zero_effect: same head, landed effect, truncated scan,
+    // and specifying both proof_comment_id and stale_head_zero_effect=true.
+    for (const mode of [
+      "same_head",
+      "landed_review",
+      "landed_check_run",
+      "truncated_reviews",
+      "missing_reviews_adapter",
+      "explicit_false",
+      "both_proof_and_stale",
+    ] as const) {
+      const isCheck = mode === "landed_check_run";
+      const op = `op-neg-cr-${mode}`;
+      const { env, engine, provider, store, slotKey42, ownerCommentId, intentCommentId, payloadSha } =
+        await setupOrphanedHeldSlot(
+          op,
+          isCheck ? "check_run" : "pr_review_publish",
+          isCheck ? `/repos/${PILOT_REPO}/check-runs` : `/repos/${PILOT_REPO}/pulls/42/reviews`,
+          [isCheck ? "check_publish" : "review_publish"],
+        );
+      provider.prBindings.set(42, {
+        head_sha: mode === "same_head" ? HEAD_SHA_1 : HEAD_SHA_2,
+        base_repo_id: 987654321,
+        state: "open",
+        head_repo_id: 987654321,
+        is_fork_pr: false,
+      });
+      if (mode !== "same_head") {
+        const res = await engine.handleResolveHold(env, {
+          oidc_token: "oidc-run-2",
+          slot_key: slotKey42,
+          generation: 1,
+          resolution_kind: "enter_reconcile",
+          anchor_comment_id: ownerCommentId,
+        });
+        expect(res.status).toBe(200);
+      } else {
+        // Put slot in RECONCILING on same head directly so complete-reconcile tests the stale_head check itself.
+        const current = await store.getSlot(slotKey42);
+        await store.putSlot({ ...current!, state: "RECONCILING" });
+      }
+
+      if (mode === "landed_review") {
+        provider.reviews.set(8801, {
+          id: 8801,
+          login: "reviewsensei[bot]",
+          userType: "Bot",
+          commit_id: HEAD_SHA_1,
+          body: `Landed\n<!-- reviewsensei:v6:effect op=${op} sha256=${payloadSha} -->`,
+          state: "COMMENTED",
+          performedViaAppId: 12345,
+        });
+      } else if (mode === "landed_check_run") {
+        provider.checkRuns.set(8802, {
+          id: 8802,
+          appId: 12345,
+          head_sha: HEAD_SHA_1,
+          external_id: null,
+          name: "ReviewSensei",
+          status: "completed",
+          conclusion: "success",
+          outputTitle: "ReviewSensei",
+          outputSummary: `<!-- reviewsensei:v6:effect op=${op} sha256=${payloadSha} -->`,
+          outputText: null,
+        });
+      } else if (mode === "truncated_reviews") {
+        provider.reviewsCompleteOverride = false;
+      } else if (mode === "missing_reviews_adapter") {
+        provider.pullRequestReviews = undefined as never;
+      }
+
+      const proofComment =
+        mode === "both_proof_and_stale"
+          ? await buildLedgerComment(crypto, {
+              schema: "reviewsensei:v6:non-submission:v1",
+              record_id: `nonsub:${op}:1`,
+              slot_key: slotKey42,
+              generation: 1,
+              operation_id: op,
+              payload_sha256: payloadSha,
+              pr_head_sha: HEAD_SHA_1,
+              proof_kind: "pre_dispatch_terminal_abort",
+              diagnostic: "v6_pr_head_mismatch",
+            })
+          : null;
+      if (proofComment) {
+        provider.comments.set(5201, { ...proofComment, id: 5201 });
+      }
+
+      const rec = await engine.handleCompleteReconcile(env, {
+        oidc_token: "oidc-run-2",
+        slot_key: slotKey42,
+        generation: 1,
+        anchor_comment_id: ownerCommentId,
+        head_sha: HEAD_SHA_1,
+        reconciliation_outcome: "proved_not_submitted",
+        reconciliation_evidence: {
+          old_generation: 1,
+          old_owner_comment_id: ownerCommentId,
+          intent_resolutions: [
+            {
+              operation_id: op,
+              intent_comment_id: intentCommentId,
+              resolution: "proved_not_submitted",
+              stale_head_zero_effect: mode === "explicit_false" ? false : true,
+              ...(proofComment ? { proof_comment_id: 5201 } : {}),
             },
           ],
         },

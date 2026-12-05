@@ -1624,6 +1624,199 @@ export class GitHubApi {
     return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
   }
 
+  private parsePullRequestReviewObject(
+    data: unknown,
+    repoBase: string,
+    pullRequest: number,
+    expectedReviewId?: number,
+  ): LivePullRequestReview {
+    if (!isObject(data)) {
+      throw new Error("github_pull_request_review_response_invalid");
+    }
+    const id = data.id;
+    const user = data.user;
+    const commitId = data.commit_id;
+    const body = data.body === null || data.body === undefined ? "" : data.body;
+    const state = data.state;
+    const prUrl = data.pull_request_url;
+    const appObj = data.performed_via_github_app;
+    if (
+      !Number.isSafeInteger(id) ||
+      (id as number) <= 0 ||
+      (expectedReviewId !== undefined && id !== expectedReviewId) ||
+      !isObject(user) ||
+      typeof user.login !== "string" ||
+      user.login.length === 0 ||
+      user.login.length > 256 ||
+      typeof user.type !== "string" ||
+      typeof state !== "string" ||
+      state.length === 0 ||
+      typeof body !== "string" ||
+      new TextEncoder().encode(body).byteLength > 65536 ||
+      (commitId !== null &&
+        commitId !== undefined &&
+        (typeof commitId !== "string" || !PUBLIC_WORKFLOW_SHA_PATTERN.test(commitId))) ||
+      (typeof prUrl === "string" && prUrl !== `${this.apiUrl}${repoBase}/pulls/${pullRequest}`)
+    ) {
+      throw new Error("github_pull_request_review_response_invalid");
+    }
+    return {
+      id: id as number,
+      login: user.login,
+      userType: user.type,
+      commit_id: typeof commitId === "string" ? commitId : null,
+      body,
+      state,
+      performedViaAppId: isObject(appObj) ? this.optionalPositiveId(appObj.id) : null,
+    };
+  }
+
+  private parsePullRequestReviewCommentObject(
+    data: unknown,
+    repoBase: string,
+    pullRequest: number,
+    expectedCommentId?: number,
+  ): LivePullRequestReviewComment {
+    if (!isObject(data)) {
+      throw new Error("github_pull_request_comment_response_invalid");
+    }
+    const id = data.id;
+    const user = data.user;
+    const commitId = data.commit_id;
+    const originalCommitId = data.original_commit_id;
+    const body = data.body;
+    const prUrl = data.pull_request_url;
+    const appObj = data.performed_via_github_app;
+    if (
+      !Number.isSafeInteger(id) ||
+      (id as number) <= 0 ||
+      (expectedCommentId !== undefined && id !== expectedCommentId) ||
+      !isObject(user) ||
+      typeof user.login !== "string" ||
+      user.login.length === 0 ||
+      user.login.length > 256 ||
+      typeof user.type !== "string" ||
+      typeof body !== "string" ||
+      new TextEncoder().encode(body).byteLength > 65536 ||
+      prUrl !== `${this.apiUrl}${repoBase}/pulls/${pullRequest}` ||
+      (commitId !== null &&
+        commitId !== undefined &&
+        (typeof commitId !== "string" || !PUBLIC_WORKFLOW_SHA_PATTERN.test(commitId))) ||
+      (originalCommitId !== null &&
+        originalCommitId !== undefined &&
+        (typeof originalCommitId !== "string" || !PUBLIC_WORKFLOW_SHA_PATTERN.test(originalCommitId)))
+    ) {
+      throw new Error("github_pull_request_comment_response_invalid");
+    }
+    return {
+      id: id as number,
+      login: user.login,
+      userType: user.type,
+      commit_id: typeof commitId === "string" ? commitId : null,
+      original_commit_id: typeof originalCommitId === "string" ? originalCommitId : null,
+      body,
+      pull_request_url: prUrl,
+      ...(Number.isSafeInteger(data.in_reply_to_id) ? { in_reply_to_id: Number(data.in_reply_to_id) } : {}),
+      performedViaAppId: isObject(appObj) ? this.optionalPositiveId(appObj.id) : null,
+    };
+  }
+
+  private parseCheckRunObject(data: unknown, expectedCheckRunId?: number): LiveCheckRun {
+    if (!isObject(data)) {
+      throw new Error("github_check_run_response_invalid");
+    }
+    const id = data.id;
+    const headSha = data.head_sha;
+    const name = data.name;
+    const status = data.status;
+    const conclusion = data.conclusion ?? null;
+    const externalId = data.external_id ?? null;
+    const appObj = data.app;
+    const output = data.output;
+    if (
+      !Number.isSafeInteger(id) ||
+      (id as number) <= 0 ||
+      (expectedCheckRunId !== undefined && id !== expectedCheckRunId) ||
+      typeof headSha !== "string" ||
+      !PUBLIC_WORKFLOW_SHA_PATTERN.test(headSha) ||
+      typeof name !== "string" ||
+      name.length === 0 ||
+      name.length > 256 ||
+      typeof status !== "string" ||
+      status.length === 0 ||
+      (conclusion !== null && typeof conclusion !== "string") ||
+      (externalId !== null && typeof externalId !== "string")
+    ) {
+      throw new Error("github_check_run_response_invalid");
+    }
+    const readOutputField = (field: unknown): string | null =>
+      typeof field === "string" && new TextEncoder().encode(field).byteLength <= 65536
+        ? field
+        : null;
+    return {
+      id: id as number,
+      appId: isObject(appObj) ? this.optionalPositiveId(appObj.id) : null,
+      head_sha: headSha,
+      external_id: externalId,
+      name,
+      status,
+      conclusion,
+      outputTitle: isObject(output) ? readOutputField(output.title) : null,
+      outputSummary: isObject(output) ? readOutputField(output.summary) : null,
+      outputText: isObject(output) ? readOutputField(output.text) : null,
+    };
+  }
+
+  private async listBoundedCollection<T>(
+    readPage: (size: number, page: number) => Promise<GitHubApiResponse>,
+    extractRawItems: (data: unknown) => unknown[] | null,
+    parseItem: (raw: unknown) => T,
+  ): Promise<{ items: T[]; complete: boolean }> {
+    const items: T[] = [];
+    const seenIds = new Set<number>();
+    const size = 100;
+    for (let page = 1; page <= 10; page += 1) {
+      let response: GitHubApiResponse;
+      try {
+        response = await readPage(size, page);
+      } catch {
+        return { items: [], complete: false };
+      }
+      if (response.status < 200 || response.status >= 300) {
+        return { items: [], complete: false };
+      }
+      const rawItems = extractRawItems(response.data);
+      if (rawItems === null || rawItems.length > size) {
+        return { items: [], complete: false };
+      }
+      for (const raw of rawItems) {
+        let parsed: T;
+        try {
+          parsed = parseItem(raw);
+        } catch {
+          return { items: [], complete: false };
+        }
+        const rawId = isObject(raw) && Number.isSafeInteger(raw.id) ? Number(raw.id) : null;
+        if (rawId !== null && seenIds.has(rawId)) {
+          continue;
+        }
+        if (rawId !== null) {
+          seenIds.add(rawId);
+        }
+        items.push(parsed);
+        if (items.length > 1000) {
+          return { items: [], complete: false };
+        }
+      }
+      const hasMore =
+        response.hasNextPage !== undefined ? response.hasNextPage === true : rawItems.length >= size;
+      if (!hasMore) {
+        return { items, complete: true };
+      }
+    }
+    return { items: [], complete: false };
+  }
+
   /** Read a single PR review by ID (O(1) reconciliation verification; zero writes). */
   async pullRequestReview(
     repository: string,
@@ -1649,39 +1842,26 @@ export class GitHubApi {
     if (data === null) {
       return null;
     }
-    const user = data.user;
-    const commitId = data.commit_id;
-    const body = data.body === null || data.body === undefined ? "" : data.body;
-    const state = data.state;
-    const prUrl = data.pull_request_url;
-    const appObj = data.performed_via_github_app;
-    if (
-      data.id !== reviewId ||
-      !isObject(user) ||
-      typeof user.login !== "string" ||
-      user.login.length === 0 ||
-      user.login.length > 256 ||
-      typeof user.type !== "string" ||
-      typeof state !== "string" ||
-      state.length === 0 ||
-      typeof body !== "string" ||
-      new TextEncoder().encode(body).byteLength > 65536 ||
-      (commitId !== null &&
-        commitId !== undefined &&
-        (typeof commitId !== "string" || !PUBLIC_WORKFLOW_SHA_PATTERN.test(commitId))) ||
-      (typeof prUrl === "string" && prUrl !== `${this.apiUrl}${repoBase}/pulls/${pullRequest}`)
-    ) {
-      throw new Error("github_pull_request_review_response_invalid");
+    return this.parsePullRequestReviewObject(data, repoBase, pullRequest, reviewId);
+  }
+
+  /** Bounded complete read of PR reviews for zero-effect reconciliation verification; never writes. */
+  async pullRequestReviews(
+    repository: string,
+    pullRequest: number,
+    token: string,
+  ): Promise<{ reviews: LivePullRequestReview[]; complete: boolean }> {
+    if (!Number.isSafeInteger(pullRequest) || pullRequest <= 0) {
+      throw new Error("github_pull_request_review_invalid");
     }
-    return {
-      id: reviewId,
-      login: user.login,
-      userType: user.type,
-      commit_id: typeof commitId === "string" ? commitId : null,
-      body,
-      state,
-      performedViaAppId: isObject(appObj) ? this.optionalPositiveId(appObj.id) : null,
-    };
+    const repoBase = repositoryPath(repository);
+    const result = await this.listBoundedCollection(
+      (size, page) =>
+        this.request("GET", `${repoBase}/pulls/${pullRequest}/reviews?per_page=${size}&page=${page}`, token),
+      (data) => (Array.isArray(data) ? data : null),
+      (raw) => this.parsePullRequestReviewObject(raw, repoBase, pullRequest),
+    );
+    return { reviews: result.items, complete: result.complete };
   }
 
   /** Read a single PR review comment by ID (O(1) reconciliation verification; zero writes). */
@@ -1709,42 +1889,26 @@ export class GitHubApi {
     if (data === null) {
       return null;
     }
-    const user = data.user;
-    const commitId = data.commit_id;
-    const originalCommitId = data.original_commit_id;
-    const body = data.body;
-    const prUrl = data.pull_request_url;
-    const appObj = data.performed_via_github_app;
-    if (
-      data.id !== commentId ||
-      !isObject(user) ||
-      typeof user.login !== "string" ||
-      user.login.length === 0 ||
-      user.login.length > 256 ||
-      typeof user.type !== "string" ||
-      typeof body !== "string" ||
-      new TextEncoder().encode(body).byteLength > 65536 ||
-      prUrl !== `${this.apiUrl}${repoBase}/pulls/${pullRequest}` ||
-      (commitId !== null &&
-        commitId !== undefined &&
-        (typeof commitId !== "string" || !PUBLIC_WORKFLOW_SHA_PATTERN.test(commitId))) ||
-      (originalCommitId !== null &&
-        originalCommitId !== undefined &&
-        (typeof originalCommitId !== "string" || !PUBLIC_WORKFLOW_SHA_PATTERN.test(originalCommitId)))
-    ) {
-      throw new Error("github_pull_request_comment_response_invalid");
+    return this.parsePullRequestReviewCommentObject(data, repoBase, pullRequest, commentId);
+  }
+
+  /** Bounded complete read of PR inline review comments for zero-effect verification; never writes. */
+  async pullRequestReviewComments(
+    repository: string,
+    pullRequest: number,
+    token: string,
+  ): Promise<{ comments: LivePullRequestReviewComment[]; complete: boolean }> {
+    if (!Number.isSafeInteger(pullRequest) || pullRequest <= 0) {
+      throw new Error("github_pull_request_comment_invalid");
     }
-    return {
-      id: commentId,
-      login: user.login,
-      userType: user.type,
-      commit_id: typeof commitId === "string" ? commitId : null,
-      original_commit_id: typeof originalCommitId === "string" ? originalCommitId : null,
-      body,
-      pull_request_url: prUrl,
-      ...(Number.isSafeInteger(data.in_reply_to_id) ? { in_reply_to_id: Number(data.in_reply_to_id) } : {}),
-      performedViaAppId: isObject(appObj) ? this.optionalPositiveId(appObj.id) : null,
-    };
+    const repoBase = repositoryPath(repository);
+    const result = await this.listBoundedCollection(
+      (size, page) =>
+        this.request("GET", `${repoBase}/pulls/${pullRequest}/comments?per_page=${size}&page=${page}`, token),
+      (data) => (Array.isArray(data) ? data : null),
+      (raw) => this.parsePullRequestReviewCommentObject(raw, repoBase, pullRequest),
+    );
+    return { comments: result.items, complete: result.complete };
   }
 
   /** Read a single check run by ID (O(1) reconciliation verification; zero writes). */
@@ -1765,43 +1929,36 @@ export class GitHubApi {
     if (data === null) {
       return null;
     }
-    const headSha = data.head_sha;
-    const name = data.name;
-    const status = data.status;
-    const conclusion = data.conclusion ?? null;
-    const externalId = data.external_id ?? null;
-    const appObj = data.app;
-    const output = data.output;
-    if (
-      data.id !== checkRunId ||
-      typeof headSha !== "string" ||
-      !PUBLIC_WORKFLOW_SHA_PATTERN.test(headSha) ||
-      typeof name !== "string" ||
-      name.length === 0 ||
-      name.length > 256 ||
-      typeof status !== "string" ||
-      status.length === 0 ||
-      (conclusion !== null && typeof conclusion !== "string") ||
-      (externalId !== null && typeof externalId !== "string")
-    ) {
-      throw new Error("github_check_run_response_invalid");
+    return this.parseCheckRunObject(data, checkRunId);
+  }
+
+  /** Bounded complete read of commit check runs for zero-effect reconciliation verification; never writes. */
+  async commitCheckRuns(
+    repository: string,
+    headSha: string,
+    token: string,
+  ): Promise<{ checkRuns: LiveCheckRun[]; complete: boolean }> {
+    if (!PUBLIC_WORKFLOW_SHA_PATTERN.test(headSha)) {
+      throw new Error("github_check_run_invalid");
     }
-    const readOutputField = (field: unknown): string | null =>
-      typeof field === "string" && new TextEncoder().encode(field).byteLength <= 65536
-        ? field
-        : null;
-    return {
-      id: checkRunId,
-      appId: isObject(appObj) ? this.optionalPositiveId(appObj.id) : null,
-      head_sha: headSha,
-      external_id: externalId,
-      name,
-      status,
-      conclusion,
-      outputTitle: isObject(output) ? readOutputField(output.title) : null,
-      outputSummary: isObject(output) ? readOutputField(output.summary) : null,
-      outputText: isObject(output) ? readOutputField(output.text) : null,
-    };
+    const repoBase = repositoryPath(repository);
+    const result = await this.listBoundedCollection(
+      (size, page) =>
+        this.request(
+          "GET",
+          `${repoBase}/commits/${headSha}/check-runs?filter=all&per_page=${size}&page=${page}`,
+          token,
+        ),
+      (data) => (isObject(data) && Array.isArray(data.check_runs) ? data.check_runs : null),
+      (raw) => {
+        const parsed = this.parseCheckRunObject(raw);
+        if (parsed.head_sha !== headSha) {
+          throw new Error("github_check_run_head_mismatch");
+        }
+        return parsed;
+      },
+    );
+    return { checkRuns: result.items, complete: result.complete };
   }
 
   /** Exact open PR snapshot for complete feedback authorization. */

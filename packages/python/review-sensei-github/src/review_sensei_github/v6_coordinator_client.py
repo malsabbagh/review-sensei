@@ -465,6 +465,19 @@ def _normalize_reconciliation_evidence(raw: Mapping[str, Any]) -> dict[str, Any]
                 name=f"intent_resolutions[{idx}].proof_comment_id",
                 minimum=1,
             )
+        stale_zero_effect = item.get("stale_head_zero_effect")
+        if stale_zero_effect is not None:
+            if stale_zero_effect is not True:
+                raise V6CoordinatorError(
+                    f"intent_resolutions[{idx}].stale_head_zero_effect must be true when present",
+                    diagnostic="v6_lease_reconciliation_evidence_invalid",
+                )
+            if resolution != "proved_not_submitted":
+                raise V6CoordinatorError(
+                    "stale_head_zero_effect is only valid for proved_not_submitted resolution",
+                    diagnostic="v6_lease_reconciliation_evidence_invalid",
+                )
+            norm_item["stale_head_zero_effect"] = True
         if resolution == "receipt_present" and "receipt_comment_id" not in norm_item:
             raise V6CoordinatorError(
                 "receipt_present resolution requires receipt_comment_id",
@@ -477,11 +490,14 @@ def _normalize_reconciliation_evidence(raw: Mapping[str, Any]) -> dict[str, Any]
                 "adopted_effect resolution requires native_effect_kind and native_effect_id",
                 diagnostic="v6_lease_reconciliation_evidence_invalid",
             )
-        if resolution == "proved_not_submitted" and "proof_comment_id" not in norm_item:
-            raise V6CoordinatorError(
-                "proved_not_submitted resolution requires proof_comment_id",
-                diagnostic="v6_lease_reconciliation_evidence_invalid",
-            )
+        if resolution == "proved_not_submitted":
+            has_proof = "proof_comment_id" in norm_item
+            has_stale_zero = norm_item.get("stale_head_zero_effect") is True
+            if has_proof == has_stale_zero:
+                raise V6CoordinatorError(
+                    "proved_not_submitted resolution requires exactly one of proof_comment_id or stale_head_zero_effect=true",
+                    diagnostic="v6_lease_reconciliation_evidence_invalid",
+                )
         normalized_items.append(norm_item)
     evidence["intent_resolutions"] = normalized_items
     return evidence
@@ -1079,7 +1095,7 @@ class V6CoordinatorClient:
         *,
         slot_key: str,
         generation: int,
-        hold_record_comment_id: int,
+        hold_record_comment_id: int | None = None,
         resolution_kind: str,
         anchor_comment_id: int | None = None,
         control_budget: Mapping[str, Any] | None = None,
@@ -1088,14 +1104,23 @@ class V6CoordinatorClient:
 
         if resolution_kind not in HOLD_RESOLUTION_KINDS:
             raise V6CoordinatorError(f"invalid resolution_kind: {resolution_kind!r}")
+        if resolution_kind != "enter_reconcile" and hold_record_comment_id is None:
+            raise V6CoordinatorError(
+                "reconciled_clean hold resolution requires hold_record_comment_id"
+            )
+        if hold_record_comment_id is None and anchor_comment_id is None:
+            raise V6CoordinatorError(
+                "enter_reconcile without hold_record_comment_id requires anchor_comment_id"
+            )
         payload: dict[str, Any] = {
             "slot_key": validate_v6_slot_key(slot_key),
             "generation": _require_int(generation, name="generation", minimum=0),
-            "hold_record_comment_id": _require_int(
-                hold_record_comment_id, name="hold_record_comment_id", minimum=1
-            ),
             "resolution_kind": resolution_kind,
         }
+        if hold_record_comment_id is not None:
+            payload["hold_record_comment_id"] = _require_int(
+                hold_record_comment_id, name="hold_record_comment_id", minimum=1
+            )
         if anchor_comment_id is not None:
             payload["anchor_comment_id"] = _require_int(
                 anchor_comment_id, name="anchor_comment_id", minimum=1

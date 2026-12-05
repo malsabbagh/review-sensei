@@ -972,17 +972,18 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
 
     def test_fresh_head_keeps_uncertain_native_write_held(self):
         old_hold = self.stop_at_deadline()
-        # Simulate a crash after retaining a native write intent: no receipt or
-        # proof of non-submission exists, even though the analysis stop is known.
+        # Simulate a crash after retaining a native write intent on an unscanned
+        # surface (review_thread_mutation): no receipt or proof exists, so the
+        # write stays uncertain even after revocation on a new head.
         intent = WriteIntentRecord(
-            record_id="intent:old-review",
+            record_id="intent:old-thread-mutation",
             operation_id=old_hold.operation_id,
             writer_epoch=old_hold.lease_epoch,
             pr_head_sha=self.old_head,
-            effect_kind="pr_review_publish",
+            effect_kind="review_thread_mutation",
             payload_sha256="1" * 64,
             target_digest="1" * 64,
-            target_location=f"/repos/{self.slug}/pulls/{PR_NUMBER}/reviews",
+            target_location="/graphql",
         )
         self.pr.add_comment(format_v6_record_marker(intent))
         rc, fresh = self.push(self.new_head)
@@ -999,6 +1000,44 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
         self.assertFalse(self.pr.review_threads[0]["isResolved"])
         self.assertFalse(
             any(route.endswith("/resolve-hold") for route, _ in self.store.calls)
+        )
+
+    def test_fresh_head_recovers_stale_head_orphaned_review_intent_after_revocation(
+        self,
+    ):
+        old_hold = self.stop_at_deadline()
+        # Simulate an interrupted native review write with no landed review or
+        # receipt while token_cleared=True: advancing to new_head proves zero
+        # effect and recovers HOLD -> RECONCILING -> IDLE before reviewing new_head.
+        intent = WriteIntentRecord(
+            record_id="intent:old-review",
+            operation_id=old_hold.operation_id,
+            writer_epoch=old_hold.lease_epoch,
+            pr_head_sha=self.old_head,
+            effect_kind="pr_review_publish",
+            payload_sha256="1" * 64,
+            target_digest="1" * 64,
+            target_location=f"/repos/{self.slug}/pulls/{PR_NUMBER}/reviews",
+        )
+        self.pr.add_comment(format_v6_record_marker(intent))
+        rc, fresh = self.push(self.new_head)
+        self.assertEqual((rc, fresh["status"]), (0, "completed"), fresh)
+        self.assertTrue(any(r["commit_id"] == self.new_head for r in self.pr.reviews))
+        reconcile_calls = [
+            body
+            for route, body in self.store.calls
+            if route == "/github/v6/lease/complete-reconcile"
+        ]
+        self.assertTrue(
+            any(
+                item.get("resolution") == "proved_not_submitted"
+                and item.get("stale_head_zero_effect") is True
+                for call in reconcile_calls
+                for item in call.get("reconciliation_evidence", {}).get(
+                    "intent_resolutions", []
+                )
+            ),
+            reconcile_calls,
         )
 
 

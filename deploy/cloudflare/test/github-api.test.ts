@@ -1989,4 +1989,82 @@ describe("GitHubApi v6 coordinator read and revocation helpers", () => {
       comments: [],
     });
   });
+
+  it("reads bounded PR reviews, review comments, and commit check runs with fail-closed completeness", async () => {
+    const client = api();
+    const request = vi.spyOn(client, "request");
+    const headSha = "a".repeat(40);
+    const prUrl = "https://api.example.test/repos/acme/widgets/pulls/42";
+    const mkReview = (id: number) => ({
+      id,
+      commit_id: headSha,
+      body: `review-${id}`,
+      state: "COMMENTED",
+      pull_request_url: prUrl,
+      user: { login: "reviewsensei[bot]", type: "Bot" },
+      performed_via_github_app: { id: 12345 },
+    });
+    const mkRc = (id: number) => ({
+      id,
+      commit_id: headSha,
+      original_commit_id: headSha,
+      body: `rc-${id}`,
+      pull_request_url: prUrl,
+      user: { login: "reviewsensei[bot]", type: "Bot" },
+      performed_via_github_app: { id: 12345 },
+    });
+    const mkCheck = (id: number, sha = headSha) => ({
+      id,
+      head_sha: sha,
+      name: "ReviewSensei",
+      status: "completed",
+      conclusion: "success",
+      app: { id: 12345 },
+      output: { title: "ReviewSensei", summary: `ck-${id}`, text: null },
+    });
+
+    // Multi-page dedupe across pages for pullRequestReviews
+    request
+      .mockResolvedValueOnce({ status: 200, hasNextPage: true, data: [mkReview(1), mkReview(2)] })
+      .mockResolvedValueOnce({ status: 200, hasNextPage: false, data: [mkReview(2), mkReview(3)] });
+    const revRes = await client.pullRequestReviews("acme/widgets", 42, "read-tok");
+    expect(revRes.complete).toBe(true);
+    expect(revRes.reviews.map((r) => r.id)).toEqual([1, 2, 3]);
+
+    // >10 pages fails closed with complete: false
+    request.mockReset();
+    request.mockResolvedValue({ status: 200, hasNextPage: true, data: [mkRc(1)] });
+    const overRc = await client.pullRequestReviewComments("acme/widgets", 42, "read-tok");
+    expect(overRc).toEqual({ comments: [], complete: false });
+    expect(request).toHaveBeenCalledTimes(10);
+
+    // commitCheckRuns uses ?filter=all and rejects cross-commit head_sha leakage
+    request.mockReset();
+    request.mockResolvedValueOnce({
+      status: 200,
+      hasNextPage: false,
+      data: { total_count: 1, check_runs: [mkCheck(10, headSha)] },
+    });
+    const ckOk = await client.commitCheckRuns("acme/widgets", headSha, "read-tok");
+    expect(ckOk.complete).toBe(true);
+    expect(ckOk.checkRuns.map((c) => c.id)).toEqual([10]);
+    expect(request.mock.calls[0]?.[1]).toContain("filter=all");
+
+    request.mockReset();
+    request.mockResolvedValueOnce({
+      status: 200,
+      hasNextPage: false,
+      data: { total_count: 1, check_runs: [mkCheck(11, "b".repeat(40))] },
+    });
+    const ckBadSha = await client.commitCheckRuns("acme/widgets", headSha, "read-tok");
+    expect(ckBadSha).toEqual({ checkRuns: [], complete: false });
+
+    // Non-2xx response fails closed
+    request.mockReset();
+    request.mockResolvedValueOnce({ status: 502, data: { message: "bad gateway" } });
+    expect(await client.pullRequestReviews("acme/widgets", 42, "read-tok")).toEqual({
+      reviews: [],
+      complete: false,
+    });
+  });
 });

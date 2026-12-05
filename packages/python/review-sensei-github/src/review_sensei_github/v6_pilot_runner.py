@@ -1846,10 +1846,7 @@ class V6PilotRunner:
                     fresh_pull_request_review
                     and slot_status.owner_head_sha != config.head_sha
                 )
-                or (
-                    explicit_full_rescan
-                    and slot_status.owner_head_sha == config.head_sha
-                )
+                or explicit_full_rescan
             )
         )
 
@@ -2056,6 +2053,7 @@ class V6PilotRunner:
                     current_head_sha=config.head_sha,
                     fresh_pull_request_review=fresh_pull_request_review,
                     allow_same_head_rescan=explicit_full_rescan,
+                    token_cleared=token_cleared,
                 )
             except _ThrottlePausedSignal as paused:
                 return self._write_outcome(
@@ -2155,15 +2153,26 @@ class V6PilotRunner:
             try:
                 if independent_head and takeover_recon.blocker is not None:
                     return analyze_while_publication_held(takeover_recon.blocker)
+                hold_cid = takeover_recon.prior_analysis_hold_comment_id
+                stale_head_orphaned_recovery = (
+                    inspect_held_predecessor
+                    and hold_cid is None
+                    and token_cleared
+                    and slot_status.last_reason_code == "v6_lease_hold"
+                    and anchor_comment_id is not None
+                    and reconciled_head_sha == slot_status.owner_head_sha
+                    and config.head_sha != slot_status.owner_head_sha
+                    and takeover_recon.blocker is None
+                )
                 if (
-                    takeover_recon.prior_analysis_hold_comment_id is not None
+                    hold_cid is not None
                     or explicit_full_rescan
+                    or stale_head_orphaned_recovery
                 ) and operation is not None:
                     operation.verify()
                 if inspect_held_predecessor:
-                    hold_cid = takeover_recon.prior_analysis_hold_comment_id
                     if (
-                        hold_cid is None
+                        (hold_cid is None and not stale_head_orphaned_recovery)
                         or not token_cleared
                         or slot_status.last_reason_code != "v6_lease_hold"
                         or anchor_comment_id is None
