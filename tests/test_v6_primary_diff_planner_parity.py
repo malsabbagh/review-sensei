@@ -420,7 +420,7 @@ class V6PrimaryDiffPlannerParityTests(unittest.TestCase):
         # Missing fragment in src/mixed.py must never look whole-file verified.
         inv_tuple = tuple(sb["inventory"])
         for batch in batches:
-            whole = _decision_whole_diff_paths(inv_tuple, batch)
+            whole = _decision_whole_diff_paths(inv_tuple, batch, None)
             self.assertEqual(
                 list(whole) if whole is not None else None,
                 sb["decision_whole_paths_by_batch"][batch.batch_id],
