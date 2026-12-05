@@ -28,6 +28,7 @@ def main():
     p.add_argument("--report", type=Path, required=True)
     a = p.parse_args()
     assert importlib.metadata.version("review-sensei") == a.expected_version
+    # scripts/qualify_published_cli.py pins 0.6.23 as the sole historical regression baseline.
     max_calls_ceiling = 32 if a.expected_version == "0.6.23" else 64
     a.report.mkdir(parents=True, exist_ok=True)
     rows = []

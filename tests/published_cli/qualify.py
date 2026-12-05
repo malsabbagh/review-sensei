@@ -1029,6 +1029,7 @@ def main():
     if "site-packages" not in origin and "dist-packages" not in origin:
         p.error("qualification requires an installed package, not a source import")
     runner = Runner(args)
+    # scripts/qualify_published_cli.py pins 0.6.23 as the sole historical regression baseline.
     max_provider_calls_ceiling = 32 if args.expected_version == "0.6.23" else 64
     all_cases = cases(max_provider_calls_ceiling=max_provider_calls_ceiling)
     selected = [
