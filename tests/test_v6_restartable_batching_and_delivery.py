@@ -3186,6 +3186,7 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                 slot_key=SLOT_B,
             )
             pr2.add_comment(format_v6_record_marker(owner2), is_app=True)
+            summaries: list[str] = []
             req2 = RecoveryRequest(
                 owner=OWNER,
                 repo=REPO,
@@ -3211,6 +3212,7 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                 slot_key=SLOT_B,
                 generation=1,
                 owner_marker=owner2,
+                step_summary_sink=summaries.append,
                 fresh_analysis_context_loader=lambda: _make_context(real_service_2),
             )
             eng2 = V6RecoveryEngine(
@@ -3225,7 +3227,7 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
             )
             with mock.patch(
                 "review_sensei.service.time.sleep",
-                side_effect=RuntimeError("unexpected retry interruption"),
+                side_effect=RuntimeError("synthetic-private-provider-body"),
             ):
                 res2 = eng2.recover_and_publish(req2)
 
@@ -3244,6 +3246,12 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
             self.assertFalse(any("batch-attempt:" in c["body"] for c in pr2.comments))
             self.assertFalse(any("batch-output:" in c["body"] for c in pr2.comments))
             self.assertTrue(any("batch-dispatch:" in c["body"] for c in pr2.comments))
+
+            self.assertEqual(len(summaries), 1)
+            self.assertIn("Cause category: `runtime_error`", summaries[0])
+            self.assertIn("Do not retry this dispatch", summaries[0])
+            self.assertIn("batch_dispatch:batch-000:attempt:1", summaries[0])
+            self.assertNotIn("synthetic-private-provider-body", summaries[0])
 
             # Fresh process on same event holds without calling provider or writing a review.
             eng2_fresh = V6RecoveryEngine(
@@ -3269,6 +3277,10 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
             self.assertTrue(res2_fresh.zero_model_calls_started)
             self.assertEqual(transport_calls_2, 1)
             self.assertEqual(pr2.reviews, [])
+            self.assertEqual(len(summaries), 2)
+            self.assertIn("No cause was recorded", summaries[1])
+            self.assertIn("Do not retry this dispatch", summaries[1])
+            self.assertNotIn("runtime_error", summaries[1])
 
             # Pilot report verification for Case 2: unknown on Run 1, 0 additional / unknown total on restart.
             with tempfile.TemporaryDirectory() as tmpdir_s:

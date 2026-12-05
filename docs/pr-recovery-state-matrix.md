@@ -68,6 +68,18 @@ funding. A protected terminal tail is not available for discovery. A successful
 formatter, a check with no new findings, a merged PR, and a native approval
 each say something different from terminal accounting.
 
+### V6 batch dispatched without a result
+
+For `ambiguous_batch_inference_outcome` with a `batch_dispatch` witness, open
+the original job summary and match the batch and attempt to the PR ledger.
+The first job may report a bounded exception category if it caught one; a
+replacement job may only know that no terminal evidence was retained. Neither
+proves whether a model request started. Do not replay the dispatch or treat
+the missing coverage as verified. If no matching terminal result can be
+authenticated, preserve the hold and review the uncovered changes manually.
+An independently authorized review of a new head does not settle the old
+attempt or refund uncertain spend.
+
 ## Engineering and qualification order
 
 | Order | Work and dependency | Acceptance and stop rule |
