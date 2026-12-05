@@ -16,8 +16,10 @@ from .context import (
     PROMPT_CONTEXT_POLICY,
     FindingLifecycle,
     IncrementalReviewPlan,
+    PromptContextOverflow,
     ReviewContextCache,
     ReviewContextCacheKey,
+    admit_prompt_context,
     build_review_context_cache_key,
     cache_key_is_compatible,
     finding_lifecycle_for_comment,
@@ -164,6 +166,200 @@ Do not treat absence of a prior finding in this pass as proof that it is fixed.
 </review-coverage>
 """.strip()
 MAX_COVERAGE_PATHS = 64
+
+
+def _coverage_appendix_text(
+    *,
+    coverage_mode: str,
+    reviewed_paths: tuple[str, ...],
+    related_paths: tuple[str, ...],
+) -> str:
+    if coverage_mode == "full" and not related_paths:
+        return ""
+    reviewed = ", ".join(reviewed_paths[:MAX_COVERAGE_PATHS]) or "(current diff)"
+    related = ", ".join(related_paths[:MAX_COVERAGE_PATHS]) or "(none)"
+    return "\n\n" + _COVERAGE_APPENDIX.format(
+        mode=coverage_mode, reviewed=reviewed, related=related
+    )
+
+
+def _render_stage_prompt(
+    stage: Stage,
+    request: ReviewRequest,
+    *,
+    active_categories: tuple[ReviewCategory, ...],
+    coverage_mode: str = "full",
+    reviewed_paths: tuple[str, ...] = (),
+    related_paths: tuple[str, ...] = (),
+    max_prompt_bytes: int | None = None,
+    analysis: DiffAnalysis | None = None,
+    coverage_appendix_fn: Callable[..., str] | None = None,
+) -> str:
+    active_ids = {category.id for category in active_categories}
+    lens_learning_ids = {
+        learning.id
+        for context in request.lens_contexts
+        if context.category_id in active_ids
+        for learning in context.learnings
+    }
+    general_learnings = tuple(
+        learning
+        for learning in request.learnings
+        if learning.id not in lens_learning_ids
+    )
+    learning_text = (
+        json.dumps(
+            [learning.to_prompt_dict() for learning in general_learnings],
+            ensure_ascii=False,
+            indent=2,
+        )
+        if general_learnings
+        else "No approved repository learnings were provided."
+    )
+    proposal_instruction = (
+        "Propose only durable repository facts that should influence future reviews; "
+        "return an empty learning_proposals array when there is nothing durable to record."
+        if request.propose_learnings
+        else "Do not propose repository learnings; return an empty learning_proposals array."
+    )
+    context: list[str] = []
+    if request.repository:
+        context.append(f"Repository: {request.repository}")
+    if request.pull_request_number is not None:
+        context.append(f"Pull request: #{request.pull_request_number}")
+    if request.title:
+        context.append(f"Pull request title: {request.title}")
+    context_text = "\n".join(context) or "No repository metadata was provided."
+    extra = (
+        request.instructions.strip()
+        if request.instructions
+        else "No additional instructions were provided."
+    )
+    review_categories = json.dumps(
+        [category.to_prompt_dict() for category in active_categories],
+        ensure_ascii=False,
+        indent=2,
+    )
+    review_context_payload = _lens_prompt_payload(
+        tuple(
+            context
+            for context in request.lens_contexts
+            if context.category_id in active_ids
+        )
+    )
+    if request.source_context is not None:
+        from .context import SourceContextSelection
+
+        if isinstance(request.source_context, SourceContextSelection):
+            review_context_payload.append(request.source_context.to_prompt_dict())
+    review_context = json.dumps(
+        review_context_payload,
+        ensure_ascii=False,
+        indent=2,
+    )
+    replacements = {
+        "diff": request.diff,
+        "repository": request.repository or "",
+        "pull_request": str(request.pull_request_number or ""),
+        "title": request.title or "",
+        "instructions": extra,
+        "learnings": learning_text,
+        "context_text": context_text,
+        "proposal_instruction": proposal_instruction,
+        "review_categories": review_categories,
+        "review_context": review_context,
+    }
+    appendix_builder = coverage_appendix_fn or _coverage_appendix_text
+    prompt = _PROMPT_PLACEHOLDER.sub(
+        lambda match: replacements[match.group(1)],
+        stage.prompt_template,
+    ) + appendix_builder(
+        coverage_mode=coverage_mode,
+        reviewed_paths=reviewed_paths,
+        related_paths=related_paths,
+    )
+    remaining = (max_prompt_bytes or request.limits.max_prompt_bytes) - utf8_size(
+        prompt, label="review prompt"
+    )
+    return prompt + dependency_review_note(
+        analysis or analyze_diff(request.diff, limits=request.limits),
+        max_bytes=max(0, remaining),
+    )
+
+
+def measure_review_prompt_bytes(
+    request: ReviewRequest,
+    *,
+    stages: Sequence[Stage] = DEFAULT_STAGES,
+    max_prompt_bytes: int | None = None,
+    render_stage_fn: Callable[..., str] | None = None,
+) -> int:
+    """Measure the largest rendered review prompt UTF-8 byte size without inference.
+
+    Uses the same stage prompt renderer, active-category filtering, and
+    ``admit_prompt_context`` sizing as a live review without requiring a
+    provider instance or executing model calls.  This measures rendered review
+    prompt UTF-8 bytes, not Decision API wire bytes.
+    """
+
+    effective_max = (
+        max_prompt_bytes
+        if max_prompt_bytes is not None
+        else request.limits.max_prompt_bytes
+    )
+    renderer = render_stage_fn or _render_stage_prompt
+    analysis = (
+        analyze_diff(request.diff, limits=request.limits) if request.diff else None
+    )
+    changed_paths = analysis.changed_paths if analysis is not None else ()
+    active_ids = request.active_category_ids
+
+    def _measure_stage(
+        stage: Stage, stage_categories: tuple[ReviewCategory, ...]
+    ) -> int:
+        if request.lens_contexts:
+            try:
+                admission = admit_prompt_context(
+                    request,
+                    active_category_ids=tuple(cat.id for cat in stage_categories),
+                    changed_paths=changed_paths,
+                    render=lambda selected: renderer(
+                        stage,
+                        selected,
+                        active_categories=stage_categories,
+                        max_prompt_bytes=effective_max,
+                        analysis=analysis,
+                    ),
+                    fits=lambda prompt: len(prompt.encode("utf-8")) <= effective_max,
+                    prompt_ceiling_bytes=effective_max,
+                )
+                return len(admission.prompt.encode("utf-8"))
+            except PromptContextOverflow as exc:
+                return (
+                    exc.rendered_prompt_bytes
+                    if exc.rendered_prompt_bytes is not None
+                    else effective_max + 1
+                )
+        rendered = renderer(
+            stage,
+            request,
+            active_categories=stage_categories,
+            max_prompt_bytes=effective_max,
+            analysis=analysis,
+        )
+        return len(rendered.encode("utf-8"))
+
+    max_rendered = 0
+    for stage in stages:
+        stage_categories = (
+            tuple(cat for cat in stage.categories if cat.id in active_ids)
+            if active_ids is not None
+            else stage.categories
+        )
+        if not stage_categories:
+            continue
+        max_rendered = max(max_rendered, _measure_stage(stage, stage_categories))
+    return max_rendered
 
 
 def _chunk_context_note(
@@ -2133,12 +2329,10 @@ class ReviewService:
         reviewed_paths: tuple[str, ...],
         related_paths: tuple[str, ...],
     ) -> str:
-        if coverage_mode == "full" and not related_paths:
-            return ""
-        reviewed = ", ".join(reviewed_paths[:MAX_COVERAGE_PATHS]) or "(current diff)"
-        related = ", ".join(related_paths[:MAX_COVERAGE_PATHS]) or "(none)"
-        return "\n\n" + _COVERAGE_APPENDIX.format(
-            mode=coverage_mode, reviewed=reviewed, related=related
+        return _coverage_appendix_text(
+            coverage_mode=coverage_mode,
+            reviewed_paths=reviewed_paths,
+            related_paths=related_paths,
         )
 
     def _finalize_result(
@@ -2204,6 +2398,21 @@ class ReviewService:
             self.work_policy_digest if self.work_budgets.mode == "unified" else None,
         )
 
+    def measure_prompt_bytes(
+        self,
+        request: ReviewRequest,
+        *,
+        max_prompt_bytes: int | None = None,
+    ) -> int:
+        """Measure rendered review prompt UTF-8 byte size for ``request`` without calling a model."""
+
+        return measure_review_prompt_bytes(
+            request,
+            stages=self.stages,
+            max_prompt_bytes=max_prompt_bytes,
+            render_stage_fn=self._format_prompt,
+        )
+
     def _format_prompt(
         self,
         stage: Stage,
@@ -2216,94 +2425,16 @@ class ReviewService:
         max_prompt_bytes: int | None = None,
         analysis: DiffAnalysis | None = None,
     ) -> str:
-        active_ids = {category.id for category in active_categories}
-        lens_learning_ids = {
-            learning.id
-            for context in request.lens_contexts
-            if context.category_id in active_ids
-            for learning in context.learnings
-        }
-        general_learnings = tuple(
-            learning
-            for learning in request.learnings
-            if learning.id not in lens_learning_ids
-        )
-        learning_text = (
-            json.dumps(
-                [learning.to_prompt_dict() for learning in general_learnings],
-                ensure_ascii=False,
-                indent=2,
-            )
-            if general_learnings
-            else "No approved repository learnings were provided."
-        )
-        proposal_instruction = (
-            "Propose only durable repository facts that should influence future reviews; "
-            "return an empty learning_proposals array when there is nothing durable to record."
-            if request.propose_learnings
-            else "Do not propose repository learnings; return an empty learning_proposals array."
-        )
-        context: list[str] = []
-        if request.repository:
-            context.append(f"Repository: {request.repository}")
-        if request.pull_request_number is not None:
-            context.append(f"Pull request: #{request.pull_request_number}")
-        if request.title:
-            context.append(f"Pull request title: {request.title}")
-        context_text = "\n".join(context) or "No repository metadata was provided."
-        extra = (
-            request.instructions.strip()
-            if request.instructions
-            else "No additional instructions were provided."
-        )
-        review_categories = json.dumps(
-            [category.to_prompt_dict() for category in active_categories],
-            ensure_ascii=False,
-            indent=2,
-        )
-        review_context_payload = _lens_prompt_payload(
-            tuple(
-                context
-                for context in request.lens_contexts
-                if context.category_id in active_ids
-            )
-        )
-        if request.source_context is not None:
-            from .context import SourceContextSelection
-
-            if isinstance(request.source_context, SourceContextSelection):
-                review_context_payload.append(request.source_context.to_prompt_dict())
-        review_context = json.dumps(
-            review_context_payload,
-            ensure_ascii=False,
-            indent=2,
-        )
-        replacements = {
-            "diff": request.diff,
-            "repository": request.repository or "",
-            "pull_request": str(request.pull_request_number or ""),
-            "title": request.title or "",
-            "instructions": extra,
-            "learnings": learning_text,
-            "context_text": context_text,
-            "proposal_instruction": proposal_instruction,
-            "review_categories": review_categories,
-            "review_context": review_context,
-        }
-        prompt = _PROMPT_PLACEHOLDER.sub(
-            lambda match: replacements[match.group(1)],
-            stage.prompt_template,
-        ) + self._coverage_appendix(
+        return _render_stage_prompt(
+            stage,
+            request,
+            active_categories=active_categories,
             coverage_mode=coverage_mode,
             reviewed_paths=reviewed_paths,
             related_paths=related_paths,
-        )
-        remaining = (max_prompt_bytes or request.limits.max_prompt_bytes) - utf8_size(
-            prompt, label="review prompt"
-        )
-        return prompt + dependency_review_note(
-            analysis or analyze_diff(request.diff, limits=request.limits),
-            max_bytes=max(0, remaining),
+            max_prompt_bytes=max_prompt_bytes,
+            analysis=analysis,
+            coverage_appendix_fn=self._coverage_appendix,
         )
 
     @staticmethod
