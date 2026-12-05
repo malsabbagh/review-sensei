@@ -343,6 +343,49 @@ class ReviewDecisionEngineTests(unittest.TestCase):
         self.assertEqual(run.result.review_status, "complete")
         self.assertTrue(all(c.blocks_approval for c in run.result.comments))
 
+    def test_decision_whole_diff_paths_restricts_only_file_level_candidates(self):
+        split_file = ReviewComment(
+            "src/split.py",
+            None,
+            "Partial-batch file concern",
+            blocking=True,
+            side="FILE",
+        )
+        split_line = ReviewComment(
+            "src/split.py", 1, "Anchored line concern", blocking=True
+        )
+        whole_file = ReviewComment(
+            "src/complete.py", None, "Complete-file concern", blocking=True, side="FILE"
+        )
+        request = replace(
+            self.request(),
+            diff=diff_for("src/split.py", "src/complete.py"),
+            decision_whole_diff_paths=("src/complete.py",),
+        )
+        decisions = DecisionFixture()
+        primary = ReviewFixture()
+        run = run_decisions(
+            request,
+            ReviewResult("Fixture", (split_file, split_line, whole_file), "fixture"),
+            provider=decisions,
+            review_provider=primary,
+            settings=configuration(),
+            tracker=ResourceBudgetTracker(ResourceBudget.create()),
+        )
+        self.assertEqual(
+            run.decision_pass["unprocessed_reasons"], {"analysis_incomplete": 1}
+        )
+        self.assertEqual(
+            [c["status"] for c in run.decision_pass["candidates"]],
+            ["unprocessed", "assessed", "assessed"],
+        )
+        self.assertTrue(run.comments[0].blocks_approval)
+        packets = [
+            p for req in decisions.requests for p in json.loads(req.state)["candidates"]
+        ]
+        self.assertEqual([p["candidate_id"] for p in packets], ["c0001", "c0002"])
+        self.assertEqual(run.review_status, "partial")
+
     def test_wire_bytes_beyond_state_limit_split_at_configured_prompt_bound(self):
         request = self.request("src/a.py", "src/b.py")
         decision = DecisionFixture()

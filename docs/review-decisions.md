@@ -153,8 +153,9 @@ original order under the 16-question and 16 KiB UTF-8 **state** bounds and the
 remaining input allowance for the exact built-in adapter payload. A group that
 cannot fit is split before dispatch. Identical reviewed hunks shared by
 multiple candidates in the same file can be sent once, with exact hash
-references. Unrelated hunks and each candidate's evidence list are preserved,
-including missing-evidence caveats. The host measures the next request again
+references, while candidates matching the common `missing` list can inherit it
+from the top-level state. Unrelated hunks and each candidate's evidence list are
+preserved, including missing-evidence caveats. The host measures the next request again
 after actual bytes are charged. This does not change the PR-size policy and is
 not a provider token-count estimate.
 
@@ -169,8 +170,8 @@ not substitute a model summary for the missing joint evidence. Later candidates
 can still run. Unprocessed candidates stay visible and the review stays partial.
 
 Decision and verification batches share the original run tracker and deadline.
-Verification sends the full finding and its exact hunks, but leaves out
-duplicate-matching and lifecycle metadata used only by triage. A group that
+Verification sends each candidate's full finding and un-compacted exact hunks,
+but leaves out duplicate-matching and lifecycle metadata used only by triage. A group that
 does not fit goes into separate requests, charged to the existing budget.
 A complete singleton that cannot fit remains pending. A hold due to remaining
 input allowance is reported separately from a per-request size hold. That is separate from `unprocessed_reasons`, which only

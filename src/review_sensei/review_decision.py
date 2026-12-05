@@ -193,7 +193,8 @@ def _decision_state(batch: list[dict], context: dict) -> str:
             "shared_reviewed_diff_hunks": shared,
             "missing": common_missing,
             "shared_evidence_rule": (
-                "String evidence items key shared hunks. Use only candidate evidence; "
+                "String evidence items key shared hunks, and candidates omitting "
+                "missing inherit top-level missing. Use only candidate evidence; "
                 "abstain when insufficient."
             ),
             "candidates": candidates,
@@ -329,7 +330,8 @@ def _verification_batches(
             assert batch
             yield batch, planned
             batch = []
-            # The original tracker now includes the just-dispatched work.
+            # The original tracker now includes the just-dispatched work; line 318
+            # already verified singleton_size <= prompt_cap.
             if singleton_size > work.remaining_input_bytes():
                 _withhold_verification(packet, records)
                 yield [], DecisionReason.BUDGET.value
