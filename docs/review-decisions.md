@@ -9,7 +9,7 @@ responses, not live model availability, accuracy, cost or latency.
 The review provider generates findings. The decision provider answers bounded
 closed-choice questions about concern kind, evidence, supplied duplicate matches
 and the next step. A requested verification uses the configured review provider
-for at most one targeted batch. Original comments, blocking proposals and human
+in size-bounded batches. Original comments, blocking proposals and human
 dispositions survive. Model agreement and confidence are not evidence or approval.
 
 ## Diagnosing a partial local review
@@ -151,21 +151,30 @@ The pass runs once after complete aggregate analysis, including chunked analysis
 Zero candidates cause zero decision calls. The host packs whole candidates in the
 original order under the 16-question and 16 KiB UTF-8 **state** bounds and the
 remaining input allowance for the exact built-in adapter payload. A group that
-cannot fit is split before dispatch. The host measures the next request again
-after actual bytes are charged. This is not a change in PR-size policy or a
-provider token-count estimate.
+cannot fit is split before dispatch. Identical reviewed hunks shared by
+multiple candidates in the same file can be sent once, with exact hash
+references, while candidates matching the common `missing` list can inherit it
+from the top-level state. Unrelated hunks and each candidate's evidence list are
+preserved, including missing-evidence caveats. The host measures the next request again
+after actual bytes are charged. This does not change the PR-size policy and is
+not a provider token-count estimate.
 
 For a line finding, use the exact reviewed hunk anchored on that side. For a
 file-level finding, use all reviewed hunks for its one unambiguous file, not an
-invented anchor. An unanchored line or unavailable diff remains pending. If a
+invented anchor. In hosted V6 the immutable file inventory must show that the
+same batch contains every original hunk; a split or fragmented file cannot get
+a file-level decision from a partial view. Line findings remain scoped to their
+anchored hunk. An unanchored line or unavailable diff remains pending. If a
 single complete candidate still cannot fit, it remains pending; the host does
 not substitute a model summary for the missing joint evidence. Later candidates
 can still run. Unprocessed candidates stay visible and the review stays partial.
 
-All batches and the one targeted verification call use the original run tracker
-and deadline. Verification selects whole evidence-bearing candidates that fit
-what remains; omitted candidates stay pending and the summary identifies a
-verification-size hold. That is separate from `unprocessed_reasons`, which only
+Decision and verification batches share the original run tracker and deadline.
+Verification sends each candidate's full finding and un-compacted exact hunks,
+but leaves out duplicate-matching and lifecycle metadata used only by triage. A group that
+does not fit goes into separate requests, charged to the existing budget.
+A complete singleton that cannot fit remains pending. A hold due to remaining
+input allowance is reported separately from a per-request size hold. That is separate from `unprocessed_reasons`, which only
 counts candidates that never received a validated decision. Exhausting decision
 calls can leave no allowance for verification. Unknown decision output retains its reserved byte
 allowance. No retry or provider fallback is available. Decision processing is

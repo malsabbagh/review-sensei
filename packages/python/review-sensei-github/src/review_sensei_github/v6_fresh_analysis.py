@@ -3676,6 +3676,29 @@ def _run_budgeted_discovery(
         prior = result
 
 
+def _decision_whole_diff_paths(
+    inventory: tuple[dict[str, Any], ...], batch: V6PlannedBatch
+) -> tuple[str, ...] | None:
+    """Admit file-level decisions only over complete original diff hunks."""
+    admitted: set[str] = set()
+    primary = frozenset(batch.primary_hunk_ids)
+    batch_paths = frozenset(batch.paths)
+    for entry in inventory:
+        if entry.get("path") not in batch_paths or entry.get("disposition") != "text":
+            continue
+        required = entry.get("hunk_ids")
+        # A fragment's primary ID differs from its original parent ID.
+        if required and primary.issuperset(required):
+            admitted.add(entry["path"])
+            if entry.get("previous_path") in batch.alias_paths:
+                admitted.add(entry["previous_path"])
+    return (
+        None
+        if admitted == batch_paths.union(batch.alias_paths)
+        else tuple(sorted(admitted))
+    )
+
+
 def execute_v6_batch(
     context: V6FreshAnalysisContext,
     batch: V6PlannedBatch,
@@ -3742,6 +3765,7 @@ def execute_v6_batch(
         source_context=context.source_context,
         untrusted_head_sha=context.untrusted_head_sha,
         verified_mirrors=context.verified_mirrors,
+        decision_whole_diff_paths=_decision_whole_diff_paths(context.inventory, batch),
     )
     if hasattr(context.service, "run") and callable(context.service.run):
         budget_kwargs: dict[str, Any] = {

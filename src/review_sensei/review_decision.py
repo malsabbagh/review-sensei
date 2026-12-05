@@ -1,4 +1,4 @@
-"""Conservative aggregate review triage, with one targeted follow-up at most."""
+"""Conservative aggregate review triage, with bounded targeted follow-up batches."""
 
 from __future__ import annotations
 
@@ -81,7 +81,11 @@ def _packets(
         candidate_id = f"c{index:04d}"
         records = [f for f in analysis.file_records if comment.path in f.coverage_paths]
         hunks = []
-        if len(records) == 1:
+        whole_paths = request.decision_whole_diff_paths
+        file_evidence_is_complete = (
+            comment.side != "FILE" or whole_paths is None or comment.path in whole_paths
+        )
+        if len(records) == 1 and file_evidence_is_complete:
             # A file-level finding has no trustworthy line anchor. Use the entire
             # exact reviewed file diff, not a guessed hunk or a model summary.
             hunks = [
@@ -146,6 +150,63 @@ def _packets(
     return packets, withheld
 
 
+def _decision_state(batch: list[dict], context: dict) -> str:
+    inline = canonical({**context, "candidates": batch})
+    hashes = Counter(
+        (packet["original"]["path"], e["sha256"])
+        for packet in batch
+        for e in packet["evidence"]
+    )
+    shared = {
+        e["sha256"]: e["text"]
+        for packet in batch
+        for e in packet["evidence"]
+        if hashes[packet["original"]["path"], e["sha256"]] > 1
+    }
+    if not shared:
+        return inline
+    candidates = []
+    common_missing = batch[0]["missing"]
+    for packet in batch:
+        path = packet["original"]["path"]
+        candidate = {
+            "candidate_id": packet["candidate_id"],
+            "original": packet["original"],
+            # A string here is a hash reference to the exact shared diff hunk.
+            # Inline evidence stays unchanged for the candidate's other hunks.
+            "evidence": [
+                e["sha256"] if hashes[path, e["sha256"]] > 1 else e
+                for e in packet["evidence"]
+            ],
+        }
+        if packet["missing"] != common_missing:
+            candidate["missing"] = packet["missing"]
+        if packet["matches"]:
+            candidate["matches"] = [m["candidate_id"] for m in packet["matches"]]
+        if packet["prior_matches"]:
+            candidate["prior_matches"] = packet["prior_matches"]
+            candidate["prior_matches_total"] = packet["prior_matches_total"]
+        candidates.append(candidate)
+    compact = canonical(
+        {
+            "scope_sha256": digest(context),
+            "shared_reviewed_diff_hunks": shared,
+            "missing": common_missing,
+            "shared_evidence_rule": (
+                "String evidence items key shared hunks, and candidates omitting "
+                "missing inherit top-level missing. Use only candidate evidence; "
+                "abstain when insufficient."
+            ),
+            "candidates": candidates,
+        }
+    )
+    return (
+        compact
+        if len(compact.encode("utf-8")) < len(inline.encode("utf-8"))
+        else inline
+    )
+
+
 def _plan_request(
     batch: list[dict],
     context: dict,
@@ -154,7 +215,7 @@ def _plan_request(
 ) -> tuple[ReviewDecisionRequest | None, DecisionReason | None]:
     if len(batch) * len(_QUESTIONS) > MAX_QUESTIONS:
         return None, DecisionReason.PACKET
-    state = canonical({**context, "candidates": batch})
+    state = _decision_state(batch, context)
     if len(state.encode("utf-8")) > MAX_PACKET_BYTES:
         return None, DecisionReason.PACKET
     questions = tuple(
@@ -222,6 +283,125 @@ def _decision_batches(
     if batch:
         assert planned is not None
         yield batch, planned
+
+
+def _withhold_verification(packet: dict, records: list[dict]) -> None:
+    record = records[int(packet["candidate_id"][1:])]
+    record["action"] = "human_review"
+    record["verification"] = "unavailable"
+
+
+def _verification_batches(
+    packets: list[dict],
+    context: dict,
+    prompt_cap: int,
+    work: DecisionExecution,
+    records: list[dict],
+) -> Iterator[tuple[list[dict], str]]:
+    # Only verifiable facts about this candidate belong in the follow-up.
+    # Preserve every exact hunk and the full original finding. Similarity
+    # matches and prior lifecycle suggestions are inputs to triage, not proof.
+    batch: list[dict] = []
+    planned = ""
+    for packet in packets:
+        focused = {
+            key: packet[key]
+            for key in (
+                "candidate_id",
+                "fingerprint",
+                "original",
+                "evidence",
+                "missing",
+            )
+        }
+        singleton = canonical({**context, "candidates": [focused]})
+        singleton_size = len(singleton.encode("utf-8"))
+        if singleton_size > prompt_cap:
+            _withhold_verification(packet, records)
+            yield [], DecisionReason.PACKET.value
+            continue
+        limit = min(prompt_cap, work.remaining_input_bytes())
+        if singleton_size > limit:
+            _withhold_verification(packet, records)
+            yield [], DecisionReason.BUDGET.value
+            continue
+        proposed = canonical({**context, "candidates": [*batch, focused]})
+        if len(proposed.encode("utf-8")) > limit:
+            assert batch
+            yield batch, planned
+            batch = []
+            # The original tracker now includes the just-dispatched work; line 318
+            # already verified singleton_size <= prompt_cap.
+            if singleton_size > work.remaining_input_bytes():
+                _withhold_verification(packet, records)
+                yield [], DecisionReason.BUDGET.value
+                continue
+            proposed = singleton
+        batch.append(focused)
+        planned = proposed
+    if batch:
+        yield batch, planned
+
+
+def _verify_batch(
+    batch: list[dict],
+    prompt: str,
+    request: ReviewRequest,
+    review_provider: ReviewProvider,
+    work: DecisionExecution,
+    records: list[dict],
+    prompt_cap: int,
+) -> None:
+    try:
+
+        def send(timeout: float, maximum: int) -> str:
+            return review_provider.complete(
+                ProviderRequest(
+                    prompt=prompt,
+                    model=(request.model or review_provider.model)
+                    if getattr(review_provider, "allow_model_override", True)
+                    else review_provider.model,
+                    max_prompt_bytes=prompt_cap,
+                    max_response_bytes=maximum,
+                    max_output_tokens=1024,
+                    timeout_seconds=timeout,
+                    limits=request.limits,
+                )
+            ).text
+
+        value = strict_json(work.execute(prompt, send))
+        if not isinstance(value, dict) or set(value) != {
+            p["candidate_id"] for p in batch
+        }:
+            raise ReviewInputError("verification candidate inventory conflicts")
+        for packet in batch:
+            answer = value[packet["candidate_id"]]
+            if (
+                not isinstance(answer, dict)
+                or set(answer) != {"outcome", "evidence_sha256"}
+                or answer["outcome"]
+                not in {"supported", "contradicted", "insufficient_evidence"}
+                or not isinstance(answer["evidence_sha256"], list)
+                or len(answer["evidence_sha256"]) > 8
+                or any(
+                    not isinstance(h, str)
+                    or h not in {e["sha256"] for e in packet["evidence"]}
+                    for h in answer["evidence_sha256"]
+                )
+            ):
+                raise ReviewInputError("verification evidence is invalid")
+        for packet in batch:
+            answer = value[packet["candidate_id"]]
+            record = records[int(packet["candidate_id"][1:])]
+            record["verification"] = answer["outcome"]
+            record["action"] = (
+                "continue"
+                if answer["outcome"] == "supported" and answer["evidence_sha256"]
+                else "human_review"
+            )
+    except (ProviderError, ReviewInputError, ValueError, TypeError):
+        for packet in batch:
+            _withhold_verification(packet, records)
 
 
 def run_decisions(
@@ -325,88 +505,26 @@ def run_decisions(
                     if choices["kind"] in {"optional_improvement", "clarification"}
                     else "continue"
                 )
-    verification_called = False
+    verification_start = work.calls
     verification_did_not_fit = 0
-    if verify:
-        # One existing follow-up only. Fit whole candidates rather than sending
-        # an oversized batch or blindly retrying evidence that was not supplied.
-        prompt_context = {
-            "instructions": "Verify only these candidate IDs against supplied evidence. Return exactly an object keyed by candidate ID, each with outcome (supported, contradicted, insufficient_evidence) and evidence_sha256 (array of supplied hunk hashes). No new findings, commands, dispositions or prose. Model agreement is not independent proof.",
-            **context,
-        }
-        # The separate primary review ProviderRequest can have a tighter limit
-        # than the tracker used to charge the decision adapter. Respect both.
-        limit = min(work.remaining_input_bytes(), request.limits.max_prompt_bytes)
-        selected: list[dict] = []
-        for packet in verify:
-            proposed = canonical({**prompt_context, "candidates": [*selected, packet]})
-            if len(proposed.encode("utf-8")) <= limit:
-                selected.append(packet)
-            else:
+    verification_budget_held = 0
+    prompt_context = {
+        "instructions": "Verify only these candidate IDs against supplied evidence. Return exactly an object keyed by candidate ID, each with outcome (supported, contradicted, insufficient_evidence) and evidence_sha256 (array of supplied hunk hashes). No new findings, commands, dispositions or prose. Model agreement is not independent proof.",
+        **context,
+    }
+    prompt_cap = min(request.limits.max_prompt_bytes, tracker.budget.max_prompt_bytes)
+    batches = _verification_batches(verify, prompt_context, prompt_cap, work, records)
+    for selected, prompt in batches:
+        if not selected:
+            if prompt == DecisionReason.PACKET.value:
                 verification_did_not_fit += 1
-                record = records[int(packet["candidate_id"][1:])]
-                record["action"] = "human_review"
-                record["verification"] = "unavailable"
-        verify = selected
-    if verify:
-        prompt = canonical({**prompt_context, "candidates": verify})
-        before = work.calls
-        try:
-
-            def send(timeout: float, maximum: int) -> str:
-                return review_provider.complete(
-                    ProviderRequest(
-                        prompt=prompt,
-                        model=(request.model or review_provider.model)
-                        if getattr(review_provider, "allow_model_override", True)
-                        else review_provider.model,
-                        max_prompt_bytes=min(
-                            request.limits.max_prompt_bytes,
-                            tracker.budget.max_prompt_bytes,
-                        ),
-                        max_response_bytes=maximum,
-                        max_output_tokens=1024,
-                        timeout_seconds=timeout,
-                        limits=request.limits,
-                    )
-                ).text
-
-            value = strict_json(work.execute(prompt, send))
-            if not isinstance(value, dict) or set(value) != {
-                p["candidate_id"] for p in verify
-            }:
-                raise ReviewInputError("verification candidate inventory conflicts")
-            for packet in verify:
-                answer = value[packet["candidate_id"]]
-                if (
-                    not isinstance(answer, dict)
-                    or set(answer) != {"outcome", "evidence_sha256"}
-                    or answer["outcome"]
-                    not in {"supported", "contradicted", "insufficient_evidence"}
-                    or not isinstance(answer["evidence_sha256"], list)
-                    or len(answer["evidence_sha256"]) > 8
-                    or any(
-                        not isinstance(h, str)
-                        or h not in {e["sha256"] for e in packet["evidence"]}
-                        for h in answer["evidence_sha256"]
-                    )
-                ):
-                    raise ReviewInputError("verification evidence is invalid")
-            for packet in verify:
-                answer = value[packet["candidate_id"]]
-                record = records[int(packet["candidate_id"][1:])]
-                record["verification"] = answer["outcome"]
-                record["action"] = (
-                    "continue"
-                    if answer["outcome"] == "supported" and answer["evidence_sha256"]
-                    else "human_review"
-                )
-        except (ProviderError, ReviewInputError, ValueError, TypeError):
-            for packet in verify:
-                record = records[int(packet["candidate_id"][1:])]
-                record["action"] = "human_review"
-                record["verification"] = "unavailable"
-        verification_called = work.calls > before
+            else:
+                verification_budget_held += 1
+            continue
+        _verify_batch(
+            selected, prompt, request, review_provider, work, records, prompt_cap
+        )
+    verification_called = work.calls > verification_start
     decisions_complete = all(
         r["action"] in {"continue", "optional_suggestion"} for r in records
     )
@@ -454,6 +572,11 @@ def run_decisions(
         summary += (
             f" Complete verification evidence did not fit for "
             f"{verification_did_not_fit} candidate(s)."
+        )
+    if verification_budget_held:
+        summary += (
+            f" Remaining verification input budget could not fit "
+            f"{verification_budget_held} candidate(s)."
         )
     try:
         return replace(

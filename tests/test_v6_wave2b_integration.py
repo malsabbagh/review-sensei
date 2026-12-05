@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import difflib
 import hashlib
 import io
 import json
@@ -13,11 +14,13 @@ import urllib.parse
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
 
+from review_sensei_github import v6_pilot_runner
 from review_sensei_github.cli import main as github_cli
 from review_sensei_github.errors import GitHubResponseTooLargeError
 from review_sensei_github.http import GitHubHttp
@@ -78,9 +81,11 @@ from review_sensei_github.v6_workflow_event import resolve_workflow_event
 
 from review_sensei.bounded_evidence import evidence_manifest, partition_evidence
 from review_sensei.context import finding_lifecycle_for_comment
+from review_sensei.decision_provider import canonical
 from review_sensei.human_assessment import finding_instance_fingerprint
 from review_sensei.models import ProviderResponse, ReviewComment, ReviewResult
 from review_sensei.presentation import assign_finding_identifiers
+from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.validation import DEFAULT_REVIEW_LIMITS
 from tests.test_v6_one_writer_runner import (
     APP_ID,
@@ -572,6 +577,178 @@ class _Wave2BHarness(unittest.TestCase):
                     }
                 )
         return fps
+
+
+class V6DecisionWholeFileEvidenceTests(_Wave2BHarness):
+    def _exercise_file_level_finding(self, *, line_bytes: int, split: bool) -> None:
+        path = "src/split.py"
+        old = ['first = ""\n', *[f"# filler {n}\n" for n in range(43)], 'last = ""\n']
+        new = [
+            'first = "START_MARKER' + "x" * line_bytes + '"\n',
+            *old[1:-1],
+            'last = "END_MARKER' + "y" * line_bytes + '"\n',
+        ]
+        self.reassessment_base = {path: "".join(old)}
+        self.reassessment_head = {path: "".join(new)}
+        patch_text = "".join(list(difflib.unified_diff(old, new))[2:])
+        self.files = [{"filename": path, "status": "modified", "patch": patch_text}]
+        (self.tmp / ".reviewsensei.yml").write_text(
+            "schema: 1\n"
+            "inference:\n"
+            "  backend: cloud-ollama\n"
+            "  model: fixture-review\n"
+            "decision:\n"
+            "  enabled: true\n"
+            "  provider: cloud-ollama\n"
+            "  model: clef\n"
+            "  allow_remote: true\n"
+            "  api_key_env: OLLAMA_API_KEY\n"
+            "github:\n"
+            "  writes: true\n"
+            "  reviews: auto-approve\n"
+            "advanced:\n"
+            "  review_work:\n"
+            "    mode: unified\n"
+            "    batch_prompt_bytes: 20000\n",
+            encoding="utf-8",
+        )
+        primary = []
+        decisions = []
+        followups = []
+        finding = {
+            "path": path,
+            "side": "FILE",
+            "body": "The changed file opens a pair but lacks its matching end marker.",
+            "severity": "high",
+            "blocking": True,
+        }
+
+        def review(request, **kwargs):
+            self.assertEqual(request.full_url, "https://ollama.com/api/generate")
+            prompt = json.loads(request.data)["prompt"]
+            if "Verify only these candidate IDs" in prompt:
+                [packet] = json.loads(prompt)["candidates"]
+                followups.append(packet)
+                response = {
+                    packet["candidate_id"]: {
+                        "outcome": "supported",
+                        "evidence_sha256": [e["sha256"] for e in packet["evidence"]],
+                    },
+                }
+            else:
+                start = '+first = "START_MARKER' in prompt
+                end = '+last = "END_MARKER' in prompt
+                primary.append((start, end))
+                response = {
+                    "summary": "Synthetic file-level finding",
+                    "comments": [finding] if start else [],
+                }
+            return io.BytesIO(
+                canonical(
+                    {
+                        "model": "fixture-review",
+                        "done": True,
+                        "done_reason": "stop",
+                        "response": canonical(response),
+                    }
+                ).encode()
+            )
+
+        def decide(request, **kwargs):
+            self.assertEqual(request.full_url, "https://ollama.com/v1/systemone")
+            wire = json.loads(request.data)
+            decisions.append(wire)
+            picks = {
+                "kind": "behavioral_defect",
+                "evidence": "supported",
+                "next": "verify_further",
+                "duplicate": "different_concern",
+            }
+            answers = {}
+            for name, query in wire["questions"].items():
+                choice = picks[name.rsplit("_", 1)[1]]
+                answers[name] = {
+                    "type": "choice",
+                    "choice": choice,
+                    "confidence": 1.0,
+                    "probabilities": {c: float(c == choice) for c in query["criteria"]},
+                }
+            return io.BytesIO(
+                canonical(
+                    {
+                        "model": "clef",
+                        "answers": answers,
+                        "usage": {"input_tokens": 5, "output_tokens": 1},
+                    }
+                ).encode()
+            )
+
+        git = v6_pilot_runner.UrllibGitHubTransport(token="fixture")
+        original_read = self.pr.handle_wf
+
+        def workflow_read(call):
+            if "/compare/" in call["path"] or "/git/" in call["path"]:
+                return git.request(**call)
+            return original_read(call)
+
+        self.pr.handle_wf = workflow_read
+        with (
+            patch.dict(os.environ, {"OLLAMA_API_KEY": "fixture"}),
+            patch(
+                "review_sensei.providers.registry.OllamaProvider",
+                partial(OllamaProvider, opener=review),
+            ),
+            patch(
+                "review_sensei.providers.decision.build_opener",
+                return_value=SimpleNamespace(open=decide),
+            ),
+        ):
+            _, outcome = self._invoke_cli("pull_request")
+        self.assertIsNone(outcome.get("approval_review_id"))
+        results = [
+            record
+            for comment in self.pr.comments
+            for record in extract_v6_record_markers(comment["body"])
+            if isinstance(record, UnresolvedResultRecord)
+            and record.pr_head_sha == HEAD_A
+        ]
+        self.assertEqual(
+            len(results), 1, (outcome, primary, (self.tmp / "summary").read_text())
+        )
+        [result] = results
+        [payload] = result.findings_payload
+        self.assertTrue(payload["findings"][0]["blocking"])
+        receipt = payload["decision_pass"]
+        [candidate] = receipt["candidates"]
+        if split:
+            self.assertEqual(primary, [(True, False), (False, True)])
+            self.assertEqual((decisions, followups), ([], []))
+            self.assertEqual(receipt["status"], "incomplete")
+            [partial_batch] = [
+                record
+                for comment in self.pr.comments
+                for record in extract_v6_record_markers(comment["body"])
+                if isinstance(record, BatchOutputRecord)
+                and record.decision_pass
+                and record.decision_pass["status"] == "incomplete"
+            ]
+            self.assertEqual(
+                partial_batch.decision_pass["unprocessed_reasons"],
+                {"analysis_incomplete": 1},
+            )
+            self.assertEqual(candidate["action"], "human_review")
+        else:
+            self.assertEqual(primary, [(True, True)])
+            self.assertEqual(len(decisions), 1)
+            [followup] = followups
+            self.assertEqual(len(followup["evidence"]), 2)
+            self.assertEqual(candidate["verification"], "supported")
+
+    def test_split_file_refuses_a_file_level_verdict_on_one_hunk(self) -> None:
+        self._exercise_file_level_finding(line_bytes=10_500, split=True)
+
+    def test_whole_file_keeps_both_hunks_in_targeted_verification(self) -> None:
+        self._exercise_file_level_finding(line_bytes=4_500, split=False)
 
 
 class V6Wave2BIntegrationTests(_Wave2BHarness):

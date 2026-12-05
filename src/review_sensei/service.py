@@ -545,10 +545,13 @@ class ReviewService:
         """Bind reusable coverage to the complete request and public execution identity."""
         from .evidence import evidence_digest
 
+        scope_request = asdict(replace(request, metadata=dict(request.metadata)))
+        if request.decision_whole_diff_paths is None:
+            scope_request.pop("decision_whole_diff_paths")
         return evidence_digest(
             {
                 "domain": "reviewsensei:partial-continuation-scope:v1",
-                "request": asdict(replace(request, metadata=dict(request.metadata))),
+                "request": scope_request,
                 "stages": [asdict(stage) for stage in self.stages],
                 "routing": [
                     {

@@ -536,6 +536,10 @@ class ReviewRequest:
     work_policy_digest: str | None = None
     verified_mirrors: tuple[VerifiedMirrorAttestation, ...] = ()
 
+    # Trusted host restriction: None means that the request owns its full diff.
+    # A batched host instead lists paths with all original hunks in this request.
+    decision_whole_diff_paths: tuple[str, ...] | None = None
+
     def __post_init__(self) -> None:
         if not isinstance(self.diff, str) or not self.diff.strip():
             raise ReviewInputError("diff must be a non-empty string")
