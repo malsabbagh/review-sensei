@@ -153,13 +153,17 @@ original order under the 16-question and 16 KiB UTF-8 **state** bounds and the
 remaining input allowance for the exact built-in adapter payload. A group that
 cannot fit is split before dispatch. Identical reviewed hunks shared by
 multiple candidates in the same file can be sent once, with exact hash
-references. Unrelated hunks and each candidate's evidence list are preserved.
-The host measures the next request again after actual bytes are charged. This is not a change in PR-size policy or a
-provider token-count estimate.
+references. Unrelated hunks and each candidate's evidence list are preserved,
+including missing-evidence caveats. The host measures the next request again
+after actual bytes are charged. This does not change the PR-size policy and is
+not a provider token-count estimate.
 
 For a line finding, use the exact reviewed hunk anchored on that side. For a
 file-level finding, use all reviewed hunks for its one unambiguous file, not an
-invented anchor. An unanchored line or unavailable diff remains pending. If a
+invented anchor. In hosted V6 the immutable file inventory must show that the
+same batch contains every original hunk; a split or fragmented file cannot get
+a file-level decision from a partial view. Line findings remain scoped to their
+anchored hunk. An unanchored line or unavailable diff remains pending. If a
 single complete candidate still cannot fit, it remains pending; the host does
 not substitute a model summary for the missing joint evidence. Later candidates
 can still run. Unprocessed candidates stay visible and the review stays partial.

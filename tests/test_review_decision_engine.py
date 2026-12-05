@@ -324,6 +324,7 @@ class ReviewDecisionEngineTests(unittest.TestCase):
         [group] = decision.requests
         state = json.loads(group.state)
         [shared_hash] = state["shared_reviewed_diff_hunks"]
+        self.assertIn("independent_behavioral_verification", state["missing"])
         shared_text = state["shared_reviewed_diff_hunks"][shared_hash]
         self.assertIn("é" * 6_300, shared_text)
         for packet in state["candidates"][:3]:

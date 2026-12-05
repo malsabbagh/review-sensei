@@ -81,7 +81,11 @@ def _packets(
         candidate_id = f"c{index:04d}"
         records = [f for f in analysis.file_records if comment.path in f.coverage_paths]
         hunks = []
-        if len(records) == 1:
+        whole_paths = request.decision_whole_diff_paths
+        file_evidence_is_complete = (
+            comment.side != "FILE" or whole_paths is None or comment.path in whole_paths
+        )
+        if len(records) == 1 and file_evidence_is_complete:
             # A file-level finding has no trustworthy line anchor. Use the entire
             # exact reviewed file diff, not a guessed hunk or a model summary.
             hunks = [
@@ -162,6 +166,7 @@ def _decision_state(batch: list[dict], context: dict) -> str:
     if not shared:
         return inline
     candidates = []
+    common_missing = batch[0]["missing"]
     for packet in batch:
         path = packet["original"]["path"]
         candidate = {
@@ -174,6 +179,8 @@ def _decision_state(batch: list[dict], context: dict) -> str:
                 for e in packet["evidence"]
             ],
         }
+        if packet["missing"] != common_missing:
+            candidate["missing"] = packet["missing"]
         if packet["matches"]:
             candidate["matches"] = [m["candidate_id"] for m in packet["matches"]]
         if packet["prior_matches"]:
@@ -184,9 +191,10 @@ def _decision_state(batch: list[dict], context: dict) -> str:
         {
             "scope_sha256": digest(context),
             "shared_reviewed_diff_hunks": shared,
+            "missing": common_missing,
             "shared_evidence_rule": (
-                "String evidence items key exact hunks above. Assess only the "
-                "candidate's evidence; abstain if it cannot establish the claim."
+                "String evidence items key shared hunks. Use only candidate evidence; "
+                "abstain when insufficient."
             ),
             "candidates": candidates,
         }
