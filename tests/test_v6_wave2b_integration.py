@@ -41,6 +41,7 @@ from review_sensei_github.v6_fresh_analysis import (
     _load_trusted_configuration,
     _review_result_to_unresolved_payload,
     compute_trusted_policy_and_config_digests,
+    execute_v6_batch,
     filtered_hosted_environ,
 )
 from review_sensei_github.v6_maintainer_commands import (
@@ -83,8 +84,11 @@ from review_sensei_github.v6_workflow_event import resolve_workflow_event
 from review_sensei.bounded_evidence import evidence_manifest, partition_evidence
 from review_sensei.context import finding_lifecycle_for_comment
 from review_sensei.decision_provider import canonical
+from review_sensei.diff import analyze_diff
+from review_sensei.errors import ReviewInputError
 from review_sensei.human_assessment import finding_instance_fingerprint
 from review_sensei.models import ProviderResponse, ReviewComment, ReviewResult
+from review_sensei.planning import plan_work
 from review_sensei.presentation import assign_finding_identifiers
 from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.validation import DEFAULT_REVIEW_LIMITS
@@ -3630,6 +3634,120 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         )
         self.assertEqual(ms_count_before, ms_count_after)
         self.assertEqual(len(self.pr.reviews), reviews_before)
+
+
+class V6MixedFragmentDiscoveryTests(_Wave2BHarness):
+    def test_split_sections_and_intact_hunk_preserve_complete_batch_evidence(
+        self,
+    ) -> None:
+        unchanged = "".join(f"keep {i}\n" for i in range(10))
+        # Two long insertions split the first hunk. The unchanged lines separate
+        # the short replacement into its own intact hunk.
+        inserted = "".join(
+            f"{i} " + ("x" * 8000 if i < 2 else "y") + "\n" for i in range(8)
+        )
+        self.reassessment_base = {"mixed.txt": unchanged + "old\n"}
+        self.reassessment_head = {
+            "mixed.txt": inserted + unchanged + "new\n",
+            "other.txt": "ordinary\n",
+        }
+        self.files = [
+            {"filename": "mixed.txt", "status": "modified"},
+            {"filename": "other.txt", "status": "added"},
+        ]
+        (self.tmp / ".reviewsensei.yml").write_text(
+            "schema: 1\ninference:\n  backend: local-ollama\n  model: fixture\n"
+            "github:\n  writes: true\n  reviews: auto-approve\n"
+            "advanced:\n  review_work:\n    mode: unified\n    batch_prompt_bytes: 20000\n",
+            encoding="utf-8",
+        )
+        git = v6_pilot_runner.UrllibGitHubTransport()
+        original_read = self.pr.handle_wf
+
+        def workflow_read(call):
+            if "/compare/" in call["path"] or "/git/" in call["path"]:
+                return git.request(**call)
+            return original_read(call)
+
+        self.pr.handle_wf = workflow_read
+        response = ProviderResponse(
+            text='{"summary":"Reviewed","comments":[]}', provider="ollama"
+        )
+        with (
+            patch.object(OllamaProvider, "complete", return_value=response) as send,
+            patch(
+                "review_sensei_github.v6_recovery_engine.execute_v6_batch",
+                wraps=execute_v6_batch,
+            ) as executions,
+            patch("review_sensei.discovery_work.plan_work", wraps=plan_work) as plans,
+        ):
+            rc, outcome = self._invoke_cli("pull_request")
+            self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
+            [first, mixed] = executions.call_args_list
+            context, batch = mixed.args
+            self.assertEqual(context.non_text_changes, ())
+            parent = "mixed.txt#h1:1,3+1,11:e76516dc8123a350"
+            self.assertEqual(first.args[1].primary_hunk_ids, (parent + "#s0",))
+            self.assertEqual(
+                batch.primary_hunk_ids,
+                (
+                    parent + "#s1",
+                    parent + "#s2",
+                    parent + "#s3",
+                    "mixed.txt#h2:8,4+16,4:79aca08cb4535c41",
+                    "other.txt#h1:0,0+1,1:acf971f1bfc39719",
+                ),
+            )
+            self.assertEqual(
+                hashlib.sha256(batch.diff_text.encode()).hexdigest(),
+                "7a46e18ef0fc0f125ea6784bbb56bdcbe812eb441eeb3a2a9ed90f93e8b0e07a",
+            )
+            sections = analyze_diff(batch.diff_text).file_records
+            self.assertEqual(
+                [r.canonical_path for r in sections], ["mixed.txt"] * 4 + ["other.txt"]
+            )
+            self.assertEqual(
+                context.discovery_hunk_records[batch.diff_sha256],
+                tuple(
+                    hashlib.sha256(r.text.encode()).hexdigest() for r in sections[:4]
+                ),
+            )
+            [combined] = [
+                call for call in plans.call_args_list if len(call.args[1].records) == 5
+            ]
+            self.assertCountEqual(
+                [
+                    (r.diff, r.provenance, r.supplied_complete)
+                    for r in combined.args[1].records
+                ],
+                [(r.text, "discovery-hunk", False) for r in sections[:4]]
+                + [(sections[4].text, "canonical-diff", True)],
+            )
+            for section in sections:
+                self.assertIn(section.text, send.call_args.args[0].prompt)
+            terminals = [
+                record
+                for comment in self.pr.comments
+                for record in extract_v6_record_markers(comment["body"])
+                if isinstance(record, BatchOutputRecord)
+            ]
+            self.assertCountEqual(
+                [(r.batch_id, r.hunk_ids_reviewed, r.review_status) for r in terminals],
+                [
+                    (b.batch_id, b.primary_hunk_ids, "complete")
+                    for b in context.planned_batches
+                ],
+            )
+            # Copying every authentic section under the old batch ID, in a
+            # different order, must still reject the conflicting same-path records.
+            forged = replace(
+                batch, diff_text="".join(r.text for r in reversed(sections))
+            )
+            with self.assertRaisesRegex(
+                ReviewInputError, "evidence record paths conflict"
+            ):
+                execute_v6_batch(context, forged, remaining_provider_calls=1)
+            self.assertEqual(send.call_count, 2)
 
 
 if __name__ == "__main__":

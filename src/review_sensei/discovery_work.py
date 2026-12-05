@@ -419,6 +419,7 @@ def discover(
         tracker.discovery_call_limit // max(1, active_stage_count),
     )
     skipped_applicable_stage = False
+    hunk_record_digests = frozenset(request.discovery_hunk_record_digests)
     for stage in service.stages:
         categories = tuple(
             category
@@ -562,7 +563,14 @@ def discover(
             has_reviewed_hunks = any(
                 h.index in prior_reviewed_hunks for h in record.hunks
             )
-            if (probe.batches and not has_reviewed_hunks) or not record.hunks:
+            # A host-authenticated section of a split file is hunk evidence even
+            # when that section alone fits the whole-file probe.
+            verified_hunk_section = (
+                bool(hunk_record_digests) and whole.patch_sha256 in hunk_record_digests
+            )
+            if not record.hunks or (
+                probe.batches and not has_reviewed_hunks and not verified_hunk_section
+            ):
                 evidence.append(whole)
                 requirements.append(requirement)
             else:
