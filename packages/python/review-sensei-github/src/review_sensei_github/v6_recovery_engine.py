@@ -56,6 +56,15 @@ from .v6_credential_matrix import (
     RepositoryVisibility,
     authorize_v6_endpoint_credential,
 )
+from .v6_deferred_decision import (
+    DeferredCheckpointWriteError,
+    DeferredDecisionPassOutcome,
+    build_deferred_origin_record,
+    deferred_decision_call_summary,
+    deferred_decision_prefix,
+    has_defer_eligible_candidates,
+    run_deferred_decision_pass,
+)
 from .v6_finding_history import (
     PriorFinding,
     PriorFindingResolution,
@@ -1383,14 +1392,29 @@ def _summarize_operation_provider_calls(
     known_sum = sum(recorded_calls_by_key.values())
     # Batch-window accounting is intentionally batch-only. An already retained
     # result is reused before the engine ever considers additional batch work.
-    post_calls, post_unknown = (
-        _retained_post_batch_cost(collected, operation_id)
-        if plan_sha256 is None
-        else (0, False)
+    deferred_calls, deferred_unknown, _ = deferred_decision_call_summary(
+        collected.assessment_parts, operation_id
     )
-    known_sum += post_calls
-    if unknown_dispatch_keys or post_unknown:
-        return None, True, known_sum + len(unknown_dispatch_keys)
+    if plan_sha256 is None:
+        post_calls, post_unknown = _retained_post_batch_cost(collected, operation_id)
+        has_retained_result = any(
+            r.operation_id == operation_id for r in collected.unresolved_results
+        ) or any(r.operation_id == operation_id for r in collected.result_manifests)
+        # Retained results already record deferred_total_calls + verify_calls in _POST_BATCH_CALLS.
+        known_sum += (
+            max(post_calls, deferred_calls)
+            if has_retained_result
+            else post_calls + deferred_calls
+        )
+    else:
+        post_calls, post_unknown = 0, False
+        known_sum += deferred_calls
+    if unknown_dispatch_keys or post_unknown or deferred_unknown:
+        return (
+            None,
+            True,
+            known_sum + len(unknown_dispatch_keys) + (1 if deferred_unknown else 0),
+        )
     return known_sum, False, known_sum
 
 
@@ -6136,14 +6160,32 @@ class V6RecoveryEngine:
             and witnessed.get((d.operation_id, d.plan_sha256, d.batch_id, d.attempt))
             is None
         )
-        if unresolved_holds or pending_dispatches:
+        pending_deferred_intents: list[str] = []
+        prior_ops = {
+            o.operation_id
+            for o in collected.owners
+            if o.generation == effective_old_gen
+            and o.operation_id not in superseded_analysis_operations
+        }
+        for prior_op in sorted(prior_ops):
+            _, _, unconfirmed_ids = deferred_decision_call_summary(
+                collected.assessment_parts, prior_op
+            )
+            pending_deferred_intents.extend(unconfirmed_ids)
+        if unresolved_holds or pending_dispatches or pending_deferred_intents:
             blocker = (
                 "unresolved_durable_hold"
                 if unresolved_holds
-                else "ambiguous_batch_inference_outcome"
+                else (
+                    "ambiguous_deferred_decision_outcome"
+                    if pending_deferred_intents and not pending_dispatches
+                    else "ambiguous_batch_inference_outcome"
+                )
             )
-            missing = tuple(h.record_id for h in unresolved_holds) + tuple(
-                d.record_id for d in pending_dispatches
+            missing = (
+                tuple(h.record_id for h in unresolved_holds)
+                + tuple(d.record_id for d in pending_dispatches)
+                + tuple(pending_deferred_intents)
             )
             write_v6_step_summary(
                 render_v6_hold_summary(
@@ -7300,6 +7342,9 @@ class V6RecoveryEngine:
             scoped_request, pr_head_sha=context.head_sha
         )
         batch_results_by_id: dict[str, Any] = {}
+        outputs_by_id: dict[str, BatchOutputRecord] = {}
+        session_deferred_parts: list[ReassessmentPartRecord] = []
+        plan_sha256_for_deferred: str = ""
         run_timeout_ms = (
             context.review_deadline_seconds * 1000
             if context.review_deadline_seconds is not None
@@ -7368,6 +7413,7 @@ class V6RecoveryEngine:
                 )
 
             plan_sha256 = canonical_sha256(record_to_dict(plan_rec))
+            plan_sha256_for_deferred = plan_sha256
             planned_by_id = {b.batch_id: b for b in context.planned_batches}
             matching_dispatches = [
                 d
@@ -7392,7 +7438,6 @@ class V6RecoveryEngine:
             }
             paid = matching_attempts or matching_outputs
             settled_plan = _attempt_plan(collected, paid[0]) if paid else None
-            outputs_by_id: dict[str, BatchOutputRecord] = {}
             for out_rec in matching_outputs:
                 if out_rec.batch_id in planned_by_id:
                     expected_hunks = set(
@@ -8494,6 +8539,7 @@ class V6RecoveryEngine:
                         find_existing_cid=_find_output_cid,
                     )
                     comment_ids_by_record_id[output_rec.record_id] = ocid
+                    outputs_by_id[b.batch_id] = output_rec
                 except (
                     _AmbiguousWriteOutcomeError,
                     TimeoutError,
@@ -8523,6 +8569,81 @@ class V6RecoveryEngine:
                             operation_model_calls_unknown=op_calls_unknown,
                         ),
                     )
+                dec_settings = getattr(context.service, "decision_configuration", None)
+                if (
+                    dec_settings is not None
+                    and bool(getattr(dec_settings, "enabled", False))
+                    and has_defer_eligible_candidates(
+                        batch_res.decision_pass, batch_res.decision_origin_provenance
+                    )
+                ):
+                    origin_rec = build_deferred_origin_record(
+                        plan_sha256=plan_sha256,
+                        context=context,
+                        settings=dec_settings,
+                        operation_id=scoped_request.operation_id,
+                        batch_id=b.batch_id,
+                        batch_result=batch_res,
+                        output_record=output_rec,
+                    )
+                    if origin_rec is not None:
+                        if (
+                            self.mutation_bound.writes_attempted + 1
+                            > self.mutation_bound.max_writes
+                        ):
+                            raise MutationSanityBoundError(
+                                f"mutation sanity bound insufficient for deferred origin checkpoint "
+                                f"({self.mutation_bound.writes_attempted}+1/{self.mutation_bound.max_writes})",
+                                diagnostic="v6_mutation_sanity_bound_exceeded",
+                            )
+
+                        def _find_origin_cid(
+                            ledger: _CollectedLedger,
+                            *,
+                            expected_rid: str = origin_rec.record_id,
+                        ) -> int | None:
+                            return ledger.comment_ids_by_record_id.get(expected_rid)
+
+                        try:
+                            orig_cid = self._post_ledger_marker_with_rescan(
+                                request=scoped_request,
+                                guard=guard,
+                                prior_hint=prior_hint,
+                                record=origin_rec,
+                                effect_kind_label="deferred_decision_origin",
+                                find_existing_cid=_find_origin_cid,
+                            )
+                            comment_ids_by_record_id[origin_rec.record_id] = orig_cid
+                            session_deferred_parts.append(origin_rec)
+                        except (
+                            _AmbiguousWriteOutcomeError,
+                            TimeoutError,
+                            ConnectionError,
+                            GitHubHTTPTransientError,
+                        ):
+                            return (
+                                scoped_request,
+                                None,
+                                calls_started_this_run,
+                                owners,
+                                owner_cid,
+                                unresolved_results,
+                                result_parts,
+                                result_manifests,
+                                comment_ids_by_record_id,
+                                self._finalize_hold(
+                                    request=scoped_request,
+                                    guard=guard,
+                                    prior_hint=prior_hint,
+                                    blocker="ambiguous_write_outcome",
+                                    missing_evidence=(origin_rec.record_id,),
+                                    model_calls_started=calls_started_this_run,
+                                    operation_model_calls_total=(
+                                        None if op_calls_unknown else known_op_calls
+                                    ),
+                                    operation_model_calls_unknown=op_calls_unknown,
+                                ),
+                            )
             batch_window_calls_used = used_provider_calls
 
         if incomplete_batches:
@@ -8586,6 +8707,141 @@ class V6RecoveryEngine:
                     operation_model_calls_unknown=op_calls_unknown,
                 ),
             )
+        deferred_total_calls = 0
+        if context.planned_batches and plan_sha256_for_deferred:
+            def_prefix = deferred_decision_prefix(scoped_request.operation_id)
+            verified_deferred_parts: list[ReassessmentPartRecord] = []
+            for dpart in collected.assessment_parts:
+                if not dpart.record_id.startswith(def_prefix):
+                    continue
+                dpart_cid = comment_ids_by_record_id.get(dpart.record_id)
+                if not dpart_cid or not _exact_ledger_marker_at(
+                    collected.app_marker_comments,
+                    request=scoped_request,
+                    record=dpart,
+                    comment_id=dpart_cid,
+                ):
+                    return (
+                        scoped_request,
+                        None,
+                        calls_started_this_run,
+                        owners,
+                        owner_cid,
+                        unresolved_results,
+                        result_parts,
+                        result_manifests,
+                        comment_ids_by_record_id,
+                        self._finalize_hold(
+                            request=scoped_request,
+                            guard=guard,
+                            prior_hint=prior_hint,
+                            blocker="v6_deferred_decision_checkpoint_unverified",
+                            missing_evidence=(dpart.record_id,),
+                            model_calls_started=calls_started_this_run,
+                            operation_model_calls_total=(
+                                None if op_calls_unknown else known_op_calls
+                            ),
+                            operation_model_calls_unknown=op_calls_unknown,
+                        ),
+                    )
+                verified_deferred_parts.append(dpart)
+            verified_ids = {p.record_id for p in verified_deferred_parts}
+            for s_part in session_deferred_parts:
+                if s_part.record_id not in verified_ids:
+                    verified_deferred_parts.append(s_part)
+                    verified_ids.add(s_part.record_id)
+
+            remaining_deferred_calls = 0
+            if not op_calls_unknown and known_op_calls is not None:
+                in_window_deferred = known_op_calls + prior_window.calls
+                if batch_window_calls_used is not None:
+                    in_window_deferred = max(
+                        in_window_deferred, batch_window_calls_used
+                    )
+                remaining_deferred_calls = max(
+                    0, prior_window.call_limit - in_window_deferred
+                )
+
+            def _persist_deferred_part(part_rec: ReassessmentPartRecord) -> int:
+                if (
+                    self.mutation_bound.writes_attempted + 1
+                    > self.mutation_bound.max_writes
+                ):
+                    raise MutationSanityBoundError(
+                        f"mutation sanity bound insufficient for deferred decision part "
+                        f"({self.mutation_bound.writes_attempted}+1/{self.mutation_bound.max_writes})",
+                        diagnostic="v6_mutation_sanity_bound_exceeded",
+                    )
+                try:
+                    pcid = self._post_ledger_marker_with_rescan(
+                        request=scoped_request,
+                        guard=guard,
+                        prior_hint=prior_hint,
+                        record=part_rec,
+                        effect_kind_label="deferred_decision_part",
+                        find_existing_cid=lambda snap: (
+                            snap.comment_ids_by_record_id.get(part_rec.record_id)
+                        ),
+                    )
+                except (
+                    _AmbiguousWriteOutcomeError,
+                    TimeoutError,
+                    ConnectionError,
+                    GitHubHTTPTransientError,
+                ) as exc:
+                    raise DeferredCheckpointWriteError(str(exc)) from exc
+                comment_ids_by_record_id[part_rec.record_id] = pcid
+                return pcid
+
+            deferred_outcome: DeferredDecisionPassOutcome = run_deferred_decision_pass(
+                context=context,
+                plan_sha256=plan_sha256_for_deferred,
+                operation_id=scoped_request.operation_id,
+                batch_results=ordered_batch_results,
+                outputs_by_id=outputs_by_id,
+                remaining_review_calls=remaining_deferred_calls,
+                verify_deadline_ms=verify_deadline_ms,
+                now_fn=self.now_fn,
+                existing_parts=verified_deferred_parts,
+                persist_part=_persist_deferred_part,
+            )
+            if deferred_outcome.new_calls > 0:
+                calls_started_this_run += deferred_outcome.new_calls
+                if known_op_calls is not None and not op_calls_unknown:
+                    known_op_calls += deferred_outcome.new_calls
+                pause_accounting["run_calls"] = calls_started_this_run
+                pause_accounting["op_calls_total"] = known_op_calls
+                pause_accounting["op_calls_unknown"] = op_calls_unknown
+            if deferred_outcome.hold_blocker is not None:
+                if deferred_outcome.hold_calls_unknown:
+                    op_calls_unknown = True
+                    pause_accounting["op_calls_unknown"] = True
+                return (
+                    scoped_request,
+                    None,
+                    calls_started_this_run,
+                    owners,
+                    owner_cid,
+                    unresolved_results,
+                    result_parts,
+                    result_manifests,
+                    comment_ids_by_record_id,
+                    self._finalize_hold(
+                        request=scoped_request,
+                        guard=guard,
+                        prior_hint=prior_hint,
+                        blocker=deferred_outcome.hold_blocker,
+                        missing_evidence=deferred_outcome.hold_missing_evidence,
+                        model_calls_started=calls_started_this_run,
+                        operation_model_calls_total=(
+                            None if op_calls_unknown else known_op_calls
+                        ),
+                        operation_model_calls_unknown=op_calls_unknown,
+                    ),
+                )
+            ordered_batch_results = list(deferred_outcome.batch_results)
+            deferred_total_calls = deferred_outcome.total_calls
+
         merged_result = merge_and_admit_v6_batch_results(context, ordered_batch_results)
         assessments: dict[str, PriorFindingResolution] = {}
         verify_calls = 0
@@ -8625,7 +8881,10 @@ class V6RecoveryEngine:
         )
         # Reuse the existing checksummed inline/manifest result: no second
         # charge, API write, client-side cache or ledger schema on restart.
-        raw_digests = (*raw_digests, f"{_POST_BATCH_CALLS}{verify_calls}")
+        raw_digests = (
+            *raw_digests,
+            f"{_POST_BATCH_CALLS}{deferred_total_calls + verify_calls}",
+        )
         findings_tuple = tuple(dict(entry) for entry in raw_findings)
         persisted_collected = replace(
             collected,

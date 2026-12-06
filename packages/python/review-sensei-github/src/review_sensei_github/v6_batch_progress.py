@@ -257,6 +257,8 @@ def run_batch_pass(
     tracker.started -= max(0.0, tracker.budget.timeout_ms / 1000 - seconds_left)
     result_before = prior.result if prior else None
     compact = bool(prior and prior.compact_output)
+    from .v6_deferred_decision import decision_deadline_run_kwargs
+
     try:
         reviewed_before = (
             _verified_units(result_before, request) if result_before else set()
@@ -266,6 +268,11 @@ def run_batch_pass(
             tracker=tracker,
             prior_partial=result_before,
             compact_summary=compact,
+            **decision_deadline_run_kwargs(
+                service.run,
+                wall_clock_ms=lambda: int(window.now() * 1000),
+                outer_deadline_ms=window.deadline_ms,
+            ),
         )
     except ReviewInputError as exc:
         raise BatchProgressError(

@@ -1,0 +1,1560 @@
+"""Durable post-discovery deferred Decision pass with per-request ledger checkpoints."""
+
+from __future__ import annotations
+
+import inspect
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any
+
+from review_sensei.budgets import MAX_TOTAL_OUTPUT_BYTES, MAX_TOTAL_PROMPT_BYTES
+from review_sensei.decision_configuration import DecisionConfiguration
+from review_sensei.decision_diagnostics import (
+    DecisionAnswerError,
+    DecisionReason,
+    DecisionUnavailable,
+)
+from review_sensei.decision_execution import DecisionExecution
+from review_sensei.decision_provider import canonical, digest
+from review_sensei.errors import ProviderError, ReviewInputError
+from review_sensei.models import (
+    ProviderRequest,
+    ReviewComment,
+    ReviewResult,
+)
+from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
+from review_sensei.review_decision import (
+    apply_decision_response_to_records,
+    build_authenticated_packets,
+    build_decision_context,
+    build_verification_prompt_context,
+    decision_route_input_limit,
+    parse_and_apply_verification_response,
+    plan_authenticated_decision_batches,
+    plan_verification_batches,
+    withhold_verification,
+)
+from review_sensei.review_decision_contract import (
+    ReviewDecisionProvider,
+    ReviewDecisionRequest,
+)
+from review_sensei.review_decision_receipt import (
+    MAX_RECEIPT_BYTES,
+    canonical_decision_receipt,
+)
+from review_sensei.validation import DEFAULT_REVIEW_LIMITS
+
+from .v6_decision_evidence import (
+    AuthenticatedBatchCoverage,
+    verify_and_assemble_candidate_evidence,
+)
+from .v6_recovery_ledger import (
+    BatchOutputRecord,
+    ReassessmentPartRecord,
+    canonical_sha256,
+    record_to_dict,
+)
+
+if TYPE_CHECKING:
+    from .v6_fresh_analysis import V6FreshAnalysisContext, V6PlannedBatch
+
+
+class DeferredCheckpointWriteError(RuntimeError):
+    """Raised when persisting a deferred-decision checkpoint had an uncertain outcome."""
+
+
+def decision_deadline_run_kwargs(
+    run_fn: Any,
+    *,
+    wall_clock_ms: Callable[[], int] | None,
+    outer_deadline_ms: int | None,
+) -> dict[str, Any]:
+    """Pass Decision origin-deadline kwargs only when ``run_fn`` accepts them."""
+    try:
+        params = inspect.signature(run_fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    accepts_var_kw = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    out: dict[str, Any] = {}
+    if wall_clock_ms is not None and (accepts_var_kw or "wall_clock_ms" in params):
+        out["wall_clock_ms"] = wall_clock_ms
+    if outer_deadline_ms is not None and (
+        accepts_var_kw or "outer_deadline_ms" in params
+    ):
+        out["outer_deadline_ms"] = outer_deadline_ms
+    return out
+
+
+def deferred_decision_prefix(operation_id: str) -> str:
+    """Return the disjoint ReassessmentPartRecord ID prefix for ``operation_id``."""
+    return f"deferred-decision:{operation_id}:"
+
+
+def deferred_decision_call_summary(
+    assessment_parts: Sequence[ReassessmentPartRecord],
+    operation_id: str,
+) -> tuple[int, bool, tuple[str, ...]]:
+    """Summarize confirmed and unconfirmed deferred-decision provider calls for an op."""
+    prefix = deferred_decision_prefix(operation_id)
+    intents: dict[tuple[str, int, str], ReassessmentPartRecord] = {}
+    outcomes: dict[tuple[str, int, str], ReassessmentPartRecord] = {}
+    for rec in assessment_parts:
+        if not rec.record_id.startswith(prefix):
+            continue
+        payload = rec.part_payload
+        kind = payload.get("kind")
+        if kind == "intent":
+            key = _request_key(payload)
+            if key is not None:
+                intents[key] = rec
+        elif kind == "outcome":
+            key = _request_key(payload)
+            if key is not None:
+                outcomes[key] = rec
+
+    confirmed_calls = 0
+    unconfirmed: list[str] = []
+    for key, intent in intents.items():
+        outcome = outcomes.get(key)
+        if outcome is None or outcome.binding != intent.binding:
+            unconfirmed.append(intent.record_id)
+            continue
+        charge = outcome.part_payload.get("actual_charge")
+        calls = charge.get("calls") if isinstance(charge, Mapping) else None
+        if type(calls) is not int or calls < 0:
+            unconfirmed.append(intent.record_id)
+            continue
+        confirmed_calls += calls
+    return confirmed_calls, bool(unconfirmed), tuple(unconfirmed)
+
+
+def _request_key(payload: Mapping[str, Any]) -> tuple[str, int, str] | None:
+    batch_id = payload.get("originating_batch_id")
+    seq = payload.get("request_seq")
+    req_digest = payload.get("request_digest")
+    if (
+        isinstance(batch_id, str)
+        and batch_id
+        and type(seq) is int
+        and seq >= 0
+        and isinstance(req_digest, str)
+        and len(req_digest) >= 12
+    ):
+        return (batch_id, seq, req_digest[:12])
+    return None
+
+
+@dataclass(frozen=True)
+class DeferredDecisionPassOutcome:
+    """Result and durable accounting from the post-discovery deferred Decision pass."""
+
+    batch_results: tuple[ReviewResult, ...]
+    new_calls: int = 0
+    replayed_calls: int = 0
+    total_calls: int = 0
+    hold_blocker: str | None = None
+    hold_missing_evidence: tuple[str, ...] = ()
+    hold_calls_unknown: bool = False
+
+
+def _batch_has_complete_coverage(result: ReviewResult) -> bool:
+    if result.review_status == "complete":
+        return True
+    if result.review_status != "partial":
+        return False
+    if (
+        result.persistence_status is None
+        and (result.coverage is None or result.coverage.fully_reviewed)
+        and isinstance(result.decision_pass, Mapping)
+        and result.decision_pass.get("status") == "incomplete"
+    ):
+        return True
+    return False
+
+
+def _originating_output_proof(
+    batch_id: str,
+    res: ReviewResult,
+    outputs_by_id: Mapping[str, BatchOutputRecord] | None,
+) -> tuple[str, str]:
+    out_rec = outputs_by_id.get(batch_id) if outputs_by_id else None
+    dp = dict(res.decision_pass) if res.decision_pass is not None else {}
+    if out_rec is not None:
+        return (
+            out_rec.record_id,
+            canonical_sha256(
+                {
+                    "output_record": record_to_dict(out_rec),
+                    "decision_pass": dp,
+                }
+            ),
+        )
+    return (
+        f"local-output:{batch_id}",
+        canonical_sha256({"batch_id": batch_id, "decision_pass": dp}),
+    )
+
+
+def _batch_checkpoint_binding(
+    *,
+    kind: str,
+    plan_sha256: str,
+    context: V6FreshAnalysisContext,
+    settings: DecisionConfiguration,
+    batch_id: str,
+    orig_output_record_id: str,
+    orig_output_sha256: str,
+) -> str:
+    """Compute domain-separated checkpoint binding for an origin or window record.
+
+    Keeping ``kind`` distinct prevents origin and window checkpoints sharing
+    identical inputs from colliding or substituting for one another on replay.
+    """
+    return canonical_sha256(
+        {
+            "kind": kind,
+            "plan_sha256": plan_sha256,
+            "base_sha": context.base_sha,
+            "merge_base_sha": context.merge_base_sha,
+            "head_sha": context.head_sha,
+            "policy_digest": context.policy_digest,
+            "configuration_digest": context.configuration_digest,
+            "decision_policy_digest": settings.digest(),
+            "originating_batch_id": batch_id,
+            "originating_output_record_id": orig_output_record_id,
+            "originating_output_sha256": orig_output_sha256,
+        }
+    )
+
+
+def _origin_binding(
+    *,
+    plan_sha256: str,
+    context: V6FreshAnalysisContext,
+    settings: DecisionConfiguration,
+    batch_id: str,
+    orig_output_record_id: str,
+    orig_output_sha256: str,
+) -> str:
+    return _batch_checkpoint_binding(
+        kind="deferred-decision-origin-v1",
+        plan_sha256=plan_sha256,
+        context=context,
+        settings=settings,
+        batch_id=batch_id,
+        orig_output_record_id=orig_output_record_id,
+        orig_output_sha256=orig_output_sha256,
+    )
+
+
+def _window_binding(
+    *,
+    plan_sha256: str,
+    context: V6FreshAnalysisContext,
+    settings: DecisionConfiguration,
+    batch_id: str,
+    orig_output_record_id: str,
+    orig_output_sha256: str,
+) -> str:
+    return _batch_checkpoint_binding(
+        kind="deferred-decision-window-v1",
+        plan_sha256=plan_sha256,
+        context=context,
+        settings=settings,
+        batch_id=batch_id,
+        orig_output_record_id=orig_output_record_id,
+        orig_output_sha256=orig_output_sha256,
+    )
+
+
+def _request_binding(
+    *,
+    plan_sha256: str,
+    context: V6FreshAnalysisContext,
+    settings: DecisionConfiguration,
+    batch_id: str,
+    orig_output_record_id: str,
+    orig_output_sha256: str,
+    request_kind: str,
+    request_seq: int,
+    candidate_ids: Sequence[str],
+    evidence_digests: Mapping[str, str],
+    request_digest: str,
+    wire_sha256: str,
+    wire_bytes: int,
+) -> str:
+    return canonical_sha256(
+        {
+            "kind": "deferred-decision-request-v1",
+            "plan_sha256": plan_sha256,
+            "base_sha": context.base_sha,
+            "merge_base_sha": context.merge_base_sha,
+            "head_sha": context.head_sha,
+            "policy_digest": context.policy_digest,
+            "configuration_digest": context.configuration_digest,
+            "decision_policy_digest": settings.digest(),
+            "originating_batch_id": batch_id,
+            "originating_output_record_id": orig_output_record_id,
+            "originating_output_sha256": orig_output_sha256,
+            "request_kind": request_kind,
+            "request_seq": request_seq,
+            "candidate_ids": list(candidate_ids),
+            "evidence_digests": {
+                k: evidence_digests[k] for k in sorted(evidence_digests)
+            },
+            "request_digest": request_digest,
+            "wire_sha256": wire_sha256,
+            "wire_bytes": wire_bytes,
+        }
+    )
+
+
+def _make_anchored_tracker(
+    *,
+    now_fn: Callable[[], float],
+    budget: ResourceBudget,
+    expired: bool,
+    pre_calls: int,
+    pre_input_bytes: int,
+    pre_output_bytes: int,
+    pre_output_reserved: int,
+) -> ResourceBudgetTracker:
+    """Create a ``ResourceBudgetTracker`` bound cleanly to an absolute deadline and pre-spend."""
+    init_done = False
+    anchor_sec = now_fn()
+
+    def _monotonic() -> float:
+        nonlocal init_done
+        if not init_done:
+            init_done = True
+            return 0.0
+        if expired:
+            return (budget.timeout_ms / 1000.0) + 1.0
+        return max(0.0, now_fn() - anchor_sec)
+
+    tracker = ResourceBudgetTracker(budget, monotonic=_monotonic)
+    tracker.provider_calls = pre_calls
+    tracker.prompt_bytes = pre_input_bytes
+    tracker.response_bytes = pre_output_bytes
+    tracker.response_bytes_reserved = pre_output_reserved
+    return tracker
+
+
+def _serialize_wire_bytes(
+    provider: ReviewDecisionProvider,
+    req: ReviewDecisionRequest,
+) -> tuple[str, int]:
+    serialize = getattr(provider, "serialize_request", None)
+    if serialize is not None:
+        raw = serialize(req)
+        return canonical_sha256({"wire": raw}), len(raw.encode("utf-8"))
+    raw = req.state
+    return canonical_sha256({"state": raw}), len(raw.encode("utf-8"))
+
+
+_ALLOWED_DECISION_REASONS: frozenset[str] = frozenset(
+    reason.value for reason in DecisionReason
+)
+
+
+def _validate_origin_provenance(
+    orig_dp: Mapping[str, Any] | None,
+    provenance: Any,
+) -> tuple[int, dict[str, tuple[bool, str | None]]] | None:
+    """Validate immutable origin deadline and per-candidate dispatch/reason provenance."""
+    if not isinstance(orig_dp, Mapping) or not isinstance(provenance, Mapping):
+        return None
+    if provenance.get("schema_version") != "1.0" or (
+        "kind" in provenance and provenance.get("kind") != "origin"
+    ):
+        return None
+    deadline_ms = provenance.get("absolute_deadline_ms")
+    if type(deadline_ms) is not int or deadline_ms <= 0:
+        return None
+    raw_dp_cands = orig_dp.get("candidates")
+    raw_prov_cands = provenance.get("candidates")
+    if not isinstance(raw_dp_cands, list) or not isinstance(raw_prov_cands, Mapping):
+        return None
+    parsed: dict[str, tuple[bool, str | None]] = {}
+    for cand in raw_dp_cands:
+        if not isinstance(cand, Mapping):
+            return None
+        cid = cand.get("candidate_id")
+        if not isinstance(cid, str) or not cid:
+            return None
+        entry = raw_prov_cands.get(cid)
+        if not isinstance(entry, Mapping):
+            return None
+        dispatched = entry.get("dispatched")
+        if type(dispatched) is not bool:
+            return None
+        reason = entry.get("reason")
+        if reason is not None and (
+            not isinstance(reason, str) or reason not in _ALLOWED_DECISION_REASONS
+        ):
+            return None
+        if cand.get("status") == "unprocessed" and reason is None:
+            return None
+        parsed[cid] = (dispatched, reason)
+    return deadline_ms, parsed
+
+
+def has_defer_eligible_candidates(
+    decision_pass: Mapping[str, Any] | None,
+    origin_provenance: Mapping[str, Any] | None,
+) -> bool:
+    """Return True iff at least one candidate was never dispatched solely due to incomplete analysis."""
+    validated = _validate_origin_provenance(decision_pass, origin_provenance)
+    if validated is None or not isinstance(decision_pass, Mapping):
+        return False
+    _, cand_map = validated
+    raw_candidates = decision_pass.get("candidates")
+    if not isinstance(raw_candidates, list):
+        return False
+    return any(
+        isinstance(cand, Mapping)
+        and cand.get("status") == "unprocessed"
+        and cand_map.get(str(cand.get("candidate_id")))
+        == (False, DecisionReason.ANALYSIS.value)
+        for cand in raw_candidates
+    )
+
+
+def build_deferred_origin_record(
+    *,
+    plan_sha256: str,
+    context: V6FreshAnalysisContext,
+    settings: DecisionConfiguration,
+    operation_id: str,
+    batch_id: str,
+    batch_result: ReviewResult,
+    output_record: BatchOutputRecord | None,
+) -> ReassessmentPartRecord | None:
+    """Build an immutable ``origin`` checkpoint binding originating deadline and candidate states."""
+    orig_dp = batch_result.decision_pass
+    orig_prov = batch_result.decision_origin_provenance
+    validated = _validate_origin_provenance(orig_dp, orig_prov)
+    if validated is None or not isinstance(orig_prov, Mapping):
+        return None
+    deadline_ms, cand_map = validated
+    orig_out_id, orig_out_sha = _originating_output_proof(
+        batch_id,
+        batch_result,
+        {batch_id: output_record} if output_record is not None else None,
+    )
+    return ReassessmentPartRecord(
+        record_id=f"{deferred_decision_prefix(operation_id)}origin:{batch_id}",
+        operation_id=operation_id,
+        pr_head_sha=context.head_sha,
+        binding=_origin_binding(
+            plan_sha256=plan_sha256,
+            context=context,
+            settings=settings,
+            batch_id=batch_id,
+            orig_output_record_id=orig_out_id,
+            orig_output_sha256=orig_out_sha,
+        ),
+        part_payload={
+            "kind": "origin",
+            "schema_version": "1.0",
+            "originating_batch_id": batch_id,
+            "originating_output_record_id": orig_out_id,
+            "originating_output_sha256": orig_out_sha,
+            "absolute_deadline_ms": deadline_ms,
+            "candidates": {
+                cid: {"dispatched": disp, "reason": reason}
+                for cid, (disp, reason) in sorted(cand_map.items())
+            },
+        },
+    )
+
+
+def _compute_initial_window(
+    *,
+    orig_dp: Mapping[str, Any],
+    settings: DecisionConfiguration,
+    remaining_review_calls: int,
+    verify_deadline_ms: int,
+    origin_deadline_ms: int,
+) -> tuple[dict[str, int], int] | None:
+    parsed_counters: dict[str, int] = {}
+    for key in (
+        "calls",
+        "input_bytes",
+        "output_bytes",
+        "output_reserved",
+        "elapsed_ms",
+    ):
+        if key not in orig_dp:
+            return None
+        val = orig_dp.get(key)
+        if type(val) is not int or val < 0:
+            return None
+        parsed_counters[key] = val
+
+    orig_calls = parsed_counters["calls"]
+    orig_input = parsed_counters["input_bytes"]
+    orig_output = parsed_counters["output_bytes"]
+    orig_reserved = parsed_counters["output_reserved"]
+    orig_elapsed = parsed_counters["elapsed_ms"]
+
+    absolute_deadline_ms = min(verify_deadline_ms, origin_deadline_ms)
+
+    entitlement = {
+        "remaining_calls": max(0, settings.max_calls - orig_calls),
+        "remaining_input_bytes": max(0, settings.max_input_bytes - orig_input),
+        "remaining_output_bytes": max(0, settings.max_output_bytes - orig_reserved),
+        "review_remaining_calls_at_open": max(0, remaining_review_calls),
+        "orig_calls": orig_calls,
+        "orig_input_bytes": orig_input,
+        "orig_output_bytes": orig_output,
+        "orig_output_reserved": orig_reserved,
+        "orig_elapsed_ms": orig_elapsed,
+    }
+    return entitlement, absolute_deadline_ms
+
+
+def _validate_candidate_update(
+    item: Any, expected_by_id: Mapping[str, Mapping[str, Any]]
+) -> dict[str, Any] | None:
+    if not isinstance(item, Mapping):
+        return None
+    cid = item.get("candidate_id")
+    if not isinstance(cid, str) or cid not in expected_by_id:
+        return None
+    expected = expected_by_id[cid]
+    if item.get("fingerprint") != expected.get("fingerprint"):
+        return None
+    return dict(item)
+
+
+def run_deferred_decision_pass(
+    *,
+    context: V6FreshAnalysisContext,
+    plan_sha256: str,
+    operation_id: str,
+    batch_results: Sequence[ReviewResult],
+    outputs_by_id: Mapping[str, BatchOutputRecord] | None,
+    remaining_review_calls: int,
+    verify_deadline_ms: int,
+    now_fn: Callable[[], float],
+    existing_parts: Sequence[ReassessmentPartRecord],
+    persist_part: Callable[[ReassessmentPartRecord], int],
+    total_input_limit: int = MAX_TOTAL_PROMPT_BYTES,
+    total_output_limit: int = MAX_TOTAL_OUTPUT_BYTES,
+) -> DeferredDecisionPassOutcome:
+    """Authenticate cross-batch evidence and run/replay deferred Decision triage."""
+    prefix = deferred_decision_prefix(operation_id)
+    matching_parts = [p for p in existing_parts if p.record_id.startswith(prefix)]
+
+    settings = getattr(context.service, "decision_configuration", None)
+    decision_provider: ReviewDecisionProvider | None = getattr(
+        context.service, "decision_provider", None
+    )
+    review_provider = getattr(context.service, "provider", None)
+
+    if not (
+        isinstance(settings, DecisionConfiguration)
+        and settings.enabled
+        and decision_provider is not None
+        and review_provider is not None
+    ):
+        if matching_parts:
+            return DeferredDecisionPassOutcome(
+                tuple(batch_results),
+                hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                hold_missing_evidence=tuple(p.record_id for p in matching_parts),
+                hold_calls_unknown=True,
+            )
+        return DeferredDecisionPassOutcome(tuple(batch_results))
+
+    batches_by_id: dict[str, tuple[V6PlannedBatch, ReviewResult]] = {
+        b.batch_id: (b, res)
+        for b, res in zip(context.planned_batches, batch_results, strict=True)
+    }
+
+    # Index and verify all existing deferred-decision checkpoint records fail-closed.
+    seen_ids: set[str] = set()
+    origins_by_batch: dict[str, ReassessmentPartRecord] = {}
+    windows_by_batch: dict[str, ReassessmentPartRecord] = {}
+    intents_by_batch: dict[str, dict[int, ReassessmentPartRecord]] = {}
+    outcomes_by_batch: dict[str, dict[int, ReassessmentPartRecord]] = {}
+
+    for rec in matching_parts:
+        if rec.record_id in seen_ids or rec.pr_head_sha != context.head_sha:
+            return DeferredDecisionPassOutcome(
+                tuple(batch_results),
+                hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                hold_missing_evidence=(rec.record_id,),
+                hold_calls_unknown=True,
+            )
+        seen_ids.add(rec.record_id)
+        payload = rec.part_payload
+        kind = payload.get("kind")
+        bid = payload.get("originating_batch_id")
+        if not isinstance(bid, str) or bid not in batches_by_id:
+            return DeferredDecisionPassOutcome(
+                tuple(batch_results),
+                hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                hold_missing_evidence=(rec.record_id,),
+                hold_calls_unknown=True,
+            )
+        _, batch_res = batches_by_id[bid]
+        orig_out_id, orig_out_sha = _originating_output_proof(
+            bid, batch_res, outputs_by_id
+        )
+        if kind == "origin":
+            expected_origin_binding = _origin_binding(
+                plan_sha256=plan_sha256,
+                context=context,
+                settings=settings,
+                batch_id=bid,
+                orig_output_record_id=orig_out_id,
+                orig_output_sha256=orig_out_sha,
+            )
+            if (
+                bid in origins_by_batch
+                or rec.binding != expected_origin_binding
+                or payload.get("originating_output_record_id") != orig_out_id
+                or payload.get("originating_output_sha256") != orig_out_sha
+                or _validate_origin_provenance(batch_res.decision_pass, payload) is None
+            ):
+                return DeferredDecisionPassOutcome(
+                    tuple(batch_results),
+                    hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                    hold_missing_evidence=(rec.record_id,),
+                    hold_calls_unknown=True,
+                )
+            origins_by_batch[bid] = rec
+        elif kind == "window":
+            expected_binding = _window_binding(
+                plan_sha256=plan_sha256,
+                context=context,
+                settings=settings,
+                batch_id=bid,
+                orig_output_record_id=orig_out_id,
+                orig_output_sha256=orig_out_sha,
+            )
+            ent = payload.get("entitlement")
+            deadline_ms = payload.get("absolute_deadline_ms")
+            if (
+                bid in windows_by_batch
+                or rec.binding != expected_binding
+                or payload.get("originating_output_record_id") != orig_out_id
+                or payload.get("originating_output_sha256") != orig_out_sha
+                or not isinstance(ent, Mapping)
+                or type(deadline_ms) is not int
+                or any(
+                    type(ent.get(k)) is not int or int(ent.get(k, -1)) < 0
+                    for k in (
+                        "remaining_calls",
+                        "remaining_input_bytes",
+                        "remaining_output_bytes",
+                        "review_remaining_calls_at_open",
+                        "orig_calls",
+                        "orig_input_bytes",
+                        "orig_output_bytes",
+                        "orig_output_reserved",
+                        "orig_elapsed_ms",
+                    )
+                )
+            ):
+                return DeferredDecisionPassOutcome(
+                    tuple(batch_results),
+                    hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                    hold_missing_evidence=(rec.record_id,),
+                    hold_calls_unknown=True,
+                )
+            windows_by_batch[bid] = rec
+        elif kind == "intent":
+            seq = payload.get("request_seq")
+            if type(seq) is not int or seq < 0:
+                return DeferredDecisionPassOutcome(
+                    tuple(batch_results),
+                    hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                    hold_missing_evidence=(rec.record_id,),
+                    hold_calls_unknown=True,
+                )
+            batch_intents = intents_by_batch.setdefault(bid, {})
+            if seq in batch_intents:
+                return DeferredDecisionPassOutcome(
+                    tuple(batch_results),
+                    hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                    hold_missing_evidence=(rec.record_id,),
+                    hold_calls_unknown=True,
+                )
+            batch_intents[seq] = rec
+        elif kind == "outcome":
+            seq = payload.get("request_seq")
+            if type(seq) is not int or seq < 0:
+                return DeferredDecisionPassOutcome(
+                    tuple(batch_results),
+                    hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                    hold_missing_evidence=(rec.record_id,),
+                    hold_calls_unknown=True,
+                )
+            batch_outcomes = outcomes_by_batch.setdefault(bid, {})
+            if seq in batch_outcomes:
+                return DeferredDecisionPassOutcome(
+                    tuple(batch_results),
+                    hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                    hold_missing_evidence=(rec.record_id,),
+                    hold_calls_unknown=True,
+                )
+            batch_outcomes[seq] = rec
+        else:
+            return DeferredDecisionPassOutcome(
+                tuple(batch_results),
+                hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                hold_missing_evidence=(rec.record_id,),
+                hold_calls_unknown=True,
+            )
+
+    # Hold if any intent lacks a confirmed matching outcome, or any orphan outcome exists.
+    for bid in set(intents_by_batch) | set(outcomes_by_batch):
+        b_intents = intents_by_batch.get(bid, {})
+        b_outcomes = outcomes_by_batch.get(bid, {})
+        for seq, intent in sorted(b_intents.items()):
+            outcome = b_outcomes.get(seq)
+            if outcome is None:
+                return DeferredDecisionPassOutcome(
+                    tuple(batch_results),
+                    hold_blocker="ambiguous_deferred_decision_outcome",
+                    hold_missing_evidence=(intent.record_id,),
+                    hold_calls_unknown=True,
+                )
+            if (
+                bid not in windows_by_batch
+                or outcome.binding != intent.binding
+                or outcome.part_payload.get("intent_record_id") != intent.record_id
+                or outcome.part_payload.get("request_digest")
+                != intent.part_payload.get("request_digest")
+                or outcome.part_payload.get("originating_batch_id") != bid
+                or outcome.part_payload.get("request_kind")
+                != intent.part_payload.get("request_kind")
+                or outcome.part_payload.get("candidate_ids")
+                != intent.part_payload.get("candidate_ids")
+            ):
+                return DeferredDecisionPassOutcome(
+                    tuple(batch_results),
+                    hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                    hold_missing_evidence=(intent.record_id, outcome.record_id),
+                    hold_calls_unknown=True,
+                )
+        for seq, outcome in sorted(b_outcomes.items()):
+            if seq not in b_intents:
+                return DeferredDecisionPassOutcome(
+                    tuple(batch_results),
+                    hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                    hold_missing_evidence=(outcome.record_id,),
+                    hold_calls_unknown=True,
+                )
+        expected_seqs = list(range(len(b_intents)))
+        if sorted(b_intents) != expected_seqs:
+            return DeferredDecisionPassOutcome(
+                tuple(batch_results),
+                hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                hold_missing_evidence=(*(r.record_id for r in b_intents.values()),),
+                hold_calls_unknown=True,
+            )
+
+    completed_batches_list: list[AuthenticatedBatchCoverage] = []
+    for b, res in zip(context.planned_batches, batch_results, strict=True):
+        if outputs_by_id is not None:
+            out_rec = outputs_by_id.get(b.batch_id)
+            cov_plan_sha = out_rec.plan_sha256 if out_rec is not None else ""
+            cov_head_sha = context.head_sha if out_rec is not None else ""
+            cov_reviewed = (
+                tuple(out_rec.hunk_ids_reviewed) if out_rec is not None else ()
+            )
+            cov_complete = out_rec is not None and _batch_has_complete_coverage(res)
+        else:
+            cov_plan_sha = plan_sha256
+            cov_head_sha = context.head_sha
+            cov_reviewed = b.primary_hunk_ids
+            cov_complete = _batch_has_complete_coverage(res)
+        completed_batches_list.append(
+            AuthenticatedBatchCoverage(
+                batch_id=b.batch_id,
+                plan_sha256=cov_plan_sha,
+                base_sha=context.merge_base_sha,
+                head_sha=cov_head_sha,
+                primary_hunk_ids=b.primary_hunk_ids,
+                hunk_ids_reviewed=cov_reviewed,
+                diff_text=b.diff_text,
+                complete_coverage=cov_complete,
+            )
+        )
+    completed_batches = tuple(completed_batches_list)
+
+    updated_results: list[ReviewResult] = []
+    replayed_calls_total = 0
+    new_calls_total = 0
+    calls_remaining = max(0, remaining_review_calls)
+
+    for b, res in zip(context.planned_batches, batch_results, strict=True):
+        orig_dp = res.decision_pass
+        if not isinstance(orig_dp, Mapping):
+            updated_results.append(res)
+            continue
+        raw_candidates = orig_dp.get("candidates")
+        if not isinstance(raw_candidates, list) or len(raw_candidates) != len(
+            res.comments
+        ):
+            updated_results.append(res)
+            continue
+
+        unprocessed_cids = [
+            str(cand["candidate_id"])
+            for cand in raw_candidates
+            if isinstance(cand, Mapping) and cand.get("status") == "unprocessed"
+        ]
+        b_intents = intents_by_batch.get(b.batch_id, {})
+        b_outcomes = outcomes_by_batch.get(b.batch_id, {})
+        origin_rec = origins_by_batch.get(b.batch_id)
+        if origin_rec is not None:
+            validated_origin = _validate_origin_provenance(
+                orig_dp, origin_rec.part_payload
+            )
+        elif outputs_by_id is None:
+            validated_origin = _validate_origin_provenance(
+                orig_dp, res.decision_origin_provenance
+            )
+        else:
+            validated_origin = None
+
+        if validated_origin is None:
+            if b.batch_id in windows_by_batch or b_intents or b_outcomes:
+                missing_ref = (
+                    windows_by_batch[b.batch_id].record_id
+                    if b.batch_id in windows_by_batch
+                    else next(iter(b_intents.values())).record_id
+                )
+                return DeferredDecisionPassOutcome(
+                    tuple(batch_results),
+                    new_calls=new_calls_total,
+                    replayed_calls=replayed_calls_total,
+                    total_calls=replayed_calls_total + new_calls_total,
+                    hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                    hold_missing_evidence=(missing_ref,),
+                    hold_calls_unknown=True,
+                )
+            # Fail closed without dispatching when origin deadline/provenance is missing.
+            updated_results.append(res)
+            continue
+
+        origin_deadline_ms, origin_cand_map = validated_origin
+        eligible_cids = [
+            cid
+            for cid in unprocessed_cids
+            if origin_cand_map.get(cid) == (False, DecisionReason.ANALYSIS.value)
+        ]
+        eligible_set = set(eligible_cids)
+        locked_reasons = {
+            cid: str(origin_cand_map[cid][1])
+            for cid in unprocessed_cids
+            if cid not in eligible_set and origin_cand_map[cid][1] is not None
+        }
+        for intent in b_intents.values():
+            raw_cids = intent.part_payload.get("candidate_ids") or ()
+            if not isinstance(raw_cids, list) or not all(
+                isinstance(c, str) and c in eligible_set for c in raw_cids
+            ):
+                return DeferredDecisionPassOutcome(
+                    tuple(batch_results),
+                    new_calls=new_calls_total,
+                    replayed_calls=replayed_calls_total,
+                    total_calls=replayed_calls_total + new_calls_total,
+                    hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                    hold_missing_evidence=(intent.record_id,),
+                    hold_calls_unknown=True,
+                )
+
+        if not eligible_cids and b.batch_id not in windows_by_batch and not b_intents:
+            updated_results.append(res)
+            continue
+
+        records_list = [dict(cand) for cand in raw_candidates]
+        records_by_id = {r["candidate_id"]: r for r in records_list}
+        comments_by_id = {
+            f"c{idx:04d}": comment for idx, comment in enumerate(res.comments)
+        }
+        raw_models = orig_dp.get("models")
+        orig_models: list[dict[str, Any]] = (
+            [dict(m) for m in raw_models if isinstance(m, Mapping)]
+            if isinstance(raw_models, list)
+            else []
+        )
+
+        orig_out_id, orig_out_sha = _originating_output_proof(
+            b.batch_id, res, outputs_by_id
+        )
+        if origin_rec is None and outputs_by_id is None and eligible_cids:
+            origin_rec = build_deferred_origin_record(
+                plan_sha256=plan_sha256,
+                context=context,
+                settings=settings,
+                operation_id=operation_id,
+                batch_id=b.batch_id,
+                batch_result=res,
+                output_record=None,
+            )
+            if origin_rec is not None:
+                try:
+                    persist_part(origin_rec)
+                except DeferredCheckpointWriteError:
+                    return DeferredDecisionPassOutcome(
+                        tuple(batch_results),
+                        new_calls=new_calls_total,
+                        replayed_calls=replayed_calls_total,
+                        total_calls=replayed_calls_total + new_calls_total,
+                        hold_blocker="ambiguous_write_outcome",
+                        hold_missing_evidence=(origin_rec.record_id,),
+                        hold_calls_unknown=bool(new_calls_total),
+                    )
+        win_rec = windows_by_batch.get(b.batch_id)
+        if win_rec is None:
+            computed_window = _compute_initial_window(
+                orig_dp=orig_dp,
+                settings=settings,
+                remaining_review_calls=calls_remaining,
+                verify_deadline_ms=verify_deadline_ms,
+                origin_deadline_ms=origin_deadline_ms,
+            )
+            if computed_window is None:
+                return DeferredDecisionPassOutcome(
+                    tuple(batch_results),
+                    new_calls=new_calls_total,
+                    replayed_calls=replayed_calls_total,
+                    total_calls=replayed_calls_total + new_calls_total,
+                    hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                    hold_missing_evidence=(f"{prefix}window:{b.batch_id}",),
+                    hold_calls_unknown=True,
+                )
+            entitlement, absolute_deadline_ms = computed_window
+            win_binding = _window_binding(
+                plan_sha256=plan_sha256,
+                context=context,
+                settings=settings,
+                batch_id=b.batch_id,
+                orig_output_record_id=orig_out_id,
+                orig_output_sha256=orig_out_sha,
+            )
+            win_rec = ReassessmentPartRecord(
+                record_id=f"{prefix}window:{b.batch_id}",
+                operation_id=operation_id,
+                pr_head_sha=context.head_sha,
+                binding=win_binding,
+                part_payload={
+                    "kind": "window",
+                    "originating_batch_id": b.batch_id,
+                    "originating_output_record_id": orig_out_id,
+                    "originating_output_sha256": orig_out_sha,
+                    "entitlement": entitlement,
+                    "absolute_deadline_ms": absolute_deadline_ms,
+                },
+            )
+            try:
+                persist_part(win_rec)
+            except DeferredCheckpointWriteError:
+                return DeferredDecisionPassOutcome(
+                    tuple(batch_results),
+                    new_calls=new_calls_total,
+                    replayed_calls=replayed_calls_total,
+                    total_calls=replayed_calls_total + new_calls_total,
+                    hold_blocker="ambiguous_write_outcome",
+                    hold_missing_evidence=(win_rec.record_id,),
+                    hold_calls_unknown=bool(new_calls_total),
+                )
+        else:
+            entitlement = dict(win_rec.part_payload["entitlement"])
+            absolute_deadline_ms = min(
+                int(win_rec.part_payload["absolute_deadline_ms"]),
+                origin_deadline_ms,
+                verify_deadline_ms,
+            )
+
+        # Assemble authenticated evidence ONLY for candidates never dispatched due to incomplete analysis.
+        assembled = verify_and_assemble_candidate_evidence(
+            candidates=[(cid, comments_by_id[cid]) for cid in eligible_cids],
+            evidence_index=context.decision_file_evidence,
+            completed_batches=completed_batches,
+            expected_plan_sha256=plan_sha256,
+            expected_base_sha=context.merge_base_sha,
+            expected_head_sha=context.head_sha,
+        )
+        evidence_sha_by_id: dict[str, str] = {}
+        auth_items: list[tuple[str, ReviewComment, tuple[str, ...]]] = []
+        withheld: dict[str, DecisionReason] = {}
+        for cid in eligible_cids:
+            ev = assembled[cid]
+            if ev.provenance_reason is not None or ev.evidence_sha256 is None:
+                withheld[cid] = DecisionReason.ANALYSIS
+                auth_items.append((cid, comments_by_id[cid], ()))
+            else:
+                evidence_sha_by_id[cid] = ev.evidence_sha256
+                auth_items.append((cid, comments_by_id[cid], ev.hunks))
+
+        # Replay confirmed intent/outcome checkpoints before planning any remaining work.
+        deferred_calls = 0
+        deferred_input = 0
+        deferred_output = 0
+        deferred_reserved = 0
+        deferred_elapsed = 0
+        verification_called = bool(orig_dp.get("verification_called"))
+        attempted_decision_cids: set[str] = set()
+        attempted_verify_cids: set[str] = set()
+        replay_reasons: Counter[str] = Counter()
+
+        for seq in sorted(b_intents):
+            intent = b_intents[seq]
+            outcome = b_outcomes[seq]
+            ip = intent.part_payload
+            op = outcome.part_payload
+            req_kind = str(ip["request_kind"])
+            cids = [str(c) for c in ip["candidate_ids"]]
+            charge = op["actual_charge"]
+            c_calls = int(charge["calls"])
+            c_in = int(charge["input_bytes"])
+            c_out = int(charge["output_bytes"])
+            c_res = int(charge["output_reserved"])
+            c_ms = int(charge["elapsed_ms"])
+            deferred_calls += c_calls
+            deferred_input += c_in
+            deferred_output += c_out
+            deferred_reserved += c_res
+            deferred_elapsed += c_ms
+            replayed_calls_total += c_calls
+            if req_kind == "decision":
+                attempted_decision_cids.update(cids)
+            else:
+                attempted_verify_cids.update(cids)
+                verification_called = True
+            meta = op.get("model_metadata")
+            if isinstance(meta, Mapping) and len(orig_models) < 8:
+                orig_models.append(dict(meta))
+            if op.get("status") == "failed":
+                reason_str = str(op.get("reason") or DecisionReason.UNKNOWN.value)
+                if req_kind == "decision":
+                    replay_reasons[reason_str] += len(cids)
+                else:
+                    for cid in cids:
+                        if cid in records_by_id:
+                            records_by_id[cid]["action"] = "human_review"
+                            records_by_id[cid]["verification"] = "unavailable"
+            else:
+                for raw_upd in op.get("candidate_updates") or ():
+                    upd = _validate_candidate_update(raw_upd, records_by_id)
+                    if upd is None:
+                        return DeferredDecisionPassOutcome(
+                            tuple(batch_results),
+                            new_calls=new_calls_total,
+                            replayed_calls=replayed_calls_total,
+                            total_calls=replayed_calls_total + new_calls_total,
+                            hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                            hold_missing_evidence=(outcome.record_id,),
+                            hold_calls_unknown=True,
+                        )
+                    records_by_id[upd["candidate_id"]] = upd
+
+        # Set up DecisionExecution anchored to the exact persisted entitlement and deadline.
+        orig_calls = int(entitlement["orig_calls"])
+        orig_input = int(entitlement["orig_input_bytes"])
+        orig_output = int(entitlement["orig_output_bytes"])
+        orig_reserved = int(entitlement["orig_output_reserved"])
+        orig_elapsed = int(entitlement["orig_elapsed_ms"])
+
+        pre_calls = orig_calls + deferred_calls
+        pre_input = orig_input + deferred_input
+        pre_output = orig_output + deferred_output
+        pre_reserved = orig_reserved + deferred_reserved
+        total_call_limit = pre_calls + calls_remaining
+
+        now_ms = int(now_fn() * 1000)
+        remaining_wall_ms = absolute_deadline_ms - now_ms
+        expired = remaining_wall_ms <= 0
+
+        service_budget = getattr(context.service, "budget", None)
+        max_prompt_bytes = (
+            service_budget.max_prompt_bytes
+            if isinstance(service_budget, ResourceBudget)
+            else DEFAULT_REVIEW_LIMITS.max_prompt_bytes
+        )
+        max_output_bytes = (
+            service_budget.max_output_bytes
+            if isinstance(service_budget, ResourceBudget)
+            else DEFAULT_REVIEW_LIMITS.max_provider_response_bytes
+        )
+        budget = ResourceBudget.create(
+            max_prompt_bytes=max_prompt_bytes,
+            max_output_bytes=max_output_bytes,
+            max_provider_calls=max(1, total_call_limit),
+            timeout_ms=1 if expired else min(settings.timeout_ms, remaining_wall_ms),
+        )
+        # work.output_reserved tracks combined observed output_bytes + still-held unknown
+        # reservations, whereas tracker.response_bytes_reserved holds only the unrecovered part.
+        tracker = _make_anchored_tracker(
+            now_fn=now_fn,
+            budget=budget,
+            expired=expired,
+            pre_calls=pre_calls,
+            pre_input_bytes=pre_input,
+            pre_output_bytes=pre_output,
+            pre_output_reserved=max(0, pre_reserved - pre_output),
+        )
+        work = DecisionExecution(
+            tracker,
+            settings,
+            total_call_limit,
+            calls=pre_calls,
+            input_bytes=pre_input,
+            output_bytes=pre_output,
+            output_reserved=pre_reserved,
+            total_input_limit=total_input_limit,
+            total_output_limit=total_output_limit,
+        )
+        route_limit = decision_route_input_limit(
+            settings, tracker, total_input_limit=total_input_limit
+        )
+        prompt_cap = min(DEFAULT_REVIEW_LIMITS.max_prompt_bytes, max_prompt_bytes)
+
+        # Build packets ONLY for candidates not already attempted in confirmed checkpoints.
+        pending_items = [
+            item for item in auth_items if item[0] not in attempted_decision_cids
+        ]
+        pending_withheld = {
+            cid: reason
+            for cid, reason in withheld.items()
+            if cid not in attempted_decision_cids
+        }
+        packets, build_withheld = build_authenticated_packets(
+            pending_items,
+            withheld_reasons=pending_withheld,
+            max_evidence_bytes=route_limit,
+        )
+        # Also include any replayed-assessed candidates needing verification that weren't verified yet.
+        all_packets, _ = build_authenticated_packets(
+            auth_items,
+            withheld_reasons=withheld,
+            max_evidence_bytes=max(route_limit, prompt_cap),
+        )
+        all_packets_by_id = {p["candidate_id"]: p for p in all_packets}
+        verify_queue: list[dict] = []
+        for cid in eligible_cids:
+            if (
+                cid in attempted_decision_cids
+                and cid not in attempted_verify_cids
+                and records_by_id[cid].get("action") == "verify_further"
+            ):
+                pkt = all_packets_by_id.get(cid)
+                if pkt is not None and pkt["evidence"] and cid in evidence_sha_by_id:
+                    verify_queue.append(dict(pkt))
+                else:
+                    records_by_id[cid]["action"] = "human_review"
+                    records_by_id[cid]["verification"] = "unavailable"
+
+        context_doc = build_decision_context(
+            repository=f"{context.owner}/{context.repo}",
+            base_sha=context.merge_base_sha,
+            head_sha=context.head_sha,
+            diff_sha256=digest(b.diff_text),
+            comments=res.comments,
+        )
+
+        next_seq = len(b_intents)
+        new_reasons: Counter[str] = Counter()
+
+        for grouped_batch, dec_req in plan_authenticated_decision_batches(
+            packets,
+            build_withheld,
+            context_doc,
+            decision_provider,
+            work,
+            new_reasons,
+        ):
+            seq = next_seq
+            next_seq += 1
+            cids = [p["candidate_id"] for p in grouped_batch]
+            req_digest = dec_req.digest()
+            wire_sha, wire_bytes = _serialize_wire_bytes(decision_provider, dec_req)
+            ev_map = {cid: evidence_sha_by_id[cid] for cid in cids}
+            req_bind = _request_binding(
+                plan_sha256=plan_sha256,
+                context=context,
+                settings=settings,
+                batch_id=b.batch_id,
+                orig_output_record_id=orig_out_id,
+                orig_output_sha256=orig_out_sha,
+                request_kind="decision",
+                request_seq=seq,
+                candidate_ids=cids,
+                evidence_digests=ev_map,
+                request_digest=req_digest,
+                wire_sha256=wire_sha,
+                wire_bytes=wire_bytes,
+            )
+            intent_rec = ReassessmentPartRecord(
+                record_id=f"{prefix}intent:{b.batch_id}:{seq:03d}:{req_digest[:12]}",
+                operation_id=operation_id,
+                pr_head_sha=context.head_sha,
+                binding=req_bind,
+                part_payload={
+                    "kind": "intent",
+                    "originating_batch_id": b.batch_id,
+                    "originating_output_record_id": orig_out_id,
+                    "originating_output_sha256": orig_out_sha,
+                    "request_kind": "decision",
+                    "request_seq": seq,
+                    "candidate_ids": cids,
+                    "evidence_digests": ev_map,
+                    "request_digest": req_digest,
+                    "wire_sha256": wire_sha,
+                    "wire_bytes": wire_bytes,
+                    "budget_charge": {
+                        "calls": 1,
+                        "input_bytes": wire_bytes,
+                        "output_reserved": work.remaining_response_bytes(),
+                    },
+                    "provider": dec_req.provider,
+                    "model": dec_req.model,
+                    "absolute_deadline_ms": absolute_deadline_ms,
+                },
+            )
+            try:
+                persist_part(intent_rec)
+            except DeferredCheckpointWriteError:
+                return DeferredDecisionPassOutcome(
+                    tuple(batch_results),
+                    new_calls=new_calls_total,
+                    replayed_calls=replayed_calls_total,
+                    total_calls=replayed_calls_total + new_calls_total,
+                    hold_blocker="ambiguous_write_outcome",
+                    hold_missing_evidence=(intent_rec.record_id,),
+                    hold_calls_unknown=bool(new_calls_total),
+                )
+            attempted_decision_cids.update(cids)
+
+            before_calls = work.calls
+            before_in = work.input_bytes
+            before_out = work.output_bytes
+            before_res = work.output_reserved
+            before_ms = tracker.elapsed_ms()
+            status = "assessed"
+            failure_reason: str | None = None
+            model_meta: dict[str, Any] | None = None
+            updates: list[dict[str, Any]] = []
+
+            try:
+                response = decision_provider.evaluate(dec_req, work)
+                response.validate(dec_req)
+                if work.calls != before_calls + 1:
+                    raise ReviewInputError(
+                        "decision adapter did not use one admitted dispatch"
+                    )
+            except (DecisionAnswerError, DecisionUnavailable) as exc:
+                status = "failed"
+                failure_reason = exc.reason.value
+                new_reasons[failure_reason] += len(grouped_batch)
+            except (ProviderError, ReviewInputError, ValueError, TypeError):
+                status = "failed"
+                failure_reason = DecisionReason.UNKNOWN.value
+                new_reasons[failure_reason] += len(grouped_batch)
+            else:
+                model_meta = response.metadata()
+                if len(orig_models) < 8:
+                    orig_models.append(dict(model_meta))
+                verify_queue.extend(
+                    apply_decision_response_to_records(
+                        grouped_batch, response, records_by_id, comments_by_id
+                    )
+                )
+                updates = [dict(records_by_id[cid]) for cid in cids]
+
+            calls_delta = work.calls - before_calls
+            if calls_delta > 0:
+                new_calls_total += calls_delta
+                calls_remaining = max(0, calls_remaining - calls_delta)
+            outcome_rec = ReassessmentPartRecord(
+                record_id=f"{prefix}outcome:{b.batch_id}:{seq:03d}:{req_digest[:12]}",
+                operation_id=operation_id,
+                pr_head_sha=context.head_sha,
+                binding=req_bind,
+                part_payload={
+                    "kind": "outcome",
+                    "intent_record_id": intent_rec.record_id,
+                    "originating_batch_id": b.batch_id,
+                    "request_kind": "decision",
+                    "request_seq": seq,
+                    "candidate_ids": cids,
+                    "request_digest": req_digest,
+                    "status": status,
+                    "reason": failure_reason,
+                    "actual_charge": {
+                        "calls": calls_delta,
+                        "input_bytes": work.input_bytes - before_in,
+                        "output_bytes": work.output_bytes - before_out,
+                        "output_reserved": work.output_reserved - before_res,
+                        "elapsed_ms": max(0, tracker.elapsed_ms() - before_ms),
+                    },
+                    "model_metadata": model_meta,
+                    "candidate_updates": updates,
+                },
+            )
+            try:
+                persist_part(outcome_rec)
+            except DeferredCheckpointWriteError:
+                return DeferredDecisionPassOutcome(
+                    tuple(batch_results),
+                    new_calls=new_calls_total,
+                    replayed_calls=replayed_calls_total,
+                    total_calls=replayed_calls_total + new_calls_total,
+                    hold_blocker="ambiguous_write_outcome",
+                    hold_missing_evidence=(outcome_rec.record_id,),
+                    hold_calls_unknown=True,
+                )
+
+        # Follow-up verification for deferred assessed candidates needing verification.
+        if verify_queue:
+            filtered_verify_queue: list[dict] = []
+            for pkt in verify_queue:
+                if pkt["candidate_id"] in evidence_sha_by_id:
+                    filtered_verify_queue.append(pkt)
+                else:
+                    withhold_verification(pkt, records_by_id)
+            verify_queue = filtered_verify_queue
+        if verify_queue:
+            prompt_context = build_verification_prompt_context(context_doc)
+            verify_provider_name = str(getattr(review_provider, "name", res.provider))
+            verify_model = (
+                (context.model_name or getattr(review_provider, "model", ""))
+                if getattr(review_provider, "allow_model_override", True)
+                else getattr(review_provider, "model", "")
+            )
+            verify_max_output_tokens = 1024
+            for selected, prompt in plan_verification_batches(
+                verify_queue,
+                prompt_context,
+                prompt_cap,
+                work,
+                records_by_id,
+            ):
+                if not selected:
+                    continue
+                missing_ev = [
+                    p for p in selected if p["candidate_id"] not in evidence_sha_by_id
+                ]
+                if missing_ev:
+                    for pkt in selected:
+                        withhold_verification(pkt, records_by_id)
+                    continue
+                seq = next_seq
+                next_seq += 1
+                cids = [p["candidate_id"] for p in selected]
+                v_sha = canonical_sha256(
+                    {
+                        "verification_prompt": prompt,
+                        "provider": verify_provider_name,
+                        "model": verify_model,
+                        "max_output_tokens": verify_max_output_tokens,
+                        "max_prompt_bytes": prompt_cap,
+                    }
+                )
+                v_bytes = len(prompt.encode("utf-8"))
+                ev_map = {cid: evidence_sha_by_id[cid] for cid in cids}
+                v_bind = _request_binding(
+                    plan_sha256=plan_sha256,
+                    context=context,
+                    settings=settings,
+                    batch_id=b.batch_id,
+                    orig_output_record_id=orig_out_id,
+                    orig_output_sha256=orig_out_sha,
+                    request_kind="verification",
+                    request_seq=seq,
+                    candidate_ids=cids,
+                    evidence_digests=ev_map,
+                    request_digest=v_sha,
+                    wire_sha256=v_sha,
+                    wire_bytes=v_bytes,
+                )
+                v_intent = ReassessmentPartRecord(
+                    record_id=f"{prefix}intent:{b.batch_id}:{seq:03d}:{v_sha[:12]}",
+                    operation_id=operation_id,
+                    pr_head_sha=context.head_sha,
+                    binding=v_bind,
+                    part_payload={
+                        "kind": "intent",
+                        "originating_batch_id": b.batch_id,
+                        "originating_output_record_id": orig_out_id,
+                        "originating_output_sha256": orig_out_sha,
+                        "request_kind": "verification",
+                        "request_seq": seq,
+                        "candidate_ids": cids,
+                        "evidence_digests": ev_map,
+                        "request_digest": v_sha,
+                        "wire_sha256": v_sha,
+                        "wire_bytes": v_bytes,
+                        "budget_charge": {
+                            "calls": 1,
+                            "input_bytes": v_bytes,
+                            "output_reserved": work.remaining_response_bytes(),
+                        },
+                        "provider": verify_provider_name,
+                        "model": verify_model,
+                        "max_output_tokens": verify_max_output_tokens,
+                        "absolute_deadline_ms": absolute_deadline_ms,
+                    },
+                )
+                try:
+                    persist_part(v_intent)
+                except DeferredCheckpointWriteError:
+                    return DeferredDecisionPassOutcome(
+                        tuple(batch_results),
+                        new_calls=new_calls_total,
+                        replayed_calls=replayed_calls_total,
+                        total_calls=replayed_calls_total + new_calls_total,
+                        hold_blocker="ambiguous_write_outcome",
+                        hold_missing_evidence=(v_intent.record_id,),
+                        hold_calls_unknown=bool(new_calls_total),
+                    )
+                attempted_verify_cids.update(cids)
+
+                before_calls = work.calls
+                before_in = work.input_bytes
+                before_out = work.output_bytes
+                before_res = work.output_reserved
+                before_ms = tracker.elapsed_ms()
+                v_status = "verified"
+                v_reason: str | None = None
+                try:
+                    verification_called = True
+
+                    def _send_verify(timeout: float, maximum: int) -> str:
+                        return review_provider.complete(
+                            ProviderRequest(
+                                prompt=prompt,
+                                model=verify_model,
+                                max_prompt_bytes=prompt_cap,
+                                max_response_bytes=maximum,
+                                max_output_tokens=verify_max_output_tokens,
+                                timeout_seconds=timeout,
+                                limits=DEFAULT_REVIEW_LIMITS,
+                            )
+                        ).text
+
+                    raw = work.execute(prompt, _send_verify)
+                    parse_and_apply_verification_response(selected, raw, records_by_id)
+                except DecisionUnavailable as exc:
+                    v_status = "failed"
+                    v_reason = exc.reason.value
+                    for pkt in selected:
+                        withhold_verification(pkt, records_by_id)
+                except (ProviderError, ReviewInputError, ValueError, TypeError):
+                    v_status = "failed"
+                    v_reason = DecisionReason.UNKNOWN.value
+                    for pkt in selected:
+                        withhold_verification(pkt, records_by_id)
+
+                calls_delta = work.calls - before_calls
+                if calls_delta > 0:
+                    new_calls_total += calls_delta
+                    calls_remaining = max(0, calls_remaining - calls_delta)
+                v_updates = (
+                    []
+                    if v_status == "failed"
+                    else [dict(records_by_id[cid]) for cid in cids]
+                )
+                v_outcome = ReassessmentPartRecord(
+                    record_id=f"{prefix}outcome:{b.batch_id}:{seq:03d}:{v_sha[:12]}",
+                    operation_id=operation_id,
+                    pr_head_sha=context.head_sha,
+                    binding=v_bind,
+                    part_payload={
+                        "kind": "outcome",
+                        "intent_record_id": v_intent.record_id,
+                        "originating_batch_id": b.batch_id,
+                        "request_kind": "verification",
+                        "request_seq": seq,
+                        "candidate_ids": cids,
+                        "request_digest": v_sha,
+                        "status": v_status,
+                        "reason": v_reason,
+                        "actual_charge": {
+                            "calls": calls_delta,
+                            "input_bytes": work.input_bytes - before_in,
+                            "output_bytes": work.output_bytes - before_out,
+                            "output_reserved": work.output_reserved - before_res,
+                            "elapsed_ms": max(0, tracker.elapsed_ms() - before_ms),
+                        },
+                        "model_metadata": None,
+                        "candidate_updates": v_updates,
+                    },
+                )
+                try:
+                    persist_part(v_outcome)
+                except DeferredCheckpointWriteError:
+                    return DeferredDecisionPassOutcome(
+                        tuple(batch_results),
+                        new_calls=new_calls_total,
+                        replayed_calls=replayed_calls_total,
+                        total_calls=replayed_calls_total + new_calls_total,
+                        hold_blocker="ambiguous_write_outcome",
+                        hold_missing_evidence=(v_outcome.record_id,),
+                        hold_calls_unknown=True,
+                    )
+
+        # Build updated in-memory decision_pass receipt for this batch.
+        updated_candidates = [records_by_id[c["candidate_id"]] for c in raw_candidates]
+        combined_reasons = Counter(locked_reasons.values())
+        combined_reasons.update(replay_reasons)
+        combined_reasons.update(new_reasons)
+        decisions_complete = all(
+            c.get("status") == "assessed"
+            and c.get("action") in {"continue", "optional_suggestion"}
+            for c in updated_candidates
+        )
+        new_dp: dict[str, object] = {
+            **dict(orig_dp),
+            "schema_version": "1.0",
+            "status": "complete" if decisions_complete else "incomplete",
+            "models": orig_models[:8],
+            "candidates": updated_candidates,
+            "calls": work.calls,
+            "input_bytes": work.input_bytes,
+            "output_bytes": work.output_bytes,
+            "output_reserved": work.output_reserved,
+            "elapsed_ms": orig_elapsed
+            + deferred_elapsed
+            + max(0, tracker.elapsed_ms()),
+            "verification_called": verification_called,
+        }
+        new_dp.pop("unprocessed_reasons", None)
+        if combined_reasons:
+            diag_dp = {
+                **new_dp,
+                "schema_version": "1.1",
+                "unprocessed_reasons": dict(combined_reasons),
+            }
+            if len(canonical(diag_dp).encode("utf-8")) <= MAX_RECEIPT_BYTES:
+                new_dp = diag_dp
+        validated_dp = canonical_decision_receipt(new_dp)
+        if validated_dp["status"] == "complete":
+            new_review_status = "partial" if res.coverage_only_partial else "complete"
+        else:
+            new_review_status = "partial"
+        updated_results.append(
+            replace(
+                res,
+                decision_pass=validated_dp,
+                review_status=new_review_status,
+            )
+        )
+
+    return DeferredDecisionPassOutcome(
+        tuple(updated_results),
+        new_calls=new_calls_total,
+        replayed_calls=replayed_calls_total,
+        total_calls=replayed_calls_total + new_calls_total,
+    )

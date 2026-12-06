@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Mapping, Protocol
 
 from .decision_execution import DecisionExecution
@@ -16,6 +16,7 @@ from .decision_provider import digest
 from .errors import ReviewInputError
 
 MAX_PACKET_BYTES = 16_384
+MAX_AUTHENTICATED_TRIAGE_STATE_BYTES = 262_144
 MAX_QUESTIONS = 16
 PROBABILITY_TOLERANCE = 0.000001
 
@@ -69,13 +70,20 @@ class ReviewDecisionRequest:
     questions: tuple[ReviewDecisionQuestion, ...]
     provider: str
     model: str
+    # Internal admission ceiling for authenticated exact-evidence triage; excluded from digest/wire serialization.
+    max_state_bytes: int = field(default=MAX_PACKET_BYTES, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not bounded_identity(self.provider) or not bounded_identity(self.model):
             raise ReviewInputError("review decision provider identity is invalid")
         if (
+            type(self.max_state_bytes) is not int
+            or not 1 <= self.max_state_bytes <= MAX_AUTHENTICATED_TRIAGE_STATE_BYTES
+        ):
+            raise ReviewInputError("review decision state bound is invalid")
+        if (
             not isinstance(self.state, str)
-            or not 1 <= len(self.state.encode("utf-8")) <= MAX_PACKET_BYTES
+            or not 1 <= len(self.state.encode("utf-8")) <= self.max_state_bytes
         ):
             raise ReviewInputError("review decision packet exceeds its bound")
         if not isinstance(strict_json(self.state), dict):
