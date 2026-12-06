@@ -6,6 +6,8 @@ prompts, source patches, provider output, or exception messages.
 
 from __future__ import annotations
 
+import json
+import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Generic, Protocol, TypeVar
@@ -19,10 +21,235 @@ from .planning import ReviewWorkPlan, WorkBatch
 from .providers.base import ReviewProvider
 from .validation import utf8_size, validate_bounded_text
 
+_LOGGER = logging.getLogger(__name__)
+
 T = TypeVar("T")
 
 if TYPE_CHECKING:
     from .work_recovery import WorkRecoveryStore
+
+
+INVALID_PROVIDER_OUTPUT_STAGES: frozenset[str] = frozenset(
+    {
+        "provider_complete",
+        "provider_response_type",
+        "response_bounds",
+        "output_validation",
+        "finalize_result",
+    }
+)
+
+INVALID_PROVIDER_OUTPUT_REASONS: frozenset[str] = frozenset(
+    {
+        "provider_complete_format_error",
+        "provider_complete_input_error",
+        "provider_response_not_object",
+        "response_not_string",
+        "response_invalid_utf8",
+        "response_empty",
+        "response_oversized",
+        "json_decode_fenced",
+        "json_decode_error",
+        "non_object_json",
+        "unexpected_top_level_fields",
+        "empty_summary",
+        "comments_not_array",
+        "learning_proposals_not_array",
+        "comment_not_object",
+        "comment_missing_required_field",
+        "comment_file_has_line",
+        "comment_invalid_side",
+        "comment_invalid_line",
+        "comment_invalid_path",
+        "comment_empty_body",
+        "comment_oversized_body",
+        "comment_invalid_body",
+        "comment_empty_optional_field",
+        "comment_invalid_optional_field",
+        "comment_undeclared_category",
+        "comment_invalid_shape",
+        "learning_proposal_invalid_shape",
+        "scope_request_array_invalid",
+        "scope_request_fields_invalid",
+        "scope_request_out_of_scope",
+        "scope_request_conflict",
+        "scope_request_paths_conflict",
+        "scope_request_invalid",
+        "scope_expansion_exhausted",
+        "finalize_result_input_error",
+        "unrecognized_validation_error",
+    }
+)
+
+_COMMENT_OPTIONAL_STR_FIELDS = (
+    "severity",
+    "category",
+    "fix_effort",
+    "symbol",
+    "defect_kind",
+    "evidence_id",
+)
+
+_COMMENT_OPTIONAL_FIELDS = (
+    *_COMMENT_OPTIONAL_STR_FIELDS,
+    "blocking",
+    "effective_blocking",
+    "needs_human",
+)
+
+_EXACT_OUTPUT_VALIDATION_REASONS = {
+    "provider response must be a JSON object": "non_object_json",
+    "discovery output fields are invalid": "unexpected_top_level_fields",
+    "provider response must contain a non-empty summary": "empty_summary",
+    "provider response comments must be an array": "comments_not_array",
+    "provider response learning_proposals must be an array": "learning_proposals_not_array",
+    "scope request array is invalid": "scope_request_array_invalid",
+    "scope request fields are invalid": "scope_request_fields_invalid",
+    "scope request exceeds host-approved evidence": "scope_request_out_of_scope",
+    "scope request identities conflict": "scope_request_conflict",
+    "scope request paths conflict": "scope_request_paths_conflict",
+    "scope expansion wave exhausted": "scope_expansion_exhausted",
+}
+
+
+def _strip_stage_prefix(message: str) -> str:
+    if message.startswith("["):
+        end = message.find("] ")
+        if end != -1:
+            return message[end + 2 :]
+    return message
+
+
+def _classify_comment_reason(cause: BaseException | None) -> str:
+    if isinstance(cause, KeyError):
+        return "comment_missing_required_field"
+    if not isinstance(cause, ReviewInputError):
+        return "comment_invalid_shape"
+    cause_msg = str(cause)
+    if cause_msg == "file-level comments must omit line":
+        return "comment_file_has_line"
+    if cause_msg == "comment side must be LEFT, RIGHT, or FILE":
+        return "comment_invalid_side"
+    if cause_msg.startswith("comment line "):
+        return "comment_invalid_line"
+    if cause_msg.startswith("comment path "):
+        return "comment_invalid_path"
+    if cause_msg in {
+        "comment body must be a non-empty string",
+        "comment body must be non-empty",
+    }:
+        return "comment_empty_body"
+    if cause_msg == "comment body exceeds the configured size limit":
+        return "comment_oversized_body"
+    if cause_msg.startswith("comment body "):
+        return "comment_invalid_body"
+    if any(
+        cause_msg == f"comment {field} must be a non-empty string"
+        for field in _COMMENT_OPTIONAL_STR_FIELDS
+    ):
+        return "comment_empty_optional_field"
+    if any(
+        cause_msg.startswith(f"comment {field} ") for field in _COMMENT_OPTIONAL_FIELDS
+    ):
+        return "comment_invalid_optional_field"
+    return "comment_invalid_shape"
+
+
+def _classify_output_validation_reason(
+    exc: BaseException, *, fenced_response: bool
+) -> str:
+    if isinstance(exc, json.JSONDecodeError):
+        return "json_decode_fenced" if fenced_response else "json_decode_error"
+    if not isinstance(exc, (ReviewFormatError, ReviewInputError)):
+        return "unrecognized_validation_error"
+    msg = _strip_stage_prefix(str(exc))
+    if msg == "provider response was not valid JSON":
+        return "json_decode_fenced" if fenced_response else "json_decode_error"
+    exact = _EXACT_OUTPUT_VALIDATION_REASONS.get(msg)
+    if exact is not None:
+        return exact
+    if msg.startswith("comment ") and msg.endswith(" must be a JSON object"):
+        return "comment_not_object"
+    if msg.startswith("comment ") and msg.endswith(
+        " uses a category that is not declared by the stage"
+    ):
+        return "comment_undeclared_category"
+    if msg.startswith("comment ") and msg.endswith(" has an invalid shape"):
+        return _classify_comment_reason(exc.__cause__)
+    if msg.startswith("learning proposal ") and msg.endswith(" has an invalid shape"):
+        return "learning_proposal_invalid_shape"
+    if (
+        msg == "scope request is invalid"
+        or msg.startswith("scope reference ")
+        or msg.startswith("scope reason ")
+        or msg.startswith("scope required path ")
+    ):
+        return "scope_request_invalid"
+    return "unrecognized_validation_error"
+
+
+def classify_invalid_provider_output(
+    exc: BaseException, *, stage: str, fenced_response: bool = False
+) -> str:
+    """Map an output-validation exception to a closed, sanitized reason code."""
+    if stage == "provider_complete":
+        if isinstance(exc, ReviewFormatError):
+            return "provider_complete_format_error"
+        if isinstance(exc, ReviewInputError):
+            return "provider_complete_input_error"
+        return "unrecognized_validation_error"
+    if stage == "provider_response_type":
+        return "provider_response_not_object"
+    if stage == "finalize_result":
+        if isinstance(exc, ReviewInputError):
+            return "finalize_result_input_error"
+        return "unrecognized_validation_error"
+    if stage == "response_bounds":
+        msg = str(exc)
+        if msg.endswith(" must be a string"):
+            return "response_not_string"
+        if msg.endswith(" must be valid UTF-8"):
+            return "response_invalid_utf8"
+        if msg.endswith(" must be non-empty"):
+            return "response_empty"
+        if msg.endswith(" exceeds the configured size limit"):
+            return "response_oversized"
+        return "unrecognized_validation_error"
+    if stage == "output_validation":
+        return _classify_output_validation_reason(exc, fenced_response=fenced_response)
+    return "unrecognized_validation_error"
+
+
+def emit_invalid_provider_output_diagnostic(
+    *,
+    stage: str,
+    reason: str,
+    call: int,
+    retrying: bool,
+    repairable: bool,
+    response_bytes: int | None,
+) -> None:
+    """Emit one sanitized structured warning with only fixed-vocabulary codes."""
+    safe_stage = (
+        stage if stage in INVALID_PROVIDER_OUTPUT_STAGES else "output_validation"
+    )
+    safe_reason = (
+        reason
+        if reason in INVALID_PROVIDER_OUTPUT_REASONS
+        else "unrecognized_validation_error"
+    )
+    payload = {
+        "call": call,
+        "reason": safe_reason,
+        "repairable": bool(repairable),
+        "response_bytes": response_bytes,
+        "retrying": bool(retrying),
+        "stage": safe_stage,
+    }
+    _LOGGER.warning(
+        "review-sensei: invalid_provider_output %s",
+        json.dumps(payload, sort_keys=True, separators=(",", ":")),
+    )
 
 
 @dataclass(frozen=True)
@@ -361,14 +588,30 @@ def execute_call(
             if after_accounting is not None:
                 after_accounting()
             continue
-        except (ReviewFormatError, ReviewInputError):
+        except (ReviewFormatError, ReviewInputError) as exc:
             output_accounting.uncertain()
+            emit_invalid_provider_output_diagnostic(
+                stage="provider_complete",
+                reason=classify_invalid_provider_output(exc, stage="provider_complete"),
+                call=tracker.provider_calls,
+                retrying=False,
+                repairable=False,
+                response_bytes=None,
+            )
             return CallResult(diagnostic="invalid_provider_output")
         except Exception:
             output_accounting.uncertain()
             return CallResult(diagnostic="provider_failed")
         if not isinstance(response, ProviderResponse):
             output_accounting.uncertain()
+            emit_invalid_provider_output_diagnostic(
+                stage="provider_response_type",
+                reason="provider_response_not_object",
+                call=tracker.provider_calls,
+                retrying=False,
+                repairable=False,
+                response_bytes=None,
+            )
             return CallResult(diagnostic="invalid_provider_output")
         tracker.record_response(response.text)
         output_accounting.inflight_response_bytes = 0
@@ -382,6 +625,7 @@ def execute_call(
             return CallResult(diagnostic="output_budget")
         if tracker.elapsed_ms() >= tracker.budget.timeout_ms:
             return CallResult(diagnostic="deadline_exceeded")
+        validation_stage = "response_bounds"
         try:
             validate_bounded_text(
                 response.text,
@@ -389,16 +633,36 @@ def execute_call(
                 label="provider response",
                 allow_empty=False,
             )
+            validation_stage = "output_validation"
             value = validate(response)
         except (ReviewFormatError, ReviewInputError, ValueError, TypeError) as exc:
-            if (
-                not correction
-                or (
-                    repairable_validation is not None and not repairable_validation(exc)
-                )
-                or corrected
-                or tracker.structural_retries >= tracker.budget.max_retry_attempts
-            ):
+            repairable = bool(correction) and (
+                repairable_validation is None or bool(repairable_validation(exc))
+            )
+            retrying = (
+                repairable
+                and not corrected
+                and tracker.structural_retries < tracker.budget.max_retry_attempts
+            )
+            fenced = isinstance(
+                response.text, str
+            ) and response.text.lstrip().startswith("```")
+            response_bytes = (
+                len(response.text.encode("utf-8", errors="replace"))
+                if isinstance(response.text, str)
+                else None
+            )
+            emit_invalid_provider_output_diagnostic(
+                stage=validation_stage,
+                reason=classify_invalid_provider_output(
+                    exc, stage=validation_stage, fenced_response=fenced
+                ),
+                call=tracker.provider_calls,
+                retrying=retrying,
+                repairable=repairable,
+                response_bytes=response_bytes,
+            )
+            if not retrying:
                 return CallResult(diagnostic="invalid_provider_output")
             tracker.structural_retries += 1
             if after_accounting is not None:

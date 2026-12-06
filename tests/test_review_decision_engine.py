@@ -458,7 +458,7 @@ class ReviewDecisionEngineTests(unittest.TestCase):
         request = replace(
             self.request(),
             diff=diff_for(specimens[0])
-            + diff_for(specimens[1]).replace("+new\n", "+" + "\\" * 8_000 + "\n")
+            + diff_for(specimens[1]).replace("+new\n", "+" + "\\" * 35_000 + "\n")
             + diff_for(specimens[2]),
         )
         decisions = DecisionFixture()
