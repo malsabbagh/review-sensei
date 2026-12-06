@@ -239,17 +239,32 @@ export interface V6ProviderAdapter {
     reviewId: number,
     token: string,
   ): Promise<LivePullRequestReview | null>;
+  pullRequestReviews?(
+    repository: string,
+    pullRequest: number,
+    token: string,
+  ): Promise<{ reviews: LivePullRequestReview[]; complete: boolean }>;
   pullRequestReviewComment(
     repository: string,
     pullRequest: number,
     commentId: number,
     token: string,
   ): Promise<LivePullRequestReviewComment | null>;
+  pullRequestReviewComments?(
+    repository: string,
+    pullRequest: number,
+    token: string,
+  ): Promise<{ comments: LivePullRequestReviewComment[]; complete: boolean }>;
   checkRun(
     repository: string,
     checkRunId: number,
     token: string,
   ): Promise<LiveCheckRun | null>;
+  commitCheckRuns?(
+    repository: string,
+    headSha: string,
+    token: string,
+  ): Promise<{ checkRuns: LiveCheckRun[]; complete: boolean }>;
   mintInstallationToken(
     installationId: number,
     repository: string,
@@ -1480,6 +1495,14 @@ export class GitHubV6ProviderAdapter implements V6ProviderAdapter {
     return this.github.pullRequestReview(repository, pullRequest, reviewId, token);
   }
 
+  async pullRequestReviews(
+    repository: string,
+    pullRequest: number,
+    token: string,
+  ): Promise<{ reviews: LivePullRequestReview[]; complete: boolean }> {
+    return this.github.pullRequestReviews(repository, pullRequest, token);
+  }
+
   async pullRequestReviewComment(
     repository: string,
     pullRequest: number,
@@ -1489,12 +1512,28 @@ export class GitHubV6ProviderAdapter implements V6ProviderAdapter {
     return this.github.pullRequestReviewComment(repository, pullRequest, commentId, token);
   }
 
+  async pullRequestReviewComments(
+    repository: string,
+    pullRequest: number,
+    token: string,
+  ): Promise<{ comments: LivePullRequestReviewComment[]; complete: boolean }> {
+    return this.github.pullRequestReviewComments(repository, pullRequest, token);
+  }
+
   async checkRun(
     repository: string,
     checkRunId: number,
     token: string,
   ): Promise<LiveCheckRun | null> {
     return this.github.checkRun(repository, checkRunId, token);
+  }
+
+  async commitCheckRuns(
+    repository: string,
+    headSha: string,
+    token: string,
+  ): Promise<{ checkRuns: LiveCheckRun[]; complete: boolean }> {
+    return this.github.commitCheckRuns(repository, headSha, token);
   }
 
   async mintInstallationToken(
@@ -3666,6 +3705,7 @@ export class V6PrCoordinatorEngine {
       native_effect_kind?: "pull_request_review" | "pull_request_review_comment" | "issue_comment" | "check_run";
       native_effect_id?: number;
       proof_comment_id?: number;
+      stale_head_zero_effect?: boolean;
     }>;
   } | null {
     const allowedEvidenceKeys = new Set([
@@ -3692,6 +3732,7 @@ export class V6PrCoordinatorEngine {
       "native_effect_kind",
       "native_effect_id",
       "proof_comment_id",
+      "stale_head_zero_effect",
     ]);
     const seenOps = new Set<string>();
     const seenIntentComments = new Set<number>();
@@ -3703,6 +3744,7 @@ export class V6PrCoordinatorEngine {
       native_effect_kind?: "pull_request_review" | "pull_request_review_comment" | "issue_comment" | "check_run";
       native_effect_id?: number;
       proof_comment_id?: number;
+      stale_head_zero_effect?: boolean;
     }> = [];
 
     for (const item of raw.intent_resolutions) {
@@ -3713,7 +3755,8 @@ export class V6PrCoordinatorEngine {
         !item.operation_id.trim() ||
         !isPositiveSafeInt(item.intent_comment_id) ||
         typeof item.resolution !== "string" ||
-        !ALLOWED_INTENT_RESOLUTIONS.has(item.resolution)
+        !ALLOWED_INTENT_RESOLUTIONS.has(item.resolution) ||
+        (item.stale_head_zero_effect !== undefined && item.stale_head_zero_effect !== true)
       ) {
         return null;
       }
@@ -3728,6 +3771,9 @@ export class V6PrCoordinatorEngine {
         | "adopted_effect"
         | "proved_not_submitted"
         | "ambiguous_hold";
+      if (item.stale_head_zero_effect !== undefined && resolution !== "proved_not_submitted") {
+        return null;
+      }
       if (resolution === "receipt_present" && !isPositiveSafeInt(item.receipt_comment_id)) {
         return null;
       }
@@ -3739,8 +3785,15 @@ export class V6PrCoordinatorEngine {
       ) {
         return null;
       }
-      if (resolution === "proved_not_submitted" && !isPositiveSafeInt(item.proof_comment_id)) {
-        return null;
+      if (resolution === "proved_not_submitted") {
+        const hasProofCommentId = isPositiveSafeInt(item.proof_comment_id);
+        const hasStaleZeroEffect = item.stale_head_zero_effect === true;
+        if (
+          (item.proof_comment_id !== undefined && !hasProofCommentId) ||
+          hasProofCommentId === hasStaleZeroEffect
+        ) {
+          return null;
+        }
       }
 
       parsedItems.push({
@@ -3766,6 +3819,7 @@ export class V6PrCoordinatorEngine {
         ...(isPositiveSafeInt(item.proof_comment_id)
           ? { proof_comment_id: item.proof_comment_id }
           : {}),
+        ...(item.stale_head_zero_effect === true ? { stale_head_zero_effect: true } : {}),
       });
     }
 
@@ -3811,6 +3865,50 @@ export class V6PrCoordinatorEngine {
       );
     }
     return false;
+  }
+
+  private canonicalNativeEffectKind(
+    effectKind: unknown,
+  ): "pull_request_review" | "issue_comment" | "pull_request_review_comment" | "check_run" | null {
+    if (typeof effectKind !== "string") {
+      return null;
+    }
+    if (
+      effectKind === "pull_request_review" ||
+      effectKind === "pr_review_publish" ||
+      effectKind === "companion_prose_review_publish" ||
+      effectKind === "pr_approval_publish" ||
+      effectKind === "pr_review_approval"
+    ) {
+      return "pull_request_review";
+    }
+    if (
+      effectKind === "pr_issue_comment" ||
+      effectKind === "issue_comment" ||
+      effectKind === "issue_comment_write" ||
+      effectKind === "command_reply" ||
+      effectKind === "issue_reply" ||
+      effectKind === "session_comment"
+    ) {
+      return "issue_comment";
+    }
+    if (
+      effectKind === "pull_request_review_comment" ||
+      effectKind === "pr_inline_reply" ||
+      effectKind === "inline_reply" ||
+      effectKind === "pr_review_comment"
+    ) {
+      return "pull_request_review_comment";
+    }
+    if (
+      effectKind === "check_run" ||
+      effectKind === "pr_check_run" ||
+      effectKind === "check_run_write" ||
+      effectKind === "check_publish"
+    ) {
+      return "check_run";
+    }
+    return null;
   }
 
   private hasEffectEvidence(body: string, operationId: string, payloadSha256: string): boolean {
@@ -4218,6 +4316,193 @@ export class V6PrCoordinatorEngine {
       throw new Error("v6_lease_reconciliation_evidence_invalid");
     }
 
+    let cachedPrBinding: PullRequestBinding | null | undefined;
+    let cachedReviews: { reviews: LivePullRequestReview[]; complete: boolean } | undefined;
+    let cachedReviewComments:
+      | { comments: LivePullRequestReviewComment[]; complete: boolean }
+      | undefined;
+    let cachedFullIssueComments: LiveIssueComment[] | undefined;
+    const cachedCheckRunsByHead = new Map<
+      string,
+      { checkRuns: LiveCheckRun[]; complete: boolean }
+    >();
+
+    const getStaleHeadPrBinding = async (): Promise<PullRequestBinding | null> => {
+      if (cachedPrBinding === undefined) {
+        cachedPrBinding = await this.provider.pullRequestBinding(
+          edge.claims.repository,
+          pullRequest,
+          edge.readToken,
+        );
+      }
+      return cachedPrBinding;
+    };
+
+    const verifyStaleHeadZeroEffect = async (
+      operationId: string,
+      intentPayloadSha: string,
+      intentHeadSha: string,
+      intentPayload: Record<string, unknown>,
+    ): Promise<void> => {
+      if (!slot.token_cleared) {
+        throw new Error("v6_lease_reconciliation_evidence_invalid");
+      }
+      const prBinding = await getStaleHeadPrBinding();
+      if (prBinding === null || prBinding.state !== "open" || prBinding.head_sha === intentHeadSha) {
+        throw new Error("v6_lease_reconciliation_evidence_invalid");
+      }
+      const canonicalKind = this.canonicalNativeEffectKind(intentPayload.effect_kind);
+      if (canonicalKind === "pull_request_review") {
+        if (!this.provider.pullRequestReviews) {
+          throw new Error("v6_lease_reconciliation_evidence_invalid");
+        }
+        if (cachedReviews === undefined) {
+          cachedReviews = await this.provider.pullRequestReviews(
+            edge.claims.repository,
+            pullRequest,
+            edge.readToken,
+          );
+        }
+        if (!cachedReviews.complete) {
+          throw new Error("v6_lease_reconciliation_evidence_invalid");
+        }
+        const matched = cachedReviews.reviews.some(
+          (review) =>
+            this.isAppBotAuthor(
+              review.login,
+              review.userType,
+              botLogin,
+              review.performedViaAppId,
+              edge.appId,
+            ) &&
+            review.state !== "PENDING" &&
+            (review.commit_id === null || review.commit_id === intentHeadSha) &&
+            this.hasEffectEvidence(review.body, operationId, intentPayloadSha),
+        );
+        if (matched) {
+          throw new Error("v6_lease_reconciliation_evidence_invalid");
+        }
+        return;
+      }
+      if (canonicalKind === "issue_comment") {
+        if (cachedFullIssueComments === undefined) {
+          if (!useCursor) {
+            cachedFullIssueComments = page.comments;
+          } else {
+            const fullScan = await this.provider.issueCommentsSince(
+              edge.claims.repository,
+              pullRequest,
+              sinceIso,
+              edge.readToken,
+              { startPage: 1, initialPageSize: 100, nowMs: this.clock.nowMs() },
+            );
+            if (fullScan.truncated || fullScan.incomplete) {
+              throw new Error("v6_lease_reconciliation_evidence_invalid");
+            }
+            cachedFullIssueComments = fullScan.comments;
+          }
+        }
+        const matched = cachedFullIssueComments.some((comment) => {
+          if (
+            !this.isAppBotAuthor(
+              comment.login,
+              comment.userType,
+              botLogin,
+              comment.performedViaAppId ?? null,
+              edge.appId,
+            )
+          ) {
+            return false;
+          }
+          const nonLedgerBody = comment.body
+            .split(/\r?\n/)
+            .filter((line) => !line.trimStart().startsWith("<!-- reviewsensei:v6:record "))
+            .join("\n")
+            .trim();
+          if (!nonLedgerBody) {
+            return false;
+          }
+          return this.hasEffectEvidence(nonLedgerBody, operationId, intentPayloadSha);
+        });
+        if (matched) {
+          throw new Error("v6_lease_reconciliation_evidence_invalid");
+        }
+        return;
+      }
+      if (canonicalKind === "pull_request_review_comment") {
+        if (!this.provider.pullRequestReviewComments) {
+          throw new Error("v6_lease_reconciliation_evidence_invalid");
+        }
+        if (cachedReviewComments === undefined) {
+          cachedReviewComments = await this.provider.pullRequestReviewComments(
+            edge.claims.repository,
+            pullRequest,
+            edge.readToken,
+          );
+        }
+        if (!cachedReviewComments.complete) {
+          throw new Error("v6_lease_reconciliation_evidence_invalid");
+        }
+        const matched = cachedReviewComments.comments.some(
+          (comment) =>
+            this.isAppBotAuthor(
+              comment.login,
+              comment.userType,
+              botLogin,
+              comment.performedViaAppId,
+              edge.appId,
+            ) &&
+            (comment.commit_id === null ||
+              comment.commit_id === intentHeadSha ||
+              comment.original_commit_id === intentHeadSha) &&
+            this.hasEffectEvidence(comment.body, operationId, intentPayloadSha),
+        );
+        if (matched) {
+          throw new Error("v6_lease_reconciliation_evidence_invalid");
+        }
+        return;
+      }
+      if (canonicalKind === "check_run") {
+        if (!this.provider.commitCheckRuns) {
+          throw new Error("v6_lease_reconciliation_evidence_invalid");
+        }
+        let checkResult = cachedCheckRunsByHead.get(intentHeadSha);
+        if (checkResult === undefined) {
+          const checksReadToken = await this.provider.readOnlyToken(
+            edge.installationId,
+            edge.claims.repository,
+            "checks",
+          );
+          checkResult = await this.provider.commitCheckRuns(
+            edge.claims.repository,
+            intentHeadSha,
+            checksReadToken,
+          );
+          cachedCheckRunsByHead.set(intentHeadSha, checkResult);
+        }
+        if (!checkResult.complete) {
+          throw new Error("v6_lease_reconciliation_evidence_invalid");
+        }
+        const matched = checkResult.checkRuns.some((run) => {
+          if ((run.appId !== null && run.appId !== edge.appId) || run.head_sha !== intentHeadSha) {
+            return false;
+          }
+          const combinedOutput = [
+            run.external_id ?? "",
+            run.outputTitle ?? "",
+            run.outputSummary ?? "",
+            run.outputText ?? "",
+          ].join("\n");
+          return this.hasEffectEvidence(combinedOutput, operationId, intentPayloadSha);
+        });
+        if (matched) {
+          throw new Error("v6_lease_reconciliation_evidence_invalid");
+        }
+        return;
+      }
+      throw new Error("v6_lease_reconciliation_evidence_invalid");
+    };
+
     for (const item of evidence.intent_resolutions) {
       let intentRecord: ParsedPrLedgerRecord;
       try {
@@ -4278,28 +4563,37 @@ export class V6PrCoordinatorEngine {
           intentRecord.payload,
         );
       } else if (item.resolution === "proved_not_submitted") {
-        let proofRecord: ParsedPrLedgerRecord;
-        try {
-          const verifiedProof = await this.verifyLedgerComment(
-            edge,
-            pullRequest,
-            item.proof_comment_id!,
-            "any",
-            { retryOnTransient: true },
+        if (item.stale_head_zero_effect === true) {
+          await verifyStaleHeadZeroEffect(
+            item.operation_id,
+            intentPayloadSha,
+            intentHeadSha,
+            intentRecord.payload,
           );
-          proofRecord = verifiedProof.parsed;
-        } catch {
-          throw new Error("v6_lease_reconciliation_evidence_invalid");
-        }
-        if (
-          proofRecord.payload.schema !== "reviewsensei:v6:non-submission:v1" ||
-          proofRecord.payload.slot_key !== slotKey ||
-          proofRecord.payload.generation !== evidence.old_generation ||
-          proofRecord.payload.operation_id !== item.operation_id ||
-          proofRecord.payload.payload_sha256 !== intentPayloadSha ||
-          proofRecord.payload.pr_head_sha !== intentHeadSha
-        ) {
-          throw new Error("v6_lease_reconciliation_evidence_invalid");
+        } else {
+          let proofRecord: ParsedPrLedgerRecord;
+          try {
+            const verifiedProof = await this.verifyLedgerComment(
+              edge,
+              pullRequest,
+              item.proof_comment_id!,
+              "any",
+              { retryOnTransient: true },
+            );
+            proofRecord = verifiedProof.parsed;
+          } catch {
+            throw new Error("v6_lease_reconciliation_evidence_invalid");
+          }
+          if (
+            proofRecord.payload.schema !== "reviewsensei:v6:non-submission:v1" ||
+            proofRecord.payload.slot_key !== slotKey ||
+            proofRecord.payload.generation !== evidence.old_generation ||
+            proofRecord.payload.operation_id !== item.operation_id ||
+            proofRecord.payload.payload_sha256 !== intentPayloadSha ||
+            proofRecord.payload.pr_head_sha !== intentHeadSha
+          ) {
+            throw new Error("v6_lease_reconciliation_evidence_invalid");
+          }
         }
       } else {
         throw new Error("v6_lease_reconciliation_evidence_invalid");
@@ -4992,10 +5286,12 @@ export class V6PrCoordinatorEngine {
       Object.keys(body).some((key) => !allowedKeys.has(key)) ||
       typeof body.slot_key !== "string" ||
       !isPositiveSafeInt(body.generation) ||
-      !isPositiveSafeInt(body.hold_record_comment_id) ||
       typeof body.resolution_kind !== "string" ||
       !ALLOWED_HOLD_RESOLUTIONS.has(body.resolution_kind) ||
-      (body.anchor_comment_id !== undefined && !isPositiveSafeInt(body.anchor_comment_id))
+      (body.anchor_comment_id !== undefined && !isPositiveSafeInt(body.anchor_comment_id)) ||
+      (body.hold_record_comment_id !== undefined && !isPositiveSafeInt(body.hold_record_comment_id)) ||
+      (body.hold_record_comment_id === undefined &&
+        (body.resolution_kind !== "enter_reconcile" || !isPositiveSafeInt(body.anchor_comment_id)))
     ) {
       return diagnosticResponse(400, "broker_invalid_request", { rayId });
     }
@@ -5011,38 +5307,49 @@ export class V6PrCoordinatorEngine {
     }
 
     const reqGeneration = body.generation;
-    const holdCommentId = body.hold_record_comment_id;
+    const holdCommentId = body.hold_record_comment_id as number | undefined;
     const resolutionKind = body.resolution_kind as "reconciled_clean" | "enter_reconcile";
     const anchorCommentId = body.anchor_comment_id as number | undefined;
 
-    let holdRecord: ParsedPrLedgerRecord;
-    try {
-      const verifiedHold = await this.verifyLedgerComment(
-        edge,
+    let holdRecord: ParsedPrLedgerRecord | null = null;
+    let staleHeadPrBinding: PullRequestBinding | null = null;
+    if (holdCommentId !== undefined) {
+      try {
+        const verifiedHold = await this.verifyLedgerComment(
+          edge,
+          pullRequest,
+          holdCommentId,
+          resolutionKind === "enter_reconcile" ? "hold_or_owner" : "hold",
+          { retryOnTransient: true },
+        );
+        holdRecord = verifiedHold.parsed;
+        if (
+          holdRecord.payload.slot_key !== slotKey ||
+          holdRecord.payload.generation !== reqGeneration
+        ) {
+          throw new Error("v6_lease_slot_continuity_unproved");
+        }
+        if (
+          resolutionKind === "reconciled_clean" &&
+          holdRecord.payload.resolved_by_record_id === null
+        ) {
+          throw new Error("v6_lease_slot_continuity_unproved");
+        }
+      } catch {
+        return diagnosticResponse(409, "v6_lease_slot_continuity_unproved", {
+          slotState: "HOLD",
+          rayId,
+        });
+      }
+    } else {
+      staleHeadPrBinding = await this.provider.pullRequestBinding(
+        edge.claims.repository,
         pullRequest,
-        holdCommentId,
-        resolutionKind === "enter_reconcile" ? "hold_or_owner" : "hold",
+        edge.readToken,
       );
-      holdRecord = verifiedHold.parsed;
-      if (
-        holdRecord.payload.slot_key !== slotKey ||
-        holdRecord.payload.generation !== reqGeneration
-      ) {
-        throw new Error("v6_lease_slot_continuity_unproved");
-      }
-      if (
-        resolutionKind === "reconciled_clean" &&
-        holdRecord.payload.resolved_by_record_id === null
-      ) {
-        throw new Error("v6_lease_slot_continuity_unproved");
-      }
-    } catch {
-      return diagnosticResponse(409, "v6_lease_slot_continuity_unproved", {
-        slotState: "HOLD",
-        rayId,
-      });
     }
-    const resolvedFromOwnerRecord = holdRecord.payload.schema === "reviewsensei:v6:owner:v1";
+    const resolvedFromOwnerRecord =
+      holdRecord !== null && holdRecord.payload.schema === "reviewsensei:v6:owner:v1";
 
     let verifiedAnchor: ParsedPrLedgerRecord | null = null;
     if (anchorCommentId !== undefined) {
@@ -5051,7 +5358,7 @@ export class V6PrCoordinatorEngine {
           edge,
           pullRequest,
           anchorCommentId,
-          "any",
+          holdCommentId === undefined ? "owner" : "any",
           { retryOnTransient: true },
         );
         verifiedAnchor = verified.parsed;
@@ -5112,6 +5419,7 @@ export class V6PrCoordinatorEngine {
 
         if (
           resolvedFromOwnerRecord &&
+          holdRecord !== null &&
           (slot.last_reason_code === null ||
             !OWNER_ANCHORED_RECONCILABLE_HOLD_CODES.has(slot.last_reason_code) ||
             slot.owner_run_id === null ||
@@ -5134,12 +5442,28 @@ export class V6PrCoordinatorEngine {
         }
 
         try {
-          assertRecordMatchesSlot(holdRecord.payload, {
-            slot_key: slotKey,
-            generation: slot.generation,
-            lease_epoch: slot.lease_epoch,
-            owner_head_sha: slot.owner_head_sha,
-          });
+          if (holdRecord !== null) {
+            assertRecordMatchesSlot(holdRecord.payload, {
+              slot_key: slotKey,
+              generation: slot.generation,
+              lease_epoch: slot.lease_epoch,
+              owner_head_sha: slot.owner_head_sha,
+            });
+          } else {
+            if (
+              resolutionKind !== "enter_reconcile" ||
+              !slot.token_cleared ||
+              slot.last_reason_code !== "v6_lease_hold" ||
+              verifiedAnchor === null ||
+              (slot.owner_comment_id !== null && anchorCommentId !== slot.owner_comment_id) ||
+              slot.owner_head_sha === null ||
+              staleHeadPrBinding === null ||
+              staleHeadPrBinding.state !== "open" ||
+              staleHeadPrBinding.head_sha === slot.owner_head_sha
+            ) {
+              throw new Error("v6_lease_slot_continuity_unproved");
+            }
+          }
           if (verifiedAnchor !== null) {
             assertRecordMatchesSlot(verifiedAnchor.payload, {
               slot_key: slotKey,

@@ -5058,6 +5058,28 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         policy = self._write_trusted_policy("deferred-publication", port)
         self._interrupt_native_review(59, 9901, after_submit=False)
         pr = self.gh_state.prs[59]
+        # Replace the interrupted review intent with an unscanned native write
+        # surface (review_thread_mutation) so the prior write remains uncertain
+        # across head movement under Option 1.
+        with self.gh_state.lock:
+            rewritten = 0
+            for c in pr["comments"]:
+                recs = extract_v6_record_markers(c["body"])
+                updated = [
+                    replace(
+                        r,
+                        effect_kind="review_thread_mutation",
+                        target_location="/graphql",
+                    )
+                    if isinstance(r, WriteIntentRecord)
+                    else r
+                    for r in recs
+                ]
+                if updated != recs:
+                    self.assertEqual(len(updated), 1)
+                    c["body"] = format_v6_record_marker(updated[0])
+                    rewritten += 1
+            self.assertGreaterEqual(rewritten, 1)
         held = self._push_review(59, HEAD_SHA, 9902, policy)
         self.assertEqual(
             (held["coordinator_state"], held["diagnostic"]),
@@ -5114,6 +5136,46 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self.assertEqual([(c["id"], c["body"]) for c in pr["comments"]], old_ledger)
         self._assert_coordinator_slot_state(
             pr_number=59, run_id=9904, run_attempt=1, expected_state="HOLD"
+        )
+
+    def test_new_head_recovers_orphaned_review_intent_after_revocation(
+        self,
+    ) -> None:
+        provider, port = self._start_mock_provider()
+        policy = self._write_trusted_policy("stale-head-recovery", port)
+        self._interrupt_native_review(76, 9961, after_submit=False)
+        pr = self.gh_state.prs[76]
+        held = self._push_review(76, HEAD_SHA, 9962, policy)
+        self.assertEqual(
+            (held["coordinator_state"], held["diagnostic"]),
+            ("HOLD", "unproved_non_submission_after_intent"),
+        )
+        self.assertEqual(pr["reviews"], [])
+        self.assertEqual(provider.calls, 0)
+
+        with self.gh_state.lock:
+            pr["head_sha"] = HEAD_SHA_B
+            self.gh_state.commits[HEAD_SHA_B] = [HEAD_SHA]
+            self.gh_state.trees[(HEAD_SHA_B, True)] = {
+                "sha": HEAD_SHA_B,
+                "truncated": False,
+                "tree": [
+                    *self.gh_state.trees[(HEAD_SHA, True)]["tree"],
+                    {
+                        "path": "new.py",
+                        "type": "blob",
+                        "mode": "100644",
+                        "sha": self.gh_state.store_blob(b"new_value = 42\n"),
+                    },
+                ],
+            }
+        provider.expected_diff_line = "new_value = 42"
+        fresh = self._push_review(76, HEAD_SHA_B, 9963, policy)
+        self.assertEqual(fresh["status"], "completed", fresh)
+        self.assertEqual(len(pr["reviews"]), 1)
+        self.assertEqual(pr["reviews"][0]["commit_id"], HEAD_SHA_B)
+        self._assert_coordinator_slot_state(
+            pr_number=76, run_id=9963, run_attempt=1, expected_state="IDLE"
         )
 
     def test_new_heads_get_analysis_when_worker_cannot_confirm_listed_review(

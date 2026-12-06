@@ -5874,6 +5874,7 @@ class V6RecoveryEngine:
         current_head_sha: str | None = None,
         fresh_pull_request_review: bool = False,
         allow_same_head_rescan: bool = False,
+        token_cleared: bool = False,
     ) -> TakeoverReconciliationResult:
         """Execute read-only takeover reconciliation strictly on ``GITHUB_TOKEN``."""
 
@@ -6438,6 +6439,39 @@ class V6RecoveryEngine:
                         "intent_comment_id": intent_cid,
                         "resolution": "proved_not_submitted",
                         "proof_comment_id": matched_proof_cid,
+                    }
+                )
+                continue
+
+            canonical_kind = _canonical_native_effect_kind(intent.effect_kind)
+            surface_completely_scanned = (
+                canonical_kind
+                in {
+                    "pull_request_review",
+                    "issue_comment",
+                    "pull_request_review_comment",
+                    "check_run",
+                }
+                and (
+                    canonical_kind != "pull_request_review_comment"
+                    or scan_review_comments
+                )
+                and (canonical_kind != "check_run" or scan_check_runs)
+            )
+            if (
+                token_cleared
+                and surface_completely_scanned
+                and isinstance(current_head_sha, str)
+                and bool(current_head_sha.strip())
+                and intent.pr_head_sha != current_head_sha
+            ):
+                unsubmitted.append(intent)
+                intent_resolutions.append(
+                    {
+                        "operation_id": intent.operation_id,
+                        "intent_comment_id": intent_cid,
+                        "resolution": "proved_not_submitted",
+                        "stale_head_zero_effect": True,
                     }
                 )
                 continue
