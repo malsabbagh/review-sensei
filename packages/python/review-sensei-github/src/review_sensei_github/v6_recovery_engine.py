@@ -121,6 +121,7 @@ from .v6_recovery_ledger import (
     WriterOwnershipProof,
     _record_from_mapping,
     _to_json_compatible,
+    batch_output_has_complete_analysis_coverage,
     canonical_json_dumps,
     canonical_sha256,
     extract_v6_record_markers,
@@ -846,19 +847,9 @@ class _CollectedLedger:
         return True
 
 
-def _batch_output_has_complete_analysis_coverage(record: BatchOutputRecord) -> bool:
-    """Return True when a BatchOutputRecord reflects complete analysis coverage."""
-
-    if record.review_status == "complete":
-        return True
-    if record.review_status != "partial":
-        return False
-    if (
-        isinstance(record.decision_pass, Mapping)
-        and record.decision_pass.get("status") == "incomplete"
-    ):
-        return True
-    return not record.findings and record.summary.startswith("__partitioned__:")
+_batch_output_has_complete_analysis_coverage = (
+    batch_output_has_complete_analysis_coverage
+)
 
 
 def _attempt_plan(

@@ -55,6 +55,7 @@ from .v6_recovery_ledger import (
     V6LedgerRecord,
     WriteIntentRecord,
     _to_json_compatible,
+    batch_output_has_complete_analysis_coverage,
     canonical_sha256,
     extract_v6_record_markers,
     format_v6_record_comment,
@@ -1493,7 +1494,7 @@ def _collect_ledger_snapshot(
     completed_ids = frozenset(
         out.batch_id
         for out in current_checkpoints.values()
-        if out.review_status == "complete"
+        if batch_output_has_complete_analysis_coverage(out)
     )
     has_complete_review = bool(review_statuses) and review_statuses[-1] == "complete"
     if not review_statuses and latest_plan is not None and latest_result is not None:
@@ -1502,7 +1503,14 @@ def _collect_ledger_snapshot(
             for b in latest_plan.batches
             if isinstance(b, Mapping) and isinstance(b.get("batch_id"), str)
         }
-        has_complete_review = bool(planned_ids) and planned_ids.issubset(completed_ids)
+        fully_complete_ids = {
+            out.batch_id
+            for out in current_checkpoints.values()
+            if out.review_status == "complete"
+        }
+        has_complete_review = bool(planned_ids) and planned_ids.issubset(
+            fully_complete_ids
+        )
     if unverified_current_batch_scope:
         has_complete_review = False
 
