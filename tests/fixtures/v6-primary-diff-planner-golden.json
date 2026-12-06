@@ -1,0 +1,1709 @@
+{
+  "schema_version": 1,
+  "generated_from_commit": "18d9ba1f56e8155bb9b463dd637a34d60688649e",
+  "scenario_a": {
+    "snapshot": {
+      "repository": "octo-org/widget",
+      "pull_request": 42,
+      "base_sha": "1111111111111111111111111111111111111111",
+      "head_sha": "2222222222222222222222222222222222222222"
+    },
+    "text_diffs": [
+      "diff --git a/src/billing/ledger.py b/src/billing/ledger.py\n--- a/src/billing/ledger.py\n+++ b/src/billing/ledger.py\n@@ -1,2 +1,3 @@\n def total(x):\n+    assert x >= 0\n     return x\n",
+      "diff --git a/tests/test_ledger.py b/tests/test_ledger.py\n--- a/tests/test_ledger.py\n+++ b/tests/test_ledger.py\n@@ -1,2 +1,3 @@\n def test_total():\n+    assert total(1) == 1\n     pass\n",
+      "diff --git a/src/auth/token.py b/src/auth/token.py\n--- a/src/auth/token.py\n+++ b/src/auth/token.py\n@@ -1,2 +1,3 @@\n def issue():\n+    return 'ok'\n     return ''\n",
+      "diff --git a/tests/token_test.py b/tests/token_test.py\n--- a/tests/token_test.py\n+++ b/tests/token_test.py\n@@ -1 +1,2 @@\n def test_issue():\n+    assert issue() == 'ok'\n",
+      "diff --git a/src/café_модуль.py b/src/café_модуль.py\n--- a/src/café_модуль.py\n+++ b/src/café_модуль.py\n@@ -1,2 +1,3 @@\n def greet():\n+    return 'привет café 🚀'\n     return ''\n",
+      "diff --git a/src/old_name.py b/src/new_name.py\nsimilarity index 80%\nrename from src/old_name.py\nrename to src/new_name.py\n--- a/src/old_name.py\n+++ b/src/new_name.py\n@@ -1 +1 @@\n-OLD = 1\n+NEW = 2\n",
+      "diff --git a/src/legacy_renamed.py b/src/pure_renamed.py\nsimilarity index 100%\nrename from src/legacy_renamed.py\nrename to src/pure_renamed.py\n",
+      "diff --git a/src/empty_created.py b/src/empty_created.py\nnew file mode 100644\nindex 0000000..e69de29\n",
+      "diff --git a/scripts/run_tool.sh b/scripts/run_tool.sh\nold mode 100644\nnew mode 100755\n",
+      "diff --git a/src/nested_00/nested_01/nested_02/nested_03/nested_04/nested_05/nested_06/nested_07/nested_08/nested_09/nested_10/nested_11/nested_12/nested_13/nested_14/nested_15/nested_16/nested_17/nested_18/nested_19/nested_20/nested_21/nested_22/nested_23/nested_24/nested_25/nested_26/nested_27/nested_28/nested_29/oversized_hunkless.py b/src/nested_00/nested_01/nested_02/nested_03/nested_04/nested_05/nested_06/nested_07/nested_08/nested_09/nested_10/nested_11/nested_12/nested_13/nested_14/nested_15/nested_16/nested_17/nested_18/nested_19/nested_20/nested_21/nested_22/nested_23/nested_24/nested_25/nested_26/nested_27/nested_28/nested_29/oversized_hunkless.py\nnew file mode 100644\nindex 0000000..e69de29\n"
+    ],
+    "limits": {
+      "batch_max_bytes": 500,
+      "batch_max_files": 3,
+      "batch_max_hunks": 20,
+      "prompt_ceiling_bytes": 4000,
+      "measure_overhead": 50
+    },
+    "unit_hunk_ids": [
+      "scripts/run_tool.sh#h0:0,0+0,0:85c276b627fe2314",
+      "src/café_модуль.py#h1:1,2+1,3:8fa43ba454a0d8c2",
+      "src/empty_created.py#h0:0,0+0,0:eeb9e0188d722ea2",
+      "src/new_name.py#h1:1,1+1,1:8fdfa7a3d509c90d",
+      "src/pure_renamed.py#h0:0,0+0,0:33d8b037ead864e8",
+      "src/auth/token.py#h1:1,2+1,3:3c58e546574d7ebe",
+      "tests/token_test.py#h1:1,1+1,2:77290e232ec234e5",
+      "src/billing/ledger.py#h1:1,2+1,3:96020471c62413c7",
+      "tests/test_ledger.py#h1:1,2+1,3:0a2254db560797b6"
+    ],
+    "unit_group_keys": [
+      [
+        "scripts",
+        "run_tool",
+        0,
+        "scripts/run_tool.sh",
+        0,
+        0
+      ],
+      [
+        "src",
+        "café_модуль",
+        0,
+        "src/café_модуль.py",
+        1,
+        0
+      ],
+      [
+        "src",
+        "empty_created",
+        0,
+        "src/empty_created.py",
+        0,
+        0
+      ],
+      [
+        "src",
+        "new_name",
+        0,
+        "src/new_name.py",
+        1,
+        0
+      ],
+      [
+        "src",
+        "pure_renamed",
+        0,
+        "src/pure_renamed.py",
+        0,
+        0
+      ],
+      [
+        "src/auth",
+        "token",
+        0,
+        "src/auth/token.py",
+        1,
+        0
+      ],
+      [
+        "src/auth",
+        "token",
+        1,
+        "tests/token_test.py",
+        1,
+        0
+      ],
+      [
+        "src/billing",
+        "ledger",
+        0,
+        "src/billing/ledger.py",
+        1,
+        0
+      ],
+      [
+        "src/billing",
+        "ledger",
+        1,
+        "tests/test_ledger.py",
+        1,
+        0
+      ]
+    ],
+    "sub_hunks_by_parent": {
+      "src/billing/ledger.py#h1:1,2+1,3:96020471c62413c7": [
+        "src/billing/ledger.py#h1:1,2+1,3:96020471c62413c7"
+      ],
+      "tests/test_ledger.py#h1:1,2+1,3:0a2254db560797b6": [
+        "tests/test_ledger.py#h1:1,2+1,3:0a2254db560797b6"
+      ],
+      "src/auth/token.py#h1:1,2+1,3:3c58e546574d7ebe": [
+        "src/auth/token.py#h1:1,2+1,3:3c58e546574d7ebe"
+      ],
+      "tests/token_test.py#h1:1,1+1,2:77290e232ec234e5": [
+        "tests/token_test.py#h1:1,1+1,2:77290e232ec234e5"
+      ],
+      "src/café_модуль.py#h1:1,2+1,3:8fa43ba454a0d8c2": [
+        "src/café_модуль.py#h1:1,2+1,3:8fa43ba454a0d8c2"
+      ],
+      "src/new_name.py#h1:1,1+1,1:8fdfa7a3d509c90d": [
+        "src/new_name.py#h1:1,1+1,1:8fdfa7a3d509c90d"
+      ],
+      "src/pure_renamed.py#h0:0,0+0,0:33d8b037ead864e8": [
+        "src/pure_renamed.py#h0:0,0+0,0:33d8b037ead864e8"
+      ],
+      "src/empty_created.py#h0:0,0+0,0:eeb9e0188d722ea2": [
+        "src/empty_created.py#h0:0,0+0,0:eeb9e0188d722ea2"
+      ],
+      "scripts/run_tool.sh#h0:0,0+0,0:85c276b627fe2314": [
+        "scripts/run_tool.sh#h0:0,0+0,0:85c276b627fe2314"
+      ]
+    },
+    "unsupported_by_path": {
+      "src/nested_00/nested_01/nested_02/nested_03/nested_04/nested_05/nested_06/nested_07/nested_08/nested_09/nested_10/nested_11/nested_12/nested_13/nested_14/nested_15/nested_16/nested_17/nested_18/nested_19/nested_20/nested_21/nested_22/nested_23/nested_24/nested_25/nested_26/nested_27/nested_28/nested_29/oversized_hunkless.py": {
+        "parent_hunk_ids": [],
+        "unsupported_hunks": []
+      }
+    },
+    "batches": [
+      {
+        "batch_id": "batch-000-cb4a18585321",
+        "primary_hunk_ids": [
+          "scripts/run_tool.sh#h0:0,0+0,0:85c276b627fe2314",
+          "src/café_модуль.py#h1:1,2+1,3:8fa43ba454a0d8c2",
+          "src/empty_created.py#h0:0,0+0,0:eeb9e0188d722ea2"
+        ],
+        "parent_hunk_ids": [
+          "scripts/run_tool.sh#h0:0,0+0,0:85c276b627fe2314",
+          "src/café_модуль.py#h1:1,2+1,3:8fa43ba454a0d8c2",
+          "src/empty_created.py#h0:0,0+0,0:eeb9e0188d722ea2"
+        ],
+        "paths": [
+          "scripts/run_tool.sh",
+          "src/café_модуль.py",
+          "src/empty_created.py"
+        ],
+        "diff_sha256": "cb4a18585321cff71155d1cfbbab8d9ecc808e91711116e76f92887694c0bf5e",
+        "prompt_bytes": 452
+      },
+      {
+        "batch_id": "batch-001-58e8c6f27312",
+        "primary_hunk_ids": [
+          "src/new_name.py#h1:1,1+1,1:8fdfa7a3d509c90d",
+          "src/pure_renamed.py#h0:0,0+0,0:33d8b037ead864e8",
+          "src/auth/token.py#h1:1,2+1,3:3c58e546574d7ebe"
+        ],
+        "parent_hunk_ids": [
+          "src/new_name.py#h1:1,1+1,1:8fdfa7a3d509c90d",
+          "src/pure_renamed.py#h0:0,0+0,0:33d8b037ead864e8",
+          "src/auth/token.py#h1:1,2+1,3:3c58e546574d7ebe"
+        ],
+        "paths": [
+          "src/new_name.py",
+          "src/pure_renamed.py",
+          "src/auth/token.py"
+        ],
+        "alias_paths": [
+          "src/old_name.py",
+          "src/legacy_renamed.py"
+        ],
+        "diff_sha256": "58e8c6f2731202593051779cbe02333f82d423445a345a69672db3051650d9cd",
+        "prompt_bytes": 550
+      },
+      {
+        "batch_id": "batch-002-06a02aff1494",
+        "primary_hunk_ids": [
+          "tests/token_test.py#h1:1,1+1,2:77290e232ec234e5",
+          "src/billing/ledger.py#h1:1,2+1,3:96020471c62413c7"
+        ],
+        "parent_hunk_ids": [
+          "tests/token_test.py#h1:1,1+1,2:77290e232ec234e5",
+          "src/billing/ledger.py#h1:1,2+1,3:96020471c62413c7"
+        ],
+        "paths": [
+          "tests/token_test.py",
+          "src/billing/ledger.py"
+        ],
+        "diff_sha256": "06a02aff1494d8d7c9562815533d5770be80066e23e7a1032cfbd979e127da30",
+        "prompt_bytes": 397
+      },
+      {
+        "batch_id": "batch-003-8dfe57d373b3",
+        "primary_hunk_ids": [
+          "tests/test_ledger.py#h1:1,2+1,3:0a2254db560797b6"
+        ],
+        "parent_hunk_ids": [
+          "tests/test_ledger.py#h1:1,2+1,3:0a2254db560797b6"
+        ],
+        "paths": [
+          "tests/test_ledger.py"
+        ],
+        "diff_sha256": "8dfe57d373b3aa1e90b5c59be3e282672692e5cb59096ea197439ac75b87547b",
+        "prompt_bytes": 232
+      }
+    ],
+    "batch_diff_texts": [
+      "diff --git a/scripts/run_tool.sh b/scripts/run_tool.sh\nold mode 100644\nnew mode 100755\ndiff --git a/src/café_модуль.py b/src/café_модуль.py\n--- a/src/café_модуль.py\n+++ b/src/café_модуль.py\n@@ -1,2 +1,3 @@\n def greet():\n+    return 'привет café 🚀'\n     return ''\ndiff --git a/src/empty_created.py b/src/empty_created.py\nnew file mode 100644\nindex 0000000..e69de29\n",
+      "diff --git a/src/old_name.py b/src/new_name.py\nsimilarity index 80%\nrename from src/old_name.py\nrename to src/new_name.py\n--- a/src/old_name.py\n+++ b/src/new_name.py\n@@ -1 +1 @@\n-OLD = 1\n+NEW = 2\ndiff --git a/src/legacy_renamed.py b/src/pure_renamed.py\nsimilarity index 100%\nrename from src/legacy_renamed.py\nrename to src/pure_renamed.py\ndiff --git a/src/auth/token.py b/src/auth/token.py\n--- a/src/auth/token.py\n+++ b/src/auth/token.py\n@@ -1,2 +1,3 @@\n def issue():\n+    return 'ok'\n     return ''\n",
+      "diff --git a/tests/token_test.py b/tests/token_test.py\n--- a/tests/token_test.py\n+++ b/tests/token_test.py\n@@ -1 +1,2 @@\n def test_issue():\n+    assert issue() == 'ok'\ndiff --git a/src/billing/ledger.py b/src/billing/ledger.py\n--- a/src/billing/ledger.py\n+++ b/src/billing/ledger.py\n@@ -1,2 +1,3 @@\n def total(x):\n+    assert x >= 0\n     return x\n",
+      "diff --git a/tests/test_ledger.py b/tests/test_ledger.py\n--- a/tests/test_ledger.py\n+++ b/tests/test_ledger.py\n@@ -1,2 +1,3 @@\n def test_total():\n+    assert total(1) == 1\n     pass\n"
+    ],
+    "non_text_changes": [
+      {
+        "path": "src/nested_00/nested_01/nested_02/nested_03/nested_04/nested_05/nested_06/nested_07/nested_08/nested_09/nested_10/nested_11/nested_12/nested_13/nested_14/nested_15/nested_16/nested_17/nested_18/nested_19/nested_20/nested_21/nested_22/nested_23/nested_24/nested_25/nested_26/nested_27/nested_28/nested_29/oversized_hunkless.py",
+        "status": "unsupported",
+        "disposition": "unsupported",
+        "reason": "file_exceeds_review_limit",
+        "hunk_ids": [],
+        "unsupported_hunks": []
+      }
+    ],
+    "inventory_sha256": "74d41f81d76e6f2e411fef899acf640360204b0e90631ad100e98d5b50b28c2c",
+    "input_digest": "1c696391a88e",
+    "plan_record": {
+      "schema": "reviewsensei:v6:batch-plan:v1",
+      "record_id": "batch-plan:v6:9001:42:pull_request:scenario_a:222222222222:1c696391a88e",
+      "operation_id": "v6:9001:42:pull_request:scenario_a",
+      "base_sha": "1111111111111111111111111111111111111111",
+      "merge_base_sha": "1111111111111111111111111111111111111111",
+      "pr_head_sha": "2222222222222222222222222222222222222222",
+      "inventory_sha256": "74d41f81d76e6f2e411fef899acf640360204b0e90631ad100e98d5b50b28c2c",
+      "policy_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "configuration_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "max_provider_calls": 8,
+      "batches": [
+        {
+          "batch_id": "batch-000-cb4a18585321",
+          "primary_hunk_ids": [
+            "scripts/run_tool.sh#h0:0,0+0,0:85c276b627fe2314",
+            "src/café_модуль.py#h1:1,2+1,3:8fa43ba454a0d8c2",
+            "src/empty_created.py#h0:0,0+0,0:eeb9e0188d722ea2"
+          ],
+          "parent_hunk_ids": [
+            "scripts/run_tool.sh#h0:0,0+0,0:85c276b627fe2314",
+            "src/café_модуль.py#h1:1,2+1,3:8fa43ba454a0d8c2",
+            "src/empty_created.py#h0:0,0+0,0:eeb9e0188d722ea2"
+          ],
+          "paths": [
+            "scripts/run_tool.sh",
+            "src/café_модуль.py",
+            "src/empty_created.py"
+          ],
+          "diff_sha256": "cb4a18585321cff71155d1cfbbab8d9ecc808e91711116e76f92887694c0bf5e",
+          "prompt_bytes": 452
+        },
+        {
+          "batch_id": "batch-001-58e8c6f27312",
+          "primary_hunk_ids": [
+            "src/new_name.py#h1:1,1+1,1:8fdfa7a3d509c90d",
+            "src/pure_renamed.py#h0:0,0+0,0:33d8b037ead864e8",
+            "src/auth/token.py#h1:1,2+1,3:3c58e546574d7ebe"
+          ],
+          "parent_hunk_ids": [
+            "src/new_name.py#h1:1,1+1,1:8fdfa7a3d509c90d",
+            "src/pure_renamed.py#h0:0,0+0,0:33d8b037ead864e8",
+            "src/auth/token.py#h1:1,2+1,3:3c58e546574d7ebe"
+          ],
+          "paths": [
+            "src/new_name.py",
+            "src/pure_renamed.py",
+            "src/auth/token.py"
+          ],
+          "alias_paths": [
+            "src/old_name.py",
+            "src/legacy_renamed.py"
+          ],
+          "diff_sha256": "58e8c6f2731202593051779cbe02333f82d423445a345a69672db3051650d9cd",
+          "prompt_bytes": 550
+        },
+        {
+          "batch_id": "batch-002-06a02aff1494",
+          "primary_hunk_ids": [
+            "tests/token_test.py#h1:1,1+1,2:77290e232ec234e5",
+            "src/billing/ledger.py#h1:1,2+1,3:96020471c62413c7"
+          ],
+          "parent_hunk_ids": [
+            "tests/token_test.py#h1:1,1+1,2:77290e232ec234e5",
+            "src/billing/ledger.py#h1:1,2+1,3:96020471c62413c7"
+          ],
+          "paths": [
+            "tests/token_test.py",
+            "src/billing/ledger.py"
+          ],
+          "diff_sha256": "06a02aff1494d8d7c9562815533d5770be80066e23e7a1032cfbd979e127da30",
+          "prompt_bytes": 397
+        },
+        {
+          "batch_id": "batch-003-8dfe57d373b3",
+          "primary_hunk_ids": [
+            "tests/test_ledger.py#h1:1,2+1,3:0a2254db560797b6"
+          ],
+          "parent_hunk_ids": [
+            "tests/test_ledger.py#h1:1,2+1,3:0a2254db560797b6"
+          ],
+          "paths": [
+            "tests/test_ledger.py"
+          ],
+          "diff_sha256": "8dfe57d373b3aa1e90b5c59be3e282672692e5cb59096ea197439ac75b87547b",
+          "prompt_bytes": 232
+        }
+      ],
+      "non_text_changes": [
+        {
+          "path": "src/nested_00/nested_01/nested_02/nested_03/nested_04/nested_05/nested_06/nested_07/nested_08/nested_09/nested_10/nested_11/nested_12/nested_13/nested_14/nested_15/nested_16/nested_17/nested_18/nested_19/nested_20/nested_21/nested_22/nested_23/nested_24/nested_25/nested_26/nested_27/nested_28/nested_29/oversized_hunkless.py",
+          "status": "unsupported",
+          "disposition": "unsupported",
+          "reason": "file_exceeds_review_limit",
+          "hunk_ids": [],
+          "unsupported_hunks": []
+        }
+      ]
+    },
+    "record_plan_sha": "4285bfa4b735572fbf22846e96c0a8a28a05a0e621652350d0cd3b2802fa2cea",
+    "content_plan_sha": "a6ac4192c3c253a396a596f63a186ddeac65b36c4786cadba74f342e8b1f76da",
+    "marker_body": "<!-- reviewsensei:v6:record sha256=4285bfa4b735572fbf22846e96c0a8a28a05a0e621652350d0cd3b2802fa2cea payload={\"base_sha\":\"1111111111111111111111111111111111111111\",\"batches\":[{\"batch_id\":\"batch-000-cb4a18585321\",\"diff_sha256\":\"cb4a18585321cff71155d1cfbbab8d9ecc808e91711116e76f92887694c0bf5e\",\"parent_hunk_ids\":[\"scripts/run_tool.sh#h0:0,0+0,0:85c276b627fe2314\",\"src/café_модуль.py#h1:1,2+1,3:8fa43ba454a0d8c2\",\"src/empty_created.py#h0:0,0+0,0:eeb9e0188d722ea2\"],\"paths\":[\"scripts/run_tool.sh\",\"src/café_модуль.py\",\"src/empty_created.py\"],\"primary_hunk_ids\":[\"scripts/run_tool.sh#h0:0,0+0,0:85c276b627fe2314\",\"src/café_модуль.py#h1:1,2+1,3:8fa43ba454a0d8c2\",\"src/empty_created.py#h0:0,0+0,0:eeb9e0188d722ea2\"],\"prompt_bytes\":452},{\"alias_paths\":[\"src/old_name.py\",\"src/legacy_renamed.py\"],\"batch_id\":\"batch-001-58e8c6f27312\",\"diff_sha256\":\"58e8c6f2731202593051779cbe02333f82d423445a345a69672db3051650d9cd\",\"parent_hunk_ids\":[\"src/new_name.py#h1:1,1+1,1:8fdfa7a3d509c90d\",\"src/pure_renamed.py#h0:0,0+0,0:33d8b037ead864e8\",\"src/auth/token.py#h1:1,2+1,3:3c58e546574d7ebe\"],\"paths\":[\"src/new_name.py\",\"src/pure_renamed.py\",\"src/auth/token.py\"],\"primary_hunk_ids\":[\"src/new_name.py#h1:1,1+1,1:8fdfa7a3d509c90d\",\"src/pure_renamed.py#h0:0,0+0,0:33d8b037ead864e8\",\"src/auth/token.py#h1:1,2+1,3:3c58e546574d7ebe\"],\"prompt_bytes\":550},{\"batch_id\":\"batch-002-06a02aff1494\",\"diff_sha256\":\"06a02aff1494d8d7c9562815533d5770be80066e23e7a1032cfbd979e127da30\",\"parent_hunk_ids\":[\"tests/token_test.py#h1:1,1+1,2:77290e232ec234e5\",\"src/billing/ledger.py#h1:1,2+1,3:96020471c62413c7\"],\"paths\":[\"tests/token_test.py\",\"src/billing/ledger.py\"],\"primary_hunk_ids\":[\"tests/token_test.py#h1:1,1+1,2:77290e232ec234e5\",\"src/billing/ledger.py#h1:1,2+1,3:96020471c62413c7\"],\"prompt_bytes\":397},{\"batch_id\":\"batch-003-8dfe57d373b3\",\"diff_sha256\":\"8dfe57d373b3aa1e90b5c59be3e282672692e5cb59096ea197439ac75b87547b\",\"parent_hunk_ids\":[\"tests/test_ledger.py#h1:1,2+1,3:0a2254db560797b6\"],\"paths\":[\"tests/test_ledger.py\"],\"primary_hunk_ids\":[\"tests/test_ledger.py#h1:1,2+1,3:0a2254db560797b6\"],\"prompt_bytes\":232}],\"configuration_digest\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"inventory_sha256\":\"74d41f81d76e6f2e411fef899acf640360204b0e90631ad100e98d5b50b28c2c\",\"max_provider_calls\":8,\"merge_base_sha\":\"1111111111111111111111111111111111111111\",\"non_text_changes\":[{\"disposition\":\"unsupported\",\"hunk_ids\":[],\"path\":\"src/nested_00/nested_01/nested_02/nested_03/nested_04/nested_05/nested_06/nested_07/nested_08/nested_09/nested_10/nested_11/nested_12/nested_13/nested_14/nested_15/nested_16/nested_17/nested_18/nested_19/nested_20/nested_21/nested_22/nested_23/nested_24/nested_25/nested_26/nested_27/nested_28/nested_29/oversized_hunkless.py\",\"reason\":\"file_exceeds_review_limit\",\"status\":\"unsupported\",\"unsupported_hunks\":[]}],\"operation_id\":\"v6:9001:42:pull_request:scenario_a\",\"policy_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr_head_sha\":\"2222222222222222222222222222222222222222\",\"record_id\":\"batch-plan:v6:9001:42:pull_request:scenario_a:222222222222:1c696391a88e\",\"schema\":\"reviewsensei:v6:batch-plan:v1\"} -->"
+  },
+  "scenario_b": {
+    "snapshot": {
+      "repository": "octo-org/widget",
+      "pull_request": 42,
+      "base_sha": "3333333333333333333333333333333333333333",
+      "head_sha": "4444444444444444444444444444444444444444"
+    },
+    "text_diffs": [
+      "diff --git a/src/mixed.py b/src/mixed.py\n--- a/src/mixed.py\n+++ b/src/mixed.py\n@@ -1 +1 @@\n-old\n+new\n@@ -50,2 +50,2 @@\n-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n-short old line\n+short new line\n+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n@@ -100 +100 @@\n-before\n+after\n",
+      "diff --git a/src/big_clean.py b/src/big_clean.py\n--- a/src/big_clean.py\n+++ b/src/big_clean.py\n@@ -1,2 +1,32 @@\n def big():\n+line_01 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_02 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_03 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_04 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_05 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_06 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_07 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_08 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_09 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_10 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_11 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_12 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_13 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_14 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_15 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_16 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_17 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_18 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_19 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_20 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_21 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_22 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_23 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_24 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_25 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_26 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_27 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_28 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_29 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_30 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n     return 0\n",
+      "diff --git a/src/zeta.py b/src/zeta.py\n--- a/src/zeta.py\n+++ b/src/zeta.py\n@@ -1 +1 @@\n-z = 1\n+z = 2\n",
+      "diff --git a/tests/test_zeta.py b/tests/test_zeta.py\n--- a/tests/test_zeta.py\n+++ b/tests/test_zeta.py\n@@ -1 +1 @@\n-assert z == 1\n+assert z == 2\n"
+    ],
+    "limits": {
+      "batch_max_bytes": 1200,
+      "batch_max_files": 5,
+      "batch_max_hunks": 50,
+      "prompt_ceiling_bytes": 4000,
+      "measure_overhead": 100
+    },
+    "unit_hunk_ids": [
+      "src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7#s0",
+      "src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7#s1",
+      "src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7#s2",
+      "src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7#s3",
+      "src/mixed.py#h1:1,1+1,1:02202c433fb51c79",
+      "src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf#s1",
+      "src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf#s2",
+      "src/mixed.py#h3:100,1+100,1:8db78e7151167e18",
+      "src/zeta.py#h1:1,1+1,1:7c3317f5ced0331d",
+      "tests/test_zeta.py#h1:1,1+1,1:377d44809f0108df"
+    ],
+    "sub_hunks_by_parent": {
+      "src/mixed.py#h1:1,1+1,1:02202c433fb51c79": [
+        "src/mixed.py#h1:1,1+1,1:02202c433fb51c79"
+      ],
+      "src/mixed.py#h3:100,1+100,1:8db78e7151167e18": [
+        "src/mixed.py#h3:100,1+100,1:8db78e7151167e18"
+      ],
+      "src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7": [
+        "src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7#s0",
+        "src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7#s1",
+        "src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7#s2",
+        "src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7#s3"
+      ],
+      "src/zeta.py#h1:1,1+1,1:7c3317f5ced0331d": [
+        "src/zeta.py#h1:1,1+1,1:7c3317f5ced0331d"
+      ],
+      "tests/test_zeta.py#h1:1,1+1,1:377d44809f0108df": [
+        "tests/test_zeta.py#h1:1,1+1,1:377d44809f0108df"
+      ]
+    },
+    "unsupported_by_path": {
+      "src/mixed.py": {
+        "parent_hunk_ids": [
+          "src/mixed.py#h1:1,1+1,1:02202c433fb51c79",
+          "src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf",
+          "src/mixed.py#h3:100,1+100,1:8db78e7151167e18"
+        ],
+        "unsupported_hunks": [
+          {
+            "hunk_id": "src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf#s0",
+            "parent_hunk_id": "src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf",
+            "old_start": 50,
+            "old_count": 1,
+            "new_start": 49,
+            "new_count": 0,
+            "reason": "single-line-oversized"
+          },
+          {
+            "hunk_id": "src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf#s3",
+            "parent_hunk_id": "src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf",
+            "old_start": 51,
+            "old_count": 0,
+            "new_start": 51,
+            "new_count": 1,
+            "reason": "single-line-oversized"
+          }
+        ]
+      }
+    },
+    "batches": [
+      {
+        "batch_id": "batch-000-6cfcdf177069",
+        "primary_hunk_ids": [
+          "src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7#s0"
+        ],
+        "parent_hunk_ids": [
+          "src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7"
+        ],
+        "paths": [
+          "src/big_clean.py"
+        ],
+        "diff_sha256": "6cfcdf17706937093b85bfd5f3f90efccb76ab09919b7995692ad2ceeeea3a24",
+        "prompt_bytes": 857
+      },
+      {
+        "batch_id": "batch-001-fc1b4b92df5c",
+        "primary_hunk_ids": [
+          "src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7#s1"
+        ],
+        "parent_hunk_ids": [
+          "src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7"
+        ],
+        "paths": [
+          "src/big_clean.py"
+        ],
+        "diff_sha256": "fc1b4b92df5c4874a9a2fe5db64729dcde357d659e841b6c74571bfda5f281d1",
+        "prompt_bytes": 920
+      },
+      {
+        "batch_id": "batch-002-9792bea9853a",
+        "primary_hunk_ids": [
+          "src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7#s2"
+        ],
+        "parent_hunk_ids": [
+          "src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7"
+        ],
+        "paths": [
+          "src/big_clean.py"
+        ],
+        "diff_sha256": "9792bea9853a81175b15ed10f37f14f39c0f119d3afd2ca87fd89391ac481ba3",
+        "prompt_bytes": 922
+      },
+      {
+        "batch_id": "batch-003-f5042bb2ea76",
+        "primary_hunk_ids": [
+          "src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7#s3"
+        ],
+        "parent_hunk_ids": [
+          "src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7"
+        ],
+        "paths": [
+          "src/big_clean.py"
+        ],
+        "diff_sha256": "f5042bb2ea76c003e3efa1f33741d51eea61acae785437f3bd0a69d012ef3ad6",
+        "prompt_bytes": 864
+      },
+      {
+        "batch_id": "batch-004-e75189b6ed8c",
+        "primary_hunk_ids": [
+          "src/mixed.py#h1:1,1+1,1:02202c433fb51c79",
+          "src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf#s1",
+          "src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf#s2",
+          "src/mixed.py#h3:100,1+100,1:8db78e7151167e18",
+          "src/zeta.py#h1:1,1+1,1:7c3317f5ced0331d",
+          "tests/test_zeta.py#h1:1,1+1,1:377d44809f0108df"
+        ],
+        "parent_hunk_ids": [
+          "src/mixed.py#h1:1,1+1,1:02202c433fb51c79",
+          "src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf",
+          "src/mixed.py#h3:100,1+100,1:8db78e7151167e18",
+          "src/zeta.py#h1:1,1+1,1:7c3317f5ced0331d",
+          "tests/test_zeta.py#h1:1,1+1,1:377d44809f0108df"
+        ],
+        "paths": [
+          "src/mixed.py",
+          "src/zeta.py",
+          "tests/test_zeta.py"
+        ],
+        "diff_sha256": "e75189b6ed8c06e5130df8a9f7389f2680a3c2bbeba7e38ab5d582447de59b37",
+        "prompt_bytes": 1051
+      }
+    ],
+    "batch_diff_texts": [
+      "diff --git a/src/big_clean.py b/src/big_clean.py\n--- a/src/big_clean.py\n+++ b/src/big_clean.py\nreviewsensei canonical-hunk-segment source=a808e302c1feee30f398795e584c516b98fadcce5e1b9dd87a006137b061ab37 body-bytes=0:516/2186\n@@ -1,1 +1,8 @@\n def big():\n+line_01 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_02 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_03 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_04 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_05 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_06 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_07 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n",
+      "diff --git a/src/big_clean.py b/src/big_clean.py\n--- a/src/big_clean.py\n+++ b/src/big_clean.py\nreviewsensei canonical-hunk-segment source=a808e302c1feee30f398795e584c516b98fadcce5e1b9dd87a006137b061ab37 body-bytes=516:1092/2186\n@@ -1,0 +9,8 @@\n+line_08 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_09 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_10 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_11 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_12 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_13 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_14 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_15 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n",
+      "diff --git a/src/big_clean.py b/src/big_clean.py\n--- a/src/big_clean.py\n+++ b/src/big_clean.py\nreviewsensei canonical-hunk-segment source=a808e302c1feee30f398795e584c516b98fadcce5e1b9dd87a006137b061ab37 body-bytes=1092:1668/2186\n@@ -1,0 +17,8 @@\n+line_16 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_17 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_18 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_19 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_20 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_21 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_22 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_23 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n",
+      "diff --git a/src/big_clean.py b/src/big_clean.py\n--- a/src/big_clean.py\n+++ b/src/big_clean.py\nreviewsensei canonical-hunk-segment source=a808e302c1feee30f398795e584c516b98fadcce5e1b9dd87a006137b061ab37 body-bytes=1668:2186/2186\n@@ -2,1 +25,8 @@\n+line_24 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_25 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_26 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_27 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_28 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_29 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n+line_30 = vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n     return 0\n",
+      "diff --git a/src/mixed.py b/src/mixed.py\n--- a/src/mixed.py\n+++ b/src/mixed.py\n@@ -1 +1 @@\n-old\n+new\ndiff --git a/src/mixed.py b/src/mixed.py\n--- a/src/mixed.py\n+++ b/src/mixed.py\nreviewsensei canonical-hunk-segment source=8a9c52b46b0f230dfc7896d3704184aedca9b9db6e499ebf989883c1841bac44 body-bytes=1502:1518/3036\n@@ -51,1 +49,0 @@\n-short old line\ndiff --git a/src/mixed.py b/src/mixed.py\n--- a/src/mixed.py\n+++ b/src/mixed.py\nreviewsensei canonical-hunk-segment source=8a9c52b46b0f230dfc7896d3704184aedca9b9db6e499ebf989883c1841bac44 body-bytes=1518:1534/3036\n@@ -51,0 +50,1 @@\n+short new line\ndiff --git a/src/mixed.py b/src/mixed.py\n--- a/src/mixed.py\n+++ b/src/mixed.py\n@@ -100 +100 @@\n-before\n+after\ndiff --git a/src/zeta.py b/src/zeta.py\n--- a/src/zeta.py\n+++ b/src/zeta.py\n@@ -1 +1 @@\n-z = 1\n+z = 2\ndiff --git a/tests/test_zeta.py b/tests/test_zeta.py\n--- a/tests/test_zeta.py\n+++ b/tests/test_zeta.py\n@@ -1 +1 @@\n-assert z == 1\n+assert z == 2\n"
+    ],
+    "inventory": [
+      {
+        "path": "src/mixed.py",
+        "status": "modified",
+        "disposition": "partial_text",
+        "hunk_ids": [
+          "src/mixed.py#h1:1,1+1,1:02202c433fb51c79",
+          "src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf",
+          "src/mixed.py#h3:100,1+100,1:8db78e7151167e18"
+        ],
+        "unsupported_hunks": [
+          {
+            "hunk_id": "src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf#s0",
+            "parent_hunk_id": "src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf",
+            "old_start": 50,
+            "old_count": 1,
+            "new_start": 49,
+            "new_count": 0,
+            "reason": "single-line-oversized"
+          },
+          {
+            "hunk_id": "src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf#s3",
+            "parent_hunk_id": "src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf",
+            "old_start": 51,
+            "old_count": 0,
+            "new_start": 51,
+            "new_count": 1,
+            "reason": "single-line-oversized"
+          }
+        ]
+      },
+      {
+        "path": "src/big_clean.py",
+        "status": "modified",
+        "disposition": "text",
+        "hunk_ids": [
+          "src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7"
+        ]
+      },
+      {
+        "path": "src/zeta.py",
+        "status": "modified",
+        "disposition": "text",
+        "hunk_ids": [
+          "src/zeta.py#h1:1,1+1,1:7c3317f5ced0331d"
+        ]
+      },
+      {
+        "path": "tests/test_zeta.py",
+        "status": "modified",
+        "disposition": "text",
+        "hunk_ids": [
+          "tests/test_zeta.py#h1:1,1+1,1:377d44809f0108df"
+        ]
+      }
+    ],
+    "non_text_changes": [
+      {
+        "path": "src/mixed.py",
+        "status": "unsupported",
+        "disposition": "unsupported",
+        "reason": "hunk_exceeds_review_limit",
+        "hunk_ids": [
+          "src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf#s0",
+          "src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf#s3"
+        ],
+        "unsupported_hunks": [
+          {
+            "hunk_id": "src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf#s0",
+            "parent_hunk_id": "src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf",
+            "old_start": 50,
+            "old_count": 1,
+            "new_start": 49,
+            "new_count": 0,
+            "reason": "single-line-oversized"
+          },
+          {
+            "hunk_id": "src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf#s3",
+            "parent_hunk_id": "src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf",
+            "old_start": 51,
+            "old_count": 0,
+            "new_start": 51,
+            "new_count": 1,
+            "reason": "single-line-oversized"
+          }
+        ]
+      }
+    ],
+    "decision_whole_paths_by_batch": {
+      "batch-000-6cfcdf177069": [],
+      "batch-001-fc1b4b92df5c": [],
+      "batch-002-9792bea9853a": [],
+      "batch-003-f5042bb2ea76": [],
+      "batch-004-e75189b6ed8c": [
+        "src/zeta.py",
+        "tests/test_zeta.py"
+      ]
+    },
+    "inventory_sha256": "1d21ee129237ed4ae4424f99e7a9c241394f5872e42a39ef11c63f6771129a67",
+    "input_digest": "8f48f039fbb0",
+    "plan_record": {
+      "schema": "reviewsensei:v6:batch-plan:v1",
+      "record_id": "batch-plan:v6:9001:42:pull_request:scenario_b:444444444444:8f48f039fbb0",
+      "operation_id": "v6:9001:42:pull_request:scenario_b",
+      "base_sha": "3333333333333333333333333333333333333333",
+      "merge_base_sha": "3333333333333333333333333333333333333333",
+      "pr_head_sha": "4444444444444444444444444444444444444444",
+      "inventory_sha256": "1d21ee129237ed4ae4424f99e7a9c241394f5872e42a39ef11c63f6771129a67",
+      "policy_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "configuration_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "max_provider_calls": 8,
+      "batches": [
+        {
+          "batch_id": "batch-000-6cfcdf177069",
+          "primary_hunk_ids": [
+            "src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7#s0"
+          ],
+          "parent_hunk_ids": [
+            "src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7"
+          ],
+          "paths": [
+            "src/big_clean.py"
+          ],
+          "diff_sha256": "6cfcdf17706937093b85bfd5f3f90efccb76ab09919b7995692ad2ceeeea3a24",
+          "prompt_bytes": 857
+        },
+        {
+          "batch_id": "batch-001-fc1b4b92df5c",
+          "primary_hunk_ids": [
+            "src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7#s1"
+          ],
+          "parent_hunk_ids": [
+            "src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7"
+          ],
+          "paths": [
+            "src/big_clean.py"
+          ],
+          "diff_sha256": "fc1b4b92df5c4874a9a2fe5db64729dcde357d659e841b6c74571bfda5f281d1",
+          "prompt_bytes": 920
+        },
+        {
+          "batch_id": "batch-002-9792bea9853a",
+          "primary_hunk_ids": [
+            "src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7#s2"
+          ],
+          "parent_hunk_ids": [
+            "src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7"
+          ],
+          "paths": [
+            "src/big_clean.py"
+          ],
+          "diff_sha256": "9792bea9853a81175b15ed10f37f14f39c0f119d3afd2ca87fd89391ac481ba3",
+          "prompt_bytes": 922
+        },
+        {
+          "batch_id": "batch-003-f5042bb2ea76",
+          "primary_hunk_ids": [
+            "src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7#s3"
+          ],
+          "parent_hunk_ids": [
+            "src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7"
+          ],
+          "paths": [
+            "src/big_clean.py"
+          ],
+          "diff_sha256": "f5042bb2ea76c003e3efa1f33741d51eea61acae785437f3bd0a69d012ef3ad6",
+          "prompt_bytes": 864
+        },
+        {
+          "batch_id": "batch-004-e75189b6ed8c",
+          "primary_hunk_ids": [
+            "src/mixed.py#h1:1,1+1,1:02202c433fb51c79",
+            "src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf#s1",
+            "src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf#s2",
+            "src/mixed.py#h3:100,1+100,1:8db78e7151167e18",
+            "src/zeta.py#h1:1,1+1,1:7c3317f5ced0331d",
+            "tests/test_zeta.py#h1:1,1+1,1:377d44809f0108df"
+          ],
+          "parent_hunk_ids": [
+            "src/mixed.py#h1:1,1+1,1:02202c433fb51c79",
+            "src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf",
+            "src/mixed.py#h3:100,1+100,1:8db78e7151167e18",
+            "src/zeta.py#h1:1,1+1,1:7c3317f5ced0331d",
+            "tests/test_zeta.py#h1:1,1+1,1:377d44809f0108df"
+          ],
+          "paths": [
+            "src/mixed.py",
+            "src/zeta.py",
+            "tests/test_zeta.py"
+          ],
+          "diff_sha256": "e75189b6ed8c06e5130df8a9f7389f2680a3c2bbeba7e38ab5d582447de59b37",
+          "prompt_bytes": 1051
+        }
+      ],
+      "non_text_changes": [
+        {
+          "path": "src/mixed.py",
+          "status": "unsupported",
+          "disposition": "unsupported",
+          "reason": "hunk_exceeds_review_limit",
+          "hunk_ids": [
+            "src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf#s0",
+            "src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf#s3"
+          ],
+          "unsupported_hunks": [
+            {
+              "hunk_id": "src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf#s0",
+              "parent_hunk_id": "src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf",
+              "old_start": 50,
+              "old_count": 1,
+              "new_start": 49,
+              "new_count": 0,
+              "reason": "single-line-oversized"
+            },
+            {
+              "hunk_id": "src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf#s3",
+              "parent_hunk_id": "src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf",
+              "old_start": 51,
+              "old_count": 0,
+              "new_start": 51,
+              "new_count": 1,
+              "reason": "single-line-oversized"
+            }
+          ]
+        }
+      ]
+    },
+    "record_plan_sha": "3cbf5b7b9b9cd7f7e963f767c5fa57968e2ded38b544b114baa44ed0240fed89",
+    "content_plan_sha": "5438fd5d73deba73afd12c700a21cccad3c18189ca7c13dfefe7e595e5330415",
+    "marker_body": "<!-- reviewsensei:v6:record sha256=3cbf5b7b9b9cd7f7e963f767c5fa57968e2ded38b544b114baa44ed0240fed89 payload={\"base_sha\":\"3333333333333333333333333333333333333333\",\"batches\":[{\"batch_id\":\"batch-000-6cfcdf177069\",\"diff_sha256\":\"6cfcdf17706937093b85bfd5f3f90efccb76ab09919b7995692ad2ceeeea3a24\",\"parent_hunk_ids\":[\"src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7\"],\"paths\":[\"src/big_clean.py\"],\"primary_hunk_ids\":[\"src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7#s0\"],\"prompt_bytes\":857},{\"batch_id\":\"batch-001-fc1b4b92df5c\",\"diff_sha256\":\"fc1b4b92df5c4874a9a2fe5db64729dcde357d659e841b6c74571bfda5f281d1\",\"parent_hunk_ids\":[\"src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7\"],\"paths\":[\"src/big_clean.py\"],\"primary_hunk_ids\":[\"src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7#s1\"],\"prompt_bytes\":920},{\"batch_id\":\"batch-002-9792bea9853a\",\"diff_sha256\":\"9792bea9853a81175b15ed10f37f14f39c0f119d3afd2ca87fd89391ac481ba3\",\"parent_hunk_ids\":[\"src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7\"],\"paths\":[\"src/big_clean.py\"],\"primary_hunk_ids\":[\"src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7#s2\"],\"prompt_bytes\":922},{\"batch_id\":\"batch-003-f5042bb2ea76\",\"diff_sha256\":\"f5042bb2ea76c003e3efa1f33741d51eea61acae785437f3bd0a69d012ef3ad6\",\"parent_hunk_ids\":[\"src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7\"],\"paths\":[\"src/big_clean.py\"],\"primary_hunk_ids\":[\"src/big_clean.py#h1:1,2+1,32:ac6c4c9326b93ac7#s3\"],\"prompt_bytes\":864},{\"batch_id\":\"batch-004-e75189b6ed8c\",\"diff_sha256\":\"e75189b6ed8c06e5130df8a9f7389f2680a3c2bbeba7e38ab5d582447de59b37\",\"parent_hunk_ids\":[\"src/mixed.py#h1:1,1+1,1:02202c433fb51c79\",\"src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf\",\"src/mixed.py#h3:100,1+100,1:8db78e7151167e18\",\"src/zeta.py#h1:1,1+1,1:7c3317f5ced0331d\",\"tests/test_zeta.py#h1:1,1+1,1:377d44809f0108df\"],\"paths\":[\"src/mixed.py\",\"src/zeta.py\",\"tests/test_zeta.py\"],\"primary_hunk_ids\":[\"src/mixed.py#h1:1,1+1,1:02202c433fb51c79\",\"src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf#s1\",\"src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf#s2\",\"src/mixed.py#h3:100,1+100,1:8db78e7151167e18\",\"src/zeta.py#h1:1,1+1,1:7c3317f5ced0331d\",\"tests/test_zeta.py#h1:1,1+1,1:377d44809f0108df\"],\"prompt_bytes\":1051}],\"configuration_digest\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"inventory_sha256\":\"1d21ee129237ed4ae4424f99e7a9c241394f5872e42a39ef11c63f6771129a67\",\"max_provider_calls\":8,\"merge_base_sha\":\"3333333333333333333333333333333333333333\",\"non_text_changes\":[{\"disposition\":\"unsupported\",\"hunk_ids\":[\"src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf#s0\",\"src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf#s3\"],\"path\":\"src/mixed.py\",\"reason\":\"hunk_exceeds_review_limit\",\"status\":\"unsupported\",\"unsupported_hunks\":[{\"hunk_id\":\"src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf#s0\",\"new_count\":0,\"new_start\":49,\"old_count\":1,\"old_start\":50,\"parent_hunk_id\":\"src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf\",\"reason\":\"single-line-oversized\"},{\"hunk_id\":\"src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf#s3\",\"new_count\":1,\"new_start\":51,\"old_count\":0,\"old_start\":51,\"parent_hunk_id\":\"src/mixed.py#h2:50,2+50,2:e7b9cca2067cfdbf\",\"reason\":\"single-line-oversized\"}]}],\"operation_id\":\"v6:9001:42:pull_request:scenario_b\",\"policy_digest\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"pr_head_sha\":\"4444444444444444444444444444444444444444\",\"record_id\":\"batch-plan:v6:9001:42:pull_request:scenario_b:444444444444:8f48f039fbb0\",\"schema\":\"reviewsensei:v6:batch-plan:v1\"} -->"
+  },
+  "scenario_c": {
+    "owner": "octo-org",
+    "repo": "widget",
+    "repository_id": 9001,
+    "pull_request": 42,
+    "base_sha": "60193e038c9405eafa342ab62649b25c7b29cac1",
+    "head_sha": "444a7a33c2101cce913bc6ea9973ee41ec6a1f23",
+    "commits": {
+      "444a7a33c2101cce913bc6ea9973ee41ec6a1f23": {
+        "sha": "444a7a33c2101cce913bc6ea9973ee41ec6a1f23",
+        "tree": {
+          "sha": "40d380a8aec9740a369962ee1c32625b130224a1"
+        },
+        "committer": {
+          "date": "2026-12-05T00:45:18-05:00"
+        },
+        "parents": [
+          {
+            "sha": "60193e038c9405eafa342ab62649b25c7b29cac1"
+          }
+        ]
+      },
+      "60193e038c9405eafa342ab62649b25c7b29cac1": {
+        "sha": "60193e038c9405eafa342ab62649b25c7b29cac1",
+        "tree": {
+          "sha": "e2ef4c61c988eff53f5b992e7626aaf2cc02c41d"
+        },
+        "committer": {
+          "date": "2026-12-05T00:45:18-05:00"
+        },
+        "parents": []
+      }
+    },
+    "trees": {
+      "40d380a8aec9740a369962ee1c32625b130224a1|1": {
+        "sha": "40d380a8aec9740a369962ee1c32625b130224a1",
+        "truncated": false,
+        "tree": [
+          {
+            "path": "scripts/tool.sh",
+            "type": "blob",
+            "sha": "4163036efa65bd4a469e752267498f01ea36a55c",
+            "mode": "100755"
+          },
+          {
+            "path": "src/alpha.py",
+            "type": "blob",
+            "sha": "5eb9fd4f7ee9b9e1d2e5ebe91a95644338385b41",
+            "mode": "100644"
+          },
+          {
+            "path": "src/café_модуль.py",
+            "type": "blob",
+            "sha": "95f93f52fbb848b6d7139b980e3f02c00071c979",
+            "mode": "100644"
+          },
+          {
+            "path": "src/oversized_lines.py",
+            "type": "blob",
+            "sha": "50018172e15c0262612577e49988598996c27740",
+            "mode": "100644"
+          },
+          {
+            "path": "src/pure_new.py",
+            "type": "blob",
+            "sha": "8a5fe9dcfc0021dbd03d56651c45c10067146632",
+            "mode": "100644"
+          },
+          {
+            "path": "src/renamed_new.py",
+            "type": "blob",
+            "sha": "427f3506d64106bd5615d86c3567579423e4cc83",
+            "mode": "100644"
+          },
+          {
+            "path": "tests/test_alpha.py",
+            "type": "blob",
+            "sha": "4b8607b984affcd7c09e9362ca193725dcb5b2d1",
+            "mode": "100644"
+          }
+        ]
+      },
+      "444a7a33c2101cce913bc6ea9973ee41ec6a1f23|1": {
+        "sha": "40d380a8aec9740a369962ee1c32625b130224a1",
+        "truncated": false,
+        "tree": [
+          {
+            "path": "scripts/tool.sh",
+            "type": "blob",
+            "sha": "4163036efa65bd4a469e752267498f01ea36a55c",
+            "mode": "100755"
+          },
+          {
+            "path": "src/alpha.py",
+            "type": "blob",
+            "sha": "5eb9fd4f7ee9b9e1d2e5ebe91a95644338385b41",
+            "mode": "100644"
+          },
+          {
+            "path": "src/café_модуль.py",
+            "type": "blob",
+            "sha": "95f93f52fbb848b6d7139b980e3f02c00071c979",
+            "mode": "100644"
+          },
+          {
+            "path": "src/oversized_lines.py",
+            "type": "blob",
+            "sha": "50018172e15c0262612577e49988598996c27740",
+            "mode": "100644"
+          },
+          {
+            "path": "src/pure_new.py",
+            "type": "blob",
+            "sha": "8a5fe9dcfc0021dbd03d56651c45c10067146632",
+            "mode": "100644"
+          },
+          {
+            "path": "src/renamed_new.py",
+            "type": "blob",
+            "sha": "427f3506d64106bd5615d86c3567579423e4cc83",
+            "mode": "100644"
+          },
+          {
+            "path": "tests/test_alpha.py",
+            "type": "blob",
+            "sha": "4b8607b984affcd7c09e9362ca193725dcb5b2d1",
+            "mode": "100644"
+          }
+        ]
+      },
+      "e2ef4c61c988eff53f5b992e7626aaf2cc02c41d|1": {
+        "sha": "e2ef4c61c988eff53f5b992e7626aaf2cc02c41d",
+        "truncated": false,
+        "tree": [
+          {
+            "path": "scripts/tool.sh",
+            "type": "blob",
+            "sha": "4163036efa65bd4a469e752267498f01ea36a55c",
+            "mode": "100644"
+          },
+          {
+            "path": "src/alpha.py",
+            "type": "blob",
+            "sha": "1c45e0d4345bcc3264cd0a750d4397b6ac7c8c07",
+            "mode": "100644"
+          },
+          {
+            "path": "src/café_модуль.py",
+            "type": "blob",
+            "sha": "f1b7dc3e36b5a2057f6eac059d62345df7c3edf3",
+            "mode": "100644"
+          },
+          {
+            "path": "src/oversized_lines.py",
+            "type": "blob",
+            "sha": "009f5bcb672806ddf920b7e669fcbbb3cf6980d4",
+            "mode": "100644"
+          },
+          {
+            "path": "src/pure_old.py",
+            "type": "blob",
+            "sha": "8a5fe9dcfc0021dbd03d56651c45c10067146632",
+            "mode": "100644"
+          },
+          {
+            "path": "src/renamed_old.py",
+            "type": "blob",
+            "sha": "a50643dad0ae67086ed85946f445ac889bdd5728",
+            "mode": "100644"
+          },
+          {
+            "path": "tests/test_alpha.py",
+            "type": "blob",
+            "sha": "0fc0281a81c8b6392f212064eeb99c6a8b79093c",
+            "mode": "100644"
+          }
+        ]
+      },
+      "60193e038c9405eafa342ab62649b25c7b29cac1|1": {
+        "sha": "e2ef4c61c988eff53f5b992e7626aaf2cc02c41d",
+        "truncated": false,
+        "tree": [
+          {
+            "path": "scripts/tool.sh",
+            "type": "blob",
+            "sha": "4163036efa65bd4a469e752267498f01ea36a55c",
+            "mode": "100644"
+          },
+          {
+            "path": "src/alpha.py",
+            "type": "blob",
+            "sha": "1c45e0d4345bcc3264cd0a750d4397b6ac7c8c07",
+            "mode": "100644"
+          },
+          {
+            "path": "src/café_модуль.py",
+            "type": "blob",
+            "sha": "f1b7dc3e36b5a2057f6eac059d62345df7c3edf3",
+            "mode": "100644"
+          },
+          {
+            "path": "src/oversized_lines.py",
+            "type": "blob",
+            "sha": "009f5bcb672806ddf920b7e669fcbbb3cf6980d4",
+            "mode": "100644"
+          },
+          {
+            "path": "src/pure_old.py",
+            "type": "blob",
+            "sha": "8a5fe9dcfc0021dbd03d56651c45c10067146632",
+            "mode": "100644"
+          },
+          {
+            "path": "src/renamed_old.py",
+            "type": "blob",
+            "sha": "a50643dad0ae67086ed85946f445ac889bdd5728",
+            "mode": "100644"
+          },
+          {
+            "path": "tests/test_alpha.py",
+            "type": "blob",
+            "sha": "0fc0281a81c8b6392f212064eeb99c6a8b79093c",
+            "mode": "100644"
+          }
+        ]
+      }
+    },
+    "blobs_b64": {
+      "4163036efa65bd4a469e752267498f01ea36a55c": "IyEvYmluL3NoCmVjaG8gaGkK",
+      "5eb9fd4f7ee9b9e1d2e5ebe91a95644338385b41": "ZGVmIGFscGhhKHgpOgogICAgaWYgeCA8IDA6CiAgICAgICAgcmFpc2UgVmFsdWVFcnJvcignbmVnJykKICAgIHJldHVybiB4ICsgMQo=",
+      "95f93f52fbb848b6d7139b980e3f02c00071c979": "ZGVmINC/0YDQuNCy0LXRgigpOgogICAgcmV0dXJuICdjYWbDqSDwn5qAJwo=",
+      "50018172e15c0262612577e49988598996c27740": "YSA9IDIKcGFkXzIgPSAyCnBhZF8zID0gMwpwYWRfNCA9IDQKcGFkXzUgPSA1CnBhZF82ID0gNgpwYWRfNyA9IDcKcGFkXzggPSA4CnBhZF85ID0gOQpwYWRfMTAgPSAxMApwYWRfMTEgPSAxMQpwYWRfMTIgPSAxMgpwYWRfMTMgPSAxMwpwYWRfMTQgPSAxNApwYWRfMTUgPSAxNQpwYWRfMTYgPSAxNgpwYWRfMTcgPSAxNwpwYWRfMTggPSAxOApwYWRfMTkgPSAxOQpwYWRfMjAgPSAyMApwYWRfMjEgPSAyMQpwYWRfMjIgPSAyMgpwYWRfMjMgPSAyMwpwYWRfMjQgPSAyNApwYWRfMjUgPSAyNQpwYWRfMjYgPSAyNgpwYWRfMjcgPSAyNwpwYWRfMjggPSAyOApwYWRfMjkgPSAyOQpwYWRfMzAgPSAzMApwYWRfMzEgPSAzMQpwYWRfMzIgPSAzMgpwYWRfMzMgPSAzMwpwYWRfMzQgPSAzNApwYWRfMzUgPSAzNQpwYWRfMzYgPSAzNgpwYWRfMzcgPSAzNwpwYWRfMzggPSAzOApwYWRfMzkgPSAzOQpwYWRfNDAgPSA0MApwYWRfNDEgPSA0MQpwYWRfNDIgPSA0MgpwYWRfNDMgPSA0MwpwYWRfNDQgPSA0NApwYWRfNDUgPSA0NQpwYWRfNDYgPSA0NgpwYWRfNDcgPSA0NwpwYWRfNDggPSA0OApwYWRfNDkgPSA0OQpwYWRfNTAgPSA1MApwYWRfNTEgPSA1MQpwYWRfNTIgPSA1MgpwYWRfNTMgPSA1MwpwYWRfNTQgPSA1NApwYWRfNTUgPSA1NQpwYWRfNTYgPSA1NgpwYWRfNTcgPSA1NwpwYWRfNTggPSA1OApwYWRfNTkgPSA1OQp6ID0gJ1FRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUScK",
+      "8a5fe9dcfc0021dbd03d56651c45c10067146632": "UFVSRSA9ICdjb25zdGFudF92YWx1ZV9rZWVwX2lkZW50aWNhbF9hY3Jvc3NfcmVuYW1lJwo=",
+      "427f3506d64106bd5615d86c3567579423e4cc83": "bGluZV9hID0gMQpsaW5lX2IgPSAyMDAKbGluZV9jID0gMwpsaW5lX2QgPSA0Cg==",
+      "4b8607b984affcd7c09e9362ca193725dcb5b2d1": "ZGVmIHRlc3RfYWxwaGEoKToKICAgIGFzc2VydCBhbHBoYSgxKSA9PSAyCiAgICBhc3NlcnQgYWxwaGEoMikgPT0gMwo=",
+      "1c45e0d4345bcc3264cd0a750d4397b6ac7c8c07": "ZGVmIGFscGhhKHgpOgogICAgcmV0dXJuIHggKyAxCg==",
+      "f1b7dc3e36b5a2057f6eac059d62345df7c3edf3": "ZGVmINC/0YDQuNCy0LXRgigpOgogICAgcmV0dXJuICdjYWbDqScK",
+      "009f5bcb672806ddf920b7e669fcbbb3cf6980d4": "YSA9IDEKcGFkXzIgPSAyCnBhZF8zID0gMwpwYWRfNCA9IDQKcGFkXzUgPSA1CnBhZF82ID0gNgpwYWRfNyA9IDcKcGFkXzggPSA4CnBhZF85ID0gOQpwYWRfMTAgPSAxMApwYWRfMTEgPSAxMQpwYWRfMTIgPSAxMgpwYWRfMTMgPSAxMwpwYWRfMTQgPSAxNApwYWRfMTUgPSAxNQpwYWRfMTYgPSAxNgpwYWRfMTcgPSAxNwpwYWRfMTggPSAxOApwYWRfMTkgPSAxOQpwYWRfMjAgPSAyMApwYWRfMjEgPSAyMQpwYWRfMjIgPSAyMgpwYWRfMjMgPSAyMwpwYWRfMjQgPSAyNApwYWRfMjUgPSAyNQpwYWRfMjYgPSAyNgpwYWRfMjcgPSAyNwpwYWRfMjggPSAyOApwYWRfMjkgPSAyOQpwYWRfMzAgPSAzMApwYWRfMzEgPSAzMQpwYWRfMzIgPSAzMgpwYWRfMzMgPSAzMwpwYWRfMzQgPSAzNApwYWRfMzUgPSAzNQpwYWRfMzYgPSAzNgpwYWRfMzcgPSAzNwpwYWRfMzggPSAzOApwYWRfMzkgPSAzOQpwYWRfNDAgPSA0MApwYWRfNDEgPSA0MQpwYWRfNDIgPSA0MgpwYWRfNDMgPSA0MwpwYWRfNDQgPSA0NApwYWRfNDUgPSA0NQpwYWRfNDYgPSA0NgpwYWRfNDcgPSA0NwpwYWRfNDggPSA0OApwYWRfNDkgPSA0OQpwYWRfNTAgPSA1MApwYWRfNTEgPSA1MQpwYWRfNTIgPSA1MgpwYWRfNTMgPSA1MwpwYWRfNTQgPSA1NApwYWRfNTUgPSA1NQpwYWRfNTYgPSA1NgpwYWRfNTcgPSA1NwpwYWRfNTggPSA1OApwYWRfNTkgPSA1OQp6ID0gJ29sZCcK",
+      "a50643dad0ae67086ed85946f445ac889bdd5728": "bGluZV9hID0gMQpsaW5lX2IgPSAyCmxpbmVfYyA9IDMKbGluZV9kID0gNAo=",
+      "0fc0281a81c8b6392f212064eeb99c6a8b79093c": "ZGVmIHRlc3RfYWxwaGEoKToKICAgIGFzc2VydCBhbHBoYSgxKSA9PSAyCg=="
+    },
+    "compare_files": [
+      {
+        "filename": "scripts/tool.sh",
+        "status": "modified",
+        "patch": "@@ -1 +1 @@\n-x\n+y"
+      },
+      {
+        "filename": "src/alpha.py",
+        "status": "modified",
+        "patch": "@@ -1 +1 @@\n-x\n+y"
+      },
+      {
+        "filename": "src/café_модуль.py",
+        "status": "modified",
+        "patch": "@@ -1 +1 @@\n-x\n+y"
+      },
+      {
+        "filename": "src/oversized_lines.py",
+        "status": "modified",
+        "patch": "@@ -1 +1 @@\n-x\n+y"
+      },
+      {
+        "filename": "src/pure_new.py",
+        "previous_filename": "src/pure_old.py",
+        "status": "renamed",
+        "patch": "@@ -1 +1 @@\n-old\n+new"
+      },
+      {
+        "filename": "src/renamed_new.py",
+        "previous_filename": "src/renamed_old.py",
+        "status": "renamed",
+        "patch": "@@ -1 +1 @@\n-old\n+new"
+      },
+      {
+        "filename": "tests/test_alpha.py",
+        "status": "modified",
+        "patch": "@@ -1 +1 @@\n-x\n+y"
+      }
+    ],
+    "compare_diff": "diff --git a/scripts/tool.sh b/scripts/tool.sh\nold mode 100644\nnew mode 100755\ndiff --git a/src/alpha.py b/src/alpha.py\nindex 1c45e0d..5eb9fd4 100644\n--- a/src/alpha.py\n+++ b/src/alpha.py\n@@ -1,2 +1,4 @@\n def alpha(x):\n+    if x < 0:\n+        raise ValueError('neg')\n     return x + 1\ndiff --git a/src/café_модуль.py b/src/café_модуль.py\nindex f1b7dc3..95f93f5 100644\n--- a/src/café_модуль.py\n+++ b/src/café_модуль.py\n@@ -1,2 +1,2 @@\n def привет():\n-    return 'café'\n+    return 'café 🚀'\ndiff --git a/src/oversized_lines.py b/src/oversized_lines.py\nindex 009f5bc..5001817 100644\n--- a/src/oversized_lines.py\n+++ b/src/oversized_lines.py\n@@ -1,4 +1,4 @@\n-a = 1\n+a = 2\n pad_2 = 2\n pad_3 = 3\n pad_4 = 4\n@@ -57,4 +57,4 @@ pad_56 = 56\n pad_57 = 57\n pad_58 = 58\n pad_59 = 59\n-z = 'old'\n+z = 'QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ'\ndiff --git a/src/pure_old.py b/src/pure_new.py\nsimilarity index 100%\nrename from src/pure_old.py\nrename to src/pure_new.py\ndiff --git a/src/renamed_old.py b/src/renamed_new.py\nsimilarity index 71%\nrename from src/renamed_old.py\nrename to src/renamed_new.py\nindex a50643d..427f350 100644\n--- a/src/renamed_old.py\n+++ b/src/renamed_new.py\n@@ -1,4 +1,4 @@\n line_a = 1\n-line_b = 2\n+line_b = 200\n line_c = 3\n line_d = 4\ndiff --git a/tests/test_alpha.py b/tests/test_alpha.py\nindex 0fc0281..4b8607b 100644\n--- a/tests/test_alpha.py\n+++ b/tests/test_alpha.py\n@@ -1,2 +1,3 @@\n def test_alpha():\n     assert alpha(1) == 2\n+    assert alpha(2) == 3\n",
+    "params": {
+      "batch_max_bytes": 12000,
+      "batch_max_files": 2,
+      "batch_max_hunks": 50,
+      "batch_prompt_bytes": 16000,
+      "instructions": "Focus on edge cases and validation.",
+      "provider": "openai-compatible",
+      "model": "gpt-4o-mini"
+    },
+    "batches": [
+      {
+        "batch_id": "batch-000-91ea17ad720c",
+        "primary_hunk_ids": [
+          "src/alpha.py#h1:1,2+1,4:2da2d2929443f463",
+          "tests/test_alpha.py#h1:1,2+1,3:61dc32adb9266b55"
+        ],
+        "parent_hunk_ids": [
+          "src/alpha.py#h1:1,2+1,4:2da2d2929443f463",
+          "tests/test_alpha.py#h1:1,2+1,3:61dc32adb9266b55"
+        ],
+        "paths": [
+          "src/alpha.py",
+          "tests/test_alpha.py"
+        ],
+        "diff_sha256": "91ea17ad720ce8950f679e7fd08dceb767ae53b2ef6424521af5e75fdfea797b",
+        "prompt_bytes": 6200
+      },
+      {
+        "batch_id": "batch-001-286d2d45048d",
+        "primary_hunk_ids": [
+          "src/café_модуль.py#h1:1,2+1,2:726ef87b081cd8b0",
+          "src/oversized_lines.py#h1:1,4+1,4:4ccd46cc4c6b7728",
+          "src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s0",
+          "src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s1",
+          "src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s2"
+        ],
+        "parent_hunk_ids": [
+          "src/café_модуль.py#h1:1,2+1,2:726ef87b081cd8b0",
+          "src/oversized_lines.py#h1:1,4+1,4:4ccd46cc4c6b7728",
+          "src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9"
+        ],
+        "paths": [
+          "src/café_модуль.py",
+          "src/oversized_lines.py"
+        ],
+        "diff_sha256": "286d2d45048dfad335cd7cae20964184a7df3b44f1795fcacc966c51c67216b0",
+        "prompt_bytes": 7285
+      },
+      {
+        "batch_id": "batch-002-050d4c39f3be",
+        "primary_hunk_ids": [
+          "src/renamed_new.py#h1:1,4+1,4:9fd2b054941b9f10"
+        ],
+        "parent_hunk_ids": [
+          "src/renamed_new.py#h1:1,4+1,4:9fd2b054941b9f10"
+        ],
+        "paths": [
+          "src/renamed_new.py"
+        ],
+        "alias_paths": [
+          "src/renamed_old.py"
+        ],
+        "diff_sha256": "050d4c39f3be427b2ab8c71a035e73b487ca9a0d7bc5ac2d024ea5a33974c108",
+        "prompt_bytes": 6062
+      }
+    ],
+    "batch_diff_texts": [
+      "diff --git a/src/alpha.py b/src/alpha.py\nindex 1c45e0d..5eb9fd4 100644\n--- a/src/alpha.py\n+++ b/src/alpha.py\n@@ -1,2 +1,4 @@\n def alpha(x):\n+    if x < 0:\n+        raise ValueError('neg')\n     return x + 1\ndiff --git a/tests/test_alpha.py b/tests/test_alpha.py\nindex 0fc0281..4b8607b 100644\n--- a/tests/test_alpha.py\n+++ b/tests/test_alpha.py\n@@ -1,2 +1,3 @@\n def test_alpha():\n     assert alpha(1) == 2\n+    assert alpha(2) == 3\n",
+      "diff --git a/src/café_модуль.py b/src/café_модуль.py\nindex f1b7dc3..95f93f5 100644\n--- a/src/café_модуль.py\n+++ b/src/café_модуль.py\n@@ -1,2 +1,2 @@\n def привет():\n-    return 'café'\n+    return 'café 🚀'\ndiff --git a/src/oversized_lines.py b/src/oversized_lines.py\nindex 009f5bc..5001817 100644\n--- a/src/oversized_lines.py\n+++ b/src/oversized_lines.py\n@@ -1,4 +1,4 @@\n-a = 1\n+a = 2\n pad_2 = 2\n pad_3 = 3\n pad_4 = 4\ndiff --git a/src/oversized_lines.py b/src/oversized_lines.py\nindex 009f5bc..5001817 100644\n--- a/src/oversized_lines.py\n+++ b/src/oversized_lines.py\nreviewsensei canonical-hunk-segment source=dd99f207c1a8d25b9450043b15e377a85eac872d82cb89a6d03e16764c20fd7c body-bytes=0:26/18058\n@@ -57,2 +57,2 @@ pad_56 = 56\n pad_57 = 57\n pad_58 = 58\ndiff --git a/src/oversized_lines.py b/src/oversized_lines.py\nindex 009f5bc..5001817 100644\n--- a/src/oversized_lines.py\n+++ b/src/oversized_lines.py\nreviewsensei canonical-hunk-segment source=dd99f207c1a8d25b9450043b15e377a85eac872d82cb89a6d03e16764c20fd7c body-bytes=26:39/18058\n@@ -59,1 +59,1 @@ pad_56 = 56\n pad_59 = 59\ndiff --git a/src/oversized_lines.py b/src/oversized_lines.py\nindex 009f5bc..5001817 100644\n--- a/src/oversized_lines.py\n+++ b/src/oversized_lines.py\nreviewsensei canonical-hunk-segment source=dd99f207c1a8d25b9450043b15e377a85eac872d82cb89a6d03e16764c20fd7c body-bytes=39:50/18058\n@@ -60,1 +59,0 @@ pad_56 = 56\n-z = 'old'\n",
+      "diff --git a/src/renamed_old.py b/src/renamed_new.py\nsimilarity index 71%\nrename from src/renamed_old.py\nrename to src/renamed_new.py\nindex a50643d..427f350 100644\n--- a/src/renamed_old.py\n+++ b/src/renamed_new.py\n@@ -1,4 +1,4 @@\n line_a = 1\n-line_b = 2\n+line_b = 200\n line_c = 3\n line_d = 4\n"
+    ],
+    "all_expected_hunk_ids": [
+      "src/alpha.py#h1:1,2+1,4:2da2d2929443f463",
+      "tests/test_alpha.py#h1:1,2+1,3:61dc32adb9266b55",
+      "src/café_модуль.py#h1:1,2+1,2:726ef87b081cd8b0",
+      "src/oversized_lines.py#h1:1,4+1,4:4ccd46cc4c6b7728",
+      "src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s0",
+      "src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s1",
+      "src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s2",
+      "src/renamed_new.py#h1:1,4+1,4:9fd2b054941b9f10"
+    ],
+    "sub_hunks_by_parent": {
+      "src/alpha.py#h1:1,2+1,4:2da2d2929443f463": [
+        "src/alpha.py#h1:1,2+1,4:2da2d2929443f463"
+      ],
+      "src/café_модуль.py#h1:1,2+1,2:726ef87b081cd8b0": [
+        "src/café_модуль.py#h1:1,2+1,2:726ef87b081cd8b0"
+      ],
+      "src/oversized_lines.py#h1:1,4+1,4:4ccd46cc4c6b7728": [
+        "src/oversized_lines.py#h1:1,4+1,4:4ccd46cc4c6b7728"
+      ],
+      "src/renamed_new.py#h1:1,4+1,4:9fd2b054941b9f10": [
+        "src/renamed_new.py#h1:1,4+1,4:9fd2b054941b9f10"
+      ],
+      "tests/test_alpha.py#h1:1,2+1,3:61dc32adb9266b55": [
+        "tests/test_alpha.py#h1:1,2+1,3:61dc32adb9266b55"
+      ]
+    },
+    "inventory": [
+      {
+        "path": "scripts/tool.sh",
+        "status": "unsupported",
+        "disposition": "unsupported",
+        "reason": "mode_change_only",
+        "hunk_ids": []
+      },
+      {
+        "path": "src/alpha.py",
+        "status": "modified",
+        "disposition": "text",
+        "reason": "compare_reconciled",
+        "hunk_ids": [
+          "src/alpha.py#h1:1,2+1,4:2da2d2929443f463"
+        ]
+      },
+      {
+        "path": "src/café_модуль.py",
+        "status": "modified",
+        "disposition": "text",
+        "reason": "compare_reconciled",
+        "hunk_ids": [
+          "src/café_модуль.py#h2:1,2+1,2:549ab59b1da6e8f0"
+        ]
+      },
+      {
+        "path": "src/oversized_lines.py",
+        "status": "modified",
+        "disposition": "partial_text",
+        "reason": "compare_reconciled",
+        "hunk_ids": [
+          "src/oversized_lines.py#h1:1,4+1,4:4ccd46cc4c6b7728",
+          "src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9"
+        ],
+        "unsupported_hunks": [
+          {
+            "hunk_id": "src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s3",
+            "parent_hunk_id": "src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9",
+            "old_start": 60,
+            "old_count": 0,
+            "new_start": 60,
+            "new_count": 1,
+            "reason": "single-line-oversized"
+          }
+        ]
+      },
+      {
+        "path": "src/pure_new.py",
+        "previous_path": "src/pure_old.py",
+        "status": "rename_only",
+        "disposition": "rename_only",
+        "reason": "pure_rename",
+        "hunk_ids": []
+      },
+      {
+        "path": "src/renamed_new.py",
+        "status": "renamed",
+        "disposition": "text",
+        "reason": "compare_reconciled",
+        "hunk_ids": [
+          "src/renamed_new.py#h5:1,4+1,4:4fb46dedcc6471ce"
+        ],
+        "previous_path": "src/renamed_old.py"
+      },
+      {
+        "path": "tests/test_alpha.py",
+        "status": "modified",
+        "disposition": "text",
+        "reason": "compare_reconciled",
+        "hunk_ids": [
+          "tests/test_alpha.py#h6:1,2+1,3:c12a25b17bf9430d"
+        ]
+      }
+    ],
+    "non_text_changes": [
+      {
+        "path": "scripts/tool.sh",
+        "status": "unsupported",
+        "disposition": "unsupported",
+        "reason": "mode_change_only",
+        "hunk_ids": []
+      },
+      {
+        "path": "src/oversized_lines.py",
+        "status": "unsupported",
+        "disposition": "unsupported",
+        "reason": "hunk_exceeds_review_limit",
+        "hunk_ids": [
+          "src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s3"
+        ],
+        "unsupported_hunks": [
+          {
+            "hunk_id": "src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s3",
+            "parent_hunk_id": "src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9",
+            "old_start": 60,
+            "old_count": 0,
+            "new_start": 60,
+            "new_count": 1,
+            "reason": "single-line-oversized"
+          }
+        ]
+      },
+      {
+        "path": "src/pure_new.py",
+        "previous_path": "src/pure_old.py",
+        "status": "rename_only",
+        "disposition": "rename_only",
+        "reason": "pure_rename",
+        "hunk_ids": []
+      }
+    ],
+    "inventory_sha256": "9e56a27c426d6ca1f493d5a871c372c2c41acc49f8e5735fcc6585964ed21808",
+    "combined_diff_sha256": "6cc40447d186a9de2c3004deb61eb40e9642812dd2b8c53408bd4852ce5c8193",
+    "policy_digest": "a4c36e2f1e7b5571d3c8b819ad6fbd928b1e55147bc5b7ea35149819b7239e04",
+    "configuration_digest": "5db0fe47aab3f305d5e7667fdb240438a96a8267697e999d3bbba9703b107822",
+    "batch_inventory_max_bytes": 2832,
+    "max_provider_calls": 8,
+    "input_digest": "c5e1adcf8531",
+    "plan_record": {
+      "schema": "reviewsensei:v6:batch-plan:v1",
+      "record_id": "batch-plan:v6:9001:42:pull_request:900:444a7a33c210:c5e1adcf8531",
+      "operation_id": "v6:9001:42:pull_request:900",
+      "base_sha": "60193e038c9405eafa342ab62649b25c7b29cac1",
+      "merge_base_sha": "60193e038c9405eafa342ab62649b25c7b29cac1",
+      "pr_head_sha": "444a7a33c2101cce913bc6ea9973ee41ec6a1f23",
+      "inventory_sha256": "9e56a27c426d6ca1f493d5a871c372c2c41acc49f8e5735fcc6585964ed21808",
+      "policy_digest": "a4c36e2f1e7b5571d3c8b819ad6fbd928b1e55147bc5b7ea35149819b7239e04",
+      "configuration_digest": "5db0fe47aab3f305d5e7667fdb240438a96a8267697e999d3bbba9703b107822",
+      "max_provider_calls": 8,
+      "batches": [
+        {
+          "batch_id": "batch-000-91ea17ad720c",
+          "primary_hunk_ids": [
+            "src/alpha.py#h1:1,2+1,4:2da2d2929443f463",
+            "tests/test_alpha.py#h1:1,2+1,3:61dc32adb9266b55"
+          ],
+          "parent_hunk_ids": [
+            "src/alpha.py#h1:1,2+1,4:2da2d2929443f463",
+            "tests/test_alpha.py#h1:1,2+1,3:61dc32adb9266b55"
+          ],
+          "paths": [
+            "src/alpha.py",
+            "tests/test_alpha.py"
+          ],
+          "diff_sha256": "91ea17ad720ce8950f679e7fd08dceb767ae53b2ef6424521af5e75fdfea797b",
+          "prompt_bytes": 6200
+        },
+        {
+          "batch_id": "batch-001-286d2d45048d",
+          "primary_hunk_ids": [
+            "src/café_модуль.py#h1:1,2+1,2:726ef87b081cd8b0",
+            "src/oversized_lines.py#h1:1,4+1,4:4ccd46cc4c6b7728",
+            "src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s0",
+            "src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s1",
+            "src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s2"
+          ],
+          "parent_hunk_ids": [
+            "src/café_модуль.py#h1:1,2+1,2:726ef87b081cd8b0",
+            "src/oversized_lines.py#h1:1,4+1,4:4ccd46cc4c6b7728",
+            "src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9"
+          ],
+          "paths": [
+            "src/café_модуль.py",
+            "src/oversized_lines.py"
+          ],
+          "diff_sha256": "286d2d45048dfad335cd7cae20964184a7df3b44f1795fcacc966c51c67216b0",
+          "prompt_bytes": 7285
+        },
+        {
+          "batch_id": "batch-002-050d4c39f3be",
+          "primary_hunk_ids": [
+            "src/renamed_new.py#h1:1,4+1,4:9fd2b054941b9f10"
+          ],
+          "parent_hunk_ids": [
+            "src/renamed_new.py#h1:1,4+1,4:9fd2b054941b9f10"
+          ],
+          "paths": [
+            "src/renamed_new.py"
+          ],
+          "alias_paths": [
+            "src/renamed_old.py"
+          ],
+          "diff_sha256": "050d4c39f3be427b2ab8c71a035e73b487ca9a0d7bc5ac2d024ea5a33974c108",
+          "prompt_bytes": 6062
+        }
+      ],
+      "non_text_changes": [
+        {
+          "path": "scripts/tool.sh",
+          "status": "unsupported",
+          "disposition": "unsupported",
+          "reason": "mode_change_only",
+          "hunk_ids": []
+        },
+        {
+          "path": "src/oversized_lines.py",
+          "status": "unsupported",
+          "disposition": "unsupported",
+          "reason": "hunk_exceeds_review_limit",
+          "hunk_ids": [
+            "src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s3"
+          ],
+          "unsupported_hunks": [
+            {
+              "hunk_id": "src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s3",
+              "parent_hunk_id": "src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9",
+              "old_start": 60,
+              "old_count": 0,
+              "new_start": 60,
+              "new_count": 1,
+              "reason": "single-line-oversized"
+            }
+          ]
+        },
+        {
+          "path": "src/pure_new.py",
+          "previous_path": "src/pure_old.py",
+          "status": "rename_only",
+          "disposition": "rename_only",
+          "reason": "pure_rename",
+          "hunk_ids": []
+        }
+      ]
+    },
+    "record_plan_sha": "2ec8f54c1647393d2fc005a5dd9305e5db422b99909a32e42ab807991a88e78e",
+    "content_plan_sha": "f9dad58ecfc33c17175434657f1828f22fc6ab6b84060ff7f03115ac2dae48f6",
+    "marker_body": "<!-- reviewsensei:v6:record sha256=2ec8f54c1647393d2fc005a5dd9305e5db422b99909a32e42ab807991a88e78e payload={\"base_sha\":\"60193e038c9405eafa342ab62649b25c7b29cac1\",\"batches\":[{\"batch_id\":\"batch-000-91ea17ad720c\",\"diff_sha256\":\"91ea17ad720ce8950f679e7fd08dceb767ae53b2ef6424521af5e75fdfea797b\",\"parent_hunk_ids\":[\"src/alpha.py#h1:1,2+1,4:2da2d2929443f463\",\"tests/test_alpha.py#h1:1,2+1,3:61dc32adb9266b55\"],\"paths\":[\"src/alpha.py\",\"tests/test_alpha.py\"],\"primary_hunk_ids\":[\"src/alpha.py#h1:1,2+1,4:2da2d2929443f463\",\"tests/test_alpha.py#h1:1,2+1,3:61dc32adb9266b55\"],\"prompt_bytes\":6200},{\"batch_id\":\"batch-001-286d2d45048d\",\"diff_sha256\":\"286d2d45048dfad335cd7cae20964184a7df3b44f1795fcacc966c51c67216b0\",\"parent_hunk_ids\":[\"src/café_модуль.py#h1:1,2+1,2:726ef87b081cd8b0\",\"src/oversized_lines.py#h1:1,4+1,4:4ccd46cc4c6b7728\",\"src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9\"],\"paths\":[\"src/café_модуль.py\",\"src/oversized_lines.py\"],\"primary_hunk_ids\":[\"src/café_модуль.py#h1:1,2+1,2:726ef87b081cd8b0\",\"src/oversized_lines.py#h1:1,4+1,4:4ccd46cc4c6b7728\",\"src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s0\",\"src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s1\",\"src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s2\"],\"prompt_bytes\":7285},{\"alias_paths\":[\"src/renamed_old.py\"],\"batch_id\":\"batch-002-050d4c39f3be\",\"diff_sha256\":\"050d4c39f3be427b2ab8c71a035e73b487ca9a0d7bc5ac2d024ea5a33974c108\",\"parent_hunk_ids\":[\"src/renamed_new.py#h1:1,4+1,4:9fd2b054941b9f10\"],\"paths\":[\"src/renamed_new.py\"],\"primary_hunk_ids\":[\"src/renamed_new.py#h1:1,4+1,4:9fd2b054941b9f10\"],\"prompt_bytes\":6062}],\"configuration_digest\":\"5db0fe47aab3f305d5e7667fdb240438a96a8267697e999d3bbba9703b107822\",\"inventory_sha256\":\"9e56a27c426d6ca1f493d5a871c372c2c41acc49f8e5735fcc6585964ed21808\",\"max_provider_calls\":8,\"merge_base_sha\":\"60193e038c9405eafa342ab62649b25c7b29cac1\",\"non_text_changes\":[{\"disposition\":\"unsupported\",\"hunk_ids\":[],\"path\":\"scripts/tool.sh\",\"reason\":\"mode_change_only\",\"status\":\"unsupported\"},{\"disposition\":\"unsupported\",\"hunk_ids\":[\"src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s3\"],\"path\":\"src/oversized_lines.py\",\"reason\":\"hunk_exceeds_review_limit\",\"status\":\"unsupported\",\"unsupported_hunks\":[{\"hunk_id\":\"src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s3\",\"new_count\":1,\"new_start\":60,\"old_count\":0,\"old_start\":60,\"parent_hunk_id\":\"src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9\",\"reason\":\"single-line-oversized\"}]},{\"disposition\":\"rename_only\",\"hunk_ids\":[],\"path\":\"src/pure_new.py\",\"previous_path\":\"src/pure_old.py\",\"reason\":\"pure_rename\",\"status\":\"rename_only\"}],\"operation_id\":\"v6:9001:42:pull_request:900\",\"policy_digest\":\"a4c36e2f1e7b5571d3c8b819ad6fbd928b1e55147bc5b7ea35149819b7239e04\",\"pr_head_sha\":\"444a7a33c2101cce913bc6ea9973ee41ec6a1f23\",\"record_id\":\"batch-plan:v6:9001:42:pull_request:900:444a7a33c210:c5e1adcf8531\",\"schema\":\"reviewsensei:v6:batch-plan:v1\"} -->",
+    "tight_overflow": {
+      "batch_prompt_bytes": 8000,
+      "instructions": "Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. Check invariants carefully. ",
+      "batches": [
+        {
+          "batch_id": "batch-000-91ea17ad720c",
+          "primary_hunk_ids": [
+            "src/alpha.py#h1:1,2+1,4:2da2d2929443f463",
+            "tests/test_alpha.py#h1:1,2+1,3:61dc32adb9266b55"
+          ],
+          "parent_hunk_ids": [
+            "src/alpha.py#h1:1,2+1,4:2da2d2929443f463",
+            "tests/test_alpha.py#h1:1,2+1,3:61dc32adb9266b55"
+          ],
+          "paths": [
+            "src/alpha.py",
+            "tests/test_alpha.py"
+          ],
+          "diff_sha256": "91ea17ad720ce8950f679e7fd08dceb767ae53b2ef6424521af5e75fdfea797b",
+          "prompt_bytes": 6183
+        },
+        {
+          "batch_id": "batch-001-286d2d45048d",
+          "primary_hunk_ids": [
+            "src/café_модуль.py#h1:1,2+1,2:726ef87b081cd8b0",
+            "src/oversized_lines.py#h1:1,4+1,4:4ccd46cc4c6b7728",
+            "src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s0",
+            "src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s1",
+            "src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s2"
+          ],
+          "parent_hunk_ids": [
+            "src/café_модуль.py#h1:1,2+1,2:726ef87b081cd8b0",
+            "src/oversized_lines.py#h1:1,4+1,4:4ccd46cc4c6b7728",
+            "src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9"
+          ],
+          "paths": [
+            "src/café_модуль.py",
+            "src/oversized_lines.py"
+          ],
+          "diff_sha256": "286d2d45048dfad335cd7cae20964184a7df3b44f1795fcacc966c51c67216b0",
+          "prompt_bytes": 7187
+        },
+        {
+          "batch_id": "batch-002-050d4c39f3be",
+          "primary_hunk_ids": [
+            "src/renamed_new.py#h1:1,4+1,4:9fd2b054941b9f10"
+          ],
+          "parent_hunk_ids": [
+            "src/renamed_new.py#h1:1,4+1,4:9fd2b054941b9f10"
+          ],
+          "paths": [
+            "src/renamed_new.py"
+          ],
+          "alias_paths": [
+            "src/renamed_old.py"
+          ],
+          "diff_sha256": "050d4c39f3be427b2ab8c71a035e73b487ca9a0d7bc5ac2d024ea5a33974c108",
+          "prompt_bytes": 6045
+        }
+      ],
+      "batch_inventory_max_bytes": 561,
+      "inventory_sha256": "9e56a27c426d6ca1f493d5a871c372c2c41acc49f8e5735fcc6585964ed21808",
+      "combined_diff_sha256": "6cc40447d186a9de2c3004deb61eb40e9642812dd2b8c53408bd4852ce5c8193"
+    }
+  },
+  "scenario_d": {
+    "inline_whole": {
+      "operation_id": "v6:9001:42:pull_request:900",
+      "plan_marker": "<!-- reviewsensei:v6:record sha256=2ec8f54c1647393d2fc005a5dd9305e5db422b99909a32e42ab807991a88e78e payload={\"base_sha\":\"60193e038c9405eafa342ab62649b25c7b29cac1\",\"batches\":[{\"batch_id\":\"batch-000-91ea17ad720c\",\"diff_sha256\":\"91ea17ad720ce8950f679e7fd08dceb767ae53b2ef6424521af5e75fdfea797b\",\"parent_hunk_ids\":[\"src/alpha.py#h1:1,2+1,4:2da2d2929443f463\",\"tests/test_alpha.py#h1:1,2+1,3:61dc32adb9266b55\"],\"paths\":[\"src/alpha.py\",\"tests/test_alpha.py\"],\"primary_hunk_ids\":[\"src/alpha.py#h1:1,2+1,4:2da2d2929443f463\",\"tests/test_alpha.py#h1:1,2+1,3:61dc32adb9266b55\"],\"prompt_bytes\":6200},{\"batch_id\":\"batch-001-286d2d45048d\",\"diff_sha256\":\"286d2d45048dfad335cd7cae20964184a7df3b44f1795fcacc966c51c67216b0\",\"parent_hunk_ids\":[\"src/café_модуль.py#h1:1,2+1,2:726ef87b081cd8b0\",\"src/oversized_lines.py#h1:1,4+1,4:4ccd46cc4c6b7728\",\"src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9\"],\"paths\":[\"src/café_модуль.py\",\"src/oversized_lines.py\"],\"primary_hunk_ids\":[\"src/café_модуль.py#h1:1,2+1,2:726ef87b081cd8b0\",\"src/oversized_lines.py#h1:1,4+1,4:4ccd46cc4c6b7728\",\"src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s0\",\"src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s1\",\"src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s2\"],\"prompt_bytes\":7285},{\"alias_paths\":[\"src/renamed_old.py\"],\"batch_id\":\"batch-002-050d4c39f3be\",\"diff_sha256\":\"050d4c39f3be427b2ab8c71a035e73b487ca9a0d7bc5ac2d024ea5a33974c108\",\"parent_hunk_ids\":[\"src/renamed_new.py#h1:1,4+1,4:9fd2b054941b9f10\"],\"paths\":[\"src/renamed_new.py\"],\"primary_hunk_ids\":[\"src/renamed_new.py#h1:1,4+1,4:9fd2b054941b9f10\"],\"prompt_bytes\":6062}],\"configuration_digest\":\"5db0fe47aab3f305d5e7667fdb240438a96a8267697e999d3bbba9703b107822\",\"inventory_sha256\":\"9e56a27c426d6ca1f493d5a871c372c2c41acc49f8e5735fcc6585964ed21808\",\"max_provider_calls\":8,\"merge_base_sha\":\"60193e038c9405eafa342ab62649b25c7b29cac1\",\"non_text_changes\":[{\"disposition\":\"unsupported\",\"hunk_ids\":[],\"path\":\"scripts/tool.sh\",\"reason\":\"mode_change_only\",\"status\":\"unsupported\"},{\"disposition\":\"unsupported\",\"hunk_ids\":[\"src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s3\"],\"path\":\"src/oversized_lines.py\",\"reason\":\"hunk_exceeds_review_limit\",\"status\":\"unsupported\",\"unsupported_hunks\":[{\"hunk_id\":\"src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s3\",\"new_count\":1,\"new_start\":60,\"old_count\":0,\"old_start\":60,\"parent_hunk_id\":\"src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9\",\"reason\":\"single-line-oversized\"}]},{\"disposition\":\"rename_only\",\"hunk_ids\":[],\"path\":\"src/pure_new.py\",\"previous_path\":\"src/pure_old.py\",\"reason\":\"pure_rename\",\"status\":\"rename_only\"}],\"operation_id\":\"v6:9001:42:pull_request:900\",\"policy_digest\":\"a4c36e2f1e7b5571d3c8b819ad6fbd928b1e55147bc5b7ea35149819b7239e04\",\"pr_head_sha\":\"444a7a33c2101cce913bc6ea9973ee41ec6a1f23\",\"record_id\":\"batch-plan:v6:9001:42:pull_request:900:444a7a33c210:c5e1adcf8531\",\"schema\":\"reviewsensei:v6:batch-plan:v1\"} -->",
+      "dispatch0_marker": "<!-- reviewsensei:v6:record sha256=b684d79bb7eda5039cc041901cc53024b59f532da9dca76399bb3321ccab9d6f payload={\"attempt\":1,\"batch_id\":\"batch-000-91ea17ad720c\",\"generation\":1,\"operation_id\":\"v6:9001:42:pull_request:900\",\"plan_sha256\":\"2ec8f54c1647393d2fc005a5dd9305e5db422b99909a32e42ab807991a88e78e\",\"prompt_sha256\":\"d331fc29e580317fdd0051170e78a24fc505ea2b2d0aa57126ff5c53c84a37d6\",\"record_id\":\"batch-dispatch:v6:9001:42:pull_request:900:444a7a33c210:c5e1adcf8531:batch-000-91ea17ad720c:1\",\"schema\":\"reviewsensei:v6:batch-dispatch:v1\"} -->",
+      "output0_marker": "<!-- reviewsensei:v6:record sha256=0838ab25ff34ab9e63a5a4af7ede383ba81856e35fcbf1098b3cf2f73b18158b payload={\"attempt\":1,\"batch_id\":\"batch-000-91ea17ad720c\",\"findings\":[],\"hunk_ids_reviewed\":[\"src/alpha.py#h1:1,2+1,4:2da2d2929443f463\",\"tests/test_alpha.py#h1:1,2+1,3:61dc32adb9266b55\"],\"model\":\"gpt-4o-mini\",\"operation_id\":\"v6:9001:42:pull_request:900\",\"plan_sha256\":\"2ec8f54c1647393d2fc005a5dd9305e5db422b99909a32e42ab807991a88e78e\",\"provider\":\"openai-compatible\",\"provider_calls\":1,\"record_id\":\"batch-output:v6:9001:42:pull_request:900:444a7a33c210:c5e1adcf8531:batch-000-91ea17ad720c:1\",\"review_status\":\"complete\",\"schema\":\"reviewsensei:v6:batch-output:v1\",\"summary\":\"Reviewed batch-000-91ea17ad720c.\"} -->",
+      "record_plan_sha": "2ec8f54c1647393d2fc005a5dd9305e5db422b99909a32e42ab807991a88e78e",
+      "content_plan_sha": "f9dad58ecfc33c17175434657f1828f22fc6ab6b84060ff7f03115ac2dae48f6",
+      "completed_batch_ids": [
+        "batch-000-91ea17ad720c"
+      ],
+      "remaining_batch_ids": [
+        "batch-001-286d2d45048d",
+        "batch-002-050d4c39f3be"
+      ]
+    },
+    "inline_hunk_checkpoints": {
+      "operation_id": "v6:9001:42:pull_request:901",
+      "batches": [
+        {
+          "checkpoint_format": "hunks-v1",
+          "batch_id": "batch-000-91ea17ad720c",
+          "primary_hunk_ids": [
+            "src/alpha.py#h1:1,2+1,4:2da2d2929443f463",
+            "tests/test_alpha.py#h1:1,2+1,3:61dc32adb9266b55"
+          ],
+          "parent_hunk_ids": [
+            "src/alpha.py#h1:1,2+1,4:2da2d2929443f463",
+            "tests/test_alpha.py#h1:1,2+1,3:61dc32adb9266b55"
+          ],
+          "paths": [
+            "src/alpha.py",
+            "tests/test_alpha.py"
+          ],
+          "diff_sha256": "91ea17ad720ce8950f679e7fd08dceb767ae53b2ef6424521af5e75fdfea797b",
+          "prompt_bytes": 6200
+        },
+        {
+          "checkpoint_format": "hunks-v1",
+          "batch_id": "batch-001-286d2d45048d",
+          "primary_hunk_ids": [
+            "src/café_модуль.py#h1:1,2+1,2:726ef87b081cd8b0",
+            "src/oversized_lines.py#h1:1,4+1,4:4ccd46cc4c6b7728",
+            "src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s0",
+            "src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s1",
+            "src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s2"
+          ],
+          "parent_hunk_ids": [
+            "src/café_модуль.py#h1:1,2+1,2:726ef87b081cd8b0",
+            "src/oversized_lines.py#h1:1,4+1,4:4ccd46cc4c6b7728",
+            "src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9"
+          ],
+          "paths": [
+            "src/café_модуль.py",
+            "src/oversized_lines.py"
+          ],
+          "diff_sha256": "286d2d45048dfad335cd7cae20964184a7df3b44f1795fcacc966c51c67216b0",
+          "prompt_bytes": 7285
+        },
+        {
+          "checkpoint_format": "hunks-v1",
+          "batch_id": "batch-002-050d4c39f3be",
+          "primary_hunk_ids": [
+            "src/renamed_new.py#h1:1,4+1,4:9fd2b054941b9f10"
+          ],
+          "parent_hunk_ids": [
+            "src/renamed_new.py#h1:1,4+1,4:9fd2b054941b9f10"
+          ],
+          "paths": [
+            "src/renamed_new.py"
+          ],
+          "alias_paths": [
+            "src/renamed_old.py"
+          ],
+          "diff_sha256": "050d4c39f3be427b2ab8c71a035e73b487ca9a0d7bc5ac2d024ea5a33974c108",
+          "prompt_bytes": 6062
+        }
+      ],
+      "plan_marker": "<!-- reviewsensei:v6:record sha256=9f30f493f85e8c1aed23f13c8ed5361537de678a8f72f339e4d752bddff47b56 payload={\"base_sha\":\"60193e038c9405eafa342ab62649b25c7b29cac1\",\"batches\":[{\"batch_id\":\"batch-000-91ea17ad720c\",\"checkpoint_format\":\"hunks-v1\",\"diff_sha256\":\"91ea17ad720ce8950f679e7fd08dceb767ae53b2ef6424521af5e75fdfea797b\",\"parent_hunk_ids\":[\"src/alpha.py#h1:1,2+1,4:2da2d2929443f463\",\"tests/test_alpha.py#h1:1,2+1,3:61dc32adb9266b55\"],\"paths\":[\"src/alpha.py\",\"tests/test_alpha.py\"],\"primary_hunk_ids\":[\"src/alpha.py#h1:1,2+1,4:2da2d2929443f463\",\"tests/test_alpha.py#h1:1,2+1,3:61dc32adb9266b55\"],\"prompt_bytes\":6200},{\"batch_id\":\"batch-001-286d2d45048d\",\"checkpoint_format\":\"hunks-v1\",\"diff_sha256\":\"286d2d45048dfad335cd7cae20964184a7df3b44f1795fcacc966c51c67216b0\",\"parent_hunk_ids\":[\"src/café_модуль.py#h1:1,2+1,2:726ef87b081cd8b0\",\"src/oversized_lines.py#h1:1,4+1,4:4ccd46cc4c6b7728\",\"src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9\"],\"paths\":[\"src/café_модуль.py\",\"src/oversized_lines.py\"],\"primary_hunk_ids\":[\"src/café_модуль.py#h1:1,2+1,2:726ef87b081cd8b0\",\"src/oversized_lines.py#h1:1,4+1,4:4ccd46cc4c6b7728\",\"src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s0\",\"src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s1\",\"src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s2\"],\"prompt_bytes\":7285},{\"alias_paths\":[\"src/renamed_old.py\"],\"batch_id\":\"batch-002-050d4c39f3be\",\"checkpoint_format\":\"hunks-v1\",\"diff_sha256\":\"050d4c39f3be427b2ab8c71a035e73b487ca9a0d7bc5ac2d024ea5a33974c108\",\"parent_hunk_ids\":[\"src/renamed_new.py#h1:1,4+1,4:9fd2b054941b9f10\"],\"paths\":[\"src/renamed_new.py\"],\"primary_hunk_ids\":[\"src/renamed_new.py#h1:1,4+1,4:9fd2b054941b9f10\"],\"prompt_bytes\":6062}],\"configuration_digest\":\"5db0fe47aab3f305d5e7667fdb240438a96a8267697e999d3bbba9703b107822\",\"inventory_sha256\":\"9e56a27c426d6ca1f493d5a871c372c2c41acc49f8e5735fcc6585964ed21808\",\"max_provider_calls\":8,\"merge_base_sha\":\"60193e038c9405eafa342ab62649b25c7b29cac1\",\"non_text_changes\":[{\"disposition\":\"unsupported\",\"hunk_ids\":[],\"path\":\"scripts/tool.sh\",\"reason\":\"mode_change_only\",\"status\":\"unsupported\"},{\"disposition\":\"unsupported\",\"hunk_ids\":[\"src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s3\"],\"path\":\"src/oversized_lines.py\",\"reason\":\"hunk_exceeds_review_limit\",\"status\":\"unsupported\",\"unsupported_hunks\":[{\"hunk_id\":\"src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s3\",\"new_count\":1,\"new_start\":60,\"old_count\":0,\"old_start\":60,\"parent_hunk_id\":\"src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9\",\"reason\":\"single-line-oversized\"}]},{\"disposition\":\"rename_only\",\"hunk_ids\":[],\"path\":\"src/pure_new.py\",\"previous_path\":\"src/pure_old.py\",\"reason\":\"pure_rename\",\"status\":\"rename_only\"}],\"operation_id\":\"v6:9001:42:pull_request:901\",\"policy_digest\":\"a4c36e2f1e7b5571d3c8b819ad6fbd928b1e55147bc5b7ea35149819b7239e04\",\"pr_head_sha\":\"444a7a33c2101cce913bc6ea9973ee41ec6a1f23\",\"record_id\":\"batch-plan:v6:9001:42:pull_request:901:444a7a33c210:c5e1adcf8531\",\"schema\":\"reviewsensei:v6:batch-plan:v1\"} -->",
+      "dispatch0_marker": "<!-- reviewsensei:v6:record sha256=498162aebfdc4fac1b92ee53c218a8a9bbe1d246a713bb39a33ef5ae5c0a12b1 payload={\"attempt\":1,\"batch_id\":\"batch-000-91ea17ad720c\",\"generation\":1,\"operation_id\":\"v6:9001:42:pull_request:901\",\"plan_sha256\":\"9f30f493f85e8c1aed23f13c8ed5361537de678a8f72f339e4d752bddff47b56\",\"prompt_sha256\":\"6fc070cb146e0ad8a3d204eef3d9d6d2500aa1d797454496a7e017c7a902fc5f\",\"record_id\":\"batch-dispatch:v6:9001:42:pull_request:901:444a7a33c210:c5e1adcf8531:batch-000-91ea17ad720c:1\",\"schema\":\"reviewsensei:v6:batch-dispatch:v1\"} -->",
+      "output0_marker": "<!-- reviewsensei:v6:record sha256=25b40487ed2d577e1ce897f42d9046985813bb015bb7e49f675b698ff068138c payload={\"attempt\":1,\"batch_id\":\"batch-000-91ea17ad720c\",\"findings\":[],\"hunk_ids_reviewed\":[\"src/alpha.py#h1:1,2+1,4:2da2d2929443f463\",\"tests/test_alpha.py#h1:1,2+1,3:61dc32adb9266b55\"],\"model\":\"gpt-4o-mini\",\"operation_id\":\"v6:9001:42:pull_request:901\",\"plan_sha256\":\"9f30f493f85e8c1aed23f13c8ed5361537de678a8f72f339e4d752bddff47b56\",\"provider\":\"openai-compatible\",\"provider_calls\":1,\"record_id\":\"batch-output:v6:9001:42:pull_request:901:444a7a33c210:c5e1adcf8531:batch-000-91ea17ad720c:1\",\"review_status\":\"complete\",\"schema\":\"reviewsensei:v6:batch-output:v1\",\"summary\":\"Reviewed batch-000-91ea17ad720c.\"} -->",
+      "dispatch1_marker": "<!-- reviewsensei:v6:record sha256=082149f7d99e5ae222f2bc8185c1e238de6bc159cbf2fb7320ba52d58182aa4b payload={\"attempt\":1,\"batch_id\":\"batch-001-286d2d45048d\",\"generation\":1,\"operation_id\":\"v6:9001:42:pull_request:901\",\"plan_sha256\":\"9f30f493f85e8c1aed23f13c8ed5361537de678a8f72f339e4d752bddff47b56\",\"prompt_sha256\":\"24b6205cd62cc0e13159623ef09d049fe8baa3a64f3fe184c89ca09dae195d6a\",\"record_id\":\"batch-dispatch:v6:9001:42:pull_request:901:444a7a33c210:c5e1adcf8531:batch-001-286d2d45048d:1\",\"schema\":\"reviewsensei:v6:batch-dispatch:v1\"} -->",
+      "attempt1_marker": "<!-- reviewsensei:v6:record sha256=1426294e2791938b6686a0d6dbea0fc5204c5de7e42b3bb176c151fd648d0c0a payload={\"attempt\":1,\"batch_id\":\"batch-001-286d2d45048d\",\"diagnostic\":\"v6_batch_partial:output_budget\",\"operation_id\":\"v6:9001:42:pull_request:901\",\"plan_sha256\":\"9f30f493f85e8c1aed23f13c8ed5361537de678a8f72f339e4d752bddff47b56\",\"provider_calls\":1,\"record_id\":\"batch-attempt:v6:9001:42:pull_request:901:444a7a33c210:c5e1adcf8531:batch-001-286d2d45048d:1\",\"schema\":\"reviewsensei:v6:batch-attempt:v1\",\"status\":\"partial\"} -->",
+      "record_plan_sha": "9f30f493f85e8c1aed23f13c8ed5361537de678a8f72f339e4d752bddff47b56",
+      "content_plan_sha": "0ef50d92c22749ce1bc2ba8aa461620d591996e759c71daa9c2e0de58e4f46fc",
+      "completed_batch_ids": [
+        "batch-000-91ea17ad720c"
+      ],
+      "remaining_batch_ids": [
+        "batch-001-286d2d45048d",
+        "batch-002-050d4c39f3be"
+      ]
+    },
+    "split_manifest": {
+      "operation_id": "v6:9001:42:pull_request:902",
+      "record_plan_sha": "be0f12fb58f88081f01c586a2b79476529d65a8e54e5015a23728358690d7d06",
+      "content_plan_sha": "f9dad58ecfc33c17175434657f1828f22fc6ab6b84060ff7f03115ac2dae48f6",
+      "manifest_marker": "<!-- reviewsensei:v6:record sha256=2099cd129de27cdfd8aaff1c59166000958f95a245a21c6db752e3610613fe5d payload={\"base_sha\":\"60193e038c9405eafa342ab62649b25c7b29cac1\",\"batch_count\":3,\"configuration_digest\":\"5db0fe47aab3f305d5e7667fdb240438a96a8267697e999d3bbba9703b107822\",\"inventory_sha256\":\"9e56a27c426d6ca1f493d5a871c372c2c41acc49f8e5735fcc6585964ed21808\",\"max_provider_calls\":8,\"merge_base_sha\":\"60193e038c9405eafa342ab62649b25c7b29cac1\",\"operation_id\":\"v6:9001:42:pull_request:902\",\"part_record_ids\":[\"batch-plan-part:v6:9001:42:pull_request:902:444a7a33c210:c5e1adcf8531:0000\",\"batch-plan-part:v6:9001:42:pull_request:902:444a7a33c210:c5e1adcf8531:0001\",\"batch-plan-part:v6:9001:42:pull_request:902:444a7a33c210:c5e1adcf8531:0002\",\"batch-plan-part:v6:9001:42:pull_request:902:444a7a33c210:c5e1adcf8531:0003\",\"batch-plan-part:v6:9001:42:pull_request:902:444a7a33c210:c5e1adcf8531:0004\"],\"part_sha256s\":[\"4d5c646fe08ae06ed8cf8a004e32912c06510d740707822f7c9e11c71b9a07f9\",\"55521547c30a004d7c91961ea09296c95d357fb602267773c2c89abe1f1b61cd\",\"293d5fccaa56d75ab66f6f4846dc2faf12a68156136968389aca3e802b48a1db\",\"27c06bce7b2befce33c99cb3496d4015704e8bc02076f3f5771975acbf268256\",\"ef700637c60f84ef8ccbfb85769a78ad71cfef0dc0dba7e22dbc87353a041ad5\"],\"plan_sha256\":\"be0f12fb58f88081f01c586a2b79476529d65a8e54e5015a23728358690d7d06\",\"policy_digest\":\"a4c36e2f1e7b5571d3c8b819ad6fbd928b1e55147bc5b7ea35149819b7239e04\",\"pr_head_sha\":\"444a7a33c2101cce913bc6ea9973ee41ec6a1f23\",\"record_id\":\"batch-plan-manifest:v6:9001:42:pull_request:902:444a7a33c210:c5e1adcf8531\",\"schema\":\"reviewsensei:v6:batch-plan-manifest:v1\",\"total_parts\":5} -->",
+      "part_markers": [
+        "<!-- reviewsensei:v6:record sha256=8e32360be35dc9c83e2521ed29bde422cc6f297cef3b1384e0872ac8347ec8bb payload={\"operation_id\":\"v6:9001:42:pull_request:902\",\"part_index\":0,\"part_payload\":{\"chunk\":\"{\\\"base_sha\\\":\\\"60193e038c9405eafa342ab62649b25c7b29cac1\\\",\\\"batches\\\":[{\\\"batch_id\\\":\\\"batch-000-91ea17ad720c\\\",\\\"diff_sha256\\\":\\\"91ea17ad720ce8950f679e7fd08dceb767ae53b2ef6424521af5e75fdfea797b\\\",\\\"parent_hunk_ids\\\":[\\\"src/alpha.py#h1:1,2+1,4:2da2d2929443f463\\\",\\\"tests/test_alpha.py#h1:1,2+1,3:61dc32adb9266b55\\\"],\\\"paths\\\":[\\\"src/alpha.py\\\",\\\"tests/test_alpha.py\\\"],\\\"primary_hunk_ids\\\":[\\\"src/alpha.py#h1:1,2+1,4:2da2d2929443f463\\\",\\\"tests/test_alpha.py#h1:1,2+1,3:61dc32adb9266b55\\\"],\\\"prompt_bytes\\\":6200},{\\\"batch_id\\\":\\\"batch-001-286d2d45048d\\\",\\\"diff_sha256\\\":\\\"286d2d45048dfad335cd7cae20964184a7df3b44f1795fcacc966c51c67216b0\\\",\\\"parent_hunk_ids\\\":[\\\"src/café_модуль.py#h1:1,2+1,2:726ef87b081cd8b0\\\",\\\"src/oversized_lines.py#h1:1,4+1,4:4cc\"},\"part_sha256\":\"4d5c646fe08ae06ed8cf8a004e32912c06510d740707822f7c9e11c71b9a07f9\",\"plan_sha256\":\"be0f12fb58f88081f01c586a2b79476529d65a8e54e5015a23728358690d7d06\",\"pr_head_sha\":\"444a7a33c2101cce913bc6ea9973ee41ec6a1f23\",\"record_id\":\"batch-plan-part:v6:9001:42:pull_request:902:444a7a33c210:c5e1adcf8531:0000\",\"schema\":\"reviewsensei:v6:batch-plan-part:v1\",\"total_parts\":5} -->",
+        "<!-- reviewsensei:v6:record sha256=fcc9dfdfbddaa212a1b2212622db599996c60b71af80d88f94ffc5d9eb14ed4c payload={\"operation_id\":\"v6:9001:42:pull_request:902\",\"part_index\":1,\"part_payload\":{\"chunk\":\"d46cc4c6b7728\\\",\\\"src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9\\\"],\\\"paths\\\":[\\\"src/café_модуль.py\\\",\\\"src/oversized_lines.py\\\"],\\\"primary_hunk_ids\\\":[\\\"src/café_модуль.py#h1:1,2+1,2:726ef87b081cd8b0\\\",\\\"src/oversized_lines.py#h1:1,4+1,4:4ccd46cc4c6b7728\\\",\\\"src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s0\\\",\\\"src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s1\\\",\\\"src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s2\\\"],\\\"prompt_bytes\\\":7285},{\\\"alias_paths\\\":[\\\"src/renamed_old.py\\\"],\\\"batch_id\\\":\\\"batch-002-050d4c39f3be\\\",\\\"diff_sha256\\\":\\\"050d4c39f3be427b2ab8c71a035e73b487ca9a0d7bc5ac2d024ea5a33974c108\\\",\\\"parent_hunk_ids\\\":[\\\"src/renamed_new.py#h1:1,4+1,4:9fd2b054941b9f10\\\"],\\\"paths\\\":[\\\"src/renamed_new.py\\\"],\"},\"part_sha256\":\"55521547c30a004d7c91961ea09296c95d357fb602267773c2c89abe1f1b61cd\",\"plan_sha256\":\"be0f12fb58f88081f01c586a2b79476529d65a8e54e5015a23728358690d7d06\",\"pr_head_sha\":\"444a7a33c2101cce913bc6ea9973ee41ec6a1f23\",\"record_id\":\"batch-plan-part:v6:9001:42:pull_request:902:444a7a33c210:c5e1adcf8531:0001\",\"schema\":\"reviewsensei:v6:batch-plan-part:v1\",\"total_parts\":5} -->",
+        "<!-- reviewsensei:v6:record sha256=582c0d73e7d1c005605c5d34153351dca7e9272551243451ff33e4249f6da51e payload={\"operation_id\":\"v6:9001:42:pull_request:902\",\"part_index\":2,\"part_payload\":{\"chunk\":\"\\\"primary_hunk_ids\\\":[\\\"src/renamed_new.py#h1:1,4+1,4:9fd2b054941b9f10\\\"],\\\"prompt_bytes\\\":6062}],\\\"configuration_digest\\\":\\\"5db0fe47aab3f305d5e7667fdb240438a96a8267697e999d3bbba9703b107822\\\",\\\"inventory_sha256\\\":\\\"9e56a27c426d6ca1f493d5a871c372c2c41acc49f8e5735fcc6585964ed21808\\\",\\\"max_provider_calls\\\":8,\\\"merge_base_sha\\\":\\\"60193e038c9405eafa342ab62649b25c7b29cac1\\\",\\\"non_text_changes\\\":[{\\\"disposition\\\":\\\"unsupported\\\",\\\"hunk_ids\\\":[],\\\"path\\\":\\\"scripts/tool.sh\\\",\\\"reason\\\":\\\"mode_change_only\\\",\\\"status\\\":\\\"unsupported\\\"},{\\\"disposition\\\":\\\"unsupported\\\",\\\"hunk_ids\\\":[\\\"src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s3\\\"],\\\"path\\\":\\\"src/oversized_lines.py\\\",\\\"reason\\\":\\\"hunk_exceeds_review_limit\\\",\\\"status\\\":\\\"unsupported\\\",\\\"unsupported_\"},\"part_sha256\":\"293d5fccaa56d75ab66f6f4846dc2faf12a68156136968389aca3e802b48a1db\",\"plan_sha256\":\"be0f12fb58f88081f01c586a2b79476529d65a8e54e5015a23728358690d7d06\",\"pr_head_sha\":\"444a7a33c2101cce913bc6ea9973ee41ec6a1f23\",\"record_id\":\"batch-plan-part:v6:9001:42:pull_request:902:444a7a33c210:c5e1adcf8531:0002\",\"schema\":\"reviewsensei:v6:batch-plan-part:v1\",\"total_parts\":5} -->",
+        "<!-- reviewsensei:v6:record sha256=2092cb09484ca070398d7830b31b310ae8e69261b11e886b00d310cf4409ee01 payload={\"operation_id\":\"v6:9001:42:pull_request:902\",\"part_index\":3,\"part_payload\":{\"chunk\":\"hunks\\\":[{\\\"hunk_id\\\":\\\"src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9#s3\\\",\\\"new_count\\\":1,\\\"new_start\\\":60,\\\"old_count\\\":0,\\\"old_start\\\":60,\\\"parent_hunk_id\\\":\\\"src/oversized_lines.py#h2:57,4+57,4:878b6ac258db93c9\\\",\\\"reason\\\":\\\"single-line-oversized\\\"}]},{\\\"disposition\\\":\\\"rename_only\\\",\\\"hunk_ids\\\":[],\\\"path\\\":\\\"src/pure_new.py\\\",\\\"previous_path\\\":\\\"src/pure_old.py\\\",\\\"reason\\\":\\\"pure_rename\\\",\\\"status\\\":\\\"rename_only\\\"}],\\\"operation_id\\\":\\\"v6:9001:42:pull_request:902\\\",\\\"policy_digest\\\":\\\"a4c36e2f1e7b5571d3c8b819ad6fbd928b1e55147bc5b7ea35149819b7239e04\\\",\\\"pr_head_sha\\\":\\\"444a7a33c2101cce913bc6ea9973ee41ec6a1f23\\\",\\\"record_id\\\":\\\"batch-plan:v6:9001:42:pull_request:902:444a7a33c210:c5e1adcf8531\\\",\\\"schema\\\":\\\"reviewsensei:v6:batch-plan:v\"},\"part_sha256\":\"27c06bce7b2befce33c99cb3496d4015704e8bc02076f3f5771975acbf268256\",\"plan_sha256\":\"be0f12fb58f88081f01c586a2b79476529d65a8e54e5015a23728358690d7d06\",\"pr_head_sha\":\"444a7a33c2101cce913bc6ea9973ee41ec6a1f23\",\"record_id\":\"batch-plan-part:v6:9001:42:pull_request:902:444a7a33c210:c5e1adcf8531:0003\",\"schema\":\"reviewsensei:v6:batch-plan-part:v1\",\"total_parts\":5} -->",
+        "<!-- reviewsensei:v6:record sha256=d580f6f19719a675ff752c20b13e33667c882ffd4f40ef49a60265746a3f9931 payload={\"operation_id\":\"v6:9001:42:pull_request:902\",\"part_index\":4,\"part_payload\":{\"chunk\":\"1\\\"}\"},\"part_sha256\":\"ef700637c60f84ef8ccbfb85769a78ad71cfef0dc0dba7e22dbc87353a041ad5\",\"plan_sha256\":\"be0f12fb58f88081f01c586a2b79476529d65a8e54e5015a23728358690d7d06\",\"pr_head_sha\":\"444a7a33c2101cce913bc6ea9973ee41ec6a1f23\",\"record_id\":\"batch-plan-part:v6:9001:42:pull_request:902:444a7a33c210:c5e1adcf8531:0004\",\"schema\":\"reviewsensei:v6:batch-plan-part:v1\",\"total_parts\":5} -->"
+      ],
+      "dispatch0_marker": "<!-- reviewsensei:v6:record sha256=b889a381b42953a564e6e5a10f486e41b2ce4415bf14099670601d435ded63cd payload={\"attempt\":1,\"batch_id\":\"batch-000-91ea17ad720c\",\"generation\":1,\"operation_id\":\"v6:9001:42:pull_request:902\",\"plan_sha256\":\"be0f12fb58f88081f01c586a2b79476529d65a8e54e5015a23728358690d7d06\",\"prompt_sha256\":\"d331fc29e580317fdd0051170e78a24fc505ea2b2d0aa57126ff5c53c84a37d6\",\"record_id\":\"batch-dispatch:v6:9001:42:pull_request:902:444a7a33c210:c5e1adcf8531:batch-000-91ea17ad720c:1\",\"schema\":\"reviewsensei:v6:batch-dispatch:v1\"} -->",
+      "output0_marker": "<!-- reviewsensei:v6:record sha256=2b84f638c5ee170b143243d07f2cfc76605e438c3d7ebd06d8a9d65148c9b106 payload={\"attempt\":1,\"batch_id\":\"batch-000-91ea17ad720c\",\"findings\":[],\"hunk_ids_reviewed\":[\"src/alpha.py#h1:1,2+1,4:2da2d2929443f463\",\"tests/test_alpha.py#h1:1,2+1,3:61dc32adb9266b55\"],\"model\":\"gpt-4o-mini\",\"operation_id\":\"v6:9001:42:pull_request:902\",\"plan_sha256\":\"be0f12fb58f88081f01c586a2b79476529d65a8e54e5015a23728358690d7d06\",\"provider\":\"openai-compatible\",\"provider_calls\":1,\"record_id\":\"batch-output:v6:9001:42:pull_request:902:444a7a33c210:c5e1adcf8531:batch-000-91ea17ad720c:1\",\"review_status\":\"complete\",\"schema\":\"reviewsensei:v6:batch-output:v1\",\"summary\":\"Split reviewed batch-000-91ea17ad720c.\"} -->",
+      "completed_batch_ids": [
+        "batch-000-91ea17ad720c"
+      ],
+      "remaining_batch_ids": [
+        "batch-001-286d2d45048d",
+        "batch-002-050d4c39f3be"
+      ]
+    },
+    "unified_hunk_checkpoints": {
+      "owner": "octo-org",
+      "repo": "widget",
+      "repository_id": 9001,
+      "pull_request": 42,
+      "base_sha": "a90b323eb34654be11a94d1877cad8f47b788978",
+      "head_sha": "6f06f429cffa8fb78643cc97bb397f4c3e16014c",
+      "commits": {
+        "6f06f429cffa8fb78643cc97bb397f4c3e16014c": {
+          "sha": "6f06f429cffa8fb78643cc97bb397f4c3e16014c",
+          "tree": {
+            "sha": "16fcb02154a2af5e36a34a1adbccc4eb021eae0a"
+          },
+          "committer": {
+            "date": "2026-12-05T00:45:18-05:00"
+          },
+          "parents": [
+            {
+              "sha": "a90b323eb34654be11a94d1877cad8f47b788978"
+            }
+          ]
+        },
+        "a90b323eb34654be11a94d1877cad8f47b788978": {
+          "sha": "a90b323eb34654be11a94d1877cad8f47b788978",
+          "tree": {
+            "sha": "684d44f7e371f249d1927a981be0b165a3a3794c"
+          },
+          "committer": {
+            "date": "2026-12-05T00:45:18-05:00"
+          },
+          "parents": []
+        }
+      },
+      "trees": {
+        "16fcb02154a2af5e36a34a1adbccc4eb021eae0a|1": {
+          "sha": "16fcb02154a2af5e36a34a1adbccc4eb021eae0a",
+          "truncated": false,
+          "tree": [
+            {
+              "path": "src/one.py",
+              "type": "blob",
+              "sha": "9b6e8448ab7c5dcfc9bd1a207a0f1ece1e2914e7",
+              "mode": "100644"
+            },
+            {
+              "path": "src/two.py",
+              "type": "blob",
+              "sha": "43fc02ec23c6359fab3ad3a08022f0a5a6a51463",
+              "mode": "100644"
+            }
+          ]
+        },
+        "6f06f429cffa8fb78643cc97bb397f4c3e16014c|1": {
+          "sha": "16fcb02154a2af5e36a34a1adbccc4eb021eae0a",
+          "truncated": false,
+          "tree": [
+            {
+              "path": "src/one.py",
+              "type": "blob",
+              "sha": "9b6e8448ab7c5dcfc9bd1a207a0f1ece1e2914e7",
+              "mode": "100644"
+            },
+            {
+              "path": "src/two.py",
+              "type": "blob",
+              "sha": "43fc02ec23c6359fab3ad3a08022f0a5a6a51463",
+              "mode": "100644"
+            }
+          ]
+        },
+        "684d44f7e371f249d1927a981be0b165a3a3794c|1": {
+          "sha": "684d44f7e371f249d1927a981be0b165a3a3794c",
+          "truncated": false,
+          "tree": [
+            {
+              "path": "src/one.py",
+              "type": "blob",
+              "sha": "ad9f4de4faafa2bd103c729ea89fafb0c01d1887",
+              "mode": "100644"
+            },
+            {
+              "path": "src/two.py",
+              "type": "blob",
+              "sha": "74af68283afc7d2dc3ceef9944976792352aa681",
+              "mode": "100644"
+            }
+          ]
+        },
+        "a90b323eb34654be11a94d1877cad8f47b788978|1": {
+          "sha": "684d44f7e371f249d1927a981be0b165a3a3794c",
+          "truncated": false,
+          "tree": [
+            {
+              "path": "src/one.py",
+              "type": "blob",
+              "sha": "ad9f4de4faafa2bd103c729ea89fafb0c01d1887",
+              "mode": "100644"
+            },
+            {
+              "path": "src/two.py",
+              "type": "blob",
+              "sha": "74af68283afc7d2dc3ceef9944976792352aa681",
+              "mode": "100644"
+            }
+          ]
+        }
+      },
+      "blobs_b64": {
+        "9b6e8448ab7c5dcfc9bd1a207a0f1ece1e2914e7": "T05FID0gMgo=",
+        "43fc02ec23c6359fab3ad3a08022f0a5a6a51463": "VFdPID0gMgo=",
+        "ad9f4de4faafa2bd103c729ea89fafb0c01d1887": "T05FID0gMQo=",
+        "74af68283afc7d2dc3ceef9944976792352aa681": "VFdPID0gMQo="
+      },
+      "compare_files": [
+        {
+          "filename": "src/one.py",
+          "status": "modified",
+          "patch": "@@ -1 +1 @@\n-x\n+y"
+        },
+        {
+          "filename": "src/two.py",
+          "status": "modified",
+          "patch": "@@ -1 +1 @@\n-x\n+y"
+        }
+      ],
+      "compare_diff": "diff --git a/src/one.py b/src/one.py\nindex ad9f4de..9b6e844 100644\n--- a/src/one.py\n+++ b/src/one.py\n@@ -1 +1 @@\n-ONE = 1\n+ONE = 2\ndiff --git a/src/two.py b/src/two.py\nindex 74af682..43fc02e 100644\n--- a/src/two.py\n+++ b/src/two.py\n@@ -1 +1 @@\n-TWO = 1\n+TWO = 2\n",
+      "operation_id": "v6:9001:42:pull_request:903",
+      "batches": [
+        {
+          "checkpoint_format": "hunks-v1",
+          "batch_id": "batch-000-c808b2336fc1",
+          "primary_hunk_ids": [
+            "src/one.py#h1:1,1+1,1:e7072436ab0e7bee"
+          ],
+          "parent_hunk_ids": [
+            "src/one.py#h1:1,1+1,1:e7072436ab0e7bee"
+          ],
+          "paths": [
+            "src/one.py"
+          ],
+          "diff_sha256": "c808b2336fc12d4e010cdb3a4bb004b57399c848625932ba9f7c0ae62a9d08c9",
+          "prompt_bytes": 5626
+        },
+        {
+          "checkpoint_format": "hunks-v1",
+          "batch_id": "batch-001-c7f3f1b0a591",
+          "primary_hunk_ids": [
+            "src/two.py#h1:1,1+1,1:58d590eae3f63aa7"
+          ],
+          "parent_hunk_ids": [
+            "src/two.py#h1:1,1+1,1:58d590eae3f63aa7"
+          ],
+          "paths": [
+            "src/two.py"
+          ],
+          "diff_sha256": "c7f3f1b0a591acc591a833a8e21755b79e296558787f21ad48b59c69fe2f7b32",
+          "prompt_bytes": 5626
+        }
+      ],
+      "plan_marker": "<!-- reviewsensei:v6:record sha256=d065ac9ff220a776e51c4bc44b6327ffa03d4d575b0ab32bb096274cb65f2082 payload={\"base_sha\":\"a90b323eb34654be11a94d1877cad8f47b788978\",\"batches\":[{\"batch_id\":\"batch-000-c808b2336fc1\",\"checkpoint_format\":\"hunks-v1\",\"diff_sha256\":\"c808b2336fc12d4e010cdb3a4bb004b57399c848625932ba9f7c0ae62a9d08c9\",\"parent_hunk_ids\":[\"src/one.py#h1:1,1+1,1:e7072436ab0e7bee\"],\"paths\":[\"src/one.py\"],\"primary_hunk_ids\":[\"src/one.py#h1:1,1+1,1:e7072436ab0e7bee\"],\"prompt_bytes\":5626},{\"batch_id\":\"batch-001-c7f3f1b0a591\",\"checkpoint_format\":\"hunks-v1\",\"diff_sha256\":\"c7f3f1b0a591acc591a833a8e21755b79e296558787f21ad48b59c69fe2f7b32\",\"parent_hunk_ids\":[\"src/two.py#h1:1,1+1,1:58d590eae3f63aa7\"],\"paths\":[\"src/two.py\"],\"primary_hunk_ids\":[\"src/two.py#h1:1,1+1,1:58d590eae3f63aa7\"],\"prompt_bytes\":5626}],\"configuration_digest\":\"5db0fe47aab3f305d5e7667fdb240438a96a8267697e999d3bbba9703b107822\",\"inventory_sha256\":\"c706b8a0c4d0e0932efd771d73cf11767016fe4923eefc5b17f4b8ae0d8357c6\",\"max_provider_calls\":8,\"merge_base_sha\":\"a90b323eb34654be11a94d1877cad8f47b788978\",\"non_text_changes\":[],\"operation_id\":\"v6:9001:42:pull_request:903\",\"policy_digest\":\"a4c36e2f1e7b5571d3c8b819ad6fbd928b1e55147bc5b7ea35149819b7239e04\",\"pr_head_sha\":\"6f06f429cffa8fb78643cc97bb397f4c3e16014c\",\"record_id\":\"batch-plan:v6:9001:42:pull_request:903:6f06f429cffa:5112b1a0e3ea\",\"schema\":\"reviewsensei:v6:batch-plan:v1\"} -->",
+      "dispatch0_marker": "<!-- reviewsensei:v6:record sha256=cbefaaaa0e9341f00888db67b94c8c772ee849edaa466a9d3ceb95b0a9c93d86 payload={\"attempt\":1,\"batch_id\":\"batch-000-c808b2336fc1\",\"generation\":1,\"operation_id\":\"v6:9001:42:pull_request:903\",\"plan_sha256\":\"d065ac9ff220a776e51c4bc44b6327ffa03d4d575b0ab32bb096274cb65f2082\",\"prompt_sha256\":\"caf33f732f8c7bebe6271ac2ed4b7b8c3ead43815eb45399f35336a408413deb\",\"record_id\":\"batch-dispatch:v6:9001:42:pull_request:903:6f06f429cffa:5112b1a0e3ea:batch-000-c808b2336fc1:1\",\"schema\":\"reviewsensei:v6:batch-dispatch:v1\"} -->",
+      "output0_marker": "<!-- reviewsensei:v6:record sha256=e8bf077d169c3bf7f28929ae3978a85a36f0abd9b047fddcc38ad7008429fe91 payload={\"attempt\":1,\"batch_id\":\"batch-000-c808b2336fc1\",\"findings\":[],\"hunk_ids_reviewed\":[\"src/one.py#h1:1,1+1,1:e7072436ab0e7bee\"],\"model\":\"gpt-4o-mini\",\"operation_id\":\"v6:9001:42:pull_request:903\",\"plan_sha256\":\"d065ac9ff220a776e51c4bc44b6327ffa03d4d575b0ab32bb096274cb65f2082\",\"provider\":\"openai-compatible\",\"provider_calls\":1,\"record_id\":\"batch-output:v6:9001:42:pull_request:903:6f06f429cffa:5112b1a0e3ea:batch-000-c808b2336fc1:1\",\"review_status\":\"complete\",\"schema\":\"reviewsensei:v6:batch-output:v1\",\"summary\":\"Reviewed batch-000-c808b2336fc1.\"} -->",
+      "record_plan_sha": "d065ac9ff220a776e51c4bc44b6327ffa03d4d575b0ab32bb096274cb65f2082",
+      "content_plan_sha": "e12b1e1994abf4248f92948a7e83f784ace45f80672d69a138d68fff9c924aa5",
+      "completed_batch_ids": [
+        "batch-000-c808b2336fc1"
+      ],
+      "remaining_batch_ids": [
+        "batch-001-c7f3f1b0a591"
+      ]
+    }
+  }
+}

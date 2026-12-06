@@ -3,6 +3,14 @@
 Per-request ``ReviewLimits`` stay fail-closed.  This module adds aggregate
 ceilings so a change can be partitioned into bounded chunks without raising
 those per-request limits or silently truncating work.
+
+Planner roles across ``review_sensei``:
+- ``review_sensei.primary_diff_planner``: partitions a whole verified diff into
+  prompt-budgeted primary batches with stable IDs and uncovered-range tracking.
+- ``plan_work`` (this module): schedules work inside an already-bounded batch or
+  reassessment pass when unified ``budgeted_discovery`` applies.
+- ``plan_change`` (this module): serves the existing CLI and legacy
+  large-change chunking path.
 """
 
 from __future__ import annotations

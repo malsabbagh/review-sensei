@@ -7,6 +7,19 @@ It identifies unsupported text ranges separately on the PR. Each completed
 batch records the primary IDs it reviewed. Approval uses the overall review
 status and the inventory digest when checking a maintainer's coverage decision.
 
+`review_sensei.primary_diff_planner` owns the pure deterministic diff-splitting
+and batch-packing logic (unitization, source/test grouping, hunk subdivision,
+patch rendering, rename alias discovery, and explicit uncovered-range mapping),
+together with no-inference prompt byte measurement in `review_sensei.service`.
+Within core, planner roles stay separate until consolidation semantics are
+proven: `primary_diff_planner` partitions the whole PR diff, `planning.plan_work`
+schedules intra-batch work under `budgeted_discovery`, `planning.plan_change`
+serves the existing CLI path, and `review_decision` handles execution-time
+Decision API and verification wire-byte batching. `review-sensei-github` still
+owns PR verification, trusted policy/history/inventory construction,
+inventory-block finalization, single-writer fencing, ledger persistence,
+restart accounting, and approval eligibility.
+
 The Python runner reads paginated evidence with the workflow credential and
 reconstructs large diffs from immutable Git objects. The Cloudflare broker
 applies its own request and response limits to its authority checks and writes.
