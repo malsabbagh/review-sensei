@@ -22,6 +22,7 @@ from review_sensei_github.v6_decision_evidence import (
     verify_and_assemble_candidate_evidence,
 )
 from review_sensei_github.v6_deferred_decision import (
+    build_deferred_origin_record,
     deferred_decision_prefix,
     run_deferred_decision_pass,
 )
@@ -397,6 +398,28 @@ def _make_sample_dp(
     return doc
 
 
+def _make_origin_provenance(
+    comments: tuple[ReviewComment, ...],
+    *,
+    deadline_ms: int,
+    unprocessed_reasons: dict[int, tuple[bool, str]] | None = None,
+) -> dict[str, Any]:
+    unproc = unprocessed_reasons or {}
+    cands: dict[str, dict[str, Any]] = {}
+    for idx in range(len(comments)):
+        cid = f"c{idx:04d}"
+        if idx in unproc:
+            disp, reason = unproc[idx]
+            cands[cid] = {"dispatched": disp, "reason": reason}
+        else:
+            cands[cid] = {"dispatched": True, "reason": None}
+    return {
+        "schema_version": "1.0",
+        "absolute_deadline_ms": deadline_ms,
+        "candidates": cands,
+    }
+
+
 class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
     def test_pr651_cases_under_real_allowances_and_budgeted_deferred_dispatch(
         self,
@@ -452,6 +475,15 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
                 unprocessed_indices=(1, 2, 3),
                 unprocessed_reason="analysis_incomplete",
             ),
+            decision_origin_provenance=_make_origin_provenance(
+                b1_comments,
+                deadline_ms=1_030_000,
+                unprocessed_reasons={
+                    1: (False, "analysis_incomplete"),
+                    2: (False, "analysis_incomplete"),
+                    3: (False, "analysis_incomplete"),
+                },
+            ),
         )
 
         # 1a) PR #651 batch-001 42s settlement gap -> deadline_exceeded with zero invented calls.
@@ -462,10 +494,9 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
             operation_id="op-651-dl",
             batch_results=(b0_res, b1_res),
             outputs_by_id=None,
-            batch_settled_ms_by_id={b0.batch_id: 1_000_000, b1.batch_id: 1_000_000},
             remaining_review_calls=46,
             verify_deadline_ms=1_900_000,
-            now_fn=lambda: 1_042.0,  # +42s later, past 30s batch-001 Decision window!
+            now_fn=lambda: 1_042.0,  # +42s later, past origin 1_030_000 ms deadline!
             existing_parts=parts_dl,
             persist_part=lambda r: parts_dl.append(r) or len(parts_dl),
         )
@@ -483,7 +514,6 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
             operation_id="op-651-bg",
             batch_results=(b0_res, b1_res),
             outputs_by_id=None,
-            batch_settled_ms_by_id={b0.batch_id: 1_000_000, b1.batch_id: 1_005_000},
             remaining_review_calls=46,
             verify_deadline_ms=1_900_000,
             now_fn=lambda: 1_010.0,
@@ -508,6 +538,15 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
                 unprocessed_indices=(1, 2, 3),
                 unprocessed_reason="analysis_incomplete",
             ),
+            decision_origin_provenance=_make_origin_provenance(
+                b1_comments,
+                deadline_ms=1_030_000,
+                unprocessed_reasons={
+                    1: (False, "analysis_incomplete"),
+                    2: (False, "analysis_incomplete"),
+                    3: (False, "analysis_incomplete"),
+                },
+            ),
         )
         parts_ok: list[ReassessmentPartRecord] = []
         outcome_ok = run_deferred_decision_pass(
@@ -516,7 +555,6 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
             operation_id="op-651-ok",
             batch_results=(b0_res, b1_room_res),
             outputs_by_id=None,
-            batch_settled_ms_by_id={b0.batch_id: 1_000_000, b1.batch_id: 1_001_000},
             remaining_review_calls=40,
             verify_deadline_ms=1_900_000,
             now_fn=lambda: 1_005.0,
@@ -539,10 +577,10 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
         self.assertNotIn(
             "unprocessed_reasons", outcome_ok.batch_results[1].decision_pass
         )
-        # Window + Intent + Outcome checkpoints were persisted cleanly.
+        # Origin + Window + Intent + Outcome checkpoints were persisted cleanly.
         self.assertEqual(
             [p.part_payload["kind"] for p in parts_ok],
-            ["window", "intent", "outcome"],
+            ["origin", "window", "intent", "outcome"],
         )
 
     def test_pr651_batch002_pair_and_batch004_singleton_dispatch(self) -> None:
@@ -1049,9 +1087,17 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
                 unprocessed_indices=(0, 1),
                 unprocessed_reason="analysis_incomplete",
             ),
+            decision_origin_provenance=_make_origin_provenance(
+                b1_comments,
+                deadline_ms=1_030_500,
+                unprocessed_reasons={
+                    0: (False, "analysis_incomplete"),
+                    1: (False, "analysis_incomplete"),
+                },
+            ),
         )
 
-        # 1) Initial deferred run persists window + intent + outcome and makes 1 provider call.
+        # 1) Initial deferred run persists origin + window + intent + outcome and makes 1 provider call.
         recorded_parts: list[ReassessmentPartRecord] = []
         run1 = run_deferred_decision_pass(
             context=ctx,
@@ -1059,7 +1105,6 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
             operation_id="op-replay",
             batch_results=(b0_res, b1_res),
             outputs_by_id=None,
-            batch_settled_ms_by_id={b0.batch_id: 1_000_000, b1.batch_id: 1_001_000},
             remaining_review_calls=40,
             verify_deadline_ms=1_900_000,
             now_fn=lambda: 1_005.0,
@@ -1067,7 +1112,7 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
             persist_part=lambda r: recorded_parts.append(r) or len(recorded_parts),
         )
         self.assertEqual(run1.new_calls, 1)
-        self.assertEqual(len(recorded_parts), 3)
+        self.assertEqual(len(recorded_parts), 4)
 
         # 2) Simulate restart/replay with confirmed checkpoints -> ZERO provider calls, exact result restored!
         clef.requests.clear()
@@ -1077,7 +1122,6 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
             operation_id="op-replay",
             batch_results=(b0_res, b1_res),
             outputs_by_id=None,
-            batch_settled_ms_by_id={b0.batch_id: 1_000_000, b1.batch_id: 1_001_000},
             remaining_review_calls=39,  # 1 already subtracted by _summarize_operation_provider_calls
             verify_deadline_ms=1_900_000,
             now_fn=lambda: 1_008.0,
@@ -1100,11 +1144,10 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
             operation_id="op-replay",
             batch_results=(b0_res, b1_res),
             outputs_by_id=None,
-            batch_settled_ms_by_id={b0.batch_id: 1_000_000, b1.batch_id: 1_001_000},
             remaining_review_calls=39,
             verify_deadline_ms=1_900_000,
             now_fn=lambda: 1_008.0,
-            existing_parts=recorded_parts[:2],  # window + intent, NO outcome
+            existing_parts=recorded_parts[:3],  # origin + window + intent, NO outcome
             persist_part=lambda _r: (_ for _ in ()).throw(
                 AssertionError("unexpected write on hold")
             ),
@@ -1113,24 +1156,23 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
             unconfirmed.hold_blocker, "ambiguous_deferred_decision_outcome"
         )
         self.assertEqual(
-            unconfirmed.hold_missing_evidence, (recorded_parts[1].record_id,)
+            unconfirmed.hold_missing_evidence, (recorded_parts[2].record_id,)
         )
         self.assertTrue(unconfirmed.hold_calls_unknown)
         self.assertEqual(clef.requests, [])
 
         # 4) Tampered binding fails closed!
-        tampered_window = replace(recorded_parts[0], binding="0" * 64)
+        tampered_window = replace(recorded_parts[1], binding="0" * 64)
         tampered = run_deferred_decision_pass(
             context=ctx,
             plan_sha256=plan_sha,
             operation_id="op-replay",
             batch_results=(b0_res, b1_res),
             outputs_by_id=None,
-            batch_settled_ms_by_id={b0.batch_id: 1_000_000, b1.batch_id: 1_001_000},
             remaining_review_calls=40,
             verify_deadline_ms=1_900_000,
             now_fn=lambda: 1_008.0,
-            existing_parts=[tampered_window],
+            existing_parts=[recorded_parts[0], tampered_window],
             persist_part=lambda _r: 1,
         )
         self.assertEqual(
@@ -1223,6 +1265,14 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
             pr_head_sha=HEAD_A,
             verified_by_broker=True,
         )
+        b1_res = replace(
+            b1_res,
+            decision_origin_provenance=_make_origin_provenance(
+                b1_comments,
+                deadline_ms=1796509458_000,  # 2026-12-05T22:24:18Z (+30s from 22:23:48Z)
+                unprocessed_reasons={0: (False, "analysis_incomplete")},
+            ),
+        )
         owner = replace(
             _make_owner_record(
                 slot_key=slot_key,
@@ -1267,29 +1317,36 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
                 ),
                 is_app=True,
             )
-            c_item = pr.add_comment(
-                format_v6_record_marker(
-                    BatchOutputRecord(
-                        record_id=f"batch-output:{op_id}:{bid}:1",
-                        operation_id=op_id,
-                        batch_id=bid,
-                        plan_sha256=plan_sha,
-                        hunk_ids_reviewed=b0.primary_hunk_ids
-                        if bid == b0.batch_id
-                        else b1.primary_hunk_ids,
-                        findings=tuple(serialize_v6_finding(c) for c in res.comments),
-                        summary=res.summary,
-                        provider=res.provider,
-                        model=res.model,
-                        review_status=res.review_status,
-                        attempt=1,
-                        provider_calls=2 if bid == b1.batch_id else 1,
-                        decision_pass=res.decision_pass,
-                    )
-                ),
-                is_app=True,
+            out_rec_1 = BatchOutputRecord(
+                record_id=f"batch-output:{op_id}:{bid}:1",
+                operation_id=op_id,
+                batch_id=bid,
+                plan_sha256=plan_sha,
+                hunk_ids_reviewed=b0.primary_hunk_ids
+                if bid == b0.batch_id
+                else b1.primary_hunk_ids,
+                findings=tuple(serialize_v6_finding(c) for c in res.comments),
+                summary=res.summary,
+                provider=res.provider,
+                model=res.model,
+                review_status=res.review_status,
+                attempt=1,
+                provider_calls=2 if bid == b1.batch_id else 1,
+                decision_pass=res.decision_pass,
             )
-            c_item["created_at"] = "2026-12-05T22:23:48Z"
+            pr.add_comment(format_v6_record_marker(out_rec_1), is_app=True)
+            if bid == b1.batch_id:
+                orig_rec = build_deferred_origin_record(
+                    plan_sha256=plan_sha,
+                    context=ctx,
+                    settings=settings,
+                    operation_id=op_id,
+                    batch_id=bid,
+                    batch_result=b1_res,
+                    output_record=out_rec_1,
+                )
+                assert orig_rec is not None
+                pr.add_comment(format_v6_record_marker(orig_rec), is_app=True)
 
         client = DualCredentialGitHubClient(
             workflow_token_transport=_ScriptedTransport(pr.handle_wf),
@@ -1297,7 +1354,9 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
         )
         engine = V6RecoveryEngine(
             client,
-            now_fn=lambda: 1796509430.0,  # 2026-12-05T22:23:50Z (2s after settlement!)
+            now_fn=lambda: (
+                1796509430.0
+            ),  # 2026-12-05T22:23:50Z (within 22:24:18Z origin deadline!)
             sleeper=lambda _s: None,
             broker_fence_verifier=_fence_verifier,
             mutation_bound=MutationSanityBound(max_writes=64),
@@ -1421,6 +1480,14 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
             pr_head_sha=HEAD_A,
             verified_by_broker=True,
         )
+        b1_res = replace(
+            b1_res,
+            decision_origin_provenance=_make_origin_provenance(
+                b1_comments,
+                deadline_ms=1796509458_000,  # 2026-12-05T22:24:18Z (expired at 22:24:30Z)
+                unprocessed_reasons={0: (False, "analysis_incomplete")},
+            ),
+        )
         owner = replace(
             _make_owner_record(
                 slot_key=slot_key,
@@ -1465,38 +1532,49 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
                 ),
                 is_app=True,
             )
-            c_item = pr.add_comment(
-                format_v6_record_marker(
-                    BatchOutputRecord(
-                        record_id=f"batch-output:{op_id}:{bid}:1",
-                        operation_id=op_id,
-                        batch_id=bid,
-                        plan_sha256=plan_sha,
-                        hunk_ids_reviewed=b0.primary_hunk_ids
-                        if bid == b0.batch_id
-                        else b1.primary_hunk_ids,
-                        findings=tuple(serialize_v6_finding(c) for c in res.comments),
-                        summary=res.summary,
-                        provider=res.provider,
-                        model=res.model,
-                        review_status=res.review_status,
-                        attempt=1,
-                        provider_calls=2 if bid == b1.batch_id else 1,
-                        decision_pass=res.decision_pass,
-                    )
-                ),
-                is_app=True,
+            out_rec_2 = BatchOutputRecord(
+                record_id=f"batch-output:{op_id}:{bid}:1",
+                operation_id=op_id,
+                batch_id=bid,
+                plan_sha256=plan_sha,
+                hunk_ids_reviewed=b0.primary_hunk_ids
+                if bid == b0.batch_id
+                else b1.primary_hunk_ids,
+                findings=tuple(serialize_v6_finding(c) for c in res.comments),
+                summary=res.summary,
+                provider=res.provider,
+                model=res.model,
+                review_status=res.review_status,
+                attempt=1,
+                provider_calls=2 if bid == b1.batch_id else 1,
+                decision_pass=res.decision_pass,
             )
-            c_item["created_at"] = "2026-12-05T22:23:48Z"
+            c_item = pr.add_comment(format_v6_record_marker(out_rec_2), is_app=True)
+            # Even late GitHub comment created_at cannot extend the persisted origin deadline!
+            c_item["created_at"] = "2026-12-05T22:24:28Z"
+            if bid == b1.batch_id:
+                orig_rec = build_deferred_origin_record(
+                    plan_sha256=plan_sha,
+                    context=ctx,
+                    settings=settings,
+                    operation_id=op_id,
+                    batch_id=bid,
+                    batch_result=b1_res,
+                    output_record=out_rec_2,
+                )
+                assert orig_rec is not None
+                pr.add_comment(format_v6_record_marker(orig_rec), is_app=True)
 
-        # 42s after batch settled -> deadline_exceeded preserved in published UnresolvedResultRecord.
+        # 42s after origin started -> deadline_exceeded preserved in published UnresolvedResultRecord.
         client = DualCredentialGitHubClient(
             workflow_token_transport=_ScriptedTransport(pr.handle_wf),
             broker_app_transport=_ScriptedTransport(pr.handle_app),
         )
         engine = V6RecoveryEngine(
             client,
-            now_fn=lambda: 1796509470.0,  # 2026-12-05T22:24:30Z (42s after 22:23:48Z)
+            now_fn=lambda: (
+                1796509470.0
+            ),  # 2026-12-05T22:24:30Z (past 22:24:18Z origin deadline)
             sleeper=lambda _s: None,
             broker_fence_verifier=_fence_verifier,
             mutation_bound=MutationSanityBound(max_writes=64),
@@ -1601,6 +1679,198 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
         )
         self.assertFalse(unk_post)
         self.assertEqual(total_post, 2)
+
+    def test_deferred_pass_fail_closed_on_missing_origin_extended_deadline_and_paid_failures(
+        self,
+    ) -> None:
+        settings = _decision_settings()
+        clef = _RecordingClefAdapter(settings)
+        rev = _DummyReviewProvider()
+        service = ReviewService(
+            rev,
+            stages=(Stage("review", "Review {diff}", ("summary", "comments")),),
+            budget=ResourceBudget.create(max_provider_calls=64),
+            decision_provider=clef,
+            decision_configuration=settings,
+        )
+        ctx, plan_sha = _build_two_batch_split_context(service=service)
+        b0, b1 = ctx.planned_batches
+        coord_path = "deploy/cloudflare/src/v6-pr-coordinator.ts"
+        b0_res = ReviewResult("B0", (), "cloud-ollama", review_status="complete")
+        mixed_comments = (
+            ReviewComment(
+                path=coord_path,
+                line=490,
+                side="RIGHT",
+                body="Paid failure inline.",
+                blocking=True,
+            ),
+            ReviewComment(
+                path=coord_path,
+                line=None,
+                side="FILE",
+                body="Deferred split FILE.",
+                blocking=True,
+            ),
+        )
+        mixed_dp = {
+            **_make_sample_dp(
+                mixed_comments,
+                calls=2,
+                input_bytes=12_000,
+                output_bytes=64,
+                output_reserved=512,
+                elapsed_ms=500,
+                unprocessed_indices=(0, 1),
+                unprocessed_reason="invalid_response",
+            ),
+            "unprocessed_reasons": {
+                "invalid_response": 1,
+                "analysis_incomplete": 1,
+            },
+        }
+
+        # 1) Missing origin provenance/deadline -> refuse to dispatch (0 calls, 0 writes, receipt intact).
+        res_no_origin = ReviewResult(
+            "B1",
+            mixed_comments,
+            "cloud-ollama",
+            review_status="partial",
+            decision_pass=mixed_dp,
+            decision_origin_provenance=None,
+        )
+        parts_none: list[ReassessmentPartRecord] = []
+        out_none = run_deferred_decision_pass(
+            context=ctx,
+            plan_sha256=plan_sha,
+            operation_id="op-no-origin",
+            batch_results=(b0_res, res_no_origin),
+            outputs_by_id=None,
+            remaining_review_calls=40,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_005.0,
+            existing_parts=parts_none,
+            persist_part=lambda r: parts_none.append(r) or len(parts_none),
+        )
+        self.assertEqual(out_none.new_calls, 0)
+        self.assertEqual(clef.requests, [])
+        self.assertEqual(parts_none, [])
+        self.assertEqual(
+            out_none.batch_results[1].decision_pass["unprocessed_reasons"],
+            {"invalid_response": 1, "analysis_incomplete": 1},
+        )
+
+        # 2) Origin deadline expired at T=1030s -> even if deferred pass starts at T=1031s (no estimation from now), 0 calls!
+        res_expired = replace(
+            res_no_origin,
+            decision_origin_provenance=_make_origin_provenance(
+                mixed_comments,
+                deadline_ms=1_030_000,
+                unprocessed_reasons={
+                    0: (True, "invalid_response"),
+                    1: (False, "analysis_incomplete"),
+                },
+            ),
+        )
+        parts_exp: list[ReassessmentPartRecord] = []
+        out_exp = run_deferred_decision_pass(
+            context=ctx,
+            plan_sha256=plan_sha,
+            operation_id="op-exp-origin",
+            batch_results=(b0_res, res_expired),
+            outputs_by_id=None,
+            remaining_review_calls=40,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_031.0,
+            existing_parts=parts_exp,
+            persist_part=lambda r: parts_exp.append(r) or len(parts_exp),
+        )
+        self.assertEqual(out_exp.new_calls, 0)
+        self.assertEqual(clef.requests, [])
+        self.assertEqual(
+            out_exp.batch_results[1].decision_pass["unprocessed_reasons"],
+            {"invalid_response": 1, "deadline_exceeded": 1},
+        )
+
+        # 3) Mixed batch with remaining budget & active origin deadline -> defers ONLY c0001 (dispatched=False, analysis_incomplete),
+        #    NEVER retries c0000 (dispatched=True, invalid_response), and preserves invalid_response reason!
+        res_mixed = replace(
+            res_no_origin,
+            decision_origin_provenance=_make_origin_provenance(
+                mixed_comments,
+                deadline_ms=1_060_000,
+                unprocessed_reasons={
+                    0: (True, "invalid_response"),
+                    1: (False, "analysis_incomplete"),
+                },
+            ),
+        )
+        parts_mix: list[ReassessmentPartRecord] = []
+        out_mix = run_deferred_decision_pass(
+            context=ctx,
+            plan_sha256=plan_sha,
+            operation_id="op-mixed",
+            batch_results=(b0_res, res_mixed),
+            outputs_by_id=None,
+            remaining_review_calls=40,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_005.0,
+            existing_parts=parts_mix,
+            persist_part=lambda r: parts_mix.append(r) or len(parts_mix),
+        )
+        self.assertEqual(out_mix.new_calls, 1)
+        self.assertEqual(len(clef.requests), 1)
+        sent_cids = [
+            c["candidate_id"] for c in json.loads(clef.requests[0].state)["candidates"]
+        ]
+        self.assertEqual(sent_cids, ["c0001"])
+        dp_mix = out_mix.batch_results[1].decision_pass
+        self.assertEqual(dp_mix["status"], "incomplete")
+        self.assertEqual(dp_mix["candidates"][0]["status"], "unprocessed")
+        self.assertEqual(dp_mix["candidates"][0]["action"], "human_review")
+        self.assertEqual(dp_mix["candidates"][1]["status"], "assessed")
+        self.assertEqual(dp_mix["unprocessed_reasons"], {"invalid_response": 1})
+
+        # 4) Batch where all unprocessed candidates already reached the provider (dispatched=True) -> 0 calls, 0 writes.
+        clef.requests.clear()
+        only_paid_fail = ReviewResult(
+            "B1",
+            (mixed_comments[0],),
+            "cloud-ollama",
+            review_status="partial",
+            decision_pass=_make_sample_dp(
+                (mixed_comments[0],),
+                calls=1,
+                input_bytes=4_000,
+                unprocessed_indices=(0,),
+                unprocessed_reason="invalid_response",
+            ),
+            decision_origin_provenance=_make_origin_provenance(
+                (mixed_comments[0],),
+                deadline_ms=1_060_000,
+                unprocessed_reasons={0: (True, "invalid_response")},
+            ),
+        )
+        parts_paid: list[ReassessmentPartRecord] = []
+        out_paid = run_deferred_decision_pass(
+            context=ctx,
+            plan_sha256=plan_sha,
+            operation_id="op-paid-only",
+            batch_results=(b0_res, only_paid_fail),
+            outputs_by_id=None,
+            remaining_review_calls=40,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_005.0,
+            existing_parts=parts_paid,
+            persist_part=lambda r: parts_paid.append(r) or len(parts_paid),
+        )
+        self.assertEqual(out_paid.new_calls, 0)
+        self.assertEqual(clef.requests, [])
+        self.assertEqual(parts_paid, [])
+        self.assertEqual(
+            out_paid.batch_results[1].decision_pass["unprocessed_reasons"],
+            {"invalid_response": 1},
+        )
 
 
 if __name__ == "__main__":

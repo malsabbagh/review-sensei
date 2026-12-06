@@ -131,7 +131,10 @@ from .v6_decision_evidence import (
     AuthenticatedFileDiffEvidence,
     build_authenticated_file_evidence_index,
 )
-from .v6_deferred_decision import run_deferred_decision_pass
+from .v6_deferred_decision import (
+    decision_deadline_run_kwargs,
+    run_deferred_decision_pass,
+)
 from .v6_finding_equivalence import assess_associations
 from .v6_finding_history import (
     _MAX_PRIOR_INSTRUCTIONS_BYTES,
@@ -2603,11 +2606,37 @@ def scope_v6_batch_result_to_paths(
             )
             filtered_verdict = None
 
+    filtered_origin_provenance = result.decision_origin_provenance
+    if filtered_decision_pass is None:
+        filtered_origin_provenance = None
+    elif isinstance(result.decision_origin_provenance, Mapping):
+        orig_cands = result.decision_origin_provenance.get("candidates")
+        if isinstance(orig_cands, Mapping):
+            scoped_cands: dict[str, dict[str, Any]] = {}
+            origin_valid = True
+            for new_idx, orig_idx in enumerate(kept_indices):
+                orig_cid = f"c{orig_idx:04d}"
+                entry = orig_cands.get(orig_cid)
+                if not isinstance(entry, Mapping):
+                    origin_valid = False
+                    break
+                scoped_cands[f"c{new_idx:04d}"] = dict(entry)
+            if origin_valid:
+                filtered_origin_provenance = {
+                    **dict(result.decision_origin_provenance),
+                    "candidates": scoped_cands,
+                }
+            else:
+                filtered_origin_provenance = None
+        else:
+            filtered_origin_provenance = None
+
     return replace(
         result,
         comments=kept_comments,
         finding_lifecycles=filtered_lifecycles,
         decision_pass=filtered_decision_pass,
+        decision_origin_provenance=filtered_origin_provenance,
         review_verdict=filtered_verdict,
     )
 
@@ -3707,7 +3736,12 @@ def prepare_v6_fresh_analysis_context(
 
 
 def _run_budgeted_discovery(
-    service: ReviewService, request: ReviewRequest, budget: ResourceBudget
+    service: ReviewService,
+    request: ReviewRequest,
+    budget: ResourceBudget,
+    *,
+    wall_clock_ms: Callable[[], int] | None = None,
+    outer_deadline_ms: int | None = None,
 ) -> ReviewRun:
     # Unified discovery already intersects these allowances on entry. Bind the
     # same effective budget and absolute deadline to every remaining-work pass.
@@ -3726,7 +3760,16 @@ def _run_budgeted_discovery(
     prior = None
     while True:
         before_calls = tracker.provider_calls
-        run = service.run(request, tracker=tracker, prior_partial=prior)
+        run = service.run(
+            request,
+            tracker=tracker,
+            prior_partial=prior,
+            **decision_deadline_run_kwargs(
+                service.run,
+                wall_clock_ms=wall_clock_ms,
+                outer_deadline_ms=outer_deadline_ms,
+            ),
+        )
         result = run.result
         has_receipt = result is not None and result.bounded_work_receipt is not None
         verified = run.outcome.provider_calls == tracker.provider_calls
@@ -3930,6 +3973,20 @@ def execute_v6_batch(
             budget_kwargs["max_output_bytes"] = service_budget.max_output_bytes
         budget = ResourceBudget.create(**budget_kwargs)
         budgeted_discovery = context.budgeted_discovery
+        batch_wall_clock = (
+            (lambda: int(window.now() * 1000))
+            if window is not None
+            else (lambda: int(time.time() * 1000))
+        )
+        batch_outer_deadline = (
+            window.deadline_ms
+            if window is not None
+            else (
+                int(time.time() * 1000) + context.review_deadline_seconds * 1000
+                if context.review_deadline_seconds is not None
+                else None
+            )
+        )
         if budgeted_discovery and batch.hunk_checkpoints and window is not None:
             try:
                 run, calls, cause, progress = run_batch_pass(
@@ -3952,9 +4009,23 @@ def execute_v6_batch(
             # record owns exactly the new increment.
             run = replace(run, outcome=replace(run.outcome, provider_calls=calls))
         elif budgeted_discovery:
-            run = _run_budgeted_discovery(context.service, req, budget)
+            run = _run_budgeted_discovery(
+                context.service,
+                req,
+                budget,
+                wall_clock_ms=batch_wall_clock,
+                outer_deadline_ms=batch_outer_deadline,
+            )
         else:
-            run = context.service.run(req, budget=budget)
+            run = context.service.run(
+                req,
+                budget=budget,
+                **decision_deadline_run_kwargs(
+                    context.service.run,
+                    wall_clock_ms=batch_wall_clock,
+                    outer_deadline_ms=batch_outer_deadline,
+                ),
+            )
         raw_calls = getattr(getattr(run, "outcome", None), "provider_calls", None)
         calls_made: int | None = (
             raw_calls if (type(raw_calls) is int and raw_calls >= 0) else None
@@ -4332,7 +4403,6 @@ def analyze_v6_context(
     """Complete the immutable batch plan and account for provider calls without publishing."""
     started = time.monotonic()
     batch_results: list[ReviewResult] = []
-    batch_settled_ms_by_id: dict[str, int] = {}
     reviewed_hunk_ids: list[str] = []
     calls_used = 0
     for batch in context.planned_batches:
@@ -4354,7 +4424,6 @@ def analyze_v6_context(
             )
         reviewed_hunk_ids.extend(batch.primary_hunk_ids)
         batch_results.append(result)
-        batch_settled_ms_by_id[batch.batch_id] = int(time.time() * 1000)
 
     verify_expected_hunks_reviewed(context, reviewed_hunk_ids)
     in_memory_parts: list[Any] = []
@@ -4381,7 +4450,6 @@ def analyze_v6_context(
         operation_id=f"local:{context.head_sha[:12]}",
         batch_results=batch_results,
         outputs_by_id=None,
-        batch_settled_ms_by_id=batch_settled_ms_by_id,
         remaining_review_calls=max(0, context.max_provider_calls - calls_used),
         verify_deadline_ms=int(
             (time.time() + max(0.0, deadline_seconds - (time.monotonic() - started)))

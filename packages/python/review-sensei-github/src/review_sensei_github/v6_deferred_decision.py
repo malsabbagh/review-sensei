@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -61,6 +62,30 @@ if TYPE_CHECKING:
 
 class DeferredCheckpointWriteError(RuntimeError):
     """Raised when persisting a deferred-decision checkpoint had an uncertain outcome."""
+
+
+def decision_deadline_run_kwargs(
+    run_fn: Any,
+    *,
+    wall_clock_ms: Callable[[], int] | None,
+    outer_deadline_ms: int | None,
+) -> dict[str, Any]:
+    """Pass Decision origin-deadline kwargs only when ``run_fn`` accepts them."""
+    try:
+        params = inspect.signature(run_fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    accepts_var_kw = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    out: dict[str, Any] = {}
+    if wall_clock_ms is not None and (accepts_var_kw or "wall_clock_ms" in params):
+        out["wall_clock_ms"] = wall_clock_ms
+    if outer_deadline_ms is not None and (
+        accepts_var_kw or "outer_deadline_ms" in params
+    ):
+        out["outer_deadline_ms"] = outer_deadline_ms
+    return out
 
 
 def deferred_decision_prefix(operation_id: str) -> str:
@@ -170,6 +195,32 @@ def _originating_output_proof(
     return (
         f"local-output:{batch_id}",
         canonical_sha256({"batch_id": batch_id, "decision_pass": dp}),
+    )
+
+
+def _origin_binding(
+    *,
+    plan_sha256: str,
+    context: V6FreshAnalysisContext,
+    settings: DecisionConfiguration,
+    batch_id: str,
+    orig_output_record_id: str,
+    orig_output_sha256: str,
+) -> str:
+    return canonical_sha256(
+        {
+            "kind": "deferred-decision-origin-v1",
+            "plan_sha256": plan_sha256,
+            "base_sha": context.base_sha,
+            "merge_base_sha": context.merge_base_sha,
+            "head_sha": context.head_sha,
+            "policy_digest": context.policy_digest,
+            "configuration_digest": context.configuration_digest,
+            "decision_policy_digest": settings.digest(),
+            "originating_batch_id": batch_id,
+            "originating_output_record_id": orig_output_record_id,
+            "originating_output_sha256": orig_output_sha256,
+        }
     )
 
 
@@ -284,14 +335,130 @@ def _serialize_wire_bytes(
     return canonical_sha256({"state": raw}), len(raw.encode("utf-8"))
 
 
+_ALLOWED_DECISION_REASONS: frozenset[str] = frozenset(
+    reason.value for reason in DecisionReason
+)
+
+
+def _validate_origin_provenance(
+    orig_dp: Mapping[str, Any] | None,
+    provenance: Any,
+) -> tuple[int, dict[str, tuple[bool, str | None]]] | None:
+    """Validate immutable origin deadline and per-candidate dispatch/reason provenance."""
+    if not isinstance(orig_dp, Mapping) or not isinstance(provenance, Mapping):
+        return None
+    if provenance.get("schema_version") != "1.0" or (
+        "kind" in provenance and provenance.get("kind") != "origin"
+    ):
+        return None
+    deadline_ms = provenance.get("absolute_deadline_ms")
+    if type(deadline_ms) is not int or deadline_ms <= 0:
+        return None
+    raw_dp_cands = orig_dp.get("candidates")
+    raw_prov_cands = provenance.get("candidates")
+    if not isinstance(raw_dp_cands, list) or not isinstance(raw_prov_cands, Mapping):
+        return None
+    parsed: dict[str, tuple[bool, str | None]] = {}
+    for cand in raw_dp_cands:
+        if not isinstance(cand, Mapping):
+            return None
+        cid = cand.get("candidate_id")
+        if not isinstance(cid, str) or not cid:
+            return None
+        entry = raw_prov_cands.get(cid)
+        if not isinstance(entry, Mapping):
+            return None
+        dispatched = entry.get("dispatched")
+        if type(dispatched) is not bool:
+            return None
+        reason = entry.get("reason")
+        if reason is not None and (
+            not isinstance(reason, str) or reason not in _ALLOWED_DECISION_REASONS
+        ):
+            return None
+        if cand.get("status") == "unprocessed" and reason is None:
+            return None
+        parsed[cid] = (dispatched, reason)
+    return deadline_ms, parsed
+
+
+def has_defer_eligible_candidates(
+    decision_pass: Mapping[str, Any] | None,
+    origin_provenance: Mapping[str, Any] | None,
+) -> bool:
+    """Return True iff at least one candidate was never dispatched solely due to incomplete analysis."""
+    validated = _validate_origin_provenance(decision_pass, origin_provenance)
+    if validated is None or not isinstance(decision_pass, Mapping):
+        return False
+    _, cand_map = validated
+    raw_candidates = decision_pass.get("candidates")
+    if not isinstance(raw_candidates, list):
+        return False
+    return any(
+        isinstance(cand, Mapping)
+        and cand.get("status") == "unprocessed"
+        and cand_map.get(str(cand.get("candidate_id")))
+        == (False, DecisionReason.ANALYSIS.value)
+        for cand in raw_candidates
+    )
+
+
+def build_deferred_origin_record(
+    *,
+    plan_sha256: str,
+    context: V6FreshAnalysisContext,
+    settings: DecisionConfiguration,
+    operation_id: str,
+    batch_id: str,
+    batch_result: ReviewResult,
+    output_record: BatchOutputRecord | None,
+) -> ReassessmentPartRecord | None:
+    """Build an immutable ``origin`` checkpoint binding originating deadline and candidate states."""
+    orig_dp = batch_result.decision_pass
+    orig_prov = batch_result.decision_origin_provenance
+    validated = _validate_origin_provenance(orig_dp, orig_prov)
+    if validated is None or not isinstance(orig_prov, Mapping):
+        return None
+    deadline_ms, cand_map = validated
+    orig_out_id, orig_out_sha = _originating_output_proof(
+        batch_id,
+        batch_result,
+        {batch_id: output_record} if output_record is not None else None,
+    )
+    return ReassessmentPartRecord(
+        record_id=f"{deferred_decision_prefix(operation_id)}origin:{batch_id}",
+        operation_id=operation_id,
+        pr_head_sha=context.head_sha,
+        binding=_origin_binding(
+            plan_sha256=plan_sha256,
+            context=context,
+            settings=settings,
+            batch_id=batch_id,
+            orig_output_record_id=orig_out_id,
+            orig_output_sha256=orig_out_sha,
+        ),
+        part_payload={
+            "kind": "origin",
+            "schema_version": "1.0",
+            "originating_batch_id": batch_id,
+            "originating_output_record_id": orig_out_id,
+            "originating_output_sha256": orig_out_sha,
+            "absolute_deadline_ms": deadline_ms,
+            "candidates": {
+                cid: {"dispatched": disp, "reason": reason}
+                for cid, (disp, reason) in sorted(cand_map.items())
+            },
+        },
+    )
+
+
 def _compute_initial_window(
     *,
     orig_dp: Mapping[str, Any],
     settings: DecisionConfiguration,
     remaining_review_calls: int,
     verify_deadline_ms: int,
-    batch_settled_ms: int | None,
-    now_ms: int,
+    origin_deadline_ms: int,
 ) -> tuple[dict[str, int], int]:
     orig_calls = int(orig_dp.get("calls") or 0)
     orig_input = int(orig_dp.get("input_bytes") or 0)
@@ -299,13 +466,7 @@ def _compute_initial_window(
     orig_reserved = int(orig_dp.get("output_reserved") or 0)
     orig_elapsed = int(orig_dp.get("elapsed_ms") or 0)
 
-    if batch_settled_ms is not None:
-        orig_decision_deadline_ms = (
-            batch_settled_ms - orig_elapsed
-        ) + settings.timeout_ms
-    else:
-        orig_decision_deadline_ms = now_ms + max(0, settings.timeout_ms - orig_elapsed)
-    absolute_deadline_ms = min(verify_deadline_ms, orig_decision_deadline_ms)
+    absolute_deadline_ms = min(verify_deadline_ms, origin_deadline_ms)
 
     entitlement = {
         "remaining_calls": max(0, settings.max_calls - orig_calls),
@@ -342,7 +503,6 @@ def run_deferred_decision_pass(
     operation_id: str,
     batch_results: Sequence[ReviewResult],
     outputs_by_id: Mapping[str, BatchOutputRecord] | None,
-    batch_settled_ms_by_id: Mapping[str, int],
     remaining_review_calls: int,
     verify_deadline_ms: int,
     now_fn: Callable[[], float],
@@ -383,6 +543,7 @@ def run_deferred_decision_pass(
 
     # Index and verify all existing deferred-decision checkpoint records fail-closed.
     seen_ids: set[str] = set()
+    origins_by_batch: dict[str, ReassessmentPartRecord] = {}
     windows_by_batch: dict[str, ReassessmentPartRecord] = {}
     intents_by_batch: dict[str, dict[int, ReassessmentPartRecord]] = {}
     outcomes_by_batch: dict[str, dict[int, ReassessmentPartRecord]] = {}
@@ -410,7 +571,30 @@ def run_deferred_decision_pass(
         orig_out_id, orig_out_sha = _originating_output_proof(
             bid, batch_res, outputs_by_id
         )
-        if kind == "window":
+        if kind == "origin":
+            expected_origin_binding = _origin_binding(
+                plan_sha256=plan_sha256,
+                context=context,
+                settings=settings,
+                batch_id=bid,
+                orig_output_record_id=orig_out_id,
+                orig_output_sha256=orig_out_sha,
+            )
+            if (
+                bid in origins_by_batch
+                or rec.binding != expected_origin_binding
+                or payload.get("originating_output_record_id") != orig_out_id
+                or payload.get("originating_output_sha256") != orig_out_sha
+                or _validate_origin_provenance(batch_res.decision_pass, payload) is None
+            ):
+                return DeferredDecisionPassOutcome(
+                    tuple(batch_results),
+                    hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                    hold_missing_evidence=(rec.record_id,),
+                    hold_calls_unknown=True,
+                )
+            origins_by_batch[bid] = rec
+        elif kind == "window":
             expected_binding = _window_binding(
                 plan_sha256=plan_sha256,
                 context=context,
@@ -593,7 +777,68 @@ def run_deferred_decision_pass(
             for cand in raw_candidates
             if isinstance(cand, Mapping) and cand.get("status") == "unprocessed"
         ]
-        if not unprocessed_cids and b.batch_id not in windows_by_batch:
+        b_intents = intents_by_batch.get(b.batch_id, {})
+        b_outcomes = outcomes_by_batch.get(b.batch_id, {})
+        origin_rec = origins_by_batch.get(b.batch_id)
+        if origin_rec is not None:
+            validated_origin = _validate_origin_provenance(
+                orig_dp, origin_rec.part_payload
+            )
+        elif outputs_by_id is None:
+            validated_origin = _validate_origin_provenance(
+                orig_dp, res.decision_origin_provenance
+            )
+        else:
+            validated_origin = None
+
+        if validated_origin is None:
+            if b.batch_id in windows_by_batch or b_intents or b_outcomes:
+                missing_ref = (
+                    windows_by_batch[b.batch_id].record_id
+                    if b.batch_id in windows_by_batch
+                    else next(iter(b_intents.values())).record_id
+                )
+                return DeferredDecisionPassOutcome(
+                    tuple(batch_results),
+                    new_calls=new_calls_total,
+                    replayed_calls=replayed_calls_total,
+                    total_calls=replayed_calls_total + new_calls_total,
+                    hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                    hold_missing_evidence=(missing_ref,),
+                    hold_calls_unknown=True,
+                )
+            # Fail closed without dispatching when origin deadline/provenance is missing.
+            updated_results.append(res)
+            continue
+
+        origin_deadline_ms, origin_cand_map = validated_origin
+        eligible_cids = [
+            cid
+            for cid in unprocessed_cids
+            if origin_cand_map.get(cid) == (False, DecisionReason.ANALYSIS.value)
+        ]
+        eligible_set = set(eligible_cids)
+        locked_reasons = {
+            cid: str(origin_cand_map[cid][1])
+            for cid in unprocessed_cids
+            if cid not in eligible_set and origin_cand_map[cid][1] is not None
+        }
+        for intent in b_intents.values():
+            raw_cids = intent.part_payload.get("candidate_ids") or ()
+            if not isinstance(raw_cids, list) or not all(
+                isinstance(c, str) and c in eligible_set for c in raw_cids
+            ):
+                return DeferredDecisionPassOutcome(
+                    tuple(batch_results),
+                    new_calls=new_calls_total,
+                    replayed_calls=replayed_calls_total,
+                    total_calls=replayed_calls_total + new_calls_total,
+                    hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                    hold_missing_evidence=(intent.record_id,),
+                    hold_calls_unknown=True,
+                )
+
+        if not eligible_cids and b.batch_id not in windows_by_batch and not b_intents:
             updated_results.append(res)
             continue
 
@@ -612,16 +857,37 @@ def run_deferred_decision_pass(
         orig_out_id, orig_out_sha = _originating_output_proof(
             b.batch_id, res, outputs_by_id
         )
+        if origin_rec is None and outputs_by_id is None and eligible_cids:
+            origin_rec = build_deferred_origin_record(
+                plan_sha256=plan_sha256,
+                context=context,
+                settings=settings,
+                operation_id=operation_id,
+                batch_id=b.batch_id,
+                batch_result=res,
+                output_record=None,
+            )
+            if origin_rec is not None:
+                try:
+                    persist_part(origin_rec)
+                except DeferredCheckpointWriteError:
+                    return DeferredDecisionPassOutcome(
+                        tuple(batch_results),
+                        new_calls=new_calls_total,
+                        replayed_calls=replayed_calls_total,
+                        total_calls=replayed_calls_total + new_calls_total,
+                        hold_blocker="ambiguous_write_outcome",
+                        hold_missing_evidence=(origin_rec.record_id,),
+                        hold_calls_unknown=bool(new_calls_total),
+                    )
         win_rec = windows_by_batch.get(b.batch_id)
         if win_rec is None:
-            now_ms = int(now_fn() * 1000)
             entitlement, absolute_deadline_ms = _compute_initial_window(
                 orig_dp=orig_dp,
                 settings=settings,
                 remaining_review_calls=calls_remaining,
                 verify_deadline_ms=verify_deadline_ms,
-                batch_settled_ms=batch_settled_ms_by_id.get(b.batch_id),
-                now_ms=now_ms,
+                origin_deadline_ms=origin_deadline_ms,
             )
             win_binding = _window_binding(
                 plan_sha256=plan_sha256,
@@ -659,11 +925,15 @@ def run_deferred_decision_pass(
                 )
         else:
             entitlement = dict(win_rec.part_payload["entitlement"])
-            absolute_deadline_ms = int(win_rec.part_payload["absolute_deadline_ms"])
+            absolute_deadline_ms = min(
+                int(win_rec.part_payload["absolute_deadline_ms"]),
+                origin_deadline_ms,
+                verify_deadline_ms,
+            )
 
-        # Assemble authenticated evidence for the batch's unprocessed candidates.
+        # Assemble authenticated evidence ONLY for candidates never dispatched due to incomplete analysis.
         assembled = verify_and_assemble_candidate_evidence(
-            candidates=[(cid, comments_by_id[cid]) for cid in unprocessed_cids],
+            candidates=[(cid, comments_by_id[cid]) for cid in eligible_cids],
             evidence_index=context.decision_file_evidence,
             completed_batches=completed_batches,
             expected_plan_sha256=plan_sha256,
@@ -673,7 +943,7 @@ def run_deferred_decision_pass(
         evidence_sha_by_id: dict[str, str] = {}
         auth_items: list[tuple[str, ReviewComment, tuple[str, ...]]] = []
         withheld: dict[str, DecisionReason] = {}
-        for cid in unprocessed_cids:
+        for cid in eligible_cids:
             ev = assembled[cid]
             if ev.provenance_reason is not None or ev.evidence_sha256 is None:
                 withheld[cid] = DecisionReason.ANALYSIS
@@ -683,8 +953,6 @@ def run_deferred_decision_pass(
                 auth_items.append((cid, comments_by_id[cid], ev.hunks))
 
         # Replay confirmed intent/outcome checkpoints before planning any remaining work.
-        b_intents = intents_by_batch.get(b.batch_id, {})
-        b_outcomes = outcomes_by_batch.get(b.batch_id, {})
         deferred_calls = 0
         deferred_input = 0
         deferred_output = 0
@@ -827,7 +1095,7 @@ def run_deferred_decision_pass(
         all_packets_by_id = {p["candidate_id"]: p for p in all_packets}
         verify_queue: list[dict] = [
             dict(all_packets_by_id[cid])
-            for cid in unprocessed_cids
+            for cid in eligible_cids
             if cid in attempted_decision_cids
             and cid not in attempted_verify_cids
             and records_by_id[cid].get("action") == "verify_further"
@@ -1157,7 +1425,8 @@ def run_deferred_decision_pass(
 
         # Build updated in-memory decision_pass receipt for this batch.
         updated_candidates = [records_by_id[c["candidate_id"]] for c in raw_candidates]
-        combined_reasons = Counter(replay_reasons)
+        combined_reasons = Counter(locked_reasons.values())
+        combined_reasons.update(replay_reasons)
         combined_reasons.update(new_reasons)
         decisions_complete = all(
             c.get("status") == "assessed"

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import time
 from collections import Counter
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -440,13 +441,17 @@ def _decision_batches(
     reasons: Counter[str],
     *,
     route_limit: int = MAX_PACKET_BYTES,
+    skipped_by_id: dict[str, str] | None = None,
 ) -> Iterator[tuple[list[dict], ReviewDecisionRequest]]:
     batch: list[dict] = []
     planned = None
     for packet in packets:
-        reason = withheld.get(packet["candidate_id"])
+        cid = packet["candidate_id"]
+        reason = withheld.get(cid)
         if reason is not None:
             reasons[reason.value] += 1
+            if skipped_by_id is not None:
+                skipped_by_id[cid] = reason.value
             continue
         proposed, reason = _plan_request(
             [*batch, packet], context, provider, work, route_limit=route_limit
@@ -460,6 +465,8 @@ def _decision_batches(
             if singleton is None:
                 assert singleton_reason is not None
                 reasons[singleton_reason.value] += 1
+                if skipped_by_id is not None:
+                    skipped_by_id[cid] = singleton_reason.value
                 continue
             assert planned is not None
             yield batch, planned
@@ -472,6 +479,8 @@ def _decision_batches(
         if proposed is None:
             assert reason is not None
             reasons[reason.value] += 1
+            if skipped_by_id is not None:
+                skipped_by_id[cid] = reason.value
             continue
         batch.append(packet)
         planned = proposed
@@ -765,6 +774,8 @@ def run_decisions(
     total_input_limit: int = MAX_TOTAL_PROMPT_BYTES,
     total_output_limit: int = MAX_TOTAL_OUTPUT_BYTES,
     analysis_complete: bool = True,
+    wall_clock_ms: Callable[[], int] | None = None,
+    outer_deadline_ms: int | None = None,
 ) -> ReviewResult:
     work = DecisionExecution(
         tracker,
@@ -773,6 +784,12 @@ def run_decisions(
         total_input_limit=total_input_limit,
         total_output_limit=total_output_limit,
     )
+    started_wall_ms = (
+        wall_clock_ms() if wall_clock_ms is not None else int(time.time() * 1000)
+    )
+    origin_deadline_ms = started_wall_ms + max(0, int(work.remaining_seconds() * 1000))
+    if outer_deadline_ms is not None:
+        origin_deadline_ms = min(origin_deadline_ms, outer_deadline_ms)
     route_limit = decision_route_input_limit(
         settings, tracker, total_input_limit=total_input_limit
     )
@@ -795,6 +812,10 @@ def run_decisions(
     comments_by_id = {
         f"c{index:04d}": comment for index, comment in enumerate(result.comments)
     }
+    candidate_provenance: dict[str, dict[str, Any]] = {
+        p["candidate_id"]: {"dispatched": False, "reason": None} for p in packets
+    }
+    skipped_by_id: dict[str, str] = {}
     native = []
     context = build_decision_context(
         repository=request.repository,
@@ -809,6 +830,11 @@ def run_decisions(
     candidates = packets if (analysis_complete or result.coverage_only_partial) else []
     if not candidates and packets:
         reasons[DecisionReason.ANALYSIS.value] = len(packets)
+        for p in packets:
+            candidate_provenance[p["candidate_id"]] = {
+                "dispatched": False,
+                "reason": DecisionReason.ANALYSIS.value,
+            }
     for batch, decision_request in _decision_batches(
         candidates,
         withheld,
@@ -817,8 +843,11 @@ def run_decisions(
         work,
         reasons,
         route_limit=route_limit,
+        skipped_by_id=skipped_by_id,
     ):
         before = work.calls
+        for packet in batch:
+            candidate_provenance[packet["candidate_id"]]["dispatched"] = True
         try:
             response = provider.evaluate(decision_request, work)
             response.validate(decision_request)
@@ -828,16 +857,34 @@ def run_decisions(
                 )
         except (DecisionAnswerError, DecisionUnavailable) as exc:
             reasons[exc.reason.value] += len(batch)
+            for packet in batch:
+                candidate_provenance[packet["candidate_id"]] = {
+                    "dispatched": True,
+                    "reason": exc.reason.value,
+                }
             continue
         except (ProviderError, ReviewInputError, ValueError, TypeError):
             # Untyped adapters may fail for many reasons. Never infer one from
             # elapsed time, output size, or arbitrary exception text.
             reasons[DecisionReason.UNKNOWN.value] += len(batch)
+            for packet in batch:
+                candidate_provenance[packet["candidate_id"]] = {
+                    "dispatched": True,
+                    "reason": DecisionReason.UNKNOWN.value,
+                }
             continue
+        for packet in batch:
+            candidate_provenance[packet["candidate_id"]] = {
+                "dispatched": True,
+                "reason": None,
+            }
         native.append(response.metadata())
         verify.extend(
             _apply_decision_response(batch, response, records_by_id, comments_by_id)
         )
+    for cid, skip_reason in skipped_by_id.items():
+        if cid in candidate_provenance and not candidate_provenance[cid]["dispatched"]:
+            candidate_provenance[cid] = {"dispatched": False, "reason": skip_reason}
     verification_start = work.calls
     verification_did_not_fit = 0
     verification_budget_held = 0
@@ -908,11 +955,23 @@ def run_decisions(
             f" Remaining verification input budget could not fit "
             f"{verification_budget_held} candidate(s)."
         )
+    origin_provenance: dict[str, object] = {
+        "schema_version": "1.0",
+        "absolute_deadline_ms": origin_deadline_ms,
+        "candidates": {
+            cid: {
+                "dispatched": bool(info["dispatched"]),
+                "reason": info["reason"],
+            }
+            for cid, info in sorted(candidate_provenance.items())
+        },
+    }
     try:
         return replace(
             result,
             summary=summary,
             decision_pass=receipt,
+            decision_origin_provenance=origin_provenance,
             review_status=result.review_status if complete else "partial",
             bounded_work_receipt=None,
             coverage_only_partial=preserve_coverage_only_partial,
@@ -925,6 +984,7 @@ def run_decisions(
             return replace(
                 result,
                 decision_pass=receipt,
+                decision_origin_provenance=origin_provenance,
                 review_status=result.review_status if complete else "partial",
                 bounded_work_receipt=None,
                 coverage_only_partial=preserve_coverage_only_partial,
@@ -932,6 +992,7 @@ def run_decisions(
         except ReviewInputError:
             return replace(
                 result,
+                decision_origin_provenance=origin_provenance,
                 review_status="partial",
                 bounded_work_receipt=None,
                 coverage_only_partial=False,

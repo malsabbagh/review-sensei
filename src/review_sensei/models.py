@@ -1476,6 +1476,10 @@ class ReviewResult:
     review_verdict: ReviewVerdict | None = None
     publication_selection: PublicationSelectionHandoff | None = None
     decision_pass: Mapping[str, object] | None = None
+    # Runtime-only origin deadline and per-candidate dispatch/reason provenance; excluded from digests/serialization.
+    decision_origin_provenance: Mapping[str, object] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         if self.decision_pass is not None:

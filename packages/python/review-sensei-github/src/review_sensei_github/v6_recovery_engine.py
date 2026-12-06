@@ -59,8 +59,10 @@ from .v6_credential_matrix import (
 from .v6_deferred_decision import (
     DeferredCheckpointWriteError,
     DeferredDecisionPassOutcome,
+    build_deferred_origin_record,
     deferred_decision_call_summary,
     deferred_decision_prefix,
+    has_defer_eligible_candidates,
     run_deferred_decision_pass,
 )
 from .v6_finding_history import (
@@ -608,7 +610,6 @@ class _CollectedLedger:
     batch_dispatches: tuple[BatchDispatchRecord, ...] = ()
     batch_attempts: tuple[BatchAttemptRecord, ...] = ()
     batch_outputs: tuple[BatchOutputRecord, ...] = ()
-    comment_created_at_ms_by_record_id: Mapping[str, int] = field(default_factory=dict)
     malformed_app_markers: tuple[tuple[int | None, str], ...] = ()
 
     def _confirmed_batch_attempts(
@@ -4233,7 +4234,6 @@ class V6RecoveryEngine:
         app_marker_comments: list[PaginatedRecord] = []
         anchor_comment_id: int | None = None
         comment_ids_by_record_id: dict[str, int] = {}
-        comment_created_at_ms_by_record_id: dict[str, int] = {}
         owner_comment_ids_by_generation: dict[int, int] = {}
         malformed_app_markers: list[tuple[int | None, str]] = []
 
@@ -4275,18 +4275,6 @@ class V6RecoveryEngine:
                 continue
             parsed = tuple(parsed_records)
             app_marker_comments.append(item)
-            raw_created_at = payload.get("created_at")
-            created_ms: int | None = None
-            if isinstance(raw_created_at, str) and raw_created_at.strip():
-                try:
-                    created_ms = int(
-                        datetime.fromisoformat(
-                            raw_created_at.strip().replace("Z", "+00:00")
-                        ).timestamp()
-                        * 1000
-                    )
-                except ValueError:
-                    created_ms = None
             if cid is not None:
                 anchor_comment_id = (
                     cid if anchor_comment_id is None else max(anchor_comment_id, cid)
@@ -4295,8 +4283,6 @@ class V6RecoveryEngine:
                 rec_id = getattr(rec, "record_id", None)
                 if isinstance(rec_id, str) and cid is not None:
                     comment_ids_by_record_id.setdefault(rec_id, cid)
-                if isinstance(rec_id, str) and created_ms is not None:
-                    comment_created_at_ms_by_record_id.setdefault(rec_id, created_ms)
                 if isinstance(rec, OwnerMarkerRecord):
                     owners.append(rec)
                     if cid is not None:
@@ -4369,7 +4355,6 @@ class V6RecoveryEngine:
             batch_dispatches=tuple(batch_dispatches),
             batch_attempts=tuple(batch_attempts),
             batch_outputs=tuple(batch_outputs),
-            comment_created_at_ms_by_record_id=comment_created_at_ms_by_record_id,
             malformed_app_markers=tuple(malformed_app_markers),
         )
 
@@ -7337,7 +7322,7 @@ class V6RecoveryEngine:
         )
         batch_results_by_id: dict[str, Any] = {}
         outputs_by_id: dict[str, BatchOutputRecord] = {}
-        batch_settled_ms_by_id: dict[str, int] = {}
+        session_deferred_parts: list[ReassessmentPartRecord] = []
         plan_sha256_for_deferred: str = ""
         run_timeout_ms = (
             context.review_deadline_seconds * 1000
@@ -7873,11 +7858,6 @@ class V6RecoveryEngine:
                         batch_id=b.batch_id,
                         diff_text=b.diff_text,
                     )
-                    restored_ms = collected.comment_created_at_ms_by_record_id.get(
-                        existing_out.record_id
-                    )
-                    if restored_ms is not None:
-                        batch_settled_ms_by_id[b.batch_id] = restored_ms
                     continue
 
                 if (
@@ -8539,11 +8519,6 @@ class V6RecoveryEngine:
                     )
                     comment_ids_by_record_id[output_rec.record_id] = ocid
                     outputs_by_id[b.batch_id] = output_rec
-                    batch_settled_ms_by_id[b.batch_id] = (
-                        collected.comment_created_at_ms_by_record_id.get(
-                            output_rec.record_id, int(self.now_fn() * 1000)
-                        )
-                    )
                 except (
                     _AmbiguousWriteOutcomeError,
                     TimeoutError,
@@ -8573,6 +8548,81 @@ class V6RecoveryEngine:
                             operation_model_calls_unknown=op_calls_unknown,
                         ),
                     )
+                dec_settings = getattr(context.service, "decision_configuration", None)
+                if (
+                    dec_settings is not None
+                    and bool(getattr(dec_settings, "enabled", False))
+                    and has_defer_eligible_candidates(
+                        batch_res.decision_pass, batch_res.decision_origin_provenance
+                    )
+                ):
+                    origin_rec = build_deferred_origin_record(
+                        plan_sha256=plan_sha256,
+                        context=context,
+                        settings=dec_settings,
+                        operation_id=scoped_request.operation_id,
+                        batch_id=b.batch_id,
+                        batch_result=batch_res,
+                        output_record=output_rec,
+                    )
+                    if origin_rec is not None:
+                        if (
+                            self.mutation_bound.writes_attempted + 1
+                            > self.mutation_bound.max_writes
+                        ):
+                            raise MutationSanityBoundError(
+                                f"mutation sanity bound insufficient for deferred origin checkpoint "
+                                f"({self.mutation_bound.writes_attempted}+1/{self.mutation_bound.max_writes})",
+                                diagnostic="v6_mutation_sanity_bound_exceeded",
+                            )
+
+                        def _find_origin_cid(
+                            ledger: _CollectedLedger,
+                            *,
+                            expected_rid: str = origin_rec.record_id,
+                        ) -> int | None:
+                            return ledger.comment_ids_by_record_id.get(expected_rid)
+
+                        try:
+                            orig_cid = self._post_ledger_marker_with_rescan(
+                                request=scoped_request,
+                                guard=guard,
+                                prior_hint=prior_hint,
+                                record=origin_rec,
+                                effect_kind_label="deferred_decision_origin",
+                                find_existing_cid=_find_origin_cid,
+                            )
+                            comment_ids_by_record_id[origin_rec.record_id] = orig_cid
+                            session_deferred_parts.append(origin_rec)
+                        except (
+                            _AmbiguousWriteOutcomeError,
+                            TimeoutError,
+                            ConnectionError,
+                            GitHubHTTPTransientError,
+                        ):
+                            return (
+                                scoped_request,
+                                None,
+                                calls_started_this_run,
+                                owners,
+                                owner_cid,
+                                unresolved_results,
+                                result_parts,
+                                result_manifests,
+                                comment_ids_by_record_id,
+                                self._finalize_hold(
+                                    request=scoped_request,
+                                    guard=guard,
+                                    prior_hint=prior_hint,
+                                    blocker="ambiguous_write_outcome",
+                                    missing_evidence=(origin_rec.record_id,),
+                                    model_calls_started=calls_started_this_run,
+                                    operation_model_calls_total=(
+                                        None if op_calls_unknown else known_op_calls
+                                    ),
+                                    operation_model_calls_unknown=op_calls_unknown,
+                                ),
+                            )
             batch_window_calls_used = used_provider_calls
 
         if incomplete_batches:
@@ -8674,6 +8724,11 @@ class V6RecoveryEngine:
                         ),
                     )
                 verified_deferred_parts.append(dpart)
+            verified_ids = {p.record_id for p in verified_deferred_parts}
+            for s_part in session_deferred_parts:
+                if s_part.record_id not in verified_ids:
+                    verified_deferred_parts.append(s_part)
+                    verified_ids.add(s_part.record_id)
 
             remaining_deferred_calls = 0
             if not op_calls_unknown and known_op_calls is not None:
@@ -8687,6 +8742,15 @@ class V6RecoveryEngine:
                 )
 
             def _persist_deferred_part(part_rec: ReassessmentPartRecord) -> int:
+                if (
+                    self.mutation_bound.writes_attempted + 1
+                    > self.mutation_bound.max_writes
+                ):
+                    raise MutationSanityBoundError(
+                        f"mutation sanity bound insufficient for deferred decision part "
+                        f"({self.mutation_bound.writes_attempted}+1/{self.mutation_bound.max_writes})",
+                        diagnostic="v6_mutation_sanity_bound_exceeded",
+                    )
                 try:
                     pcid = self._post_ledger_marker_with_rescan(
                         request=scoped_request,
@@ -8714,7 +8778,6 @@ class V6RecoveryEngine:
                 operation_id=scoped_request.operation_id,
                 batch_results=ordered_batch_results,
                 outputs_by_id=outputs_by_id,
-                batch_settled_ms_by_id=batch_settled_ms_by_id,
                 remaining_review_calls=remaining_deferred_calls,
                 verify_deadline_ms=verify_deadline_ms,
                 now_fn=self.now_fn,

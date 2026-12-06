@@ -7,6 +7,7 @@ import unittest
 from dataclasses import replace
 
 from review_sensei.decision_configuration import DecisionConfiguration
+from review_sensei.decision_diagnostics import DecisionReason, DecisionUnavailable
 from review_sensei.decision_provider import canonical, digest
 from review_sensei.errors import ReviewInputError
 from review_sensei.models import (
@@ -471,6 +472,96 @@ class ReviewDecisionPackingEvidenceTests(unittest.TestCase):
             )
         )
         self.assertTrue(all(c.blocks_approval for c in out_ver.comments))
+
+    def test_origin_provenance_records_deadline_and_dispatch_state(self) -> None:
+        cfg = DecisionConfiguration(
+            enabled=True,
+            provider="cloud-ollama",
+            model="clef",
+            allow_remote=True,
+            api_key_env="OLLAMA_API_KEY",
+            timeout_ms=30_000,
+        )
+        adp = OllamaCloudDecisionProvider(cfg, key="k")
+        diff = (
+            "diff --git a/src/a.py b/src/a.py\n"
+            "--- a/src/a.py\n+++ b/src/a.py\n"
+            "@@ -1,2 +1,3 @@\n x = 1\n+y = 2\n z = 3\n"
+            "diff --git a/src/b.py b/src/b.py\n"
+            "--- a/src/b.py\n+++ b/src/b.py\n"
+            "@@ -1,2 +1,3 @@\n a = 1\n+b = 2\n c = 3\n"
+        )
+        c_ok = ReviewComment(
+            path="src/a.py", line=2, side="RIGHT", body="Valid finding.", blocking=True
+        )
+        c_fail = ReviewComment(
+            path="src/b.py",
+            line=None,
+            side="FILE",
+            body="Split file finding.",
+            blocking=True,
+        )
+        c_skip = ReviewComment(
+            path="src/c.py",
+            line=None,
+            side="FILE",
+            body="Missing file.",
+            blocking=True,
+        )
+        res = ReviewResult("Summary.", (c_ok, c_fail, c_skip), "cloud-ollama")
+        req = ReviewRequest(
+            diff=diff,
+            repository="o/r",
+            pull_request_number=1,
+            base_sha="a" * 40,
+            head_sha="b" * 40,
+            decision_whole_diff_paths=("src/a.py",),
+        )
+
+        # Track wall clock advancing +18s during provider calls; origin deadline stays anchored at start (1_000_000 + 30_000).
+        now_ms = [1_000_000]
+
+        class _FailingHarness(_AdapterHarness):
+            def evaluate(self, request, execution):
+                raw = self.serialize_request(request)
+                self.recorded_wire.append(raw)
+                self.recorded_requests.append(request)
+                now_ms[0] += 18_000
+                execution.execute(raw, lambda _t, _m: "{}")
+                raise DecisionUnavailable(
+                    DecisionReason.UNKNOWN, "simulated paid failure"
+                )
+
+        tracker = ResourceBudgetTracker(
+            ResourceBudget.create(max_provider_calls=8, timeout_ms=25_000),
+            monotonic=lambda: 0.0,
+        )
+        out = run_decisions(
+            req,
+            res,
+            provider=_FailingHarness(adp),
+            review_provider=_DummyReviewProvider(),
+            settings=cfg,
+            tracker=tracker,
+            wall_clock_ms=lambda: now_ms[0],
+            outer_deadline_ms=1_020_000,
+        )
+        prov = out.decision_origin_provenance
+        assert prov is not None
+        self.assertEqual(prov["absolute_deadline_ms"], 1_020_000)
+        self.assertEqual(
+            prov["candidates"]["c0000"],
+            {"dispatched": True, "reason": "unclassified"},
+        )
+        # Disjoint c0001 cannot join c0000 above? Here both are small (<16KB) and share batch or batch sequentially.
+        self.assertEqual(prov["candidates"]["c0001"]["reason"], "analysis_incomplete")
+        self.assertFalse(prov["candidates"]["c0001"]["dispatched"])
+        self.assertEqual(
+            prov["candidates"]["c0002"],
+            {"dispatched": False, "reason": "analysis_incomplete"},
+        )
+        # Serialization of ReviewResult must never emit runtime-only provenance.
+        self.assertNotIn("decision_origin_provenance", out.to_dict())
 
 
 if __name__ == "__main__":
