@@ -98,6 +98,8 @@ button,input{font:inherit}
 @media (max-width:640px){
   .container{width:min(100% - 24px,1180px)}
   .page-hero{padding:44px 0 24px}
+  .content-block code{overflow-wrap:anywhere}
   .data-table{font-size:12px}
+  .data-table th,.data-table td{padding:8px;overflow-wrap:anywhere}
 }
 @media (prefers-reduced-motion:reduce){*{scroll-behavior:auto !important;transition:none !important}}

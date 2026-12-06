@@ -11,33 +11,106 @@ manifest whenever provider or release boundaries change.
 | `docs/site/data/site-manifest.json` | Source of truth for provider labels and release facts |
 | `docs/site/schemas/site-manifest.schema.json` | JSON Schema for the manifest |
 | `scripts/validate_site_manifest.py` | Schema, evidence, version, and registry checks |
+| `scripts/site_claim_evidence.py`, `scripts/site_evidence/` | Offline validation of a separately reviewed cutoff and its original public evidence |
 | `scripts/build_site_pages.py` | Generates `providers/index.html` and `releases/index.html` |
+
+For a change to the setup routes, run the [onboarding browser regression](../../tests/site-browser/README.md) in addition to the source-site tests. It covers the static page without scripting, keyboard and touch navigation, fragment links and clipboard behavior, without a live App installation.
 
 ## Update checklist
 
-1. Read `src/review_sensei/providers/registry.py` and `profiles.py` before
-   changing provider labels. Only registered adapters may claim
-   `implemented-on-main`.
-2. Keep `release_facts.version` and `release_facts.tag` aligned with
-   `pyproject.toml` and `packages/npm/cli/package.json`.
-3. Use conservative status labels. A provider is **shipped** only when its
-   registry key is registered and at least one engine surface (`cli`,
-   `evaluate`, or `npx_launcher`) is enabled. Shipped providers must include
-   `implemented-on-main`. Workflow-enabled shipped providers must also include
-   `supported`; CLI-only shipped providers must include
-   `available-in-distribution` instead. Unshipped providers (including
-   source-only adapters) must stay `not-implemented` and must not be labeled
-   `supported`.
-4. Point `evidence` entries at repository paths that exist on main.
-5. Run:
+1. Add one row per provider route and role. A primary reviewer generates findings;
+   a decision adapter evaluates candidates and is always opt-in. Record the
+   model, named profile (null for explicit configuration), destination, credential **name** (never the key), and limitation.
+   `source_path` refers to the adapter in the inspected source commit; null means unknown.
+2. Schema 2 replaces `status_labels`, `engine_support` and `workflow_support`. In the
+   existing manifest, `support_snapshot` pins the source SHA, core wheel filename,
+   version and SHA-256, and the signed workflow's tag object and peeled commit.
+   Either release identity may be null when unverified; leave all dependent
+   status cells unverified in that case. Keep this separate from `release_facts`:
+   a site/package version is not a qualification, a first-available release,
+   or a tag promotion.
+3. Inspect the actual wheel from the official versioned package index, compare
+   its SHA-256, then inspect the adapter/registry and endpoint **for that role**.
+   Mark `wheel_contains_route` true, false (inspected and absent), or null (unverified).
+   Inspect the signed tag's exact workflow and frozen routing/secret policy
+   before setting `hosted_route` to eligible or not-routed. Use unverified
+   otherwise. See `src/review_sensei/providers/{registry,profiles,decision}.py`,
+   `src/review_sensei/decision_configuration.py`, `docs/review-decisions.md` and
+   the pinned workflow for these distinct registries and policy. Neither
+   presence nor eligibility promises a model is available.
+4. An observed deployment is a stronger claim than a signed route. Leave
+   `deployment` absent/null unless a retained **installed** run identifies the
+   role, adapter, model, destination, credential **name**, workflow commit,
+   caller bytes, run/attempt, configuration digest and exact Worker version.
+   Leave `qualification` null unless independent quality evidence additionally
+   matches that deployment. A transport call, fixture, local review, or green
+   job alone establishes neither.
+5. Run from the repo root:
 
-   ```bash
+   ```sh
    python scripts/validate_site_manifest.py
    python scripts/build_site_pages.py
-   python -m unittest tests.test_site_manifest -v
+   python scripts/build_site_pages.py --check
+   python -m unittest tests.test_site_manifest tests.test_site_claim_evidence
    ```
 
-6. Commit the manifest and regenerated HTML pages together.
+6. Commit the manifest and regenerated HTML together. A mismatch is an error;
+   missing evidence can be represented honestly using unverified states.
+
+### Updating or rolling back support evidence
+
+A normal build is offline: the manifest cannot choose the trusted digest, a
+filesystem path, or an external URL. A maintainer explicitly reviews new external
+records **before** changing the cutoff in `scripts/site_evidence/cutoff.json`
+and its SHA-256 in `scripts/site_claim_evidence.py`. Hashing a draft manifest,
+re-pinning a failed check, or copying a green job URL is not this process.
+
+* **Core wheel:** get the exact file from the [versioned PyPI index](https://pypi.org/pypi/review-sensei/0.9.2/json),
+  match its sha256 to that index, then verify the [release workflow](https://github.com/malsabbagh/review-sensei/actions/runs/46830475080)
+  subject, source and signer. The IDs below replay the December 4 cutoff, not a future release. On an update,
+  use the independently verified source/run for the new release. For this cutoff, run:
+
+  ```sh
+  gh attestation verify review_sensei-0.9.2-py3-none-any.whl \
+    --bundle scripts/site_evidence/wheel.sigstore.json \
+    --repo malsabbagh/review-sensei --source-ref refs/tags/v0.9.2 \
+    --signer-workflow malsabbagh/review-sensei/.github/workflows/release.yml \
+    --source-digest 783f4ff2ec936f92efcb40891fcb98d8b19706c7 --deny-self-hosted-runners
+  ```
+
+  For a new release obtain a newly verified attestation bundle and inspect
+  `review_sensei/providers/registry.py` and `providers/decision.py` **inside
+  the wheel** for separately registered role adapters. Retain the original
+  Sigstore bundle; routine validation checks its pinned bytes and the subject,
+  workflow, release run and source in its signed statement. Signature
+  verification happens at cutoff admission, not on every PR.
+* **Workflow:** download the [green major-channel run](https://github.com/malsabbagh/review-sensei/actions/runs/47245749121)'s
+  exact artifact (`15793171675` for this cutoff). Compare the archive SHA-256
+  with the digest from GitHub's artifacts API; retain its original `gate.json`.
+  Require an object-bound signed tag, peeled commit, and passing data-only
+  caller check. Compare the two YAML files at that commit with
+  `source_data_sha256`. In an isolated checkout at that SHA, run
+  `plan_hosted_execution` with an empty environment for each role and configuration.
+  Check its runner, model, key name and endpoint against the corresponding
+  signed profile/decision adapter and caller secret inputs. Capture refusals
+  as `not-routed`, not as a deployment. This procedure does not invoke models.
+* **Installed deployment / qualification:** retain sanitized receipts and original
+  report bytes under `scripts/site_evidence/<sha256>.json`; put their independently
+  obtained digests and expected identities in the cutoff, not the public manifest.
+  A receipt must come from the installed run and match the trusted deployment,
+  including the actual Worker UUID. For OpenRouter primary, the existing checked
+  quality loader must accept the retained original reports with distinct live
+  invocation IDs, expected model, upstream, endpoint, routing policy, configuration,
+  engine, prompt, corpus, evaluation time and reproducibility settings.
+  Only this role currently has a website quality verifier; other roles remain
+  unverified until an appropriate checked loader exists. Neither [a fixture](../../tests/test_site_claim_evidence.py)
+  nor another model's success is a deployable observation. Never commit
+  credentials, source payloads or unredacted provider output.
+* **Rollback:** remove the unsupported observation(s); use null for wheel
+  evidence and `unverified` for workflow evidence that cannot be substantiated.
+  Keep any *independently* proven weaker facts. Regenerate and run the commands
+  above. Revert the cutoff as well if the original evidence was wrong. This
+  changes the site source, not a tag, Worker, release or deployed Pages site.
 
 CI validates the manifest and checks that committed HTML matches the manifest in
 the `Schemas and Action pins` job. These are reviewable source files, including
@@ -75,8 +148,7 @@ environment approval, that job uses the pinned trusted default-branch helper
 to recheck the cutoff and newer-release high-water mark immediately before
 deploying. Main and
 released docs may intentionally differ: provider facts on the site describe
-the released source, even when their source manifest label is
-`implemented-on-main`.
+the explicitly recorded evidence cutoffs, not a claim that every role is qualified.
 
 See [the release docs procedure](../releasing.md#tag-driven-documentation-starting-with-0617)
 for bootstrap, retry, supersession, historical snapshots and rollback policy.

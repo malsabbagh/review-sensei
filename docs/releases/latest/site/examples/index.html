@@ -39,7 +39,10 @@
 .thread .who{font-size:11px;font-weight:800;color:#8f948f;margin-bottom:6px}
 .thread .body{font-size:13px;color:#a6aba7;line-height:1.55}
 .grid-2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
-@media (max-width:760px){.grid-2{grid-template-columns:1fr}}
+@media (max-width:760px){
+  .grid-2{grid-template-columns:minmax(0,1fr)}
+  .example{overflow-wrap:anywhere}
+}
 </style>
 </head>
 <body>
@@ -300,7 +303,7 @@ diff /tmp/actual.json /tmp/expected.json</div>
   --json
 
 review-sensei doctor --json</div>
-        <p>Approval blockers for this shape include <code>coverage-partial</code> and <code>review-partial</code> when publication and approval controls are enabled; <code>incomplete</code> enumeration raises <code>coverage-incomplete</code> / <code>review-incomplete</code> instead. These identifiers are defined in <a href="https://github.com/malsabbagh/review-sensei/blob/783f4ff2ec936f92efcb40891fcb98d8b19706c7/docs/public-contracts.md" style="color:var(--red-soft);font-weight:700">public contracts</a> — treat that document, not this page, as their source of truth. Coverage blockers are independent of the blocking-finding finalizer, which separately withholds approval while unresolved blocking findings exist. See <a href="/security/" style="color:var(--red-soft);font-weight:700">security &amp; data flow</a> for what approval does and does not guarantee.</p>
+        <p>Approval blockers for this shape include <code>coverage-partial</code> and <code>review-partial</code> when publication and approval controls are enabled; <code>incomplete</code> enumeration raises <code>coverage-incomplete</code> / <code>review-incomplete</code> instead. These identifiers are defined in <a href="https://github.com/malsabbagh/review-sensei/blob/31f22eecd09326513d15643bb411ffcfa05b66da/docs/public-contracts.md" style="color:var(--red-soft);font-weight:700">public contracts</a> — treat that document, not this page, as their source of truth. Coverage blockers are independent of the blocking-finding finalizer, which separately withholds approval while unresolved blocking findings exist. See <a href="/security/" style="color:var(--red-soft);font-weight:700">security &amp; data flow</a> for what approval does and does not guarantee.</p>
       </article>
 
       <div class="content-block">
@@ -317,7 +320,7 @@ review-sensei doctor --json</div>
 
     </div>
   </section>
-<p class="release-provenance" style="padding:12px;text-align:center">Released docs: <a href="https://github.com/malsabbagh/review-sensei/releases/tag/v0.9.2">v0.9.2</a> · <a href="https://github.com/malsabbagh/review-sensei/tree/783f4ff2ec936f92efcb40891fcb98d8b19706c7">source 783f4ff2ec93</a> · <a href="/data/release-provenance.json">build provenance</a></p></main>
+<p class="release-provenance" style="padding:12px;text-align:center">Released docs: <a href="https://github.com/malsabbagh/review-sensei/releases/tag/v0.9.3">v0.9.3</a> · <a href="https://github.com/malsabbagh/review-sensei/tree/31f22eecd09326513d15643bb411ffcfa05b66da">source 31f22eecd093</a> · <a href="/data/release-provenance.json">build provenance</a></p></main>
 
 <footer class="footer">
   <div class="container footer-inner">
@@ -326,8 +329,8 @@ review-sensei doctor --json</div>
       <a href="/">Home</a>
       <a href="/getting-started/">Getting started</a>
       <a href="/security/">Security</a>
-      <a href="https://github.com/malsabbagh/review-sensei/blob/783f4ff2ec936f92efcb40891fcb98d8b19706c7/docs/evaluation.md">Evaluation docs</a>
-      <a href="https://github.com/malsabbagh/review-sensei/blob/783f4ff2ec936f92efcb40891fcb98d8b19706c7/LICENSE">License</a>
+      <a href="https://github.com/malsabbagh/review-sensei/blob/31f22eecd09326513d15643bb411ffcfa05b66da/docs/evaluation.md">Evaluation docs</a>
+      <a href="https://github.com/malsabbagh/review-sensei/blob/31f22eecd09326513d15643bb411ffcfa05b66da/LICENSE">License</a>
     </div>
   </div>
 </footer>
