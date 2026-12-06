@@ -782,6 +782,7 @@ class V6RemainingReviewTests(unittest.TestCase):
         self.assertIsInstance(out2, RecoveryPaused)
         assert isinstance(out2, RecoveryPaused)
         self.assertEqual(out2.reason, "review_provider_call_budget_exhausted")
+        self.assertEqual(out2.rerun_command, "@reviewsensei review remaining")
         self.assertEqual(out2.model_calls_started, 1)
         self.assertEqual(len(calls_made), 2)
         self.assertIn("src/b.py", calls_made[1])
@@ -1640,3 +1641,139 @@ class V6RemainingReviewTests(unittest.TestCase):
         self.assertEqual(summary.completed_batch_ids, ("batch-000",))
         self.assertEqual(summary.remaining_batch_ids, ("batch-001", "batch-002"))
         self.assertFalse(summary.already_complete)
+
+    def test_review_remaining_deadline_pause_emits_review_remaining_rerun_command(
+        self,
+    ) -> None:
+        (
+            policy_digest,
+            config_digest,
+            inv_sha,
+            batches,
+            hunk_ids,
+            inventory,
+            combined_diff,
+        ) = _build_three_batch_fixture()
+        pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        current_now = [1_700_000_000.0]
+
+        class _DeadlineAdvancingSvc:
+            def review(self, req: Any) -> ReviewResult:
+                if "src/a.py" in req.diff:
+                    return ReviewResult(
+                        summary="Batch 0 done",
+                        comments=(),
+                        provider="openai-compatible",
+                        model="gpt-4o-mini",
+                        review_status="complete",
+                    )
+                if "src/b.py" in req.diff:
+                    # Simulate elapsed wall time crossing the 10s batch deadline.
+                    current_now[0] += 50.0
+                    return ReviewResult(
+                        summary="Batch 1 done",
+                        comments=(),
+                        provider="openai-compatible",
+                        model="gpt-4o-mini",
+                        review_status="complete",
+                    )
+                raise AssertionError(f"unexpected call on expired deadline: {req.diff}")
+
+        def _make_ctx(
+            max_calls: int, deadline_seconds: int = 300
+        ) -> V6FreshAnalysisContext:
+            return V6FreshAnalysisContext(
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                pr_title="Deadline pause rerun command PR",
+                base_sha=BASE_SHA,
+                merge_base_sha=BASE_SHA,
+                head_sha=HEAD_A,
+                inventory_sha256=inv_sha,
+                inventory=inventory,
+                non_text_changes=(),
+                policy_digest=policy_digest,
+                configuration_digest=config_digest,
+                max_provider_calls=max_calls,
+                planned_batches=batches,
+                all_expected_hunk_ids=hunk_ids,
+                sub_hunks_by_parent={},
+                combined_diff_sha256=canonical_sha256(combined_diff),
+                provider_name="openai-compatible",
+                model_name="gpt-4o-mini",
+                service=_DeadlineAdvancingSvc(),
+                review_deadline_seconds=deadline_seconds,
+            )
+
+        def _handle_app(call: dict[str, Any]) -> tuple[int, Any, Any]:
+            if call["method"] == "PATCH" and call["path"].startswith(
+                f"/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}/comments/"
+            ):
+                cid = int(call["path"].rsplit("/", 1)[-1])
+                for comment in pr.comments:
+                    if comment["id"] == cid:
+                        comment.update(call["body"])
+                        return 200, {"X-RateLimit-Remaining": "4995"}, dict(comment)
+                return 404, {}, {}
+            return pr.handle_app(call)
+
+        engine = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                broker_app_transport=_ScriptedTransport(_handle_app),
+            ),
+            now_fn=lambda: current_now[0],
+            sleeper=lambda _s: None,
+            broker_fence_verifier=_fence_verifier,
+            mutation_bound=MutationSanityBound(max_writes=64),
+        )
+        op1 = f"v6:{REPO_ID}:{PR_NUMBER}:pull_request:81"
+        owner1 = _make_owner_record(
+            slot_key=SLOT_REM,
+            generation=1,
+            lease_epoch=1,
+            operation_id=op1,
+            pr_head_sha=HEAD_A,
+        )
+        out1 = engine.recover_and_publish(
+            _make_recovery_request(
+                operation_id=op1,
+                event=GitHubEventKind.PULL_REQUEST,
+                review_remaining=False,
+                context_loader=lambda: _make_ctx(1),
+                generation=1,
+                owner_marker=owner1,
+            )
+        )
+        self.assertIsInstance(out1, RecoveryHold)
+
+        adv_rec = pr.add_comment("ReviewSensei progress placeholder", is_app=True)
+        adv_cid = int(adv_rec["id"])
+        op2 = f"v6:{REPO_ID}:{PR_NUMBER}:remaining:82"
+        owner2 = _make_owner_record(
+            slot_key=SLOT_REM,
+            generation=2,
+            lease_epoch=2,
+            operation_id=op2,
+            pr_head_sha=HEAD_A,
+        )
+        req = replace(
+            _make_recovery_request(
+                operation_id=op2,
+                event=GitHubEventKind.ISSUE_COMMENT,
+                review_remaining=True,
+                context_loader=lambda: _make_ctx(4, deadline_seconds=10),
+                generation=2,
+                owner_marker=owner2,
+            ),
+            advisory_comment_id=adv_cid,
+        )
+        paused = engine.recover_and_publish(req)
+        self.assertIsInstance(paused, RecoveryPaused)
+        assert isinstance(paused, RecoveryPaused)
+        self.assertEqual(paused.reason, "deadline_exceeded")
+        self.assertEqual(paused.rerun_command, "@reviewsensei review remaining")
+        adv_body = next(c["body"] for c in pr.comments if c["id"] == adv_cid)
+        self.assertIn("rerun `@reviewsensei review remaining`", adv_body)
+        self.assertNotIn("@reviewsensei verify", adv_body)
