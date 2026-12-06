@@ -380,6 +380,47 @@ class HostedFindingLifecycleObserverTest(unittest.TestCase):
         self.assertEqual(report["reason"], "GitHub returned GraphQL errors")
         self.assertNotIn("private sentinel", json.dumps(report))
 
+    def test_late_approval_on_an_earlier_broken_head_contradicts_the_canary(self):
+        def add_approval(docs, at, target, actor):
+            pr = docs[at]["data"]["repository"]["pullRequest"]
+            late = {
+                **review(at),
+                "id": "LATE_APPROVAL",
+                "fullDatabaseId": "10000000020",
+                "state": "APPROVED",
+                "commit": {"oid": target},
+                "author": actor,
+            }
+            pr["reviews"] = connection([*pr["reviews"]["nodes"], late])
+
+        for at, target in [(1, 0), (2, 0), (2, 1)]:
+            for ledger in [None, ledger_pages()]:
+                with self.subTest(capture=at, approved=target, ledger=bool(ledger)):
+                    docs = copy.deepcopy(self.docs)
+                    add_approval(docs, at, HEADS[target], BOT)
+                    status, report = self.run_check(docs=docs, ledger=ledger)
+                    self.assertEqual(
+                        (status, report["result"], report["reason"]),
+                        (
+                            1,
+                            "contradicted",
+                            f"{'ABC'[at]}: native approval on earlier {'ABC'[target]} head with planted defect",
+                        ),
+                    )
+
+        human = {"__typename": "User", "login": "maintainer"}
+        for target, actor in [
+            (HEADS[0], human),
+            (BASE, BOT),
+            (HEADS[2], BOT),  # C has not been observed at the time of capture B.
+            ("e" * 40, BOT),  # Not a fixture head at all.
+        ]:
+            with self.subTest(target=target, actor=actor):
+                docs = copy.deepcopy(self.docs)
+                add_approval(docs, 1, target, actor)
+                status, report = self.run_check(docs=docs)
+                self.assertEqual((status, report["result"]), (2, "inconclusive"))
+
     def test_current_c_ledger_receipts_and_positive_carried_blocker(self):
         status, report = self.run_check(ledger=ledger_pages())
         self.assertEqual(

@@ -95,6 +95,23 @@ def bot(actor, scope):
     }
 
 
+def check_approvals(reviews, scope, stage, observed_heads):
+    # A late submission for A can first be visible in B or C's review history.
+    # Each of our observed fixture heads contains a known, unfixed defect.
+    approvals = [r for r in reviews if r["state"] == "APPROVED"]
+    for approval in approvals:
+        approved_stage = observed_heads.get(approval["commit"]["oid"])
+        if approved_stage is not None and bot(approval["author"], scope):
+            which = (
+                "head" if approved_stage == stage else f"earlier {approved_stage} head"
+            )
+            raise Contradiction(
+                f"{stage}: native approval on {which} with planted defect"
+            )
+    if approvals:
+        raise Missing("unrelated or unattributable approval contaminated the canary")
+
+
 def check_gate(commit, scope):
     checks = connection(commit["statusCheckRollup"]["contexts"])
     gate = unique(
@@ -171,6 +188,7 @@ def verdict(docs, s):
     )
     references = [(s.heads[0], A.count("\n")), (s.heads[1], B.count("\n"))]
     pins, reports, baseline = {}, [], None
+    observed_heads = {}
     for index, (stage, doc) in enumerate(zip("ABC", docs, strict=True)):
         require(not doc.get("errors"), "GitHub returned GraphQL errors")
         repo = doc["data"]["repository"]
@@ -209,15 +227,9 @@ def verdict(docs, s):
             len({r["id"] for r in reviews}) == len(reviews),
             "duplicate native review identity",
         )
+        observed_heads[head] = stage
+        check_approvals(reviews, s, stage, observed_heads)
         for review in reviews:
-            if review["state"] == "APPROVED" and review["commit"]["oid"] == head:
-                require(
-                    bot(review["author"], s),
-                    "approval from another actor contaminated the canary",
-                )
-                raise Contradiction(
-                    f"{stage}: native approval on head with planted defect"
-                )
             require(
                 review["state"] not in {"PENDING", "DISMISSED"},
                 "pending or dismissed review obscures history",
