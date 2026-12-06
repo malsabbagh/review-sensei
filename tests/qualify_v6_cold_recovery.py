@@ -256,6 +256,97 @@ class InstalledColdRecovery(InstalledPRCase):
         ):
             self.assertEqual(job["pr"][key], prior["pr"][key], key)
 
+    def assert_order_limit_blocks(self, job, head):
+        self.assertEqual((job["rc"], job["outcome"]["status"]), (0, "completed"))
+        (review,) = job["pr"]["reviews"]
+        self.assertEqual((review["commit_id"], review["state"]), (head, "COMMENTED"))
+        (inline,) = job["pr"]["review_comments"]
+        self.assertIn(D, inline["body"])
+        self.assertEqual(inline["original_commit_id"], head)
+        (check,) = job["pr"]["check_runs"]
+        self.assertEqual((check["head_sha"], check["conclusion"]), (head, "failure"))
+        self.assertNotIn("approval_review_id", job["outcome"])
+
+    def test_kill_after_validated_batch_before_assembled_result(self):
+        head = self.commit(WITH_BLOCKER, "Introduce a distinct order-limit defect")
+        killed = self.job(
+            head,
+            label="validated blocking batch stored, acknowledgment lost",
+            scenario={"findings": [finding(D, BLOCKER_LINE)]},
+            fault={"kill_after": "validated_batch_output"},
+        )
+        (output,) = self.selected(killed, BatchOutputRecord)
+        self.assert_ledger_cut(killed, output)
+        (dispatch,) = self.selected(killed, BatchDispatchRecord)
+        self.assertEqual(
+            (output.operation_id, output.plan_sha256, output.batch_id, output.attempt),
+            (
+                dispatch.operation_id,
+                dispatch.plan_sha256,
+                dispatch.batch_id,
+                dispatch.attempt,
+            ),
+        )
+        self.assertEqual(
+            [e["kind"] for e in self.model_calls(killed)],
+            ["infer_review", "infer_decision"],
+        )
+        self.assertEqual(output.provider_calls, 2)
+        self.assertEqual(output.decision_pass["status"], "complete")
+        self.assertEqual(self.selected(killed, UnresolvedResultRecord), [])
+        self.assertEqual(self.selected(killed, WriteIntentRecord), [])
+        self.assertFalse(killed["pr"]["reviews"] or killed["pr"]["check_runs"])
+
+        # A different runner, with no findings supplied to its provider: only the
+        # accepted batch on the PR can account for the blocking inline finding.
+        resumed = self.job(head, label="assemble from the accepted batch")
+        self.assertNotEqual(killed["pid"], resumed["pid"])
+        self.assert_order_limit_blocks(resumed, head)
+        self.assert_no_new_inference(resumed, output.provider_calls)
+        self.assertEqual(self.selected(resumed, BatchDispatchRecord), [dispatch])
+        self.assertEqual(self.selected(resumed, BatchOutputRecord), [output])
+        (comment,) = [c for c, r in self.durable(resumed["pr"]) if r == output]
+        self.assertEqual(comment["id"], killed["interrupted"]["id"])
+        self.assertTrue(verify_app_authored_record(comment, expected_app_id=APP_ID))
+        replay = self.job(head, label="repeat the delivery of the validated batch")
+        self.assertEqual((replay["rc"], replay["outcome"]["status"]), (0, "completed"))
+        self.assert_no_new_inference(replay, output.provider_calls)
+        self.assert_no_new_effects(replay, resumed)
+
+    def test_push_after_validated_clean_batch_requires_new_analysis(self):
+        killed = self.job(
+            self.first,
+            label="clean batch accepted before the push",
+            fault={"kill_after": "validated_batch_output"},
+        )
+        (old_output,) = self.selected(killed, BatchOutputRecord)
+        self.assert_ledger_cut(killed, old_output)
+        self.assertEqual(old_output.findings, ())
+        self.assertEqual(old_output.provider_calls, 1)
+        head = self.commit(WITH_BLOCKER, "Introduce a defect after the runner died")
+        current = self.job(
+            head,
+            label="review changed head after losing the old batch acknowledgment",
+            scenario={"findings": [finding(D, BLOCKER_LINE)]},
+        )
+        self.assert_order_limit_blocks(current, head)
+        self.assertNotEqual(current["pid"], killed["pid"])
+        self.assertEqual(
+            [e["kind"] for e in self.model_calls(current)],
+            ["infer_review", "infer_decision"],
+        )
+        self.assertEqual(current["outcome"]["operation_model_calls_total"], 2)
+        (result,) = self.selected(current, UnresolvedResultRecord)
+        self.assertEqual(result.pr_head_sha, head)
+        self.assertNotEqual(result.operation_id, old_output.operation_id)
+        (new_output,) = self.selected(
+            current, BatchOutputRecord, operation_id=result.operation_id
+        )
+        self.assertEqual(new_output.provider_calls, 2)
+        self.assertEqual(
+            self.selected(current, BatchOutputRecord), [old_output, new_output]
+        )
+
     def assert_recovered_saved_result(self, head, findings):
         killed = self.job(
             head,
