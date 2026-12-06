@@ -1715,11 +1715,36 @@ export class V6PrCoordinatorEngine {
     throw new Error("v6_lease_unauthorized_tuple");
   }
 
+  private async verifyOwnerAttestationPayload(
+    edge: VerifiedEdgeContext,
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    if (!isValidOwnerRecordShape(payload)) {
+      throw new Error("v6_lease_slot_continuity_unproved");
+    }
+    const validMac = await edge.crypto.verifyOwnerAttestation(
+      {
+        slot_key: payload.slot_key as string,
+        generation: payload.generation as number,
+        lease_epoch: payload.lease_epoch as number,
+        reservation_id: payload.reservation_id as string,
+        run_id: payload.run_id as string,
+        run_attempt: payload.run_attempt as number,
+        pr_head_sha: payload.pr_head_sha as string,
+        workflow_sha: payload.workflow_sha as string,
+      },
+      payload.coordinator_attestation_mac as string,
+    );
+    if (!validMac) {
+      throw new Error("v6_lease_slot_continuity_unproved");
+    }
+  }
+
   private async verifyLedgerComment(
     edge: VerifiedEdgeContext,
     pullRequest: number,
     commentId: number,
-    expectedSchema: "owner" | "hold" | "any",
+    expectedSchema: "owner" | "hold" | "hold_or_owner" | "any",
   ): Promise<{
     comment: LiveIssueComment;
     parsed: ParsedPrLedgerRecord;
@@ -1741,49 +1766,23 @@ export class V6PrCoordinatorEngine {
     }
     const schema = parsed.payload.schema;
     if (expectedSchema === "owner") {
-      if (!isValidOwnerRecordShape(parsed.payload)) {
-        throw new Error("v6_lease_slot_continuity_unproved");
-      }
-      const validMac = await edge.crypto.verifyOwnerAttestation(
-        {
-          slot_key: parsed.payload.slot_key as string,
-          generation: parsed.payload.generation as number,
-          lease_epoch: parsed.payload.lease_epoch as number,
-          reservation_id: parsed.payload.reservation_id as string,
-          run_id: parsed.payload.run_id as string,
-          run_attempt: parsed.payload.run_attempt as number,
-          pr_head_sha: parsed.payload.pr_head_sha as string,
-          workflow_sha: parsed.payload.workflow_sha as string,
-        },
-        parsed.payload.coordinator_attestation_mac as string,
-      );
-      if (!validMac) {
-        throw new Error("v6_lease_slot_continuity_unproved");
-      }
+      await this.verifyOwnerAttestationPayload(edge, parsed.payload);
     } else if (expectedSchema === "hold") {
       if (!isValidHoldRecordShape(parsed.payload)) {
         throw new Error("v6_lease_slot_continuity_unproved");
       }
+    } else if (expectedSchema === "hold_or_owner") {
+      if (schema === "reviewsensei:v6:hold:v1") {
+        if (!isValidHoldRecordShape(parsed.payload)) {
+          throw new Error("v6_lease_slot_continuity_unproved");
+        }
+      } else if (schema === "reviewsensei:v6:owner:v1") {
+        await this.verifyOwnerAttestationPayload(edge, parsed.payload);
+      } else {
+        throw new Error("v6_lease_slot_continuity_unproved");
+      }
     } else if (schema === "reviewsensei:v6:owner:v1") {
-      if (!isValidOwnerRecordShape(parsed.payload)) {
-        throw new Error("v6_lease_slot_continuity_unproved");
-      }
-      const validMac = await edge.crypto.verifyOwnerAttestation(
-        {
-          slot_key: parsed.payload.slot_key as string,
-          generation: parsed.payload.generation as number,
-          lease_epoch: parsed.payload.lease_epoch as number,
-          reservation_id: parsed.payload.reservation_id as string,
-          run_id: parsed.payload.run_id as string,
-          run_attempt: parsed.payload.run_attempt as number,
-          pr_head_sha: parsed.payload.pr_head_sha as string,
-          workflow_sha: parsed.payload.workflow_sha as string,
-        },
-        parsed.payload.coordinator_attestation_mac as string,
-      );
-      if (!validMac) {
-        throw new Error("v6_lease_slot_continuity_unproved");
-      }
+      await this.verifyOwnerAttestationPayload(edge, parsed.payload);
     } else if (schema === "reviewsensei:v6:intent:v1") {
       if (!isValidIntentRecordShape(parsed.payload)) {
         throw new Error("v6_lease_slot_continuity_unproved");
@@ -4970,7 +4969,7 @@ export class V6PrCoordinatorEngine {
         edge,
         pullRequest,
         holdCommentId,
-        "hold",
+        resolutionKind === "enter_reconcile" ? "hold_or_owner" : "hold",
       );
       holdRecord = verifiedHold.parsed;
       if (
@@ -4991,6 +4990,7 @@ export class V6PrCoordinatorEngine {
         rayId,
       });
     }
+    const resolvedFromOwnerRecord = holdRecord.payload.schema === "reviewsensei:v6:owner:v1";
 
     let verifiedAnchor: ParsedPrLedgerRecord | null = null;
     if (anchorCommentId !== undefined) {
@@ -5046,6 +5046,20 @@ export class V6PrCoordinatorEngine {
           return {
             kind: "done" as const,
             result: diagnosticResponse(409, "v6_lease_rollback_blocked", {
+              slotState: "HOLD",
+              rayId,
+            }),
+          };
+        }
+
+        if (
+          resolvedFromOwnerRecord &&
+          (slot.last_reason_code !== "v6_lease_hold" ||
+            (slot.owner_comment_id !== null && holdCommentId !== slot.owner_comment_id))
+        ) {
+          return {
+            kind: "done" as const,
+            result: diagnosticResponse(409, "v6_lease_slot_continuity_unproved", {
               slotState: "HOLD",
               rayId,
             }),

@@ -1836,6 +1836,16 @@ class V6PilotRunner:
             and not operation.review_remaining
             and not config.review_remaining
         )
+        same_head_review_remaining = (
+            config.event == GitHubEventKind.ISSUE_COMMENT
+            and config.analyze_fresh_pr
+            and resume is None
+            and operation is not None
+            and operation.operation == "review"
+            and (operation.review_remaining or config.review_remaining)
+            and operation.head_sha == config.head_sha
+            and not explicit_full_rescan
+        )
         inspect_held_predecessor = (
             current_state == "HOLD"
             and slot_status.last_reason_code
@@ -1849,6 +1859,11 @@ class V6PilotRunner:
                 or (
                     explicit_full_rescan
                     and slot_status.owner_head_sha == config.head_sha
+                )
+                or (
+                    same_head_review_remaining
+                    and slot_status.owner_head_sha == config.head_sha
+                    and slot_status.last_reason_code == "v6_lease_hold"
                 )
             )
         )
@@ -2158,12 +2173,22 @@ class V6PilotRunner:
                 if (
                     takeover_recon.prior_analysis_hold_comment_id is not None
                     or explicit_full_rescan
+                    or same_head_review_remaining
                 ) and operation is not None:
                     operation.verify()
                 if inspect_held_predecessor:
                     hold_cid = takeover_recon.prior_analysis_hold_comment_id
+                    resolve_cid = (
+                        hold_cid
+                        if hold_cid is not None
+                        else (
+                            takeover_recon.old_owner_comment_id
+                            if not takeover_recon.unresolved_holds
+                            else None
+                        )
+                    )
                     if (
-                        hold_cid is None
+                        resolve_cid is None
                         or not token_cleared
                         or slot_status.last_reason_code != "v6_lease_hold"
                         or anchor_comment_id is None
@@ -2182,7 +2207,7 @@ class V6PilotRunner:
                     transition = self.coordinator.resolve_hold(
                         slot_key=slot_key,
                         generation=current_generation,
-                        hold_record_comment_id=hold_cid,
+                        hold_record_comment_id=resolve_cid,
                         resolution_kind="enter_reconcile",
                         anchor_comment_id=anchor_comment_id,
                     )
