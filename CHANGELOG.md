@@ -2,6 +2,78 @@
 
 ## Unreleased
 
+## 0.9.3 - 2026-12-06
+
+Changes since [v0.9.2](https://github.com/malsabbagh/review-sensei/releases/tag/v0.9.2), from [783f4ff2ec936f92efcb40891fcb98d8b19706c7](https://github.com/malsabbagh/review-sensei/commit/783f4ff2ec936f92efcb40891fcb98d8b19706c7) through [e63a2e86c876f4855413862ebaef402bdf4e8d62](https://github.com/malsabbagh/review-sensei/commit/e63a2e86c876f4855413862ebaef402bdf4e8d62).
+
+Previous annotated tag object: `d34081574c8c13f593fa2853642bbdfdea41e8f1`.
+
+- docs: record released v0.9.2 ([9c7508e1592e4483cf4ba9802675ffe0e72f05dd](https://github.com/malsabbagh/review-sensei/commit/9c7508e1592e4483cf4ba9802675ffe0e72f05dd)).
+- Qualify v6 recovery after accepted GitHub writes \(\#245\) \(\#599\) ([a044bea61c183e1004e1e6478c89c05c4e169661](https://github.com/malsabbagh/review-sensei/commit/a044bea61c183e1004e1e6478c89c05c4e169661)).
+- Fence automatic v6 thread resolution against the live PR head \(\#598\) ([85df4189869b162c359b3da53110ff3da5de20fd](https://github.com/malsabbagh/review-sensei/commit/85df4189869b162c359b3da53110ff3da5de20fd)).
+- Qualify multi-file throttle recovery and report unverified spend honestly \(\#601\) ([136788e8787f832b4505e5668b3ab7d91bbbb0d1](https://github.com/malsabbagh/review-sensei/commit/136788e8787f832b4505e5668b3ab7d91bbbb0d1)).
+- Clarify standard v6 onboarding and preserve copied npm commands \(\#602\) ([0d167d0142a965b1cad600436b9adca9ee105beb](https://github.com/malsabbagh/review-sensei/commit/0d167d0142a965b1cad600436b9adca9ee105beb)).
+- Qualify released v6 and rehearse installed writer handoff \(\#600\) ([6a9c4ad1250a34af8ca3a58675b8988841d127a7](https://github.com/malsabbagh/review-sensei/commit/6a9c4ad1250a34af8ca3a58675b8988841d127a7)).
+- Add opt-in Ollama Cloud and OpenAI native decision APIs \(\#603\) ([9f6ce6507aa718cb447ba25ae069d1737c135e27](https://github.com/malsabbagh/review-sensei/commit/9f6ce6507aa718cb447ba25ae069d1737c135e27)).
+- Add opt-in Gemini review and native decisions \(\#604\) ([d8740da7a64901c644ca18ec46095bdc523cecd1](https://github.com/malsabbagh/review-sensei/commit/d8740da7a64901c644ca18ec46095bdc523cecd1)).
+- test\(providers\): qualify mixed review and decision credentials in core CLI \(\#605\) ([53225d7089e7dc983b0b91cda93603559005530f](https://github.com/malsabbagh/review-sensei/commit/53225d7089e7dc983b0b91cda93603559005530f)).
+- Check every published competitor before linking a v6 finding \(\#606\) ([fc3a604aa333a159dfc206793cc9b87d1b3ebcb1](https://github.com/malsabbagh/review-sensei/commit/fc3a604aa333a159dfc206793cc9b87d1b3ebcb1)).
+- Qualify same-head assessment and verify contention \(\#245\) \(\#607\) ([f12a97a7d3506d091fd6fce046f6e746d33ad136](https://github.com/malsabbagh/review-sensei/commit/f12a97a7d3506d091fd6fce046f6e746d33ad136)).
+- Let public site content reflow across narrow viewports \(\#611\) ([6f351ea84a56d40bebf2eceaee23c4ede99de8eb](https://github.com/malsabbagh/review-sensei/commit/6f351ea84a56d40bebf2eceaee23c4ede99de8eb)).
+- Verify V6 large-file hunks against exact Git blob lines \(\#610\) ([051186342024314be1937771042c64f41a175df5](https://github.com/malsabbagh/review-sensei/commit/051186342024314be1937771042c64f41a175df5)).
+- Keep complete setup instructions accessible before JavaScript \(\#609\) ([c43dca724df346f7b2c33d832430f5a7885ae3fb](https://github.com/malsabbagh/review-sensei/commit/c43dca724df346f7b2c33d832430f5a7885ae3fb)).
+- Withhold v6 reassessment when the current finding inventory is incomplete \(\#608\) ([7dc70fe4ad25b1811b6b6d27484bb53d4eb46a78](https://github.com/malsabbagh/review-sensei/commit/7dc70fe4ad25b1811b6b6d27484bb53d4eb46a78)).
+- Enable Ollama Cloud Clef decisions for this repository \(\#612\) ([91cc17ba6112237bd6e9833644a3c22372c3b11a](https://github.com/malsabbagh/review-sensei/commit/91cc17ba6112237bd6e9833644a3c22372c3b11a)).
+- Bind complete selected feedback to a v6 mention \(\#613\) ([2ee2bf01009a485cb53056a477ba624210e39cbb](https://github.com/malsabbagh/review-sensei/commit/2ee2bf01009a485cb53056a477ba624210e39cbb)).
+- test\(decisions\): freeze a Clef finding-equivalence benchmark \(\#614\) ([ef59837feb401300c269f55f242a09c390d3f438](https://github.com/malsabbagh/review-sensei/commit/ef59837feb401300c269f55f242a09c390d3f438)).
+- Fix v6 decision-only partial batches and same-head rescan recovery \(\#619\) ([02e66a7cf57aa0b54bcc43b6053b48ca699b705e](https://github.com/malsabbagh/review-sensei/commit/02e66a7cf57aa0b54bcc43b6053b48ca699b705e)).
+- Protect explicit runner choice during managed v6 migration \(\#617\) ([42b72d9e427a128b62577ee70b92ecc20eaae27e](https://github.com/malsabbagh/review-sensei/commit/42b72d9e427a128b62577ee70b92ecc20eaae27e)).
+- Point long GitHub throttle recovery to its original Actions job \(\#616\) ([53867fa7720e87a26daa7c5c6bcda6b48088c443](https://github.com/malsabbagh/review-sensei/commit/53867fa7720e87a26daa7c5c6bcda6b48088c443)).
+- Fix v6 prior analysis hold recovery for verify and command sub-operations \(\#620\) ([cc977e0912bf895d2824544c101c18eea090368a](https://github.com/malsabbagh/review-sensei/commit/cc977e0912bf895d2824544c101c18eea090368a)).
+- Allow exact-head reassessment of one pending v6 finding \(\#242\) \(\#618\) ([d4b8fd21ea3744b1fa3860c6eb22f2b0a82501b2](https://github.com/malsabbagh/review-sensei/commit/d4b8fd21ea3744b1fa3860c6eb22f2b0a82501b2)).
+- Require complete current Git evidence for V6 reassessment \(\#615\) ([49929474f5abf28eefcc3a079ba160c49051e8b3](https://github.com/malsabbagh/review-sensei/commit/49929474f5abf28eefcc3a079ba160c49051e8b3)).
+- Verify complete bounded V6 review publication and recovery \(\#241\) \(\#621\) ([8d9c7869c5d1f5e8c48bf01b824a1fe8046a1bea](https://github.com/malsabbagh/review-sensei/commit/8d9c7869c5d1f5e8c48bf01b824a1fe8046a1bea)).
+- Explain unprocessed decision candidates without retaining provider payloads \(\#622\) ([9fb3994452837642a8709076f090745138d2652b](https://github.com/malsabbagh/review-sensei/commit/9fb3994452837642a8709076f090745138d2652b)).
+- Continue untargeted V6 reassessment past unassessable findings \(\#623\) ([c176a6c202317cab3da1a4625754deaac639e846](https://github.com/malsabbagh/review-sensei/commit/c176a6c202317cab3da1a4625754deaac639e846)).
+- Reassess cross-file V6 findings with a bounded joint verdict \(\#624\) ([161cbf3b0df37ecf51369ffd1bab26a63d3e0d7c](https://github.com/malsabbagh/review-sensei/commit/161cbf3b0df37ecf51369ffd1bab26a63d3e0d7c)).
+- Accept bounded rounding in native Clef decisions \(\#628\) ([8d0b2d1215bb066910f15fe1415420e5e2a1e3b1](https://github.com/malsabbagh/review-sensei/commit/8d0b2d1215bb066910f15fe1415420e5e2a1e3b1)).
+- Make the CLI onboarding link reachable and secondary text readable \(\#629\) ([6a37cca123862f5bc0198bf0d93ec8e31389a4dc](https://github.com/malsabbagh/review-sensei/commit/6a37cca123862f5bc0198bf0d93ec8e31389a4dc)).
+- Qualify finding recovery across separate PR commits and review threads \(\#625\) ([413e4d5f702893c8bb32b0a1c099379a93fc1c03](https://github.com/malsabbagh/review-sensei/commit/413e4d5f702893c8bb32b0a1c099379a93fc1c03)).
+- Preserve paid reassessment accounting across V6 restarts \(\#626\) ([b2ce9dd3a401e64a8f28a4fdcdb6ba9aaa8d1dfb](https://github.com/malsabbagh/review-sensei/commit/b2ce9dd3a401e64a8f28a4fdcdb6ba9aaa8d1dfb)).
+- Verify original large finding baselines when a new commit arrives \(\#627\) ([99d4047a17b89323e30eb72de1c339660e1f50c1](https://github.com/malsabbagh/review-sensei/commit/99d4047a17b89323e30eb72de1c339660e1f50c1)).
+- Qualify v6 cold restart before a native PR write \(\#631\) ([e9945c5aadc0fe7ffa728bb6d405e21399e23f43](https://github.com/malsabbagh/review-sensei/commit/e9945c5aadc0fe7ffa728bb6d405e21399e23f43)).
+- Qualify installed v6 provider routing for reviews and mentions \(\#632\) ([915213ed2292a18398605bc7e12c6301081d7732](https://github.com/malsabbagh/review-sensei/commit/915213ed2292a18398605bc7e12c6301081d7732)).
+- Separate provider evidence by role and release surface \(\#633\) ([e1fab183da9819244cde817a1d5e28656dca2a16](https://github.com/malsabbagh/review-sensei/commit/e1fab183da9819244cde817a1d5e28656dca2a16)).
+- Grade blind Clef judgments separately from completion and blocker clearance \(\#634\) ([2a525b9a7541a201c9a741e4fd93d04a5166cc4d](https://github.com/malsabbagh/review-sensei/commit/2a525b9a7541a201c9a741e4fd93d04a5166cc4d)).
+- Resume validated V6 cross-file reassessment parts from the PR \(\#635\) ([913e64df8f48ddddf1afb4cc2136a2d65bd03d42](https://github.com/malsabbagh/review-sensei/commit/913e64df8f48ddddf1afb4cc2136a2d65bd03d42)).
+- Verify website support claims against retained release evidence \(\#636\) ([8864f20368e60cb13a9bfb31be8cb4b40335ec1d](https://github.com/malsabbagh/review-sensei/commit/8864f20368e60cb13a9bfb31be8cb4b40335ec1d)).
+- Explain and verify safe operator reruns after interrupted reassessment \(\#638\) ([ab2c1be205ad3d2c0211b23f3aa6d8da73d38ce6](https://github.com/malsabbagh/review-sensei/commit/ab2c1be205ad3d2c0211b23f3aa6d8da73d38ce6)).
+- Prepare hosted A/B/C proof for original finding resolution \(\#639\) ([61954c10e4c2e7666fbe8266f36b23871f85b22e](https://github.com/malsabbagh/review-sensei/commit/61954c10e4c2e7666fbe8266f36b23871f85b22e)).
+- Guide first-review troubleshooting without losing PR evidence \(\#637\) ([9560bc5187aa8819b97c39ab037a0910488fbdd5](https://github.com/malsabbagh/review-sensei/commit/9560bc5187aa8819b97c39ab037a0910488fbdd5)).
+- Pack V6 aggregate decisions by exact request size \(\#640\) ([eecfb17661a62dbda307b8f1c150c92216680672](https://github.com/malsabbagh/review-sensei/commit/eecfb17661a62dbda307b8f1c150c92216680672)).
+- Preserve verified finding cost and blockers across interrupted delivery \(\#641\) ([cc2b476a033281a89dd89064699cd12d687dc84e](https://github.com/malsabbagh/review-sensei/commit/cc2b476a033281a89dd89064699cd12d687dc84e)).
+- fix\(v6\): preserve findings across split publication boundaries \(\#642\) ([f9c6e5361459aecb7d61c574e86d7a24dcf2a6c6](https://github.com/malsabbagh/review-sensei/commit/f9c6e5361459aecb7d61c574e86d7a24dcf2a6c6)).
+- Fit V6 decision follow-up evidence within existing budgets \(\#643\) ([e5bd34e64016469ad9342532733047028bfcd456](https://github.com/malsabbagh/review-sensei/commit/e5bd34e64016469ad9342532733047028bfcd456)).
+- fix\(v6\): clear overridden carried-forward and superseded same-head threads \(\#644\) ([18d9ba1f56e8155bb9b463dd637a34d60688649e](https://github.com/malsabbagh/review-sensei/commit/18d9ba1f56e8155bb9b463dd637a34d60688649e)).
+- fix\(v6\): explain ambiguous batch dispatch holds \(\#646\) ([9f04aece6a39e1d5108c41581f605bed6a44a6a3](https://github.com/malsabbagh/review-sensei/commit/9f04aece6a39e1d5108c41581f605bed6a44a6a3)).
+- Match hosted file decisions to immutable per-file hunks \(\#648\) ([58e39e4b7211523820e0fad8abb523167e2b8c95](https://github.com/malsabbagh/review-sensei/commit/58e39e4b7211523820e0fad8abb523167e2b8c95)).
+- Keep same-path split sections as hunk evidence in hosted review \(\#647\) ([bf764603b7168a86506c80d23aaa724983c445ce](https://github.com/malsabbagh/review-sensei/commit/bf764603b7168a86506c80d23aaa724983c445ce)).
+- fix\(v6\): allow non-submission proof write on head-mismatch abort \(\#649\) ([a4ed7f3b9fc33dc629ae345660a37d576ee348f5](https://github.com/malsabbagh/review-sensei/commit/a4ed7f3b9fc33dc629ae345660a37d576ee348f5)).
+- feat\(budget\): raise max\_provider\_calls ceiling and repo config to 64 \(\#650\) ([ca767e1e76e6e95ea67dcb8b4965495ded2e652d](https://github.com/malsabbagh/review-sensei/commit/ca767e1e76e6e95ea67dcb8b4965495ded2e652d)).
+- fix\(v6\): count decision-only-partial batches in review status \(\#654\) ([baef8939398395bc5febdbe11cb26c52b2cecb96](https://github.com/malsabbagh/review-sensei/commit/baef8939398395bc5febdbe11cb26c52b2cecb96)).
+- fix\(v6\): allow accounted unverified batch hold recovery \(\#653\) ([818662aed1d3be0fdc8adc2ae8f3f9eefcea86e8](https://github.com/malsabbagh/review-sensei/commit/818662aed1d3be0fdc8adc2ae8f3f9eefcea86e8)).
+- fix\(diagnostics\): log fixed-vocabulary invalid\_provider\_output stage and reason \(\#655\) ([d4a77b6fa47e2b09c22ed0c4ecb2ce72e3eb79af](https://github.com/malsabbagh/review-sensei/commit/d4a77b6fa47e2b09c22ed0c4ecb2ce72e3eb79af)).
+- fix\(v6\): keep rescan-superseded same-head holds cleared for continuation \(\#656\) ([87362fc433c03ecde76bf06c74921d7c92bd572f](https://github.com/malsabbagh/review-sensei/commit/87362fc433c03ecde76bf06c74921d7c92bd572f)).
+- fix\(v6\): retry transient ledger reads and allow owner-anchored recovery for holdless slots \(\#658\) ([ae6b6f9dcbb1c6c3293fd463bb0a2e3dc1f7801d](https://github.com/malsabbagh/review-sensei/commit/ae6b6f9dcbb1c6c3293fd463bb0a2e3dc1f7801d)).
+- fix\(v6\): assemble cross-batch decision evidence and decouple triage packing \(\#652\) ([869273310d18f5bd4767943b081d61a823f4656c](https://github.com/malsabbagh/review-sensei/commit/869273310d18f5bd4767943b081d61a823f4656c)).
+- fix\(v6\): emit @reviewsensei review remaining on review\_remaining pause checkpoints \(\#659\) ([3f7097dddbd7a7359becf746d4de57bd23883aff](https://github.com/malsabbagh/review-sensei/commit/3f7097dddbd7a7359becf746d4de57bd23883aff)).
+- fix\(v6\): recover post-revocation orphaned write intents across head moves \(\#651\) ([df9ee146c3fe84565751e8d38616937c0b9f25e3](https://github.com/malsabbagh/review-sensei/commit/df9ee146c3fe84565751e8d38616937c0b9f25e3)).
+- refactor\(v6\): extract primary diff planner and prompt sizing into core \(\#645\) ([e63a2e86c876f4855413862ebaef402bdf4e8d62](https://github.com/malsabbagh/review-sensei/commit/e63a2e86c876f4855413862ebaef402bdf4e8d62)).
+
+## review-sensei-github 0.3.38 - 2026-12-06
+
+- Pin `review-sensei==0.9.3`.
+
 ## 0.9.2 - 2026-12-02
 
 Changes since [v0.9.1](https://github.com/malsabbagh/review-sensei/releases/tag/v0.9.1), from [e959963efeeb1893235e4169455d24a5e1c86af6](https://github.com/malsabbagh/review-sensei/commit/e959963efeeb1893235e4169455d24a5e1c86af6) through [34bebda11be7cd9648a7978e2ed1b4f8539f379a](https://github.com/malsabbagh/review-sensei/commit/34bebda11be7cd9648a7978e2ed1b4f8539f379a).

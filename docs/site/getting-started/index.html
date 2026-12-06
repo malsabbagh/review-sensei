@@ -163,7 +163,7 @@ ul.checks strong,ol.steps strong{color:#ece8de}
 <main id="main" tabindex="-1">
 <section class="hero">
   <div class="container">
-    <div class="eyebrow"><span class="dot"></span> <!-- release-installation:release-heading:start -->Release 0.9.2<!-- release-installation:release-heading:end --> · Three installation routes</div>
+    <div class="eyebrow"><span class="dot"></span> <!-- release-installation:release-heading:start -->Release 0.9.3<!-- release-installation:release-heading:end --> · Three installation routes</div>
     <h1>Get to your first review without guessing where code runs.</h1>
     <p class="lede">
       ReviewSensei is free, open-source software. Inference, GitHub Actions minutes, and self-hosted runner capacity are yours to provision.
@@ -331,7 +331,7 @@ github:
         <details><summary>Optional workstation diagnostics</summary>
         <p>The Actions workflow installs its own runtime. To inspect your local CLI in an activated Python virtual environment, run these commands.</p>
         <div class="command-wrap">
-          <pre class="command" id="cmd-actions-install"><!-- release-installation:actions-pip:start -->pip install review-sensei==0.9.2<!-- release-installation:actions-pip:end -->
+          <pre class="command" id="cmd-actions-install"><!-- release-installation:actions-pip:start -->pip install review-sensei==0.9.3<!-- release-installation:actions-pip:end -->
 review-sensei doctor --json</pre>
           <button class="copy" type="button" hidden data-copy="cmd-actions-install" aria-label="Copy package install commands">Copy</button>
         </div>
@@ -355,15 +355,15 @@ review-sensei doctor --json</pre>
         <div class="command-wrap">
           <pre class="command" id="cmd-cli-pip">python3 -m venv .venv
 source .venv/bin/activate
-<!-- release-installation:cli-pip:start -->python -m pip install review-sensei==0.9.2<!-- release-installation:cli-pip:end -->
+<!-- release-installation:cli-pip:start -->python -m pip install review-sensei==0.9.3<!-- release-installation:cli-pip:end -->
 review-sensei --version</pre>
           <button class="copy" type="button" hidden data-copy="cmd-cli-pip" aria-label="Copy pip install commands">Copy</button>
         </div>
         <div class="command-wrap">
-          <pre class="command" id="cmd-cli-npm"><!--email_off--><!-- release-installation:cli-npm:start -->npx --yes @reviewsensei/cli@0.9.2 --version
-npx --yes @reviewsensei/cli@0.9.2 prepare-diff \
+          <pre class="command" id="cmd-cli-npm"><!--email_off--><!-- release-installation:cli-npm:start -->npx --yes @reviewsensei/cli@0.9.3 --version
+npx --yes @reviewsensei/cli@0.9.3 prepare-diff \
   --repository . --base-ref main --head-ref HEAD --output pr.patch
-npx --yes @reviewsensei/cli@0.9.2 --diff pr.patch --format json --output review.json<!-- release-installation:cli-npm:end --><!--/email_off--></pre>
+npx --yes @reviewsensei/cli@0.9.3 --diff pr.patch --format json --output review.json<!-- release-installation:cli-npm:end --><!--/email_off--></pre>
           <button class="copy" type="button" hidden data-copy="cmd-cli-npm" aria-label="Copy npm launcher commands">Copy</button>
         </div>
         <p style="color:#a4a8a5">With the Python CLI installed, use your base branch in place of <code>main</code> if it differs. Both <code>doctor</code> and <code>plan</code> are offline: <code>plan</code> requires only <code>--diff</code> for a ready local preview (<code>--repository</code>, <code>--pull-request</code>, <code>--base-sha</code>, and <code>--head-sha</code> are optional). A fresh <code>review-sensei doctor --json</code> is expected to exit <code>2</code> with <code>package: pass</code> and <code>automation-admission: action</code> before any session ledger exists; a one-shot local review needs no ledger. See <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/diagnostics.md">session diagnostics</a> only for persistent multi-round local reviews.</p>
@@ -423,7 +423,7 @@ review-sensei plan --diff pr.patch --json</pre>
         <p>Check the event and author against the caller and the trusted <code>github.mentions</code> and <code>github.writes</code> settings. An unauthorized author or disabled conversation means no reply by design. For enabled conversations, use the <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/installation.md#canonical-mention-handle-and-caller-upgrades">documented handle and supported event</a>; the reply belongs on that PR or thread. Do not broaden fork or author permissions to force a response.</p>
       </section>
       <section id="review-cli"><h4>Local command or native platform package not found</h4>
-        <p>This guide targets <code><!-- release-installation:fallback-actions:start -->review-sensei 0.9.2<!-- release-installation:fallback-actions:end --></code>. Check <code>review-sensei --version</code> in the environment where you intend to review. Activate the intended Python environment and use the <a href="#cmd-cli-pip">pinned Python instructions</a> if needed. For <code><!--email_off--><!-- release-installation:fallback-cli:start -->@reviewsensei/cli@0.9.2<!-- release-installation:fallback-cli:end --><!--/email_off--></code>, match the <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/installation.md#from-npm-launcher">native platform, architecture and launcher versions</a>. A matching version verifies installation, not inference.</p>
+        <p>This guide targets <code><!-- release-installation:fallback-actions:start -->review-sensei 0.9.3<!-- release-installation:fallback-actions:end --></code>. Check <code>review-sensei --version</code> in the environment where you intend to review. Activate the intended Python environment and use the <a href="#cmd-cli-pip">pinned Python instructions</a> if needed. For <code><!--email_off--><!-- release-installation:fallback-cli:start -->@reviewsensei/cli@0.9.3<!-- release-installation:fallback-cli:end --><!--/email_off--></code>, match the <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/installation.md#from-npm-launcher">native platform, architecture and launcher versions</a>. A matching version verifies installation, not inference.</p>
       </section>
       <p id="review-cleanup"><strong>Stopping after the test?</strong> Follow the cleanup for <a href="#cleanup-app">the App</a>, <a href="#cleanup-actions">manual Actions</a>, or <a href="#cleanup-cli">the local CLI</a>. Removing that integration stops future activity through it; it does not erase earlier PR records, completed runs or provider records. Preserve the evidence needed for recovery.</p>
     </article>
@@ -440,7 +440,7 @@ review-sensei plan --diff pr.patch --json</pre>
       <article class="link-card"><h3>Security</h3><p>Trust boundaries and data handling.</p><a href="/security/">Security overview →</a></article>
       <article class="link-card"><h3>Providers</h3><p>Ollama local/cloud, OpenRouter, and CLI-only OpenAI-compatible presets.</p><a href="/providers/">Provider matrix →</a></article>
       <article class="link-card"><h3>Examples</h3><p>Portable GitHub Actions workflow.</p><a href="https://github.com/malsabbagh/review-sensei/tree/main/examples/github-actions">Workflow examples →</a></article>
-      <article class="link-card"><h3>Release info</h3><p><!-- release-installation:release-info:start -->Release 0.9.2<!-- release-installation:release-info:end --> release notes.</p><a href="https://github.com/malsabbagh/review-sensei/releases">Releases →</a></article>
+      <article class="link-card"><h3>Release info</h3><p><!-- release-installation:release-info:start -->Release 0.9.3<!-- release-installation:release-info:end --> release notes.</p><a href="https://github.com/malsabbagh/review-sensei/releases">Releases →</a></article>
       <article class="link-card"><h3>Installation guide</h3><p>Full install and workflow details.</p><a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/installation.md">Canonical install docs →</a></article>
       <article class="link-card"><h3>Data handling</h3><p>What leaves your repository.</p><a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/data-handling.md">Data handling →</a></article>
     </div>
