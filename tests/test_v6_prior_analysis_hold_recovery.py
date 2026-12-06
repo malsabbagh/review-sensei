@@ -1000,9 +1000,7 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
             payload_sha256="a" * 64,
             completed_at="2026-12-01T08:00:00Z",
         )
-        receipt1_cid = pr.add_comment(format_v6_record_marker(receipt1), is_app=True)[
-            "id"
-        ]
+        pr.add_comment(format_v6_record_marker(receipt1), is_app=True)
 
         class _HoldResolvableStore(_SimulatedCoordinatorStore):
             def opener(self, request: Any, timeout: float | None = None) -> Any:
@@ -1109,9 +1107,13 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         self.assertEqual(resolve_calls[0]["resolution_kind"], "enter_reconcile")
         self.assertEqual(resolve_calls[0]["anchor_comment_id"], owner1_cid)
 
-        # Negative: without clean_receipts (e.g. missing receipt), holdless v6_lease_reconciliation_evidence_invalid stays held without /resolve-hold.
-        pr.comments = [c for c in pr.comments if c["id"] != receipt1_cid]
-        dirty_store = _HoldResolvableStore(clock=lambda: now, pr=pr)
+        # Negative: without clean_receipts (missing receipt on an isolated PR), holdless v6_lease_reconciliation_evidence_invalid stays held without /resolve-hold or command execution.
+        dirty_pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        dirty_owner1_cid = dirty_pr.add_comment(
+            format_v6_record_marker(owner1), is_app=True
+        )["id"]
+        dirty_pr.add_comment(format_v6_record_marker(intent1), is_app=True)
+        dirty_store = _HoldResolvableStore(clock=lambda: now, pr=dirty_pr)
         dirty_store.state = "HOLD"
         dirty_store.last_reason_code = "v6_lease_reconciliation_evidence_invalid"
         dirty_store.token_cleared = True
@@ -1119,7 +1121,7 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         dirty_store.generation = dirty_store.lease_epoch = 1
         dirty_store.owner_head_sha = HEAD_A
         dirty_store.live_head_sha = HEAD_A
-        dirty_store.owner_comment_id = owner1_cid
+        dirty_store.owner_comment_id = dirty_owner1_cid
         dirty_runner = V6PilotRunner(
             coordinator=V6CoordinatorClient(
                 base_url="https://coordinator.invalid",
@@ -1127,12 +1129,17 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
                 opener=dirty_store.opener,
                 clock=lambda: now,
             ),
-            workflow_token_transport=_ScriptedTransport(pr.handle_wf),
-            app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
+            workflow_token_transport=_ScriptedTransport(dirty_pr.handle_wf),
+            app_transport_factory=lambda _g: _ScriptedTransport(dirty_pr.handle_app),
             clock=lambda: now,
         )
-        dirty_out = dirty_runner.run(cmd_config)
+        with patch.object(
+            dirty_runner,
+            "_execute_maintainer_command",
+        ) as dirty_cmd_mock:
+            dirty_out = dirty_runner.run(cmd_config)
         self.assertEqual(dirty_out.status, "hold")
+        dirty_cmd_mock.assert_not_called()
         self.assertFalse(
             any(
                 path == "/github/v6/lease/resolve-hold" for path, _ in dirty_store.calls

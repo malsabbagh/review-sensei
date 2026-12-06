@@ -6860,7 +6860,7 @@ describe("v6 resumable Gate 2 reconciliation", () => {
       expect(missingReads).toBe(3);
       const heldSlot = await store.getSlot(slotKey42);
       expect(heldSlot?.state).toBe("HOLD");
-      expect(heldSlot?.owner_comment_id).toBe(ownerId);
+      expect(heldSlot?.owner_comment_id).toBeNull();
     }
 
     // 3. Non-retryable github_issue_comment_forbidden fails in 1 attempt without retrying.
@@ -6902,6 +6902,47 @@ describe("v6 resumable Gate 2 reconciliation", () => {
       });
       expect(forbiddenAttempts).toBe(1);
       expect((await store.getSlot(slotKey42))?.state).toBe("HOLD");
+    }
+
+    // 4. Transient failures (null then broker_upstream_timeout) on ownerId (verifyReconciliationEvidence & anchor) and intentId recover on 3rd attempt.
+    for (const targetKind of ["owner", "intent", "anchor"] as const) {
+      const { env, engine, provider, store, slotKey42, ownerId, intentId, receiptId, opReview } =
+        await setupReconciling(`op-retry-transient-${targetKind}`);
+      const targetCid = targetKind === "intent" ? intentId : ownerId;
+      const baseIssueComment = provider.issueComment.bind(provider);
+      let attempts = 0;
+      provider.issueComment = async (repo, pr, cid) => {
+        if (cid === targetCid) {
+          attempts += 1;
+          if (attempts === 1) return null;
+          if (attempts === 2) throw new Error("broker_upstream_timeout");
+        }
+        return baseIssueComment(repo, pr, cid);
+      };
+      const res = await engine.handleCompleteReconcile(env, {
+        oidc_token: "oidc-run-1",
+        slot_key: slotKey42,
+        generation: 1,
+        reconciliation_outcome: "clean_receipts",
+        reconciliation_evidence: {
+          old_generation: 1,
+          old_owner_comment_id: targetKind === "anchor" ? null : ownerId,
+          intent_resolutions: [
+            {
+              operation_id: opReview,
+              intent_comment_id: intentId,
+              resolution: "receipt_present",
+              receipt_comment_id: receiptId,
+            },
+          ],
+        },
+        ...(targetKind === "anchor" ? { anchor_comment_id: ownerId } : {}),
+        head_sha: HEAD_SHA_1,
+      });
+      expect(res.status).toBe(200);
+      expect(res.body.state).toBe("IDLE");
+      expect(attempts).toBe(3);
+      expect((await store.getSlot(slotKey42))?.owner_comment_id).toBe(ownerId);
     }
   });
 });

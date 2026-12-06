@@ -1846,10 +1846,14 @@ class V6PilotRunner:
             and operation.head_sha == config.head_sha
             and not explicit_full_rescan
         )
+        # Maintainer commands (e.g. override, accept-coverage-uncertainty) do not set
+        # analyze_fresh_pr or review_remaining, and are restricted below to same-head
+        # v6_lease_reconciliation_evidence_invalid holds whose receipts are already clean.
         same_head_maintainer_command = (
             config.event == GitHubEventKind.ISSUE_COMMENT
             and resume is None
             and operation is not None
+            and operation.operation == "command"
             and _is_command_operation(config)
             and operation.head_sha == config.head_sha
         )
@@ -2200,11 +2204,23 @@ class V6PilotRunner:
                             == "clean_receipts"
                         )
                     )
+                    verified_owner_anchor_cid = (
+                        takeover_recon.old_owner_comment_id
+                        if (
+                            takeover_recon.old_owner_comment_id is not None
+                            and takeover_recon.old_owner_comment_id == anchor_comment_id
+                            and len(gen_owners) == 1
+                            and gen_owners[0].slot_key == slot_key
+                            and gen_owners[0].lease_epoch == current_epoch
+                            and gen_owners[0].pr_head_sha == slot_status.owner_head_sha
+                        )
+                        else None
+                    )
                     resolve_cid = (
                         hold_cid
                         if hold_cid is not None
                         else (
-                            takeover_recon.old_owner_comment_id
+                            verified_owner_anchor_cid
                             if not takeover_recon.unresolved_holds
                             and reconcilable_hold_reason
                             else None

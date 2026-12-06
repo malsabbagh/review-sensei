@@ -101,6 +101,9 @@ const VALID_V6_DIAGNOSTIC_CODES = new Set<V6DiagnosticCode>([
   "v6_lease_reconciliation_evidence_invalid",
 ]);
 
+// Deliberate allowlist of HOLD reasons eligible for owner-anchored HOLD -> RECONCILING
+// re-entry (never HOLD -> IDLE). Integrity holds such as v6_lease_escrow_lost and
+// v6_lease_revocation_uncertain are intentionally excluded.
 const OWNER_ANCHORED_RECONCILABLE_HOLD_CODES = new Set<V6DiagnosticCode>([
   "v6_lease_hold",
   "v6_lease_reconciliation_evidence_invalid",
@@ -4386,7 +4389,13 @@ export class V6PrCoordinatorEngine {
     let verifiedAnchor: ParsedPrLedgerRecord | null = null;
     if (anchorCommentId !== undefined) {
       try {
-        const verified = await this.verifyLedgerComment(edge, pullRequest, anchorCommentId, "any");
+        const verified = await this.verifyLedgerComment(
+          edge,
+          pullRequest,
+          anchorCommentId,
+          "any",
+          { retryOnTransient: true },
+        );
         verifiedAnchor = verified.parsed;
         assertRecordMatchesSlot(verifiedAnchor.payload, {
           slot_key: slotKey,
@@ -4715,11 +4724,6 @@ export class V6PrCoordinatorEngine {
         const held: SlotRecord = {
           ...latest,
           state: "HOLD",
-          owner_comment_id:
-            verifiedAnchor !== null
-              ? (anchorCommentId ?? latest.owner_comment_id)
-              : latest.owner_comment_id,
-          owner_record_sha256: verifiedAnchor?.sha256 ?? latest.owner_record_sha256,
           last_reason_code: verificationError as V6DiagnosticCode,
           reconcile_scan_cursor: null,
           updated_at_ms: this.clock.nowMs(),
@@ -5043,7 +5047,13 @@ export class V6PrCoordinatorEngine {
     let verifiedAnchor: ParsedPrLedgerRecord | null = null;
     if (anchorCommentId !== undefined) {
       try {
-        const verified = await this.verifyLedgerComment(edge, pullRequest, anchorCommentId, "any");
+        const verified = await this.verifyLedgerComment(
+          edge,
+          pullRequest,
+          anchorCommentId,
+          "any",
+          { retryOnTransient: true },
+        );
         verifiedAnchor = verified.parsed;
         if (
           verifiedAnchor.payload.slot_key !== undefined &&
