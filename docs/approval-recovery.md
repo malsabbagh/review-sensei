@@ -200,18 +200,21 @@ unknown accounting and an existing coordinator `HOLD` follow writer recovery.
 A legacy partial marker records call counts but cannot prove that a response
 was accounted for. A maintainer pause continues until a maintainer resumes the PR.
 
-With `v6_batch_unverified:deadline_exceeded`, the batch reached the shared
-review deadline with unverified coverage. A push to a different head can start
+With an accounted `v6_batch_unverified:<reason>` stop (for example
+`v6_batch_unverified:deadline_exceeded` or `v6_batch_unverified:invalid_provider_output`,
+excluding `v6_batch_unverified:unknown`), the batch stopped before producing verified
+coverage. A push to a different head (or a same-head explicit full rescan) can start
 a full review when the old App-authored plan accounts for every dispatch,
 the partial attempt matches the HOLD, and the writer reconciles its GitHub
 effects. The HOLD's `missing_evidence` must contain exactly
 `batch_attempt:<batch_id>:attempt:<attempt>:calls:<provider_calls>:status:partial`.
 The old operation must have a `partial` attempt with those values and the same
-deadline diagnostic. Each dispatch in that operation needs a matching charged
-outcome on the same plan. Its GitHub comment ID must precede the outcome's
-comment ID, which must precede the HOLD's. A missing or out-of-order record
-keeps the HOLD in place. The PR retains the old HOLD record and call history.
-Previously published open findings still apply on the new head.
+`v6_batch_unverified:<reason>` diagnostic. Each dispatch in that operation needs a matching
+charged outcome on the same plan. Its GitHub comment ID must precede the outcome's
+comment ID, which must precede the HOLD's. A missing or out-of-order record,
+`v6_batch_unverified:unknown`, or two-element masking keeps the HOLD in place. The PR
+retains the old HOLD record and call history. Previously published open findings still
+apply on the new head.
 
 When read-only analysis fails without a more specific diagnostic, the Actions
 summary names the stage, for example `v6_read_only_analysis_failed:merge_base`
