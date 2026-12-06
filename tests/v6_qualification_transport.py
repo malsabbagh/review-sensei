@@ -199,6 +199,7 @@ def _accepted_boundary(call, event):
     if event["kind"] != "issue_comment":
         return event.get("event", event["kind"])
     from review_sensei_github.v6_recovery_ledger import (
+        BatchOutputRecord,
         UnresolvedResultRecord,
         WriteIntentRecord,
         extract_v6_record_markers,
@@ -207,6 +208,8 @@ def _accepted_boundary(call, event):
     records = extract_v6_record_markers(call["body"]["body"], strict=False)
     if len(records) == 1:
         record = records[0]
+        if isinstance(record, BatchOutputRecord):
+            return "validated_batch_output"
         if isinstance(record, UnresolvedResultRecord):
             return "saved_result"
         if isinstance(record, WriteIntentRecord):
@@ -514,6 +517,7 @@ def run_installed(
             "check",
             "APPROVE",
             "resolve_thread",
+            "validated_batch_output",
             "saved_result",
             "intent:pr_review_publish",
             "intent:check_run",
