@@ -5055,7 +5055,8 @@ export class V6PrCoordinatorEngine {
         if (
           resolvedFromOwnerRecord &&
           (slot.last_reason_code !== "v6_lease_hold" ||
-            (slot.owner_comment_id !== null && holdCommentId !== slot.owner_comment_id))
+            slot.owner_comment_id === null ||
+            holdCommentId !== slot.owner_comment_id)
         ) {
           return {
             kind: "done" as const,

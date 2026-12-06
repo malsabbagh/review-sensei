@@ -6489,9 +6489,23 @@ describe("v6 resumable Gate 2 reconciliation", () => {
         code: "v6_lease_slot_continuity_unproved",
       });
 
-      const tamperedId = 9803;
       const slot = (await store.getSlot(slotKey42))!;
       await store.putSlot({ ...slot, owner_comment_id: null });
+      const nullOwnerRes = await engine.handleResolveHold(env, {
+        oidc_token: "oidc-run-2",
+        slot_key: slotKey42,
+        generation: 1,
+        hold_record_comment_id: ownerCommentId,
+        resolution_kind: "enter_reconcile",
+        anchor_comment_id: ownerCommentId,
+      });
+      expect(nullOwnerRes.status).toBe(409);
+      expect(nullOwnerRes.body.diagnostic).toMatchObject({
+        code: "v6_lease_slot_continuity_unproved",
+      });
+
+      const tamperedId = 9803;
+      await store.putSlot({ ...slot, owner_comment_id: tamperedId });
       provider.comments.set(
         tamperedId,
         await buildLedgerComment(crypto, {
