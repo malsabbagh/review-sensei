@@ -189,6 +189,7 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         current_head_sha: str = HEAD_B,
         operation_id: str = "op-gen8-head-b",
         fresh_pull_request_review: bool = True,
+        allow_same_head_rescan: bool = False,
     ) -> TakeoverReconciliationResult:
         ro_client = DualCredentialGitHubClient(
             workflow_token_transport=_ScriptedTransport(pr.handle_wf),
@@ -217,6 +218,7 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
             operation_id=operation_id,
             current_head_sha=current_head_sha,
             fresh_pull_request_review=fresh_pull_request_review,
+            allow_same_head_rescan=allow_same_head_rescan,
         )
 
     def test_v6_batch_continuation_unverified_zero_call_hold_clears_on_new_head(
@@ -463,6 +465,51 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
                 self.assertIsNone(recon.blocker)
                 self.assertEqual(recon.prior_analysis_hold_comment_id, hold_cid)
                 self.assertEqual(recon.unresolved_holds, ())
+
+    def test_accounted_unverified_invalid_provider_output_hold_allows_new_head_and_rescan(
+        self,
+    ) -> None:
+        # Exact PR #652 stop shape: 1 batch dispatched, 1 partial attempt with 2 calls
+        # and v6_batch_unverified:invalid_provider_output before the HOLD record.
+        pr, slot_key, hold_cid, _attempt, _ = self._setup_prior_hold_pr(
+            attempt_status="partial",
+            attempt_calls=2,
+            attempt_diagnostic="v6_batch_unverified:invalid_provider_output",
+            hold_reason_code="v6_batch_unverified:invalid_provider_output",
+        )
+        recon_new_head = self._reconcile_takeover(pr, slot_key=slot_key)
+        self.assertIsNone(recon_new_head.blocker)
+        self.assertEqual(recon_new_head.prior_analysis_hold_comment_id, hold_cid)
+        self.assertEqual(recon_new_head.unresolved_holds, ())
+
+        # Same-head explicit full rescan is allowed while same-head non-rescan stays held.
+        recon_same_head = self._reconcile_takeover(
+            pr, slot_key=slot_key, current_head_sha=HEAD_A
+        )
+        self.assertEqual(recon_same_head.blocker, "unresolved_durable_hold")
+        self.assertIsNone(recon_same_head.prior_analysis_hold_comment_id)
+
+        recon_rescan = self._reconcile_takeover(
+            pr,
+            slot_key=slot_key,
+            current_head_sha=HEAD_A,
+            allow_same_head_rescan=True,
+        )
+        self.assertIsNone(recon_rescan.blocker)
+        self.assertEqual(recon_rescan.prior_analysis_hold_comment_id, hold_cid)
+        self.assertEqual(recon_rescan.unresolved_holds, ())
+
+        # Missing/out-of-order dispatch or attempt stays held.
+        pr_missing, slot_missing, _, _, _ = self._setup_prior_hold_pr(
+            include_attempt=False,
+            attempt_status="partial",
+            attempt_calls=2,
+            attempt_diagnostic="v6_batch_unverified:invalid_provider_output",
+            hold_reason_code="v6_batch_unverified:invalid_provider_output",
+        )
+        recon_missing = self._reconcile_takeover(pr_missing, slot_key=slot_missing)
+        self.assertEqual(recon_missing.blocker, "unresolved_durable_hold")
+        self.assertIsNone(recon_missing.prior_analysis_hold_comment_id)
 
     def test_deadline_hold_requires_prior_completed_output_from_the_same_plan(
         self,
@@ -745,12 +792,23 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
                 {},
             ),
             (
-                "unverified accounting v6_batch_unverified stays held",
+                "unverified accounting v6_batch_unverified:unknown stays held",
+                {
+                    "attempt_status": "partial",
+                    "attempt_calls": 2,
+                    "attempt_diagnostic": "v6_batch_unverified:unknown",
+                    "hold_reason_code": "v6_batch_unverified:unknown",
+                },
+                {},
+            ),
+            (
+                "conflicting BatchOutputRecord fails closed for invalid_provider_output hold",
                 {
                     "attempt_status": "partial",
                     "attempt_calls": 2,
                     "attempt_diagnostic": "v6_batch_unverified:invalid_provider_output",
                     "hold_reason_code": "v6_batch_unverified:invalid_provider_output",
+                    "extra_records": (conflicting_output,),
                 },
                 {},
             ),

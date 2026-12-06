@@ -505,6 +505,11 @@ _NON_ANALYSIS_HOLD_BLOCKERS = frozenset(
 )
 
 _UNVERIFIED_BATCH_DEADLINE = "v6_batch_unverified:deadline_exceeded"
+_ACCOUNTED_UNVERIFIED_BATCH_HOLD_REASONS = frozenset(
+    f"v6_batch_unverified:{reason}"
+    for reason in PARTIAL_BATCH_REASONS
+    if reason != "unknown"
+)
 _COMMAND_OWNER_OPERATION_RE = re.compile(
     r"^(v6:[1-9][0-9]*:[1-9][0-9]*):command:[1-9][0-9]*$"
 )
@@ -543,7 +548,7 @@ _TARGETED_REASSESSMENT_PLAN_DIAGNOSTICS = frozenset(
 
 _ANALYSIS_STOP_HOLD_REASON_CODES = frozenset(
     {
-        _UNVERIFIED_BATCH_DEADLINE,
+        *_ACCOUNTED_UNVERIFIED_BATCH_HOLD_REASONS,
         "v6_batch_incomplete_coverage",
         "ambiguous_batch_inference_outcome",
         "review_provider_call_budget_exhausted",
@@ -677,8 +682,8 @@ class _CollectedLedger:
             )
         ):
             return False
-        if hold.reason_code == _UNVERIFIED_BATCH_DEADLINE:
-            return self._accounted_deadline_hold(hold)
+        if hold.reason_code in _ACCOUNTED_UNVERIFIED_BATCH_HOLD_REASONS:
+            return self._accounted_unverified_batch_hold(hold)
         plans = [
             p
             for p in self.batch_plans
@@ -796,7 +801,7 @@ class _CollectedLedger:
             )
         return False
 
-    def _accounted_deadline_hold(self, hold: DurableHoldRecord) -> bool:
+    def _accounted_unverified_batch_hold(self, hold: DurableHoldRecord) -> bool:
         """Prove the old dispatches stopped without granting credit for partial coverage."""
         stopped = next(
             (
