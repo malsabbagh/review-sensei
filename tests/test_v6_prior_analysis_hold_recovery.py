@@ -745,6 +745,400 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         )
         self.assertEqual(recon_cmd_only.blocker, "unresolved_durable_hold")
 
+    def test_pilot_runner_review_remaining_resolves_holdless_v6_lease_hold_via_owner_anchor(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_recovery_engine import RecoveryCompleted
+
+        now = 1_764_200_000.0
+        gen1_op = f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A[:12]}:pr_review_publish"
+        pr, slot_key, _hold1_cid, _attempt, _ = self._setup_prior_hold_pr(
+            operation_id=gen1_op,
+            live_head_sha=HEAD_A,
+            attempt_status="partial",
+            attempt_calls=2,
+            attempt_diagnostic="v6_batch_unverified:invalid_provider_output",
+            hold_reason_code="v6_batch_unverified:invalid_provider_output",
+        )
+        rescan_gen2_op = f"v6:{REPO_ID}:{PR_NUMBER}:rescan:1001"
+        owner_gen2 = _make_owner_record(
+            slot_key=slot_key,
+            operation_id=rescan_gen2_op,
+            generation=2,
+            lease_epoch=2,
+            pr_head_sha=HEAD_A,
+        )
+        owner2_cid = pr.add_comment(format_v6_record_marker(owner_gen2), is_app=True)[
+            "id"
+        ]
+        plan2, plan2_sha, prompts2 = _build_batch_plan(
+            operation_id=rescan_gen2_op,
+            head_sha=HEAD_A,
+            batch_ids=("batch-000-111111111111",),
+        )
+        pr.add_comment(format_v6_record_marker(plan2), is_app=True)
+        pr.add_comment(
+            format_v6_record_marker(
+                BatchDispatchRecord(
+                    record_id=f"batch-dispatch:{rescan_gen2_op}:batch-000-111111111111:1",
+                    operation_id=rescan_gen2_op,
+                    generation=2,
+                    batch_id="batch-000-111111111111",
+                    attempt=1,
+                    plan_sha256=plan2_sha,
+                    prompt_sha256=prompts2["batch-000-111111111111"],
+                )
+            ),
+            is_app=True,
+        )
+        pr.add_comment(
+            format_v6_record_marker(
+                BatchOutputRecord(
+                    record_id=f"batch-output:{rescan_gen2_op}:batch-000-111111111111:1",
+                    operation_id=rescan_gen2_op,
+                    batch_id="batch-000-111111111111",
+                    plan_sha256=plan2_sha,
+                    hunk_ids_reviewed=("src/batch-000-111111111111.py#h0",),
+                    findings=(),
+                    summary="Batch 0 ok",
+                    provider="fixture",
+                    review_status="complete",
+                )
+            ),
+            is_app=True,
+        )
+
+        class _HoldResolvableStore(_SimulatedCoordinatorStore):
+            def opener(self, request: Any, timeout: float | None = None) -> Any:
+                import json
+                from urllib.parse import urlsplit
+
+                if urlsplit(request.full_url).path == "/github/v6/lease/resolve-hold":
+                    payload = json.loads(request.data.decode("utf-8"))
+                    self.calls.append(("/github/v6/lease/resolve-hold", payload))
+                    self.state = "RECONCILING"
+                    return self._json(
+                        200,
+                        {
+                            "slot_key": self.slot_key,
+                            "state": self.state,
+                            "generation": self.generation,
+                            "lease_epoch": self.lease_epoch,
+                        },
+                    )
+                return super().opener(request, timeout=timeout)
+
+        def make_store(reason: str = "v6_lease_hold") -> _HoldResolvableStore:
+            st = _HoldResolvableStore(clock=lambda: now, pr=pr)
+            st.state = "HOLD"
+            st.last_reason_code = reason
+            st.token_cleared = True
+            st.drain_revocation_outcome = "204"
+            st.generation = st.lease_epoch = 2
+            st.owner_head_sha = HEAD_A
+            st.live_head_sha = HEAD_A
+            st.owner_comment_id = owner2_cid
+            return st
+
+        remaining_op = f"v6:{REPO_ID}:{PR_NUMBER}:rescan:1002"
+        config = V6PilotRunConfig(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            operation_id=remaining_op,
+            workflow_sha=WORKFLOW_SHA,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            analyze_fresh_pr=True,
+            review_remaining=True,
+            workflow_operation=WorkflowOperation(
+                HEAD_A,
+                "review",
+                lambda: None,
+                source_id="1002",
+                review_remaining=True,
+                full_rescan=False,
+            ),
+        )
+
+        # Negative: non-v6_lease_hold HOLD reason must stay held without /resolve-hold.
+        wrong_reason_store = make_store("v6_lease_escrow_lost")
+        wrong_runner = V6PilotRunner(
+            coordinator=V6CoordinatorClient(
+                base_url="https://coordinator.invalid",
+                oidc_token_provider=lambda: "fixture",
+                opener=wrong_reason_store.opener,
+                clock=lambda: now,
+            ),
+            workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+            app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
+            clock=lambda: now,
+        )
+        wrong_out = wrong_runner.run(config)
+        self.assertEqual(wrong_out.status, "hold")
+        self.assertEqual(wrong_out.diagnostic, "v6_lease_escrow_lost")
+        self.assertFalse(
+            any(
+                path == "/github/v6/lease/resolve-hold"
+                for path, _ in wrong_reason_store.calls
+            )
+        )
+
+        # Positive: v6_lease_hold with no gen-2 hold:v1 resolves via owner2_cid and proceeds.
+        store = make_store("v6_lease_hold")
+        runner = V6PilotRunner(
+            coordinator=V6CoordinatorClient(
+                base_url="https://coordinator.invalid",
+                oidc_token_provider=lambda: "fixture",
+                opener=store.opener,
+                clock=lambda: now,
+            ),
+            workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+            app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
+            clock=lambda: now,
+        )
+
+        def _fake_recover_and_publish(
+            _self: Any, req: Any, **_kwargs: Any
+        ) -> RecoveryCompleted:
+            gen3_owner = _make_owner_record(
+                slot_key=req.slot_key,
+                operation_id=req.operation_id,
+                generation=req.generation,
+                lease_epoch=req.ownership_proof.writer_epoch,
+                pr_head_sha=HEAD_A,
+            )
+            gen3_owner_cid = pr.add_comment(
+                format_v6_record_marker(gen3_owner), is_app=True
+            )["id"]
+            receipt = CompletionReceiptRecord(
+                record_id=f"receipt:{remaining_op}:3",
+                operation_id=remaining_op,
+                writer_epoch=3,
+                github_effect_id="rev-3",
+                payload_sha256="0" * 64,
+                completed_at="2026-12-01T08:00:00Z",
+            )
+            receipt_cid = pr.add_comment(format_v6_record_marker(receipt), is_app=True)[
+                "id"
+            ]
+            return RecoveryCompleted(
+                operation_id=remaining_op,
+                pr_head_sha=HEAD_A,
+                receipt=receipt,
+                github_effect_id="rev-3",
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                owner_comment_id=gen3_owner_cid,
+                receipt_comment_id=receipt_cid,
+                model_calls_started=1,
+                operation_model_calls_total=1,
+            )
+
+        with patch.object(
+            V6RecoveryEngine,
+            "recover_and_publish",
+            autospec=True,
+            side_effect=_fake_recover_and_publish,
+        ):
+            out = runner.run(config)
+        self.assertEqual(out.status, "completed")
+        resolve_calls = [
+            payload
+            for path, payload in store.calls
+            if path == "/github/v6/lease/resolve-hold"
+        ]
+        self.assertEqual(len(resolve_calls), 1)
+        self.assertEqual(resolve_calls[0]["hold_record_comment_id"], owner2_cid)
+        self.assertEqual(resolve_calls[0]["resolution_kind"], "enter_reconcile")
+        self.assertEqual(resolve_calls[0]["anchor_comment_id"], owner2_cid)
+
+    def test_pilot_runner_same_head_command_resolves_clean_holdless_evidence_invalid_only(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_recovery_engine import RecoveryCompleted
+
+        now = 1_764_200_000.0
+        pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        slot_key = build_v6_slot_key(
+            host="github.com",
+            app_id=APP_ID,
+            installation_id=INSTALLATION_ID,
+            base_repo_id=REPO_ID,
+            pr_number=PR_NUMBER,
+        )
+        gen1_op = f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A[:12]}:pr_review_publish"
+        owner1 = _make_owner_record(
+            slot_key=slot_key,
+            operation_id=gen1_op,
+            generation=1,
+            lease_epoch=1,
+            pr_head_sha=HEAD_A,
+        )
+        owner1_cid = pr.add_comment(format_v6_record_marker(owner1), is_app=True)["id"]
+        intent1 = WriteIntentRecord(
+            record_id=f"intent:{gen1_op}:1",
+            operation_id=gen1_op,
+            writer_epoch=1,
+            pr_head_sha=HEAD_A,
+            effect_kind="pr_review_publish",
+            payload_sha256="a" * 64,
+            target_digest="b" * 64,
+            generation=1,
+            target_location=f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews",
+        )
+        pr.add_comment(format_v6_record_marker(intent1), is_app=True)
+        receipt1 = CompletionReceiptRecord(
+            record_id=f"receipt:{gen1_op}:1",
+            operation_id=gen1_op,
+            writer_epoch=1,
+            github_effect_id=6001,
+            payload_sha256="a" * 64,
+            completed_at="2026-12-01T08:00:00Z",
+        )
+        receipt1_cid = pr.add_comment(format_v6_record_marker(receipt1), is_app=True)[
+            "id"
+        ]
+
+        class _HoldResolvableStore(_SimulatedCoordinatorStore):
+            def opener(self, request: Any, timeout: float | None = None) -> Any:
+                import json
+                from urllib.parse import urlsplit
+
+                if urlsplit(request.full_url).path == "/github/v6/lease/resolve-hold":
+                    payload = json.loads(request.data.decode("utf-8"))
+                    self.calls.append(("/github/v6/lease/resolve-hold", payload))
+                    self.state = "RECONCILING"
+                    return self._json(
+                        200,
+                        {
+                            "slot_key": self.slot_key,
+                            "state": self.state,
+                            "generation": self.generation,
+                            "lease_epoch": self.lease_epoch,
+                        },
+                    )
+                return super().opener(request, timeout=timeout)
+
+        cmd_op = f"v6:{REPO_ID}:{PR_NUMBER}:command:2001"
+        cmd_config = V6PilotRunConfig(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            operation_id=cmd_op,
+            workflow_sha=WORKFLOW_SHA,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            analyze_fresh_pr=False,
+            workflow_operation=WorkflowOperation(
+                HEAD_A,
+                "command",
+                lambda: None,
+                source_id=2001,
+                command_body="@reviewsensei override RS-123456 acceptable risk",
+                command_actor="maintainer",
+            ),
+        )
+
+        # Positive: clean_receipts on v6_lease_reconciliation_evidence_invalid resolves via owner1_cid and executes command.
+        clean_store = _HoldResolvableStore(clock=lambda: now, pr=pr)
+        clean_store.state = "HOLD"
+        clean_store.last_reason_code = "v6_lease_reconciliation_evidence_invalid"
+        clean_store.token_cleared = True
+        clean_store.drain_revocation_outcome = "204"
+        clean_store.generation = clean_store.lease_epoch = 1
+        clean_store.owner_head_sha = HEAD_A
+        clean_store.live_head_sha = HEAD_A
+        clean_store.owner_comment_id = owner1_cid
+
+        clean_runner = V6PilotRunner(
+            coordinator=V6CoordinatorClient(
+                base_url="https://coordinator.invalid",
+                oidc_token_provider=lambda: "fixture",
+                opener=clean_store.opener,
+                clock=lambda: now,
+            ),
+            workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+            app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
+            clock=lambda: now,
+        )
+        fake_outcome = RecoveryCompleted(
+            operation_id=cmd_op,
+            pr_head_sha=HEAD_A,
+            receipt=None,
+            github_effect_id=None,
+            reconciled_from_existing_effect=False,
+            used_pr_resident_result=False,
+            model_calls_started=0,
+            operation_model_calls_total=0,
+        )
+        with patch.object(
+            clean_runner,
+            "_execute_maintainer_command",
+            return_value=(
+                fake_outcome,
+                "completed",
+                None,
+                None,
+                [],
+                True,
+                None,
+                None,
+                (),
+                None,
+            ),
+        ) as cmd_mock:
+            out = clean_runner.run(cmd_config)
+        self.assertEqual(out.status, "completed", out)
+        cmd_mock.assert_called_once()
+        resolve_calls = [
+            payload
+            for path, payload in clean_store.calls
+            if path == "/github/v6/lease/resolve-hold"
+        ]
+        self.assertEqual(len(resolve_calls), 1)
+        self.assertEqual(resolve_calls[0]["hold_record_comment_id"], owner1_cid)
+        self.assertEqual(resolve_calls[0]["resolution_kind"], "enter_reconcile")
+        self.assertEqual(resolve_calls[0]["anchor_comment_id"], owner1_cid)
+
+        # Negative: without clean_receipts (e.g. missing receipt), holdless v6_lease_reconciliation_evidence_invalid stays held without /resolve-hold.
+        pr.comments = [c for c in pr.comments if c["id"] != receipt1_cid]
+        dirty_store = _HoldResolvableStore(clock=lambda: now, pr=pr)
+        dirty_store.state = "HOLD"
+        dirty_store.last_reason_code = "v6_lease_reconciliation_evidence_invalid"
+        dirty_store.token_cleared = True
+        dirty_store.drain_revocation_outcome = "204"
+        dirty_store.generation = dirty_store.lease_epoch = 1
+        dirty_store.owner_head_sha = HEAD_A
+        dirty_store.live_head_sha = HEAD_A
+        dirty_store.owner_comment_id = owner1_cid
+        dirty_runner = V6PilotRunner(
+            coordinator=V6CoordinatorClient(
+                base_url="https://coordinator.invalid",
+                oidc_token_provider=lambda: "fixture",
+                opener=dirty_store.opener,
+                clock=lambda: now,
+            ),
+            workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+            app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
+            clock=lambda: now,
+        )
+        dirty_out = dirty_runner.run(cmd_config)
+        self.assertEqual(dirty_out.status, "hold")
+        self.assertFalse(
+            any(
+                path == "/github/v6/lease/resolve-hold" for path, _ in dirty_store.calls
+            )
+        )
+
     def test_deadline_hold_requires_prior_completed_output_from_the_same_plan(
         self,
     ) -> None:
