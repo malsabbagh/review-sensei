@@ -173,6 +173,7 @@ DEFAULT_MUTATION_SANITY_MAX_WRITES = 16
 DEFAULT_CLOCK_MARGIN_MS = 300_000
 DEFAULT_MAX_NATIVE_REVIEW_BODY_BYTES = 65_536
 DEFAULT_MAX_NATIVE_REVIEW_INLINE_COMMENTS = 50
+REVIEW_REMAINING_RERUN_COMMAND = "@reviewsensei review remaining"
 _PR_SCOPED_PATH_RE = re.compile(
     r"^/repos/([^/]+)/([^/]+)/(pulls|issues)/([1-9][0-9]*)(?:/|$)"
 )
@@ -3588,6 +3589,7 @@ class V6RecoveryEngine:
         reason: str,
         now_epoch: float,
         github_throttled: bool = False,
+        rerun_command: str = MAINTAINER_RERUN_COMMAND,
     ) -> tuple[AdvisoryProgressHint, bool]:
         current_hint = guard.to_advisory_hint()
         if request.advisory_comment_id is None:
@@ -3608,7 +3610,7 @@ class V6RecoveryEngine:
             if github_throttled
             else (
                 f"ReviewSensei paused ({reason}); "
-                f"rerun `{MAINTAINER_RERUN_COMMAND}` after {int(resume_after_epoch)}."
+                f"rerun `{rerun_command}` after {int(resume_after_epoch)}."
             )
         )
         try:
@@ -7901,6 +7903,7 @@ class V6RecoveryEngine:
                             resume_after_epoch=now_ep,
                             reason=exhaustion,
                             now_epoch=now_ep,
+                            rerun_command=REVIEW_REMAINING_RERUN_COMMAND,
                         )
                         raise _ThrottlePausedSignal(
                             RecoveryPaused(
@@ -7908,7 +7911,7 @@ class V6RecoveryEngine:
                                 resume_after_epoch=now_ep,
                                 checkpoint_state=checkpoint_hint,
                                 reason=exhaustion,
-                                rerun_command=MAINTAINER_RERUN_COMMAND,
+                                rerun_command=REVIEW_REMAINING_RERUN_COMMAND,
                                 reused_prior_durable_state=reused,
                                 model_calls_started=calls_started_this_run,
                             )
@@ -8164,6 +8167,7 @@ class V6RecoveryEngine:
                             resume_after_epoch=now_ep,
                             reason=attempt_blocker,
                             now_epoch=now_ep,
+                            rerun_command=REVIEW_REMAINING_RERUN_COMMAND,
                         )
                         raise _ThrottlePausedSignal(
                             RecoveryPaused(
@@ -8171,7 +8175,7 @@ class V6RecoveryEngine:
                                 resume_after_epoch=now_ep,
                                 checkpoint_state=checkpoint_hint,
                                 reason=attempt_blocker,
-                                rerun_command=MAINTAINER_RERUN_COMMAND,
+                                rerun_command=REVIEW_REMAINING_RERUN_COMMAND,
                                 reused_prior_durable_state=reused,
                                 model_calls_started=run_calls,
                             )
