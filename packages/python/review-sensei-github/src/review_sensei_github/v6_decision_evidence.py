@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from review_sensei.decision_provider import digest as decision_digest
 from review_sensei.diff import DiffFileRecord, DiffHunk, analyze_diff
+from review_sensei.errors import ReviewInputError
 from review_sensei.models import ReviewComment
 
 from .v6_recovery_ledger import canonical_sha256
+
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -50,6 +54,7 @@ class OriginalHunkEvidence:
     text: str
     sha256: str
     fragments: tuple[SplitHunkFragmentSpec, ...] = ()
+    malformed_fragment_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -210,7 +215,11 @@ def _index_verified_batches(
             else:
                 parent_id, frag_idx = frag_info
                 orig = file_ev.hunks_by_id.get(parent_id)
-                if orig is None or not orig.fragments:
+                if orig is None:
+                    return _VerifiedBatchPool({}, {}, "split_hunk_parent_mismatch")
+                if orig.malformed_fragment_ids:
+                    return _VerifiedBatchPool({}, {}, "split_hunk_fragment_unparseable")
+                if not orig.fragments:
                     return _VerifiedBatchPool({}, {}, "split_hunk_parent_mismatch")
                 if not 0 <= frag_idx < len(orig.fragments):
                     return _VerifiedBatchPool({}, {}, "split_hunk_incomplete")
@@ -262,6 +271,8 @@ def _index_verified_batches(
 
 def _validate_split_hunk_partition(orig: OriginalHunkEvidence) -> str | None:
     """Verify exact parent identity, contiguous indices, ranges, and partition completeness."""
+    if orig.malformed_fragment_ids:
+        return "split_hunk_fragment_unparseable"
     frags = orig.fragments
     if not frags:
         return "split_hunk_incomplete"
@@ -551,12 +562,29 @@ def build_authenticated_file_evidence_index(
             inv_by_path[path] = entry
 
     frags_by_parent: dict[str, list[SplitHunkFragmentSpec]] = {}
+    malformed_by_parent: dict[str, list[str]] = {}
     for frag_id, parent_id, sub_idx, sub_count, patch_text in fragment_units:
-        frag_analysis = analyze_diff(patch_text, allow_incomplete=True)
+        try:
+            frag_analysis = analyze_diff(patch_text, allow_incomplete=True)
+        except ReviewInputError as exc:
+            _LOGGER.warning(
+                "skipping unparseable split-hunk fragment %s for parent %s: %s",
+                frag_id,
+                parent_id,
+                exc,
+            )
+            malformed_by_parent.setdefault(parent_id, []).append(frag_id)
+            continue
         if (
             not frag_analysis.file_records
             or len(frag_analysis.file_records[0].hunks) != 1
         ):
+            _LOGGER.warning(
+                "skipping unparseable split-hunk fragment %s for parent %s",
+                frag_id,
+                parent_id,
+            )
+            malformed_by_parent.setdefault(parent_id, []).append(frag_id)
             continue
         frag_rec = frag_analysis.file_records[0]
         frag_hunk = frag_rec.hunks[0]
@@ -612,6 +640,7 @@ def build_authenticated_file_evidence_index(
                 text=hunk.text,
                 sha256=_compute_piece_sha256(hunk.text),
                 fragments=ordered_frags,
+                malformed_fragment_ids=tuple(malformed_by_parent.get(hid, ())),
             )
         empty_diff_unit_id: str | None = None
         if not rec.hunks:

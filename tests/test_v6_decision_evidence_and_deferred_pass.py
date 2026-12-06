@@ -22,6 +22,7 @@ from review_sensei_github.v6_decision_evidence import (
     verify_and_assemble_candidate_evidence,
 )
 from review_sensei_github.v6_deferred_decision import (
+    _compute_initial_window,
     build_deferred_origin_record,
     deferred_decision_prefix,
     run_deferred_decision_pass,
@@ -1871,6 +1872,384 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
             out_paid.batch_results[1].decision_pass["unprocessed_reasons"],
             {"invalid_response": 1},
         )
+
+    def test_malformed_split_fragment_and_deferred_window_hardening(self) -> None:
+        """Unparseable fragments, invalid orig_dp, reservation subtraction, route_limit verify, and v_sha binding."""
+        # 1) Unparseable split fragment surfaces explicit split_hunk_fragment_unparseable error.
+        split_diff = (
+            "diff --git a/src/split_mod.py b/src/split_mod.py\n"
+            "--- a/src/split_mod.py\n+++ b/src/split_mod.py\n"
+            "@@ -1,2 +1,10 @@\n"
+            "-old1\n-old2\n" + "".join(f"+line_{i} = {i}\n" for i in range(10))
+        )
+        split_rec = analyze_materialized_file_diff(split_diff).file_records[0]
+        parent_id = _compute_hunk_id("src/split_mod.py", split_rec.hunks[0])
+        snap = EvidenceSnapshot("o/r", 1, MERGE_BASE_SHA, HEAD_A)
+        parts = subdivide_hunk(
+            split_rec,
+            split_rec.hunks[0],
+            snap,
+            admit=lambda p: len(p.patch.encode()) <= 260,
+        )
+        self.assertGreaterEqual(len(parts), 2)
+        malformed_units = [
+            (f"{parent_id}#s0", parent_id, 0, len(parts), "not a unified diff"),
+            *(
+                (f"{parent_id}#s{idx}", parent_id, idx, len(parts), part.patch)
+                for idx, part in enumerate(parts[1:], start=1)
+            ),
+        ]
+        bad_idx = build_authenticated_file_evidence_index(
+            base_sha=MERGE_BASE_SHA,
+            head_sha=HEAD_A,
+            file_records=[(split_rec, (parent_id,))],
+            inventory=(
+                {
+                    "path": "src/split_mod.py",
+                    "status": "modified",
+                    "disposition": "text",
+                    "hunk_ids": [parent_id],
+                },
+            ),
+            fragment_units=malformed_units,
+        )
+        self.assertEqual(
+            bad_idx["src/split_mod.py"].hunks_by_id[parent_id].malformed_fragment_ids,
+            (f"{parent_id}#s0",),
+        )
+        bad_covs = tuple(
+            AuthenticatedBatchCoverage(
+                f"fb-{idx}",
+                "p" * 64,
+                MERGE_BASE_SHA,
+                HEAD_A,
+                (frag_id,),
+                (frag_id,),
+                patch,
+                True,
+            )
+            for idx, (frag_id, _p, _i, _n, patch) in enumerate(malformed_units[1:])
+        )
+        bad_assembled = verify_and_assemble_candidate_evidence(
+            candidates=[
+                (
+                    "c0000",
+                    ReviewComment(
+                        path="src/split_mod.py",
+                        line=None,
+                        side="FILE",
+                        body="Split file finding.",
+                        blocking=True,
+                    ),
+                )
+            ],
+            evidence_index=bad_idx,
+            completed_batches=bad_covs,
+            expected_plan_sha256="p" * 64,
+            expected_base_sha=MERGE_BASE_SHA,
+            expected_head_sha=HEAD_A,
+        )
+        self.assertEqual(
+            bad_assembled["c0000"].provenance_reason,
+            "split_hunk_fragment_unparseable",
+        )
+
+        # 2) Missing/non-int orig_dp accounting fails closed instead of silently opening full window.
+        settings = _decision_settings()
+        clef = _RecordingClefAdapter(settings)
+        rev = _DummyReviewProvider()
+        service = ReviewService(
+            rev,
+            stages=(Stage("review", "Review {diff}", ("summary", "comments")),),
+            budget=ResourceBudget.create(max_provider_calls=64),
+            decision_provider=clef,
+            decision_configuration=settings,
+        )
+        ctx, plan_sha = _build_two_batch_split_context(service=service)
+        coord_path = "deploy/cloudflare/src/v6-pr-coordinator.ts"
+        b0_res = ReviewResult(
+            "B0",
+            (),
+            "cloud-ollama",
+            review_status="complete",
+            decision_pass=_make_sample_dp((), status="complete"),
+        )
+        b1_comment = (
+            ReviewComment(
+                path=coord_path, line=None, side="FILE", body="FILE c0.", blocking=True
+            ),
+        )
+        bad_dp = _make_sample_dp(
+            b1_comment,
+            calls=1,
+            input_bytes=100,
+            output_bytes=10,
+            output_reserved=50,
+            elapsed_ms=20,
+            unprocessed_indices=(0,),
+            unprocessed_reason="analysis_incomplete",
+        )
+        bad_dp["calls"] = "1"  # non-int must not coerce silently
+        self.assertIsNone(
+            _compute_initial_window(
+                orig_dp=bad_dp,
+                settings=settings,
+                remaining_review_calls=40,
+                verify_deadline_ms=1_900_000,
+                origin_deadline_ms=1_060_000,
+            )
+        )
+        bad_res = ReviewResult(
+            "B1",
+            b1_comment,
+            "cloud-ollama",
+            review_status="partial",
+            decision_pass=_make_sample_dp(
+                b1_comment,
+                calls=1,
+                input_bytes=100,
+                output_bytes=10,
+                output_reserved=50,
+                elapsed_ms=20,
+                unprocessed_indices=(0,),
+                unprocessed_reason="analysis_incomplete",
+            ),
+            decision_origin_provenance=_make_origin_provenance(
+                b1_comment,
+                deadline_ms=1_060_000,
+                unprocessed_reasons={0: (False, "analysis_incomplete")},
+            ),
+        )
+        object.__setattr__(bad_res, "decision_pass", bad_dp)
+        parts_invalid: list[ReassessmentPartRecord] = []
+        out_invalid = run_deferred_decision_pass(
+            context=ctx,
+            plan_sha256=plan_sha,
+            operation_id="op-invalid-orig-dp",
+            batch_results=(b0_res, bad_res),
+            outputs_by_id=None,
+            remaining_review_calls=40,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_005.0,
+            existing_parts=parts_invalid,
+            persist_part=lambda r: parts_invalid.append(r) or len(parts_invalid),
+        )
+        self.assertEqual(
+            out_invalid.hold_blocker, "v6_deferred_decision_checkpoint_unverified"
+        )
+        self.assertEqual(clef.requests, [])
+
+        # 3) Output reservation subtraction: pre_output + (pre_reserved - pre_output) must not double-count.
+        clef.requests.clear()
+        clef.next_choice = "continue"
+        clef.evidence_choice = "supported"
+        valid_res = ReviewResult(
+            "B1",
+            b1_comment,
+            "cloud-ollama",
+            review_status="partial",
+            decision_pass=_make_sample_dp(
+                b1_comment,
+                calls=1,
+                input_bytes=500,
+                output_bytes=8_000,
+                output_reserved=12_000,
+                elapsed_ms=100,
+                unprocessed_indices=(0,),
+                unprocessed_reason="analysis_incomplete",
+            ),
+            decision_origin_provenance=_make_origin_provenance(
+                b1_comment,
+                deadline_ms=1_060_000,
+                unprocessed_reasons={0: (False, "analysis_incomplete")},
+            ),
+        )
+        parts_res: list[ReassessmentPartRecord] = []
+        # total_output_limit=16_000 allows 4_000 more unreserved bytes (8_000 + 4_000_reserved + 4_000_next = 16_000),
+        # whereas double-counting would make 8_000 + 12_000 > 16_000 (0 remaining_response_bytes).
+        out_res = run_deferred_decision_pass(
+            context=ctx,
+            plan_sha256=plan_sha,
+            operation_id="op-no-double-reserve",
+            batch_results=(b0_res, valid_res),
+            outputs_by_id=None,
+            remaining_review_calls=40,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_005.0,
+            existing_parts=parts_res,
+            persist_part=lambda r: parts_res.append(r) or len(parts_res),
+            total_output_limit=16_000,
+        )
+        self.assertEqual(out_res.new_calls, 1)
+        self.assertEqual(out_res.batch_results[1].decision_pass["status"], "complete")
+
+        # 4) Verify-further replay + verify_model binding + failed verification empty candidate_updates.
+        clef_vf = _RecordingClefAdapter(
+            settings,
+            next_choice="verify_further",
+            evidence_choice="insufficient_evidence",
+        )
+
+        class _BoundedVerifyProvider(_DummyReviewProvider):
+            allow_model_override = False
+
+            def complete(self, request: Any) -> ProviderResponse:
+                self.calls.append(request)
+                payload = json.loads(request.prompt)
+                return ProviderResponse(
+                    text=canonical(
+                        {
+                            c["candidate_id"]: {
+                                "outcome": self.outcome,
+                                "evidence_sha256": [
+                                    e["sha256"] for e in c["evidence"][:8]
+                                ],
+                            }
+                            for c in payload["candidates"]
+                        }
+                    ),
+                    provider=self.name,
+                    model=self.model,
+                )
+
+        rev_vf = _BoundedVerifyProvider()
+        svc_vf = ReviewService(
+            rev_vf,
+            stages=(Stage("review", "Review {diff}", ("summary", "comments")),),
+            budget=ResourceBudget.create(max_provider_calls=64),
+            decision_provider=clef_vf,
+            decision_configuration=settings,
+        )
+        ctx_vf, plan_vf = _build_two_batch_split_context(service=svc_vf)
+        parts_vf: list[ReassessmentPartRecord] = []
+        out_vf = run_deferred_decision_pass(
+            context=ctx_vf,
+            plan_sha256=plan_vf,
+            operation_id="op-verify-binding",
+            batch_results=(b0_res, valid_res),
+            outputs_by_id=None,
+            remaining_review_calls=40,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_005.0,
+            existing_parts=parts_vf,
+            persist_part=lambda r: parts_vf.append(r) or len(parts_vf),
+        )
+        self.assertEqual(out_vf.new_calls, 2)
+        self.assertEqual(len(rev_vf.calls), 1)
+        self.assertEqual(rev_vf.calls[0].model, rev_vf.model)
+        v_intents = [
+            p
+            for p in parts_vf
+            if p.part_payload.get("kind") == "intent"
+            and p.part_payload.get("request_kind") == "verification"
+        ]
+        self.assertEqual(len(v_intents), 1)
+        self.assertEqual(v_intents[0].part_payload["model"], rev_vf.model)
+        self.assertEqual(v_intents[0].part_payload["max_output_tokens"], 1024)
+
+        # Replay decision outcome with verify_further when total_input_limit < evidence size
+        # still verifies because verification packets use max(route_limit, prompt_cap).
+        dec_parts_only = [
+            p
+            for p in parts_vf
+            if p.part_payload.get("kind") in {"origin", "window"}
+            or p.part_payload.get("request_kind") == "decision"
+        ]
+        # Replace verify provider with failing one to check candidate_updates == [] on failed verify.
+        rev_fail = _DummyReviewProvider()
+        rev_fail.allow_model_override = False
+        rev_fail.complete = lambda _req: (_ for _ in ()).throw(
+            ValueError("bad verification payload")
+        )  # type: ignore[method-assign]
+        svc_fail = ReviewService(
+            rev_fail,
+            stages=(Stage("review", "Review {diff}", ("summary", "comments")),),
+            budget=ResourceBudget.create(max_provider_calls=64),
+            decision_provider=clef_vf,
+            decision_configuration=settings,
+        )
+        ctx_fail, plan_fail = _build_two_batch_split_context(service=svc_fail)
+        # Re-run cleanly with failing verify provider to inspect failed v_outcome payload.
+        parts_fail: list[ReassessmentPartRecord] = []
+        out_vfail = run_deferred_decision_pass(
+            context=ctx_fail,
+            plan_sha256=plan_fail,
+            operation_id="op-verify-fail-empty-updates",
+            batch_results=(b0_res, valid_res),
+            outputs_by_id=None,
+            remaining_review_calls=40,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_005.0,
+            existing_parts=parts_fail,
+            persist_part=lambda r: parts_fail.append(r) or len(parts_fail),
+        )
+        v_outcomes_fail = [
+            p
+            for p in parts_fail
+            if p.part_payload.get("kind") == "outcome"
+            and p.part_payload.get("request_kind") == "verification"
+        ]
+        self.assertEqual(len(v_outcomes_fail), 1)
+        self.assertEqual(v_outcomes_fail[0].part_payload["status"], "failed")
+        self.assertEqual(v_outcomes_fail[0].part_payload["candidate_updates"], [])
+        self.assertEqual(
+            out_vfail.batch_results[1].decision_pass["candidates"][0]["action"],
+            "human_review",
+        )
+        self.assertEqual(
+            out_vfail.batch_results[1].decision_pass["candidates"][0]["verification"],
+            "unavailable",
+        )
+        # Replay decision outcome with verify_further:
+        # - If total_input_limit < evidence bytes, candidate must NOT be stranded as verify_further.
+        too_tight_parts = list(dec_parts_only)
+        rev_vf.calls.clear()
+        out_too_tight = run_deferred_decision_pass(
+            context=ctx_vf,
+            plan_sha256=plan_vf,
+            operation_id="op-verify-binding",
+            batch_results=(b0_res, valid_res),
+            outputs_by_id=None,
+            remaining_review_calls=39,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_006.0,
+            existing_parts=too_tight_parts,
+            persist_part=lambda r: too_tight_parts.append(r) or len(too_tight_parts),
+            total_input_limit=10_000,
+        )
+        self.assertEqual(out_too_tight.new_calls, 0)
+        self.assertEqual(
+            out_too_tight.batch_results[1].decision_pass["candidates"][0]["action"],
+            "human_review",
+        )
+        self.assertEqual(
+            out_too_tight.batch_results[1].decision_pass["candidates"][0][
+                "verification"
+            ],
+            "unavailable",
+        )
+
+        # - With enough total_input_limit for prompt, verify_further proceeds and completes cleanly.
+        tight_replay_parts = list(dec_parts_only)
+        rev_vf.calls.clear()
+        out_tight = run_deferred_decision_pass(
+            context=ctx_vf,
+            plan_sha256=plan_vf,
+            operation_id="op-verify-binding",
+            batch_results=(b0_res, valid_res),
+            outputs_by_id=None,
+            remaining_review_calls=39,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_006.0,
+            existing_parts=tight_replay_parts,
+            persist_part=lambda r: (
+                tight_replay_parts.append(r) or len(tight_replay_parts)
+            ),
+            total_input_limit=60_000,
+        )
+        self.assertEqual(out_tight.new_calls, 1)
+        self.assertEqual(len(rev_vf.calls), 1)
+        self.assertEqual(out_tight.batch_results[1].decision_pass["status"], "complete")
 
 
 if __name__ == "__main__":

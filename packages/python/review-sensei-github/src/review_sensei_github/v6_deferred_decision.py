@@ -198,8 +198,9 @@ def _originating_output_proof(
     )
 
 
-def _origin_binding(
+def _batch_checkpoint_binding(
     *,
+    kind: str,
     plan_sha256: str,
     context: V6FreshAnalysisContext,
     settings: DecisionConfiguration,
@@ -207,9 +208,14 @@ def _origin_binding(
     orig_output_record_id: str,
     orig_output_sha256: str,
 ) -> str:
+    """Compute domain-separated checkpoint binding for an origin or window record.
+
+    Keeping ``kind`` distinct prevents origin and window checkpoints sharing
+    identical inputs from colliding or substituting for one another on replay.
+    """
     return canonical_sha256(
         {
-            "kind": "deferred-decision-origin-v1",
+            "kind": kind,
             "plan_sha256": plan_sha256,
             "base_sha": context.base_sha,
             "merge_base_sha": context.merge_base_sha,
@@ -224,6 +230,26 @@ def _origin_binding(
     )
 
 
+def _origin_binding(
+    *,
+    plan_sha256: str,
+    context: V6FreshAnalysisContext,
+    settings: DecisionConfiguration,
+    batch_id: str,
+    orig_output_record_id: str,
+    orig_output_sha256: str,
+) -> str:
+    return _batch_checkpoint_binding(
+        kind="deferred-decision-origin-v1",
+        plan_sha256=plan_sha256,
+        context=context,
+        settings=settings,
+        batch_id=batch_id,
+        orig_output_record_id=orig_output_record_id,
+        orig_output_sha256=orig_output_sha256,
+    )
+
+
 def _window_binding(
     *,
     plan_sha256: str,
@@ -233,20 +259,14 @@ def _window_binding(
     orig_output_record_id: str,
     orig_output_sha256: str,
 ) -> str:
-    return canonical_sha256(
-        {
-            "kind": "deferred-decision-window-v1",
-            "plan_sha256": plan_sha256,
-            "base_sha": context.base_sha,
-            "merge_base_sha": context.merge_base_sha,
-            "head_sha": context.head_sha,
-            "policy_digest": context.policy_digest,
-            "configuration_digest": context.configuration_digest,
-            "decision_policy_digest": settings.digest(),
-            "originating_batch_id": batch_id,
-            "originating_output_record_id": orig_output_record_id,
-            "originating_output_sha256": orig_output_sha256,
-        }
+    return _batch_checkpoint_binding(
+        kind="deferred-decision-window-v1",
+        plan_sha256=plan_sha256,
+        context=context,
+        settings=settings,
+        batch_id=batch_id,
+        orig_output_record_id=orig_output_record_id,
+        orig_output_sha256=orig_output_sha256,
     )
 
 
@@ -459,12 +479,27 @@ def _compute_initial_window(
     remaining_review_calls: int,
     verify_deadline_ms: int,
     origin_deadline_ms: int,
-) -> tuple[dict[str, int], int]:
-    orig_calls = int(orig_dp.get("calls") or 0)
-    orig_input = int(orig_dp.get("input_bytes") or 0)
-    orig_output = int(orig_dp.get("output_bytes") or 0)
-    orig_reserved = int(orig_dp.get("output_reserved") or 0)
-    orig_elapsed = int(orig_dp.get("elapsed_ms") or 0)
+) -> tuple[dict[str, int], int] | None:
+    parsed_counters: dict[str, int] = {}
+    for key in (
+        "calls",
+        "input_bytes",
+        "output_bytes",
+        "output_reserved",
+        "elapsed_ms",
+    ):
+        if key not in orig_dp:
+            return None
+        val = orig_dp.get(key)
+        if type(val) is not int or val < 0:
+            return None
+        parsed_counters[key] = val
+
+    orig_calls = parsed_counters["calls"]
+    orig_input = parsed_counters["input_bytes"]
+    orig_output = parsed_counters["output_bytes"]
+    orig_reserved = parsed_counters["output_reserved"]
+    orig_elapsed = parsed_counters["elapsed_ms"]
 
     absolute_deadline_ms = min(verify_deadline_ms, origin_deadline_ms)
 
@@ -882,13 +917,24 @@ def run_deferred_decision_pass(
                     )
         win_rec = windows_by_batch.get(b.batch_id)
         if win_rec is None:
-            entitlement, absolute_deadline_ms = _compute_initial_window(
+            computed_window = _compute_initial_window(
                 orig_dp=orig_dp,
                 settings=settings,
                 remaining_review_calls=calls_remaining,
                 verify_deadline_ms=verify_deadline_ms,
                 origin_deadline_ms=origin_deadline_ms,
             )
+            if computed_window is None:
+                return DeferredDecisionPassOutcome(
+                    tuple(batch_results),
+                    new_calls=new_calls_total,
+                    replayed_calls=replayed_calls_total,
+                    total_calls=replayed_calls_total + new_calls_total,
+                    hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                    hold_missing_evidence=(f"{prefix}window:{b.batch_id}",),
+                    hold_calls_unknown=True,
+                )
+            entitlement, absolute_deadline_ms = computed_window
             win_binding = _window_binding(
                 plan_sha256=plan_sha256,
                 context=context,
@@ -1048,6 +1094,8 @@ def run_deferred_decision_pass(
             max_provider_calls=max(1, total_call_limit),
             timeout_ms=1 if expired else min(settings.timeout_ms, remaining_wall_ms),
         )
+        # work.output_reserved tracks combined observed output_bytes + still-held unknown
+        # reservations, whereas tracker.response_bytes_reserved holds only the unrecovered part.
         tracker = _make_anchored_tracker(
             now_fn=now_fn,
             budget=budget,
@@ -1055,7 +1103,7 @@ def run_deferred_decision_pass(
             pre_calls=pre_calls,
             pre_input_bytes=pre_input,
             pre_output_bytes=pre_output,
-            pre_output_reserved=pre_reserved,
+            pre_output_reserved=max(0, pre_reserved - pre_output),
         )
         work = DecisionExecution(
             tracker,
@@ -1071,6 +1119,7 @@ def run_deferred_decision_pass(
         route_limit = decision_route_input_limit(
             settings, tracker, total_input_limit=total_input_limit
         )
+        prompt_cap = min(DEFAULT_REVIEW_LIMITS.max_prompt_bytes, max_prompt_bytes)
 
         # Build packets ONLY for candidates not already attempted in confirmed checkpoints.
         pending_items = [
@@ -1090,18 +1139,22 @@ def run_deferred_decision_pass(
         all_packets, _ = build_authenticated_packets(
             auth_items,
             withheld_reasons=withheld,
-            max_evidence_bytes=route_limit,
+            max_evidence_bytes=max(route_limit, prompt_cap),
         )
         all_packets_by_id = {p["candidate_id"]: p for p in all_packets}
-        verify_queue: list[dict] = [
-            dict(all_packets_by_id[cid])
-            for cid in eligible_cids
-            if cid in attempted_decision_cids
-            and cid not in attempted_verify_cids
-            and records_by_id[cid].get("action") == "verify_further"
-            and cid in all_packets_by_id
-            and all_packets_by_id[cid]["evidence"]
-        ]
+        verify_queue: list[dict] = []
+        for cid in eligible_cids:
+            if (
+                cid in attempted_decision_cids
+                and cid not in attempted_verify_cids
+                and records_by_id[cid].get("action") == "verify_further"
+            ):
+                pkt = all_packets_by_id.get(cid)
+                if pkt is not None and pkt["evidence"] and cid in evidence_sha_by_id:
+                    verify_queue.append(dict(pkt))
+                else:
+                    records_by_id[cid]["action"] = "human_review"
+                    records_by_id[cid]["verification"] = "unavailable"
 
         context_doc = build_decision_context(
             repository=f"{context.owner}/{context.repo}",
@@ -1182,6 +1235,7 @@ def run_deferred_decision_pass(
                     hold_missing_evidence=(intent_rec.record_id,),
                     hold_calls_unknown=bool(new_calls_total),
                 )
+            attempted_decision_cids.update(cids)
 
             before_calls = work.calls
             before_in = work.input_bytes
@@ -1264,8 +1318,22 @@ def run_deferred_decision_pass(
 
         # Follow-up verification for deferred assessed candidates needing verification.
         if verify_queue:
+            filtered_verify_queue: list[dict] = []
+            for pkt in verify_queue:
+                if pkt["candidate_id"] in evidence_sha_by_id:
+                    filtered_verify_queue.append(pkt)
+                else:
+                    withhold_verification(pkt, records_by_id)
+            verify_queue = filtered_verify_queue
+        if verify_queue:
             prompt_context = build_verification_prompt_context(context_doc)
-            prompt_cap = min(DEFAULT_REVIEW_LIMITS.max_prompt_bytes, max_prompt_bytes)
+            verify_provider_name = str(getattr(review_provider, "name", res.provider))
+            verify_model = (
+                (context.model_name or getattr(review_provider, "model", ""))
+                if getattr(review_provider, "allow_model_override", True)
+                else getattr(review_provider, "model", "")
+            )
+            verify_max_output_tokens = 1024
             for selected, prompt in plan_verification_batches(
                 verify_queue,
                 prompt_context,
@@ -1275,10 +1343,25 @@ def run_deferred_decision_pass(
             ):
                 if not selected:
                     continue
+                missing_ev = [
+                    p for p in selected if p["candidate_id"] not in evidence_sha_by_id
+                ]
+                if missing_ev:
+                    for pkt in selected:
+                        withhold_verification(pkt, records_by_id)
+                    continue
                 seq = next_seq
                 next_seq += 1
                 cids = [p["candidate_id"] for p in selected]
-                v_sha = canonical_sha256({"verification_prompt": prompt})
+                v_sha = canonical_sha256(
+                    {
+                        "verification_prompt": prompt,
+                        "provider": verify_provider_name,
+                        "model": verify_model,
+                        "max_output_tokens": verify_max_output_tokens,
+                        "max_prompt_bytes": prompt_cap,
+                    }
+                )
                 v_bytes = len(prompt.encode("utf-8"))
                 ev_map = {cid: evidence_sha_by_id[cid] for cid in cids}
                 v_bind = _request_binding(
@@ -1318,9 +1401,9 @@ def run_deferred_decision_pass(
                             "input_bytes": v_bytes,
                             "output_reserved": work.remaining_response_bytes(),
                         },
-                        "provider": getattr(review_provider, "name", res.provider),
-                        "model": context.model_name
-                        or getattr(review_provider, "model", ""),
+                        "provider": verify_provider_name,
+                        "model": verify_model,
+                        "max_output_tokens": verify_max_output_tokens,
                         "absolute_deadline_ms": absolute_deadline_ms,
                     },
                 )
@@ -1336,6 +1419,7 @@ def run_deferred_decision_pass(
                         hold_missing_evidence=(v_intent.record_id,),
                         hold_calls_unknown=bool(new_calls_total),
                     )
+                attempted_verify_cids.update(cids)
 
                 before_calls = work.calls
                 before_in = work.input_bytes
@@ -1351,16 +1435,10 @@ def run_deferred_decision_pass(
                         return review_provider.complete(
                             ProviderRequest(
                                 prompt=prompt,
-                                model=(
-                                    (context.model_name or review_provider.model)
-                                    if getattr(
-                                        review_provider, "allow_model_override", True
-                                    )
-                                    else review_provider.model
-                                ),
+                                model=verify_model,
                                 max_prompt_bytes=prompt_cap,
                                 max_response_bytes=maximum,
-                                max_output_tokens=1024,
+                                max_output_tokens=verify_max_output_tokens,
                                 timeout_seconds=timeout,
                                 limits=DEFAULT_REVIEW_LIMITS,
                             )
@@ -1383,7 +1461,11 @@ def run_deferred_decision_pass(
                 if calls_delta > 0:
                     new_calls_total += calls_delta
                     calls_remaining = max(0, calls_remaining - calls_delta)
-                v_updates = [dict(records_by_id[cid]) for cid in cids]
+                v_updates = (
+                    []
+                    if v_status == "failed"
+                    else [dict(records_by_id[cid]) for cid in cids]
+                )
                 v_outcome = ReassessmentPartRecord(
                     record_id=f"{prefix}outcome:{b.batch_id}:{seq:03d}:{v_sha[:12]}",
                     operation_id=operation_id,
