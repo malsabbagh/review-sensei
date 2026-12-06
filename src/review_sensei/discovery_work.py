@@ -21,7 +21,12 @@ from .diff import DiffFileRecord, analyze_diff
 from .document_context import DocumentSelectionReport
 from .errors import ReviewFormatError, ReviewInputError
 from .evidence import EvidenceBundle, EvidenceRecord, EvidenceSnapshot, evidence_digest
-from .execution import CompletedBatch, execute_plan
+from .execution import (
+    CompletedBatch,
+    classify_invalid_provider_output,
+    emit_invalid_provider_output_diagnostic,
+    execute_plan,
+)
 from .generated_mirrors import VerifiedMirrorAttestation, mirror_path_matches
 from .hunk_subdivision import (
     HUNK_SUBDIVISION_POLICY,
@@ -1199,7 +1204,15 @@ def discover(
 
         if not failed and comment_stage and coverage_only_binary(coverage):
             result = replace(result, coverage_only_partial=True)
-    except ReviewInputError:
+    except ReviewInputError as exc:
+        emit_invalid_provider_output_diagnostic(
+            stage="finalize_result",
+            reason=classify_invalid_provider_output(exc, stage="finalize_result"),
+            call=tracker.provider_calls,
+            retrying=False,
+            repairable=False,
+            response_bytes=None,
+        )
         return service._finish_run(
             tracker=tracker,
             status="provider_failed",

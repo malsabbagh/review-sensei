@@ -918,6 +918,216 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         self.assertIn("assets/logo.png", res.reply_body)
         self.assertIn("batch_inference", res.reply_body)
 
+    def test_status_counts_decision_only_partial_batches_as_complete_without_marking_review_complete(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_maintainer_commands import _collect_ledger_snapshot
+
+        from review_sensei.decision_provider import digest as decision_digest
+
+        comment_a = ReviewComment("src/a.py", 10, "Null deref", blocking=True)
+        incomplete_dp = {
+            "schema_version": "1.0",
+            "policy_digest": "a" * 64,
+            "input_sha256": decision_digest(
+                {
+                    "summary": "Batch 1 partial decision",
+                    "comments": [comment_a.to_dict()],
+                }
+            ),
+            "inventory_sha256": decision_digest([comment_a.to_dict()]),
+            "status": "incomplete",
+            "provider": "cloud-ollama",
+            "model": "clef",
+            "models": [],
+            "candidates": [],
+            "calls": 1,
+            "input_bytes": 128,
+            "output_bytes": 64,
+            "output_reserved": 0,
+            "elapsed_ms": 10,
+            "verification_called": False,
+        }
+        plan = BatchPlanRecord(
+            record_id="plan:op-dp",
+            operation_id="op-dp",
+            base_sha=BASE_SHA,
+            merge_base_sha=BASE_SHA,
+            pr_head_sha=HEAD_A,
+            inventory_sha256=INV_SHA_1,
+            policy_digest="a" * 64,
+            configuration_digest="c" * 64,
+            max_provider_calls=4,
+            batches=(
+                {
+                    "batch_id": "batch-1",
+                    "primary_hunk_ids": ["h1"],
+                    "paths": ["src/a.py"],
+                },
+                {
+                    "batch_id": "batch-2",
+                    "primary_hunk_ids": ["h2"],
+                    "paths": ["src/b.py"],
+                },
+                {
+                    "batch_id": "batch-3",
+                    "primary_hunk_ids": ["h3"],
+                    "paths": ["src/c.py"],
+                },
+            ),
+        )
+        plan_sha = canonical_sha256(record_to_dict(plan))
+        out_b1 = BatchOutputRecord(
+            record_id="out:b1",
+            operation_id="op-dp",
+            batch_id="batch-1",
+            plan_sha256=plan_sha,
+            hunk_ids_reviewed=("h1",),
+            findings=(comment_a.to_dict(),),
+            summary="Batch 1 partial decision",
+            provider="openai-compatible",
+            review_status="partial",
+            decision_pass=incomplete_dp,
+        )
+        out_b2 = BatchOutputRecord(
+            record_id="out:b2",
+            operation_id="op-dp",
+            batch_id="batch-2",
+            plan_sha256=plan_sha,
+            hunk_ids_reviewed=("h2",),
+            findings=(),
+            summary="__partitioned__:" + "e" * 64 + ":1",
+            provider="openai-compatible",
+            review_status="partial",
+        )
+        unresolved = _unresolved_record(
+            head_sha=HEAD_A,
+            op_id="op-dp",
+            review_status="partial",
+            findings=[comment_a.to_dict()],
+        )
+        base_comments = [
+            _app_comment(format_v6_record_marker(plan), comment_id=1),
+            _app_comment(format_v6_record_marker(out_b1), comment_id=2),
+            _app_comment(format_v6_record_marker(out_b2), comment_id=3),
+            _app_comment(format_v6_record_marker(unresolved), comment_id=4),
+        ]
+
+        # When batch-3 is a truly incomplete partial batch (no incomplete decision_pass and not partitioned),
+        # only batch-1 and batch-2 count as complete.
+        out_b3_truly_incomplete = BatchOutputRecord(
+            record_id="out:b3-partial",
+            operation_id="op-dp",
+            batch_id="batch-3",
+            plan_sha256=plan_sha,
+            hunk_ids_reviewed=("h3",),
+            findings=(),
+            summary="Stopped mid-analysis",
+            provider="openai-compatible",
+            review_status="partial",
+        )
+        partial_comments = [
+            *base_comments,
+            _app_comment(
+                format_v6_record_marker(out_b3_truly_incomplete), comment_id=5
+            ),
+        ]
+        snap_partial = _collect_ledger_snapshot(
+            [
+                (1, APP_ID, plan),
+                (2, APP_ID, out_b1),
+                (3, APP_ID, out_b2),
+                (4, APP_ID, unresolved),
+                (5, APP_ID, out_b3_truly_incomplete),
+            ],
+            head_sha=HEAD_A,
+        )
+        self.assertEqual(
+            snap_partial.completed_batch_ids, frozenset({"batch-1", "batch-2"})
+        )
+        self.assertFalse(snap_partial.has_complete_review)
+        res_partial = execute_v6_maintainer_command(
+            body="@reviewsensei review status",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=partial_comments,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertIn("2/3 complete, 1 remaining", res_partial.reply_body)
+        self.assertIn("`src/c.py`", res_partial.reply_body)
+        self.assertNotIn(
+            "`src/a.py`", res_partial.reply_body.split("Remaining files**:")[1]
+        )
+
+        # When batch-3 is also decision-only-partial, all 3 batches report complete with 0 remaining,
+        # while has_complete_review stays strictly False (even when review_statuses is absent).
+        out_b3_dp = BatchOutputRecord(
+            record_id="out:b3-dp",
+            operation_id="op-dp",
+            batch_id="batch-3",
+            plan_sha256=plan_sha,
+            hunk_ids_reviewed=("h3",),
+            findings=(),
+            summary="Batch 3 partial decision",
+            provider="openai-compatible",
+            review_status="partial",
+            decision_pass=incomplete_dp,
+        )
+        all_dp_comments = [
+            *base_comments,
+            _app_comment(format_v6_record_marker(out_b3_dp), comment_id=5),
+        ]
+        res_all_dp = execute_v6_maintainer_command(
+            body="@reviewsensei review status",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=all_dp_comments,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertIn("3/3 complete, 0 remaining", res_all_dp.reply_body)
+        self.assertIn("Remaining files**: none", res_all_dp.reply_body)
+
+        unresolved_no_status = replace(
+            unresolved,
+            findings_payload=(
+                {
+                    "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
+                    "review_body": "Summary",
+                    "event": "COMMENT",
+                    "comments": [],
+                    "findings": [comment_a.to_dict()],
+                    "provider": "openai-compatible",
+                    "model": "gpt-4o-mini",
+                    "content_digest": "d" * 64,
+                },
+            ),
+        )
+        # Synthetic result without review_status field falls back to checkpoint completion:
+        # decision-only-partial checkpoints must NEVER flip has_complete_review to True.
+        snap_fallback = _collect_ledger_snapshot(
+            [
+                (1, APP_ID, plan),
+                (2, APP_ID, out_b1),
+                (3, APP_ID, out_b2),
+                (5, APP_ID, out_b3_dp),
+                (99, APP_ID, unresolved_no_status),
+            ],
+            head_sha=HEAD_A,
+        )
+        self.assertEqual(
+            snap_fallback.completed_batch_ids,
+            frozenset({"batch-1", "batch-2", "batch-3"}),
+        )
+        self.assertFalse(snap_fallback.has_complete_review)
+
     def test_pause_continue_and_verify_commands(self) -> None:
         # Pause sets paused=True and returns persisted marker comment.
         pause_res = execute_v6_maintainer_command(

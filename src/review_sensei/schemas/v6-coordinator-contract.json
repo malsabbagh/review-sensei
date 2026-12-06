@@ -183,7 +183,7 @@
       "routes": [
         "/github/v6/lease/resolve-hold"
       ],
-      "guard": "Valid ONLY via /github/v6/lease/resolve-hold (for both resolution_kind='enter_reconcile' and resolution_kind='reconciled_clean') with confirmed credential clearance (token_cleared=true) and verified named hold-resolution proof; always transitions HOLD -> RECONCILING and requires full Gate 2 /github/v6/lease/complete-reconcile verification before reaching IDLE or issuing a new token."
+      "guard": "Valid ONLY via /github/v6/lease/resolve-hold (for both resolution_kind='enter_reconcile' and resolution_kind='reconciled_clean') with confirmed credential clearance (token_cleared=true) and either a verified named hold-resolution proof or (for enter_reconcile with last_reason_code='v6_lease_hold', verified anchor_comment_id, and an open PR moved to head_sha != slot.owner_head_sha) stale-head orphaned-intent recovery; always transitions HOLD -> RECONCILING and requires full Gate 2 /github/v6/lease/complete-reconcile verification before reaching IDLE or issuing a new token."
     }
   },
   "coordinator_storage": {
@@ -824,7 +824,8 @@
             "receipt_comment_id",
             "native_effect_kind",
             "native_effect_id",
-            "proof_comment_id"
+            "proof_comment_id",
+            "stale_head_zero_effect"
           ],
           "resolution_enum": [
             "receipt_present",
@@ -841,7 +842,7 @@
         "resolution_proof_checks": {
           "receipt_present": "O(1) GET /repos/{owner}/{repo}/issues/comments/{receipt_comment_id} verifying matching App-authored receipt:v1.",
           "adopted_effect": "O(1) GET against the live GitHub native_effect_kind/native_effect_id surface verifying the effect landed and matches payload_sha256/operation_id.",
-          "proved_not_submitted": "O(1) GET /repos/{owner}/{repo}/issues/comments/{proof_comment_id} verifying App-authored reviewsensei:v6:non-submission:v1 (empty search is never accepted).",
+          "proved_not_submitted": "Either O(1) GET /repos/{owner}/{repo}/issues/comments/{proof_comment_id} verifying App-authored reviewsensei:v6:non-submission:v1, OR (with stale_head_zero_effect=true ONLY — empty proof on the same head is never accepted) confirmed slot.token_cleared=true, open PR head_sha != intent.pr_head_sha, and complete bounded zero-effect verification of the intent's native surface (reviews, issue comments, review comments, or commit check runs).",
           "ambiguous_hold": "Transitions RECONCILING -> HOLD without clearing obligations or advancing generation."
         },
         "zero_worker_pr_writes": true
@@ -1020,10 +1021,10 @@
           "oidc_token",
           "slot_key",
           "generation",
-          "hold_record_comment_id",
           "resolution_kind"
         ],
         "optional": [
+          "hold_record_comment_id",
           "anchor_comment_id",
           "control_budget"
         ]

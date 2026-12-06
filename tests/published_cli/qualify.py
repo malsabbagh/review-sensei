@@ -29,7 +29,7 @@ NUMERIC = {
     "advanced.context.symbol_context.max_bytes": (131072, 131072, "int"),
     "advanced.context.symbol_context.max_depth": (1, 1, "int"),
     "advanced.resources.timeout_seconds": (900, 3600, "float"),
-    "advanced.resources.max_provider_calls": (8, 32, "int"),
+    "advanced.resources.max_provider_calls": (8, 64, "int"),
     "advanced.resources.review_deadline_seconds": (120, 600, "int"),
     "advanced.review_work.batch_diff_bytes": (131072, 1048576, "int"),
     "advanced.review_work.batch_prompt_bytes": (262144, 4194304, "int"),
@@ -121,14 +121,19 @@ def many_hunks(count):
     )
 
 
-def cases():
+def cases(max_provider_calls_ceiling: int = 64):
     out = []
 
     def add(id, group, argv=None, expected=0, **kw):
         out.append(dict(id=id, group=group, argv=argv, expected=expected, **kw))
 
+    numeric = {
+        **NUMERIC,
+        "advanced.resources.max_provider_calls": (8, max_provider_calls_ceiling, "int"),
+    }
+
     # Acceptance uses config validate to avoid spending inference work on maxima.
-    for field, (default, maximum, kind) in NUMERIC.items():
+    for field, (default, maximum, kind) in numeric.items():
         vals = {
             "unset": None,
             "minimum": 0.001 if kind == "float" else 1,
@@ -440,7 +445,13 @@ def cases():
             else 1,
             check_complete=False,
         )
-    for calls in [1, 2, 8, 31, 32]:
+    for calls in [
+        1,
+        2,
+        8,
+        max_provider_calls_ceiling - 1,
+        max_provider_calls_ceiling,
+    ]:
         add(
             "unified-calls-" + str(calls),
             "work-budget",
@@ -721,9 +732,9 @@ def cases():
         (2, 2),
         (8, 8),
         (9, 8),
-        (31, 32),
-        (32, 32),
-        (33, 32),
+        (max_provider_calls_ceiling - 1, max_provider_calls_ceiling),
+        (max_provider_calls_ceiling, max_provider_calls_ceiling),
+        (max_provider_calls_ceiling + 1, max_provider_calls_ceiling),
     ]:
         add(
             f"chunk-count-{count}-cap-{cap}",
@@ -1018,7 +1029,9 @@ def main():
     if "site-packages" not in origin and "dist-packages" not in origin:
         p.error("qualification requires an installed package, not a source import")
     runner = Runner(args)
-    all_cases = cases()
+    # scripts/qualify_published_cli.py pins 0.6.23 as the sole historical regression baseline.
+    max_provider_calls_ceiling = 32 if args.expected_version == "0.6.23" else 64
+    all_cases = cases(max_provider_calls_ceiling=max_provider_calls_ceiling)
     selected = [
         c
         for c in all_cases

@@ -394,24 +394,94 @@ class _SimulatedCoordinatorStore:
                 if not found_native:
                     return "v6_lease_reconciliation_evidence_invalid"
             elif res_kind == "proved_not_submitted":
-                pcid = item.get("proof_comment_id")
-                pc = comments_by_id.get(pcid) if type(pcid) is int else None
-                if pc is None or not verify_app_authored_record(
-                    pc, expected_app_id=APP_ID
-                ):
-                    return "v6_lease_reconciliation_evidence_invalid"
-                matched_proofs = [
-                    r
-                    for r in extract_v6_record_markers(pc["body"], strict=True)
-                    if isinstance(r, NonSubmissionProofRecord)
-                    and r.slot_key == self.slot_key
-                    and r.generation == old_gen
-                    and r.operation_id == intent.operation_id
-                    and r.payload_sha256 == intent.payload_sha256
-                    and r.pr_head_sha == intent.pr_head_sha
-                ]
-                if not matched_proofs:
-                    return "v6_lease_reconciliation_evidence_invalid"
+                if item.get("stale_head_zero_effect") is True:
+                    if (
+                        "proof_comment_id" in item
+                        or not self.token_cleared
+                        or pr is None
+                        or self.live_head_sha == intent.pr_head_sha
+                    ):
+                        return "v6_lease_reconciliation_evidence_invalid"
+                    tag = _effect_tag(intent.operation_id, intent.payload_sha256)
+                    if intent.effect_kind in {
+                        "pull_request_review",
+                        "pr_review_publish",
+                        "companion_prose_review_publish",
+                        "pr_approval_publish",
+                    }:
+                        if any(
+                            verify_app_authored_record(rv, expected_app_id=APP_ID)
+                            and rv.get("state") != "PENDING"
+                            and tag in (rv.get("body") or "")
+                            for rv in pr.reviews
+                        ):
+                            return "v6_lease_reconciliation_evidence_invalid"
+                    elif intent.effect_kind in {
+                        "pr_issue_comment",
+                        "issue_comment",
+                        "issue_comment_write",
+                        "command_reply",
+                        "issue_reply",
+                        "session_comment",
+                    }:
+                        if any(
+                            verify_app_authored_record(ic, expected_app_id=APP_ID)
+                            and tag
+                            in "\n".join(
+                                line
+                                for line in (ic.get("body") or "").splitlines()
+                                if not line.lstrip().startswith(
+                                    "<!-- reviewsensei:v6:record "
+                                )
+                            )
+                            for ic in pr.comments
+                        ):
+                            return "v6_lease_reconciliation_evidence_invalid"
+                    elif intent.effect_kind in {
+                        "pull_request_review_comment",
+                        "pr_inline_reply",
+                        "inline_reply",
+                        "pr_review_comment",
+                    }:
+                        if any(
+                            verify_app_authored_record(rc, expected_app_id=APP_ID)
+                            and tag in (rc.get("body") or "")
+                            for rc in pr.review_comments
+                        ):
+                            return "v6_lease_reconciliation_evidence_invalid"
+                    elif intent.effect_kind in {
+                        "check_run",
+                        "pr_check_run",
+                        "check_run_write",
+                        "check_publish",
+                    }:
+                        if any(
+                            cr.get("head_sha") == intent.pr_head_sha
+                            and tag in (cr.get("output", {}).get("summary") or "")
+                            for cr in pr.check_runs
+                        ):
+                            return "v6_lease_reconciliation_evidence_invalid"
+                    else:
+                        return "v6_lease_reconciliation_evidence_invalid"
+                else:
+                    pcid = item.get("proof_comment_id")
+                    pc = comments_by_id.get(pcid) if type(pcid) is int else None
+                    if pc is None or not verify_app_authored_record(
+                        pc, expected_app_id=APP_ID
+                    ):
+                        return "v6_lease_reconciliation_evidence_invalid"
+                    matched_proofs = [
+                        r
+                        for r in extract_v6_record_markers(pc["body"], strict=True)
+                        if isinstance(r, NonSubmissionProofRecord)
+                        and r.slot_key == self.slot_key
+                        and r.generation == old_gen
+                        and r.operation_id == intent.operation_id
+                        and r.payload_sha256 == intent.payload_sha256
+                        and r.pr_head_sha == intent.pr_head_sha
+                    ]
+                    if not matched_proofs:
+                        return "v6_lease_reconciliation_evidence_invalid"
             else:
                 return "v6_lease_hold"
 
@@ -707,6 +777,51 @@ class _SimulatedCoordinatorStore:
                     "lease_epoch": self.lease_epoch,
                     "token_cleared": self.token_cleared,
                     "revocation_status": revocation_status,
+                },
+            )
+
+        if route == "/github/v6/lease/resolve-hold":
+            if (
+                self.state != "HOLD"
+                or payload.get("slot_key") != self.slot_key
+                or payload.get("generation") != self.generation
+            ):
+                return self._err(
+                    409,
+                    "v6_lease_slot_continuity_unproved",
+                    "v6_lease_slot_continuity_unproved",
+                )
+            if not self.token_cleared:
+                return self._err(
+                    409,
+                    "v6_lease_revocation_uncertain",
+                    "v6_lease_revocation_uncertain",
+                )
+            res_kind = payload.get("resolution_kind")
+            hold_cid = payload.get("hold_record_comment_id")
+            anchor_cid = payload.get("anchor_comment_id")
+            if hold_cid is None:
+                if (
+                    res_kind != "enter_reconcile"
+                    or self.last_reason_code != "v6_lease_hold"
+                    or anchor_cid is None
+                    or anchor_cid != self.owner_comment_id
+                    or self.owner_head_sha is None
+                    or self.live_head_sha == self.owner_head_sha
+                ):
+                    return self._err(
+                        409,
+                        "v6_lease_slot_continuity_unproved",
+                        "v6_lease_slot_continuity_unproved",
+                    )
+            self.state = "RECONCILING"
+            return self._json(
+                200,
+                {
+                    "slot_key": self.slot_key,
+                    "state": self.state,
+                    "generation": self.generation,
+                    "lease_epoch": self.lease_epoch,
                 },
             )
 
@@ -5941,6 +6056,361 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         self.assertEqual(
             captured_configs[0].capabilities,
             ("review_publish", "check_publish", "thread_resolve"),
+        )
+
+    def test_stale_head_orphaned_intent_recovers_across_push_and_rescan_and_fails_closed(
+        self,
+    ) -> None:
+        from unittest import mock
+
+        now = 1_764_250_000.0
+
+        def _setup_held_orphaned_pr(
+            *,
+            live_head_sha: str,
+            token_cleared: bool = True,
+            landed_review: bool = False,
+        ) -> tuple[
+            _SimulatedPRSurface, _SimulatedCoordinatorStore, int, WriteIntentRecord
+        ]:
+            pr = _SimulatedPRSurface(head_sha=live_head_sha)
+            coord = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr)
+            coord.state = "HOLD"
+            coord.last_reason_code = "v6_lease_hold"
+            coord.token_cleared = token_cleared
+            coord.generation = 1
+            coord.lease_epoch = 1
+            coord.owner_head_sha = HEAD_A
+            coord.live_head_sha = live_head_sha
+            owner = _make_owner_record(
+                slot_key=coord.slot_key,
+                operation_id="op-old-gen1",
+                generation=1,
+                lease_epoch=1,
+                pr_head_sha=HEAD_A,
+            )
+            owner_cid = pr.add_comment(format_v6_record_marker(owner), is_app=True)[
+                "id"
+            ]
+            coord.owner_comment_id = owner_cid
+            unresolved = _make_unresolved(operation_id="op-old-gen1", head_sha=HEAD_A)
+            pr.add_comment(format_v6_record_marker(unresolved), is_app=True)
+            intent = WriteIntentRecord(
+                record_id="intent:op-old-gen1:1",
+                operation_id="op-old-gen1",
+                writer_epoch=1,
+                pr_head_sha=HEAD_A,
+                effect_kind="pr_review_publish",
+                payload_sha256=unresolved.payload_sha256,
+                target_digest="td-1",
+                generation=1,
+                target_location=f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews",
+            )
+            pr.add_comment(format_v6_record_marker(intent), is_app=True)
+            if landed_review:
+                pr.reviews.append(
+                    {
+                        "id": 9101,
+                        "commit_id": HEAD_A,
+                        "state": "COMMENTED",
+                        "user": {
+                            "login": BOT_LOGIN,
+                            "id": BOT_USER_ID,
+                            "type": "Bot",
+                        },
+                        "performed_via_github_app": {"id": APP_ID},
+                        "body": f"Prior review\n{_effect_tag('op-old-gen1', unresolved.payload_sha256)}",
+                    }
+                )
+            return pr, coord, owner_cid, intent
+
+        def _make_runner(
+            pr: _SimulatedPRSurface, coord: _SimulatedCoordinatorStore
+        ) -> V6PilotRunner:
+            return V6PilotRunner(
+                coordinator=V6CoordinatorClient(
+                    base_url="https://coordinator.invalid",
+                    oidc_token_provider=lambda: "oidc-jwt-token",
+                    opener=coord.opener,
+                    clock=lambda: now,
+                ),
+                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
+                clock=lambda: now,
+                sleeper=lambda _sec: None,
+                broker_fence_verifier=lambda _proof: {
+                    "repository_id": REPO_ID,
+                    "pull_request": PR_NUMBER,
+                    "pr_head_sha": pr.head_sha,
+                    "pr_state": "open",
+                    "active_writer_epoch": coord.lease_epoch,
+                    "active_run_id": pr.run_id,
+                    "active_run_attempt": pr.run_attempt,
+                    "run_status": "in_progress",
+                    "verified_by_broker": True,
+                },
+            )
+
+        # 1 & 2. Positive recovery on HEAD_B for both pull_request push and @reviewsensei rescan (issue_comment).
+        for trigger_mode, event, full_rescan in (
+            ("pull_request_push", GitHubEventKind.PULL_REQUEST, False),
+            ("explicit_full_rescan", GitHubEventKind.ISSUE_COMMENT, True),
+        ):
+            with self.subTest(trigger_mode=trigger_mode):
+                pr, coord, owner_cid, intent = _setup_held_orphaned_pr(
+                    live_head_sha=HEAD_B
+                )
+                runner = _make_runner(pr, coord)
+
+                def _fake_recover(
+                    _self: Any, req: Any, **_kwargs: Any
+                ) -> RecoveryCompleted:
+                    g2_owner = _make_owner_record(
+                        slot_key=req.slot_key,
+                        operation_id=req.operation_id,
+                        generation=req.generation,
+                        lease_epoch=req.ownership_proof.writer_epoch,
+                        pr_head_sha=HEAD_B,
+                    )
+                    g2_owner_cid = pr.add_comment(
+                        format_v6_record_marker(g2_owner), is_app=True
+                    )["id"]
+                    receipt = CompletionReceiptRecord(
+                        record_id=f"receipt:{req.operation_id}:1",
+                        operation_id=req.operation_id,
+                        writer_epoch=req.ownership_proof.writer_epoch,
+                        github_effect_id="rev-201",
+                        payload_sha256="1" * 64,
+                        completed_at="2026-12-05T17:00:00Z",
+                    )
+                    receipt_cid = pr.add_comment(
+                        format_v6_record_marker(receipt), is_app=True
+                    )["id"]
+                    return RecoveryCompleted(
+                        operation_id=req.operation_id,
+                        pr_head_sha=HEAD_B,
+                        receipt=receipt,
+                        github_effect_id="rev-201",
+                        reconciled_from_existing_effect=False,
+                        used_pr_resident_result=False,
+                        owner_comment_id=g2_owner_cid,
+                        receipt_comment_id=receipt_cid,
+                        model_calls_started=1,
+                    )
+
+                with mock.patch.object(
+                    V6RecoveryEngine, "recover_and_publish", new=_fake_recover
+                ):
+                    outcome = runner.run(
+                        V6PilotRunConfig(
+                            owner=OWNER,
+                            repo=REPO,
+                            repository_id=REPO_ID,
+                            pull_request=PR_NUMBER,
+                            head_sha=HEAD_B,
+                            operation_id=f"op-{trigger_mode}",
+                            event=event,
+                            workflow_sha=WORKFLOW_SHA,
+                            expected_app_id=APP_ID,
+                            expected_bot_login=BOT_LOGIN,
+                            expected_bot_user_id=BOT_USER_ID,
+                            analyze_fresh_pr=True,
+                            workflow_operation=WorkflowOperation(
+                                HEAD_B,
+                                "review",
+                                lambda: None,
+                                full_rescan=full_rescan,
+                            ),
+                            initial_result_loader=lambda: (
+                                _make_unresolved(
+                                    operation_id=f"op-{trigger_mode}",
+                                    head_sha=HEAD_B,
+                                ).findings_payload,
+                                (),
+                            ),
+                        )
+                    )
+                self.assertEqual(outcome.status, "completed")
+                self.assertTrue(outcome.lease_released)
+                self.assertEqual(coord.state, "IDLE")
+                self.assertEqual(coord.generation, 2)
+                resolve_calls = [
+                    p for r, p in coord.calls if r == "/github/v6/lease/resolve-hold"
+                ]
+                self.assertEqual(len(resolve_calls), 1)
+                self.assertNotIn("hold_record_comment_id", resolve_calls[0])
+                self.assertEqual(resolve_calls[0]["resolution_kind"], "enter_reconcile")
+                self.assertEqual(resolve_calls[0]["anchor_comment_id"], owner_cid)
+                reconcile_calls = [
+                    p
+                    for r, p in coord.calls
+                    if r == "/github/v6/lease/complete-reconcile"
+                ]
+                self.assertEqual(
+                    reconcile_calls[0]["reconciliation_outcome"],
+                    "proved_not_submitted",
+                )
+                first_res = reconcile_calls[0]["reconciliation_evidence"][
+                    "intent_resolutions"
+                ][0]
+                self.assertEqual(
+                    first_res,
+                    {
+                        "operation_id": intent.operation_id,
+                        "intent_comment_id": first_res["intent_comment_id"],
+                        "resolution": "proved_not_submitted",
+                        "stale_head_zero_effect": True,
+                    },
+                )
+
+        # 3. Negative: same-head (HEAD_A) rescan MUST stay HOLD without resolve-hold or acquire.
+        pr_same, coord_same, _, _ = _setup_held_orphaned_pr(live_head_sha=HEAD_A)
+        out_same = _make_runner(pr_same, coord_same).run(
+            V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id="op-same-head-rescan",
+                event=GitHubEventKind.ISSUE_COMMENT,
+                workflow_sha=WORKFLOW_SHA,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                expected_bot_user_id=BOT_USER_ID,
+                analyze_fresh_pr=True,
+                workflow_operation=WorkflowOperation(
+                    HEAD_A, "review", lambda: None, full_rescan=True
+                ),
+            )
+        )
+        self.assertEqual(out_same.status, "hold")
+        self.assertEqual(out_same.diagnostic, "unproved_non_submission_after_intent")
+        self.assertEqual(coord_same.state, "HOLD")
+        self.assertFalse(
+            any(r == "/github/v6/lease/resolve-hold" for r, _ in coord_same.calls)
+        )
+        self.assertFalse(
+            any(r == "/github/v6/lease/acquire" for r, _ in coord_same.calls)
+        )
+
+        # 4. Negative: token_cleared=False on HEAD_B MUST fail closed without resolve-hold or acquire.
+        pr_uncl, coord_uncl, _, _ = _setup_held_orphaned_pr(
+            live_head_sha=HEAD_B, token_cleared=False
+        )
+        out_uncl = _make_runner(pr_uncl, coord_uncl).run(
+            V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_B,
+                operation_id="op-uncleared",
+                event=GitHubEventKind.ISSUE_COMMENT,
+                workflow_sha=WORKFLOW_SHA,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                expected_bot_user_id=BOT_USER_ID,
+                analyze_fresh_pr=True,
+                workflow_operation=WorkflowOperation(
+                    HEAD_B, "review", lambda: None, full_rescan=True
+                ),
+            )
+        )
+        self.assertEqual(out_uncl.status, "hold")
+        self.assertEqual(out_uncl.diagnostic, "unproved_non_submission_after_intent")
+        self.assertEqual(coord_uncl.state, "HOLD")
+        self.assertFalse(
+            any(r == "/github/v6/lease/resolve-hold" for r, _ in coord_uncl.calls)
+        )
+        self.assertFalse(
+            any(r == "/github/v6/lease/acquire" for r, _ in coord_uncl.calls)
+        )
+
+        # 5. Negative: when a review landed on HEAD_A, HEAD_B adopts it instead of claiming stale_head_zero_effect.
+        pr_land, coord_land, _, _ = _setup_held_orphaned_pr(
+            live_head_sha=HEAD_B, landed_review=True
+        )
+        runner_land = _make_runner(pr_land, coord_land)
+
+        def _fake_recover_landed(
+            _self: Any, req: Any, **_kwargs: Any
+        ) -> RecoveryCompleted:
+            g2_owner = _make_owner_record(
+                slot_key=req.slot_key,
+                operation_id=req.operation_id,
+                generation=req.generation,
+                lease_epoch=req.ownership_proof.writer_epoch,
+                pr_head_sha=HEAD_B,
+            )
+            g2_owner_cid = pr_land.add_comment(
+                format_v6_record_marker(g2_owner), is_app=True
+            )["id"]
+            receipt = CompletionReceiptRecord(
+                record_id=f"receipt:{req.operation_id}:1",
+                operation_id=req.operation_id,
+                writer_epoch=req.ownership_proof.writer_epoch,
+                github_effect_id="rev-202",
+                payload_sha256="2" * 64,
+                completed_at="2026-12-05T17:01:00Z",
+            )
+            receipt_cid = pr_land.add_comment(
+                format_v6_record_marker(receipt), is_app=True
+            )["id"]
+            return RecoveryCompleted(
+                operation_id=req.operation_id,
+                pr_head_sha=HEAD_B,
+                receipt=receipt,
+                github_effect_id="rev-202",
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                owner_comment_id=g2_owner_cid,
+                receipt_comment_id=receipt_cid,
+                model_calls_started=1,
+            )
+
+        with mock.patch.object(
+            V6RecoveryEngine, "recover_and_publish", new=_fake_recover_landed
+        ):
+            out_land = runner_land.run(
+                V6PilotRunConfig(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    head_sha=HEAD_B,
+                    operation_id="op-landed-next",
+                    run_id=pr_land.run_id,
+                    run_attempt=pr_land.run_attempt,
+                    event=GitHubEventKind.PULL_REQUEST,
+                    workflow_sha=WORKFLOW_SHA,
+                    expected_app_id=APP_ID,
+                    expected_bot_login=BOT_LOGIN,
+                    expected_bot_user_id=BOT_USER_ID,
+                    analyze_fresh_pr=True,
+                    workflow_operation=WorkflowOperation(
+                        HEAD_B, "review", lambda: None
+                    ),
+                    initial_result_loader=lambda: (
+                        _make_unresolved(
+                            operation_id="op-landed-next", head_sha=HEAD_B
+                        ).findings_payload,
+                        (),
+                    ),
+                )
+            )
+        self.assertEqual(out_land.status, "completed")
+        land_reconcile = [
+            p for r, p in coord_land.calls if r == "/github/v6/lease/complete-reconcile"
+        ]
+        self.assertEqual(
+            land_reconcile[0]["reconciliation_outcome"], "adopted_missing_receipt"
+        )
+        self.assertEqual(
+            land_reconcile[0]["reconciliation_evidence"]["intent_resolutions"][0][
+                "resolution"
+            ],
+            "adopted_effect",
         )
 
 

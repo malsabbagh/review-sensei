@@ -27,6 +27,7 @@ from .session import (
     prepare_session_round,
     session_reservation_id,
 )
+from .validation import TOTAL_WORK_MAX_PROVIDER_CALLS_CEILING
 
 PUBLIC_SCHEMA_VERSION = "1.0"
 # Exact sentinel the observed CLI emits when a GitHub Actions identity is absent.
@@ -175,7 +176,9 @@ class ObservedSequenceEvent:
             or len(self.label.encode("utf-8")) > 128
         ):
             raise ReviewInputError("observed event label is invalid")
-        if not _bounded_count(self.provider_calls, maximum=32):
+        if not _bounded_count(
+            self.provider_calls, maximum=TOTAL_WORK_MAX_PROVIDER_CALLS_CEILING
+        ):
             raise ReviewInputError("observed event provider calls are invalid")
         if not isinstance(self.baseline_loaded, bool):
             raise ReviewInputError("observed event baseline flag is invalid")

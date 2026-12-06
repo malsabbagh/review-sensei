@@ -69,7 +69,7 @@
             "provider_calls": {
               "type": "integer",
               "minimum": 0,
-              "maximum": 32
+              "maximum": 64
             },
             "transport_retries": {
               "type": "integer",
@@ -95,7 +95,7 @@
         },
         "completed": {
           "type": "array",
-          "maxItems": 32,
+          "maxItems": 64,
           "items": {
             "type": "object",
             "additionalProperties": false,
@@ -134,7 +134,7 @@
         },
         "request_digests": {
           "type": "object",
-          "maxProperties": 32,
+          "maxProperties": 64,
           "propertyNames": {
             "pattern": "^[a-f0-9]{64}$"
           },

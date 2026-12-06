@@ -489,18 +489,28 @@ class V6CoordinatorContractTests(unittest.TestCase):
             ],
         )
         self.assertIn(
+            "stale_head_zero_effect",
+            reconcile["reconciliation_evidence_schema"]["intent_resolution_item"][
+                "optional_fields"
+            ],
+        )
+        self.assertIn(
             "v6_lease_reconciliation_evidence_invalid", reconcile["reason_codes"]
         )
         self.assertTrue(
             reconcile["worker_independent_verification"]["zero_worker_pr_writes"]
         )
+        resolve_hold = routes["/github/v6/lease/resolve-hold"]
         self.assertIn(
             "v6_lease_reconciliation_evidence_invalid",
-            routes["/github/v6/lease/resolve-hold"]["reason_codes"],
+            resolve_hold["reason_codes"],
         )
         self.assertEqual(
-            routes["/github/v6/lease/resolve-hold"]["resolution_kinds"],
+            resolve_hold["resolution_kinds"],
             ["reconciled_clean", "enter_reconcile"],
+        )
+        self.assertIn(
+            "hold_record_comment_id", resolve_hold["request_fields"]["optional"]
         )
         status_route = routes["/github/v6/lease/status"]
         absent = status_route["absent_slot_default"]

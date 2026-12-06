@@ -46,13 +46,9 @@ class DecisionExecution:
             self.total_input_limit - self.tracker.prompt_bytes,
         )
 
-    def execute(self, payload: str, send: Callable[[float, int], str]) -> str:
-        if self._output_bound_exceeded:
-            raise DecisionUnavailable(
-                DecisionReason.BUDGET, "decision work budget exhausted"
-            )
-        size = len(payload.encode("utf-8"))
-        response_limit = min(
+    def remaining_response_bytes(self) -> int:
+        """Maximum UTF-8 response reservation available for one next call."""
+        return min(
             8192,
             self.tracker.budget.max_output_bytes,
             self.settings.max_output_bytes - self.output_reserved,
@@ -60,6 +56,14 @@ class DecisionExecution:
             - self.tracker.response_bytes
             - self.tracker.response_bytes_reserved,
         )
+
+    def execute(self, payload: str, send: Callable[[float, int], str]) -> str:
+        if self._output_bound_exceeded:
+            raise DecisionUnavailable(
+                DecisionReason.BUDGET, "decision work budget exhausted"
+            )
+        size = len(payload.encode("utf-8"))
+        response_limit = self.remaining_response_bytes()
         admission = self.tracker.admit_call(payload)
         if admission == "deadline_exceeded" or self.remaining_seconds() <= 0:
             raise DecisionUnavailable(

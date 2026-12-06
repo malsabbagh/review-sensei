@@ -1306,6 +1306,8 @@ class ReviewService:
         return run.result
 
     def run(self, request: ReviewRequest, **kwargs: Any) -> ReviewRun:
+        wall_clock_ms = kwargs.pop("wall_clock_ms", None)
+        outer_deadline_ms = kwargs.pop("outer_deadline_ms", None)
         if not self.decision_configuration.enabled:
             return self._run_analysis(request, **kwargs)
         from .review_decision import run_decisions
@@ -1341,6 +1343,8 @@ class ReviewService:
             total_input_limit=self.work_budgets.max_total_prompt_bytes,
             total_output_limit=self.work_budgets.max_total_output_bytes,
             analysis_complete=analysis_complete,
+            wall_clock_ms=wall_clock_ms,
+            outer_deadline_ms=outer_deadline_ms,
         )
         status, diagnostic = self._run_outcome_for_result(result)
         decision_status = (

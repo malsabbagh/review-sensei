@@ -102,7 +102,7 @@ class CanonicalDiagnosticsTests(unittest.TestCase):
             for config in (
                 "schema: 2\n",
                 "schema: 1\nadvanced:\n  resources:\n    timeout_seconds: 0\n",
-                "schema: 1\nadvanced:\n  resources:\n    max_provider_calls: 33\n",
+                "schema: 1\nadvanced:\n  resources:\n    max_provider_calls: 65\n",
             ):
                 with self.subTest(command=command, config=config):
                     status, output, error = self.run_command(command, config)

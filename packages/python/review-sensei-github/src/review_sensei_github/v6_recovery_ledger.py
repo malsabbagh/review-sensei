@@ -1151,6 +1151,21 @@ class BatchOutputRecord:
                 )
 
 
+def batch_output_has_complete_analysis_coverage(record: BatchOutputRecord) -> bool:
+    """Return True when a BatchOutputRecord reflects complete analysis coverage."""
+
+    if record.review_status == "complete":
+        return True
+    if record.review_status != "partial":
+        return False
+    if (
+        isinstance(record.decision_pass, Mapping)
+        and record.decision_pass.get("status") == "incomplete"
+    ):
+        return True
+    return not record.findings and record.summary.startswith("__partitioned__:")
+
+
 @dataclass(frozen=True)
 class AdvisoryProgressHint:
     """Strictly read-phase progress/stall hint; never holds sole write or result truth."""
