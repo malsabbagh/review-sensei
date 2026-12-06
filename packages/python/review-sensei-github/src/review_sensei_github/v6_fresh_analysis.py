@@ -31,10 +31,8 @@ from review_sensei.configuration import (
 )
 from review_sensei.context import (
     ContextSnapshot,
-    PromptContextOverflow,
     RepositoryContextStore,
     SymbolAwareContextPolicy,
-    admit_prompt_context,
     build_review_context_selection,
     finding_lifecycle_for_comment,
 )
@@ -46,12 +44,11 @@ from review_sensei.decision_provider import canonical as decision_canonical
 from review_sensei.decision_provider import digest as decision_digest
 from review_sensei.diff import (
     DiffFileRecord,
-    DiffHunk,
     analyze_diff,
     analyze_materialized_file_diff,
 )
 from review_sensei.document_context import SupplementalDocumentPolicy
-from review_sensei.errors import ReviewInputError, ReviewSenseiError
+from review_sensei.errors import ReviewInputError
 from review_sensei.evidence import EvidenceSnapshot
 from review_sensei.generated_mirrors import (
     VerifiedMirrorAttestation,
@@ -62,7 +59,6 @@ from review_sensei.hosted import (
     plan_hosted_execution,
     validate_hosted_decision_credential,
 )
-from review_sensei.hunk_subdivision import subdivide_hunk
 from review_sensei.learnings import load_repository_learnings
 from review_sensei.models import (
     FindingLifecycleRecord,
@@ -78,10 +74,19 @@ from review_sensei.models import (
 )
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.presentation import render_review_markdown
-from review_sensei.providers.base import (
-    ProviderRequest,
-    ProviderResponse,
-    ReviewProvider,
+from review_sensei.primary_diff_planner import (
+    DEFAULT_PRIMARY_BATCH_MAX_BYTES,
+    DEFAULT_PRIMARY_BATCH_MAX_FILES,
+    DEFAULT_PRIMARY_BATCH_MAX_HUNKS,
+    PlannedDiffBatch,
+    PrimaryDiffUnit,
+    build_group_keys,
+    compute_hunk_id,
+    file_group_identity,
+    pack_units_into_batches,
+    plan_primary_diff,
+    render_batch_diff_text,
+    split_and_group_diff_units,
 )
 from review_sensei.providers.decision import default_decision_registry
 from review_sensei.providers.openai_compatible import (
@@ -105,6 +110,7 @@ from review_sensei.service import (
     DEFAULT_STAGES,
     ReviewRun,
     ReviewService,
+    measure_review_prompt_bytes,
     review_work_policy_digest,
 )
 from review_sensei.validation import (
@@ -158,7 +164,6 @@ from .v6_prior_finding_verification import (
 )
 from .v6_recovery_ledger import (
     PARTIAL_BATCH_REASONS,
-    canonical_json_bytes,
     canonical_sha256,
 )
 from .v6_review_presentation import (
@@ -205,9 +210,9 @@ _ALLOWED_ENV_KEYS = (
     "OPENAI_API_KEY",
 )
 _COMPARE_MAX_FILES_THRESHOLD = 300
-DEFAULT_BATCH_MAX_BYTES = 64 * 1024
-DEFAULT_BATCH_MAX_FILES = 50
-DEFAULT_BATCH_MAX_HUNKS = 200
+DEFAULT_BATCH_MAX_BYTES = DEFAULT_PRIMARY_BATCH_MAX_BYTES
+DEFAULT_BATCH_MAX_FILES = DEFAULT_PRIMARY_BATCH_MAX_FILES
+DEFAULT_BATCH_MAX_HUNKS = DEFAULT_PRIMARY_BATCH_MAX_HUNKS
 _MAX_BATCH_INVENTORY_BYTES_SMALL = 4096
 _MAX_BATCH_INVENTORY_BYTES_LARGE = 8192
 _MIN_BATCH_INVENTORY_BYTES = 512
@@ -273,16 +278,6 @@ class _ReadOnlyAppTransport:
         )
 
 
-class _NoCallSizingProvider(ReviewProvider):
-    """Zero-network provider placeholder used only to run ``ReviewService._format_prompt``."""
-
-    name = "sizing"
-    model: str | None = None
-
-    def complete(self, request: ProviderRequest) -> ProviderResponse:
-        raise RuntimeError("_NoCallSizingProvider must never execute model calls")
-
-
 @dataclass(frozen=True)
 class _TreeEntry:
     path: str
@@ -291,20 +286,7 @@ class _TreeEntry:
     entry_type: str
 
 
-@dataclass(frozen=True)
-class V6DiffUnit:
-    """Single hunk or subdivided sub-hunk unit ready for prompt-budgeted batching."""
-
-    file_path: str
-    hunk_id: str
-    parent_hunk_id: str
-    sub_hunk_index: int
-    sub_hunk_count: int
-    header: str
-    hunk_body: str
-    patch_text: str
-    is_fragment: bool
-    group_key: tuple[str, str, int, str, int, int]
+V6DiffUnit = PrimaryDiffUnit
 
 
 @dataclass(frozen=True)
@@ -326,6 +308,24 @@ class V6PlannedBatch:
     parent_hunk_ids: tuple[str, ...]
     alias_paths: tuple[str, ...] = ()
     hunk_checkpoints: bool = False
+
+    @classmethod
+    def from_planned_batch(
+        cls, batch: PlannedDiffBatch, *, hunk_checkpoints: bool = False
+    ) -> V6PlannedBatch:
+        """Adapt a core ``PlannedDiffBatch`` into a GitHub-ledger ``V6PlannedBatch``."""
+
+        return cls(
+            batch_id=batch.batch_id,
+            diff_text=batch.diff_text,
+            diff_sha256=batch.diff_sha256,
+            prompt_bytes=batch.prompt_bytes,
+            paths=batch.paths,
+            primary_hunk_ids=batch.primary_hunk_ids,
+            parent_hunk_ids=batch.parent_hunk_ids,
+            alias_paths=batch.alias_paths,
+            hunk_checkpoints=hunk_checkpoints,
+        )
 
     def to_plan_dict(self) -> dict[str, Any]:
         """Compact JSON-compatible representation stored inside ``BatchPlanRecord``."""
@@ -1037,26 +1037,7 @@ def _fetch_blob_text_or_binary(
         return None, "binary_blob"
 
 
-def _compute_hunk_id(path: str, hunk: DiffHunk) -> str:
-    """Return deterministic stable identifier for one unified diff hunk."""
-
-    digest = hashlib.sha256(
-        canonical_json_bytes(
-            {
-                "path": path,
-                "index": hunk.index,
-                "old_start": hunk.old_start,
-                "old_count": hunk.old_count,
-                "new_start": hunk.new_start,
-                "new_count": hunk.new_count,
-                "text": hunk.text,
-            }
-        )
-    ).hexdigest()[:16]
-    return (
-        f"{path}#h{hunk.index}:"
-        f"{hunk.old_start},{hunk.old_count}+{hunk.new_start},{hunk.new_count}:{digest}"
-    )
+_compute_hunk_id = compute_hunk_id
 
 
 def _build_authoritative_inventory_and_diffs(
@@ -1416,46 +1397,8 @@ def materialize_v6_reassessment_diffs(
     return result
 
 
-def _file_group_identity(path: str) -> tuple[str, str, int]:
-    """Return ``(parent_dir, normalized_stem, is_test)`` for source/test pairing."""
-
-    p = Path(path)
-    parent = p.parent.as_posix()
-    if parent == ".":
-        parent = ""
-    stem = p.stem
-    is_test = 0
-    if stem.startswith("test_") and len(stem) > 5:
-        stem = stem[5:]
-        is_test = 1
-    elif stem.endswith("_test") and len(stem) > 5:
-        stem = stem[:-5]
-        is_test = 1
-    elif stem.endswith(".test") and len(stem) > 5:
-        stem = stem[:-5]
-        is_test = 1
-    elif stem.endswith(".spec") and len(stem) > 5:
-        stem = stem[:-5]
-        is_test = 1
-    return parent, stem, is_test
-
-
-def _build_group_keys(paths: Sequence[str]) -> dict[str, tuple[str, str, int]]:
-    """Pair source + test files and cluster same-directory modules deterministically."""
-
-    source_dirs_by_stem: dict[str, str] = {}
-    identities: dict[str, tuple[str, str, int]] = {}
-    for path in sorted(set(paths)):
-        parent, stem, is_test = _file_group_identity(path)
-        identities[path] = (parent, stem, is_test)
-        if is_test == 0 and stem not in source_dirs_by_stem:
-            source_dirs_by_stem[stem] = parent
-
-    group_keys: dict[str, tuple[str, str, int]] = {}
-    for path, (parent, stem, is_test) in identities.items():
-        cluster_dir = source_dirs_by_stem.get(stem, parent) if is_test else parent
-        group_keys[path] = (cluster_dir, stem, is_test)
-    return group_keys
+_file_group_identity = file_group_identity
+_build_group_keys = build_group_keys
 
 
 def _measure_prompt_bytes(
@@ -1480,14 +1423,7 @@ def _measure_prompt_bytes(
     untrusted_head_sha: str | None = None,
     verified_mirrors: tuple[VerifiedMirrorAttestation, ...] = (),
 ) -> int:
-    """Measure full rendered model prompt UTF-8 byte size via ``ReviewService._format_prompt``."""
-
-    formatter_service = service
-    if not hasattr(service, "_format_prompt") or not hasattr(service, "stages"):
-        formatter_service = _REAL_REVIEW_SERVICE(
-            _NoCallSizingProvider(),
-            stages=DEFAULT_STAGES,
-        )
+    """Measure full rendered model prompt UTF-8 byte size via core no-inference sizing."""
 
     req = ReviewRequest(
         diff=diff_text,
@@ -1507,53 +1443,20 @@ def _measure_prompt_bytes(
         untrusted_head_sha=untrusted_head_sha,
         verified_mirrors=verified_mirrors,
     )
-    analysis = analyze_diff(diff_text, limits=req.limits) if diff_text else None
-    changed_paths = analysis.changed_paths if analysis is not None else ()
-
-    def _measure_stage(stage: Any, stage_categories: tuple[Any, ...]) -> int:
-        if req.lens_contexts:
-            try:
-                admission = admit_prompt_context(
-                    req,
-                    active_category_ids=tuple(cat.id for cat in stage_categories),
-                    changed_paths=changed_paths,
-                    render=lambda selected: formatter_service._format_prompt(
-                        stage,
-                        selected,
-                        active_categories=stage_categories,
-                        max_prompt_bytes=max_prompt_bytes,
-                        analysis=analysis,
-                    ),
-                    fits=lambda prompt: len(prompt.encode("utf-8")) <= max_prompt_bytes,
-                    prompt_ceiling_bytes=max_prompt_bytes,
-                )
-                return len(admission.prompt.encode("utf-8"))
-            except PromptContextOverflow as exc:
-                return (
-                    exc.rendered_prompt_bytes
-                    if exc.rendered_prompt_bytes is not None
-                    else max_prompt_bytes + 1
-                )
-        rendered = formatter_service._format_prompt(
-            stage,
+    if hasattr(service, "measure_prompt_bytes"):
+        return int(service.measure_prompt_bytes(req, max_prompt_bytes=max_prompt_bytes))
+    if hasattr(service, "_format_prompt") and hasattr(service, "stages"):
+        return measure_review_prompt_bytes(
             req,
-            active_categories=stage_categories,
+            stages=service.stages,
             max_prompt_bytes=max_prompt_bytes,
-            analysis=analysis,
+            render_stage_fn=service._format_prompt,
         )
-        return len(rendered.encode("utf-8"))
-
-    max_rendered = 0
-    for stage in formatter_service.stages:
-        stage_categories = (
-            tuple(cat for cat in stage.categories if cat.id in active_category_ids)
-            if active_category_ids is not None
-            else stage.categories
-        )
-        if not stage_categories:
-            continue
-        max_rendered = max(max_rendered, _measure_stage(stage, stage_categories))
-    return max_rendered
+    return measure_review_prompt_bytes(
+        req,
+        stages=DEFAULT_STAGES,
+        max_prompt_bytes=max_prompt_bytes,
+    )
 
 
 def _sanitize_untrusted_inventory_text(
@@ -1982,7 +1885,10 @@ def _resolve_batch_inventory_budget(
     )
     service = context.service
     service_ceiling = _resolve_service_prompt_ceiling(service)
-    if not (hasattr(service, "_format_prompt") and hasattr(service, "stages")):
+    if not (
+        hasattr(service, "measure_prompt_bytes")
+        or (hasattr(service, "_format_prompt") and hasattr(service, "stages"))
+    ):
         if context.batch_inventory_max_bytes is not None:
             return min(context.batch_inventory_max_bytes, remaining_instr)
         return min(_max_inventory_cap_for_ceiling(service_ceiling), remaining_instr)
@@ -2076,162 +1982,27 @@ def _split_and_group_diff_units(
     prompt_ceiling_bytes: int,
     measure_prompt_fn: Callable[[str], int],
 ) -> tuple[list[V6DiffUnit], dict[str, tuple[str, ...]], dict[str, _FileCoverageGap]]:
-    """Split file diffs into bounded hunk/sub-hunk units and attach grouping keys."""
+    """Delegate diff unitization, grouping, and hunk subdivision to core planner."""
 
-    parsed_records: list[DiffFileRecord] = []
-    for file_diff_text in text_diffs:
-        analysis = analyze_materialized_file_diff(file_diff_text)
-        parsed_records.extend(analysis.file_records)
-
-    all_paths = [rec.canonical_path or rec.old_path or "" for rec in parsed_records]
-    group_map = _build_group_keys(all_paths)
-
-    units: list[V6DiffUnit] = []
-    sub_hunks_by_parent: dict[str, tuple[str, ...]] = {}
-    unsupported_by_path: dict[str, _FileCoverageGap] = {}
-
-    def fits(patch: str) -> bool:
-        return (
-            len(patch.encode("utf-8"))
-            <= min(batch_max_bytes, DEFAULT_REVIEW_LIMITS.max_diff_bytes)
-            and measure_prompt_fn(patch) <= prompt_ceiling_bytes
+    units, sub_hunks_by_parent, core_gaps = split_and_group_diff_units(
+        text_diffs,
+        snapshot=snapshot,
+        batch_max_bytes=batch_max_bytes,
+        batch_max_hunks=batch_max_hunks,
+        prompt_ceiling_bytes=prompt_ceiling_bytes,
+        measure_prompt_fn=measure_prompt_fn,
+    )
+    unsupported_by_path = {
+        path: _FileCoverageGap(
+            parent_hunk_ids=list(gap.parent_hunk_ids),
+            unsupported_hunks=[u.to_dict() for u in gap.unsupported_hunks],
         )
-
-    for rec in parsed_records:
-        file_key = rec.canonical_path or rec.old_path or ""
-        cluster_dir, stem, is_test = group_map.get(file_key, ("", file_key, 0))
-
-        if not rec.hunks:
-            if fits(rec.text):
-                synthetic_id = f"{file_key}#h0:0,0+0,0:{hashlib.sha256(rec.text.encode('utf-8')).hexdigest()[:16]}"
-                units.append(
-                    V6DiffUnit(
-                        file_path=file_key,
-                        hunk_id=synthetic_id,
-                        parent_hunk_id=synthetic_id,
-                        sub_hunk_index=0,
-                        sub_hunk_count=1,
-                        header=rec.header,
-                        hunk_body="",
-                        patch_text=rec.text,
-                        is_fragment=False,
-                        group_key=(cluster_dir, stem, is_test, file_key, 0, 0),
-                    )
-                )
-                sub_hunks_by_parent[synthetic_id] = (synthetic_id,)
-            else:
-                unsupported_by_path[file_key] = _FileCoverageGap([], [])
-            continue
-
-        parent_ids: list[str] = []
-        gaps: list[dict[str, Any]] = []
-        for hunk in rec.hunks:
-            parent_hunk_id = _compute_hunk_id(file_key, hunk)
-            parent_ids.append(parent_hunk_id)
-            hunk_body = hunk.text if hunk.text.endswith("\n") else f"{hunk.text}\n"
-            single_hunk_diff = f"{rec.header}{hunk_body}"
-            if fits(single_hunk_diff):
-                units.append(
-                    V6DiffUnit(
-                        file_path=file_key,
-                        hunk_id=parent_hunk_id,
-                        parent_hunk_id=parent_hunk_id,
-                        sub_hunk_index=0,
-                        sub_hunk_count=1,
-                        header=rec.header,
-                        hunk_body=hunk_body,
-                        patch_text=single_hunk_diff,
-                        is_fragment=False,
-                        group_key=(cluster_dir, stem, is_test, file_key, hunk.index, 0),
-                    )
-                )
-                sub_hunks_by_parent[parent_hunk_id] = (parent_hunk_id,)
-                continue
-
-            unadmitted: dict[str, str] = {}
-            parts = subdivide_hunk(
-                rec,
-                hunk,
-                snapshot,
-                admit=lambda part: fits(part.patch),
-                unadmitted_reasons=unadmitted,
-            )
-            part_ids: list[str] = []
-            for part_idx, part in enumerate(parts):
-                sub_id = f"{parent_hunk_id}#s{part_idx}"
-                if unadmitted and (reason := unadmitted.get(part.evidence_id)):
-                    # subdivide_hunk verifies the exact partition and its old/new cursors.
-                    assert part.analysis is not None
-                    piece = part.analysis.hunk_records[0]
-                    gaps.append(
-                        {
-                            "hunk_id": sub_id,
-                            "parent_hunk_id": parent_hunk_id,
-                            "old_start": piece.old_start,
-                            "old_count": piece.old_count,
-                            "new_start": piece.new_start,
-                            "new_count": piece.new_count,
-                            "reason": reason,
-                        }
-                    )
-                    continue
-                part_ids.append(sub_id)
-                units.append(
-                    V6DiffUnit(
-                        file_path=file_key,
-                        hunk_id=sub_id,
-                        parent_hunk_id=parent_hunk_id,
-                        sub_hunk_index=part_idx,
-                        sub_hunk_count=len(parts),
-                        header=rec.header,
-                        hunk_body=part.patch,
-                        patch_text=part.patch,
-                        is_fragment=True,
-                        group_key=(
-                            cluster_dir,
-                            stem,
-                            is_test,
-                            file_key,
-                            hunk.index,
-                            part_idx,
-                        ),
-                    )
-                )
-            # Only a complete partition can stand in for its parent during verification.
-            if not unadmitted:
-                sub_hunks_by_parent[parent_hunk_id] = tuple(part_ids)
-        if gaps:
-            unsupported_by_path[file_key] = _FileCoverageGap(parent_ids, gaps)
-
-    units.sort(key=lambda u: u.group_key)
+        for path, gap in core_gaps.items()
+    }
     return units, sub_hunks_by_parent, unsupported_by_path
 
 
-def _render_batch_diff_text(batch_units: Sequence[V6DiffUnit]) -> str:
-    """Render grouped units cleanly, combining non-fragment hunks of the same file."""
-
-    chunks: list[str] = []
-    idx = 0
-    while idx < len(batch_units):
-        unit = batch_units[idx]
-        if unit.is_fragment or not unit.hunk_body:
-            chunks.append(unit.patch_text)
-            idx += 1
-            continue
-        chunks.append(unit.header)
-        chunks.append(unit.hunk_body)
-        j = idx + 1
-        while (
-            j < len(batch_units)
-            and not batch_units[j].is_fragment
-            and batch_units[j].file_path == unit.file_path
-            and batch_units[j].header == unit.header
-            and batch_units[j].hunk_body
-        ):
-            chunks.append(batch_units[j].hunk_body)
-            j += 1
-        idx = j
-    return "".join(chunks)
+_render_batch_diff_text = render_batch_diff_text
 
 
 def _pack_units_into_planned_batches(
@@ -2243,90 +2014,22 @@ def _pack_units_into_planned_batches(
     prompt_ceiling_bytes: int,
     measure_prompt_fn: Callable[[str], int],
 ) -> tuple[V6PlannedBatch, ...]:
-    """Pack grouped units into prompt-budgeted batches with strict 1x hunk coverage."""
+    """Delegate prompt-budgeted batch packing to core planner and wrap batches."""
 
-    if not units:
-        return ()
-
-    planned: list[V6PlannedBatch] = []
-    cur_units: list[V6DiffUnit] = []
-    cur_files: set[str] = set()
-
-    def _flush(batch_idx: int) -> None:
-        diff_text = _render_batch_diff_text(cur_units)
-        prompt_bytes = measure_prompt_fn(diff_text)
-        diff_sha = hashlib.sha256(diff_text.encode("utf-8")).hexdigest()
-        paths = tuple(dict.fromkeys(u.file_path for u in cur_units))
-        path_set = set(paths)
-        alias_list: list[str] = []
-        try:
-            batch_analysis = analyze_diff(diff_text)
-        except ReviewSenseiError:
-            batch_analysis = None
-        if batch_analysis is not None:
-            for old_path, new_path in batch_analysis.renamed_paths:
-                if new_path in path_set and old_path and old_path not in path_set:
-                    alias_list.append(old_path)
-        alias_paths = tuple(dict.fromkeys(alias_list))
-        primary_hunk_ids = tuple(u.hunk_id for u in cur_units)
-        parent_hunk_ids = tuple(dict.fromkeys(u.parent_hunk_id for u in cur_units))
-        planned.append(
-            V6PlannedBatch(
-                batch_id=f"batch-{batch_idx:03d}-{diff_sha[:12]}",
-                diff_text=diff_text,
-                diff_sha256=diff_sha,
-                prompt_bytes=prompt_bytes,
-                paths=paths,
-                primary_hunk_ids=primary_hunk_ids,
-                parent_hunk_ids=parent_hunk_ids,
-                alias_paths=alias_paths,
-            )
+    try:
+        core_batches = pack_units_into_batches(
+            units,
+            batch_max_bytes=batch_max_bytes,
+            batch_max_files=batch_max_files,
+            batch_max_hunks=batch_max_hunks,
+            prompt_ceiling_bytes=prompt_ceiling_bytes,
+            measure_prompt_fn=measure_prompt_fn,
         )
-
-    for unit in units:
-        if cur_units:
-            # Keep a fragmented file's tail separate from the next unrelated group so
-            # source+test pairs start together cleanly instead of being split across batches.
-            switching_from_fragment_group = (
-                cur_units[-1].is_fragment
-                and cur_units[-1].group_key[:2] != unit.group_key[:2]
-            )
-            candidate_units = [*cur_units, unit]
-            candidate_files = cur_files | {unit.file_path}
-            if (
-                switching_from_fragment_group
-                or len(candidate_files) > batch_max_files
-                or len(candidate_units) > batch_max_hunks
-            ):
-                _flush(len(planned))
-                cur_units = []
-                cur_files = set()
-            else:
-                candidate_diff = _render_batch_diff_text(candidate_units)
-                if (
-                    len(candidate_diff.encode("utf-8")) > batch_max_bytes
-                    or measure_prompt_fn(candidate_diff) > prompt_ceiling_bytes
-                ):
-                    _flush(len(planned))
-                    cur_units = []
-                    cur_files = set()
-        cur_units.append(unit)
-        cur_files.add(unit.file_path)
-
-    if cur_units:
-        _flush(len(planned))
-
-    # Assert strict partition invariant: every expected unit appears in exactly one batch.
-    seen_ids: list[str] = []
-    for batch in planned:
-        seen_ids.extend(batch.primary_hunk_ids)
-    expected_ids = [u.hunk_id for u in units]
-    if len(seen_ids) != len(expected_ids) or set(seen_ids) != set(expected_ids):
-        raise V6FreshAnalysisError(
-            "v6_batch_partition_invalid",
-            "planned batches failed strict 1x primary hunk partition invariant",
-        )
-    return tuple(planned)
+    except ReviewInputError as exc:
+        if exc.diagnostic == "v6_batch_partition_invalid":
+            raise V6FreshAnalysisError("v6_batch_partition_invalid", str(exc)) from exc
+        raise
+    return tuple(V6PlannedBatch.from_planned_batch(batch) for batch in core_batches)
 
 
 def _merge_decision_passes(
@@ -3557,16 +3260,23 @@ def prepare_v6_fresh_analysis_context(
         base_sha=merge_base_sha,
         head_sha=head_sha,
     )
-    review_units, sub_hunks_by_parent, unsupported_by_path = (
-        _split_and_group_diff_units(
+    try:
+        primary_plan = plan_primary_diff(
             text_diffs,
             snapshot=snapshot,
             batch_max_bytes=batch_max_bytes,
+            batch_max_files=batch_max_files,
             batch_max_hunks=batch_max_hunks,
             prompt_ceiling_bytes=prompt_ceiling_bytes,
             measure_prompt_fn=_measure_fn,
         )
-    )
+    except ReviewInputError as exc:
+        if exc.diagnostic == "v6_batch_partition_invalid":
+            raise V6FreshAnalysisError("v6_batch_partition_invalid", str(exc)) from exc
+        raise
+    review_units = primary_plan.units
+    sub_hunks_by_parent = primary_plan.sub_hunks_by_parent
+    unsupported_by_path = primary_plan.unsupported_by_path
 
     # Keep the authoritative parent hunk inventory. The plan holds only admitted
     # primary IDs in batches and only unadmitted ranges in non_text_changes.
@@ -3579,7 +3289,7 @@ def prepare_v6_fresh_analysis_context(
                 non_text_changes.append(dict(entry))
             continue
         gap = unsupported_by_path[path]
-        gaps = gap.unsupported_hunks
+        gaps = [u.to_dict() for u in gap.unsupported_hunks]
         gap_entry = {
             **entry,
             "status": "unsupported",
@@ -3587,7 +3297,7 @@ def prepare_v6_fresh_analysis_context(
             "reason": "hunk_exceeds_review_limit"
             if gaps
             else "file_exceeds_review_limit",
-            "hunk_ids": [gap["hunk_id"] for gap in gaps],
+            "hunk_ids": [item["hunk_id"] for item in gaps],
             "unsupported_hunks": gaps,
         }
         non_text_changes.append(gap_entry)
@@ -3596,19 +3306,14 @@ def prepare_v6_fresh_analysis_context(
         )
         # Compare numbers hunks across files. Bind these gaps to the per-file
         # parent IDs used in their batches, including parents with no fitting part.
-        entry["hunk_ids"] = gap.parent_hunk_ids
+        entry["hunk_ids"] = list(gap.parent_hunk_ids)
         entry["unsupported_hunks"] = gaps
         if entry["disposition"] == "unsupported":
             entry["status"] = "unsupported"
             entry["reason"] = gap_entry["reason"]
 
-    planned_batches = _pack_units_into_planned_batches(
-        review_units,
-        batch_max_bytes=batch_max_bytes,
-        batch_max_files=batch_max_files,
-        batch_max_hunks=batch_max_hunks,
-        prompt_ceiling_bytes=prompt_ceiling_bytes,
-        measure_prompt_fn=_measure_fn,
+    planned_batches = tuple(
+        V6PlannedBatch.from_planned_batch(batch) for batch in primary_plan.batches
     )
 
     def _finalize_batch_prompt_bytes(
