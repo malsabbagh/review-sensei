@@ -1003,10 +1003,11 @@ class InvalidProviderOutputDiagnosticTests(unittest.TestCase):
     @staticmethod
     def _wrapped_comment_error(cause: BaseException) -> ReviewFormatError:
         try:
-            raise cause
-        except BaseException as exc:
-            wrapped = ReviewFormatError("comment 0 has an invalid shape")
-            wrapped.__cause__ = exc
+            try:
+                raise cause
+            except BaseException as exc:
+                raise ReviewFormatError("comment 0 has an invalid shape") from exc
+        except ReviewFormatError as wrapped:
             return wrapped
 
     def test_classifier_maps_fixed_vocabulary_and_redacts_unknown_messages(self):
@@ -1334,6 +1335,153 @@ class InvalidProviderOutputDiagnosticTests(unittest.TestCase):
             "src/a.py",
         ):
             self.assertNotIn(canary, joined)
+
+    def test_discovery_logs_finalize_result_diagnostic_on_summary_limit(self):
+        snapshot = EvidenceSnapshot(base_sha="a" * 40, head_sha="b" * 40)
+        record = EvidenceRecord("src/a.py", "@@ -1 +1 @@\n-old\n+new", snapshot)
+
+        class Provider:
+            name = "fixture"
+            model = "fixture"
+
+            def complete(self, request):
+                return ProviderResponse(
+                    '{"summary":"SYNTHETIC_SUMMARY_MARKER","comments":[]}',
+                    self.name,
+                    self.model,
+                )
+
+        service = ReviewService(
+            Provider(),
+            stages=(
+                Stage(
+                    name="review",
+                    prompt_template="Review {diff}",
+                    outputs=("summary", "comments"),
+                ),
+            ),
+            work_budgets=ReviewWorkBudgets(mode="unified"),
+        )
+        with self.assertLogs("review_sensei.execution", level="WARNING") as captured:
+            run = service.run(
+                ReviewRequest(
+                    diff=record.diff,
+                    limits=ReviewLimits(max_summary_bytes=16),
+                )
+            )
+
+        self.assertEqual(run.outcome.status, "provider_failed")
+        self.assertEqual(run.outcome.diagnostic, "invalid_provider_output")
+        self.assertEqual(run.outcome.provider_calls, 1)
+        parsed = self._parse_diagnostic_logs(captured.output)
+        self.assertEqual(
+            parsed,
+            [
+                {
+                    "call": 1,
+                    "reason": "finalize_result_input_error",
+                    "repairable": False,
+                    "response_bytes": None,
+                    "retrying": False,
+                    "stage": "finalize_result",
+                }
+            ],
+        )
+        joined = "\n".join(captured.output)
+        self.assertNotIn("SYNTHETIC_SUMMARY_MARKER", joined)
+        self.assertNotIn("src/a.py", joined)
+
+    def test_execute_plan_logs_provider_complete_and_response_type_diagnostics(self):
+        snapshot = EvidenceSnapshot(base_sha="a" * 40, head_sha="b" * 40)
+        record = EvidenceRecord("src/a.py", "@@ -1 +1 @@\n-old\n+new", snapshot)
+        bundle = EvidenceBundle(snapshot, (record,))
+        requirements = (WorkRequirement("0", (record.evidence_id,)),)
+        resource = ResourceBudget.create()
+        budgets = ReviewWorkBudgets(mode="unified").effective(
+            limits=ReviewLimits(),
+            resource=resource,
+            mode="reassessment",
+        )
+
+        def render(batch):
+            return ProviderRequest(
+                prompt="assess " + str(batch.requirement_ids),
+                max_prompt_bytes=budgets.batch_prompt_bytes,
+                max_response_bytes=budgets.batch_output_bytes,
+            )
+
+        plan = plan_work(
+            "reassessment",
+            bundle,
+            requirements,
+            budgets=budgets,
+            render=render,
+            authority_digest="f" * 64,
+        )
+
+        class RaisingProvider:
+            name = "fixture"
+            model = "fixture"
+
+            def complete(self, request):
+                raise ReviewFormatError("SYNTHETIC_ADAPTER_SECRET")
+
+        with self.assertLogs("review_sensei.execution", level="WARNING") as captured:
+            raised = execute_plan(
+                plan,
+                provider=RaisingProvider(),
+                render=render,
+                validate=lambda response, batch: response.text,
+                tracker=ResourceBudgetTracker(resource),
+                budgets=budgets,
+            )
+        self.assertEqual(raised.pending, (("0", "invalid_provider_output"),))
+        self.assertEqual(
+            self._parse_diagnostic_logs(captured.output),
+            [
+                {
+                    "call": 1,
+                    "reason": "provider_complete_format_error",
+                    "repairable": False,
+                    "response_bytes": None,
+                    "retrying": False,
+                    "stage": "provider_complete",
+                }
+            ],
+        )
+        self.assertNotIn("SYNTHETIC_ADAPTER_SECRET", "\n".join(captured.output))
+
+        class WrongTypeProvider:
+            name = "fixture"
+            model = "fixture"
+
+            def complete(self, request):
+                return "SYNTHETIC_RAW_STRING"
+
+        with self.assertLogs("review_sensei.execution", level="WARNING") as captured:
+            wrong_type = execute_plan(
+                plan,
+                provider=WrongTypeProvider(),
+                render=render,
+                validate=lambda response, batch: response.text,
+                tracker=ResourceBudgetTracker(resource),
+                budgets=budgets,
+            )
+        self.assertEqual(wrong_type.pending, (("0", "invalid_provider_output"),))
+        self.assertEqual(
+            self._parse_diagnostic_logs(captured.output),
+            [
+                {
+                    "call": 1,
+                    "reason": "provider_response_not_object",
+                    "repairable": False,
+                    "response_bytes": None,
+                    "retrying": False,
+                    "stage": "provider_response_type",
+                }
+            ],
+        )
+        self.assertNotIn("SYNTHETIC_RAW_STRING", "\n".join(captured.output))
 
 
 if __name__ == "__main__":
