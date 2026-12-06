@@ -513,6 +513,9 @@ _ACCOUNTED_UNVERIFIED_BATCH_HOLD_REASONS = frozenset(
 _COMMAND_OWNER_OPERATION_RE = re.compile(
     r"^(v6:[1-9][0-9]*:[1-9][0-9]*):command:[1-9][0-9]*$"
 )
+_RESCAN_OWNER_OPERATION_RE = re.compile(
+    r"^(v6:[1-9][0-9]*:[1-9][0-9]*):rescan:[1-9][0-9]*$"
+)
 
 
 def _owner_matches_prior_analysis_hold_operation(
@@ -656,8 +659,21 @@ class _CollectedLedger:
             or generation is None
             or hold.generation > generation
             or head_sha is None
-            or (hold.pr_head_sha == head_sha and not allow_same_head_rescan)
             or hold.operation_id == operation_id
+        ):
+            return False
+        superseded_by_same_head_rescan = hold.pr_head_sha == head_sha and any(
+            owner.slot_key == slot_key
+            and hold.generation < owner.generation <= generation
+            and owner.pr_head_sha == hold.pr_head_sha
+            and _RESCAN_OWNER_OPERATION_RE.fullmatch(owner.operation_id) is not None
+            and owner.operation_id not in {hold.operation_id, operation_id}
+            for owner in self.owners
+        )
+        if (
+            hold.pr_head_sha == head_sha
+            and not allow_same_head_rescan
+            and not superseded_by_same_head_rescan
         ):
             return False
         if not any(
@@ -671,9 +687,12 @@ class _CollectedLedger:
             return False
         # A later attested writer on another head keeps this historical marker
         # from blocking subsequent takeovers after the initial full review.
+        # A strictly later attested same-head rescan owner already cleared it
+        # for subsequent same-head continuation or maintainer commands.
         if (
             not fresh_pull_request_review
             and not allow_same_head_rescan
+            and not superseded_by_same_head_rescan
             and not any(
                 owner.slot_key == slot_key
                 and hold.generation < owner.generation <= generation
