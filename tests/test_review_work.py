@@ -8,7 +8,11 @@ from review_sensei.budgets import ProviderCapabilities, ReviewWorkBudgets
 from review_sensei.configuration import parse_configuration_text
 from review_sensei.errors import ProviderError, ReviewFormatError, ReviewInputError
 from review_sensei.evidence import EvidenceBundle, EvidenceRecord, EvidenceSnapshot
-from review_sensei.execution import execute_plan
+from review_sensei.execution import (
+    INVALID_PROVIDER_OUTPUT_REASONS,
+    classify_invalid_provider_output,
+    execute_plan,
+)
 from review_sensei.human_assessment import HumanReviewFinding, PendingHumanReview
 from review_sensei.models import ProviderRequest, ProviderResponse, ReviewRequest
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
@@ -993,6 +997,343 @@ class UnifiedAdaptersTests(unittest.TestCase):
         self.assertEqual(run.outcome.provider_calls, 2)
         self.assertEqual(run.outcome.status, "reviewed")
         self.assertTrue(run.result.coverage.fully_reviewed)
+
+
+class InvalidProviderOutputDiagnosticTests(unittest.TestCase):
+    @staticmethod
+    def _wrapped_comment_error(cause: BaseException) -> ReviewFormatError:
+        try:
+            raise cause
+        except BaseException as exc:
+            wrapped = ReviewFormatError("comment 0 has an invalid shape")
+            wrapped.__cause__ = exc
+            return wrapped
+
+    def test_classifier_maps_fixed_vocabulary_and_redacts_unknown_messages(self):
+        cases = [
+            (
+                "output_validation",
+                False,
+                json.JSONDecodeError("Expecting value", "bad", 0),
+                "json_decode_error",
+            ),
+            (
+                "output_validation",
+                True,
+                json.JSONDecodeError("Expecting value", "```json", 0),
+                "json_decode_fenced",
+            ),
+            (
+                "output_validation",
+                False,
+                ReviewFormatError("discovery output fields are invalid"),
+                "unexpected_top_level_fields",
+            ),
+            (
+                "output_validation",
+                False,
+                self._wrapped_comment_error(KeyError("path")),
+                "comment_missing_required_field",
+            ),
+            (
+                "output_validation",
+                False,
+                self._wrapped_comment_error(
+                    ReviewInputError("file-level comments must omit line")
+                ),
+                "comment_file_has_line",
+            ),
+            (
+                "output_validation",
+                False,
+                self._wrapped_comment_error(
+                    ReviewInputError("comment severity must be a non-empty string")
+                ),
+                "comment_empty_optional_field",
+            ),
+            (
+                "output_validation",
+                False,
+                self._wrapped_comment_error(
+                    ReviewInputError("comment line must be a positive integer")
+                ),
+                "comment_invalid_line",
+            ),
+            (
+                "output_validation",
+                False,
+                self._wrapped_comment_error(
+                    ReviewInputError("comment body must be a non-empty string")
+                ),
+                "comment_empty_body",
+            ),
+            (
+                "output_validation",
+                False,
+                ReviewFormatError(
+                    "[review] provider response must contain a non-empty summary"
+                ),
+                "empty_summary",
+            ),
+            (
+                "output_validation",
+                False,
+                ReviewFormatError(
+                    "[review] comment 0 uses a category that is not declared by the stage"
+                ),
+                "comment_undeclared_category",
+            ),
+            (
+                "output_validation",
+                False,
+                ReviewInputError("scope request exceeds host-approved evidence"),
+                "scope_request_out_of_scope",
+            ),
+            (
+                "output_validation",
+                False,
+                ReviewInputError("scope request fields are invalid"),
+                "scope_request_fields_invalid",
+            ),
+            (
+                "output_validation",
+                False,
+                ReviewInputError("scope request array is invalid"),
+                "scope_request_array_invalid",
+            ),
+            (
+                "output_validation",
+                False,
+                ReviewInputError("scope expansion wave exhausted"),
+                "scope_expansion_exhausted",
+            ),
+            (
+                "response_bounds",
+                False,
+                ReviewInputError("provider response must be non-empty"),
+                "response_empty",
+            ),
+            (
+                "response_bounds",
+                False,
+                ReviewInputError("provider response exceeds the configured size limit"),
+                "response_oversized",
+            ),
+            (
+                "response_bounds",
+                False,
+                ReviewInputError("provider response must be valid UTF-8"),
+                "response_invalid_utf8",
+            ),
+            (
+                "response_bounds",
+                False,
+                ReviewInputError("provider response must be a string"),
+                "response_not_string",
+            ),
+            (
+                "provider_complete",
+                False,
+                ReviewFormatError("synthetic adapter format error"),
+                "provider_complete_format_error",
+            ),
+            (
+                "provider_complete",
+                False,
+                ReviewInputError("synthetic adapter input error"),
+                "provider_complete_input_error",
+            ),
+            (
+                "provider_response_type",
+                False,
+                TypeError("wrong"),
+                "provider_response_not_object",
+            ),
+            (
+                "finalize_result",
+                False,
+                ReviewInputError("summary exceeds max_summary_bytes"),
+                "finalize_result_input_error",
+            ),
+            (
+                "output_validation",
+                False,
+                ValueError("SYNTHETIC_SECRET_VALUE /private/source/path raw prose"),
+                "unrecognized_validation_error",
+            ),
+        ]
+        for stage, fenced, exc, expected in cases:
+            with self.subTest(stage=stage, fenced=fenced, expected=expected):
+                reason = classify_invalid_provider_output(
+                    exc, stage=stage, fenced_response=fenced
+                )
+                self.assertEqual(reason, expected)
+                self.assertIn(reason, INVALID_PROVIDER_OUTPUT_REASONS)
+                self.assertNotIn("SYNTHETIC_SECRET_VALUE", reason)
+                self.assertNotIn("/private/source/path", reason)
+
+    def _parse_diagnostic_logs(self, output: list[str]) -> list[dict[str, object]]:
+        records: list[dict[str, object]] = []
+        prefix = "review-sensei: invalid_provider_output "
+        for line in output:
+            idx = line.find(prefix)
+            if idx != -1:
+                records.append(json.loads(line[idx + len(prefix) :]))
+        return records
+
+    def test_discovery_logs_sanitized_retry_and_terminal_validation_reasons(self):
+        snapshot = EvidenceSnapshot(base_sha="a" * 40, head_sha="b" * 40)
+        record = EvidenceRecord("src/a.py", "@@ -1 +1 @@\n-old\n+new", snapshot)
+        fenced_payload = (
+            '```json\n{"summary":"SYNTHETIC_FENCED_MARKER","comments":[]}\n```'
+        )
+        file_line_zero_payload = json.dumps(
+            {
+                "summary": "SYNTHETIC_FILE_MARKER",
+                "comments": [
+                    {
+                        "path": "src/a.py",
+                        "side": "FILE",
+                        "line": 0,
+                        "body": "SYNTHETIC_BODY_MARKER",
+                    }
+                ],
+            }
+        )
+
+        class Provider:
+            name = "fixture"
+            model = "fixture"
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def complete(self, request):
+                self.calls += 1
+                text = fenced_payload if self.calls == 1 else file_line_zero_payload
+                return ProviderResponse(text, self.name, self.model)
+
+        service = ReviewService(
+            Provider(),
+            stages=(
+                Stage(
+                    name="review",
+                    prompt_template="Review {diff}",
+                    outputs=("summary", "comments"),
+                ),
+            ),
+            work_budgets=ReviewWorkBudgets(mode="unified"),
+        )
+        with self.assertLogs("review_sensei.execution", level="WARNING") as captured:
+            run = service.run(ReviewRequest(diff=record.diff))
+
+        self.assertEqual(run.outcome.status, "partial")
+        self.assertEqual(run.outcome.diagnostic, "partial_coverage")
+        self.assertEqual(run.outcome.provider_calls, 2)
+        self.assertEqual(run.outcome.structural_retries, 1)
+        self.assertFalse(run.result.coverage.fully_reviewed)
+        self.assertIn("invalid_provider_output", run.result.summary)
+
+        parsed = self._parse_diagnostic_logs(captured.output)
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(
+            parsed[0],
+            {
+                "call": 1,
+                "reason": "json_decode_fenced",
+                "repairable": True,
+                "response_bytes": len(fenced_payload.encode("utf-8")),
+                "retrying": True,
+                "stage": "output_validation",
+            },
+        )
+        self.assertEqual(
+            parsed[1],
+            {
+                "call": 2,
+                "reason": "comment_file_has_line",
+                "repairable": True,
+                "response_bytes": len(file_line_zero_payload.encode("utf-8")),
+                "retrying": False,
+                "stage": "output_validation",
+            },
+        )
+        joined = "\n".join(captured.output)
+        for canary in (
+            "SYNTHETIC_FENCED_MARKER",
+            "SYNTHETIC_FILE_MARKER",
+            "SYNTHETIC_BODY_MARKER",
+            "src/a.py",
+        ):
+            self.assertNotIn(canary, joined)
+
+    def test_discovery_logs_non_repairable_context_request_without_retry(self):
+        snapshot = EvidenceSnapshot(base_sha="a" * 40, head_sha="b" * 40)
+        record = EvidenceRecord("src/a.py", "@@ -1 +1 @@\n-old\n+new", snapshot)
+        out_of_scope_payload = json.dumps(
+            {
+                "summary": "Reviewed.",
+                "comments": [],
+                "context_requests": [
+                    {
+                        "reference": "src/a.py",
+                        "kind": "discovery",
+                        "required_paths": ["src/PRIVATE_OTHER_PATH.py"],
+                        "reason": "SYNTHETIC_SCOPE_REASON",
+                    }
+                ],
+            }
+        )
+
+        class Provider:
+            name = "fixture"
+            model = "fixture"
+
+            def complete(self, request):
+                return ProviderResponse(out_of_scope_payload, self.name, self.model)
+
+        service = ReviewService(
+            Provider(),
+            stages=(
+                Stage(
+                    name="review",
+                    prompt_template="Review {diff}",
+                    outputs=("summary", "comments"),
+                ),
+            ),
+            work_budgets=ReviewWorkBudgets(mode="unified"),
+        )
+        with self.assertLogs("review_sensei.execution", level="WARNING") as captured:
+            run = service.run(ReviewRequest(diff=record.diff))
+
+        self.assertEqual(run.outcome.status, "partial")
+        self.assertEqual(run.outcome.diagnostic, "partial_coverage")
+        self.assertEqual(run.outcome.provider_calls, 1)
+        self.assertEqual(run.outcome.structural_retries, 0)
+        self.assertFalse(run.result.coverage.fully_reviewed)
+        self.assertIn("invalid_provider_output", run.result.summary)
+
+        parsed = self._parse_diagnostic_logs(captured.output)
+        self.assertEqual(
+            parsed,
+            [
+                {
+                    "call": 1,
+                    "reason": "scope_request_out_of_scope",
+                    "repairable": False,
+                    "response_bytes": len(out_of_scope_payload.encode("utf-8")),
+                    "retrying": False,
+                    "stage": "output_validation",
+                }
+            ],
+        )
+        joined = "\n".join(captured.output)
+        for canary in (
+            "PRIVATE_OTHER_PATH",
+            "SYNTHETIC_SCOPE_REASON",
+            "src/a.py",
+        ):
+            self.assertNotIn(canary, joined)
 
 
 if __name__ == "__main__":
