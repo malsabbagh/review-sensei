@@ -19,6 +19,7 @@ from review_sensei_github.v6_credential_matrix import (
     GitHubEventKind,
     RepositoryVisibility,
 )
+from review_sensei_github.v6_pagination import PaginatedRecord
 from review_sensei_github.v6_pilot_runner import V6PilotRunConfig, V6PilotRunner
 from review_sensei_github.v6_recovery_engine import (
     TakeoverReconciliationResult,
@@ -188,6 +189,8 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         slot_key: str,
         current_head_sha: str = HEAD_B,
         operation_id: str = "op-gen8-head-b",
+        old_generation: int = 1,
+        old_lease_epoch: int = 1,
         fresh_pull_request_review: bool = True,
         allow_same_head_rescan: bool = False,
     ) -> TakeoverReconciliationResult:
@@ -210,8 +213,8 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
             event=GitHubEventKind.PULL_REQUEST,
             visibility=RepositoryVisibility.PUBLIC,
             granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
-            old_generation=1,
-            old_lease_epoch=1,
+            old_generation=old_generation,
+            old_lease_epoch=old_lease_epoch,
             expected_app_id=APP_ID,
             expected_bot_login=BOT_LOGIN,
             expected_bot_user_id=BOT_USER_ID,
@@ -510,6 +513,237 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         recon_missing = self._reconcile_takeover(pr_missing, slot_key=slot_missing)
         self.assertEqual(recon_missing.blocker, "unresolved_durable_hold")
         self.assertIsNone(recon_missing.prior_analysis_hold_comment_id)
+
+    def test_same_head_rescan_owner_supersedes_prior_hold_for_subsequent_runs(
+        self,
+    ) -> None:
+        gen1_op = f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A[:12]}:pr_review_publish"
+        pr, slot_key, _hold_cid, _attempt, _ = self._setup_prior_hold_pr(
+            operation_id=gen1_op,
+            attempt_status="partial",
+            attempt_calls=2,
+            attempt_diagnostic="v6_batch_unverified:invalid_provider_output",
+            hold_reason_code="v6_batch_unverified:invalid_provider_output",
+        )
+        rescan_gen2_op = f"v6:{REPO_ID}:{PR_NUMBER}:rescan:1001"
+        owner_gen2 = _make_owner_record(
+            slot_key=slot_key,
+            operation_id=rescan_gen2_op,
+            generation=2,
+            lease_epoch=2,
+            pr_head_sha=HEAD_A,
+        )
+        pr.add_comment(format_v6_record_marker(owner_gen2), is_app=True)
+        plan2, plan2_sha, prompts2 = _build_batch_plan(
+            operation_id=rescan_gen2_op,
+            head_sha=HEAD_A,
+            batch_ids=("batch-000-111111111111", "batch-001-222222222222"),
+        )
+        pr.add_comment(format_v6_record_marker(plan2), is_app=True)
+        pr.add_comment(
+            format_v6_record_marker(
+                BatchDispatchRecord(
+                    record_id=f"batch-dispatch:{rescan_gen2_op}:batch-000-111111111111:1",
+                    operation_id=rescan_gen2_op,
+                    generation=2,
+                    batch_id="batch-000-111111111111",
+                    attempt=1,
+                    plan_sha256=plan2_sha,
+                    prompt_sha256=prompts2["batch-000-111111111111"],
+                )
+            ),
+            is_app=True,
+        )
+        pr.add_comment(
+            format_v6_record_marker(
+                BatchOutputRecord(
+                    record_id=f"batch-output:{rescan_gen2_op}:batch-000-111111111111:1",
+                    operation_id=rescan_gen2_op,
+                    batch_id="batch-000-111111111111",
+                    plan_sha256=plan2_sha,
+                    hunk_ids_reviewed=("src/batch-000-111111111111.py#h0",),
+                    findings=(),
+                    summary="Batch 0 ok",
+                    provider="fixture",
+                    review_status="complete",
+                )
+            ),
+            is_app=True,
+        )
+
+        # Subsequent same-head continuation (`review remaining`) and `:command:`
+        # runs must not re-trip on the gen-1 hold already superseded by gen-2 rescan.
+        remaining_gen3_op = f"v6:{REPO_ID}:{PR_NUMBER}:rescan:1002"
+        recon_remaining = self._reconcile_takeover(
+            pr,
+            slot_key=slot_key,
+            current_head_sha=HEAD_A,
+            operation_id=remaining_gen3_op,
+            old_generation=2,
+            old_lease_epoch=2,
+            fresh_pull_request_review=False,
+            allow_same_head_rescan=False,
+        )
+        self.assertIsNone(recon_remaining.blocker)
+        self.assertEqual(recon_remaining.unresolved_holds, ())
+
+        command_gen3_op = f"v6:{REPO_ID}:{PR_NUMBER}:command:1003"
+        recon_command = self._reconcile_takeover(
+            pr,
+            slot_key=slot_key,
+            current_head_sha=HEAD_A,
+            operation_id=command_gen3_op,
+            old_generation=2,
+            old_lease_epoch=2,
+            fresh_pull_request_review=False,
+            allow_same_head_rescan=False,
+        )
+        self.assertIsNone(recon_command.blocker)
+        self.assertEqual(recon_command.unresolved_holds, ())
+
+        # Self-superseding check: if gen-2 itself has an unresolved hold and gen-3
+        # has written its own rescan owner, gen-3's own owner must NOT clear gen-2's
+        # hold under allow_same_head_rescan=False.
+        pr.add_comment(
+            format_v6_record_marker(
+                BatchDispatchRecord(
+                    record_id=f"batch-dispatch:{rescan_gen2_op}:batch-001-222222222222:1",
+                    operation_id=rescan_gen2_op,
+                    generation=2,
+                    batch_id="batch-001-222222222222",
+                    attempt=1,
+                    plan_sha256=plan2_sha,
+                    prompt_sha256=prompts2["batch-001-222222222222"],
+                )
+            ),
+            is_app=True,
+        )
+        gen2_attempt = BatchAttemptRecord(
+            record_id=f"batch-attempt:{rescan_gen2_op}:{HEAD_A[:12]}:batch-001:1",
+            operation_id=rescan_gen2_op,
+            batch_id="batch-001-222222222222",
+            attempt=1,
+            plan_sha256=plan2_sha,
+            status="partial",
+            provider_calls=2,
+            diagnostic="v6_batch_unverified:invalid_provider_output",
+        )
+        pr.add_comment(format_v6_record_marker(gen2_attempt), is_app=True)
+        hold_gen2 = DurableHoldRecord(
+            record_id=f"hold:{rescan_gen2_op}:2:2",
+            operation_id=rescan_gen2_op,
+            slot_key=slot_key,
+            generation=2,
+            lease_epoch=2,
+            pr_head_sha=HEAD_A,
+            held_at=owner_gen2.acquired_at,
+            reason_code="v6_batch_unverified:invalid_provider_output",
+            missing_evidence=(
+                "batch_attempt:batch-001-222222222222:attempt:1:calls:2:status:partial",
+            ),
+        )
+        pr.add_comment(format_v6_record_marker(hold_gen2), is_app=True)
+        pr.add_comment(
+            format_v6_record_marker(
+                _make_owner_record(
+                    slot_key=slot_key,
+                    operation_id=remaining_gen3_op,
+                    generation=3,
+                    lease_epoch=3,
+                    pr_head_sha=HEAD_A,
+                )
+            ),
+            is_app=True,
+        )
+        ro_client = DualCredentialGitHubClient(
+            workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+            broker_app_transport=_ScriptedTransport(
+                lambda _c: (
+                    500,
+                    {},
+                    {"message": "read-only ledger inspection must not call app"},
+                )
+            ),
+        )
+        collected = V6RecoveryEngine(ro_client)._collect_full_ledger(
+            [
+                PaginatedRecord(
+                    record_id=comment["id"],
+                    content_sha256=canonical_sha256(comment),
+                    payload=comment,
+                )
+                for comment in pr.comments
+            ],
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        hold_gen1 = next(h for h in collected.holds if h.generation == 1)
+        self.assertTrue(
+            collected.prior_analysis_hold(
+                hold_gen1,
+                slot_key=slot_key,
+                generation=3 - 1,
+                head_sha=HEAD_A,
+                operation_id=f"{remaining_gen3_op}:verify",
+                fresh_pull_request_review=False,
+                allow_same_head_rescan=False,
+            )
+        )
+        self.assertFalse(
+            collected.prior_analysis_hold(
+                hold_gen2,
+                slot_key=slot_key,
+                generation=3 - 1,
+                head_sha=HEAD_A,
+                operation_id=f"{remaining_gen3_op}:verify",
+                fresh_pull_request_review=False,
+                allow_same_head_rescan=False,
+            )
+        )
+        recon_self = self._reconcile_takeover(
+            pr,
+            slot_key=slot_key,
+            current_head_sha=HEAD_A,
+            operation_id=remaining_gen3_op,
+            old_generation=3,
+            old_lease_epoch=3,
+            fresh_pull_request_review=False,
+            allow_same_head_rescan=False,
+        )
+        self.assertEqual(recon_self.blocker, "unresolved_durable_hold")
+
+        # Non-rescan `:command:` owner at gen-2 must NOT supersede a gen-1 same-head hold.
+        pr_cmd, slot_cmd, _, _, _ = self._setup_prior_hold_pr(
+            operation_id=gen1_op,
+            attempt_status="partial",
+            attempt_calls=2,
+            attempt_diagnostic="v6_batch_unverified:invalid_provider_output",
+            hold_reason_code="v6_batch_unverified:invalid_provider_output",
+        )
+        pr_cmd.add_comment(
+            format_v6_record_marker(
+                _make_owner_record(
+                    slot_key=slot_cmd,
+                    operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:command:2001",
+                    generation=2,
+                    lease_epoch=2,
+                    pr_head_sha=HEAD_A,
+                )
+            ),
+            is_app=True,
+        )
+        recon_cmd_only = self._reconcile_takeover(
+            pr_cmd,
+            slot_key=slot_cmd,
+            current_head_sha=HEAD_A,
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:command:2002",
+            old_generation=2,
+            old_lease_epoch=2,
+            fresh_pull_request_review=False,
+            allow_same_head_rescan=False,
+        )
+        self.assertEqual(recon_cmd_only.blocker, "unresolved_durable_hold")
 
     def test_deadline_hold_requires_prior_completed_output_from_the_same_plan(
         self,
