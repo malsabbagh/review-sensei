@@ -652,7 +652,13 @@ class _CollectedLedger:
         fresh_pull_request_review: bool,
         allow_same_head_rescan: bool = False,
     ) -> bool:
-        """Scope an old analysis stop to its own plan. Native writes reconcile separately."""
+        """Scope an old analysis stop to its own plan. Native writes reconcile separately.
+
+        ``generation`` must be bounded strictly below any newly admitted generation
+        (for example ``effective_old_gen`` during takeover or ``request.generation - 1``
+        inside ``run_recovery``) so a newly written current-generation owner never clears
+        an earlier hold under ``allow_same_head_rescan=False``.
+        """
         if (
             hold.reason_code not in _ANALYSIS_STOP_HOLD_REASON_CODES
             or slot_key != hold.slot_key
@@ -9476,7 +9482,9 @@ class V6RecoveryEngine:
                     and collected.prior_analysis_hold(
                         h,
                         slot_key=request.slot_key,
-                        generation=request.generation,
+                        # Bound superseding owners strictly before the currently admitted
+                        # generation so this run's own owner marker cannot clear prior holds.
+                        generation=request.generation - 1,
                         head_sha=request.ownership_proof.pr_head_sha,
                         operation_id=request.operation_id,
                         fresh_pull_request_review=request.fresh_pull_request_review,

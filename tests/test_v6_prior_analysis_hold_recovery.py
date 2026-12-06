@@ -19,6 +19,7 @@ from review_sensei_github.v6_credential_matrix import (
     GitHubEventKind,
     RepositoryVisibility,
 )
+from review_sensei_github.v6_pagination import PaginatedRecord
 from review_sensei_github.v6_pilot_runner import V6PilotRunConfig, V6PilotRunner
 from review_sensei_github.v6_recovery_engine import (
     TakeoverReconciliationResult,
@@ -536,7 +537,7 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         plan2, plan2_sha, prompts2 = _build_batch_plan(
             operation_id=rescan_gen2_op,
             head_sha=HEAD_A,
-            batch_ids=("batch-000-111111111111",),
+            batch_ids=("batch-000-111111111111", "batch-001-222222222222"),
         )
         pr.add_comment(format_v6_record_marker(plan2), is_app=True)
         pr.add_comment(
@@ -603,6 +604,20 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         # Self-superseding check: if gen-2 itself has an unresolved hold and gen-3
         # has written its own rescan owner, gen-3's own owner must NOT clear gen-2's
         # hold under allow_same_head_rescan=False.
+        pr.add_comment(
+            format_v6_record_marker(
+                BatchDispatchRecord(
+                    record_id=f"batch-dispatch:{rescan_gen2_op}:batch-001-222222222222:1",
+                    operation_id=rescan_gen2_op,
+                    generation=2,
+                    batch_id="batch-001-222222222222",
+                    attempt=1,
+                    plan_sha256=plan2_sha,
+                    prompt_sha256=prompts2["batch-001-222222222222"],
+                )
+            ),
+            is_app=True,
+        )
         gen2_attempt = BatchAttemptRecord(
             record_id=f"batch-attempt:{rescan_gen2_op}:{HEAD_A[:12]}:batch-001:1",
             operation_id=rescan_gen2_op,
@@ -614,24 +629,20 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
             diagnostic="v6_batch_unverified:invalid_provider_output",
         )
         pr.add_comment(format_v6_record_marker(gen2_attempt), is_app=True)
-        pr.add_comment(
-            format_v6_record_marker(
-                DurableHoldRecord(
-                    record_id=f"hold:{rescan_gen2_op}:2:2",
-                    operation_id=rescan_gen2_op,
-                    slot_key=slot_key,
-                    generation=2,
-                    lease_epoch=2,
-                    pr_head_sha=HEAD_A,
-                    held_at=owner_gen2.acquired_at,
-                    reason_code="v6_batch_unverified:invalid_provider_output",
-                    missing_evidence=(
-                        "batch_attempt:batch-001-222222222222:attempt:1:calls:2:status:partial",
-                    ),
-                )
+        hold_gen2 = DurableHoldRecord(
+            record_id=f"hold:{rescan_gen2_op}:2:2",
+            operation_id=rescan_gen2_op,
+            slot_key=slot_key,
+            generation=2,
+            lease_epoch=2,
+            pr_head_sha=HEAD_A,
+            held_at=owner_gen2.acquired_at,
+            reason_code="v6_batch_unverified:invalid_provider_output",
+            missing_evidence=(
+                "batch_attempt:batch-001-222222222222:attempt:1:calls:2:status:partial",
             ),
-            is_app=True,
         )
+        pr.add_comment(format_v6_record_marker(hold_gen2), is_app=True)
         pr.add_comment(
             format_v6_record_marker(
                 _make_owner_record(
@@ -643,6 +654,52 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
                 )
             ),
             is_app=True,
+        )
+        ro_client = DualCredentialGitHubClient(
+            workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+            broker_app_transport=_ScriptedTransport(
+                lambda _c: (
+                    500,
+                    {},
+                    {"message": "read-only ledger inspection must not call app"},
+                )
+            ),
+        )
+        collected = V6RecoveryEngine(ro_client)._collect_full_ledger(
+            [
+                PaginatedRecord(
+                    record_id=comment["id"],
+                    content_sha256=canonical_sha256(comment),
+                    payload=comment,
+                )
+                for comment in pr.comments
+            ],
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        hold_gen1 = next(h for h in collected.holds if h.generation == 1)
+        self.assertTrue(
+            collected.prior_analysis_hold(
+                hold_gen1,
+                slot_key=slot_key,
+                generation=3 - 1,
+                head_sha=HEAD_A,
+                operation_id=f"{remaining_gen3_op}:verify",
+                fresh_pull_request_review=False,
+                allow_same_head_rescan=False,
+            )
+        )
+        self.assertFalse(
+            collected.prior_analysis_hold(
+                hold_gen2,
+                slot_key=slot_key,
+                generation=3 - 1,
+                head_sha=HEAD_A,
+                operation_id=f"{remaining_gen3_op}:verify",
+                fresh_pull_request_review=False,
+                allow_same_head_rescan=False,
+            )
         )
         recon_self = self._reconcile_takeover(
             pr,
