@@ -1836,6 +1836,27 @@ class V6PilotRunner:
             and not operation.review_remaining
             and not config.review_remaining
         )
+        same_head_review_remaining = (
+            config.event == GitHubEventKind.ISSUE_COMMENT
+            and config.analyze_fresh_pr
+            and resume is None
+            and operation is not None
+            and operation.operation == "review"
+            and (operation.review_remaining or config.review_remaining)
+            and operation.head_sha == config.head_sha
+            and not explicit_full_rescan
+        )
+        # Maintainer commands (e.g. override, accept-coverage-uncertainty) do not set
+        # analyze_fresh_pr or review_remaining, and are restricted below to same-head
+        # v6_lease_reconciliation_evidence_invalid holds whose receipts are already clean.
+        same_head_maintainer_command = (
+            config.event == GitHubEventKind.ISSUE_COMMENT
+            and resume is None
+            and operation is not None
+            and operation.operation == "command"
+            and _is_command_operation(config)
+            and operation.head_sha == config.head_sha
+        )
         inspect_held_predecessor = (
             current_state == "HOLD"
             and slot_status.last_reason_code
@@ -1849,6 +1870,16 @@ class V6PilotRunner:
                 or (
                     explicit_full_rescan
                     and slot_status.owner_head_sha == config.head_sha
+                )
+                or (
+                    same_head_review_remaining
+                    and slot_status.owner_head_sha == config.head_sha
+                )
+                or (
+                    same_head_maintainer_command
+                    and slot_status.owner_head_sha == config.head_sha
+                    and slot_status.last_reason_code
+                    == "v6_lease_reconciliation_evidence_invalid"
                 )
             )
         )
@@ -2158,14 +2189,47 @@ class V6PilotRunner:
                 if (
                     takeover_recon.prior_analysis_hold_comment_id is not None
                     or explicit_full_rescan
+                    or same_head_review_remaining
+                    or same_head_maintainer_command
                 ) and operation is not None:
                     operation.verify()
                 if inspect_held_predecessor:
                     hold_cid = takeover_recon.prior_analysis_hold_comment_id
+                    reconcilable_hold_reason = (
+                        slot_status.last_reason_code == "v6_lease_hold"
+                        or (
+                            slot_status.last_reason_code
+                            == "v6_lease_reconciliation_evidence_invalid"
+                            and takeover_recon.reconciliation_outcome
+                            == "clean_receipts"
+                        )
+                    )
+                    verified_owner_anchor_cid = (
+                        takeover_recon.old_owner_comment_id
+                        if (
+                            takeover_recon.old_owner_comment_id is not None
+                            and takeover_recon.old_owner_comment_id == anchor_comment_id
+                            and len(gen_owners) == 1
+                            and gen_owners[0].slot_key == slot_key
+                            and gen_owners[0].lease_epoch == current_epoch
+                            and gen_owners[0].pr_head_sha == slot_status.owner_head_sha
+                        )
+                        else None
+                    )
+                    resolve_cid = (
+                        hold_cid
+                        if hold_cid is not None
+                        else (
+                            verified_owner_anchor_cid
+                            if not takeover_recon.unresolved_holds
+                            and reconcilable_hold_reason
+                            else None
+                        )
+                    )
                     if (
-                        hold_cid is None
+                        resolve_cid is None
                         or not token_cleared
-                        or slot_status.last_reason_code != "v6_lease_hold"
+                        or not reconcilable_hold_reason
                         or anchor_comment_id is None
                         or reconciled_head_sha != slot_status.owner_head_sha
                         or takeover_recon.blocker is not None
@@ -2177,12 +2241,14 @@ class V6PilotRunner:
                             )
                         raise V6CoordinatorError(
                             "The prior writer still has unresolved evidence.",
-                            diagnostic=takeover_recon.blocker or "v6_lease_hold",
+                            diagnostic=takeover_recon.blocker
+                            or slot_status.last_reason_code
+                            or "v6_lease_hold",
                         )
                     transition = self.coordinator.resolve_hold(
                         slot_key=slot_key,
                         generation=current_generation,
-                        hold_record_comment_id=hold_cid,
+                        hold_record_comment_id=resolve_cid,
                         resolution_kind="enter_reconcile",
                         anchor_comment_id=anchor_comment_id,
                     )

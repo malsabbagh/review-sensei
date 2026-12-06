@@ -101,6 +101,20 @@ const VALID_V6_DIAGNOSTIC_CODES = new Set<V6DiagnosticCode>([
   "v6_lease_reconciliation_evidence_invalid",
 ]);
 
+// Deliberate allowlist of HOLD reasons eligible for owner-anchored HOLD -> RECONCILING
+// re-entry (never HOLD -> IDLE). Integrity holds such as v6_lease_escrow_lost and
+// v6_lease_revocation_uncertain are intentionally excluded.
+const OWNER_ANCHORED_RECONCILABLE_HOLD_CODES = new Set<V6DiagnosticCode>([
+  "v6_lease_hold",
+  "v6_lease_reconciliation_evidence_invalid",
+]);
+
+const TRANSIENT_LEDGER_COMMENT_ERRORS = new Set<string>([
+  "github_issue_comment_lookup_failed",
+  "broker_upstream_timeout",
+  "github_response_unavailable",
+]);
+
 export interface ReconcileScanIntentDigest {
   intent_comment_id: number;
   operation_id_sha256: string;
@@ -1715,19 +1729,71 @@ export class V6PrCoordinatorEngine {
     throw new Error("v6_lease_unauthorized_tuple");
   }
 
+  private async verifyOwnerAttestationPayload(
+    edge: VerifiedEdgeContext,
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    if (!isValidOwnerRecordShape(payload)) {
+      throw new Error("v6_lease_slot_continuity_unproved");
+    }
+    const validMac = await edge.crypto.verifyOwnerAttestation(
+      {
+        slot_key: payload.slot_key as string,
+        generation: payload.generation as number,
+        lease_epoch: payload.lease_epoch as number,
+        reservation_id: payload.reservation_id as string,
+        run_id: payload.run_id as string,
+        run_attempt: payload.run_attempt as number,
+        pr_head_sha: payload.pr_head_sha as string,
+        workflow_sha: payload.workflow_sha as string,
+      },
+      payload.coordinator_attestation_mac as string,
+    );
+    if (!validMac) {
+      throw new Error("v6_lease_slot_continuity_unproved");
+    }
+  }
+
   private async verifyLedgerComment(
     edge: VerifiedEdgeContext,
     pullRequest: number,
     commentId: number,
-    expectedSchema: "owner" | "hold" | "any",
+    expectedSchema: "owner" | "hold" | "hold_or_owner" | "any",
+    options?: { retryOnTransient?: boolean },
   ): Promise<{
     comment: LiveIssueComment;
     parsed: ParsedPrLedgerRecord;
   }> {
-    const [botLogin, comment] = await Promise.all([
-      this.provider.appBotLogin(),
-      this.provider.issueComment(edge.claims.repository, pullRequest, commentId, edge.readToken),
-    ]);
+    const botLogin = await this.provider.appBotLogin();
+    const maxAttempts = options?.retryOnTransient ? 3 : 1;
+    let comment: LiveIssueComment | null = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        comment = await this.provider.issueComment(
+          edge.claims.repository,
+          pullRequest,
+          commentId,
+          edge.readToken,
+        );
+        if (comment !== null) {
+          break;
+        }
+        if (attempt + 1 < maxAttempts) {
+          await this.sleep(250 * (attempt + 1));
+        }
+      } catch (err) {
+        if (
+          options?.retryOnTransient &&
+          attempt + 1 < maxAttempts &&
+          err instanceof Error &&
+          TRANSIENT_LEDGER_COMMENT_ERRORS.has(err.message)
+        ) {
+          await this.sleep(250 * (attempt + 1));
+          continue;
+        }
+        throw err;
+      }
+    }
     if (
       comment === null ||
       comment.userType !== "Bot" ||
@@ -1741,49 +1807,23 @@ export class V6PrCoordinatorEngine {
     }
     const schema = parsed.payload.schema;
     if (expectedSchema === "owner") {
-      if (!isValidOwnerRecordShape(parsed.payload)) {
-        throw new Error("v6_lease_slot_continuity_unproved");
-      }
-      const validMac = await edge.crypto.verifyOwnerAttestation(
-        {
-          slot_key: parsed.payload.slot_key as string,
-          generation: parsed.payload.generation as number,
-          lease_epoch: parsed.payload.lease_epoch as number,
-          reservation_id: parsed.payload.reservation_id as string,
-          run_id: parsed.payload.run_id as string,
-          run_attempt: parsed.payload.run_attempt as number,
-          pr_head_sha: parsed.payload.pr_head_sha as string,
-          workflow_sha: parsed.payload.workflow_sha as string,
-        },
-        parsed.payload.coordinator_attestation_mac as string,
-      );
-      if (!validMac) {
-        throw new Error("v6_lease_slot_continuity_unproved");
-      }
+      await this.verifyOwnerAttestationPayload(edge, parsed.payload);
     } else if (expectedSchema === "hold") {
       if (!isValidHoldRecordShape(parsed.payload)) {
         throw new Error("v6_lease_slot_continuity_unproved");
       }
+    } else if (expectedSchema === "hold_or_owner") {
+      if (schema === "reviewsensei:v6:hold:v1") {
+        if (!isValidHoldRecordShape(parsed.payload)) {
+          throw new Error("v6_lease_slot_continuity_unproved");
+        }
+      } else if (schema === "reviewsensei:v6:owner:v1") {
+        await this.verifyOwnerAttestationPayload(edge, parsed.payload);
+      } else {
+        throw new Error("v6_lease_slot_continuity_unproved");
+      }
     } else if (schema === "reviewsensei:v6:owner:v1") {
-      if (!isValidOwnerRecordShape(parsed.payload)) {
-        throw new Error("v6_lease_slot_continuity_unproved");
-      }
-      const validMac = await edge.crypto.verifyOwnerAttestation(
-        {
-          slot_key: parsed.payload.slot_key as string,
-          generation: parsed.payload.generation as number,
-          lease_epoch: parsed.payload.lease_epoch as number,
-          reservation_id: parsed.payload.reservation_id as string,
-          run_id: parsed.payload.run_id as string,
-          run_attempt: parsed.payload.run_attempt as number,
-          pr_head_sha: parsed.payload.pr_head_sha as string,
-          workflow_sha: parsed.payload.workflow_sha as string,
-        },
-        parsed.payload.coordinator_attestation_mac as string,
-      );
-      if (!validMac) {
-        throw new Error("v6_lease_slot_continuity_unproved");
-      }
+      await this.verifyOwnerAttestationPayload(edge, parsed.payload);
     } else if (schema === "reviewsensei:v6:intent:v1") {
       if (!isValidIntentRecordShape(parsed.payload)) {
         throw new Error("v6_lease_slot_continuity_unproved");
@@ -3958,6 +3998,7 @@ export class V6PrCoordinatorEngine {
           pullRequest,
           evidence.old_owner_comment_id,
           "owner",
+          { retryOnTransient: true },
         );
         assertRecordMatchesSlot(verifiedOldOwner.parsed.payload, {
           slot_key: slotKey,
@@ -3984,6 +4025,7 @@ export class V6PrCoordinatorEngine {
           pullRequest,
           slot.owner_comment_id,
           "owner",
+          { retryOnTransient: true },
         );
         const priorGen = verifiedPriorOwner.parsed.payload.generation;
         if (
@@ -4184,6 +4226,7 @@ export class V6PrCoordinatorEngine {
           pullRequest,
           item.intent_comment_id,
           "any",
+          { retryOnTransient: true },
         );
         intentRecord = verifiedIntent.parsed;
       } catch {
@@ -4208,6 +4251,7 @@ export class V6PrCoordinatorEngine {
             pullRequest,
             item.receipt_comment_id!,
             "any",
+            { retryOnTransient: true },
           );
           receiptRecord = verifiedReceipt.parsed;
         } catch {
@@ -4241,6 +4285,7 @@ export class V6PrCoordinatorEngine {
             pullRequest,
             item.proof_comment_id!,
             "any",
+            { retryOnTransient: true },
           );
           proofRecord = verifiedProof.parsed;
         } catch {
@@ -4344,7 +4389,13 @@ export class V6PrCoordinatorEngine {
     let verifiedAnchor: ParsedPrLedgerRecord | null = null;
     if (anchorCommentId !== undefined) {
       try {
-        const verified = await this.verifyLedgerComment(edge, pullRequest, anchorCommentId, "any");
+        const verified = await this.verifyLedgerComment(
+          edge,
+          pullRequest,
+          anchorCommentId,
+          "any",
+          { retryOnTransient: true },
+        );
         verifiedAnchor = verified.parsed;
         assertRecordMatchesSlot(verifiedAnchor.payload, {
           slot_key: slotKey,
@@ -4970,7 +5021,7 @@ export class V6PrCoordinatorEngine {
         edge,
         pullRequest,
         holdCommentId,
-        "hold",
+        resolutionKind === "enter_reconcile" ? "hold_or_owner" : "hold",
       );
       holdRecord = verifiedHold.parsed;
       if (
@@ -4991,11 +5042,18 @@ export class V6PrCoordinatorEngine {
         rayId,
       });
     }
+    const resolvedFromOwnerRecord = holdRecord.payload.schema === "reviewsensei:v6:owner:v1";
 
     let verifiedAnchor: ParsedPrLedgerRecord | null = null;
     if (anchorCommentId !== undefined) {
       try {
-        const verified = await this.verifyLedgerComment(edge, pullRequest, anchorCommentId, "any");
+        const verified = await this.verifyLedgerComment(
+          edge,
+          pullRequest,
+          anchorCommentId,
+          "any",
+          { retryOnTransient: true },
+        );
         verifiedAnchor = verified.parsed;
         if (
           verifiedAnchor.payload.slot_key !== undefined &&
@@ -5046,6 +5104,29 @@ export class V6PrCoordinatorEngine {
           return {
             kind: "done" as const,
             result: diagnosticResponse(409, "v6_lease_rollback_blocked", {
+              slotState: "HOLD",
+              rayId,
+            }),
+          };
+        }
+
+        if (
+          resolvedFromOwnerRecord &&
+          (slot.last_reason_code === null ||
+            !OWNER_ANCHORED_RECONCILABLE_HOLD_CODES.has(slot.last_reason_code) ||
+            slot.owner_run_id === null ||
+            holdRecord.payload.run_id !== slot.owner_run_id ||
+            slot.owner_run_attempt === null ||
+            holdRecord.payload.run_attempt !== slot.owner_run_attempt ||
+            slot.owner_head_sha === null ||
+            holdRecord.payload.pr_head_sha !== slot.owner_head_sha ||
+            slot.owner_workflow_sha === null ||
+            holdRecord.payload.workflow_sha !== slot.owner_workflow_sha ||
+            (anchorCommentId !== undefined && anchorCommentId !== holdCommentId))
+        ) {
+          return {
+            kind: "done" as const,
+            result: diagnosticResponse(409, "v6_lease_slot_continuity_unproved", {
               slotState: "HOLD",
               rayId,
             }),
