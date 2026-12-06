@@ -18,3 +18,6 @@ from test_review_decision_configuration import (  # noqa: E402, F401
     ReviewDecisionConfigurationTests,
 )
 from test_review_decision_engine import ReviewDecisionEngineTests  # noqa: E402, F401
+from test_review_decision_packing_evidence import (  # noqa: E402, F401
+    ReviewDecisionPackingEvidenceTests,
+)

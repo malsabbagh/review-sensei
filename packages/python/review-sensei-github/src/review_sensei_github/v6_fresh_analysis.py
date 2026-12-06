@@ -42,6 +42,7 @@ from review_sensei.convergence import (
     admit_review_result,
     resolve_review_convergence_policy,
 )
+from review_sensei.decision_provider import canonical as decision_canonical
 from review_sensei.decision_provider import digest as decision_digest
 from review_sensei.diff import (
     DiffFileRecord,
@@ -93,6 +94,7 @@ from review_sensei.remaining_progress import (
     coverage_units,
     matches_remaining_coverage,
 )
+from review_sensei.review_decision_receipt import MAX_RECEIPT_BYTES
 from review_sensei.review_verdict import (
     ReviewVerdict,
     bind_review_verdict,
@@ -125,6 +127,11 @@ from .v6_credential_matrix import (
     GitHubEventKind,
     RepositoryVisibility,
 )
+from .v6_decision_evidence import (
+    AuthenticatedFileDiffEvidence,
+    build_authenticated_file_evidence_index,
+)
+from .v6_deferred_decision import run_deferred_decision_pass
 from .v6_finding_equivalence import assess_associations
 from .v6_finding_history import (
     _MAX_PRIOR_INSTRUCTIONS_BYTES,
@@ -385,6 +392,10 @@ class V6FreshAnalysisContext:
     decision_file_hunk_ids: Mapping[str, tuple[str, ...]] | None = None
     # Runtime-only evidence derived from immutable Git inputs, keyed by the exact batch diff.
     discovery_hunk_records: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    # Runtime-only immutable inventory index for cross-batch authenticated Decision assembly.
+    decision_file_evidence: Mapping[str, AuthenticatedFileDiffEvidence] = field(
+        default_factory=dict
+    )
 
     @property
     def budgeted_discovery(self) -> bool:
@@ -2384,7 +2395,15 @@ def _merge_decision_passes(
             for c in candidates
         )
     )
-    return {
+    summed_reasons: dict[str, int] = {}
+    for dp in decision_passes:
+        raw_reasons = dp.get("unprocessed_reasons")
+        if isinstance(raw_reasons, Mapping):
+            for key, count in raw_reasons.items():
+                if isinstance(key, str) and type(count) is int and count > 0:
+                    summed_reasons[key] = summed_reasons.get(key, 0) + count
+
+    merged_dp: dict[str, object] = {
         "schema_version": "1.0",
         "policy_digest": first["policy_digest"],
         "input_sha256": decision_digest(
@@ -2408,6 +2427,23 @@ def _merge_decision_passes(
             bool(dp.get("verification_called")) for dp in decision_passes
         ),
     }
+    unprocessed_total = sum(1 for c in candidates if c.get("status") == "unprocessed")
+    if unprocessed_total > 0 and summed_reasons:
+        if (
+            sum(summed_reasons.values()) != unprocessed_total
+            and len(summed_reasons) == 1
+        ):
+            only_key = next(iter(summed_reasons))
+            summed_reasons[only_key] = unprocessed_total
+        if sum(summed_reasons.values()) == unprocessed_total:
+            diag_dp = {
+                **merged_dp,
+                "schema_version": "1.1",
+                "unprocessed_reasons": summed_reasons,
+            }
+            if len(decision_canonical(diag_dp).encode("utf-8")) <= MAX_RECEIPT_BYTES:
+                merged_dp = diag_dp
+    return merged_dp
 
 
 def scope_v6_batch_result_to_paths(
@@ -2500,6 +2536,26 @@ def scope_v6_batch_result_to_paths(
                     for c in kept_dp_candidates
                 ):
                     dp_copy["status"] = "incomplete"
+                unprocessed_kept = sum(
+                    1 for c in kept_dp_candidates if c.get("status") == "unprocessed"
+                )
+                raw_reasons = dp_copy.get("unprocessed_reasons")
+                if isinstance(raw_reasons, Mapping):
+                    if unprocessed_kept == 0:
+                        dp_copy.pop("unprocessed_reasons", None)
+                        dp_copy["schema_version"] = "1.0"
+                    elif (
+                        sum(v for v in raw_reasons.values() if type(v) is int and v > 0)
+                        != unprocessed_kept
+                    ):
+                        if len(raw_reasons) == 1:
+                            only_key = next(iter(raw_reasons))
+                            dp_copy["unprocessed_reasons"] = {
+                                only_key: unprocessed_kept
+                            }
+                        else:
+                            dp_copy.pop("unprocessed_reasons", None)
+                            dp_copy["schema_version"] = "1.0"
                 filtered_decision_pass = dp_copy
             else:
                 _LOGGER.warning(
@@ -3252,18 +3308,21 @@ def prepare_v6_fresh_analysis_context(
     decision_file_hunk_ids: dict[str, tuple[str, ...]] | None = (
         {} if configuration.decision.enabled else None
     )
+    parsed_decision_records: list[tuple[DiffFileRecord, tuple[str, ...]]] = []
     if combined_diff_text.strip():
         for file_diff_text in text_diffs:
             file_analysis = analyze_materialized_file_diff(file_diff_text)
-            if decision_file_hunk_ids is not None:
-                # Reconciled Compare inventory IDs use document-wide ordinals.
-                # Batches use the immutable file's own ordinals before subdivision.
-                record = file_analysis.file_records[0]
-                file_path = record.canonical_path
-                if file_path is not None:
-                    decision_file_hunk_ids[file_path] = tuple(
-                        _compute_hunk_id(file_path, hunk) for hunk in record.hunks
-                    )
+            record = file_analysis.file_records[0]
+            file_path = record.canonical_path
+            if file_path is not None:
+                ordered_ids = tuple(
+                    _compute_hunk_id(file_path, hunk) for hunk in record.hunks
+                )
+                parsed_decision_records.append((record, ordered_ids))
+                if decision_file_hunk_ids is not None:
+                    # Reconciled Compare inventory IDs use document-wide ordinals.
+                    # Batches use the immutable file's own ordinals before subdivision.
+                    decision_file_hunk_ids[file_path] = ordered_ids
             for p, lines in file_analysis.changed_lines.items():
                 changed_lines_map[p] = changed_lines_map.get(p, frozenset()) | lines
             for p, lines in file_analysis.deleted_lines.items():
@@ -3577,6 +3636,24 @@ def prepare_v6_fresh_analysis_context(
         for entry in inventory_tuple
     )
 
+    decision_file_evidence = build_authenticated_file_evidence_index(
+        base_sha=merge_base_sha,
+        head_sha=head_sha,
+        file_records=parsed_decision_records,
+        inventory=inventory_tuple,
+        fragment_units=[
+            (
+                u.hunk_id,
+                u.parent_hunk_id,
+                u.sub_hunk_index,
+                u.sub_hunk_count,
+                u.patch_text,
+            )
+            for u in review_units
+            if u.is_fragment
+        ],
+    )
+
     return V6FreshAnalysisContext(
         owner=owner,
         repo=repo,
@@ -3589,6 +3666,7 @@ def prepare_v6_fresh_analysis_context(
         inventory_sha256=inventory_sha256,
         inventory=inventory_tuple,
         decision_file_hunk_ids=decision_file_hunk_ids,
+        decision_file_evidence=decision_file_evidence,
         non_text_changes=tuple(non_text_changes),
         policy_digest=policy_digest,
         configuration_digest=configuration_digest,
@@ -4254,6 +4332,7 @@ def analyze_v6_context(
     """Complete the immutable batch plan and account for provider calls without publishing."""
     started = time.monotonic()
     batch_results: list[ReviewResult] = []
+    batch_settled_ms_by_id: dict[str, int] = {}
     reviewed_hunk_ids: list[str] = []
     calls_used = 0
     for batch in context.planned_batches:
@@ -4275,8 +4354,45 @@ def analyze_v6_context(
             )
         reviewed_hunk_ids.extend(batch.primary_hunk_ids)
         batch_results.append(result)
+        batch_settled_ms_by_id[batch.batch_id] = int(time.time() * 1000)
 
     verify_expected_hunks_reviewed(context, reviewed_hunk_ids)
+    in_memory_parts: list[Any] = []
+    local_plan_sha = canonical_sha256(
+        {
+            "planned_batches": [b.to_plan_dict() for b in context.planned_batches],
+            "combined_diff_sha256": context.combined_diff_sha256,
+            "head_sha": context.head_sha,
+        }
+    )
+    deadline_seconds = (
+        float(context.review_deadline_seconds)
+        if context.review_deadline_seconds is not None
+        else 900.0
+    )
+
+    def _persist_in_memory_part(rec: Any) -> int:
+        in_memory_parts.append(rec)
+        return len(in_memory_parts)
+
+    deferred_outcome = run_deferred_decision_pass(
+        context=context,
+        plan_sha256=local_plan_sha,
+        operation_id=f"local:{context.head_sha[:12]}",
+        batch_results=batch_results,
+        outputs_by_id=None,
+        batch_settled_ms_by_id=batch_settled_ms_by_id,
+        remaining_review_calls=max(0, context.max_provider_calls - calls_used),
+        verify_deadline_ms=int(
+            (time.time() + max(0.0, deadline_seconds - (time.monotonic() - started)))
+            * 1000
+        ),
+        now_fn=time.time,
+        existing_parts=in_memory_parts,
+        persist_part=_persist_in_memory_part,
+    )
+    batch_results = list(deferred_outcome.batch_results)
+    calls_used += deferred_outcome.new_calls
     merged_result = merge_and_admit_v6_batch_results(context, batch_results)
     remaining_for_verify = context.max_provider_calls - calls_used
     if remaining_for_verify <= 0:

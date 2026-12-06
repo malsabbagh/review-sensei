@@ -748,8 +748,6 @@ class V6DecisionWholeFileEvidenceTests(_Wave2BHarness):
         [candidate] = receipt["candidates"]
         if split:
             self.assertEqual(primary, [(True, False), (False, True)])
-            self.assertEqual((decisions, followups), ([], []))
-            self.assertEqual(receipt["status"], "incomplete")
             [partial_batch] = [
                 record
                 for comment in self.pr.comments
@@ -762,7 +760,20 @@ class V6DecisionWholeFileEvidenceTests(_Wave2BHarness):
                 partial_batch.decision_pass["unprocessed_reasons"],
                 {"analysis_incomplete": 1},
             )
-            self.assertEqual(candidate["action"], "human_review")
+            self.assertEqual(len(decisions), 1)
+            decision_state = decisions[0]["state"]
+            decision_evidence = [
+                e["text"] for e in decision_state["candidates"][0]["evidence"]
+            ]
+            self.assertEqual(len(decision_evidence), 2)
+            self.assertEqual("".join(decision_evidence), patch_text)
+            self.assertEqual(len(followups), 1)
+            [followup] = followups
+            texts = [e["text"] for e in followup["evidence"]]
+            self.assertEqual(len(texts), 2)
+            self.assertEqual("".join(texts), patch_text)
+            self.assertEqual(receipt["status"], "complete")
+            self.assertEqual(candidate["verification"], "supported")
         else:
             self.assertEqual(primary, [(True, True)])
             self.assertEqual(len(decisions), 1)
