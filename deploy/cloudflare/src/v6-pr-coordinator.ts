@@ -5401,16 +5401,55 @@ export class V6PrCoordinatorEngine {
       holdRecord !== null && holdRecord.payload.schema === "reviewsensei:v6:owner:v1";
 
     let verifiedAnchor: ParsedPrLedgerRecord | null = null;
+    let verifiedInheritedPriorOwner: {
+      commentId: number;
+      generation: number;
+      slotGeneration: number;
+    } | null = null;
     if (anchorCommentId !== undefined) {
       try {
         const verified = await this.verifyLedgerComment(
           edge,
           pullRequest,
           anchorCommentId,
-          holdCommentId === undefined ? "owner" : "any",
+          "any",
           { retryOnTransient: true },
         );
         verifiedAnchor = verified.parsed;
+        const anchorSchema = verifiedAnchor.payload.schema;
+        if (anchorSchema === "reviewsensei:v6:owner:v1") {
+          // Owner attestations are verified by verifyLedgerComment(..., "any").
+        } else if (
+          holdCommentId === undefined &&
+          anchorSchema === "reviewsensei:v6:intent:v1" &&
+          isValidIntentRecordShape(verifiedAnchor.payload)
+        ) {
+          const slotSnap = await this.readSlot(slotKey);
+          if (slotSnap !== null && slotSnap.owner_comment_id !== null) {
+            const verifiedPrior = await this.verifyLedgerComment(
+              edge,
+              pullRequest,
+              slotSnap.owner_comment_id,
+              "owner",
+              { retryOnTransient: true },
+            );
+            const priorGen = verifiedPrior.parsed.payload.generation;
+            if (
+              verifiedPrior.parsed.payload.slot_key !== slotKey ||
+              !isPositiveSafeInt(priorGen) ||
+              priorGen >= slotSnap.generation
+            ) {
+              throw new Error("v6_lease_slot_continuity_unproved");
+            }
+            verifiedInheritedPriorOwner = {
+              commentId: slotSnap.owner_comment_id,
+              generation: priorGen,
+              slotGeneration: slotSnap.generation,
+            };
+          }
+        } else if (holdCommentId === undefined) {
+          throw new Error("v6_lease_slot_continuity_unproved");
+        }
         if (
           verifiedAnchor.payload.slot_key !== undefined &&
           verifiedAnchor.payload.slot_key !== slotKey
@@ -5490,6 +5529,14 @@ export class V6PrCoordinatorEngine {
           };
         }
 
+        const isOwnerlessEvidenceInvalidIntentAnchor =
+          holdRecord === null &&
+          resolutionKind === "enter_reconcile" &&
+          slot.token_cleared &&
+          slot.last_reason_code === "v6_lease_reconciliation_evidence_invalid" &&
+          verifiedAnchor !== null &&
+          verifiedAnchor.payload.schema === "reviewsensei:v6:intent:v1";
+
         try {
           if (holdRecord !== null) {
             assertRecordMatchesSlot(holdRecord.payload, {
@@ -5498,12 +5545,29 @@ export class V6PrCoordinatorEngine {
               lease_epoch: slot.lease_epoch,
               owner_head_sha: slot.owner_head_sha,
             });
+          } else if (isOwnerlessEvidenceInvalidIntentAnchor) {
+            const inheritedPriorOk =
+              slot.owner_comment_id === null ||
+              (verifiedInheritedPriorOwner !== null &&
+                verifiedInheritedPriorOwner.slotGeneration === slot.generation &&
+                verifiedInheritedPriorOwner.commentId === slot.owner_comment_id &&
+                verifiedInheritedPriorOwner.generation < slot.generation);
+            if (
+              !inheritedPriorOk ||
+              slot.owner_head_sha === null ||
+              verifiedAnchor!.payload.generation !== slot.generation ||
+              verifiedAnchor!.payload.writer_epoch !== slot.lease_epoch ||
+              verifiedAnchor!.payload.pr_head_sha !== slot.owner_head_sha
+            ) {
+              throw new Error("v6_lease_slot_continuity_unproved");
+            }
           } else {
             if (
               resolutionKind !== "enter_reconcile" ||
               !slot.token_cleared ||
               slot.last_reason_code !== "v6_lease_hold" ||
               verifiedAnchor === null ||
+              verifiedAnchor.payload.schema !== "reviewsensei:v6:owner:v1" ||
               (slot.owner_comment_id !== null && anchorCommentId !== slot.owner_comment_id) ||
               slot.owner_head_sha === null ||
               staleHeadPrBinding === null ||
@@ -5513,7 +5577,7 @@ export class V6PrCoordinatorEngine {
               throw new Error("v6_lease_slot_continuity_unproved");
             }
           }
-          if (verifiedAnchor !== null) {
+          if (verifiedAnchor !== null && !isOwnerlessEvidenceInvalidIntentAnchor) {
             assertRecordMatchesSlot(verifiedAnchor.payload, {
               slot_key: slotKey,
               generation: slot.generation,
@@ -5558,17 +5622,22 @@ export class V6PrCoordinatorEngine {
         }
 
         const nextState: CoordinatorState = "RECONCILING";
+        const resolvedOwnerAnchor = verifiedAnchor?.payload.schema === "reviewsensei:v6:owner:v1";
         const resolvedAcquiredAtMs =
           slot.acquired_at_ms ??
-          (verifiedAnchor !== null
-            ? parsePositiveTimestampMs(verifiedAnchor.payload.acquired_at)
+          (resolvedOwnerAnchor
+            ? parsePositiveTimestampMs(verifiedAnchor!.payload.acquired_at)
             : null);
         const updated: SlotRecord = {
           ...slot,
           state: nextState,
           reservation_id: null,
-          owner_comment_id: anchorCommentId ?? slot.owner_comment_id,
-          owner_record_sha256: verifiedAnchor?.sha256 ?? slot.owner_record_sha256,
+          owner_comment_id: resolvedOwnerAnchor
+            ? (anchorCommentId ?? slot.owner_comment_id)
+            : slot.owner_comment_id,
+          owner_record_sha256: resolvedOwnerAnchor
+            ? (verifiedAnchor?.sha256 ?? slot.owner_record_sha256)
+            : slot.owner_record_sha256,
           acquired_at_ms: resolvedAcquiredAtMs,
           token_expires_at_ms: null,
           token_cleared: true,

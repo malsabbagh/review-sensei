@@ -398,6 +398,7 @@ class TakeoverReconciliationResult:
     model_calls_started: int = 0
     operation_model_calls_total: int | None = None
     operation_model_calls_unknown: bool = False
+    verified_lost_write_hold_comment_id: int | None = None
 
     def __post_init__(self) -> None:
         if self.reconciliation_outcome not in {
@@ -527,6 +528,76 @@ _COMMAND_OWNER_OPERATION_RE = re.compile(
 _RESCAN_OWNER_OPERATION_RE = re.compile(
     r"^(v6:[1-9][0-9]*:[1-9][0-9]*):rescan:[1-9][0-9]*$"
 )
+_EFFECT_VERIFICATION_EVIDENCE_RE = re.compile(
+    r"^effect_verification:(.+):([0-9a-f]{64})$"
+)
+
+
+def _lost_write_hold_expected_effects(
+    hold: DurableHoldRecord,
+) -> tuple[tuple[str, str], ...] | None:
+    """Return parsed ``(operation_id, payload_sha256)`` pairs or ``None`` if invalid."""
+
+    if (
+        hold.reason_code != "lost_write_outcome_unverified"
+        or hold.resolved_by_record_id is not None
+        or not hold.missing_evidence
+    ):
+        return None
+    parsed: list[tuple[str, str]] = []
+    for item in hold.missing_evidence:
+        match = _EFFECT_VERIFICATION_EVIDENCE_RE.fullmatch(item)
+        if match is None:
+            return None
+        op_id, payload_sha = match.groups()
+        parsed.append((op_id, payload_sha))
+    return tuple(parsed)
+
+
+def _lost_write_hold_settled_by_ledger(
+    hold: DurableHoldRecord,
+    *,
+    slot_key: str | None,
+    intents: Sequence[WriteIntentRecord],
+    matched_receipts: Sequence[CompletionReceiptRecord],
+    non_submissions: Sequence[NonSubmissionProofRecord],
+    comment_ids_by_record_id: Mapping[str, int],
+) -> bool:
+    """Return True when every missing effect of a lost-write hold is proved in ledger records."""
+
+    expected = _lost_write_hold_expected_effects(hold)
+    if expected is None or slot_key is None or hold.slot_key != slot_key:
+        return False
+    for op_id, payload_sha in expected:
+        has_matching_intent = any(
+            intent.operation_id == op_id
+            and intent.payload_sha256 == payload_sha
+            and intent.pr_head_sha == hold.pr_head_sha
+            and intent.writer_epoch == hold.lease_epoch
+            and (intent.generation is None or intent.generation == hold.generation)
+            for intent in intents
+        )
+        if not has_matching_intent:
+            return False
+        has_receipt = any(
+            receipt.operation_id == op_id
+            and receipt.payload_sha256 == payload_sha
+            and receipt.writer_epoch == hold.lease_epoch
+            for receipt in matched_receipts
+        )
+        has_proof = any(
+            proof.operation_id == op_id
+            and proof.payload_sha256 == payload_sha
+            and proof.generation == hold.generation
+            and proof.pr_head_sha == hold.pr_head_sha
+            and proof.slot_key == slot_key
+            and proof.proof_kind in VALID_NON_SUBMISSION_PROOF_KINDS
+            and comment_ids_by_record_id.get(proof.record_id) is not None
+            for proof in non_submissions
+        )
+        if not (has_receipt or has_proof):
+            return False
+    return True
 
 
 def _owner_matches_prior_analysis_hold_operation(
@@ -6147,8 +6218,10 @@ class V6RecoveryEngine:
             gen_ints = [i.generation for i in intents if i.generation is not None]
             effective_old_gen = max(gen_ints) if gen_ints else 1
 
+        # Only surface an owner comment belonging to effective_old_gen itself;
+        # an earlier generation's owner lives in slot.owner_comment_id / anchor_comment_id.
         old_owner_comment_id = collected.owner_comment_ids_by_generation.get(
-            effective_old_gen, anchor_comment_id
+            effective_old_gen
         )
 
         if old_generation is not None and old_generation >= 1:
@@ -6191,6 +6264,8 @@ class V6RecoveryEngine:
         unresolved_holds = []
         prior_analysis_hold_cid = None
         superseded_analysis_operations: set[str] = set()
+        candidate_lost_write_holds: list[DurableHoldRecord] = []
+        older_lost_write_holds: list[DurableHoldRecord] = []
         for hold in holds:
             if hold.resolved_by_record_id is not None:
                 continue
@@ -6214,6 +6289,22 @@ class V6RecoveryEngine:
                         hold.record_id
                     )
                 continue
+            if (
+                expected_app_id is not None
+                and hold.slot_key == slot_key
+                and _lost_write_hold_expected_effects(hold) is not None
+                and collected.comment_ids_by_record_id.get(hold.record_id) is not None
+            ):
+                if (
+                    same_generation
+                    and (old_lease_epoch is None or hold.lease_epoch == old_lease_epoch)
+                    and not candidate_lost_write_holds
+                ):
+                    candidate_lost_write_holds.append(hold)
+                    continue
+                if hold.generation < effective_old_gen:
+                    older_lost_write_holds.append(hold)
+                    continue
             unresolved_holds.append(hold)
         charges: tuple[BatchAttemptRecord | BatchOutputRecord, ...] = (
             *collected.batch_attempts,
@@ -6325,7 +6416,50 @@ class V6RecoveryEngine:
                 unsubmitted_intents=(),
                 pending_unresolved_results=unresolved_results,
                 owner_lineage=validated_owners,
-                unresolved_holds=(),
+                unresolved_holds=tuple(candidate_lost_write_holds),
+                completed_operations=summary.completed_operations,
+                reconciliation_evidence=_build_evidence(_unresolved_resolutions()),
+                old_owner_comment_id=old_owner_comment_id,
+                blocker=blocker,
+                missing_evidence=missing,
+                anchor_comment_id=anchor_comment_id,
+                operation_model_calls_total=op_calls_total,
+                operation_model_calls_unknown=op_calls_unknown,
+            )
+
+        unsettled_older_holds = tuple(
+            hold
+            for hold in older_lost_write_holds
+            if not _lost_write_hold_settled_by_ledger(
+                hold,
+                slot_key=slot_key,
+                intents=intents,
+                matched_receipts=summary.matched_receipts,
+                non_submissions=non_submissions,
+                comment_ids_by_record_id=collected.comment_ids_by_record_id,
+            )
+        )
+        if unsettled_older_holds:
+            blocker = "unresolved_durable_hold"
+            missing = tuple(h.record_id for h in unsettled_older_holds)
+            write_v6_step_summary(
+                render_v6_hold_summary(
+                    operation_id=operation_id,
+                    blocker=blocker,
+                    missing_evidence=missing,
+                    slot_key=slot_key,
+                    repository=f"{owner}/{repo}",
+                    pull_request=pull_request,
+                ),
+                sink=step_summary_sink,
+            )
+            return TakeoverReconciliationResult(
+                reconciliation_outcome="ambiguous_hold",
+                adopted_effects=(),
+                unsubmitted_intents=(),
+                pending_unresolved_results=unresolved_results,
+                owner_lineage=validated_owners,
+                unresolved_holds=unsettled_older_holds,
                 completed_operations=summary.completed_operations,
                 reconciliation_evidence=_build_evidence(_unresolved_resolutions()),
                 old_owner_comment_id=old_owner_comment_id,
@@ -6578,11 +6712,21 @@ class V6RecoveryEngine:
 
         evidence = _build_evidence(intent_resolutions)
         if hold_blocker is not None:
-            missing_tuple = tuple(hold_missing)
+            effective_blocker = (
+                "unresolved_durable_hold"
+                if candidate_lost_write_holds
+                else hold_blocker
+            )
+            missing_tuple = (
+                tuple(h.record_id for h in candidate_lost_write_holds)
+                + tuple(hold_missing)
+                if candidate_lost_write_holds
+                else tuple(hold_missing)
+            )
             write_v6_step_summary(
                 render_v6_hold_summary(
                     operation_id=hold_op_id or operation_id,
-                    blocker=hold_blocker,
+                    blocker=effective_blocker,
                     missing_evidence=missing_tuple,
                     slot_key=slot_key,
                     repository=f"{owner}/{repo}",
@@ -6597,16 +6741,95 @@ class V6RecoveryEngine:
                 unsubmitted_intents=(),
                 pending_unresolved_results=unresolved_results,
                 owner_lineage=validated_owners,
-                unresolved_holds=(),
+                unresolved_holds=tuple(candidate_lost_write_holds),
                 completed_operations=summary.completed_operations,
                 reconciliation_evidence=evidence,
                 old_owner_comment_id=old_owner_comment_id,
-                blocker=hold_blocker,
+                blocker=effective_blocker,
                 missing_evidence=missing_tuple,
                 anchor_comment_id=anchor_comment_id,
                 operation_model_calls_total=op_calls_total,
                 operation_model_calls_unknown=op_calls_unknown,
             )
+
+        verified_lost_write_hold_cid: int | None = None
+        if candidate_lost_write_holds:
+            resolved_by_effect_key: dict[tuple[str, str, str, int], str] = {}
+            resolution_by_cid = {
+                int(item["intent_comment_id"]): str(item.get("resolution") or "")
+                for item in intent_resolutions
+                if type(item.get("intent_comment_id")) is int
+            }
+            for intent in target_intents:
+                icid = collected.comment_ids_by_record_id.get(intent.record_id)
+                if icid is None:
+                    continue
+                res_kind = resolution_by_cid.get(icid)
+                if res_kind in {
+                    "receipt_present",
+                    "adopted_effect",
+                    "proved_not_submitted",
+                }:
+                    resolved_by_effect_key[
+                        (
+                            intent.operation_id,
+                            intent.payload_sha256,
+                            intent.pr_head_sha,
+                            intent.writer_epoch,
+                        )
+                    ] = res_kind
+
+            unverified_candidate_holds: list[DurableHoldRecord] = []
+            for hold in candidate_lost_write_holds:
+                expected_effects = _lost_write_hold_expected_effects(hold) or ()
+                hold_cid = collected.comment_ids_by_record_id.get(hold.record_id)
+                all_verified = (
+                    hold_cid is not None
+                    and bool(expected_effects)
+                    and all(
+                        (
+                            op_id,
+                            payload_sha,
+                            hold.pr_head_sha,
+                            hold.lease_epoch,
+                        )
+                        in resolved_by_effect_key
+                        for op_id, payload_sha in expected_effects
+                    )
+                )
+                if all_verified:
+                    verified_lost_write_hold_cid = hold_cid
+                else:
+                    unverified_candidate_holds.append(hold)
+            if unverified_candidate_holds:
+                missing_tuple = tuple(h.record_id for h in unverified_candidate_holds)
+                write_v6_step_summary(
+                    render_v6_hold_summary(
+                        operation_id=operation_id,
+                        blocker="unresolved_durable_hold",
+                        missing_evidence=missing_tuple,
+                        slot_key=slot_key,
+                        repository=f"{owner}/{repo}",
+                        pull_request=pull_request,
+                    ),
+                    sink=step_summary_sink,
+                )
+                return TakeoverReconciliationResult(
+                    reconciliation_outcome="ambiguous_hold",
+                    adopted_effects=tuple(adopted),
+                    unsubmitted_intents=(),
+                    pending_unresolved_results=unresolved_results,
+                    owner_lineage=validated_owners,
+                    unresolved_holds=tuple(unverified_candidate_holds),
+                    completed_operations=summary.completed_operations,
+                    reconciliation_evidence=evidence,
+                    old_owner_comment_id=old_owner_comment_id,
+                    blocker="unresolved_durable_hold",
+                    missing_evidence=missing_tuple,
+                    anchor_comment_id=anchor_comment_id,
+                    operation_model_calls_total=op_calls_total,
+                    operation_model_calls_unknown=op_calls_unknown,
+                )
 
         if adopted:
             outcome = "adopted_missing_receipt"
@@ -6629,6 +6852,7 @@ class V6RecoveryEngine:
             anchor_comment_id=anchor_comment_id,
             operation_model_calls_total=op_calls_total,
             operation_model_calls_unknown=op_calls_unknown,
+            verified_lost_write_hold_comment_id=verified_lost_write_hold_cid,
         )
 
     def _reconcile_unreconciled_detail_intents(
@@ -9994,6 +10218,7 @@ class V6RecoveryEngine:
             op_calls_total, op_calls_unknown, _ = _summarize_operation_provider_calls(
                 collected, operation_id=request.operation_id
             )
+            summary = reconcile_immutable_records(intents, receipts)
             unresolved_holds = [
                 h
                 for h in holds
@@ -10006,16 +10231,26 @@ class V6RecoveryEngine:
                     request.expected_app_id is not None
                     and request.generation is not None
                     and h.generation < request.generation
-                    and collected.prior_analysis_hold(
-                        h,
-                        slot_key=request.slot_key,
-                        # Bound superseding owners strictly before the currently admitted
-                        # generation so this run's own owner marker cannot clear prior holds.
-                        generation=request.generation - 1,
-                        head_sha=request.ownership_proof.pr_head_sha,
-                        operation_id=request.operation_id,
-                        fresh_pull_request_review=request.fresh_pull_request_review,
-                        allow_same_head_rescan=request.full_rescan,
+                    and (
+                        collected.prior_analysis_hold(
+                            h,
+                            slot_key=request.slot_key,
+                            # Bound superseding owners strictly before the currently admitted
+                            # generation so this run's own owner marker cannot clear prior holds.
+                            generation=request.generation - 1,
+                            head_sha=request.ownership_proof.pr_head_sha,
+                            operation_id=request.operation_id,
+                            fresh_pull_request_review=request.fresh_pull_request_review,
+                            allow_same_head_rescan=request.full_rescan,
+                        )
+                        or _lost_write_hold_settled_by_ledger(
+                            h,
+                            slot_key=request.slot_key,
+                            intents=intents,
+                            matched_receipts=summary.matched_receipts,
+                            non_submissions=non_submissions,
+                            comment_ids_by_record_id=collected.comment_ids_by_record_id,
+                        )
                     )
                 )
             ]
@@ -10031,7 +10266,6 @@ class V6RecoveryEngine:
                     operation_model_calls_unknown=op_calls_unknown,
                 )
 
-            summary = reconcile_immutable_records(intents, receipts)
             detail_prefix = f"{request.operation_id}:detail:"
             op_conflicts = [
                 c

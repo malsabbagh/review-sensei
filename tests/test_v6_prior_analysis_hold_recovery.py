@@ -1733,6 +1733,384 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
             reconcile_calls,
         )
 
+    def test_rescan_skips_prior_findings_and_recovers_verified_lost_write_and_ownerless_holds(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_recovery_engine import (
+            _effect_tag,
+            reconcile_immutable_records,
+        )
+
+        now = 1_764_200_000.0
+        slot_key = build_v6_slot_key(
+            host="github.com",
+            app_id=APP_ID,
+            installation_id=INSTALLATION_ID,
+            base_repo_id=REPO_ID,
+            pr_number=PR_NUMBER,
+        )
+
+        # Gap A: _build_fresh_analysis_context_loader in active writer rescan sets include_prior_findings=False.
+        pr_rescan = _SimulatedPRSurface(head_sha=HEAD_A)
+        store_rescan = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr_rescan)
+        runner_rescan = V6PilotRunner(
+            coordinator=V6CoordinatorClient(
+                base_url="https://coordinator.invalid",
+                oidc_token_provider=lambda: "fixture",
+                opener=store_rescan.opener,
+                clock=lambda: now,
+            ),
+            workflow_token_transport=_ScriptedTransport(pr_rescan.handle_wf),
+            app_transport_factory=lambda _g: _ScriptedTransport(pr_rescan.handle_app),
+            clock=lambda: now,
+        )
+        rescan_cfg = V6PilotRunConfig(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:rescan:9001",
+            workflow_sha=WORKFLOW_SHA,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            analyze_fresh_pr=True,
+            workflow_operation=WorkflowOperation(
+                HEAD_A,
+                "review",
+                lambda: None,
+                source_id=9001,
+                full_rescan=True,
+            ),
+        )
+        from review_sensei_github.v6_fresh_analysis import V6FreshAnalysisError
+
+        captured_include_prior: list[bool] = []
+        with patch(
+            "review_sensei_github.v6_pilot_runner._build_fresh_analysis_context_loader",
+            side_effect=lambda *args, **kwargs: (
+                captured_include_prior.append(
+                    bool(kwargs.get("include_prior_findings", True))
+                )
+                or (
+                    lambda: (_ for _ in ()).throw(
+                        V6FreshAnalysisError(
+                            "v6_fresh_analysis_failed",
+                            "stop_after_probe",
+                        )
+                    )
+                )
+            ),
+        ):
+            out_a = runner_rescan.run(rescan_cfg)
+        self.assertEqual(out_a.status, "hold")
+        self.assertEqual(captured_include_prior, [False])
+
+        # Gap B: lost_write_outcome_unverified hold recovers when live native review matches missing_evidence,
+        # and fails closed when no live native review exists.
+        pr_b = _SimulatedPRSurface(head_sha=HEAD_A)
+        gen1_op = f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A[:12]}:pr_review_publish"
+        owner1 = _make_owner_record(
+            slot_key=slot_key,
+            operation_id=gen1_op,
+            generation=1,
+            lease_epoch=1,
+            pr_head_sha=HEAD_A,
+        )
+        owner1_cid = pr_b.add_comment(format_v6_record_marker(owner1), is_app=True)[
+            "id"
+        ]
+        payload_sha = canonical_sha256({"review": "landed"})
+        intent1 = WriteIntentRecord(
+            record_id=f"intent:{gen1_op}:1",
+            operation_id=gen1_op,
+            writer_epoch=1,
+            pr_head_sha=HEAD_A,
+            effect_kind="pr_review_publish",
+            payload_sha256=payload_sha,
+            target_digest=payload_sha,
+            generation=1,
+            target_location=f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews",
+        )
+        pr_b.add_comment(format_v6_record_marker(intent1), is_app=True)
+        hold1 = DurableHoldRecord(
+            record_id=f"hold:{gen1_op}:1:1",
+            slot_key=slot_key,
+            generation=1,
+            lease_epoch=1,
+            operation_id=gen1_op,
+            pr_head_sha=HEAD_A,
+            reason_code="lost_write_outcome_unverified",
+            missing_evidence=(f"effect_verification:{gen1_op}:{payload_sha}",),
+            held_at="2026-12-01T08:01:00Z",
+        )
+        hold1_cid = pr_b.add_comment(format_v6_record_marker(hold1), is_app=True)["id"]
+        ro_client_b = DualCredentialGitHubClient(
+            workflow_token_transport=_ScriptedTransport(pr_b.handle_wf),
+            broker_app_transport=_ScriptedTransport(
+                lambda _c: (500, {}, {"message": "read-only"})
+            ),
+        )
+        ro_engine_b = V6RecoveryEngine(ro_client_b, now_fn=lambda: now)
+
+        # Negative first: without a landed native review, stay held on unresolved_durable_hold.
+        recon_missing = ro_engine_b.reconcile_takeover_read_only(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            slot_key=slot_key,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            old_generation=1,
+            old_lease_epoch=1,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            operation_id=rescan_cfg.operation_id,
+            current_head_sha=HEAD_A,
+            fresh_pull_request_review=False,
+            allow_same_head_rescan=True,
+            token_cleared=True,
+        )
+        self.assertEqual(recon_missing.blocker, "unresolved_durable_hold")
+        self.assertIsNone(recon_missing.verified_lost_write_hold_comment_id)
+
+        # Positive: add matching App review -> reconcile_takeover_read_only adopts it and resolves hold1_cid.
+        rev_b = pr_b.add_review(
+            f"Body\n\n{_effect_tag(gen1_op, payload_sha)}", commit_id=HEAD_A
+        )
+        recon_ok = ro_engine_b.reconcile_takeover_read_only(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            slot_key=slot_key,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            old_generation=1,
+            old_lease_epoch=1,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            operation_id=rescan_cfg.operation_id,
+            current_head_sha=HEAD_A,
+            fresh_pull_request_review=False,
+            allow_same_head_rescan=True,
+            token_cleared=True,
+        )
+        self.assertIsNone(recon_ok.blocker)
+        self.assertEqual(recon_ok.reconciliation_outcome, "adopted_missing_receipt")
+        self.assertEqual(recon_ok.verified_lost_write_hold_comment_id, hold1_cid)
+        self.assertEqual(recon_ok.old_owner_comment_id, owner1_cid)
+        self.assertEqual(recon_ok.adopted_effects, ((intent1, rev_b["id"]),))
+
+        # Check run_recovery helper skips hold1 once receipt1 matches intent1 (and rejects without receipt).
+        from review_sensei_github.v6_recovery_engine import (
+            _lost_write_hold_settled_by_ledger,
+        )
+
+        summary_unsettled = reconcile_immutable_records((intent1,), ())
+        self.assertFalse(
+            _lost_write_hold_settled_by_ledger(
+                hold1,
+                slot_key=slot_key,
+                intents=(intent1,),
+                matched_receipts=summary_unsettled.matched_receipts,
+                non_submissions=(),
+                comment_ids_by_record_id={},
+            )
+        )
+        receipt1 = CompletionReceiptRecord(
+            record_id=f"receipt:{gen1_op}:1",
+            operation_id=gen1_op,
+            writer_epoch=1,
+            github_effect_id=rev_b["id"],
+            payload_sha256=payload_sha,
+            completed_at="2026-12-07T04:00:00Z",
+        )
+        summary_settled = reconcile_immutable_records((intent1,), (receipt1,))
+        self.assertTrue(
+            _lost_write_hold_settled_by_ledger(
+                hold1,
+                slot_key=slot_key,
+                intents=(intent1,),
+                matched_receipts=summary_settled.matched_receipts,
+                non_submissions=(),
+                comment_ids_by_record_id={},
+            )
+        )
+
+        # Gap C: ownerless generation 2 (with inherited gen-1 owner in slot) recovers HOLD -> RECONCILING -> IDLE.
+        from review_sensei_github.v6_recovery_engine import RecoveryCompleted
+
+        pr_c = _SimulatedPRSurface(head_sha=HEAD_B)
+        gen1_c_op = f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A[:12]}:pr_review_publish"
+        owner1_c = _make_owner_record(
+            slot_key=slot_key,
+            operation_id=gen1_c_op,
+            generation=1,
+            lease_epoch=1,
+            pr_head_sha=HEAD_A,
+        )
+        owner1_c_cid = pr_c.add_comment(format_v6_record_marker(owner1_c), is_app=True)[
+            "id"
+        ]
+        gen2_c_op = f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_B[:12]}:check"
+        chk_sha = canonical_sha256({"conclusion": "action_required"})
+        intent2_c = WriteIntentRecord(
+            record_id=f"intent:{gen2_c_op}:2",
+            operation_id=gen2_c_op,
+            writer_epoch=2,
+            pr_head_sha=HEAD_B,
+            effect_kind="check_run",
+            payload_sha256=chk_sha,
+            target_digest=chk_sha,
+            generation=2,
+            target_location=f"/repos/{OWNER}/{REPO}/check-runs",
+        )
+        intent2_c_cid = pr_c.add_comment(
+            format_v6_record_marker(intent2_c), is_app=True
+        )["id"]
+        receipt2_c = CompletionReceiptRecord(
+            record_id=f"receipt:{gen2_c_op}:2",
+            operation_id=gen2_c_op,
+            writer_epoch=2,
+            github_effect_id=8801,
+            payload_sha256=chk_sha,
+            completed_at="2026-12-07T04:12:00Z",
+        )
+        pr_c.add_comment(format_v6_record_marker(receipt2_c), is_app=True)
+
+        class _OwnerlessHoldStore(_SimulatedCoordinatorStore):
+            def opener(self, request: Any, timeout: float | None = None) -> Any:
+                import json
+                from urllib.parse import urlsplit
+
+                if urlsplit(request.full_url).path == "/github/v6/lease/resolve-hold":
+                    payload = json.loads(request.data.decode("utf-8"))
+                    self.calls.append(("/github/v6/lease/resolve-hold", payload))
+                    self.state = "RECONCILING"
+                    return self._json(
+                        200,
+                        {
+                            "slot_key": self.slot_key,
+                            "state": self.state,
+                            "generation": self.generation,
+                            "lease_epoch": self.lease_epoch,
+                        },
+                    )
+                return super().opener(request, timeout=timeout)
+
+        store_c = _OwnerlessHoldStore(clock=lambda: now, pr=pr_c)
+        store_c.state = "HOLD"
+        store_c.last_reason_code = "v6_lease_reconciliation_evidence_invalid"
+        store_c.token_cleared = True
+        store_c.drain_revocation_outcome = "204"
+        store_c.generation = store_c.lease_epoch = 2
+        store_c.owner_head_sha = HEAD_B
+        store_c.live_head_sha = HEAD_B
+        store_c.owner_comment_id = owner1_c_cid
+
+        runner_c = V6PilotRunner(
+            coordinator=V6CoordinatorClient(
+                base_url="https://coordinator.invalid",
+                oidc_token_provider=lambda: "fixture",
+                opener=store_c.opener,
+                clock=lambda: now,
+            ),
+            workflow_token_transport=_ScriptedTransport(pr_c.handle_wf),
+            app_transport_factory=lambda _g: _ScriptedTransport(pr_c.handle_app),
+            clock=lambda: now,
+        )
+        rescan_b_cfg = V6PilotRunConfig(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_B,
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:rescan:9002",
+            workflow_sha=WORKFLOW_SHA,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            analyze_fresh_pr=True,
+            workflow_operation=WorkflowOperation(
+                HEAD_B,
+                "review",
+                lambda: None,
+                source_id=9002,
+                full_rescan=True,
+            ),
+        )
+
+        def _fake_recover_gen3(
+            _self: Any, req: Any, **_kwargs: Any
+        ) -> RecoveryCompleted:
+            gen3_owner = _make_owner_record(
+                slot_key=req.slot_key,
+                operation_id=req.operation_id,
+                generation=req.generation,
+                lease_epoch=req.ownership_proof.writer_epoch,
+                pr_head_sha=HEAD_B,
+            )
+            gen3_owner_cid = pr_c.add_comment(
+                format_v6_record_marker(gen3_owner), is_app=True
+            )["id"]
+            receipt = CompletionReceiptRecord(
+                record_id=f"receipt:{req.operation_id}:3",
+                operation_id=req.operation_id,
+                writer_epoch=req.ownership_proof.writer_epoch,
+                github_effect_id=8802,
+                payload_sha256="0" * 64,
+                completed_at="2026-12-07T04:15:00Z",
+            )
+            receipt_cid = pr_c.add_comment(
+                format_v6_record_marker(receipt), is_app=True
+            )["id"]
+            return RecoveryCompleted(
+                operation_id=req.operation_id,
+                pr_head_sha=HEAD_B,
+                receipt=receipt,
+                github_effect_id=8802,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                owner_comment_id=gen3_owner_cid,
+                receipt_comment_id=receipt_cid,
+                model_calls_started=1,
+                operation_model_calls_total=1,
+            )
+
+        with patch.object(
+            V6RecoveryEngine,
+            "recover_and_publish",
+            autospec=True,
+            side_effect=_fake_recover_gen3,
+        ):
+            out_c = runner_c.run(rescan_b_cfg)
+        self.assertEqual(out_c.status, "completed", out_c)
+        resolve_c = [
+            p for path, p in store_c.calls if path == "/github/v6/lease/resolve-hold"
+        ]
+        self.assertEqual(len(resolve_c), 1)
+        self.assertIsNone(resolve_c[0].get("hold_record_comment_id"))
+        self.assertEqual(resolve_c[0].get("anchor_comment_id"), intent2_c_cid)
+        reconcile_c = [
+            p
+            for path, p in store_c.calls
+            if path == "/github/v6/lease/complete-reconcile"
+        ]
+        # First complete-reconcile is takeover for gen 2: must omit old_owner_comment_id and anchor_comment_id.
+        self.assertNotIn(
+            "old_owner_comment_id", reconcile_c[0]["reconciliation_evidence"]
+        )
+        self.assertNotIn("anchor_comment_id", reconcile_c[0])
+
 
 if __name__ == "__main__":
     unittest.main()
