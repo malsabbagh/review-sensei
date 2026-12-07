@@ -901,7 +901,7 @@ class V6PilotRunner:
                 or slot_status.generation != grant.generation
                 or slot_status.owner_run_id != str(proof.run_id)
                 or slot_status.owner_run_attempt != proof.run_attempt
-                or slot_status.active_run_status != "in_progress"
+                or slot_status.active_run_status not in {"in_progress", "queued"}
             ):
                 raise StaleWriterOwnershipError(
                     f"coordinator slot {grant.slot_key} no longer ACTIVE for this reservation",
