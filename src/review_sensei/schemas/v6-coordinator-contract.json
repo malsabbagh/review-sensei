@@ -4,6 +4,7 @@
   "deferred_publication_analysis": {
     "route": "/github/v6/analysis/claim",
     "keep_fields": ["slot_key", "head_sha", "run_id"],
+    "explicit_held_rescan": {"event": "issue_comment", "source_field": "rescan_comment_id", "requires_revoked_writer": true},
     "unique_key": ["slot_key", "head_sha"],
     "slot_transition": false,
     "issues_writer_token": false

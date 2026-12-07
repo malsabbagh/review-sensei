@@ -1002,7 +1002,10 @@ class V6CoordinatorClient:
             and data.get("analysis_head_sha") != analysis_head_sha
         ):
             raise V6CoordinatorError("missing exact-head analysis admission")
-        if verify_active_run and data.get("active_run_status") != "in_progress":
+        if verify_active_run and data.get("active_run_status") not in {
+            "in_progress",
+            "queued",
+        }:
             raise V6CoordinatorError(
                 "missing broker confirmation of the current active run"
             )
@@ -1069,6 +1072,7 @@ class V6CoordinatorClient:
         lease_epoch: int,
         head_sha: str,
         run_id: int,
+        rescan_comment_id: int | None = None,
     ) -> tuple[bool, str]:
         """Reserve this head's automatic budget while its predecessor cannot publish."""
         payload = {
@@ -1077,6 +1081,10 @@ class V6CoordinatorClient:
             "lease_epoch": _require_int(lease_epoch, name="lease_epoch", minimum=1),
             "head_sha": head_sha,
         }
+        if rescan_comment_id is not None:
+            payload["rescan_comment_id"] = _require_int(
+                rescan_comment_id, name="rescan_comment_id", minimum=1
+            )
         data = self._post("/github/v6/analysis/claim", payload)
         claimed = _require_bool(data.get("claimed"), name="claimed")
         previous_run = data.get("analysis_run_id")

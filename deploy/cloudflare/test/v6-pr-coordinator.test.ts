@@ -33,6 +33,7 @@ import {
 import {
   DurableObjectSqlV6CoordinatorStore,
   InMemoryV6CoordinatorStore,
+  GitHubV6ProviderAdapter,
   V6_MINTING_STALE_MS,
   V6_RESERVED_STALE_MS,
   V6PrCoordinator,
@@ -655,7 +656,17 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     expect(provider.mintedPermissionsHistory).toEqual([{ contents: "read", pull_requests: "write" }]);
     expect((await engine.handleStatus(env, { ...verify, oidc_token: "oidc-run-2" })).status).toBe(403);
     const active = { run_id: "10001", run_attempt: 1, status: "in_progress", conclusion: null, head_sha: HEAD_SHA_1 };
-    for (const invalid of [null, { ...active, run_attempt: 2 }, { ...active, status: "completed", conclusion: "success" }]) {
+    provider.runAttempts.set("10001:1", { ...active, status: "queued" });
+    expect((await engine.handleStatus(env, verify)).body).toMatchObject({
+      state: "ACTIVE", owner_run_id: "10001", owner_run_attempt: 1, active_run_status: "queued",
+    });
+    for (const invalid of [
+      null,
+      { ...active, run_attempt: 2 },
+      { ...active, status: "completed", conclusion: "success" },
+      { ...active, status: "queued", conclusion: "cancelled" },
+      { ...active, status: "waiting" },
+    ]) {
       provider.runAttempts.set("10001:1", invalid);
       const denied = await engine.handleStatus(env, verify);
       expect(denied.status).toBe(403);
@@ -964,12 +975,17 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     const held = { ...active, state: "HOLD" as const, token_cleared: true, encrypted_escrow: null, token_expires_at_ms: null };
     await store.putSlot(held);
     expect((await engine.handleClaimAnalysis(env, { ...claim, generation: active.generation + 1 })).status).toBe(409);
-    for (const invalid of [{ ...run, head_sha: HEAD_SHA_1 }, { ...run, status: "completed", conclusion: "success" }]) {
+    for (const invalid of [
+      { ...run, head_sha: HEAD_SHA_1 },
+      { ...run, status: "completed", conclusion: "success" },
+      { ...run, status: "queued", conclusion: "cancelled" },
+      { ...run, status: "waiting" },
+    ]) {
       provider.runAttempts.set("20002:1", invalid);
       expect((await engine.handleClaimAnalysis(env, claim)).status).toBe(403);
     }
     expect(await store.analysisRun(slotKey42, HEAD_SHA_2)).toBeNull();
-    provider.runAttempts.set("20002:1", run);
+    provider.runAttempts.set("20002:1", { ...run, status: "queued" });
     const replies = await Promise.all([engine.handleClaimAnalysis(env, claim), engine.handleClaimAnalysis(env, claim)]);
     expect(replies.map(r => r.body.claimed).sort()).toEqual([false, true]);
     expect(replies.every(r => r.status === 200 && r.body.analysis_run_id === run.run_id && !("token" in r.body))).toBe(true);
@@ -980,6 +996,81 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
       operation_id: `v6:987654321:42:${HEAD_SHA_2.slice(0, 12)}:pr_review_publish`,
     });
     expect(replay.body.error).toBe("v6_head_analysis_already_started");
+    expect(provider.calls.mints).toBe(1);
+    expect(provider.calls.writes).toBe(0);
+  });
+
+  it("validates a live unedited maintainer command instead of trusting its supplied ID", async () => {
+    const claims = makeClaims({ event_name: "issue_comment" });
+    const source = { author_id: claims.actor_id, author: claims.actor,
+      body: `@reviewsensei rescan commit ${HEAD_SHA_1}` };
+    const feedbackComment = vi.fn(async () => source);
+    const actorRepositoryPermission = vi.fn(async () => ({
+      repository_permission: "write", repository_role: "write",
+    }));
+    const provider = new GitHubV6ProviderAdapter({
+      feedbackComment, actorRepositoryPermission,
+    } as unknown as GitHubApi);
+    const verify = () => provider.verifyReadOnlyRescan(claims, 42, HEAD_SHA_1, 312, "read-token");
+    expect(await verify()).toBe(true);
+    expect(feedbackComment).toHaveBeenCalledWith(claims.repository, 42, "issue", 312, "read-token", true);
+    for (const invalid of [
+      { ...source, author_id: claims.actor_id + 1 },
+      { ...source, author: "different-actor" },
+      { ...source, body: `@reviewsensei rescan commit ${HEAD_SHA_2}` },
+      { ...source, body: "@reviewsensei review remaining" },
+    ]) {
+      feedbackComment.mockResolvedValueOnce(invalid);
+      expect(await verify()).toBe(false);
+    }
+    actorRepositoryPermission.mockResolvedValueOnce({ repository_permission: "read", repository_role: "read" });
+    expect(await verify()).toBe(false);
+  });
+
+  it("reserves an authenticated same-head full rescan without opening the write gate", async () => {
+    const { env, engine, provider, store, slotKey42 } = createHarness();
+    await engine.handleAcquire(env, {
+      oidc_token: "oidc-run-1", pull_request: 42, head_sha: HEAD_SHA_1,
+      capabilities: ["review_publish"],
+    });
+    const active = (await store.getSlot(slotKey42))!;
+    const held = { ...active, state: "RECONCILING" as const, token_cleared: true,
+      encrypted_escrow: null, token_expires_at_ms: null };
+    await store.putSlot(held);
+    const defaultBranchSha = "d".repeat(40);
+    const rescanOidc = makeClaims({ event_name: "issue_comment", ref: "refs/heads/main",
+      run_id: "20003", run_attempt: "1", sha: defaultBranchSha });
+    provider.registerOidc("oidc-rescan", rescanOidc);
+    provider.runAttempts.set("20003:1", { run_id: "20003", run_attempt: 1,
+      status: "in_progress", conclusion: null, head_sha: defaultBranchSha });
+    let authorized = false;
+    const verify = vi.fn(async () => authorized);
+    Object.assign(provider, { verifyReadOnlyRescan: verify });
+    const claim = { oidc_token: "oidc-rescan", slot_key: slotKey42, generation: held.generation,
+      lease_epoch: held.lease_epoch, head_sha: HEAD_SHA_1, rescan_comment_id: 312 };
+    expect((await engine.handleClaimAnalysis(env, claim)).status).toBe(403);
+    authorized = true;
+    expect((await engine.handleClaimAnalysis(env, { ...claim, oidc_token: "oidc-run-2" })).status).toBe(403);
+    expect((await engine.handleClaimAnalysis(env, { ...claim, head_sha: defaultBranchSha })).status).toBe(403);
+    const livePr = provider.prBindings.get(42)!;
+    provider.prBindings.set(42, { ...livePr, head_sha: HEAD_SHA_2 });
+    expect((await engine.handleClaimAnalysis(env, claim)).status).toBe(403);
+    provider.prBindings.set(42, livePr);
+    const run = provider.runAttempts.get("20003:1")!;
+    provider.runAttempts.set("20003:1", { ...run, head_sha: HEAD_SHA_1 });
+    expect((await engine.handleClaimAnalysis(env, claim)).status).toBe(403);
+    provider.runAttempts.set("20003:1", run);
+    await store.putSlot({ ...held, token_cleared: false });
+    expect((await engine.handleClaimAnalysis(env, claim)).status).toBe(409);
+    await store.putSlot({ ...held, token_cleared: true, encrypted_escrow: active.encrypted_escrow });
+    expect((await engine.handleClaimAnalysis(env, claim)).status).toBe(409);
+    await store.putSlot(held);
+    expect(await store.analysisRun(slotKey42, HEAD_SHA_1)).toBeNull();
+    const replies = await Promise.all([engine.handleClaimAnalysis(env, claim), engine.handleClaimAnalysis(env, claim)]);
+    expect(replies.map(r => r.body.claimed).sort()).toEqual([false, true]);
+    expect(replies.every(r => r.status === 200 && !("token" in r.body))).toBe(true);
+    expect(verify).toHaveBeenLastCalledWith(rescanOidc, 42, HEAD_SHA_1, 312, expect.any(String));
+    expect(await store.getSlot(slotKey42)).toEqual(held);
     expect(provider.calls.mints).toBe(1);
     expect(provider.calls.writes).toBe(0);
   });

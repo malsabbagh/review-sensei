@@ -246,6 +246,13 @@ and keeps the thread open. An authorized finding disposition for the current
 head can clear the matching thread. A human reassessment clears only the
 identified human decision.
 
+A conversational inline reply is not a finding disposition, even if its text
+agrees with the maintainer. The v6 runner can verify an inline reply when GitHub
+omits App attribution by matching the exact reply and thread to the durable
+write intent and checking the immutable bot identity on that App-authored
+intent. If a response was lost, a listed candidate must still pass the broker's
+by-ID readback; conflicting or duplicate evidence remains on hold.
+
 ## Continue a published partial text review
 
 The following operation requires core 0.8.12 / hosted 0.3.13 or a compatible later
@@ -300,6 +307,16 @@ Replace the prefix with the current head. Reconcile that one operation before
 requesting another. A full rescan can discover new findings or remain incomplete;
 it does not waive evidence requirements or guarantee approval. This full-rescan
 route is already available in core 0.8.11 / hosted 0.3.12.
+
+If the previous writer is still in reconciliation after its credential was
+revoked, a verified maintainer full rescan may reserve one read-only analysis
+for the exact current head. The coordinator rereads the unedited source comment
+and verifies the actor's permission. This analysis uses the full current diff,
+not saved finding classifications or the earlier incremental baseline. Look
+for its findings in the Actions summary, not a new PR review. Existing findings
+and publication receipts remain intact. The reservation never issues a writer
+token, clears a hold, resolves a thread, or approves a PR. Repeated attempts
+cannot reserve the same head again while publication is blocked.
 
 ## Record legitimate maintainer decisions in batches
 

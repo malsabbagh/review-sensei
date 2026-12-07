@@ -74,7 +74,11 @@ from review_sensei.models import (
     build_transaction_configuration_context,
     transaction_stage_identity,
 )
-from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
+from review_sensei.outcomes import (
+    DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS,
+    ResourceBudget,
+    ResourceBudgetTracker,
+)
 from review_sensei.presentation import render_review_markdown
 from review_sensei.primary_diff_planner import (
     DEFAULT_PRIMARY_BATCH_MAX_BYTES,
@@ -150,6 +154,7 @@ from .v6_finding_equivalence import assess_associations
 from .v6_finding_history import (
     _MAX_PRIOR_INSTRUCTIONS_BYTES,
     PriorFinding,
+    PriorFindingHistory,
     PriorFindingResolution,
     build_prior_findings_metadata,
     carried_forward_target,
@@ -2979,8 +2984,13 @@ def prepare_v6_fresh_analysis_context(
     expected_bot_login: str | None = None,
     expected_bot_user_id: int | None = None,
     on_stage: Callable[[V6ReadOnlyAnalysisStage], None] | None = None,
+    include_prior_findings: bool = True,
 ) -> V6FreshAnalysisContext:
-    """Resolve immutable ancestry/inventory, reconcile Compare, and build prompt-budgeted batches."""
+    """Build prompt-budgeted batches from verified ancestry and inventory.
+
+    Explicit read-only rescans skip the prior finding ledger so the returned
+    context has no prior findings or instructions derived from them.
+    """
 
     # Mypy checks each literal stage label against V6ReadOnlyAnalysisStage.
     record_stage: Callable[[V6ReadOnlyAnalysisStage], None] = on_stage or (
@@ -3316,23 +3326,25 @@ def prepare_v6_fresh_analysis_context(
     propose_learnings = configuration.github.learning != "disabled"
 
     record_stage("prior_findings")
-    prior_history = load_prior_finding_history(
-        owner=owner,
-        repo=repo,
-        pull_request=pull_request,
-        current_head_sha=head_sha,
-        repository_id=repository_id
-        or (history_repo_id if type(history_repo_id) is int else None),
-        workflow_token_transport=workflow_token_transport,
-        event=event,
-        visibility=visibility,
-        granted_scopes=granted_scopes,
-        is_ghec=is_ghec,
-        clock=clock,
-        expected_app_id=expected_app_id,
-        expected_bot_login=expected_bot_login,
-        expected_bot_user_id=expected_bot_user_id,
-    )
+    prior_history = PriorFindingHistory()
+    if include_prior_findings:
+        prior_history = load_prior_finding_history(
+            owner=owner,
+            repo=repo,
+            pull_request=pull_request,
+            current_head_sha=head_sha,
+            repository_id=repository_id
+            or (history_repo_id if type(history_repo_id) is int else None),
+            workflow_token_transport=workflow_token_transport,
+            event=event,
+            visibility=visibility,
+            granted_scopes=granted_scopes,
+            is_ghec=is_ghec,
+            clock=clock,
+            expected_app_id=expected_app_id,
+            expected_bot_login=expected_bot_login,
+            expected_bot_user_id=expected_bot_user_id,
+        )
     prior_instructions = format_prior_findings_instructions(
         prior_history.prior_findings,
         prior_head_sha=prior_history.prior_head_sha,
@@ -3771,6 +3783,7 @@ def execute_v6_batch(
     *,
     remaining_provider_calls: int,
     window: BatchWindow | None = None,
+    outer_deadline_ms: int | None = None,
 ) -> tuple[ReviewResult, int]:
     """Execute one planned batch against the configured ``ReviewService`` within budget."""
 
@@ -3849,6 +3862,14 @@ def execute_v6_batch(
         }
         if context.review_deadline_seconds is not None:
             budget_kwargs["timeout_ms"] = context.review_deadline_seconds * 1000
+        if outer_deadline_ms is not None:
+            remaining_ms = outer_deadline_ms - int(time.time() * 1000)
+            if remaining_ms <= 0:
+                raise V6FreshAnalysisError("deadline_exceeded", provider_calls=0)
+            budget_kwargs["timeout_ms"] = min(
+                remaining_ms,
+                budget_kwargs.get("timeout_ms", DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS),
+            )
         service_budget = getattr(context.service, "budget", None)
         if isinstance(service_budget, ResourceBudget):
             budget_kwargs["max_prompt_bytes"] = service_budget.max_prompt_bytes
@@ -3860,15 +3881,15 @@ def execute_v6_batch(
             if window is not None
             else (lambda: int(time.time() * 1000))
         )
-        batch_outer_deadline = (
-            window.deadline_ms
-            if window is not None
-            else (
+        batch_outer_deadline = outer_deadline_ms
+        if window is not None:
+            batch_outer_deadline = window.deadline_ms
+        elif (
+            batch_outer_deadline is None and context.review_deadline_seconds is not None
+        ):
+            batch_outer_deadline = (
                 int(time.time() * 1000) + context.review_deadline_seconds * 1000
-                if context.review_deadline_seconds is not None
-                else None
             )
-        )
         if budgeted_discovery and batch.hunk_checkpoints and window is not None:
             try:
                 run, calls, cause, progress = run_batch_pass(
@@ -4369,18 +4390,38 @@ def run_v6_fresh_pr_analysis(
 
 def analyze_v6_context(
     context: V6FreshAnalysisContext,
+    *,
+    enforce_whole_review_deadline: bool = False,
 ) -> tuple[Sequence[Mapping[str, Any]], Sequence[str], int]:
     """Complete the immutable batch plan and account for provider calls without publishing."""
     started = time.monotonic()
+    timeout = (
+        context.review_deadline_seconds * 1000
+        if context.review_deadline_seconds is not None
+        else DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS
+    )
+    deadline_ms = (
+        int(time.time() * 1000) + timeout if enforce_whole_review_deadline else None
+    )
     batch_results: list[ReviewResult] = []
     reviewed_hunk_ids: list[str] = []
     calls_used = 0
     for batch in context.planned_batches:
         remaining = context.max_provider_calls - calls_used
+        if deadline_ms is not None and time.time() * 1000 >= deadline_ms:
+            raise V6FreshAnalysisError("deadline_exceeded", provider_calls=calls_used)
         try:
-            result, batch_calls = execute_v6_batch(
-                context, batch, remaining_provider_calls=remaining
-            )
+            if deadline_ms is None:
+                result, batch_calls = execute_v6_batch(
+                    context, batch, remaining_provider_calls=remaining
+                )
+            else:
+                result, batch_calls = execute_v6_batch(
+                    context,
+                    batch,
+                    remaining_provider_calls=remaining,
+                    outer_deadline_ms=deadline_ms,
+                )
         except V6FreshAnalysisError as exc:
             if exc.provider_calls is not None:
                 exc.provider_calls += calls_used
@@ -4395,6 +4436,8 @@ def analyze_v6_context(
         reviewed_hunk_ids.extend(batch.primary_hunk_ids)
         batch_results.append(result)
 
+    if deadline_ms is not None and time.time() * 1000 >= deadline_ms:
+        raise V6FreshAnalysisError("deadline_exceeded", provider_calls=calls_used)
     verify_expected_hunks_reviewed(context, reviewed_hunk_ids)
     in_memory_parts: list[Any] = []
     local_plan_sha = canonical_sha256(
@@ -4421,7 +4464,9 @@ def analyze_v6_context(
         batch_results=batch_results,
         outputs_by_id=None,
         remaining_review_calls=max(0, context.max_provider_calls - calls_used),
-        verify_deadline_ms=int(
+        verify_deadline_ms=deadline_ms
+        if deadline_ms is not None
+        else int(
             (time.time() + max(0.0, deadline_seconds - (time.monotonic() - started)))
             * 1000
         ),
