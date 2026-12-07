@@ -2110,6 +2110,11 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
             "old_owner_comment_id", reconcile_c[0]["reconciliation_evidence"]
         )
         self.assertNotIn("anchor_comment_id", reconcile_c[0])
+        acquire_c = [
+            p for path, p in store_c.calls if path == "/github/v6/lease/acquire"
+        ]
+        self.assertEqual(len(acquire_c), 1)
+        self.assertNotIn("predecessor_anchor_comment_id", acquire_c[0])
 
 
 if __name__ == "__main__":

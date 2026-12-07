@@ -2438,6 +2438,11 @@ class V6PilotRunner:
             current_state = comp.state
             current_generation = comp.generation
             current_epoch = comp.lease_epoch
+            if current_state == "IDLE":
+                # After reconciliation returns the slot to IDLE, anchor_comment_id
+                # must match the reconciled generation's owner (None when ownerless)
+                # rather than keeping an older generation's inherited owner anchor.
+                anchor_comment_id = reconcile_anchor_comment_id
             if current_state != "IDLE" or takeover_recon.reconciliation_outcome in {
                 "ambiguous_hold",
                 "incomplete",
