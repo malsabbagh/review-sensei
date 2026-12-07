@@ -2683,6 +2683,17 @@ class V6PilotRunner:
                 clock=self.clock,
                 include_prior_findings=not is_full_rescan,
             )
+            fresh_context_loader_no_prior = (
+                _build_fresh_analysis_context_loader(
+                    analysis_config,
+                    workflow_token_transport=self.workflow_token_transport,
+                    is_ghec=self.is_ghec,
+                    clock=self.clock,
+                    include_prior_findings=False,
+                )
+                if not is_full_rescan
+                else None
+            )
             resolved_policy_digest = config.policy_digest
             resolved_config_digest = config.configuration_digest
             hosted_env = filtered_hosted_environ()
@@ -2822,6 +2833,7 @@ class V6PilotRunner:
                 policy_digest=resolved_policy_digest,
                 configuration_digest=resolved_config_digest,
                 fresh_analysis_context_loader=fresh_context_loader,
+                fresh_analysis_context_loader_no_prior=fresh_context_loader_no_prior,
                 required_throttle_checkpoint=resume,
                 review_remaining=(
                     config.review_remaining
