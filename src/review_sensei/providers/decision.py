@@ -331,7 +331,12 @@ class _SystemOneDecisionProvider(_RemoteDecisionHTTP):
                 and isinstance(answer, dict)
                 and answer.get("type") == "refusal"
             ):
-                raise DecisionAnswerError(DecisionReason.REFUSAL)
+                raise DecisionAnswerError(
+                    DecisionReason.REFUSAL,
+                    refused_subject=next(
+                        q.subject for q in request.questions if q.name == name
+                    ),
+                )
             if not isinstance(answer, dict) or answer.get("type") != "choice":
                 raise ReviewInputError("SystemOne decision refused or is incomplete")
             probabilities = answer.get("probabilities")

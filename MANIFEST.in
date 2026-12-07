@@ -184,3 +184,7 @@ include tests/test_review_decision_engine.py
 include tests/test_review_decision_configuration.py
 include tests/test_review_decision_binding.py
 include tests/test_review_decision_packing_evidence.py
+include tests/test_decision_disproven_witness.py
+include tests/test_decision_exception_flow.py
+include tests/test_decision_optional_abstention.py
+include tests/test_review_exception_policy.py

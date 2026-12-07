@@ -148,6 +148,7 @@ from .v6_remaining_review import (
     compute_plan_content_sha256,
     reconstruct_split_batch_plan,
     require_retained_coverage,
+    verified_remaining_primary_batches,
 )
 from .v6_review_details import (
     detail_content_sha256,
@@ -5421,8 +5422,15 @@ class V6RecoveryEngine:
         record: V6LedgerRecord,
         effect_kind_label: str,
         find_existing_cid: Callable[[_CollectedLedger], int | None],
+        exception_caption: str | None = None,
     ) -> int:
-        marker_body = format_v6_record_comment(record)
+        marker_body = format_v6_record_comment(
+            record, legacy_checkpoint_guidance=exception_caption is None
+        )
+        if exception_caption:
+            decorated = marker_body + "\n\n" + exception_caption
+            if len(decorated.encode("utf-8")) <= MAX_MARKER_ENCODED_BYTES:
+                marker_body = decorated
         marker_path = (
             f"/repos/{request.owner}/{request.repo}/issues/"
             f"{request.pull_request}/comments"
@@ -7809,6 +7817,55 @@ class V6RecoveryEngine:
                     newly_funded(b.batch_id) or checkpoints[b.batch_id].retry_in_window
                 )
             )
+
+            def retained_primary() -> tuple[str, ...]:
+                # The plan has passed _ensure_pr_batch_plan; outputs_by_id holds
+                # only adopted/POST-read-back results. Include the prior plans for
+                # adopted results but never bridge distinct configuration or heads.
+                allowed = prior_window.remaining_operations
+                return verified_remaining_primary_batches(
+                    pr_head_sha=context.head_sha,
+                    policy_digest=context.policy_digest,
+                    configuration_digest=context.configuration_digest,
+                    inventory_sha256=context.inventory_sha256,
+                    plan_sha256=compute_plan_content_sha256(
+                        base_sha=context.base_sha,
+                        merge_base_sha=context.merge_base_sha,
+                        pr_head_sha=context.head_sha,
+                        inventory_sha256=context.inventory_sha256,
+                        policy_digest=context.policy_digest,
+                        configuration_digest=context.configuration_digest,
+                        batches=plan_rec.batches,
+                        non_text_changes=plan_rec.non_text_changes,
+                    ),
+                    batch_plans=(
+                        plan_rec,
+                        *(
+                            p
+                            for p in collected.batch_plans
+                            if allowed is None or p.operation_id in allowed
+                        ),
+                    ),
+                    batch_plan_manifests=tuple(
+                        m
+                        for m in collected.batch_plan_manifests
+                        if allowed is None or m.operation_id in allowed
+                    ),
+                    batch_plan_parts=collected.batch_plan_parts,
+                    batch_outputs=tuple(outputs_by_id.values()),
+                    intents=collected.intents,
+                    completion_receipts=collected.receipts,
+                )
+
+            def coverage_action(
+                scope: Sequence[str], diagnostic: str, *, remaining: tuple[str, ...]
+            ) -> str:
+                from .v6_exception_escalation import render_coverage_escalation
+
+                return render_coverage_escalation(
+                    scope=scope, diagnostic=diagnostic, eligible_remaining=remaining
+                )
+
             while pending_batches:
                 b = pending_batches.popleft()
                 existing_out = outputs_by_id.get(b.batch_id)
@@ -7900,6 +7957,19 @@ class V6RecoveryEngine:
                                 operation_model_calls_unknown=op_calls_unknown,
                             ),
                         )
+                    if context.evidence_session is not None:
+                        if (
+                            not isinstance(loaded_decision_pass, Mapping)
+                            or loaded_decision_pass.get("schema_version") != "2.0"
+                        ):
+                            raise ReviewInputError(
+                                "Retained exception evidence accounting is missing",
+                                diagnostic="v6_batch_findings_unverified",
+                            )
+                        context.evidence_session.restore_spend(
+                            loaded_decision_pass["evidence_fetch_calls"],
+                            loaded_decision_pass["evidence_fetch_bytes"],
+                        )
                     # Uses the same (*b.paths, *b.alias_paths) + diff_text scope as
                     # finalize_v6_fresh_analysis_result so idempotent re-scoping matches.
                     batch_results_by_id[b.batch_id] = scope_v6_batch_result_to_paths(
@@ -7928,7 +7998,10 @@ class V6RecoveryEngine:
                     )
                     if incomplete_batches:
                         break
-                    if scoped_request.review_remaining:
+                    remaining = retained_primary() if context.exception_eligible else ()
+                    if scoped_request.review_remaining and (
+                        not context.exception_eligible or remaining
+                    ):
                         now_ep = self.now_fn()
                         checkpoint_hint, reused = self._persist_pause_checkpoint(
                             request=scoped_request,
@@ -7971,6 +8044,19 @@ class V6RecoveryEngine:
                             guard=guard,
                             prior_hint=prior_hint,
                             blocker=exhaustion,
+                            step_summary_detail=(
+                                coverage_action(
+                                    tuple(
+                                        i.batch_id
+                                        for i in context.planned_batches
+                                        if i.batch_id not in outputs_by_id
+                                    ),
+                                    exhaustion,
+                                    remaining=remaining,
+                                )
+                                if context.exception_eligible
+                                else None
+                            ),
                             missing_evidence=(
                                 f"batch_budget:{used_provider_calls}/{prior_window.call_limit}",
                             ),
@@ -8147,6 +8233,40 @@ class V6RecoveryEngine:
                             guard=guard,
                             prior_hint=prior_hint,
                             record=attempt_rec,
+                            # An intermediate checkpoint is not a call to action.
+                            # Only the final confirmed primary stop can show one,
+                            # using previous authenticated coverage (not this write).
+                            exception_caption=(
+                                coverage_action(
+                                    tuple(
+                                        x.batch_id
+                                        for x in context.planned_batches
+                                        if x.batch_id not in outputs_by_id
+                                    ),
+                                    safe_diag,
+                                    remaining=retained_primary()
+                                    if attempt_rec.confirmed_analysis_stop
+                                    and not total_unknown
+                                    else (),
+                                )
+                                if (
+                                    context.exception_eligible
+                                    and (
+                                        not attempt_rec.confirmed_analysis_stop
+                                        or total_unknown
+                                        or (
+                                            not pending_batches
+                                            and (
+                                                progress is None
+                                                or not progress.retry_in_window
+                                            )
+                                        )
+                                    )
+                                )
+                                else ""
+                                if context.exception_eligible
+                                else None
+                            ),
                             effect_kind_label="batch_attempt",
                             find_existing_cid=_find_attempt_cid,
                         )
@@ -8192,6 +8312,7 @@ class V6RecoveryEngine:
                     if (
                         scoped_request.review_remaining
                         and attempt_blocker == "review_provider_call_budget_exhausted"
+                        and (not context.exception_eligible or retained_primary())
                     ):
                         now_ep = self.now_fn()
                         checkpoint_hint, reused = self._persist_pause_checkpoint(
@@ -8575,6 +8696,20 @@ class V6RecoveryEngine:
                         record=output_rec,
                         effect_kind_label="batch_output",
                         find_existing_cid=_find_output_cid,
+                        # A prior batch may have stopped, then the last independent
+                        # sibling finished. Attach the same single escalation to
+                        # this existing checkpoint, not a separate comment writer.
+                        exception_caption=(
+                            coverage_action(
+                                tuple(incomplete_batches),
+                                next(iter(incomplete_batches.values())).diagnostic,
+                                remaining=retained_primary(),
+                            )
+                            if context.exception_eligible
+                            and incomplete_batches
+                            and not pending_batches
+                            else None
+                        ),
                     )
                     comment_ids_by_record_id[output_rec.record_id] = ocid
                     outputs_by_id[b.batch_id] = output_rec
@@ -8705,6 +8840,15 @@ class V6RecoveryEngine:
                         r.record_id for r in incomplete_batches.values()
                     ),
                     analysis_checkpoint=first,
+                    step_summary_detail=(
+                        coverage_action(
+                            tuple(incomplete_batches),
+                            first.diagnostic,
+                            remaining=retained_primary(),
+                        )
+                        if context.exception_eligible
+                        else None
+                    ),
                     model_calls_started=calls_started_this_run,
                     operation_model_calls_total=known_op_calls,
                     operation_model_calls_unknown=op_calls_unknown,
@@ -8916,6 +9060,11 @@ class V6RecoveryEngine:
             ordered_batch_results,
             assessments=assessments,
             merged_result=merged_result,
+            **(
+                {"exception_plan_sha256": plan_sha256_for_deferred}
+                if context.exception_eligible
+                else {}
+            ),
         )
         # Reuse the existing checksummed inline/manifest result: no second
         # charge, API write, client-side cache or ledger schema on restart.

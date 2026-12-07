@@ -232,6 +232,20 @@ The local `ollama` decision route instead uses literal loopback without
 credentials or environment proxies. See [review decision setup](review-decisions.md)
 for configuration and hosted runner restrictions.
 
+An explicitly selected exception verdict mode can provide additional, bounded
+excerpts from the reviewed commit to the configured decision and verification
+routes. These can include a relevant symbol, caller, test, or hunk outside the
+original excerpt. The host selects evidence from immutable repository data
+under the configured path policy and read budgets. The model never receives
+GitHub credentials or direct filesystem/network access. Treat this as a
+separate data-egress consideration when opting in, even if the decision
+provider is unchanged.
+
+Shadow evaluation uses its own bounded inference allowance and cannot modify
+the real review, check, approval, or finding status. Durable receipts retain
+provenance such as paths, line ranges, digests, and validated outcomes. They
+do not retain fetched source text, prompts, or raw provider replies.
+
 The decision receipt records choices, hashes, model identities, and usage
 metadata rather than source packets or raw provider responses. Provider-side
 data handling depends on the selected service and account terms; review them

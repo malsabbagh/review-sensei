@@ -70,6 +70,7 @@ def assess_associations(
     *,
     remaining_calls: int,
     timeout_seconds: float,
+    partial_link_only: bool = False,
 ) -> tuple[dict[str, PriorFindingResolution], int]:
     prior = context.prior_findings
     if not prior or not result.comments:
@@ -88,7 +89,7 @@ def assess_associations(
     settings = getattr(context.service, "decision_configuration", None)
     provider = getattr(context.service, "decision_provider", None)
     if (
-        result.review_status != "complete"
+        (result.review_status != "complete" and not partial_link_only)
         or not isinstance(settings, DecisionConfiguration)
         or not settings.enabled
         or provider is None
@@ -255,7 +256,11 @@ def assess_associations(
                     )
     for pf in targets:
         fp = pf.fingerprint
-        if len(distinct[fp]) == len(result.comments) and fp in verified:
+        if (
+            not partial_link_only
+            and len(distinct[fp]) == len(result.comments)
+            and fp in verified
+        ):
             retained[fp] = verified[fp]
         elif len(links[fp]) == 1 and len(assessed_old[fp]) == len(result.comments):
             association = links[fp][0]

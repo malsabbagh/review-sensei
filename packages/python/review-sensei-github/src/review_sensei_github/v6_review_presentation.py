@@ -18,6 +18,7 @@ from review_sensei.presentation import (
 )
 from review_sensei.validation import DEFAULT_REVIEW_LIMITS
 
+from .v6_exception_escalation import exception_summary
 from .v6_finding_history import (
     PriorFinding,
     carried_forward_labels,
@@ -202,10 +203,26 @@ def render_review_overview(
     inventory: Sequence[Mapping[str, Any]],
     *,
     advisory: bool,
+    verdict_mode: str | None = None,
+    head_sha: str | None = None,
+    finding_ids: Mapping[str, str] | None = None,
 ) -> str:
     fixes = sum(c.blocks_approval for c in result.comments)
     decisions = sum(c.needs_human and not c.blocks_approval for c in result.comments)
     optional = len(result.comments) - fixes - decisions
+    exception = (
+        exception_summary(
+            result, carried, inventory, head_sha=head_sha, finding_ids=finding_ids or {}
+        )
+        if verdict_mode == "enforce"
+        else None
+    )
+    if exception is not None:
+        fixes, decisions, optional = (
+            exception.fixes,
+            exception.decisions,
+            exception.optional,
+        )
     prior_fixes = sum(f.blocks_approval for f in carried)
     prior_decisions = sum(f.needs_human and not f.blocks_approval for f in carried)
     verdict = result.review_verdict
@@ -230,15 +247,17 @@ def render_review_overview(
         or prior_decisions
         or outside_selection
         or uncertain
+        or (exception is not None and exception.needs_action)
     ):
         status = "⚠️ Action needed"
     else:
         status = "ℹ️ Analysis complete"
 
-    lines = [
-        f"## {status} · ReviewSensei",
-        f"**Reported here** · {_finding_counts(fixes, decisions, optional)}",
-    ]
+    counts = _finding_counts(fixes, decisions, optional)
+    if exception is not None and exception.cleared:
+        cleared = f"{exception.cleared} verified non-blocking"
+        counts = f"{counts} · {cleared}" if fixes or decisions or optional else cleared
+    lines = [f"## {status} · ReviewSensei", f"**Reported here** · {counts}"]
     if advisory:
         lines.append("Merge enforcement is disabled for this review.")
     if prior_fixes or prior_decisions:
@@ -260,6 +279,8 @@ def render_review_overview(
     if gaps:
         noun = "file" if len(gaps) == 1 else "files"
         lines.append(f"**Coverage** · {len(gaps)} {noun} with unreviewed changes")
+    if exception is not None:
+        lines.extend(exception.lines)
     return "\n\n".join(lines)
 
 

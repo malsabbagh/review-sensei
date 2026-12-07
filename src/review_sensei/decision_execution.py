@@ -25,12 +25,20 @@ class DecisionExecution:
     total_input_limit: int = MAX_TOTAL_PROMPT_BYTES
     total_output_limit: int = MAX_TOTAL_OUTPUT_BYTES
 
+    # Original absolute deadline, when this is a qualified exception pass.
+    # Legacy execution keeps its existing monotonic admission unchanged.
+    wall_deadline_ms: int | None = None
+    wall_clock_ms: Callable[[], int] | None = None
+
     def __post_init__(self) -> None:
         self.started_ms = self.tracker.elapsed_ms()
 
     def remaining_seconds(self) -> float:
         return min(
             self.tracker.remaining_seconds(),
+            max(0.0, (self.wall_deadline_ms - self.wall_clock_ms()) / 1000)
+            if self.wall_clock_ms is not None and self.wall_deadline_ms is not None
+            else float("inf"),
             max(
                 0.0,
                 (self.settings.timeout_ms - self.tracker.elapsed_ms() + self.started_ms)

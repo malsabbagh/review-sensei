@@ -30,6 +30,7 @@ from .v6_recovery_ledger import (
     _record_from_mapping,
     _reject_json_constant,
     _to_json_compatible,
+    batch_output_has_complete_analysis_coverage,
     canonical_sha256,
     extract_v6_record_markers,
     record_to_dict,
@@ -353,6 +354,7 @@ def inspect_retained_batch_coverage(
     merge_base_sha: str | None = None,
     planned_batches: Sequence[Any] | None = None,
     non_text_changes: Sequence[Mapping[str, Any]] | None = None,
+    primary_coverage_only: bool = False,
     batch_plans: Sequence[BatchPlanRecord] = (),
     batch_plan_parts: Sequence[BatchPlanPartRecord] = (),
     batch_plan_manifests: Sequence[BatchPlanManifestRecord] = (),
@@ -554,7 +556,11 @@ def inspect_retained_batch_coverage(
             continue
         if out_rec.batch_id not in expected_hunks_by_batch:
             continue
-        if out_rec.review_status != "complete":
+        if primary_coverage_only:
+            # A withheld Decision verdict is not an uncovered primary batch.
+            if not batch_output_has_complete_analysis_coverage(out_rec):
+                continue
+        elif out_rec.review_status != "complete":
             continue
         if set(out_rec.hunk_ids_reviewed) != expected_hunks_by_batch[out_rec.batch_id]:
             continue
@@ -596,6 +602,59 @@ def inspect_retained_batch_coverage(
         remaining_batch_ids=remaining_batch_ids,
         adopted_outputs_by_batch=adopted_outputs_by_batch,
         already_complete=already_complete,
+    )
+
+
+def verified_remaining_primary_batches(
+    *,
+    pr_head_sha: str,
+    policy_digest: str,
+    configuration_digest: str,
+    inventory_sha256: str,
+    plan_sha256: str,
+    batch_plans: Sequence[BatchPlanRecord],
+    batch_outputs: Sequence[BatchOutputRecord],
+    batch_plan_parts: Sequence[BatchPlanPartRecord] = (),
+    batch_plan_manifests: Sequence[BatchPlanManifestRecord] = (),
+    completion_receipts: Sequence[CompletionReceiptRecord] = (),
+    intents: Sequence[WriteIntentRecord] = (),
+) -> tuple[str, ...]:
+    """Only recommend continuation from an authenticated ledger on this exact plan.
+
+    A proposed plan or an unconfirmed partial attempt alone isn't retained
+    coverage. Under-report instead of advertising an ineligible command.
+    Published outcomes and decision-only partials aren't primary continuations.
+    """
+    if not all(
+        (
+            pr_head_sha,
+            policy_digest,
+            configuration_digest,
+            inventory_sha256,
+            plan_sha256,
+        )
+    ):
+        return ()
+    summary = inspect_retained_batch_coverage(
+        pr_head_sha=pr_head_sha,
+        policy_digest=policy_digest,
+        configuration_digest=configuration_digest,
+        inventory_sha256=inventory_sha256,
+        plan_sha256=plan_sha256,
+        batch_plans=batch_plans,
+        batch_outputs=batch_outputs,
+        batch_plan_parts=batch_plan_parts,
+        batch_plan_manifests=batch_plan_manifests,
+        completion_receipts=completion_receipts,
+        intents=intents,
+        primary_coverage_only=True,
+    )
+    return (
+        summary.remaining_batch_ids
+        if summary.has_retained_coverage
+        and summary.completed_batch_ids
+        and not summary.already_complete
+        else ()
     )
 
 

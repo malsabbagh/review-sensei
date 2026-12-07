@@ -1524,6 +1524,7 @@ def reconcile_prior_findings(
     merged_result: ReviewResult,
     head_sha: str = "",
     assessments: Mapping[str, PriorFindingResolution] | None = None,
+    partial_link_only: bool = False,
     unsupported_paths: Collection[str] = (),
     incremental_renames: Mapping[str, str] = MappingProxyType({}),
     review_renames: Mapping[str, str] = MappingProxyType({}),
@@ -1559,7 +1560,16 @@ def reconcile_prior_findings(
         if counts[fp] != 1:
             reason = "Multiple published findings share this fingerprint."
         elif (
-            merged_result.review_status != "complete"
+            (
+                merged_result.review_status != "complete"
+                and not (
+                    partial_link_only
+                    and assessment is not None
+                    and assessment.status == "still_present"
+                    and assessment.new_finding_id is not None
+                    and prior.thread_id
+                )
+            )
             or prior.path in unsupported_paths
             or target_path in unsupported_paths
         ):

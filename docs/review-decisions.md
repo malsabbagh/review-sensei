@@ -2,8 +2,8 @@
 
 Issue [#161](https://github.com/malsabbagh/review-sensei/issues/161) adds an
 experimental decision pass after aggregate review generation. It is disabled by
-default. The same closed-choice contract can use a local model or one of three
-opt-in remote routes. The tests exercise the wire contracts with synthetic
+default. The same closed-choice contract supports a local model and explicitly selected
+remote routes. The tests exercise the wire contracts with synthetic
 responses, not live model availability, accuracy, cost or latency.
 
 The review provider generates findings. The decision provider answers bounded
@@ -85,6 +85,59 @@ combination is an unqualified example; an unavailable compliant route fails
 without downgrading privacy controls. Unknown configuration fields are rejected.
 Requested and returned model revisions are recorded separately.
 
+### Review-by-exception policy
+
+Keep the existing `decision.provider`, `model`, route and credential settings.
+Select the verdict policy separately, in the **trusted** decision mapping;
+this is not a PR-controlled switch. Setting a mode requires `enabled: true`.
+
+| `decision.verdict_mode` | Effect |
+| --- | --- |
+| Omit or set to YAML `null` | Legacy review. Identical configuration projection and decision digest; existing ledgers and continuations are not invalidated. No fetch/shadow settings are accepted in this mode. |
+| `shadow` | Finalize the real legacy verdict first. Separately evaluate what an exception verdict would have done using its own budget and deadline. No change to real review comments, check or approval. |
+| `enforce` | On an eligible PR, apply evidence-backed settlements to the exact head before determining the review verdict. This does not enable automatic merging, bypass branch protection or replace external CI. |
+
+The following limits are **upper bounds, not extra funding**. Lower a bound
+to restrict work; zero on any fetch dimension disables work constrained by it.
+Changing mode or an active bound changes the policy identity. A continuation
+cannot reuse a checkpoint created under a different policy.
+
+| Field under `decision` | Default | Allowed range | Scope |
+| --- | ---: | ---: | --- |
+| `max_evidence_fetch_rounds` | 2 | 0–3 | Additional evidence rounds per finding |
+| `max_evidence_fetch_files` | 4 | 0–6 | Distinct files per finding across rounds |
+| `max_evidence_fetch_bytes` | 24576 | 0–65536 | UTF-8 evidence bytes per finding across rounds |
+| `max_total_evidence_fetch_calls` | 8 | 0–32 | Evidence-fetch calls across all findings in this PR review, not per candidate or discovery batch |
+| `max_total_evidence_fetch_bytes` | 65536 | 0–262144 | UTF-8 evidence bytes across all findings in the PR review |
+| `shadow_max_calls` | 4 | 1–8 | Shadow-only provider calls |
+| `shadow_max_input_bytes` | 65536 | 1–262144 | Shadow-only provider input bytes |
+| `shadow_max_output_bytes` | 32768 | 1–65536 | Shadow-only provider output bytes |
+| `shadow_timeout_ms` | 30000 | 1–120000 | Independent shadow-only deadline in milliseconds |
+
+The shadow-only budget is also capped by the corresponding configured
+`max_calls`, `max_input_bytes`, `max_output_bytes` and `timeout_ms` values.
+It does not deduct from, extend or reset a real review's remaining budget.
+Use `review-sensei plan --diff <patch> --config <file> --json`,
+`review-sensei doctor --config <file> --json` (without a network probe), or
+`review-sensei-github host-plan --config <file> --json` to inspect these
+settings without inference. The output may contain the name of a credential
+environment variable; it never contains its value.
+
+**Example:** A finding says “no caller checks this value.” A nearby valid guard
+and a high model score do not disprove that claim. The host may fetch a
+relevant caller/test pinned to the PR head. If its scope still does not
+establish that the reported path is guarded, the finding stays open. If
+a sound contradiction is verified, only that fresh obligation is cleared,
+without erasing its original report. A skipped or abstained suggestion
+recorded by *trusted policy* as nonblocking and requiring no human can avoid
+a decision-only hold only if all primary coverage is complete and no fresh or
+carried blocker remains. Words like “optional” in a comment do not suffice.
+
+See [the ADR](adr/0146-review-by-exception.md) for authority and recovery
+boundaries and [the evaluation gates](review-decisions-evaluation.md)
+before any live enablement. A working adapter is not proof that a model
+makes better verdicts.
+
 ### Other native decision routes
 
 | `decision.provider` | Operation | Model example | Wire contract |
@@ -149,8 +202,10 @@ position. A refused or missing sibling makes that whole batch unresolved.
 
 The pass runs once after complete aggregate analysis, including chunked analysis.
 Zero candidates cause zero decision calls. The host packs whole candidates in the
-original order under the 16-question and 16 KiB UTF-8 **state** bounds and the
-remaining input allowance for the exact built-in adapter payload. A group that
+original order under the 16-question bound. The default request contract is
+16 KiB of UTF-8 state; authenticated exact triage can use a larger, bounded
+route for a singleton or candidates sharing evidence. The serialized request
+must still fit the effective route and remaining input-byte allowances. A group that
 cannot fit is split before dispatch. Identical reviewed hunks shared by
 multiple candidates in the same file can be sent once, with exact hash
 references, while candidates matching the common `missing` list can inherit it
@@ -161,13 +216,13 @@ not a provider token-count estimate.
 
 For a line finding, use the exact reviewed hunk anchored on that side. For a
 file-level finding, use all reviewed hunks for its one unambiguous file, not an
-invented anchor. In hosted V6 the immutable file inventory must show that the
-same batch contains every original hunk; a split or fragmented file cannot get
-a file-level decision from a partial view. Line findings remain scoped to their
+invented anchor. In hosted v6, the immutable inventory must account for every original hunk.
+Where hunks span batches, defer file-level triage until the completed primary
+batch records authenticate the full file; never decide from just the first part. Line findings remain scoped to their
 anchored hunk. An unanchored line or unavailable diff remains pending. If a
 single complete candidate still cannot fit, it remains pending; the host does
 not substitute a model summary for the missing joint evidence. Later candidates
-can still run. Unprocessed candidates stay visible and the review stays partial.
+can still run. Unprocessed candidates stay visible; in legacy mode the review stays partial.
 
 Decision and verification batches share the original run tracker and deadline.
 Verification sends each candidate's full finding and un-compacted exact hunks,
@@ -185,9 +240,10 @@ Optional suggestions are identified separately in the receipt and summary counts
 they are not deleted. A proposed duplicate remains suspected and both findings
 remain present. The pass does not coalesce solely on model similarity or treat
 omission as a fix. Contradiction, missing context, malformed responses, exhausted
-work or a human-review choice leave an unresolved result. Verification checks
+work or a human-review choice leave an unresolved result. Legacy verification checks
 candidate IDs and supplied hunk hashes; it does not execute tests or establish
-independent behavioral proof.
+independent behavioral proof. Exception-mode contradiction verification also
+requires an explicit scoped, execution-path witness as described above.
 
 The optional `decision_pass` receipt contains bounded choices, model identities,
 usage when available, counters and candidate references. It contains no source

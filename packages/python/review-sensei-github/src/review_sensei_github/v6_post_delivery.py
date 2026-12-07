@@ -109,6 +109,7 @@ from .v6_recovery_ledger import (
     extract_v6_record_markers,
     format_v6_record_comment,
     format_v6_record_marker,
+    record_to_dict,
     redact_secrets,
     verify_app_authored_record,
 )
@@ -178,6 +179,8 @@ class _PreparedReview:
     approval_evidence_diagnostic: str | None = None
     carried_instances: frozenset[str] = frozenset()
     carried_threads: frozenset[tuple[str, str, str]] = frozenset()
+    cleared_fresh_instances: frozenset[str] = frozenset()
+    cleared_fresh_review_id: int | None = None
 
 
 @dataclass
@@ -208,6 +211,33 @@ class V6ReviewBinding:
     def verify(
         self, result: UnresolvedResultRecord, plan: BatchPlanRecord | None
     ) -> None:
+        # An exception proof can only be used with the *originating* plan:
+        # head SHA alone is insufficient (unchanged head, retargeted base).
+        for envelope in result.findings_payload:
+            if "exception_binding" not in envelope:
+                continue
+            b = envelope["exception_binding"]
+            tags = set(result.required_evidence_digests)
+            if (
+                not isinstance(b, Mapping)
+                or plan is None
+                or plan.operation_id != result.operation_id
+                or b.get("plan_sha256") != canonical_sha256(record_to_dict(plan))
+                or b.get("head_sha") != result.pr_head_sha
+                or plan.pr_head_sha != result.pr_head_sha
+                or b.get("base_sha") != plan.base_sha
+                or b.get("merge_base_sha") != plan.merge_base_sha
+                or b.get("inventory_sha256") != plan.inventory_sha256
+                or b.get("policy_digest") != plan.policy_digest
+                or b.get("configuration_digest") != plan.configuration_digest
+                or "diff:sha256:" + str(b.get("diff_sha256")) not in tags
+                or "v6:merge_base_sha:" + plan.merge_base_sha not in tags
+                or "v6:inventory_sha256:" + plan.inventory_sha256 not in tags
+            ):
+                raise ReviewInputError(
+                    "Exception settlement inputs changed",
+                    diagnostic="v6_review_binding_changed",
+                )
         fields = (
             ("base_sha", "base", self.base_sha, 40),
             ("policy_digest", "policy", self.policy_digest, 64),
@@ -539,6 +569,11 @@ def _apply_maintainer_clearances(
         result,
         comments=tuple(updated_comments),
         finding_lifecycles=updated_lifecycles,
+        review_verdict=result.review_verdict.with_verified_comments(
+            tuple(updated_comments)
+        )
+        if result.review_verdict
+        else None,
     )
 
 
@@ -2058,6 +2093,8 @@ def _evaluate_open_app_blocking_threads(
     current_disposed_instances: frozenset[str],
     targets: FindingTargets,
     evidence: _ReviewEvidence,
+    cleared_fresh_instances: frozenset[str] = frozenset(),
+    cleared_fresh_review_id: int | None = None,
 ) -> str | None:
     """Return a bounded reason for an open or unverifiable gate."""
 
@@ -2102,6 +2139,14 @@ def _evaluate_open_app_blocking_threads(
             continue
         finding = evidence.classify_thread(node, root, targets=targets)
         if finding.current_head:
+            if (
+                finding.receipted
+                and finding.classified
+                and cleared_fresh_review_id is not None
+                and finding.review_id == cleared_fresh_review_id
+                and finding.instance in cleared_fresh_instances
+            ):
+                continue
             if (
                 finding.classified
                 and finding.receipted
@@ -2311,6 +2356,8 @@ def _maybe_publish_approval(
             now_epoch=now_epoch,
             disposed_fps=disposed_fps,
             current_disposed_instances=current_disposed_instances,
+            cleared_fresh_instances=prepared.cleared_fresh_instances,
+            cleared_fresh_review_id=prepared.cleared_fresh_review_id,
             cleared_human_fps=cleared_human_fps,
             targets=targets,
             evidence=evidence,
@@ -3162,6 +3209,7 @@ def run_v6_post_delivery(
         else delivered_payloads
     )
 
+    verified_exception_binding = False
     approval_evidence_diagnostic = None
     if head_mismatch:
         effective_review_payloads = ()
@@ -3178,7 +3226,18 @@ def run_v6_post_delivery(
                 and effective_review_outcome.reconciled_from_existing_effect
             )
             or bool(effective_review_outcome.detail_comment_ids)
-            or (current_binding is not None and _auto_approve_enabled(effective_config))
+            or (
+                current_binding is not None
+                and (
+                    _auto_approve_enabled(effective_config)
+                    or getattr(
+                        getattr(effective_config, "decision", None),
+                        "verdict_mode",
+                        None,
+                    )
+                    == "enforce"
+                )
+            )
         )
     ):
         try:
@@ -3198,6 +3257,9 @@ def run_v6_post_delivery(
                 replayed_receipt=effective_review_outcome.receipt,
                 current_binding=current_binding,
                 comments=evidence.comments,
+            )
+            verified_exception_binding = (
+                bool(confirmed_payloads) and current_binding is not None
             )
             if confirmed_payloads:
                 effective_review_payloads, inventory_sha256 = (
@@ -3331,6 +3393,63 @@ def run_v6_post_delivery(
             )
             if inst
         )
+        exception_instances: frozenset[str] = frozenset()
+        exception_review_id = None
+        dec = getattr(effective_config, "decision", None)
+        # Never optimize maintainer/reply approval, unknown projections, or an
+        # older same-head native thread using a new fresh settlement.
+        is_exception = (
+            result.decision_pass is not None
+            and result.decision_pass.get("schema_version") == "2.0"
+        )
+        if (
+            is_exception
+            and has_envelope
+            and verified_exception_binding
+            and not reply_effect
+            and current_binding is not None
+            and effective_review_outcome is not None
+            and approval_evidence_diagnostic is None
+            and not head_mismatch
+            and dec is not None
+            and dec.verdict_mode == "enforce"
+            and effective_review_outcome.receipt.payload_sha256
+            == canonical_sha256(effective_review_payloads)
+            and current_binding.base_sha
+            and current_binding.configuration_digest
+            and str(effective_review_outcome.github_effect_id).isdecimal()
+        ):
+            from .v6_exception_policy import project_authenticated_result
+
+            projection = project_authenticated_result(
+                result,
+                envelope=envelope,
+                head_sha=head_sha,
+                repository_id=repository_id,
+                policy_digest=dec.digest(),
+                base_sha=current_binding.base_sha,
+                configuration_digest=current_binding.configuration_digest,
+                carried_instances=carried_instances,
+                has_carried_obligation=cf_blocking or cf_needs_human,
+            )
+            cleared = _apply_maintainer_clearances(
+                projection.result,
+                rows,
+                disposed_fps=disposed_fps,
+                cleared_human_fps=cleared_human_fps,
+                targets=targets,
+            )
+            verified_exception_binding = projection.authenticated
+            exception_instances = projection.cleared
+            exception_review_id = int(effective_review_outcome.github_effect_id)
+        elif is_exception:
+            verified_exception_binding = False
+        if is_exception and not verified_exception_binding:
+            # A v2 "complete" may contain abstentions; it isn't independently
+            # eligible if the opted-in exact operation/plan cannot be proven.
+            approval_evidence_diagnostic = "v6_review_binding_unverified"
+            diagnostics.append(approval_evidence_diagnostic)
+            cleared = replace(cleared, review_status="incomplete")
         prepared = _PreparedReview(
             cleared,
             targets,
@@ -3341,6 +3460,8 @@ def run_v6_post_delivery(
             approval_evidence_diagnostic=approval_evidence_diagnostic,
             carried_instances=carried_instances,
             carried_threads=carried_threads,
+            cleared_fresh_instances=exception_instances,
+            cleared_fresh_review_id=exception_review_id,
         )
 
     if (

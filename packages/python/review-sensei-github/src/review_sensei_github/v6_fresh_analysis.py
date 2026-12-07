@@ -59,6 +59,7 @@ from review_sensei.hosted import (
     plan_hosted_execution,
     validate_hosted_decision_credential,
 )
+from review_sensei.human_assessment import finding_instance_fingerprint
 from review_sensei.learnings import load_repository_learnings
 from review_sensei.models import (
     FindingLifecycleRecord,
@@ -400,6 +401,10 @@ class V6FreshAnalysisContext:
         default_factory=dict
     )
 
+    # Enforce-only acquisition; never attach to the real legacy/shadow service.
+    evidence_session: Any = field(default=None, compare=False, repr=False)
+    exception_eligible: bool = False
+
     @property
     def budgeted_discovery(self) -> bool:
         return (
@@ -431,6 +436,12 @@ def compute_trusted_policy_and_config_digests(
 ) -> tuple[str, str]:
     """Compute real 64-hex ``(policy_digest, configuration_digest)`` from trusted config."""
 
+    # Detached shadow replay has its own config identity. Its settings must not
+    # invalidate real snapshots or alter the real hosted cache keys.
+    if configuration.decision.verdict_mode == "shadow":
+        configuration = replace(
+            configuration, decision=configuration.decision.legacy_configuration()
+        )
     resolved_plan: HostedPlan | None = None
     effective_model: str | None
     effective_base_url: str | None
@@ -2149,6 +2160,78 @@ def _merge_decision_passes(
             }
             if len(decision_canonical(diag_dp).encode("utf-8")) <= MAX_RECEIPT_BYTES:
                 merged_dp = diag_dp
+    if any(dp.get("schema_version") == "2.0" for dp in decision_passes):
+        if not all(
+            dp.get("schema_version") == "2.0"
+            and dp.get("head_sha") == first.get("head_sha")
+            and dp.get("policy_digest") == first.get("policy_digest")
+            for dp in decision_passes
+        ):
+            raise V6FreshAnalysisError("v6_batch_decision_identity_conflict")
+        by_identity: dict[str, tuple[object, ...]] = {}
+        conflicting = False
+        for dp in decision_passes:
+            rows = dp["candidates"]
+            if not isinstance(rows, list):
+                raise V6FreshAnalysisError("v6_batch_decision_inventory_conflict")
+            for row in rows:
+                identity = row["claim_digest"]
+                disposition = (
+                    row["settlement"],
+                    row["proof"],
+                    row["reason"],
+                    row["dispatch_state"],
+                    row["open_thread_id"],
+                    row["optional_by_policy"],
+                )
+                if identity in by_identity and by_identity[identity] != disposition:
+                    conflicting = True
+                by_identity[identity] = disposition
+        if (
+            len(merged_comments) != len(candidates)
+            or len(merged_comments) > 250
+            or any(
+                finding_instance_fingerprint(c) != row["claim_digest"]
+                for c, row in zip(merged_comments, candidates, strict=True)
+            )
+        ):
+            raise V6FreshAnalysisError("v6_batch_decision_inventory_conflict")
+        merged_dp.update(
+            schema_version="2.0",
+            head_sha=first["head_sha"],
+            primary_complete=(
+                not conflicting
+                and len(batch_results) == len(decision_passes)
+                and all(dp["primary_complete"] is True for dp in decision_passes)
+            ),
+            evidence_fetch_calls=_sum_bounded("evidence_fetch_calls"),
+            evidence_fetch_bytes=_sum_bounded("evidence_fetch_bytes"),
+            unprocessed_reasons=dict(
+                Counter(
+                    c["dispatch_reason"]
+                    for c in candidates
+                    if c["status"] == "unprocessed"
+                )
+            ),
+        )
+        # Closed provider triage and approval are different decisions: a proven
+        # blocker is covered but still blocks, and optional abstentions can
+        # never offset a mandatory unknown from another primary batch.
+        if (
+            merged_dp["primary_complete"] is True
+            and all(dp.get("status") == "complete" for dp in decision_passes)
+            and not (
+                any(c.get("reason") == "optional_abstention" for c in candidates)
+                and any(
+                    not c.get("optional_by_policy")
+                    and c.get("settlement") != "disproven_verified"
+                    for c in candidates
+                )
+            )
+        ):
+            merged_dp["status"] = "complete"
+        else:
+            merged_dp["status"] = "incomplete"
     return merged_dp
 
 
@@ -2236,17 +2319,29 @@ def scope_v6_batch_result_to_paths(
                 dp_copy["inventory_sha256"] = decision_digest(
                     [c.to_dict() for c in kept_comments]
                 )
-                if dp_copy.get("status") == "complete" and not all(
-                    c.get("status") == "assessed"
-                    and c.get("action") in {"continue", "optional_suggestion"}
-                    for c in kept_dp_candidates
+                if (
+                    dp_copy.get("schema_version") != "2.0"
+                    and dp_copy.get("status") == "complete"
+                    and not all(
+                        c.get("status") == "assessed"
+                        and c.get("action") in {"continue", "optional_suggestion"}
+                        for c in kept_dp_candidates
+                    )
                 ):
                     dp_copy["status"] = "incomplete"
                 unprocessed_kept = sum(
                     1 for c in kept_dp_candidates if c.get("status") == "unprocessed"
                 )
                 raw_reasons = dp_copy.get("unprocessed_reasons")
-                if isinstance(raw_reasons, Mapping):
+                if dp_copy.get("schema_version") == "2.0":
+                    dp_copy["unprocessed_reasons"] = dict(
+                        Counter(
+                            c["dispatch_reason"]
+                            for c in kept_dp_candidates
+                            if c["status"] == "unprocessed"
+                        )
+                    )
+                elif isinstance(raw_reasons, Mapping):
                     if unprocessed_kept == 0:
                         dp_copy.pop("unprocessed_reasons", None)
                         dp_copy["schema_version"] = "1.0"
@@ -2624,6 +2719,7 @@ def _review_result_to_unresolved_payload(
     carried_forward_findings: Sequence[Mapping[str, Any]] = (),
     advisory: bool = False,
     prior_finding_dispositions: Sequence[Mapping[str, Any]] = (),
+    exception_binding: Mapping[str, Any] | None = None,
 ) -> tuple[Sequence[Mapping[str, Any]], Sequence[str]]:
     """Convert ``ReviewResult`` into lossless ``UnresolvedResultRecord`` payload and digests."""
 
@@ -2668,7 +2764,19 @@ def _review_result_to_unresolved_payload(
     envelope: dict[str, Any] = {
         "_v6_review_envelope": V6_REVIEW_ENVELOPE_VERSION,
         ReviewStyle.METADATA.value: render_review_overview(
-            result, [pf for pf, _ in carried], file_inventory, advisory=advisory
+            result,
+            [pf for pf, _ in carried],
+            file_inventory,
+            advisory=advisory,
+            **(
+                {
+                    "verdict_mode": "enforce",
+                    "head_sha": exception_binding["head_sha"],
+                    "finding_ids": ids,
+                }
+                if exception_binding is not None
+                else {}
+            ),
         ),
         "review_summary": result.summary,
         "review_body": review_body,
@@ -2687,6 +2795,8 @@ def _review_result_to_unresolved_payload(
         "prior_head_sha": prior_head_sha,
         "resolved_finding_fingerprints": sorted(set(resolved_finding_fingerprints)),
     }
+    if exception_binding is not None:
+        envelope["exception_binding"] = dict(exception_binding)
     if prior_finding_dispositions:
         envelope["prior_finding_dispositions"] = list(prior_finding_dispositions)
     if carried_forward_findings:
@@ -2964,6 +3074,17 @@ def prepare_v6_fresh_analysis_context(
 
     record_stage("provider_setup")
     configuration = _load_trusted_configuration(policy_root)
+    from .v6_exception_policy import eligible_repository_change
+
+    exception_eligible = (
+        configuration.decision.verdict_mode == "enforce"
+        and eligible_repository_change(pr_body, file_inventory, repository_id)
+    )
+    real_decision = configuration.decision
+    if real_decision.verdict_mode == "shadow" or (
+        real_decision.verdict_mode == "enforce" and not exception_eligible
+    ):
+        real_decision = real_decision.legacy_configuration()
     plan, settings = v6_provider_settings(
         configuration,
         provider=provider,
@@ -2995,10 +3116,8 @@ def prepare_v6_fresh_analysis_context(
         stage_providers=stage_providers,
         work_budgets=configuration.advanced.review_work,
         budget=resource_budget,
-        decision_configuration=configuration.decision,
-        decision_provider=default_decision_registry().create(
-            configuration.decision, os.environ
-        ),
+        decision_configuration=real_decision,
+        decision_provider=default_decision_registry().create(real_decision, os.environ),
         generated_mirrors=configuration.advanced.generated_mirrors,
     )
 
@@ -3388,7 +3507,8 @@ def prepare_v6_fresh_analysis_context(
         ],
     )
 
-    return V6FreshAnalysisContext(
+    context = V6FreshAnalysisContext(
+        exception_eligible=exception_eligible,
         owner=owner,
         repo=repo,
         repository_id=repository_id,
@@ -3438,6 +3558,27 @@ def prepare_v6_fresh_analysis_context(
         incremental_renames=prior_history.incremental_renames,
         batch_inventory_max_bytes=inventory_budget_bytes,
     )
+    if exception_eligible:
+        from review_sensei.review_decision_evidence import DecisionEvidenceSession
+
+        from .v6_decision_evidence_fetch import make_v6_decision_evidence_fetcher
+
+        fetcher = make_v6_decision_evidence_fetcher(
+            context=context,
+            workflow_token_transport=workflow_token_transport,
+            event=event,
+            visibility=visibility,
+            granted_scopes=granted_scopes,
+            is_ghec=is_ghec,
+            clock=clock,
+            allowed_paths=configuration.advanced.context.symbol_context.allowed_paths
+            or ("**",),
+        )
+        return replace(
+            context,
+            evidence_session=DecisionEvidenceSession(real_decision, fetcher, head_sha),
+        )
+    return context
 
 
 def _run_budgeted_discovery(
@@ -3725,6 +3866,28 @@ def execute_v6_batch(
             run = context.service.run(
                 req,
                 budget=budget,
+                **(
+                    {
+                        "evidence_session": context.evidence_session,
+                        "candidate_namespace": batch.batch_id,
+                        "finding_classification": V6_FINDING_CLASSIFICATION
+                        if context.review_quality == "high-signal"
+                        else None,
+                        "decision_admit_primary": (
+                            lambda primary: _admit_primary_for_current_policy(
+                                context, primary
+                            )
+                        )
+                        if context.review_quality == "high-signal"
+                        else None,
+                        "unresolved_carried_blockers": any(
+                            pf.blocks_approval or pf.needs_human
+                            for pf in context.prior_findings
+                        ),
+                    }
+                    if context.exception_eligible
+                    else {}
+                ),
                 **decision_deadline_run_kwargs(
                     context.service.run,
                     wall_clock_ms=batch_wall_clock,
@@ -3807,6 +3970,12 @@ def is_decision_only_partial_result(result: ReviewResult) -> bool:
 def batch_has_complete_analysis_coverage(result: ReviewResult) -> bool:
     """Return True when a batch result established complete analysis coverage."""
 
+    if (
+        result.decision_pass
+        and result.decision_pass.get("schema_version") == "2.0"
+        and result.decision_pass.get("primary_complete") is not True
+    ):
+        return False
     return result.review_status == "complete" or is_decision_only_partial_result(result)
 
 
@@ -3857,6 +4026,13 @@ def _merge_and_admit_batch_results(
         model_name=context.model_name,
         has_unsupported=context.has_unsupported,
     )
+    return _admit_primary_for_current_policy(context, merged_result)
+
+
+def _admit_primary_for_current_policy(
+    context: V6FreshAnalysisContext, merged_result: ReviewResult
+) -> ReviewResult:
+    """Identical trusted admission before the decision lane and at publication."""
     if context.review_quality == "high-signal":
         mode_arg = "advisory" if context.review_mode == "advisory" else None
         convergence_policy = resolve_review_convergence_policy(
@@ -3907,7 +4083,17 @@ def verify_context_carried_forward_fixes(
     timeout_seconds: float | None = None,
 ) -> tuple[dict[str, PriorFindingResolution], int]:
     """Use the shared remaining allowance for verification and semantic association."""
-    if not context.prior_findings or merged_result.review_status != "complete":
+    from .v6_exception_policy import has_open_link_candidate
+
+    partial_link_only = (
+        merged_result.review_status == "partial"
+        and context.exception_eligible
+        and not context.has_unsupported
+        and has_open_link_candidate(merged_result, context.head_sha)
+    )
+    if not context.prior_findings or (
+        merged_result.review_status != "complete" and not partial_link_only
+    ):
         return {}, 0
     if remaining_provider_calls <= 0:
         _LOGGER.info(
@@ -3960,6 +4146,7 @@ def verify_context_carried_forward_fixes(
         verified,
         remaining_calls=remaining_provider_calls - verify_calls,
         timeout_seconds=remaining_seconds,
+        **({"partial_link_only": True} if partial_link_only else {}),
     )
     return assessments, verify_calls + decision_calls
 
@@ -3970,6 +4157,7 @@ def finalize_v6_fresh_analysis_result(
     assessments: Mapping[str, PriorFindingResolution] | None = None,
     *,
     merged_result: ReviewResult | None = None,
+    exception_plan_sha256: str | None = None,
 ) -> tuple[Sequence[Mapping[str, Any]], Sequence[str]]:
     """Merge verified per-batch ``ReviewResult``s into an unresolved envelope payload."""
 
@@ -3983,7 +4171,18 @@ def finalize_v6_fresh_analysis_result(
     resolved_fingerprints: tuple[str, ...] = ()
     carried_forward_dicts: tuple[dict[str, Any], ...] = ()
     if context.prior_head_sha is not None or context.prior_findings:
+        from .v6_exception_policy import (
+            has_open_link_candidate,
+            link_confirmed_original_threads,
+        )
+
+        linkable = bool(
+            context.exception_eligible
+            and not context.has_unsupported
+            and has_open_link_candidate(resolved_merged, context.head_sha)
+        )
         reconciliation = reconcile_prior_findings(
+            partial_link_only=linkable,
             prior_head_sha=context.prior_head_sha,
             prior_findings=context.prior_findings,
             merged_result=resolved_merged,
@@ -4004,6 +4203,10 @@ def finalize_v6_fresh_analysis_result(
                 context.prior_findings, reconciliation.resolutions, strict=True
             )
         )
+        if linkable:
+            resolved_merged = link_confirmed_original_threads(
+                resolved_merged, dispositions, context.head_sha
+            )
         resolved_merged = replace(
             resolved_merged,
             finding_lifecycles=reconciliation.finding_lifecycles,
@@ -4039,6 +4242,32 @@ def finalize_v6_fresh_analysis_result(
         resolved_finding_fingerprints=resolved_fingerprints,
         carried_forward_findings=carried_forward_dicts,
         prior_finding_dispositions=dispositions,
+        exception_binding={
+            "eligible": True,
+            "head_sha": context.head_sha,
+            "base_sha": context.base_sha,
+            "merge_base_sha": context.merge_base_sha,
+            "plan_sha256": exception_plan_sha256,
+            "diff_sha256": context.combined_diff_sha256,
+            "inventory_sha256": context.inventory_sha256,
+            "policy_digest": context.policy_digest,
+            "configuration_digest": context.configuration_digest,
+            "decision_digest": context.service.decision_configuration.digest(),
+            "repository_id": context.repository_id,
+            "primary_complete": (
+                not context.has_unsupported
+                and len(batch_results) == len(context.planned_batches)
+                and all(
+                    batch_has_complete_analysis_coverage(r)
+                    and not r.coverage_only_partial
+                    and isinstance(r.decision_pass, Mapping)
+                    and r.decision_pass.get("primary_complete") is True
+                    for r in batch_results
+                )
+            ),
+        }
+        if context.exception_eligible and exception_plan_sha256
+        else None,
     )
 
 
