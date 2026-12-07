@@ -1162,6 +1162,7 @@ class _SimulatedPRSurface:
                 "in_reply_to_id": root_id,
                 "body": str(body["body"]),
                 "commit_id": self.head_sha,
+                "pull_request_url": f"https://api.github.com/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}",
                 **_app_meta(),
             }
             self.review_comments.append(created_rc)

@@ -2082,6 +2082,33 @@ _MENTION_EFFECT = re.compile(
 )
 
 
+def _is_inline_mention(operation_id: str, effect_kind: str) -> bool:
+    match = _MENTION_EFFECT.fullmatch(operation_id)
+    return (
+        effect_kind == "inline_reply" and match is not None and match[1] == effect_kind
+    )
+
+
+def _inline_reply_matches_intent(
+    payload: Mapping[str, Any], intent: WriteIntentRecord
+) -> bool:
+    # Inline comments can be anchored to an older commit. Bind to the actual
+    # PR and root comment instead of treating their commit_id as the run head.
+    target = re.fullmatch(
+        r"(/repos/[^/]+/[^/]+/pulls/[1-9][0-9]*)/comments/[1-9][0-9]*/replies",
+        intent.target_location or "",
+    )
+    url = payload.get("pull_request_url")
+    return (
+        target is not None
+        and type(payload.get("id")) is int
+        and payload["id"] > 0
+        and isinstance(url, str)
+        and url.endswith(target[1])
+        and _mention_effect_matches(payload, intent)
+    )
+
+
 def _mention_effect_matches(
     payload: Mapping[str, Any], intent: WriteIntentRecord
 ) -> bool:
@@ -2130,10 +2157,13 @@ def _native_review_writer(
     expected_bot_login: str | None,
     expected_bot_user_id: int | None,
 ) -> _NativeReviewWriter | None:
-    """Bind the review bot to the App on the exact PR-resident write intent."""
+    """Bind the effect writer to the App on the exact PR-resident write intent."""
     if (
         expected_app_id is None
-        or _canonical_native_effect_kind(intent.effect_kind) != "pull_request_review"
+        or (
+            _canonical_native_effect_kind(intent.effect_kind) != "pull_request_review"
+            and not _is_inline_mention(intent.operation_id, intent.effect_kind)
+        )
         or not isinstance(comment, Mapping)
         or comment.get("body")
         not in (
@@ -2218,8 +2248,52 @@ def _classify_effect(
     review_writer: _NativeReviewWriter | None,
     effect_kind: str,
     require_submitted_review: bool = False,
+    intent: WriteIntentRecord | None = None,
 ) -> _EffectMatch:
     """Classify a listed effect or its targeted readback against the intent."""
+    if _is_inline_mention(operation_id, effect_kind):
+        body = payload.get("body")
+        if not isinstance(body, str):
+            return _EffectMatch.UNRELATED
+        markers = _EFFECT_OP_RE.findall(body)
+        if not any(op == operation_id for op, _ in markers):
+            return _EffectMatch.UNRELATED
+        app = payload.get("performed_via_github_app")
+        if app is None and expected_app_id is not None:
+            # GitHub's inline-reply REST surface can omit App attribution. Only
+            # an authenticated exact write intent can bind its immutable bot ID.
+            authored = (
+                review_writer is not None
+                and review_writer.app_id == expected_app_id
+                and verify_app_authored_record(
+                    payload,
+                    expected_bot_login=review_writer.login,
+                    expected_bot_user_id=review_writer.user_id,
+                )
+            )
+        else:
+            authored = verify_app_authored_record(
+                payload,
+                expected_app_id=expected_app_id,
+                expected_bot_login=expected_bot_login,
+                expected_bot_user_id=expected_bot_user_id,
+            )
+        if not authored:
+            return _EffectMatch.UNRELATED
+        # An authenticated operation marker without its matching intent is
+        # contradictory evidence, not permission to dispatch the reply again.
+        if (
+            intent is not None
+            and intent.operation_id == operation_id
+            and intent.effect_kind == effect_kind
+            and intent.payload_sha256 == payload_sha256
+            and (expected_head_sha is None or intent.pr_head_sha == expected_head_sha)
+            and not require_submitted_review
+            and markers == [(operation_id, payload_sha256)]
+            and _inline_reply_matches_intent(payload, intent)
+        ):
+            return _EffectMatch.MATCHED
+        return _EffectMatch.CONTRADICTORY
     expected_state = {
         "pr_review_publish": "COMMENTED",
         "companion_prose_review_publish": "COMMENTED",
@@ -2421,6 +2495,7 @@ def _match_native_effects_for_intent(
             expected_bot_user_id=expected_bot_user_id,
             review_writer=review_writer,
             effect_kind=intent.effect_kind,
+            intent=intent,
         )
         if match is _EffectMatch.CONTRADICTORY:
             contradictory = True
@@ -4482,6 +4557,7 @@ class V6RecoveryEngine:
             review_writer=review_writer,
             effect_kind=effect_kind or request.effect_kind,
             require_submitted_review=require_submitted_review,
+            intent=intent,
         )
         if match is not _EffectMatch.MATCHED:
             # A listed candidate changed or conflicts with the intent. The
@@ -4573,6 +4649,7 @@ class V6RecoveryEngine:
                 expected_bot_user_id=request.expected_bot_user_id,
                 review_writer=review_writer,
                 effect_kind=effective_kind,
+                intent=intent,
             )
             if match is _EffectMatch.CONTRADICTORY:
                 return False, False, None, 0
@@ -4582,7 +4659,8 @@ class V6RecoveryEngine:
                     return False, False, None, 0
                 candidate = (
                     record.payload.get("id", record.record_id),
-                    review_writer is not None
+                    canonical_kind == "pull_request_review"
+                    and review_writer is not None
                     and record.payload.get("performed_via_github_app") is None,
                 )
 
@@ -10619,12 +10697,19 @@ class V6RecoveryEngine:
                 if _MENTION_EFFECT.fullmatch(request.operation_id) and (
                     not isinstance(write_resp.body, Mapping)
                     or not _mention_effect_matches(write_resp.body, current_intent)
-                    or not verify_app_authored_record(
+                    or _classify_effect(
                         write_resp.body,
+                        operation_id=request.operation_id,
+                        payload_sha256=payload_sha256,
+                        expected_head_sha=current_intent.pr_head_sha,
                         expected_app_id=request.expected_app_id,
                         expected_bot_login=request.expected_bot_login,
                         expected_bot_user_id=request.expected_bot_user_id,
+                        review_writer=review_writer,
+                        effect_kind=request.effect_kind,
+                        intent=current_intent,
                     )
+                    is not _EffectMatch.MATCHED
                 ):
                     raise _AmbiguousWriteOutcomeError(
                         "reply response did not confirm the original intent"

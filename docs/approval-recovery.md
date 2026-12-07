@@ -246,6 +246,13 @@ and keeps the thread open. An authorized finding disposition for the current
 head can clear the matching thread. A human reassessment clears only the
 identified human decision.
 
+A conversational inline reply is not a finding disposition, even if its text
+agrees with the maintainer. The v6 runner can verify an inline reply when GitHub
+omits App attribution by matching the exact reply and thread to the durable
+write intent and checking the immutable bot identity on that App-authored
+intent. If a response was lost, a listed candidate must still pass the broker's
+by-ID readback; conflicting or duplicate evidence remains on hold.
+
 ## Continue a published partial text review
 
 The following operation requires core 0.8.12 / hosted 0.3.13 or a compatible later

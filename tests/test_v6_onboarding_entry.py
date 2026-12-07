@@ -222,6 +222,8 @@ class InstalledWorkflowTests(unittest.TestCase):
         self.writes = []
         self.lose_reply = False
         self.alter_reply = False
+        self.inline_reply_overrides = {}
+        self.inline_readback_overrides = {}
         self.provider = SimpleNamespace(
             name="fixture",
             model="fixture",
@@ -306,7 +308,7 @@ class InstalledWorkflowTests(unittest.TestCase):
     def app(self, call):
         path, method, data = call["path"], call["method"], call.get("body") or {}
         if method == "GET" and path.endswith("/pulls/comments/800"):
-            return 200, {}, self.pr.review_comments[0]
+            return 200, {}, self.pr.review_comments[0] | self.inline_readback_overrides
         if (
             method == "POST"
             and not path.endswith("/reviews")
@@ -321,6 +323,8 @@ class InstalledWorkflowTests(unittest.TestCase):
                     "in_reply_to_id": 17,
                     "body": data["body"],
                     "commit_id": "c" * 40,
+                    "pull_request_url": self.source["pull_request_url"],
+                    **self.inline_reply_overrides,
                 }
                 self.pr.review_comments.append(row)
             else:
@@ -851,6 +855,7 @@ class InstalledWorkflowTests(unittest.TestCase):
 
     def test_inline_reply_to_root_reconciles_lost_response_and_replay(self):
         self.lose_reply = True
+        self.inline_reply_overrides = {"performed_via_github_app": None}
         self.check_mention("pull_request_review_comment")
         self.assertTrue(self.writes[0].endswith("/comments/17/replies"))
         self.assertEqual(self.pr.reactions, [])
@@ -858,6 +863,70 @@ class InstalledWorkflowTests(unittest.TestCase):
             [(m, r, c) for m, r, c, _ in self.pr.reaction_log[:2]],
             [("POST", "pulls", 18), ("DELETE", "pulls", 18)],
         )
+
+    def test_inline_reply_without_app_metadata_completes_and_replays(self):
+        self.inline_reply_overrides = {"performed_via_github_app": None}
+        self.check_mention("pull_request_review_comment")
+
+    def test_inline_reply_without_bound_writer_stays_on_hold(self):
+        self.inline_reply_overrides = {"performed_via_github_app": None}
+        original = self.app
+
+        def without_intent_bot_binding(call):
+            response = original(call)
+            status, _, row = response
+            if (
+                status == 201
+                and isinstance(row, dict)
+                and any(
+                    ":intent:" in record.schema
+                    for record in extract_v6_record_markers(row.get("body", ""))
+                )
+            ):
+                # Keep App authentication intact but remove the metadata
+                # needed to bind the exact intent to the GitHub bot account.
+                row["performed_via_github_app"] = {"id": APP_ID}
+            return response
+
+        with patch.object(self, "app", side_effect=without_intent_bot_binding):
+            result = self.invoke("pull_request_review_comment")
+        self.assertEqual(result["blocker"], "lost_write_outcome_unverified", result)
+        self.assertEqual(len(self.writes), 1)
+
+    def test_inline_reply_list_match_requires_exact_broker_readback(self):
+        self.lose_reply = True
+        self.inline_reply_overrides = {"performed_via_github_app": None}
+        self.inline_readback_overrides = {"in_reply_to_id": 42}
+        result = self.invoke("pull_request_review_comment")
+        self.assertEqual(result["blocker"], "lost_write_outcome_unverified", result)
+        self.assertEqual(len(self.writes), 1)
+
+    def test_inline_reply_with_wrong_provenance_holds_without_resend(self):
+        for overrides in (
+            {"user": {**_app_meta()["user"], "id": 42}},
+            {"performed_via_github_app": {"id": 42}},
+            {"in_reply_to_id": 42},
+            {"pull_request_url": f"https://api.github.com/repos/{self.slug}/pulls/42"},
+        ):
+            with self.subTest(overrides=overrides):
+                self._reset_pr_surface()
+                self.writes.clear()
+                self.inline_reply_overrides = {
+                    "performed_via_github_app": None,
+                    **overrides,
+                }
+                result = self.invoke("pull_request_review_comment")
+                self.assertEqual(result["status"], "hold", result)
+                self.assertEqual(len(self.writes), 1)
+                self.assertFalse(
+                    any(
+                        ":receipt:" in record.schema
+                        for row in self.pr.comments
+                        for record in extract_v6_record_markers(
+                            row["body"], strict=True
+                        )
+                    )
+                )
 
     def test_mention_reaction_failures_never_block_or_hold_reply(self):
         for failure_mode in ("post_403", "post_500", "post_bad_body", "delete_500"):
