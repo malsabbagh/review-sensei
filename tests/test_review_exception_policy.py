@@ -180,9 +180,9 @@ class PublicPlanCommands(IsolatedWorkingDirectoryMixin, unittest.TestCase):
         self,
     ):
         diff = Path("change.diff")
-        diff.write_text(
-            "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n",
-            encoding="utf-8",
+        # Git patch framing uses LF even on a Windows checkout.
+        diff.write_bytes(
+            b"diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n"
         )
         cfg = Path(".reviewsensei.yml")
         for mode in ("enforce", "shadow"):

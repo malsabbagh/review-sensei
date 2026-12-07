@@ -28,9 +28,14 @@ def sha(t):
     return hashlib.sha256(t.encode()).hexdigest()
 
 
+def write_exact(path, content):
+    # Snapshot digests cover bytes, including LF, not universal-newline text.
+    path.write_bytes(content.encode("utf-8"))
+
+
 def source_bundle(directory):
     head = "a" * 40
-    diff = (ROOT / "evaluation/v1/diffs/clean-guard.patch").read_text()
+    diff = (ROOT / "evaluation/v1/diffs/clean-guard.patch").read_bytes().decode("utf-8")
     primary = json.dumps(
         ReviewResult(
             "Private source text", (), "fixture", review_status="complete"
@@ -71,7 +76,7 @@ decision:
         ("primary", primary),
         ("config", config),
     ):
-        (directory / name).write_text(content)
+        write_exact(directory / name, content)
     return snap
 
 
@@ -81,7 +86,11 @@ def execute(root, *extra):
         for n in ("snapshot", "diff", "primary", "config")
         for v in ("--" + n, str(root / n))
     ]
-    args += ["--snapshot-sha256", sha((root / "snapshot").read_text()), *extra]
+    args += [
+        "--snapshot-sha256",
+        hashlib.sha256((root / "snapshot").read_bytes()).hexdigest(),
+        *extra,
+    ]
     out, err = io.StringIO(), io.StringIO()
     with redirect_stdout(out), redirect_stderr(err):
         return command.main(args), out.getvalue(), err.getvalue()
@@ -137,7 +146,7 @@ class DetachedShadowReplayTests(unittest.TestCase):
             root = Path(tmp)
             snap = source_bundle(root)
             diff = "diff --git a/tests/case.py b/tests/case.py\n--- a/tests/case.py\n+++ b/tests/case.py\n@@ -1 +1 @@\n-threshold = 3\n+threshold = 4\n"
-            (root / "diff").write_text(diff)
+            write_exact(root / "diff", diff)
             primary = json.dumps(
                 ReviewResult(
                     "Independent synthetic primary.",
@@ -151,9 +160,11 @@ class DetachedShadowReplayTests(unittest.TestCase):
                     ),
                 ).to_dict()
             )
-            (root / "primary").write_text(primary)
-            config = (root / "config").read_text() + "github:\n  writes: true\n"
-            (root / "config").write_text(config)
+            write_exact(root / "primary", primary)
+            config = (root / "config").read_bytes().decode(
+                "utf-8"
+            ) + "github:\n  writes: true\n"
+            write_exact(root / "config", config)
             snap.update(
                 diff_sha256=sha(diff),
                 config_sha256=sha(config),
@@ -170,7 +181,7 @@ class DetachedShadowReplayTests(unittest.TestCase):
                     "carried_instances": [],
                 },
             )
-            (root / "snapshot").write_text(json.dumps(snap))
+            write_exact(root / "snapshot", json.dumps(snap))
             code, out, err = execute(root)
             self.assertEqual((code, err), (0, ""))
             reg = json.loads(out)["frozen_case"]
@@ -210,7 +221,7 @@ class DetachedShadowReplayTests(unittest.TestCase):
             )
             # Same completed decision receipt is NOT an approvable PR on a stale/missing native thread scan.
             snap["native_gates"]["open_review_threads"] = None
-            (root / "snapshot").write_text(json.dumps(snap))
+            write_exact(root / "snapshot", json.dumps(snap))
             code, out, err = execute(root, "--invoke-configured-providers")
             self.assertEqual((code, err), (0, ""))
             self.assertEqual(
@@ -226,8 +237,8 @@ class DetachedShadowReplayTests(unittest.TestCase):
             # a different diff's coverage, or only the first hunk of a multi-hunk diff.
             twice = diff + "@@ -22 +22 @@\n-before = 2\n+after = 2\n"
             snap["diff_sha256"] = sha(twice)
-            (root / "diff").write_text(twice)
-            (root / "snapshot").write_text(json.dumps(snap))
+            write_exact(root / "diff", twice)
+            write_exact(root / "snapshot", json.dumps(snap))
             with patch.object(command, "replay_finalized_shadow") as no_dispatch:
                 code, out, _ = execute(root, "--invoke-configured-providers")
                 self.assertEqual(code, 0)
@@ -251,9 +262,29 @@ class DetachedShadowReplayTests(unittest.TestCase):
                 "publication_receipt",
             ):
                 with self.subTest(k=k):
-                    (root / "snapshot").write_text(json.dumps({**s, k: "private-text"}))
+                    write_exact(root / "snapshot", json.dumps({**s, k: "private-text"}))
                     code, out, err = execute(root, "--invoke-configured-providers")
                     self.assertEqual(code, 2)
                     self.assertFalse(out)
                     self.assertNotIn("private-text", err)
+            provider.assert_not_called()
+
+    def test_newline_translation_is_rejected_as_a_change_to_pinned_bytes(self):
+        with (
+            tempfile.TemporaryDirectory() as t,
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(command, "replay_finalized_shadow") as provider,
+        ):
+            root = Path(t)
+            source_bundle(root)
+            for name in ("config", "diff"):
+                with self.subTest(input=name):
+                    path = root / name
+                    frozen = path.read_bytes()
+                    converted = frozen.replace(b"\n", b"\r\n")
+                    self.assertNotEqual(frozen, converted)
+                    path.write_bytes(converted)
+                    code, out, _ = execute(root, "--invoke-configured-providers")
+                    self.assertEqual((code, out), (2, ""))
+                    path.write_bytes(frozen)
             provider.assert_not_called()
