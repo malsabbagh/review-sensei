@@ -2159,10 +2159,17 @@ class V6PilotRunner:
                         if isinstance(item, Mapping)
                         and type(item.get("intent_comment_id")) is int
                         and item["intent_comment_id"] > 0
+                        and item.get("resolution")
+                        in {
+                            "receipt_present",
+                            "adopted_effect",
+                            "proved_not_submitted",
+                        }
                     ),
                     None,
                 )
-                if isinstance(raw_resolutions, Sequence)
+                if recon_evidence.get("old_generation") == current_generation
+                and isinstance(raw_resolutions, Sequence)
                 else None
             )
             reconciled_head_sha = config.head_sha

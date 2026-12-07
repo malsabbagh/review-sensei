@@ -5401,7 +5401,11 @@ export class V6PrCoordinatorEngine {
       holdRecord !== null && holdRecord.payload.schema === "reviewsensei:v6:owner:v1";
 
     let verifiedAnchor: ParsedPrLedgerRecord | null = null;
-    let verifiedInheritedPriorOwner: { commentId: number; generation: number } | null = null;
+    let verifiedInheritedPriorOwner: {
+      commentId: number;
+      generation: number;
+      slotGeneration: number;
+    } | null = null;
     if (anchorCommentId !== undefined) {
       try {
         const verified = await this.verifyLedgerComment(
@@ -5440,6 +5444,7 @@ export class V6PrCoordinatorEngine {
             verifiedInheritedPriorOwner = {
               commentId: slotSnap.owner_comment_id,
               generation: priorGen,
+              slotGeneration: slotSnap.generation,
             };
           }
         } else if (holdCommentId === undefined) {
@@ -5544,6 +5549,7 @@ export class V6PrCoordinatorEngine {
             const inheritedPriorOk =
               slot.owner_comment_id === null ||
               (verifiedInheritedPriorOwner !== null &&
+                verifiedInheritedPriorOwner.slotGeneration === slot.generation &&
                 verifiedInheritedPriorOwner.commentId === slot.owner_comment_id &&
                 verifiedInheritedPriorOwner.generation < slot.generation);
             if (
