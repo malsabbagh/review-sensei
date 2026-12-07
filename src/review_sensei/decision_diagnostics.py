@@ -25,6 +25,7 @@ class DecisionUnavailable(ProviderError):
 
 
 class DecisionAnswerError(ReviewInputError):
-    def __init__(self, reason: DecisionReason):
+    def __init__(self, reason: DecisionReason, *, refused_subject: str | None = None):
         super().__init__(reason.value)
+        self.refused_subject = refused_subject
         self.reason = reason

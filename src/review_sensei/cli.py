@@ -64,6 +64,7 @@ from .learnings import (
 from .models import (
     LearningEntry,
     ReviewRequest,
+    ReviewResult,
     ReviewTransaction,
     build_transaction_configuration_context,
     transaction_stage_identity,
@@ -98,7 +99,7 @@ from .providers.openrouter import (
 )
 from .providers.profiles import get_provider_profile
 from .providers.routing import bind_stage_providers
-from .service import DEFAULT_STAGES, ReviewRun, ReviewService
+from .service import DEFAULT_STAGES, ReviewRun, ReviewService, same_admitted_primary
 from .session import (
     SessionRecord,
     has_unconsumed_successor_grant,
@@ -4151,9 +4152,78 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
             elif callable(transition) and ledger is not None:
                 provider_ledger = transition(ledger)
             provider_phase_started = True
+
+            def bound_local_evidence():
+                from .decision_evidence_sources import local_decision_evidence_fetcher
+
+                patterns = tuple(args.symbol_context_allowed_path or ()) or (
+                    work_configuration.advanced.context.symbol_context.allowed_paths
+                    or ("**",)
+                )
+                return local_decision_evidence_fetcher(
+                    Path(context_root) if context_root else Path.cwd(),
+                    resolved_head_sha,
+                    diff,
+                    base_sha=resolved_base_sha,
+                    changed_paths=changed_paths,
+                    allowed_paths=patterns,
+                )
+
+            publication_adjust = _reconcile_hosted_result(
+                service,
+                admission_baseline=admission_baseline,
+                verification_scope=verification_scope,
+                convergence_policy=policy,
+                changed_lines=analysis.changed_lines,
+                deleted_lines=analysis.deleted_lines,
+                current_key=current_key,
+                changed_paths=tuple(changed_paths),
+                prior_partial=prior_partial,
+            )
+
+            def local_primary_admission(primary: ReviewResult) -> ReviewResult:
+                if (
+                    policy.quality != "high-signal"
+                    or policy.enforcement != "publication"
+                    or not callable(publication_adjust)
+                ):
+                    return primary
+                adjusted = publication_adjust(
+                    ReviewRun(outcome=RunOutcome(status="reviewed"), result=primary)
+                )
+                return (
+                    adjusted.result
+                    if isinstance(adjusted, ReviewRun) and adjusted.result is not None
+                    else primary
+                )
+
+            local_exception_kwargs: dict[str, Any] = {}
+            if (
+                work_configuration.decision.verdict_mode is not None
+                and not hosted_session_ledger
+            ):
+                local_exception_kwargs = {
+                    "collect_shadow_snapshot": work_configuration.decision.verdict_mode
+                    == "shadow",
+                    "unresolved_carried_blockers": False
+                    if incremental is None
+                    and admission_baseline is None
+                    and not transaction_requested
+                    else None,
+                }
+                if work_configuration.decision.verdict_mode == "enforce":
+                    local_fetcher = bound_local_evidence()
+                    local_exception_kwargs.update(
+                        decision_head_sha=local_fetcher.head_sha
+                        if local_fetcher
+                        else None,
+                        evidence_fetcher=local_fetcher,
+                        decision_admit_primary=local_primary_admission,
+                    )
             run = run_provider(
                 service,
                 request,
+                **local_exception_kwargs,
                 incremental=incremental,
                 current_key=current_key,
                 trusted_base_sha=resolved_base_sha,
@@ -4174,17 +4244,7 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                 repository_id=getattr(args, "repository_id", None),
                 pull_request=args.pull_request,
                 analysis_reservation_id=held_reservation,
-                adjust=_reconcile_hosted_result(
-                    service,
-                    admission_baseline=admission_baseline,
-                    verification_scope=verification_scope,
-                    convergence_policy=policy,
-                    changed_lines=analysis.changed_lines,
-                    deleted_lines=analysis.deleted_lines,
-                    current_key=current_key,
-                    changed_paths=tuple(changed_paths),
-                    prior_partial=prior_partial,
-                ),
+                adjust=publication_adjust,
             )
             ledger = completion_ledger(ledger)
         except (KeyboardInterrupt, SystemExit) as analysis_error:
@@ -4600,12 +4660,75 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                 json.dumps(artifact.to_dict(), indent=2) + "\n",
                 encoding="utf-8",
             )
-        return _review_exit_status(
+        final_exit = _review_exit_status(
             args,
             outcome,
             required_fixes=any(comment.blocks_approval for comment in result.comments),
             required_decisions=any(comment.needs_human for comment in result.comments),
         )
+        if (
+            work_configuration.decision.verdict_mode == "shadow"
+            and not hosted_session_ledger
+            and isinstance(
+                shadow_primary := getattr(run, "shadow_primary", None), ReviewResult
+            )
+            and service.decision_provider is not None
+        ):
+            # stdout, durable output, admission status and exit code are
+            # already final. No replay result flows back to these values.
+            try:
+                from .decision_shadow import replay_finalized_shadow, shadow_observation
+
+                local_fetcher = bound_local_evidence()
+                if local_fetcher is None:
+                    observation = {
+                        "status": "unverified_snapshot",
+                        "proposed_verdict": "unavailable",
+                    }
+                else:
+                    # Apply the same trusted classification only now on the
+                    # immutable shadow copy, never to the real review.
+                    classified = local_primary_admission(shadow_primary)
+                    eligible = same_admitted_primary(shadow_primary, classified)
+                    replay = replay_finalized_shadow(
+                        request=replace(
+                            request,
+                            base_sha=resolved_base_sha,
+                            head_sha=local_fetcher.head_sha,
+                        ),
+                        primary_result=classified if eligible else shadow_primary,
+                        finding_classification="validated-inputs-v1"
+                        if eligible
+                        else None,
+                        settings=work_configuration.decision,
+                        decision_provider=service.decision_provider,
+                        review_provider=provider,
+                        primary_complete=run.analysis_complete is True,
+                        unresolved_carried_blockers=local_exception_kwargs.get(
+                            "unresolved_carried_blockers"
+                        ),
+                        evidence_fetcher=local_fetcher,
+                    )
+                    observation = shadow_observation(
+                        replay,
+                        unresolved_carried_blockers=local_exception_kwargs.get(
+                            "unresolved_carried_blockers"
+                        ),
+                    )
+            except Exception:
+                observation = {
+                    "status": "shadow_replay_unavailable",
+                    "proposed_verdict": "unavailable",
+                }
+            try:
+                print(
+                    "review-sensei: shadow-evaluation "
+                    + json.dumps(observation, sort_keys=True),
+                    file=sys.stderr,
+                )
+            except OSError:
+                pass
+        return final_exit
     except BaseException as exc:
         if analysis_cleanup is not None:
             analysis_cleanup(exc, not isinstance(exc, (KeyboardInterrupt, SystemExit)))

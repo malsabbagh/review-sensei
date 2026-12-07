@@ -5,17 +5,80 @@
   "type": "object",
   "additionalProperties": false,
   "required": ["summary", "comments", "provider"],
+  "$defs": {
+    "exceptionCandidate": {
+      "type": "object", "additionalProperties": false,
+      "required": ["candidate_id", "fingerprint", "action", "status", "assessments", "suspected_duplicate", "verification", "dispatch_state", "dispatch_reason", "attempt_ids", "claim_digest", "settlement", "reason", "settled_at_round", "excerpts", "proof", "optional_by_policy", "open_thread_id"],
+      "properties": {
+        "candidate_id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"},
+        "fingerprint": {"type": "string", "minLength": 1, "maxLength": 256},
+        "action": {"enum": ["continue", "optional_suggestion", "human_review", "verify_further"]},
+        "status": {"enum": ["unprocessed", "assessed"]},
+        "assessments": {"type": "object"},
+        "suspected_duplicate": {"type": "boolean"},
+        "verification": {"enum": ["not_requested", "supported", "contradicted", "insufficient_evidence", "unavailable"]},
+        "dispatch_state": {"enum": ["completed", "never_sent", "possibly_accepted"]},
+        "dispatch_reason": {"enum": [null, "transport_timeout", "transport_error", "http_error", "refusal", "invalid_response", "deadline_exceeded", "budget_exhausted", "packet_too_large", "analysis_incomplete", "unclassified"]},
+        "attempt_ids": {"type": "array", "items": {"type": "string", "pattern": "^[a-f0-9]{64}$"}, "maxItems": 4, "uniqueItems": true},
+        "claim_digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "settlement": {"enum": ["disproven_verified", "needs_human", "same_as_open", "supported_blocker"]},
+        "reason": {"enum": ["ambiguous_dispatch", "budget_exhausted", "confirmed_defect", "deadline_exceeded", "disproven", "duplicate_ambiguity", "incomplete_evidence", "linked_open", "no_new_evidence", "optional_abstention", "optional_supported", "policy_judgment", "unprocessed", "unverified_claim_scope"]},
+        "settled_at_round": {"type": "integer", "minimum": 0, "maximum": 3},
+        "excerpts": {"type": "array", "items": {"$ref": "#/$defs/claimExcerpt"}, "maxItems": 19, "uniqueItems": true},
+        "proof": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/claimWitnessProof"}]},
+        "optional_by_policy": {"type": "boolean"},
+        "open_thread_id": {"type": ["string", "null"], "minLength": 1, "maxLength": 256}
+      }
+    },
+    "claimExcerpt": {
+      "type": "object", "additionalProperties": false,
+      "required": ["path", "head_sha", "start_line", "end_line", "symbol_id", "kind", "sha256"],
+      "properties": {
+        "path": {"type": "string", "minLength": 1},
+        "head_sha": {"type": "string", "pattern": "^[a-f0-9]{40}$"},
+        "start_line": {"type": "integer", "minimum": 1},
+        "end_line": {"type": "integer", "minimum": 1},
+        "symbol_id": {"type": ["string", "null"], "maxLength": 256},
+        "kind": {"enum": ["caller", "enclosing_scope", "related_diff_hunk", "symbol_definition", "test_file"]},
+        "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+      }
+    },
+    "claimWitnessProof": {
+      "type": "object", "additionalProperties": false,
+      "required": ["version", "head_sha", "claim_digest", "quantifier", "path_check", "scope_check", "witness_ids"],
+      "properties": {
+        "version": {"const": "literal-return-contradiction-v1"},
+        "head_sha": {"type": "string", "pattern": "^[a-f0-9]{40}$"},
+        "claim_digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "quantifier": {"const": "single_statement"},
+        "path_check": {"const": "contradiction_established"},
+        "scope_check": {"const": "complete"},
+        "witness_ids": {"type": "array", "items": {"type": "string", "pattern": "^[a-f0-9]{64}$"}, "minItems": 1, "maxItems": 1}
+      }
+    }
+  },
   "properties": {
     "decision_pass": {
       "type": "object", "additionalProperties": false,
       "required": ["schema_version", "policy_digest", "input_sha256", "inventory_sha256", "status", "provider", "model", "models", "candidates", "calls", "input_bytes", "output_bytes", "output_reserved", "elapsed_ms", "verification_called"],
-      "if": {"properties": {"schema_version": {"const": "1.1"}}},
-      "then": {"required": ["unprocessed_reasons"]},
-      "else": {"not": {"required": ["unprocessed_reasons"]}},
+      "allOf": [
+        {"if": {"properties": {"schema_version": {"const": "1.0"}}},
+         "then": {"not": {"required": ["unprocessed_reasons"]}},
+         "else": {"required": ["unprocessed_reasons"]}},
+        {"if": {"properties": {"schema_version": {"const": "2.0"}}},
+         "then": {"required": ["head_sha", "primary_complete", "evidence_fetch_calls", "evidence_fetch_bytes"],
+                  "properties": {"candidates": {"items": {"$ref": "#/$defs/exceptionCandidate"}}}},
+         "else": {"properties": {"head_sha": false,"primary_complete": false,"evidence_fetch_calls": false,"evidence_fetch_bytes": false,
+              "unprocessed_reasons":{"minProperties":1}}}}
+      ],
       "properties": {
-        "schema_version": {"enum": ["1.0", "1.1"]},
+        "schema_version": {"enum": ["1.0", "1.1", "2.0"]},
+        "head_sha": {"type":"string","pattern":"^[0-9a-f]{40}$"},
+        "primary_complete": {"type":"boolean"},
+        "evidence_fetch_calls": {"type":"integer","minimum":0,"maximum":32},
+        "evidence_fetch_bytes": {"type":"integer","minimum":0,"maximum":262144},
         "unprocessed_reasons": {
-          "type": "object", "minProperties": 1,
+          "type": "object",
           "propertyNames": {"enum": ["transport_timeout", "transport_error", "http_error", "refusal", "invalid_response", "deadline_exceeded", "budget_exhausted", "packet_too_large", "analysis_incomplete", "unclassified"]},
           "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 250}
         },

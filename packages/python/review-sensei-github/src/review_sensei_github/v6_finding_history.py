@@ -1524,6 +1524,7 @@ def reconcile_prior_findings(
     merged_result: ReviewResult,
     head_sha: str = "",
     assessments: Mapping[str, PriorFindingResolution] | None = None,
+    partial_link_only: bool = False,
     unsupported_paths: Collection[str] = (),
     incremental_renames: Mapping[str, str] = MappingProxyType({}),
     review_renames: Mapping[str, str] = MappingProxyType({}),
@@ -1536,6 +1537,19 @@ def reconcile_prior_findings(
         if old not in incremental_renames and new not in incremental_targets
     }
     renames.update(incremental_renames)
+    from .v6_exception_policy import verified_open_link_claims
+
+    partial_claims = (
+        verified_open_link_claims(merged_result, head_sha)
+        if partial_link_only and merged_result.review_status == "partial"
+        else frozenset()
+    )
+    prior_threads = Counter(p.thread_id for p in prior_findings if p.thread_id)
+    associated_claims = Counter(
+        a.new_finding_id
+        for a in (assessments or {}).values()
+        if a.status == "still_present"
+    )
     counts = Counter(pf.fingerprint for pf in prior_findings)
     resolutions: list[PriorFindingResolution] = []
     carried: list[PriorFinding] = []
@@ -1559,7 +1573,23 @@ def reconcile_prior_findings(
         if counts[fp] != 1:
             reason = "Multiple published findings share this fingerprint."
         elif (
-            merged_result.review_status != "complete"
+            (
+                merged_result.review_status != "complete"
+                and not (
+                    assessment is not None
+                    and assessment.status == "still_present"
+                    and assessment.new_finding_id in partial_claims
+                    and associated_claims[assessment.new_finding_id] == 1
+                    and prior.thread_id
+                    and prior_threads[prior.thread_id] == 1
+                    and assessment.evidence_path not in unsupported_paths
+                    and read_prior_evidence(
+                        assessment.evidence_path,
+                        assessment.evidence_excerpt,
+                        assessment.reason,
+                    )
+                )
+            )
             or prior.path in unsupported_paths
             or target_path in unsupported_paths
         ):

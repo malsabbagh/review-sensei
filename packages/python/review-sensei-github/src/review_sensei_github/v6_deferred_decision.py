@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -21,6 +22,7 @@ from review_sensei.errors import ProviderError, ReviewInputError
 from review_sensei.models import (
     ProviderRequest,
     ReviewComment,
+    ReviewRequest,
     ReviewResult,
 )
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
@@ -160,7 +162,19 @@ class DeferredDecisionPassOutcome:
     hold_calls_unknown: bool = False
 
 
+def _bound_counter(value: object) -> int:
+    if type(value) is not int or value < 0 or value > 1_000_000_000:
+        raise ReviewInputError("invalid authenticated decision spend")
+    return value
+
+
 def _batch_has_complete_coverage(result: ReviewResult) -> bool:
+    if (
+        result.decision_pass
+        and result.decision_pass.get("schema_version") == "2.0"
+        and result.decision_pass.get("primary_complete") is not True
+    ):
+        return False
     if result.review_status == "complete":
         return True
     if result.review_status != "partial":
@@ -363,11 +377,12 @@ _ALLOWED_DECISION_REASONS: frozenset[str] = frozenset(
 def _validate_origin_provenance(
     orig_dp: Mapping[str, Any] | None,
     provenance: Any,
-) -> tuple[int, dict[str, tuple[bool, str | None]]] | None:
+) -> tuple[int, dict[str, tuple[str, str | None]]] | None:
     """Validate immutable origin deadline and per-candidate dispatch/reason provenance."""
     if not isinstance(orig_dp, Mapping) or not isinstance(provenance, Mapping):
         return None
-    if provenance.get("schema_version") != "1.0" or (
+    v2 = orig_dp.get("schema_version") == "2.0"
+    if provenance.get("schema_version") != ("2.0" if v2 else "1.0") or (
         "kind" in provenance and provenance.get("kind") != "origin"
     ):
         return None
@@ -378,7 +393,7 @@ def _validate_origin_provenance(
     raw_prov_cands = provenance.get("candidates")
     if not isinstance(raw_dp_cands, list) or not isinstance(raw_prov_cands, Mapping):
         return None
-    parsed: dict[str, tuple[bool, str | None]] = {}
+    parsed: dict[str, tuple[str, str | None]] = {}
     for cand in raw_dp_cands:
         if not isinstance(cand, Mapping):
             return None
@@ -388,9 +403,20 @@ def _validate_origin_provenance(
         entry = raw_prov_cands.get(cid)
         if not isinstance(entry, Mapping):
             return None
-        dispatched = entry.get("dispatched")
-        if type(dispatched) is not bool:
-            return None
+        if v2:
+            state = entry.get("dispatch_state")
+            if (
+                state not in ("never_sent", "possibly_accepted", "completed")
+                or state != cand.get("dispatch_state")
+                or entry.get("reason") != cand.get("dispatch_reason")
+            ):
+                return None
+        else:
+            dispatched = entry.get("dispatched")
+            if type(dispatched) is not bool:
+                return None
+            # Legacy True means attempted, never proof of completed validation.
+            state = "possibly_accepted" if dispatched else "never_sent"
         reason = entry.get("reason")
         if reason is not None and (
             not isinstance(reason, str) or reason not in _ALLOWED_DECISION_REASONS
@@ -398,7 +424,11 @@ def _validate_origin_provenance(
             return None
         if cand.get("status") == "unprocessed" and reason is None:
             return None
-        parsed[cid] = (dispatched, reason)
+        if cid in parsed:
+            return None
+        parsed[cid] = (state, reason)
+    if set(parsed) != set(raw_prov_cands):
+        return None
     return deadline_ms, parsed
 
 
@@ -418,7 +448,7 @@ def has_defer_eligible_candidates(
         isinstance(cand, Mapping)
         and cand.get("status") == "unprocessed"
         and cand_map.get(str(cand.get("candidate_id")))
-        == (False, DecisionReason.ANALYSIS.value)
+        == ("never_sent", DecisionReason.ANALYSIS.value)
         for cand in raw_candidates
     )
 
@@ -459,14 +489,18 @@ def build_deferred_origin_record(
         ),
         part_payload={
             "kind": "origin",
-            "schema_version": "1.0",
+            "schema_version": orig_prov["schema_version"],
             "originating_batch_id": batch_id,
             "originating_output_record_id": orig_out_id,
             "originating_output_sha256": orig_out_sha,
             "absolute_deadline_ms": deadline_ms,
             "candidates": {
-                cid: {"dispatched": disp, "reason": reason}
-                for cid, (disp, reason) in sorted(cand_map.items())
+                cid: (
+                    {"dispatch_state": state, "reason": reason}
+                    if orig_prov["schema_version"] == "2.0"
+                    else {"dispatched": state != "never_sent", "reason": reason}
+                )
+                for cid, (state, reason) in sorted(cand_map.items())
             },
         },
     )
@@ -515,6 +549,25 @@ def _compute_initial_window(
         "orig_elapsed_ms": orig_elapsed,
     }
     return entitlement, absolute_deadline_ms
+
+
+def _v2_fetch_charge(charge: object) -> tuple[int, int] | None:
+    if not isinstance(charge, Mapping):
+        return None
+    calls, nbytes = (
+        charge.get("evidence_fetch_calls"),
+        charge.get("evidence_fetch_bytes"),
+    )
+    if (
+        type(calls) is not int
+        or calls < 0
+        or calls > 1_000_000_000
+        or type(nbytes) is not int
+        or nbytes < 0
+        or nbytes > 1_000_000_000
+    ):
+        return None
+    return calls, nbytes
 
 
 def _validate_candidate_update(
@@ -761,6 +814,39 @@ def run_deferred_decision_pass(
                 hold_calls_unknown=True,
             )
 
+    # Reserve confirmed evidence consumption from the entire original review
+    # before reconsidering any pending candidate, including an earlier batch.
+    # The individual charges are also used below to reconstruct each receipt,
+    # not added to the session a second time.
+    replayed_spend: dict[str, tuple[int, int]] = {}
+    for bid, outcomes in outcomes_by_batch.items():
+        _, original = batches_by_id[bid]
+        if (original.decision_pass or {}).get("schema_version") != "2.0":
+            continue
+        for outcome in outcomes.values():
+            spend = _v2_fetch_charge(outcome.part_payload.get("actual_charge"))
+            if spend is None or (context.evidence_session is None and any(spend)):
+                return DeferredDecisionPassOutcome(
+                    tuple(batch_results),
+                    hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                    hold_missing_evidence=(outcome.record_id,),
+                    hold_calls_unknown=True,
+                )
+            replayed_spend[outcome.record_id] = spend
+    if context.evidence_session is not None:
+        try:
+            context.evidence_session.restore_spend(
+                sum(c for c, _ in replayed_spend.values()),
+                sum(n for _, n in replayed_spend.values()),
+            )
+        except ReviewInputError:
+            return DeferredDecisionPassOutcome(
+                tuple(batch_results),
+                hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                hold_missing_evidence=tuple(replayed_spend),
+                hold_calls_unknown=True,
+            )
+
     completed_batches_list: list[AuthenticatedBatchCoverage] = []
     for b, res in zip(context.planned_batches, batch_results, strict=True):
         if outputs_by_id is not None:
@@ -800,6 +886,16 @@ def run_deferred_decision_pass(
         if not isinstance(orig_dp, Mapping):
             updated_results.append(res)
             continue
+        v2 = orig_dp.get("schema_version") == "2.0"
+        if v2 and (
+            getattr(settings, "verdict_mode", None) != "enforce"
+            or orig_dp.get("head_sha") != context.head_sha
+            or orig_dp.get("policy_digest") != settings.digest()
+        ):
+            return DeferredDecisionPassOutcome(
+                tuple(batch_results),
+                hold_blocker="v6_deferred_decision_checkpoint_unverified",
+            )
         raw_candidates = orig_dp.get("candidates")
         if not isinstance(raw_candidates, list) or len(raw_candidates) != len(
             res.comments
@@ -850,7 +946,7 @@ def run_deferred_decision_pass(
         eligible_cids = [
             cid
             for cid in unprocessed_cids
-            if origin_cand_map.get(cid) == (False, DecisionReason.ANALYSIS.value)
+            if origin_cand_map.get(cid) == ("never_sent", DecisionReason.ANALYSIS.value)
         ]
         eligible_set = set(eligible_cids)
         locked_reasons = {
@@ -877,7 +973,9 @@ def run_deferred_decision_pass(
             updated_results.append(res)
             continue
 
-        records_list = [dict(cand) for cand in raw_candidates]
+        # v2 rows carry nested mutable attempt/excerpt arrays. Do not change the
+        # batch whose digest is already bound into the immutable origin record.
+        records_list = [deepcopy(dict(cand)) for cand in raw_candidates]
         records_by_id = {r["candidate_id"]: r for r in records_list}
         comments_by_id = {
             f"c{idx:04d}": comment for idx, comment in enumerate(res.comments)
@@ -1004,6 +1102,8 @@ def run_deferred_decision_pass(
         deferred_output = 0
         deferred_reserved = 0
         deferred_elapsed = 0
+        replayed_fetch_calls = 0
+        replayed_fetch_bytes = 0
         verification_called = bool(orig_dp.get("verification_called"))
         attempted_decision_cids: set[str] = set()
         attempted_verify_cids: set[str] = set()
@@ -1017,6 +1117,71 @@ def run_deferred_decision_pass(
             req_kind = str(ip["request_kind"])
             cids = [str(c) for c in ip["candidate_ids"]]
             charge = op["actual_charge"]
+            if v2:
+                reserved = ip.get("budget_charge")
+                ev_map = ip.get("evidence_digests")
+                wire_bytes = ip.get("wire_bytes")
+                req_digest = ip.get("request_digest")
+                wire_sha = ip.get("wire_sha256")
+                if (
+                    req_kind != "decision"
+                    or ip.get("attempt_window") != "bounded-exception-v2"
+                    or ip.get("dispatch_state") != "possibly_accepted"
+                    or ip.get("originating_output_record_id") != orig_out_id
+                    or ip.get("originating_output_sha256") != orig_out_sha
+                    or ip.get("provider") != settings.provider
+                    or ip.get("model") != settings.model
+                    or type(ip.get("absolute_deadline_ms")) is not int
+                    or ip["absolute_deadline_ms"]
+                    > win_rec.part_payload["absolute_deadline_ms"]
+                    or not cids
+                    or len(set(cids)) != len(cids)
+                    or any(cid in attempted_decision_cids for cid in cids)
+                    or not isinstance(ev_map, Mapping)
+                    or dict(ev_map)
+                    != {cid: evidence_sha_by_id.get(cid) for cid in cids}
+                    or any(not isinstance(v, str) for v in ev_map.values())
+                    or type(wire_bytes) is not int
+                    or wire_bytes < 1
+                    or not isinstance(req_digest, str)
+                    or not isinstance(wire_sha, str)
+                    or intent.binding
+                    != _request_binding(
+                        plan_sha256=plan_sha256,
+                        context=context,
+                        settings=settings,
+                        batch_id=b.batch_id,
+                        orig_output_record_id=orig_out_id,
+                        orig_output_sha256=orig_out_sha,
+                        request_kind=req_kind,
+                        request_seq=seq,
+                        candidate_ids=cids,
+                        evidence_digests=ev_map,
+                        request_digest=req_digest,
+                        wire_sha256=wire_sha,
+                        wire_bytes=wire_bytes,
+                    )
+                    or not isinstance(reserved, Mapping)
+                    or type(reserved.get("calls")) is not int
+                    or not isinstance(charge, Mapping)
+                    or any(
+                        type(charge.get(k)) is not int or charge[k] < 0
+                        for k in (
+                            "calls",
+                            "input_bytes",
+                            "output_bytes",
+                            "output_reserved",
+                            "elapsed_ms",
+                        )
+                    )
+                    or charge["calls"] > reserved["calls"]
+                ):
+                    return DeferredDecisionPassOutcome(
+                        tuple(batch_results),
+                        hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                        hold_missing_evidence=(intent.record_id, outcome.record_id),
+                        hold_calls_unknown=True,
+                    )
             c_calls = int(charge["calls"])
             c_in = int(charge["input_bytes"])
             c_out = int(charge["output_bytes"])
@@ -1036,7 +1201,25 @@ def run_deferred_decision_pass(
             meta = op.get("model_metadata")
             if isinstance(meta, Mapping) and len(orig_models) < 8:
                 orig_models.append(dict(meta))
-            if op.get("status") == "failed":
+            if v2:
+                fetch_calls, fetch_bytes = replayed_spend[outcome.record_id]
+                saved_updates = op.get("candidate_updates")
+                if (
+                    not isinstance(saved_updates, list)
+                    or len(saved_updates) != len(cids)
+                    or any(not isinstance(u, Mapping) for u in saved_updates)
+                    or [u.get("candidate_id") for u in saved_updates] != cids
+                ):
+                    return DeferredDecisionPassOutcome(
+                        tuple(batch_results),
+                        hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                        hold_missing_evidence=(outcome.record_id,),
+                        hold_calls_unknown=True,
+                    )
+                replayed_fetch_calls += fetch_calls
+                replayed_fetch_bytes += fetch_bytes
+                verification_called |= op.get("verification_called") is True
+            if op.get("status") == "failed" and not v2:
                 reason_str = str(op.get("reason") or DecisionReason.UNKNOWN.value)
                 if req_kind == "decision":
                     replay_reasons[reason_str] += len(cids)
@@ -1048,7 +1231,17 @@ def run_deferred_decision_pass(
             else:
                 for raw_upd in op.get("candidate_updates") or ():
                     upd = _validate_candidate_update(raw_upd, records_by_id)
-                    if upd is None:
+                    if upd is None or (
+                        v2
+                        and (
+                            upd.get("claim_digest")
+                            != records_by_id[upd["candidate_id"]].get("claim_digest")
+                            or upd.get("optional_by_policy")
+                            != records_by_id[upd["candidate_id"]].get(
+                                "optional_by_policy"
+                            )
+                        )
+                    ):
                         return DeferredDecisionPassOutcome(
                             tuple(batch_results),
                             new_calls=new_calls_total,
@@ -1067,11 +1260,45 @@ def run_deferred_decision_pass(
         orig_reserved = int(entitlement["orig_output_reserved"])
         orig_elapsed = int(entitlement["orig_elapsed_ms"])
 
+        calls_available = calls_remaining
+        if v2:
+            # A cold restart can shrink this entitlement (e.g. the global
+            # window was exhausted by another batch), but cannot grow it.
+            expected = _compute_initial_window(
+                orig_dp=orig_dp,
+                settings=settings,
+                remaining_review_calls=int(
+                    entitlement["review_remaining_calls_at_open"]
+                ),
+                verify_deadline_ms=verify_deadline_ms,
+                origin_deadline_ms=origin_deadline_ms,
+            )
+            batch_call_allowance = min(
+                int(entitlement["review_remaining_calls_at_open"]),
+                int(entitlement["remaining_calls"]),
+            )
+            if (
+                expected is None
+                or expected[0] != entitlement
+                or deferred_calls > batch_call_allowance
+                or deferred_input > int(entitlement["remaining_input_bytes"])
+                or deferred_reserved > int(entitlement["remaining_output_bytes"])
+            ):
+                return DeferredDecisionPassOutcome(
+                    tuple(batch_results),
+                    hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                    hold_missing_evidence=(win_rec.record_id,),
+                    hold_calls_unknown=True,
+                )
+            calls_available = min(
+                calls_available, batch_call_allowance - deferred_calls
+            )
+
         pre_calls = orig_calls + deferred_calls
         pre_input = orig_input + deferred_input
         pre_output = orig_output + deferred_output
         pre_reserved = orig_reserved + deferred_reserved
-        total_call_limit = pre_calls + calls_remaining
+        total_call_limit = pre_calls + calls_available
 
         now_ms = int(now_fn() * 1000)
         remaining_wall_ms = absolute_deadline_ms - now_ms
@@ -1147,6 +1374,7 @@ def run_deferred_decision_pass(
             if (
                 cid in attempted_decision_cids
                 and cid not in attempted_verify_cids
+                and not v2
                 and records_by_id[cid].get("action") == "verify_further"
             ):
                 pkt = all_packets_by_id.get(cid)
@@ -1166,6 +1394,10 @@ def run_deferred_decision_pass(
 
         next_seq = len(b_intents)
         new_reasons: Counter[str] = Counter()
+        skipped_by_id: dict[str, str] = {}
+        session = context.evidence_session
+        fetch_calls_at_start = session.total_calls_used if session is not None else 0
+        fetch_bytes_at_start = session.total_bytes_used if session is not None else 0
 
         for grouped_batch, dec_req in plan_authenticated_decision_batches(
             packets,
@@ -1174,6 +1406,7 @@ def run_deferred_decision_pass(
             decision_provider,
             work,
             new_reasons,
+            **({"skipped_by_id": skipped_by_id} if v2 else {}),
         ):
             seq = next_seq
             next_seq += 1
@@ -1213,8 +1446,24 @@ def run_deferred_decision_pass(
                     "request_digest": req_digest,
                     "wire_sha256": wire_sha,
                     "wire_bytes": wire_bytes,
+                    # A v2 parent write-ahead intent fences the complete bounded
+                    # decision acquisition + final verifier for this packet.
+                    # An uncertain outcome never restarts any stage of it.
+                    **(
+                        {
+                            "attempt_window": "bounded-exception-v2",
+                            "dispatch_state": "possibly_accepted",
+                        }
+                        if v2
+                        else {}
+                    ),
                     "budget_charge": {
-                        "calls": 1,
+                        "calls": min(
+                            settings.max_calls - work.calls,
+                            total_call_limit - tracker.provider_calls,
+                        )
+                        if v2
+                        else 1,
                         "input_bytes": wire_bytes,
                         "output_reserved": work.remaining_response_bytes(),
                     },
@@ -1247,31 +1496,73 @@ def run_deferred_decision_pass(
             model_meta: dict[str, Any] | None = None
             updates: list[dict[str, Any]] = []
 
-            try:
-                response = decision_provider.evaluate(dec_req, work)
-                response.validate(dec_req)
-                if work.calls != before_calls + 1:
-                    raise ReviewInputError(
-                        "decision adapter did not use one admitted dispatch"
-                    )
-            except (DecisionAnswerError, DecisionUnavailable) as exc:
-                status = "failed"
-                failure_reason = exc.reason.value
-                new_reasons[failure_reason] += len(grouped_batch)
-            except (ProviderError, ReviewInputError, ValueError, TypeError):
-                status = "failed"
-                failure_reason = DecisionReason.UNKNOWN.value
-                new_reasons[failure_reason] += len(grouped_batch)
-            else:
-                model_meta = response.metadata()
-                if len(orig_models) < 8:
-                    orig_models.append(dict(model_meta))
-                verify_queue.extend(
-                    apply_decision_response_to_records(
-                        grouped_batch, response, records_by_id, comments_by_id
-                    )
+            before_fetch_calls = session.total_calls_used if session else 0
+            before_fetch_bytes = session.total_bytes_used if session else 0
+            if v2:
+                from review_sensei.review_decision import (
+                    dispatch_exception_batch,
+                    run_exception_followups,
+                )
+
+                response, failure_reason = dispatch_exception_batch(
+                    grouped_batch,
+                    dec_req,
+                    decision_provider,
+                    work,
+                    records_by_id,
+                    comments_by_id,
+                )
+                if response is None:
+                    status = "failed"
+                else:
+                    model_meta = response.metadata()
+                    if len(orig_models) < 8:
+                        orig_models.append(dict(model_meta))
+                verification_called |= run_exception_followups(
+                    grouped_batch,
+                    records_by_id,
+                    comments_by_id,
+                    context=context_doc,
+                    request=ReviewRequest(
+                        diff=b.diff_text,
+                        repository=f"{context.owner}/{context.repo}",
+                        base_sha=context.merge_base_sha,
+                        head_sha=context.head_sha,
+                        model=context.model_name,
+                    ),
+                    provider=decision_provider,
+                    review_provider=review_provider,
+                    work=work,
+                    evidence_session=session,
+                    candidate_namespace=b.batch_id,
                 )
                 updates = [dict(records_by_id[cid]) for cid in cids]
+            else:
+                try:
+                    response = decision_provider.evaluate(dec_req, work)
+                    response.validate(dec_req)
+                    if work.calls != before_calls + 1:
+                        raise ReviewInputError(
+                            "decision adapter did not use one admitted dispatch"
+                        )
+                except (DecisionAnswerError, DecisionUnavailable) as exc:
+                    status = "failed"
+                    failure_reason = exc.reason.value
+                    new_reasons[failure_reason] += len(grouped_batch)
+                except (ProviderError, ReviewInputError, ValueError, TypeError):
+                    status = "failed"
+                    failure_reason = DecisionReason.UNKNOWN.value
+                    new_reasons[failure_reason] += len(grouped_batch)
+                else:
+                    model_meta = response.metadata()
+                    if len(orig_models) < 8:
+                        orig_models.append(dict(model_meta))
+                    verify_queue.extend(
+                        apply_decision_response_to_records(
+                            grouped_batch, response, records_by_id, comments_by_id
+                        )
+                    )
+                    updates = [dict(records_by_id[cid]) for cid in cids]
 
             calls_delta = work.calls - before_calls
             if calls_delta > 0:
@@ -1292,7 +1583,22 @@ def run_deferred_decision_pass(
                     "request_digest": req_digest,
                     "status": status,
                     "reason": failure_reason,
+                    **({"verification_called": verification_called} if v2 else {}),
                     "actual_charge": {
+                        **(
+                            {
+                                "evidence_fetch_calls": session.total_calls_used
+                                - before_fetch_calls
+                                if session
+                                else 0,
+                                "evidence_fetch_bytes": session.total_bytes_used
+                                - before_fetch_bytes
+                                if session
+                                else 0,
+                            }
+                            if v2
+                            else {}
+                        ),
                         "calls": calls_delta,
                         "input_bytes": work.input_bytes - before_in,
                         "output_bytes": work.output_bytes - before_out,
@@ -1505,6 +1811,23 @@ def run_deferred_decision_pass(
                         hold_calls_unknown=True,
                     )
 
+        if v2:
+            from review_sensei.review_decision_exception import record_dispatch
+
+            # The planner excludes skipped candidates from every dispatched
+            # group. Apply their presend reasons before materializing the
+            # receipt; they have no paid intent or outcome of their own.
+            for cid, reason in skipped_by_id.items():
+                row = records_by_id[cid]
+                record_dispatch(row, None, "never_sent", reason)
+                row["reason"] = (
+                    "optional_abstention"
+                    if row["optional_by_policy"]
+                    else reason
+                    if reason in {"budget_exhausted", "deadline_exceeded"}
+                    else "unprocessed"
+                )
+
         # Build updated in-memory decision_pass receipt for this batch.
         updated_candidates = [records_by_id[c["candidate_id"]] for c in raw_candidates]
         combined_reasons = Counter(locked_reasons.values())
@@ -1539,6 +1862,51 @@ def run_deferred_decision_pass(
             }
             if len(canonical(diag_dp).encode("utf-8")) <= MAX_RECEIPT_BYTES:
                 new_dp = diag_dp
+        if v2:
+            # Keep the closed-vocabulary *per candidate* admission state,
+            # including mixed failed/never-sent/assessed groups after restart.
+            new_dp.update(
+                schema_version="2.0",
+                status="complete"
+                if orig_dp["primary_complete"]
+                and all(
+                    row["settlement"]
+                    in {"supported_blocker", "same_as_open", "disproven_verified"}
+                    or row["reason"] in {"optional_supported", "optional_abstention"}
+                    for row in updated_candidates
+                )
+                and (
+                    not any(
+                        row["reason"] == "optional_abstention"
+                        for row in updated_candidates
+                    )
+                    or (
+                        not any(
+                            pf.blocks_approval or pf.needs_human
+                            for pf in context.prior_findings
+                        )
+                        and all(
+                            row["optional_by_policy"]
+                            or row["settlement"] == "disproven_verified"
+                            for row in updated_candidates
+                        )
+                    )
+                )
+                else "incomplete",
+                unprocessed_reasons=dict(
+                    Counter(
+                        r["dispatch_reason"] or DecisionReason.UNKNOWN.value
+                        for r in updated_candidates
+                        if r["status"] == "unprocessed"
+                    )
+                ),
+                evidence_fetch_calls=_bound_counter(orig_dp["evidence_fetch_calls"])
+                + replayed_fetch_calls
+                + ((session.total_calls_used - fetch_calls_at_start) if session else 0),
+                evidence_fetch_bytes=_bound_counter(orig_dp["evidence_fetch_bytes"])
+                + replayed_fetch_bytes
+                + ((session.total_bytes_used - fetch_bytes_at_start) if session else 0),
+            )
         validated_dp = canonical_decision_receipt(new_dp)
         if validated_dp["status"] == "complete":
             new_review_status = "partial" if res.coverage_only_partial else "complete"

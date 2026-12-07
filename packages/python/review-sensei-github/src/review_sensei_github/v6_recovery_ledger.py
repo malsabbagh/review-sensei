@@ -2678,7 +2678,9 @@ def _count_label(count: int, singular: str, plural: str) -> str:
     return f"{count} {singular if count == 1 else plural}"
 
 
-def format_v6_record_comment(record: V6LedgerRecord) -> str:
+def format_v6_record_comment(
+    record: V6LedgerRecord, *, legacy_checkpoint_guidance: bool = True
+) -> str:
     """Render a checkpoint for GitHub readers and keep its verified marker intact."""
     marker = format_v6_record_marker(record)
     if isinstance(record, WriteIntentRecord):
@@ -2710,7 +2712,9 @@ def format_v6_record_comment(record: V6LedgerRecord) -> str:
         if reason:
             caption += f" {reason}"
         if record.has_checkpoint:
-            caption += " Verified coverage is saved. A maintainer can resume unfinished work with `@reviewsensei review remaining`."
+            caption += " Verified coverage is saved."
+            if legacy_checkpoint_guidance:
+                caption += " A maintainer can resume unfinished work with `@reviewsensei review remaining`."
     else:
         caption = {
             BATCH_DISPATCH_SCHEMA: "ReviewSensei is starting a batch of changes.",

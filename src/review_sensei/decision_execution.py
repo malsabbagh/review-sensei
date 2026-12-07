@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from .budgets import MAX_TOTAL_OUTPUT_BYTES, MAX_TOTAL_PROMPT_BYTES
 from .decision_configuration import DecisionConfiguration
 from .decision_diagnostics import DecisionReason, DecisionUnavailable
+from .errors import ReviewInputError
 from .outcomes import ResourceBudgetTracker
 
 
@@ -25,12 +26,23 @@ class DecisionExecution:
     total_input_limit: int = MAX_TOTAL_PROMPT_BYTES
     total_output_limit: int = MAX_TOTAL_OUTPUT_BYTES
 
+    # Original absolute deadline, when this is a qualified exception pass.
+    # Legacy execution keeps its existing monotonic admission unchanged.
+    wall_deadline_ms: int | None = None
+    wall_clock_ms: Callable[[], int] | None = None
+
     def __post_init__(self) -> None:
+        if (self.wall_deadline_ms is None) != (self.wall_clock_ms is None):
+            raise ReviewInputError("decision wall deadline requires its clock")
         self.started_ms = self.tracker.elapsed_ms()
 
     def remaining_seconds(self) -> float:
+        deadline, clock = self.wall_deadline_ms, self.wall_clock_ms
         return min(
             self.tracker.remaining_seconds(),
+            max(0.0, (deadline - clock()) / 1000)
+            if deadline is not None and clock is not None
+            else float("inf"),
             max(
                 0.0,
                 (self.settings.timeout_ms - self.tracker.elapsed_ms() + self.started_ms)

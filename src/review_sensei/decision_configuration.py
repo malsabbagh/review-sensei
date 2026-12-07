@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields, replace
 from urllib.parse import urlsplit
 
 from .decision_provider import digest
@@ -24,6 +24,23 @@ REMOTE_DECISION_ROUTES = {
     "openrouter": RemoteDecisionRoute("openrouter.ai", "/api/v1", "openrouter"),
 }
 
+# These are admission ceilings, not promised additional work. All counters
+# are still subordinate to the actual provider/host budget and deadline.
+_FETCH_BOUNDS = {
+    "max_evidence_fetch_rounds": 3,
+    "max_evidence_fetch_files": 6,
+    "max_evidence_fetch_bytes": 65_536,
+    "max_total_evidence_fetch_calls": 32,
+    "max_total_evidence_fetch_bytes": 262_144,
+}
+_SHADOW_BOUNDS = {
+    "shadow_max_calls": 8,
+    "shadow_max_input_bytes": 262_144,
+    "shadow_max_output_bytes": 65_536,
+    "shadow_timeout_ms": 120_000,
+}
+_EXCEPTION_FIELDS = frozenset({"verdict_mode", *_FETCH_BOUNDS, *_SHADOW_BOUNDS})
+
 
 @dataclass(frozen=True)
 class DecisionConfiguration:
@@ -38,10 +55,43 @@ class DecisionConfiguration:
     max_input_bytes: int = 65_536
     max_output_bytes: int = 32_768
     timeout_ms: int = 30_000
+    verdict_mode: str | None = None
+    max_evidence_fetch_rounds: int = 2
+    max_evidence_fetch_files: int = 4
+    max_evidence_fetch_bytes: int = 24_576
+    max_total_evidence_fetch_calls: int = 8
+    max_total_evidence_fetch_bytes: int = 65_536
+    shadow_max_calls: int = 4
+    shadow_max_input_bytes: int = 65_536
+    shadow_max_output_bytes: int = 32_768
+    shadow_timeout_ms: int = 30_000
 
     def __post_init__(self) -> None:
         if type(self.enabled) is not bool or type(self.allow_remote) is not bool:
             raise ReviewInputError("decision flags must be booleans")
+        if self.verdict_mode not in (None, "shadow", "enforce"):
+            raise ReviewInputError(
+                "decision.verdict_mode must be shadow, enforce or null"
+            )
+        if self.verdict_mode is not None and not self.enabled:
+            raise ReviewInputError("decision.verdict_mode requires enabled decisions")
+        for name, ceiling in (*_FETCH_BOUNDS.items(), *_SHADOW_BOUNDS.items()):
+            value = getattr(self, name)
+            minimum = 1 if name in _SHADOW_BOUNDS else 0
+            if type(value) is not int or not minimum <= value <= ceiling:
+                raise ReviewInputError(
+                    f"decision.{name} must be an integer from {minimum} to {ceiling}"
+                )
+        # Also guard direct library construction: an inactive non-default
+        # setting must not disappear from the persisted identity.
+        for setting in fields(self):
+            inactive = (
+                self.verdict_mode is None and setting.name in _FETCH_BOUNDS
+            ) or (self.verdict_mode != "shadow" and setting.name in _SHADOW_BOUNDS)
+            if inactive and getattr(self, setting.name) != setting.default:
+                raise ReviewInputError(
+                    f"decision.{setting.name} is inactive in this mode"
+                )
         for field, ceiling in (
             ("max_calls", 8),
             ("max_input_bytes", 262_144),
@@ -195,7 +245,36 @@ class DecisionConfiguration:
         return f"https://{route.hostname}{route.prefix}"
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        # Used by plan/doctor, hosted plans, and several historical recovery
+        # identities. Adding null/default members here would invalidate them.
+        document = asdict(self)
+        if self.verdict_mode is None:
+            return {k: v for k, v in document.items() if k not in _EXCEPTION_FIELDS}
+        if self.verdict_mode != "shadow":
+            return {k: v for k, v in document.items() if k not in _SHADOW_BOUNDS}
+        return document
+
+    def legacy_configuration(self) -> DecisionConfiguration:
+        """Policy for the real path in shadow: identical legacy shape and digest."""
+        return DecisionConfiguration.from_dict(
+            {k: v for k, v in self.to_dict().items() if k not in _EXCEPTION_FIELDS}
+        )
+
+    def shadow_configuration(self) -> DecisionConfiguration:
+        """Limits for a *new* read-only tracker/deadline after real finalization.
+
+        This does not fund work or transfer remaining time from the real review.
+        The shadow's independent ceilings may tighten but never enlarge a route.
+        """
+        if self.verdict_mode != "shadow":
+            raise ReviewInputError("an isolated shadow budget requires shadow mode")
+        return replace(
+            self,
+            max_calls=min(self.max_calls, self.shadow_max_calls),
+            max_input_bytes=min(self.max_input_bytes, self.shadow_max_input_bytes),
+            max_output_bytes=min(self.max_output_bytes, self.shadow_max_output_bytes),
+            timeout_ms=min(self.timeout_ms, self.shadow_timeout_ms),
+        )
 
     def digest(self) -> str:
         return digest({"policy": "review-decision-v1", **self.to_dict()})
@@ -206,4 +285,15 @@ class DecisionConfiguration:
             return cls()
         if not isinstance(value, dict) or set(value) - set(cls.__dataclass_fields__):
             raise ReviewInputError("decision configuration contains unsupported fields")
+        if value.get("verdict_mode") is None and _FETCH_BOUNDS.keys() & value.keys():
+            raise ReviewInputError(
+                "decision fetch limits require an explicit verdict_mode"
+            )
+        if (
+            value.get("verdict_mode") != "shadow"
+            and _SHADOW_BOUNDS.keys() & value.keys()
+        ):
+            raise ReviewInputError(
+                "shadow decision limits require verdict_mode: shadow"
+            )
         return cls(**value)

@@ -20,6 +20,7 @@ from review_sensei.review_decision_contract import (
     ReviewDecisionRequest,
 )
 
+from .v6_exception_policy import verified_open_link_claims
 from .v6_finding_history import PriorFindingResolution
 
 if TYPE_CHECKING:
@@ -70,6 +71,7 @@ def assess_associations(
     *,
     remaining_calls: int,
     timeout_seconds: float,
+    partial_link_only: bool = False,
 ) -> tuple[dict[str, PriorFindingResolution], int]:
     prior = context.prior_findings
     if not prior or not result.comments:
@@ -85,10 +87,20 @@ def assess_associations(
         )
         for pf in prior
     }
+    # Exhaustive matching still compares competitors; link-only mode cannot
+    # settle old findings or use a partial-primary/legacy/unknown receipt.
+    partial_claims = (
+        verified_open_link_claims(result, context.head_sha)
+        if partial_link_only
+        and context.exception_eligible
+        and not context.has_unsupported
+        and result.review_status == "partial"
+        else frozenset()
+    )
     settings = getattr(context.service, "decision_configuration", None)
     provider = getattr(context.service, "decision_provider", None)
     if (
-        result.review_status != "complete"
+        (result.review_status != "complete" and not partial_claims)
         or not isinstance(settings, DecisionConfiguration)
         or not settings.enabled
         or provider is None
@@ -255,7 +267,12 @@ def assess_associations(
                     )
     for pf in targets:
         fp = pf.fingerprint
-        if len(distinct[fp]) == len(result.comments) and fp in verified:
+        # A distinct comparison cannot settle a retained obligation on a partial review.
+        if (
+            not partial_claims
+            and len(distinct[fp]) == len(result.comments)
+            and fp in verified
+        ):
             retained[fp] = verified[fp]
         elif len(links[fp]) == 1 and len(assessed_old[fp]) == len(result.comments):
             association = links[fp][0]
@@ -264,6 +281,7 @@ def assess_associations(
                 pf.thread_id
                 and thread_counts[pf.thread_id] == 1
                 and linked_id is not None
+                and (not partial_claims or linked_id in partial_claims)
                 and claimed[linked_id] == 1
                 and assessed_publications[linked_id] == len(prior)
             ):
