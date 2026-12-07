@@ -2131,6 +2131,7 @@ class V6PilotRunner:
                         coordinator_state=current_state,
                     ),
                 )
+            reconcile_anchor_comment_id = takeover_recon.old_owner_comment_id
             if takeover_recon.old_owner_comment_id is not None:
                 anchor_comment_id = takeover_recon.old_owner_comment_id
             elif takeover_recon.anchor_comment_id is not None:
@@ -2143,11 +2144,26 @@ class V6PilotRunner:
                     "old_generation": max(1, current_generation),
                     "intent_resolutions": [],
                     **(
-                        {"old_owner_comment_id": anchor_comment_id}
-                        if anchor_comment_id is not None
+                        {"old_owner_comment_id": reconcile_anchor_comment_id}
+                        if reconcile_anchor_comment_id is not None
                         else {}
                     ),
                 }
+            )
+            raw_resolutions = recon_evidence.get("intent_resolutions")
+            current_gen_intent_anchor_cid = (
+                next(
+                    (
+                        item["intent_comment_id"]
+                        for item in raw_resolutions
+                        if isinstance(item, Mapping)
+                        and type(item.get("intent_comment_id")) is int
+                        and item["intent_comment_id"] > 0
+                    ),
+                    None,
+                )
+                if isinstance(raw_resolutions, Sequence)
+                else None
             )
             reconciled_head_sha = config.head_sha
             gen_owners = [
@@ -2236,7 +2252,10 @@ class V6PilotRunner:
             try:
                 if may_analyze_read_only and takeover_recon.blocker is not None:
                     return analyze_while_publication_held(takeover_recon.blocker)
-                hold_cid = takeover_recon.prior_analysis_hold_comment_id
+                hold_cid = (
+                    takeover_recon.prior_analysis_hold_comment_id
+                    or takeover_recon.verified_lost_write_hold_comment_id
+                )
                 stale_head_orphaned_recovery = (
                     inspect_held_predecessor
                     and hold_cid is None
@@ -2256,14 +2275,17 @@ class V6PilotRunner:
                 ) and operation is not None:
                     operation.verify()
                 if inspect_held_predecessor:
-                    hold_cid = takeover_recon.prior_analysis_hold_comment_id
                     reconcilable_hold_reason = (
                         slot_status.last_reason_code == "v6_lease_hold"
                         or (
                             slot_status.last_reason_code
                             == "v6_lease_reconciliation_evidence_invalid"
                             and takeover_recon.reconciliation_outcome
-                            == "clean_receipts"
+                            in {
+                                "clean_receipts",
+                                "adopted_missing_receipt",
+                                "proved_not_submitted",
+                            }
                         )
                     )
                     verified_owner_anchor_cid = (
@@ -2278,12 +2300,28 @@ class V6PilotRunner:
                         )
                         else None
                     )
+                    ownerless_evidence_invalid_recovery = (
+                        hold_cid is None
+                        and verified_owner_anchor_cid is None
+                        and slot_status.last_reason_code
+                        == "v6_lease_reconciliation_evidence_invalid"
+                        and token_cleared
+                        and takeover_recon.old_owner_comment_id is None
+                        and not takeover_recon.unresolved_holds
+                        and takeover_recon.blocker is None
+                        and reconcilable_hold_reason
+                        and reconciled_head_sha == slot_status.owner_head_sha
+                        and current_gen_intent_anchor_cid is not None
+                    )
                     resolve_cid = (
                         hold_cid
                         if hold_cid is not None
                         else (
                             None
-                            if stale_head_orphaned_recovery
+                            if (
+                                stale_head_orphaned_recovery
+                                or ownerless_evidence_invalid_recovery
+                            )
                             else (
                                 verified_owner_anchor_cid
                                 if not takeover_recon.unresolved_holds
@@ -2292,11 +2330,24 @@ class V6PilotRunner:
                             )
                         )
                     )
+                    resolve_anchor_cid = (
+                        current_gen_intent_anchor_cid
+                        if ownerless_evidence_invalid_recovery
+                        else (
+                            reconcile_anchor_comment_id
+                            if hold_cid is not None
+                            else anchor_comment_id
+                        )
+                    )
                     if (
-                        (resolve_cid is None and not stale_head_orphaned_recovery)
+                        (
+                            resolve_cid is None
+                            and not stale_head_orphaned_recovery
+                            and not ownerless_evidence_invalid_recovery
+                        )
                         or not token_cleared
                         or not reconcilable_hold_reason
-                        or anchor_comment_id is None
+                        or (hold_cid is None and resolve_anchor_cid is None)
                         or reconciled_head_sha != slot_status.owner_head_sha
                         or takeover_recon.blocker is not None
                         or operation is None
@@ -2316,7 +2367,7 @@ class V6PilotRunner:
                         generation=current_generation,
                         hold_record_comment_id=resolve_cid,
                         resolution_kind="enter_reconcile",
-                        anchor_comment_id=anchor_comment_id,
+                        anchor_comment_id=resolve_anchor_cid,
                     )
                     if (
                         transition.slot_key,
@@ -2334,7 +2385,7 @@ class V6PilotRunner:
                     generation=current_generation,
                     reconciliation_outcome=takeover_recon.reconciliation_outcome,
                     reconciliation_evidence=recon_evidence,
-                    anchor_comment_id=anchor_comment_id,
+                    anchor_comment_id=reconcile_anchor_comment_id,
                     head_sha=reconciled_head_sha,
                 )
             except (V6CoordinatorError, ReviewSenseiError) as exc:
@@ -2609,11 +2660,16 @@ class V6PilotRunner:
             analysis_config = replace(
                 config, expected_app_id=effective_expected_app_id or grant.app_id
             )
+            is_full_rescan = (
+                config.workflow_operation is not None
+                and config.workflow_operation.full_rescan
+            )
             fresh_context_loader = _build_fresh_analysis_context_loader(
                 analysis_config,
                 workflow_token_transport=self.workflow_token_transport,
                 is_ghec=self.is_ghec,
                 clock=self.clock,
+                include_prior_findings=not is_full_rescan,
             )
             resolved_policy_digest = config.policy_digest
             resolved_config_digest = config.configuration_digest
