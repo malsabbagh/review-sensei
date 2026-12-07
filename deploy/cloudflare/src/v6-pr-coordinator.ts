@@ -5214,7 +5214,7 @@ export class V6PrCoordinatorEngine {
         );
         if (
           run === null || run.run_id !== run_id || run.run_attempt !== Number(run_attempt) ||
-          run.status !== "in_progress" || run.conclusion !== null
+          (run.status !== "in_progress" && run.status !== "queued") || run.conclusion !== null
         ) {
           return diagnosticResponse(403, "v6_lease_unauthorized_tuple", { rayId });
         }
@@ -5287,7 +5287,8 @@ export class V6PrCoordinatorEngine {
       const expectedRunSha = rescan ? edge.claims.sha : headSha;
       const run = await this.provider.workflowRunAttempt(repository, run_id, run_attempt, edge.readToken, "current");
       if (run === null || run.run_id !== run_id || run.run_attempt !== Number(run_attempt) ||
-          run.head_sha !== expectedRunSha || run.status !== "in_progress" || run.conclusion !== null) {
+          run.head_sha !== expectedRunSha || (run.status !== "in_progress" && run.status !== "queued") ||
+          run.conclusion !== null) {
         return diagnosticResponse(403, "v6_lease_unauthorized_tuple", { rayId });
       }
       if (rescan && !await this.provider.verifyReadOnlyRescan?.(

@@ -543,7 +543,7 @@ class _SimulatedCoordinatorStore:
                     or self.state != "ACTIVE"
                     or self.owner_run_id != str(self.pr.run_id)
                     or self.owner_run_attempt != self.pr.run_attempt
-                    or self.pr.run_status != "in_progress"
+                    or self.pr.run_status not in {"in_progress", "queued"}
                 ):
                     return self._err(
                         403,
@@ -1162,6 +1162,7 @@ class _SimulatedPRSurface:
                 "in_reply_to_id": root_id,
                 "body": str(body["body"]),
                 "commit_id": self.head_sha,
+                "pull_request_url": f"https://api.github.com/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}",
                 **_app_meta(),
             }
             self.review_comments.append(created_rc)
@@ -1241,6 +1242,47 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             client.status(
                 pull_request=PR_NUMBER, slot_key=store.slot_key, verify_active_run=True
             )
+        queued_client = V6CoordinatorClient(
+            base_url="https://coordinator.invalid",
+            oidc_token_provider=lambda: "oidc-test",
+            opener=lambda *_args, **_kwargs: store._json(
+                200,
+                {
+                    "slot_key": store.slot_key,
+                    "state": "ACTIVE",
+                    "generation": 1,
+                    "lease_epoch": 1,
+                    "active_run_status": "queued",
+                },
+            ),
+        )
+        queued_status = queued_client.status(
+            pull_request=PR_NUMBER, slot_key=store.slot_key, verify_active_run=True
+        )
+        self.assertEqual(queued_status.active_run_status, "queued")
+        for bad_status in ("completed", "waiting", None):
+            bad_client = V6CoordinatorClient(
+                base_url="https://coordinator.invalid",
+                oidc_token_provider=lambda: "oidc-test",
+                opener=lambda *_args, s=bad_status, **_kwargs: store._json(
+                    200,
+                    {
+                        "slot_key": store.slot_key,
+                        "state": "ACTIVE",
+                        "generation": 1,
+                        "lease_epoch": 1,
+                        "active_run_status": s,
+                    },
+                ),
+            )
+            with self.assertRaisesRegex(
+                V6CoordinatorError, "missing broker confirmation"
+            ):
+                bad_client.status(
+                    pull_request=PR_NUMBER,
+                    slot_key=store.slot_key,
+                    verify_active_run=True,
+                )
 
     def test_marker_escaping_64kib_cap_and_secret_bans(self) -> None:
         slot_key = build_v6_slot_key(

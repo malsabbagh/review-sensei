@@ -1002,7 +1002,10 @@ class V6CoordinatorClient:
             and data.get("analysis_head_sha") != analysis_head_sha
         ):
             raise V6CoordinatorError("missing exact-head analysis admission")
-        if verify_active_run and data.get("active_run_status") != "in_progress":
+        if verify_active_run and data.get("active_run_status") not in {
+            "in_progress",
+            "queued",
+        }:
             raise V6CoordinatorError(
                 "missing broker confirmation of the current active run"
             )
