@@ -94,6 +94,7 @@ class PinnedSourceDecisionEvidenceFetcher:
         paths = [c.path]
         origin = PurePosixPath(c.path)
         target: set[str] = set()
+        caller_targets: set[str] = set()
         imports: list[str] = []
         anchor_span: tuple[int, int] | None = None
         anchor_symbol: str | None = None
@@ -126,6 +127,7 @@ class PinnedSourceDecisionEvidenceFetcher:
                 )
                 anchor_span = _symbol_span(anchor)
                 anchor_symbol = anchor.name
+                caller_targets.add(anchor.name)
                 target.add(anchor.name)
                 target.update(
                     _base_identifier(n.func)
@@ -162,6 +164,7 @@ class PinnedSourceDecisionEvidenceFetcher:
                     if m:
                         d = min(m, key=lambda d: (d.end_lineno or d.lineno) - d.lineno)
                         anchor_span, anchor_symbol = _symbol_span(d), d.name
+                        caller_targets.add(d.name)
                         target.add(d.name)
                         break
         for rel in sorted(set(imports)):
@@ -212,8 +215,9 @@ class PinnedSourceDecisionEvidenceFetcher:
                         continue
                     if node.name in target:
                         kind = "symbol_definition"
-                    elif any(
-                        isinstance(x, ast.Call) and _base_identifier(x.func) in target
+                    elif caller_targets and any(
+                        isinstance(x, ast.Call)
+                        and _base_identifier(x.func) in caller_targets
                         for x in ast.walk(node)
                     ):
                         kind = (

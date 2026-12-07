@@ -2212,15 +2212,20 @@ def _merge_decision_passes(
             if not isinstance(rows, list):
                 raise V6FreshAnalysisError("v6_batch_decision_inventory_conflict")
             for row in rows:
-                identity = row["claim_digest"]
-                disposition = (
-                    row["settlement"],
-                    row["proof"],
-                    row["reason"],
-                    row["dispatch_state"],
-                    row["open_thread_id"],
-                    row["optional_by_policy"],
-                )
+                try:
+                    identity = row["claim_digest"]
+                    disposition = (
+                        row["settlement"],
+                        row["proof"],
+                        row["reason"],
+                        row["dispatch_state"],
+                        row["open_thread_id"],
+                        row["optional_by_policy"],
+                    )
+                except (KeyError, TypeError) as exc:
+                    raise V6FreshAnalysisError(
+                        "v6_batch_decision_inventory_conflict"
+                    ) from exc
                 if identity in by_identity and by_identity[identity] != disposition:
                     conflicting = True
                 by_identity[identity] = disposition
@@ -2370,6 +2375,36 @@ def scope_v6_batch_result_to_paths(
                     )
                 ):
                     dp_copy["status"] = "incomplete"
+                elif (
+                    dp_copy.get("schema_version") == "2.0"
+                    and dp_copy.get("status") == "complete"
+                ):
+                    if not (
+                        dp_copy.get("primary_complete") is True
+                        and all(
+                            c.get("settlement")
+                            in {
+                                "supported_blocker",
+                                "same_as_open",
+                                "disproven_verified",
+                            }
+                            or c.get("reason")
+                            in {"optional_supported", "optional_abstention"}
+                            for c in kept_dp_candidates
+                        )
+                        and (
+                            not any(
+                                c.get("reason") == "optional_abstention"
+                                for c in kept_dp_candidates
+                            )
+                            or all(
+                                bool(c.get("optional_by_policy"))
+                                or c.get("settlement") == "disproven_verified"
+                                for c in kept_dp_candidates
+                            )
+                        )
+                    ):
+                        dp_copy["status"] = "incomplete"
                 unprocessed_kept = sum(
                     1 for c in kept_dp_candidates if c.get("status") == "unprocessed"
                 )

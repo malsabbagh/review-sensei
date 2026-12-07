@@ -558,7 +558,14 @@ def _v2_fetch_charge(charge: object) -> tuple[int, int] | None:
         charge.get("evidence_fetch_calls"),
         charge.get("evidence_fetch_bytes"),
     )
-    if type(calls) is not int or calls < 0 or type(nbytes) is not int or nbytes < 0:
+    if (
+        type(calls) is not int
+        or calls < 0
+        or calls > 1_000_000_000
+        or type(nbytes) is not int
+        or nbytes < 0
+        or nbytes > 1_000_000_000
+    ):
         return None
     return calls, nbytes
 

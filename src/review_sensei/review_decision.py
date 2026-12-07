@@ -1073,15 +1073,25 @@ def run_exception_followups(
                         else "budget_exhausted"
                     )
                     break
-                response, failure = dispatch_exception_batch(
-                    [packet],
-                    planned,
-                    provider,
-                    work,
-                    records_by_id,
-                    comments_by_id,
-                    new_evidence=True,
-                )
+                try:
+                    response, failure = dispatch_exception_batch(
+                        [packet],
+                        planned,
+                        provider,
+                        work,
+                        records_by_id,
+                        comments_by_id,
+                        new_evidence=True,
+                    )
+                except (
+                    ReviewInputError,
+                    ValueError,
+                    OSError,
+                    ProviderError,
+                    TypeError,
+                ):
+                    stop = "incomplete_evidence"
+                    break
                 if response is None:
                     stop = (
                         failure

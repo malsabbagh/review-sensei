@@ -380,6 +380,9 @@ class DecisionEvidenceSession:
                 remaining_finding_budget=remaining,
                 remaining_review_budget=review,
             )
+        except (ReviewInputError, ValueError, TypeError, OSError):
+            c.reason = "incomplete_evidence"
+            return ()
         finally:
             _FETCH_DEADLINE.reset(token)
         if time.monotonic() >= deadline:

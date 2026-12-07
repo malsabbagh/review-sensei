@@ -214,10 +214,15 @@ class V6ReviewBinding:
         # An exception proof can only be used with the *originating* plan:
         # head SHA alone is insufficient (unchanged head, retargeted base).
         for envelope in result.findings_payload:
+            dp = envelope.get("decision_pass")
             if "exception_binding" not in envelope:
+                if isinstance(dp, Mapping) and dp.get("schema_version") == "2.0":
+                    raise ReviewInputError(
+                        "Exception settlement inputs changed",
+                        diagnostic="v6_review_binding_changed",
+                    )
                 continue
             b = envelope["exception_binding"]
-            dp = envelope.get("decision_pass")
             tags = set(result.required_evidence_digests)
             if (
                 not isinstance(b, Mapping)
@@ -3164,12 +3169,13 @@ def _load_verified_v6_review_envelope(
 def _has_exception_receipt(payloads: Sequence[Mapping[str, Any]] | None) -> bool:
     return bool(
         payloads
-        and (
-            "exception_binding" in payloads[0]
+        and any(
+            "exception_binding" in payload
             or (
-                isinstance(dp := payloads[0].get("decision_pass"), Mapping)
+                isinstance(dp := payload.get("decision_pass"), Mapping)
                 and dp.get("schema_version") == "2.0"
             )
+            for payload in payloads
         )
     )
 

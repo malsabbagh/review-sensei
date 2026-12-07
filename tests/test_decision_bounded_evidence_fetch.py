@@ -160,7 +160,7 @@ class EvidenceCoverageTests(unittest.TestCase):
             "src/engine.py": "from worker import validate\ndef route(v):\n    return validate(v)\n",
             "src/worker.py": "def validate(v):\n    assert v > 0\n    return v\n",
             "tests/test_engine.py": "def test_trip():\n    assert route(3)\n",
-            "extra.py": "def unrelated():\n    return 8\n",
+            "extra.py": "def unrelated():\n    return validate(8)\n",
         }
         source = PinnedSourceDecisionEvidenceFetcher(
             head_sha=HEAD, read=data.get, paths=data, validate_head=lambda: True
