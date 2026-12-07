@@ -220,6 +220,13 @@ export interface V6ProviderAdapter {
     token: string,
     lookup?: "attempt" | "current",
   ): Promise<WorkflowRunAttemptInfo | null>;
+  verifyReadOnlyRescan?(
+    claims: OidcClaims,
+    pullRequest: number,
+    headSha: string,
+    commentId: number,
+    token: string,
+  ): Promise<boolean>;
   issueComment(
     repository: string,
     pullRequest: number,
@@ -1458,6 +1465,30 @@ export class GitHubV6ProviderAdapter implements V6ProviderAdapter {
     return this.github.workflowRunAttempt(repository, runId, attempt, token, lookup);
   }
 
+  async verifyReadOnlyRescan(
+    claims: OidcClaims,
+    pullRequest: number,
+    headSha: string,
+    commentId: number,
+    token: string,
+  ): Promise<boolean> {
+    const source = await this.github.feedbackComment(
+      claims.repository, pullRequest, "issue", commentId, token, true,
+    );
+    if (source.author_id !== claims.actor_id ||
+        typeof source.author !== "string" ||
+        source.author.toLowerCase() !== claims.actor.toLowerCase() ||
+        typeof source.body !== "string") return false;
+    const rescan = /^@(?:reviewsensei|sensei)[ \t]+re[ \t-]?scan(?:[ \t]+commit[ \t]+([a-f0-9]{7,40}))?$/i
+      .exec(source.body.trim());
+    if (rescan === null || (rescan[1] && !headSha.startsWith(rescan[1].toLowerCase()))) return false;
+    const permission = await this.github.actorRepositoryPermission(
+      claims.repository, token, claims.actor_id, source.author,
+    );
+    return ["admin", "write"].includes(permission.repository_permission) ||
+      permission.repository_role === "maintain";
+  }
+
   async issueComment(
     repository: string,
     pullRequest: number,
@@ -1551,6 +1582,7 @@ export class GitHubV6ProviderAdapter implements V6ProviderAdapter {
 
 interface VerifiedEdgeContext {
   firstPrAfter?: number;
+  defaultBranch?: string;
   claims: OidcClaims;
   appId: number;
   installationId: number;
@@ -1696,6 +1728,7 @@ export class V6PrCoordinatorEngine {
       appId,
       installationId,
       baseRepoId: repoInfo.id,
+      defaultBranch: repoInfo.default_branch,
       firstPrAfter: enrollment?.firstPrAfter,
       host,
       clockMarginMs,
@@ -5217,16 +5250,18 @@ export class V6PrCoordinatorEngine {
     }
   }
 
-  /** Reserve one read-only analysis for a new head while a prior publication is fenced. */
+  /** Reserve one read-only analysis for a new head or authenticated full rescan while a prior publication is fenced. */
   async handleClaimAnalysis(env: WorkerEnv, body: unknown, rayId?: string): Promise<V6RouteResult> {
     if (!isObject(body) || Object.keys(body).some(key => ![
-      "oidc_token", "slot_key", "generation", "lease_epoch", "head_sha", "control_budget",
+      "oidc_token", "slot_key", "generation", "lease_epoch", "head_sha", "rescan_comment_id", "control_budget",
     ].includes(key)) || typeof body.slot_key !== "string" || !isPositiveSafeInt(body.generation) ||
         !isPositiveSafeInt(body.lease_epoch) || typeof body.head_sha !== "string" ||
-        !SHA1_HEX40_PATTERN.test(body.head_sha)) {
+        !SHA1_HEX40_PATTERN.test(body.head_sha) ||
+        (body.rescan_comment_id !== undefined && !isPositiveSafeInt(body.rescan_comment_id))) {
       return diagnosticResponse(400, "broker_invalid_request", { rayId });
     }
     const headSha = body.head_sha;
+    const rescanCommentId = body.rescan_comment_id;
     try {
       const edge = await this.verifyTupleAndEdge(env, body);
       const { slotKey, pullRequest } = this.validateSlotKeyForEdge(body.slot_key, edge);
@@ -5234,7 +5269,11 @@ export class V6PrCoordinatorEngine {
       if (edge.rollbackRepos.has(repository.toLowerCase())) {
         return diagnosticResponse(403, "v6_lease_rollback_blocked", { rayId });
       }
-      if (!this.clock.isTrusted() || event_name !== "pull_request" || ref !== `refs/pull/${pullRequest}/merge`) {
+      const rescan = isPositiveSafeInt(rescanCommentId);
+      if (!this.clock.isTrusted() || (rescan
+        ? event_name !== "issue_comment" || !edge.defaultBranch ||
+          ref !== `refs/heads/${edge.defaultBranch}` || run_attempt !== "1"
+        : event_name !== "pull_request" || ref !== `refs/pull/${pullRequest}/merge`)) {
         return diagnosticResponse(403, "v6_lease_unauthorized_tuple", { rayId });
       }
       const pr = await this.provider.pullRequestBinding(repository, pullRequest, edge.readToken);
@@ -5243,17 +5282,26 @@ export class V6PrCoordinatorEngine {
           (edge.firstPrAfter !== undefined && !(Date.parse(pr.created_at ?? "") > edge.firstPrAfter))) {
         return diagnosticResponse(403, "v6_lease_unauthorized_tuple", { rayId });
       }
+      // issue_comment executes on the default branch. Bind that Actions run
+      // to OIDC separately from the live PR snapshot checked above.
+      const expectedRunSha = rescan ? edge.claims.sha : headSha;
       const run = await this.provider.workflowRunAttempt(repository, run_id, run_attempt, edge.readToken, "current");
       if (run === null || run.run_id !== run_id || run.run_attempt !== Number(run_attempt) ||
-          run.head_sha !== headSha || (run.status !== "in_progress" && run.status !== "queued") ||
+          run.head_sha !== expectedRunSha || (run.status !== "in_progress" && run.status !== "queued") ||
           run.conclusion !== null) {
+        return diagnosticResponse(403, "v6_lease_unauthorized_tuple", { rayId });
+      }
+      if (rescan && !await this.provider.verifyReadOnlyRescan?.(
+        edge.claims, pullRequest, headSha, rescanCommentId, edge.readToken,
+      )) {
         return diagnosticResponse(403, "v6_lease_unauthorized_tuple", { rayId });
       }
       return await this.withSlotLock(slotKey, async () => {
         const slot = await this.readSlot(slotKey);
         if (slot === null || !["HOLD", "RECONCILING"].includes(slot.state) ||
             slot.generation !== body.generation || slot.lease_epoch !== body.lease_epoch ||
-            slot.owner_head_sha === null || slot.owner_head_sha === headSha) {
+            slot.owner_head_sha === null || (!rescan && slot.owner_head_sha === headSha) ||
+            (rescan && (slot.token_cleared !== true || slot.encrypted_escrow !== null))) {
           return diagnosticResponse(409, "v6_lease_slot_continuity_unproved", { rayId });
         }
         const claimed = await this.store.claimAnalysis(slotKey, headSha, run_id);

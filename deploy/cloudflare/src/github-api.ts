@@ -1973,7 +1973,7 @@ export class GitHubApi {
   }
 
   /** Full bounded source from a host-selected canonical endpoint, never a supplied URL. */
-  async feedbackComment(repository: string, pullRequest: number, kind: "issue" | "inline", commentId: number, token: string): Promise<JsonObject> {
+  async feedbackComment(repository: string, pullRequest: number, kind: "issue" | "inline", commentId: number, token: string, requireUnedited = false): Promise<JsonObject> {
     if (!Number.isSafeInteger(pullRequest) || pullRequest <= 0 || !Number.isSafeInteger(commentId) || commentId <= 0 || !["issue", "inline"].includes(kind)) throw new Error("github_feedback_scope_invalid");
     const base = repositoryPath(repository);
     const path = kind === "issue" ? `${base}/issues/comments/${commentId}` : `${base}/pulls/comments/${commentId}`;
@@ -1981,6 +1981,9 @@ export class GitHubApi {
     if (response.status !== 200 || !isObject(response.data)) throw new Error("github_feedback_source_unavailable");
     const source = response.data; const user = source.user;
     const body = source.body; const updatedAt = source.updated_at;
+    if (requireUnedited && (typeof updatedAt !== "string" || source.created_at !== updatedAt)) {
+      throw new Error("github_feedback_source_invalid");
+    }
     const expectedUrl = `${this.apiUrl}${base}/${kind === "issue" ? "issues" : "pulls"}/${pullRequest}`;
     if (source.id !== commentId || (kind === "issue" ? source.issue_url : source.pull_request_url) !== expectedUrl || !isObject(user) || user.type !== "User" || typeof user.id !== "number" || !Number.isSafeInteger(user.id) || user.id <= 0 || typeof user.login !== "string" || typeof body !== "string" || body.length === 0 || typeof updatedAt !== "string" || updatedAt.length === 0 || typeof source.author_association !== "string" || !["OWNER", "MEMBER", "COLLABORATOR"].includes(source.author_association)) throw new Error("github_feedback_source_invalid");
     const bytes = new TextEncoder().encode(body);

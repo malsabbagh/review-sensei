@@ -616,6 +616,21 @@ describe("GitHubApi capability issuance", () => {
     );
   });
 
+  it("can require a live comment to be unedited before admitting a read-only rescan", async () => {
+    const client = api();
+    const source = { id: 13579, body: "@reviewsensei rescan",
+      created_at: "2026-11-01T00:00:00Z", updated_at: "2026-11-01T00:00:00Z",
+      author_association: "OWNER", issue_url: "https://api.example.test/repos/acme/widgets/issues/7",
+      user: { id: 9, login: "octocat", type: "User" } };
+    const request = vi.spyOn(client, "request").mockResolvedValue({ status: 200, data: source });
+    const read = () => client.feedbackComment("acme/widgets", 7, "issue", 13579, "token", true);
+    await expect(read()).resolves.toMatchObject({ comment_id: 13579, author_id: 9 });
+    request.mockResolvedValueOnce({ status: 200, data: { ...source, updated_at: "2026-11-01T00:00:01Z" } });
+    await expect(read()).rejects.toThrow("github_feedback_source_invalid");
+    request.mockResolvedValueOnce({ status: 200, data: { ...source, issue_url: source.issue_url + "1" } });
+    await expect(read()).rejects.toThrow("github_feedback_source_invalid");
+  });
+
   it("fails closed when a live comment belongs to a different issue", async () => {
     const client = api();
     vi.spyOn(client, "request").mockResolvedValue({

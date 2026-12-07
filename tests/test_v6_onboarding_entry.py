@@ -23,8 +23,10 @@ from review_sensei_github.v6_coordinator_client import (
 from review_sensei_github.v6_credential_matrix import GitHubEventKind
 from review_sensei_github.v6_fresh_analysis import (
     V6FreshAnalysisContext,
+    V6FreshAnalysisError,
     V6PlannedBatch,
     _load_trusted_configuration,
+    analyze_v6_context,
     compute_trusted_policy_and_config_digests,
     filtered_hosted_environ,
 )
@@ -740,6 +742,161 @@ class InstalledWorkflowTests(unittest.TestCase):
         self.assertNotIn(private_detail, summary + json.dumps(result))
         self.assertEqual(self.pr.comments, [prior])
         self.assertEqual(self.pr.reviews, [])
+
+    def test_same_head_rescan_can_analyze_when_write_reconciliation_fails(self):
+        self.store.state = "RECONCILING"
+        self.store.generation = self.store.lease_epoch = 4
+        self.store.owner_head_sha = HEAD_A
+        self.store.token_cleared = True
+        prior = self.pr.add_comment(
+            format_v6_record_marker(
+                _make_owner_record(
+                    slot_key=self.store.slot_key,
+                    generation=3,
+                    lease_epoch=3,
+                    pr_head_sha=HEAD_A,
+                )
+            )
+        )
+        self.source.update(
+            body=f"@reviewsensei rescan commit {HEAD_A}", author_association="OWNER"
+        )
+        service = SimpleNamespace(
+            review=Mock(
+                return_value=ReviewResult(
+                    summary="Fresh diff only.",
+                    comments=(),
+                    provider="fixture",
+                    model="fixture",
+                    review_status="complete",
+                )
+            )
+        )
+        batch = V6PlannedBatch(
+            "batch-000",
+            "@@ -1 +1 @@\n-old\n+new",
+            "b" * 64,
+            32,
+            ("file.py",),
+            ("h0",),
+            ("h0",),
+        )
+        context = V6FreshAnalysisContext(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            pr_title="Change",
+            base_sha="b" * 40,
+            merge_base_sha="b" * 40,
+            head_sha=HEAD_A,
+            inventory_sha256="c" * 64,
+            inventory=(),
+            non_text_changes=(),
+            policy_digest="d" * 64,
+            configuration_digest="e" * 64,
+            max_provider_calls=2,
+            planned_batches=(batch,),
+            all_expected_hunk_ids=("h0",),
+            sub_hunks_by_parent={},
+            combined_diff_sha256="f" * 64,
+            provider_name="fixture",
+            model_name="fixture",
+            service=service,
+        )
+        with (
+            patch.object(
+                self.coordinator,
+                "complete_reconcile",
+                side_effect=V6CoordinatorError(
+                    "fixture cannot establish old write receipt",
+                    diagnostic="v6_lease_reconciliation_evidence_invalid",
+                ),
+            ) as reconcile,
+            patch(
+                "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
+                return_value=context,
+            ) as prepare,
+        ):
+            result = self.invoke("issue_comment")
+            reconcile.assert_called_once()
+            self.assertTrue(prepare.called, result)
+            self.assertIs(prepare.call_args.kwargs["include_prior_findings"], False)
+            service.review.assert_called_once()
+            self.assertEqual(result["status"], "hold")
+            self.assertEqual(
+                result["diagnostic"], "v6_lease_reconciliation_evidence_invalid"
+            )
+            self.assertEqual(result["model_calls_started"], 1)
+            self.assertEqual(result["analyzed_head_sha"], HEAD_A)
+            self.assertIn(
+                "Fresh diff only.",
+                (self.tmp / "summary").read_text(encoding="utf-8"),
+            )
+            retry = self.invoke("issue_comment")
+            self.assertEqual(retry["diagnostic"], "v6_head_analysis_already_started")
+            service.review.assert_called_once()
+        claims = [
+            p for route, p in self.store.calls if route.endswith("/analysis/claim")
+        ]
+        self.assertEqual(len(claims), 2)
+        self.assertTrue(
+            all(p["rescan_comment_id"] == self.source["id"] for p in claims)
+        )
+        self.assertNotIn(
+            "/github/v6/lease/acquire", [route for route, _ in self.store.calls]
+        )
+        self.assertFalse(self.writes)
+        self.assertFalse(self.pr.reviews)
+        self.assertEqual(self.pr.comments, [prior])
+        self.assertEqual(self.store.state, "RECONCILING")
+
+        # The second batch must not get a new wall-clock window.
+        two_batches = replace(
+            context,
+            review_deadline_seconds=1,
+            planned_batches=(batch, replace(batch, batch_id="batch-001")),
+        )
+        with (
+            patch(
+                "review_sensei_github.v6_fresh_analysis.time.time",
+                side_effect=[100, 100, 101],
+            ),
+            patch(
+                "review_sensei_github.v6_fresh_analysis.execute_v6_batch",
+                return_value=(service.review.return_value, 1),
+            ) as dispatch,
+            self.assertRaises(V6FreshAnalysisError) as expired,
+        ):
+            analyze_v6_context(two_batches, enforce_whole_review_deadline=True)
+        self.assertEqual(expired.exception.diagnostic, "deadline_exceeded")
+        self.assertEqual(expired.exception.provider_calls, 1)
+        self.assertEqual(dispatch.call_count, 1)
+        self.assertEqual(dispatch.call_args.kwargs["outer_deadline_ms"], 101000)
+
+        # A slow final batch must not start deferred calls or report success
+        # after the absolute deadline, even if it returned a valid result.
+        with (
+            patch(
+                "review_sensei_github.v6_fresh_analysis.time.time",
+                side_effect=[100, 100, 101],
+            ),
+            patch(
+                "review_sensei_github.v6_fresh_analysis.execute_v6_batch",
+                return_value=(service.review.return_value, 1),
+            ),
+            patch(
+                "review_sensei_github.v6_fresh_analysis.run_deferred_decision_pass"
+            ) as deferred,
+            self.assertRaises(V6FreshAnalysisError) as expired,
+        ):
+            analyze_v6_context(
+                replace(two_batches, planned_batches=(batch,)),
+                enforce_whole_review_deadline=True,
+            )
+        self.assertEqual(expired.exception.diagnostic, "deadline_exceeded")
+        self.assertEqual(expired.exception.provider_calls, 1)
+        deferred.assert_not_called()
 
     def test_writes_off_and_mentions_off_for_actual_comment_events(self):
         config = self.tmp / ".reviewsensei.yml"
