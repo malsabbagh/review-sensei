@@ -1227,22 +1227,25 @@ def run_decisions(
         )
     start_fetch_calls = evidence_session.total_calls_used if evidence_session else 0
     start_fetch_bytes = evidence_session.total_bytes_used if evidence_session else 0
+
+    def system_clock_ms() -> int:
+        return int(time.time() * 1000)
+
+    clock = wall_clock_ms if wall_clock_ms is not None else system_clock_ms
+    deadline = outer_deadline_ms if exception_mode else None
     work = DecisionExecution(
         tracker,
         settings,
         min(tracker.budget.max_provider_calls, request.work_budget.max_provider_calls),
         total_input_limit=total_input_limit,
         total_output_limit=total_output_limit,
+        wall_deadline_ms=deadline,
+        wall_clock_ms=clock if deadline is not None else None,
     )
-    started_wall_ms = (
-        wall_clock_ms() if wall_clock_ms is not None else int(time.time() * 1000)
-    )
+    started_wall_ms = clock()
     origin_deadline_ms = started_wall_ms + max(0, int(work.remaining_seconds() * 1000))
     if outer_deadline_ms is not None:
         origin_deadline_ms = min(origin_deadline_ms, outer_deadline_ms)
-        if exception_mode:
-            work.wall_deadline_ms = outer_deadline_ms
-            work.wall_clock_ms = wall_clock_ms or (lambda: int(time.time() * 1000))
     route_limit = decision_route_input_limit(
         settings, tracker, total_input_limit=total_input_limit
     )

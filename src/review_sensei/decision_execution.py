@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from .budgets import MAX_TOTAL_OUTPUT_BYTES, MAX_TOTAL_PROMPT_BYTES
 from .decision_configuration import DecisionConfiguration
 from .decision_diagnostics import DecisionReason, DecisionUnavailable
+from .errors import ReviewInputError
 from .outcomes import ResourceBudgetTracker
 
 
@@ -31,13 +32,16 @@ class DecisionExecution:
     wall_clock_ms: Callable[[], int] | None = None
 
     def __post_init__(self) -> None:
+        if (self.wall_deadline_ms is None) != (self.wall_clock_ms is None):
+            raise ReviewInputError("decision wall deadline requires its clock")
         self.started_ms = self.tracker.elapsed_ms()
 
     def remaining_seconds(self) -> float:
+        deadline, clock = self.wall_deadline_ms, self.wall_clock_ms
         return min(
             self.tracker.remaining_seconds(),
-            max(0.0, (self.wall_deadline_ms - self.wall_clock_ms()) / 1000)
-            if self.wall_clock_ms is not None and self.wall_deadline_ms is not None
+            max(0.0, (deadline - clock()) / 1000)
+            if deadline is not None and clock is not None
             else float("inf"),
             max(
                 0.0,

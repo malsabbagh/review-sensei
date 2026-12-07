@@ -100,7 +100,10 @@ from review_sensei.remaining_progress import (
     coverage_units,
     matches_remaining_coverage,
 )
-from review_sensei.review_decision_receipt import MAX_RECEIPT_BYTES
+from review_sensei.review_decision_receipt import (
+    MAX_RECEIPT_BYTES,
+    canonical_decision_receipt,
+)
 from review_sensei.review_verdict import (
     ReviewVerdict,
     bind_review_verdict,
@@ -2043,6 +2046,29 @@ def _pack_units_into_planned_batches(
     return tuple(V6PlannedBatch.from_planned_batch(batch) for batch in core_batches)
 
 
+def _verify_merged_exception_receipt(
+    receipt: Mapping[str, object], comments: Sequence[ReviewComment]
+) -> dict[str, object]:
+    try:
+        validated = canonical_decision_receipt(receipt)
+    except ReviewInputError as exc:
+        # V2 uses the bounded result-document size, not the legacy 64 KiB
+        # diagnostic addition limit. Never silently drop a v2 audit receipt.
+        raise V6FreshAnalysisError("v6_batch_decision_receipt_unverified") from exc
+    rows = validated["candidates"]
+    if (
+        not isinstance(rows, list)
+        or len(rows) != len(comments)
+        or any(
+            row["candidate_id"] != f"c{idx:04d}"
+            or row["claim_digest"] != finding_instance_fingerprint(comment)
+            for idx, (row, comment) in enumerate(zip(rows, comments, strict=True))
+        )
+    ):
+        raise V6FreshAnalysisError("v6_batch_decision_inventory_conflict")
+    return validated
+
+
 def _merge_decision_passes(
     batch_results: Sequence[ReviewResult],
     *,
@@ -2062,7 +2088,12 @@ def _merge_decision_passes(
         and len(decision_passes) == 1
         and len(merged_comments) == len(batch_results[0].comments)
     ):
-        return dict(decision_passes[0])
+        only = decision_passes[0]
+        return (
+            _verify_merged_exception_receipt(only, merged_comments)
+            if only.get("schema_version") == "2.0"
+            else dict(only)
+        )
 
     first = decision_passes[0]
     models: list[dict[str, object]] = []
@@ -2232,6 +2263,10 @@ def _merge_decision_passes(
             merged_dp["status"] = "complete"
         else:
             merged_dp["status"] = "incomplete"
+        # Primary coverage and provider verdicts are independent: an empty
+        # candidate inventory or all-abstained optional candidates can still
+        # have fully reviewed primary hunks.
+        return _verify_merged_exception_receipt(merged_dp, merged_comments)
     return merged_dp
 
 

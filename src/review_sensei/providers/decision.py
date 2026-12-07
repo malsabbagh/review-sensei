@@ -325,17 +325,16 @@ class _SystemOneDecisionProvider(_RemoteDecisionHTTP):
         if direct and value.get("model") != self.model:
             raise ReviewInputError("Ollama Cloud decision model conflicts")
         answers = []
+        subjects = {question.name: question.subject for question in request.questions}
         for name, answer in value["answers"].items():
+            subject = subjects.get(name)
             if (
-                name in {q.name for q in request.questions}
+                subject is not None
                 and isinstance(answer, dict)
                 and answer.get("type") == "refusal"
             ):
                 raise DecisionAnswerError(
-                    DecisionReason.REFUSAL,
-                    refused_subject=next(
-                        q.subject for q in request.questions if q.name == name
-                    ),
+                    DecisionReason.REFUSAL, refused_subject=subject
                 )
             if not isinstance(answer, dict) or answer.get("type") != "choice":
                 raise ReviewInputError("SystemOne decision refused or is incomplete")

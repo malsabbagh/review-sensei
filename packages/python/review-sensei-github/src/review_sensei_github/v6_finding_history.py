@@ -1537,6 +1537,19 @@ def reconcile_prior_findings(
         if old not in incremental_renames and new not in incremental_targets
     }
     renames.update(incremental_renames)
+    from .v6_exception_policy import verified_open_link_claims
+
+    partial_claims = (
+        verified_open_link_claims(merged_result, head_sha)
+        if partial_link_only and merged_result.review_status == "partial"
+        else frozenset()
+    )
+    prior_threads = Counter(p.thread_id for p in prior_findings if p.thread_id)
+    associated_claims = Counter(
+        a.new_finding_id
+        for a in (assessments or {}).values()
+        if a.status == "still_present"
+    )
     counts = Counter(pf.fingerprint for pf in prior_findings)
     resolutions: list[PriorFindingResolution] = []
     carried: list[PriorFinding] = []
@@ -1563,11 +1576,18 @@ def reconcile_prior_findings(
             (
                 merged_result.review_status != "complete"
                 and not (
-                    partial_link_only
-                    and assessment is not None
+                    assessment is not None
                     and assessment.status == "still_present"
-                    and assessment.new_finding_id is not None
+                    and assessment.new_finding_id in partial_claims
+                    and associated_claims[assessment.new_finding_id] == 1
                     and prior.thread_id
+                    and prior_threads[prior.thread_id] == 1
+                    and assessment.evidence_path not in unsupported_paths
+                    and read_prior_evidence(
+                        assessment.evidence_path,
+                        assessment.evidence_excerpt,
+                        assessment.reason,
+                    )
                 )
             )
             or prior.path in unsupported_paths

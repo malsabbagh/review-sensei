@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
@@ -73,6 +74,7 @@ def project_authenticated_result(
     repository_id: int,
     carried_instances: frozenset[str],
     has_carried_obligation: bool,
+    resolved_instances: frozenset[str] = frozenset(),
 ) -> ExceptionProjection:
     """Verdict-only projection. Never edit, delete or resolve a published finding.
 
@@ -111,6 +113,7 @@ def project_authenticated_result(
     seen: set[str] = set()
     projected = []
     all_settled = not has_carried_obligation
+    projected_unknown = False
     for idx, (comment, row) in enumerate(zip(result.comments, rows, strict=True)):
         claim = finding_instance_fingerprint(comment)
         if (
@@ -121,7 +124,11 @@ def project_authenticated_result(
         ):
             return ExceptionProjection(result)
         seen.add(claim)
-        if (
+        if claim in resolved_instances:
+            # Maintainer authority has already uniquely settled this instance.
+            # The ordinary caller still owns its explicit disposition.
+            pass
+        elif (
             comment.effective_blocking is False
             and comment.needs_human is False
             and comment.blocking is not None
@@ -142,13 +149,18 @@ def project_authenticated_result(
             comment = replace(comment, effective_blocking=False)
         else:
             all_settled = False
+            if not comment.blocks_approval and not comment.needs_human:
+                # No validated optional status or proof, and no native gate
+                # would otherwise represent the uncertainty.
+                comment = replace(comment, needs_human=True)
+                projected_unknown = True
         projected.append(comment)
     if result.review_verdict is not None and (
         result.review_verdict.unselected_blocking_defect
         or result.review_verdict.unselected_human_decision
     ):
         all_settled = False
-    if not all_settled and not cleared:
+    if not all_settled and not cleared and not projected_unknown:
         return ExceptionProjection(result, authenticated=True)
     comments = tuple(projected)
     # Keep the unmodified, canonical receipt in the saved envelope, not in a
@@ -175,38 +187,53 @@ def project_authenticated_result(
     )
 
 
-def has_open_link_candidate(result: ReviewResult, head_sha: str) -> bool:
+def verified_open_link_claims(result: ReviewResult, head_sha: str) -> frozenset[str]:
+    """Only exact, already assessed duplicate candidates may use link-only mode."""
     dp = result.decision_pass or {}
     rows = dp.get("candidates")
-    return bool(
+    if not (
         dp.get("schema_version") == "2.0"
         and dp.get("head_sha") == head_sha
         and dp.get("primary_complete") is True
         and result.review_status in {"partial", "complete"}
         and result.persistence_status is None
         and not result.coverage_only_partial
+        and result.bounded_work_receipt is None
         and (result.coverage is None or result.coverage.fully_reviewed)
         and isinstance(rows, list)
-        and any(
-            isinstance(row, Mapping)
-            and row.get("dispatch_state") == "completed"
-            and isinstance(row.get("assessments"), Mapping)
-            and row["assessments"].get("duplicate") == "same_concern"
-            and row["assessments"].get("next") != "human_review"
-            for row in rows
-        )
+        and len(rows) == len(result.comments)
+    ):
+        return frozenset()
+    claims = tuple(finding_instance_fingerprint(comment) for comment in result.comments)
+    counts = Counter(claims)
+    return frozenset(
+        claim
+        for idx, (claim, row) in enumerate(zip(claims, rows, strict=True))
+        if counts[claim] == 1
+        and isinstance(row, Mapping)
+        and row.get("candidate_id") == f"c{idx:04d}"
+        and row.get("claim_digest") == claim
+        and row.get("dispatch_state") == "completed"
+        and row.get("dispatch_reason") is None
+        and row.get("proof") is None
+        and isinstance(row.get("assessments"), Mapping)
+        and row["assessments"].get("duplicate") == "same_concern"
+        and row["assessments"].get("next") != "human_review"
     )
+
+
+def has_open_link_candidate(result: ReviewResult, head_sha: str) -> bool:
+    return bool(verified_open_link_claims(result, head_sha))
 
 
 def link_confirmed_original_threads(
     result: ReviewResult, dispositions: Sequence[Mapping[str, Any]], head_sha: str
 ) -> ReviewResult:
     """Reflect only the existing authenticated one-to-one association; never resolve a thread."""
-    from collections import Counter
-
     from review_sensei.review_decision_exception import link_existing_open_record
 
-    if not has_open_link_candidate(result, head_sha):
+    allowed_claims = verified_open_link_claims(result, head_sha)
+    if not allowed_claims:
         return result
     dp = dict(result.decision_pass or {})
     candidates = dp.get("candidates")
@@ -229,16 +256,11 @@ def link_confirmed_original_threads(
         for row in confirmed
         if claims[row["new_finding_id"]] == threads[row["thread_id"]] == 1
     }
-    fresh_counts = Counter(finding_instance_fingerprint(c) for c in result.comments)
     rows = [dict(row) for row in candidates]
     linked = False
     for row, comment in zip(rows, result.comments, strict=True):
         claim = finding_instance_fingerprint(comment)
-        if (
-            row.get("claim_digest") == claim
-            and fresh_counts[claim] == 1
-            and claim in unique
-        ):
+        if claim in allowed_claims and claim in unique:
             thread, path = unique[claim]
             if path == comment.path:
                 linked |= link_existing_open_record(row, thread)

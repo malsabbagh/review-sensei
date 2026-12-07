@@ -165,7 +165,19 @@ class HostedExceptionTests(unittest.TestCase):
             ]
             + [f"diff:sha256:{ctx.combined_diff_sha256}"]
         )
-        items = ({"exception_binding": bind},)
+        bind["decision_digest"] = settings.digest()
+        items = (
+            {
+                "exception_binding": bind,
+                "file_inventory": list(ctx.inventory),
+                "decision_pass": {
+                    "schema_version": "2.0",
+                    "head_sha": ctx.head_sha,
+                    "policy_digest": settings.digest(),
+                },
+            },
+        )
+
         saved = UnresolvedResultRecord(
             "saved", "op", ctx.head_sha, canonical_sha256(items), items, tags
         )
@@ -273,7 +285,28 @@ class HostedExceptionTests(unittest.TestCase):
             now_fn=lambda: 1000.0,
             persist_part=lambda p: parts.append(p) or len(parts),
         )
-        first = run_deferred_decision_pass(existing_parts=[], **kw)
+        from unittest.mock import patch
+
+        from review_sensei.review_decision_evidence import DecisionEvidenceSession
+
+        def session():
+            return DecisionEvidenceSession(settings, lambda **kwargs: (), ctx.head_sha)
+
+        def simulate_confirmed_fetch(*args, evidence_session, **kwargs):
+            evidence_session.restore_spend(1, 1234)
+            return False
+
+        active_session = session()
+        with patch(
+            "review_sensei.review_decision.run_exception_followups",
+            side_effect=simulate_confirmed_fetch,
+        ):
+            first = run_deferred_decision_pass(
+                existing_parts=[],
+                **(kw | {"context": replace(ctx, evidence_session=active_session)}),
+            )
+        self.assertEqual(active_session.total_calls_used, 1)
+        self.assertEqual(active_session.total_bytes_used, 1234)
         self.assertIsNone(first.hold_blocker)
         self.assertEqual(len(adapter.requests), 1)
         fresh = first.batch_results[1].decision_pass["candidates"]
@@ -282,9 +315,18 @@ class HostedExceptionTests(unittest.TestCase):
             ["completed", "possibly_accepted", "completed"],
         )
         self.assertEqual([len(r["attempt_ids"]) for r in fresh], [1, 1, 1])
-        second = run_deferred_decision_pass(existing_parts=list(parts), **kw)
+        cold_session = session()
+        second = run_deferred_decision_pass(
+            existing_parts=list(parts),
+            **(kw | {"context": replace(ctx, evidence_session=cold_session)}),
+        )
         self.assertIsNone(second.hold_blocker, second.hold_missing_evidence)
         self.assertEqual(second.batch_results[1].decision_pass["candidates"], fresh)
+        self.assertEqual(cold_session.total_calls_used, 1)
+        self.assertEqual(cold_session.total_bytes_used, 1234)
+        for key, n in (("evidence_fetch_calls", 1), ("evidence_fetch_bytes", 1234)):
+            self.assertEqual(first.batch_results[1].decision_pass[key], n)
+            self.assertEqual(second.batch_results[1].decision_pass[key], n)
         self.assertEqual(len(adapter.requests), 1)
         unconfirmed = run_deferred_decision_pass(
             existing_parts=[p for p in parts if p.part_payload["kind"] != "outcome"],
@@ -293,6 +335,44 @@ class HostedExceptionTests(unittest.TestCase):
         self.assertEqual(
             unconfirmed.hold_blocker, "ambiguous_deferred_decision_outcome"
         )
+        self.assertEqual(len(adapter.requests), 1)
+
+        bad = list(parts)
+        idx = next(
+            i for i, part in enumerate(bad) if part.part_payload["kind"] == "outcome"
+        )
+        bad[idx] = replace(
+            bad[idx],
+            part_payload=bad[idx].part_payload
+            | {
+                "actual_charge": bad[idx].part_payload["actual_charge"]
+                | {"evidence_fetch_bytes": settings.max_total_evidence_fetch_bytes + 1}
+            },
+        )
+        malformed = run_deferred_decision_pass(
+            existing_parts=bad,
+            **(kw | {"context": replace(ctx, evidence_session=session())}),
+        )
+        self.assertEqual(
+            malformed.hold_blocker, "v6_deferred_decision_checkpoint_unverified"
+        )
+        self.assertEqual(len(adapter.requests), 1)
+
+        frozen_parts = []
+        locked = kw | {
+            "operation_id": "bounded-window",
+            "remaining_review_calls": 0,
+            "persist_part": lambda p: frozen_parts.append(p) or len(frozen_parts),
+        }
+        exhausted = run_deferred_decision_pass(existing_parts=[], **locked)
+        self.assertIsNone(exhausted.hold_blocker)
+        self.assertTrue(any(p.part_payload["kind"] == "window" for p in frozen_parts))
+        self.assertEqual(len(adapter.requests), 1)
+        cannot_widen = run_deferred_decision_pass(
+            existing_parts=list(frozen_parts),
+            **(locked | {"remaining_review_calls": 8}),
+        )
+        self.assertIsNone(cannot_widen.hold_blocker)
         self.assertEqual(len(adapter.requests), 1)
 
     def test_confirmed_native_check_and_approval_use_the_same_view_of_current_proof(
@@ -318,8 +398,18 @@ class HostedExceptionTests(unittest.TestCase):
 
         from review_sensei.diff import analyze_diff
 
-        for optional in (False, True):
-            with self.subTest(optional=optional):
+        for case in (
+            "witness",
+            "optional",
+            "same_head_retarget",
+            "wrong_repository",
+            "missing_binding",
+            "missing_native_review",
+            "native_id_on_reply",
+        ):
+            with self.subTest(case=case):
+                optional = case == "optional"
+
                 claim = replace(
                     CLAIM,
                     path="tests/sample.py",
@@ -343,7 +433,23 @@ class HostedExceptionTests(unittest.TestCase):
                             == f"/repos/{host.OWNER}/{host.REPO}/pulls/{host.PR_NUMBER}"
                             and isinstance(body, dict)
                         ):
-                            body = {**body, "base": {"sha": host.BASE_A}}
+                            body = {
+                                **body,
+                                "head": {
+                                    **body["head"],
+                                    "repo": {
+                                        "id": host.REPO_ID
+                                        if case != "wrong_repository"
+                                        else 4321
+                                    },
+                                },
+                                "base": {
+                                    "sha": "f" * 40
+                                    if case == "same_head_retarget"
+                                    else host.BASE_A,
+                                    "repo": {"id": host.REPO_ID},
+                                },
+                            }
                         return status, headers, body
 
                 gh = Repository()
@@ -401,7 +507,7 @@ class HostedExceptionTests(unittest.TestCase):
                     diff_sha256=bind["diff_sha256"],
                     file_inventory=inv,
                     publication_scope=(host.REPO_ID, host.PR_NUMBER, HEAD, host.BASE_A),
-                    exception_binding=bind,
+                    exception_binding=bind if case != "missing_binding" else None,
                     binding_metadata={
                         k: bind[k]
                         for k in (
@@ -517,12 +623,31 @@ class HostedExceptionTests(unittest.TestCase):
                         host.BASE_A, plan.policy_digest, plan.configuration_digest
                     ),
                 )
+                if case == "native_id_on_reply":
+                    fake_reply = replace(
+                        outcome,
+                        operation_id="ask-maintainer",
+                        github_effect_id=9900,
+                        receipt=host._receipt("ask-maintainer"),
+                        published_payloads=(),
+                    )
+                    kwargs |= dict(
+                        effect_kind="inline_reply",
+                        review_published_payloads=tuple(payload),
+                        recovery_outcome=fake_reply,
+                    )
+                if case == "missing_native_review":
+                    gh.reviews.clear()
                 out = host.run_v6_post_delivery(**kwargs)
-                self.assertTrue(out.approval_review_id, out)
-                self.assertEqual(gh.check_runs[-1]["conclusion"], "success")
-                self.assertEqual(
-                    [r["state"] for r in gh.reviews], ["COMMENTED", "APPROVED"]
-                )
+                if case in {"witness", "optional", "native_id_on_reply"}:
+                    self.assertTrue(out.approval_review_id, out)
+                    self.assertEqual(gh.check_runs[-1]["conclusion"], "success")
+                    self.assertEqual(
+                        [r["state"] for r in gh.reviews], ["COMMENTED", "APPROVED"]
+                    )
+                else:
+                    self.assertIsNone(out.approval_review_id, out)
+                    self.assertNotEqual(out.check_conclusion, "success", out)
                 self.assertTrue(
                     any(claim.body in c["body"] for c in native["comments"])
                 )

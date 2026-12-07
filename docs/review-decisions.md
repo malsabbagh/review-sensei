@@ -105,7 +105,7 @@ cannot reuse a checkpoint created under a different policy.
 | Field under `decision` | Default | Allowed range | Scope |
 | --- | ---: | ---: | --- |
 | `max_evidence_fetch_rounds` | 2 | 0–3 | Additional evidence rounds per finding |
-| `max_evidence_fetch_files` | 4 | 0–6 | Distinct files per finding across rounds |
+| `max_evidence_fetch_files` | 4 | 0–6 | Distinct files admitted as evidence per finding across rounds |
 | `max_evidence_fetch_bytes` | 24576 | 0–65536 | UTF-8 evidence bytes per finding across rounds |
 | `max_total_evidence_fetch_calls` | 8 | 0–32 | Evidence-fetch calls across all findings in this PR review, not per candidate or discovery batch |
 | `max_total_evidence_fetch_bytes` | 65536 | 0–262144 | UTF-8 evidence bytes across all findings in the PR review |
@@ -113,6 +113,10 @@ cannot reuse a checkpoint created under a different policy.
 | `shadow_max_input_bytes` | 65536 | 1–262144 | Shadow-only provider input bytes |
 | `shadow_max_output_bytes` | 32768 | 1–65536 | Shadow-only provider output bytes |
 | `shadow_timeout_ms` | 30000 | 1–120000 | Independent shadow-only deadline in milliseconds |
+
+The file and evidence-byte limits count admitted excerpts, not the raw Git
+objects inspected while locating them. The host separately bounds candidate
+paths per fetch, blob size, and read time. An empty fetch still uses a call.
 
 The shadow-only budget is also capped by the corresponding configured
 `max_calls`, `max_input_bytes`, `max_output_bytes` and `timeout_ms` values.

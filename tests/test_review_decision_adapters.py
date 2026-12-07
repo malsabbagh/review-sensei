@@ -12,6 +12,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler
 
 from review_sensei.decision_configuration import DecisionConfiguration
+from review_sensei.decision_diagnostics import DecisionAnswerError, DecisionReason
 from review_sensei.decision_execution import DecisionExecution
 from review_sensei.errors import ProviderError, ReviewInputError
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
@@ -108,6 +109,16 @@ def http_response(stream):
 
 
 class ReviewDecisionAdapterTests(unittest.TestCase):
+    def test_wall_deadline_and_clock_must_be_set_together(self):
+        tracker = ResourceBudgetTracker(ResourceBudget.create())
+        for fields in ({"wall_deadline_ms": 100}, {"wall_clock_ms": lambda: 0}):
+            with self.subTest(fields=fields), self.assertRaises(ReviewInputError):
+                DecisionExecution(tracker, settings(), 8, **fields)
+        execution = DecisionExecution(
+            tracker, settings(), 8, wall_deadline_ms=100, wall_clock_ms=lambda: 0
+        )
+        self.assertAlmostEqual(execution.remaining_seconds(), 0.1)
+
     def test_positional_execution_limits_keep_their_original_meaning(self):
         tracker = ResourceBudgetTracker(ResourceBudget.create())
         execution = DecisionExecution(tracker, settings(), 8, 0, 0, 0, 0, 0, 2, 7)
@@ -347,6 +358,25 @@ class ReviewDecisionAdapterTests(unittest.TestCase):
                         )
                     self.assertEqual(wire.requests, [])
                     self.assertEqual(execution.tracker.provider_calls, 0)
+
+    def test_systemone_only_a_declared_refusal_is_bound_to_a_subject(self):
+        configuration = settings("openrouter")
+        for name, reason, subject in (
+            ("concern", DecisionReason.REFUSAL, "c1"),
+            ("unknown", DecisionReason.INVALID_RESPONSE, None),
+        ):
+            with self.subTest(name=name):
+                document = response_for(configuration)
+                document["answers"] = {name: {"type": "refusal"}}
+                wire = Wire(document)
+                execution = self.execution(configuration)
+                with self.assertRaises(DecisionAnswerError) as caught:
+                    self.adapter(configuration, wire).evaluate(
+                        request_for(configuration), execution
+                    )
+                self.assertEqual(caught.exception.reason, reason)
+                self.assertEqual(caught.exception.refused_subject, subject)
+                self.assertEqual(len(wire.requests), 1)
 
     def test_systemone_invalid_answers_and_distributions_remain_charged(self):
         configuration = settings("openrouter")

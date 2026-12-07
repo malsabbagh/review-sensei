@@ -7935,6 +7935,22 @@ class V6RecoveryEngine:
                         reconstructed_comments = tuple(
                             restore_v6_finding(c) for c in loaded_findings
                         )
+                        if context.evidence_session is not None:
+                            if (
+                                not isinstance(loaded_decision_pass, Mapping)
+                                or loaded_decision_pass.get("schema_version") != "2.0"
+                            ):
+                                raise ReviewInputError(
+                                    "Retained exception evidence accounting is missing",
+                                    diagnostic="v6_batch_findings_unverified",
+                                )
+                            calls = loaded_decision_pass.get("evidence_fetch_calls")
+                            nbytes = loaded_decision_pass.get("evidence_fetch_bytes")
+                            if type(calls) is not int or type(nbytes) is not int:
+                                raise ReviewInputError(
+                                    "Retained exception evidence spend is missing"
+                                )
+                            context.evidence_session.restore_spend(calls, nbytes)
                     except (ReviewInputError, TypeError):
                         return (
                             scoped_request,
@@ -7956,19 +7972,6 @@ class V6RecoveryEngine:
                                 operation_model_calls_total=known_op_calls,
                                 operation_model_calls_unknown=op_calls_unknown,
                             ),
-                        )
-                    if context.evidence_session is not None:
-                        if (
-                            not isinstance(loaded_decision_pass, Mapping)
-                            or loaded_decision_pass.get("schema_version") != "2.0"
-                        ):
-                            raise ReviewInputError(
-                                "Retained exception evidence accounting is missing",
-                                diagnostic="v6_batch_findings_unverified",
-                            )
-                        context.evidence_session.restore_spend(
-                            loaded_decision_pass["evidence_fetch_calls"],
-                            loaded_decision_pass["evidence_fetch_bytes"],
                         )
                     # Uses the same (*b.paths, *b.alias_paths) + diff_text scope as
                     # finalize_v6_fresh_analysis_result so idempotent re-scoping matches.

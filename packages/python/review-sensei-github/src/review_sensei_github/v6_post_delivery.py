@@ -217,9 +217,14 @@ class V6ReviewBinding:
             if "exception_binding" not in envelope:
                 continue
             b = envelope["exception_binding"]
+            dp = envelope.get("decision_pass")
             tags = set(result.required_evidence_digests)
             if (
                 not isinstance(b, Mapping)
+                or not isinstance(dp, Mapping)
+                or dp.get("schema_version") != "2.0"
+                or dp.get("head_sha") != result.pr_head_sha
+                or b.get("decision_digest") != dp.get("policy_digest")
                 or plan is None
                 or plan.operation_id != result.operation_id
                 or b.get("plan_sha256") != canonical_sha256(record_to_dict(plan))
@@ -228,6 +233,8 @@ class V6ReviewBinding:
                 or b.get("base_sha") != plan.base_sha
                 or b.get("merge_base_sha") != plan.merge_base_sha
                 or b.get("inventory_sha256") != plan.inventory_sha256
+                or not isinstance(envelope.get("file_inventory"), (list, tuple))
+                or canonical_sha256(envelope["file_inventory"]) != plan.inventory_sha256
                 or b.get("policy_digest") != plan.policy_digest
                 or b.get("configuration_digest") != plan.configuration_digest
                 or "diff:sha256:" + str(b.get("diff_sha256")) not in tags
@@ -2839,6 +2846,13 @@ def _reconstruct_partitioned_review_result(
     )
 
 
+@dataclass(frozen=True)
+class _VerifiedReviewEnvelope:
+    payloads: tuple[Mapping[str, Any], ...]
+    inventory_sha256: str | None
+    native_review_id: int | None = None
+
+
 def load_latest_v6_review_envelope(
     *,
     dual_client: DualCredentialGitHubClient,
@@ -2858,8 +2872,47 @@ def load_latest_v6_review_envelope(
     replayed_receipt: CompletionReceiptRecord | None = None,
     current_binding: V6ReviewBinding | None = None,
 ) -> tuple[tuple[Mapping[str, Any], ...], str | None]:
-    """Load the latest verified App-authored review envelope and ``inventory_sha256`` on ``head_sha``."""
+    """Load the latest verified App-authored review envelope and its inventory digest."""
+    verified = _load_verified_v6_review_envelope(
+        dual_client=dual_client,
+        owner=owner,
+        repo=repo,
+        pull_request=pull_request,
+        head_sha=head_sha,
+        event=event,
+        visibility=visibility,
+        granted_scopes=granted_scopes,
+        expected_app_id=expected_app_id,
+        expected_bot_login=expected_bot_login,
+        expected_bot_user_id=expected_bot_user_id,
+        now_epoch=now_epoch,
+        comments=comments,
+        reviews=reviews,
+        replayed_receipt=replayed_receipt,
+        current_binding=current_binding,
+    )
+    return verified.payloads, verified.inventory_sha256
 
+
+def _load_verified_v6_review_envelope(
+    *,
+    dual_client: DualCredentialGitHubClient,
+    owner: str,
+    repo: str,
+    pull_request: int,
+    head_sha: str,
+    event: GitHubEventKind,
+    visibility: RepositoryVisibility,
+    granted_scopes: Collection[str],
+    expected_app_id: int | None = None,
+    expected_bot_login: str | None = None,
+    expected_bot_user_id: int | None = None,
+    now_epoch: float | None = None,
+    comments: Sequence[Mapping[str, Any]] | None = None,
+    reviews: Sequence[Mapping[str, Any]] | None = None,
+    replayed_receipt: CompletionReceiptRecord | None = None,
+    current_binding: V6ReviewBinding | None = None,
+) -> _VerifiedReviewEnvelope:
     if comments is None:
         resolved_comments = read_maintainer_surface(
             dual_client,
@@ -2995,7 +3048,7 @@ def load_latest_v6_review_envelope(
             diagnostic="approval_review_result_unverified",
         )
     if not review_records:
-        return (), latest_inv_sha
+        return _VerifiedReviewEnvelope((), latest_inv_sha)
 
     review_path = f"/repos/{repository}/pulls/{pull_request}/reviews"
     if replayed_receipt is not None and (
@@ -3027,9 +3080,26 @@ def load_latest_v6_review_envelope(
             "The latest review has no verified publication receipt.",
             diagnostic="approval_review_receipt_unverified",
         )
-    if _has_detail_records(
-        all_records, latest_result.operation_id
-    ) or latest_result.record_id.startswith("result-manifest:"):
+    latest_payloads = tuple(latest_result.findings_payload)
+    is_exception_review = _has_exception_receipt(latest_payloads)
+    if (
+        is_exception_review
+        and replayed_receipt is not None
+        and (
+            latest_result.operation_id != replayed_receipt.operation_id
+            or latest_result.payload_sha256 != replayed_receipt.payload_sha256
+            or latest_review_id != replayed_receipt.github_effect_id
+        )
+    ):
+        raise ReviewInputError(
+            "The latest native review is not the replayed exception review.",
+            diagnostic="approval_review_receipt_unverified",
+        )
+    if (
+        is_exception_review
+        or _has_detail_records(all_records, latest_result.operation_id)
+        or latest_result.record_id.startswith("result-manifest:")
+    ):
         if reviews is None:
             reviews = read_maintainer_surface(
                 dual_client,
@@ -3069,7 +3139,6 @@ def load_latest_v6_review_envelope(
                 "The latest review's visible continuation could not be verified.",
                 diagnostic="approval_review_details_unverified",
             )
-    latest_payloads = tuple(latest_result.findings_payload)
     if current_binding is not None:
         start = first_result_position[
             (latest_result.operation_id, latest_result.payload_sha256)
@@ -3089,7 +3158,68 @@ def load_latest_v6_review_envelope(
     raw_inv = latest_payloads[0].get("inventory_sha256")
     if isinstance(raw_inv, str) and raw_inv.strip():
         latest_inv_sha = raw_inv.strip()
-    return latest_payloads, latest_inv_sha
+    return _VerifiedReviewEnvelope(latest_payloads, latest_inv_sha, latest_review_id)
+
+
+def _has_exception_receipt(payloads: Sequence[Mapping[str, Any]] | None) -> bool:
+    return bool(
+        payloads
+        and (
+            "exception_binding" in payloads[0]
+            or (
+                isinstance(dp := payloads[0].get("decision_pass"), Mapping)
+                and dp.get("schema_version") == "2.0"
+            )
+        )
+    )
+
+
+def _live_exception_review_scope(
+    dual_client: DualCredentialGitHubClient,
+    *,
+    owner: str,
+    repo: str,
+    repository_id: int,
+    pull_request: int,
+    head_sha: str,
+    base_sha: str,
+    envelope: Mapping[str, Any],
+    event: GitHubEventKind,
+    visibility: RepositoryVisibility,
+    granted_scopes: Collection[str],
+    now_epoch: float | None,
+) -> bool:
+    from .v6_exception_policy import eligible_repository_change
+
+    inventory = envelope.get("file_inventory")
+    if not isinstance(inventory, list) or not all(
+        isinstance(row, Mapping) for row in inventory
+    ):
+        return False
+    try:
+        response = dual_client.execute(
+            "pr_metadata",
+            method="GET",
+            path=f"/repos/{owner}/{repo}/pulls/{pull_request}",
+            event=event,
+            visibility=visibility,
+            granted_scopes=granted_scopes,
+            credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
+            now_epoch=now_epoch,
+        )
+    except (ReviewSenseiError, OSError):
+        return False
+    meta = response.body
+    return (
+        response.status == 200
+        and isinstance(meta, Mapping)
+        and meta.get("state") == "open"
+        and isinstance(meta.get("head"), Mapping)
+        and meta["head"].get("sha") == head_sha
+        and isinstance(meta.get("base"), Mapping)
+        and meta["base"].get("sha") == base_sha
+        and eligible_repository_change(meta, inventory, repository_id)
+    )
 
 
 def run_v6_post_delivery(
@@ -3209,7 +3339,8 @@ def run_v6_post_delivery(
         else delivered_payloads
     )
 
-    verified_exception_binding = False
+    confirmed_native_review_id = None
+    claimed_exception = _has_exception_receipt(effective_review_payloads)
     approval_evidence_diagnostic = None
     if head_mismatch:
         effective_review_payloads = ()
@@ -3218,30 +3349,27 @@ def run_v6_post_delivery(
     elif (
         outcome_status == "completed"
         and allow_check_and_approval
-        and review_published_payloads is None
-        and effective_review_outcome is not None
         and (
-            (
-                not effective_review_payloads
-                and effective_review_outcome.reconciled_from_existing_effect
-            )
-            or bool(effective_review_outcome.detail_comment_ids)
+            (claimed_exception and current_binding is not None)
             or (
-                current_binding is not None
+                review_published_payloads is None
+                and effective_review_outcome is not None
                 and (
-                    _auto_approve_enabled(effective_config)
-                    or getattr(
-                        getattr(effective_config, "decision", None),
-                        "verdict_mode",
-                        None,
+                    (
+                        not effective_review_payloads
+                        and effective_review_outcome.reconciled_from_existing_effect
                     )
-                    == "enforce"
+                    or bool(effective_review_outcome.detail_comment_ids)
+                    or (
+                        current_binding is not None
+                        and _auto_approve_enabled(effective_config)
+                    )
                 )
             )
         )
     ):
         try:
-            confirmed_payloads, confirmed_inventory = load_latest_v6_review_envelope(
+            verified = _load_verified_v6_review_envelope(
                 dual_client=dual_client,
                 owner=owner,
                 repo=repo,
@@ -3254,30 +3382,47 @@ def run_v6_post_delivery(
                 expected_bot_login=expected_bot_login,
                 expected_bot_user_id=expected_bot_user_id,
                 now_epoch=now_epoch,
-                replayed_receipt=effective_review_outcome.receipt,
+                replayed_receipt=(
+                    effective_review_outcome.receipt
+                    if effective_review_outcome is not None
+                    and review_published_payloads is None
+                    else None
+                ),
                 current_binding=current_binding,
                 comments=evidence.comments,
             )
-            verified_exception_binding = (
-                bool(confirmed_payloads) and current_binding is not None
-            )
-            if confirmed_payloads:
+            if verified.payloads and (
+                review_published_payloads is None
+                or canonical_sha256(verified.payloads)
+                == canonical_sha256(review_published_payloads)
+            ):
                 effective_review_payloads, inventory_sha256 = (
-                    confirmed_payloads,
-                    confirmed_inventory,
+                    verified.payloads,
+                    verified.inventory_sha256,
                 )
+                if current_binding is not None and _has_exception_receipt(
+                    verified.payloads
+                ):
+                    # The exact native review ID comes from its typed write intent,
+                    # ledger receipt and visible App review, not a generic effect ID.
+                    confirmed_native_review_id = verified.native_review_id
             else:
                 approval_evidence_diagnostic = "approval_review_receipt_unverified"
         except (ReviewSenseiError, OSError) as exc:
             approval_evidence_diagnostic = getattr(exc, "diagnostic", None) or (
                 "approval_review_details_unverified"
-                if effective_review_outcome.detail_comment_ids
+                if effective_review_outcome is not None
+                and effective_review_outcome.detail_comment_ids
                 else "approval_review_receipt_unverified"
             )
         if approval_evidence_diagnostic is not None:
             diagnostics.append(approval_evidence_diagnostic)
             if (
-                effective_review_outcome.reconciled_from_existing_effect
+                claimed_exception
+                or (
+                    effective_review_outcome is not None
+                    and effective_review_outcome.reconciled_from_existing_effect
+                )
                 or approval_evidence_diagnostic
                 in {
                     "approval_review_result_unverified",
@@ -3396,28 +3541,36 @@ def run_v6_post_delivery(
         exception_instances: frozenset[str] = frozenset()
         exception_review_id = None
         dec = getattr(effective_config, "decision", None)
-        # Never optimize maintainer/reply approval, unknown projections, or an
-        # older same-head native thread using a new fresh settlement.
-        is_exception = (
+        is_exception = claimed_exception or (
             result.decision_pass is not None
             and result.decision_pass.get("schema_version") == "2.0"
         )
+        verified_exception_binding = False
         if (
             is_exception
             and has_envelope
-            and verified_exception_binding
-            and not reply_effect
+            and confirmed_native_review_id is not None
             and current_binding is not None
-            and effective_review_outcome is not None
             and approval_evidence_diagnostic is None
             and not head_mismatch
             and dec is not None
             and dec.verdict_mode == "enforce"
-            and effective_review_outcome.receipt.payload_sha256
-            == canonical_sha256(effective_review_payloads)
             and current_binding.base_sha
             and current_binding.configuration_digest
-            and str(effective_review_outcome.github_effect_id).isdecimal()
+            and _live_exception_review_scope(
+                dual_client,
+                owner=owner,
+                repo=repo,
+                repository_id=repository_id,
+                pull_request=pull_request,
+                head_sha=head_sha,
+                base_sha=current_binding.base_sha,
+                envelope=envelope,
+                event=event,
+                visibility=visibility,
+                granted_scopes=granted_scopes,
+                now_epoch=now_epoch,
+            )
         ):
             from .v6_exception_policy import project_authenticated_result
 
@@ -3431,6 +3584,7 @@ def run_v6_post_delivery(
                 configuration_digest=current_binding.configuration_digest,
                 carried_instances=carried_instances,
                 has_carried_obligation=cf_blocking or cf_needs_human,
+                resolved_instances=targets.cleared_instances(disposed_fps),
             )
             cleared = _apply_maintainer_clearances(
                 projection.result,
@@ -3441,14 +3595,13 @@ def run_v6_post_delivery(
             )
             verified_exception_binding = projection.authenticated
             exception_instances = projection.cleared
-            exception_review_id = int(effective_review_outcome.github_effect_id)
-        elif is_exception:
-            verified_exception_binding = False
+            exception_review_id = confirmed_native_review_id
         if is_exception and not verified_exception_binding:
-            # A v2 "complete" may contain abstentions; it isn't independently
-            # eligible if the opted-in exact operation/plan cannot be proven.
-            approval_evidence_diagnostic = "v6_review_binding_unverified"
-            diagnostics.append(approval_evidence_diagnostic)
+            # A v2 "complete" may contain abstentions; authenticate the exact
+            # published operation and live refs before either native verdict.
+            if approval_evidence_diagnostic is None:
+                approval_evidence_diagnostic = "v6_review_binding_unverified"
+                diagnostics.append(approval_evidence_diagnostic)
             cleared = replace(cleared, review_status="incomplete")
         prepared = _PreparedReview(
             cleared,
