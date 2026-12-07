@@ -2110,6 +2110,173 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
             "old_owner_comment_id", reconcile_c[0]["reconciliation_evidence"]
         )
         self.assertNotIn("anchor_comment_id", reconcile_c[0])
+        acquire_c = [
+            p for path, p in store_c.calls if path == "/github/v6/lease/acquire"
+        ]
+        self.assertEqual(len(acquire_c), 1)
+        self.assertNotIn("predecessor_anchor_comment_id", acquire_c[0])
+
+    def test_review_remaining_skips_prior_findings_when_continuing_rescan_plan(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_fresh_analysis import V6FreshAnalysisError
+        from review_sensei_github.v6_pagination import NoProgressGuard
+        from review_sensei_github.v6_recovery_engine import (
+            RecoveryRequest,
+            V6RecoveryEngine,
+            _CollectedLedger,
+        )
+        from review_sensei_github.v6_recovery_ledger import (
+            BatchPlanRecord,
+            WriterOwnershipProof,
+        )
+
+        rescan_op = f"v6:{REPO_ID}:{PR_NUMBER}:rescan:9001"
+        pr_op = f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_B[:12]}:pr_review_publish"
+        rem_op = f"v6:{REPO_ID}:{PR_NUMBER}:remaining:9002"
+        common_batches = (
+            {
+                "batch_id": "batch-000",
+                "diff_sha256": "0" * 64,
+                "primary_hunk_ids": ("a.py#h1",),
+            },
+        )
+        rescan_plan = BatchPlanRecord(
+            record_id=f"batch-plan:{rescan_op}:0",
+            operation_id=rescan_op,
+            base_sha="a" * 40,
+            merge_base_sha="b" * 40,
+            pr_head_sha=HEAD_B,
+            inventory_sha256="1" * 64,
+            policy_digest="2" * 64,
+            configuration_digest="3" * 64,
+            max_provider_calls=4,
+            batches=common_batches,
+        )
+        normal_plan = BatchPlanRecord(
+            record_id=f"batch-plan:{pr_op}:0",
+            operation_id=pr_op,
+            base_sha="a" * 40,
+            merge_base_sha="b" * 40,
+            pr_head_sha=HEAD_B,
+            inventory_sha256="1" * 64,
+            policy_digest="2" * 64,
+            configuration_digest="3" * 64,
+            max_provider_calls=4,
+            batches=common_batches,
+        )
+
+        def _fail_prior() -> Any:
+            raise V6FreshAnalysisError("used_prior", "used_prior")
+
+        def _fail_no_prior() -> Any:
+            raise V6FreshAnalysisError("used_no_prior", "used_no_prior")
+
+        pr_surface = _SimulatedPRSurface(head_sha=HEAD_B)
+        engine = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(pr_surface.handle_wf),
+                broker_app_transport=_ScriptedTransport(pr_surface.handle_app),
+                is_ghec=False,
+            ),
+            now_fn=lambda: 1_764_200_000.0,
+        )
+        req = RecoveryRequest(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            operation_id=rem_op,
+            ownership_proof=WriterOwnershipProof(
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                operation_id=rem_op,
+                run_id=101,
+                run_attempt=1,
+                writer_epoch=5,
+                pr_head_sha=HEAD_B,
+                verified_by_broker=True,
+            ),
+            event=GitHubEventKind.ISSUE_COMMENT,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=(),
+            emit_durable_hold_on_pr=False,
+            fresh_analysis_context_loader=_fail_prior,
+            fresh_analysis_context_loader_no_prior=_fail_no_prior,
+            review_remaining=True,
+        )
+
+        rescan_ledger = _CollectedLedger(
+            owners=(),
+            intents=(),
+            receipts=(),
+            non_submissions=(),
+            holds=(),
+            unresolved_results=(),
+            hints=(),
+            app_marker_comments=(),
+            review_writers={},
+            anchor_comment_id=None,
+            comment_ids_by_record_id={rescan_plan.record_id: 100},
+            owner_comment_ids_by_generation={},
+            batch_plans=(rescan_plan,),
+        )
+        _, _, _, _, _, _, _, _, _, hold_rescan = (
+            engine._run_restartable_batch_analysis_impl(
+                request=req,
+                guard=NoProgressGuard(operation_id=req.operation_id),
+                prior_hint=None,
+                collected=rescan_ledger,
+                owners=(),
+                owner_cid=None,
+                unresolved_results=(),
+                result_parts=(),
+                result_manifests=(),
+                comment_ids_by_record_id={rescan_plan.record_id: 100},
+                pause_accounting={"op_calls_total": 0, "op_calls_unknown": False},
+            )
+        )
+        assert hold_rescan is not None
+        self.assertEqual(hold_rescan.blocker, "used_no_prior")
+
+        normal_ledger = _CollectedLedger(
+            owners=(),
+            intents=(),
+            receipts=(),
+            non_submissions=(),
+            holds=(),
+            unresolved_results=(),
+            hints=(),
+            app_marker_comments=(),
+            review_writers={},
+            anchor_comment_id=None,
+            comment_ids_by_record_id={
+                rescan_plan.record_id: 100,
+                normal_plan.record_id: 200,
+            },
+            owner_comment_ids_by_generation={},
+            batch_plans=(rescan_plan, normal_plan),
+        )
+        _, _, _, _, _, _, _, _, _, hold_normal = (
+            engine._run_restartable_batch_analysis_impl(
+                request=req,
+                guard=NoProgressGuard(operation_id=req.operation_id),
+                prior_hint=None,
+                collected=normal_ledger,
+                owners=(),
+                owner_cid=None,
+                unresolved_results=(),
+                result_parts=(),
+                result_manifests=(),
+                comment_ids_by_record_id={
+                    rescan_plan.record_id: 100,
+                    normal_plan.record_id: 200,
+                },
+                pause_accounting={"op_calls_total": 0, "op_calls_unknown": False},
+            )
+        )
+        assert hold_normal is not None
+        self.assertEqual(hold_normal.blocker, "used_prior")
 
 
 if __name__ == "__main__":

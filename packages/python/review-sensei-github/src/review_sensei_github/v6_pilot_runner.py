@@ -2438,6 +2438,11 @@ class V6PilotRunner:
             current_state = comp.state
             current_generation = comp.generation
             current_epoch = comp.lease_epoch
+            if current_state == "IDLE":
+                # After reconciliation returns the slot to IDLE, anchor_comment_id
+                # must match the reconciled generation's owner (None when ownerless)
+                # rather than keeping an older generation's inherited owner anchor.
+                anchor_comment_id = reconcile_anchor_comment_id
             if current_state != "IDLE" or takeover_recon.reconciliation_outcome in {
                 "ambiguous_hold",
                 "incomplete",
@@ -2678,6 +2683,17 @@ class V6PilotRunner:
                 clock=self.clock,
                 include_prior_findings=not is_full_rescan,
             )
+            fresh_context_loader_no_prior = (
+                _build_fresh_analysis_context_loader(
+                    analysis_config,
+                    workflow_token_transport=self.workflow_token_transport,
+                    is_ghec=self.is_ghec,
+                    clock=self.clock,
+                    include_prior_findings=False,
+                )
+                if not is_full_rescan
+                else None
+            )
             resolved_policy_digest = config.policy_digest
             resolved_config_digest = config.configuration_digest
             hosted_env = filtered_hosted_environ()
@@ -2817,6 +2833,7 @@ class V6PilotRunner:
                 policy_digest=resolved_policy_digest,
                 configuration_digest=resolved_config_digest,
                 fresh_analysis_context_loader=fresh_context_loader,
+                fresh_analysis_context_loader_no_prior=fresh_context_loader_no_prior,
                 required_throttle_checkpoint=resume,
                 review_remaining=(
                     config.review_remaining

@@ -471,6 +471,9 @@ class RecoveryRequest:
     max_native_review_body_bytes: int = DEFAULT_MAX_NATIVE_REVIEW_BODY_BYTES
     max_native_review_inline_comments: int = DEFAULT_MAX_NATIVE_REVIEW_INLINE_COMMENTS
     fresh_analysis_context_loader: Callable[[], V6FreshAnalysisContext] | None = None
+    fresh_analysis_context_loader_no_prior: (
+        Callable[[], V6FreshAnalysisContext] | None
+    ) = None
     review_remaining: bool = False
     full_rescan: bool = False
     required_throttle_checkpoint: GitHubThrottleCheckpoint | None = None
@@ -7438,9 +7441,33 @@ class V6RecoveryEngine:
         known_op_calls: int | None = pause_accounting["op_calls_total"]
         op_calls_unknown = bool(pause_accounting["op_calls_unknown"])
 
-        assert request.fresh_analysis_context_loader is not None
+        context_loader = request.fresh_analysis_context_loader
+        if (
+            request.review_remaining
+            and request.fresh_analysis_context_loader_no_prior is not None
+        ):
+            head_plans: list[BatchPlanRecord | BatchPlanManifestRecord] = [
+                p
+                for p in collected.batch_plans
+                if p.pr_head_sha == request.ownership_proof.pr_head_sha
+            ]
+            head_plans.extend(
+                m
+                for m in collected.batch_plan_manifests
+                if m.pr_head_sha == request.ownership_proof.pr_head_sha
+            )
+            if head_plans:
+                latest_plan = max(
+                    head_plans,
+                    key=lambda p: collected.comment_ids_by_record_id.get(
+                        p.record_id, 0
+                    ),
+                )
+                if f":{request.pull_request}:rescan:" in latest_plan.operation_id:
+                    context_loader = request.fresh_analysis_context_loader_no_prior
+        assert context_loader is not None
         try:
-            context = request.fresh_analysis_context_loader()
+            context = context_loader()
         except V6FreshAnalysisError as exc:
             return (
                 request,
