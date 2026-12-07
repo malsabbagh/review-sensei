@@ -655,7 +655,17 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     expect(provider.mintedPermissionsHistory).toEqual([{ contents: "read", pull_requests: "write" }]);
     expect((await engine.handleStatus(env, { ...verify, oidc_token: "oidc-run-2" })).status).toBe(403);
     const active = { run_id: "10001", run_attempt: 1, status: "in_progress", conclusion: null, head_sha: HEAD_SHA_1 };
-    for (const invalid of [null, { ...active, run_attempt: 2 }, { ...active, status: "completed", conclusion: "success" }]) {
+    provider.runAttempts.set("10001:1", { ...active, status: "queued" });
+    expect((await engine.handleStatus(env, verify)).body).toMatchObject({
+      state: "ACTIVE", owner_run_id: "10001", owner_run_attempt: 1, active_run_status: "queued",
+    });
+    for (const invalid of [
+      null,
+      { ...active, run_attempt: 2 },
+      { ...active, status: "completed", conclusion: "success" },
+      { ...active, status: "queued", conclusion: "cancelled" },
+      { ...active, status: "waiting" },
+    ]) {
       provider.runAttempts.set("10001:1", invalid);
       const denied = await engine.handleStatus(env, verify);
       expect(denied.status).toBe(403);
@@ -964,12 +974,17 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     const held = { ...active, state: "HOLD" as const, token_cleared: true, encrypted_escrow: null, token_expires_at_ms: null };
     await store.putSlot(held);
     expect((await engine.handleClaimAnalysis(env, { ...claim, generation: active.generation + 1 })).status).toBe(409);
-    for (const invalid of [{ ...run, head_sha: HEAD_SHA_1 }, { ...run, status: "completed", conclusion: "success" }]) {
+    for (const invalid of [
+      { ...run, head_sha: HEAD_SHA_1 },
+      { ...run, status: "completed", conclusion: "success" },
+      { ...run, status: "queued", conclusion: "cancelled" },
+      { ...run, status: "waiting" },
+    ]) {
       provider.runAttempts.set("20002:1", invalid);
       expect((await engine.handleClaimAnalysis(env, claim)).status).toBe(403);
     }
     expect(await store.analysisRun(slotKey42, HEAD_SHA_2)).toBeNull();
-    provider.runAttempts.set("20002:1", run);
+    provider.runAttempts.set("20002:1", { ...run, status: "queued" });
     const replies = await Promise.all([engine.handleClaimAnalysis(env, claim), engine.handleClaimAnalysis(env, claim)]);
     expect(replies.map(r => r.body.claimed).sort()).toEqual([false, true]);
     expect(replies.every(r => r.status === 200 && r.body.analysis_run_id === run.run_id && !("token" in r.body))).toBe(true);
