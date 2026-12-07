@@ -58,3 +58,5 @@ advanced:
     timeout_seconds: 900
     # Maximum provider calls for one review
     max_provider_calls: 64
+    # Whole-review wall clock: 64 calls at about 5 seconds each, plus overhead.
+    review_deadline_seconds: 480
