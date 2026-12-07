@@ -248,6 +248,7 @@ def _build_fresh_analysis_context_loader(
     is_ghec: bool = False,
     clock: Callable[[], float] = time.time,
     on_stage: Callable[[V6ReadOnlyAnalysisStage], None] | None = None,
+    include_prior_findings: bool = True,
 ) -> Callable[[], V6FreshAnalysisContext] | None:
     """Return a lazy restartable batch context builder when fresh PR analysis is active."""
 
@@ -296,6 +297,7 @@ def _build_fresh_analysis_context_loader(
             expected_bot_user_id=config.expected_bot_user_id,
             clock=clock,
             on_stage=on_stage,
+            include_prior_findings=include_prior_findings,
         )
 
     return _prepare
@@ -1396,6 +1398,7 @@ class V6PilotRunner:
         config: V6PilotRunConfig,
         *,
         held_publication: V6PilotRunOutcome | None = None,
+        rescan_comment_id: int | None = None,
     ) -> V6PilotRunOutcome:
         """Use read-only admission and the same immutable batch plan as the writer."""
         calls: int | Literal["unknown"] = 0
@@ -1441,7 +1444,11 @@ class V6PilotRunner:
                     or status.slot_key != held_publication.slot_key
                     or status.generation != held_publication.generation
                     or status.lease_epoch != held_publication.lease_epoch
-                    or status.owner_head_sha in (None, config.head_sha)
+                    or status.owner_head_sha is None
+                    or (
+                        status.owner_head_sha == config.head_sha
+                        and rescan_comment_id is None
+                    )
                 ):
                     raise ReviewInputError(
                         "The prior writer changed.",
@@ -1477,6 +1484,7 @@ class V6PilotRunner:
                     is_ghec=self.is_ghec,
                     clock=self.clock,
                     on_stage=record_stage,
+                    include_prior_findings=rescan_comment_id is None,
                 )
                 if prepare is None:
                     raise ReviewInputError(
@@ -1486,6 +1494,16 @@ class V6PilotRunner:
                 context = prepare()
                 if held_publication is not None:
                     verify()
+                    if rescan_comment_id is not None:
+                        record_stage("event_verification")
+                        if (
+                            operation is None
+                            or not operation.full_rescan
+                            or operation.source_id != rescan_comment_id
+                            or operation.head_sha != config.head_sha
+                        ):
+                            raise ReviewInputError("Rescan source changed")
+                        operation.verify()
                     record_stage("analysis_reservation")
                     claimed, prior_run = self.coordinator.claim_read_only_analysis(
                         slot_key=status.slot_key,
@@ -1493,6 +1511,7 @@ class V6PilotRunner:
                         lease_epoch=status.lease_epoch,
                         head_sha=config.head_sha,
                         run_id=config.run_id,
+                        rescan_comment_id=rescan_comment_id,
                     )
                     if not claimed:
                         self._emit_hold_summary(
@@ -1513,7 +1532,14 @@ class V6PilotRunner:
                         )
                 calls = "unknown"
                 record_stage("batch_analysis")
-                findings, _, calls = analyze_v6_context(context)
+                findings, _, calls = analyze_v6_context(
+                    context,
+                    **(
+                        {"enforce_whole_review_deadline": True}
+                        if rescan_comment_id is not None
+                        else {}
+                    ),
+                )
                 body = github_review_body(findings[0], str(findings[0]["review_body"]))
                 review_status = str(findings[0]["review_status"])
             verify()
@@ -2150,6 +2176,13 @@ class V6PilotRunner:
                 and gen_owners[0].operation_id != config.operation_id
             )
 
+            rescan_comment_id = (
+                operation.source_id
+                if explicit_full_rescan and operation is not None and token_cleared
+                else None
+            )
+            may_analyze_read_only = independent_head or rescan_comment_id is not None
+
             def analyze_while_publication_held(diagnostic: str) -> V6PilotRunOutcome:
                 held = V6PilotRunOutcome(
                     status="hold",
@@ -2181,10 +2214,16 @@ class V6PilotRunner:
                     )
                     self._emit_hold_summary(config, slot_key=slot_key, blocker=reason)
                     return self._write_outcome(config, replace(held, diagnostic=reason))
+                if rescan_comment_id is not None:
+                    return self._analyze_read_only(
+                        config,
+                        held_publication=held,
+                        rescan_comment_id=rescan_comment_id,
+                    )
                 return self._analyze_read_only(config, held_publication=held)
 
             try:
-                if independent_head and takeover_recon.blocker is not None:
+                if may_analyze_read_only and takeover_recon.blocker is not None:
                     return analyze_while_publication_held(takeover_recon.blocker)
                 hold_cid = takeover_recon.prior_analysis_hold_comment_id
                 stale_head_orphaned_recovery = (
@@ -2251,7 +2290,7 @@ class V6PilotRunner:
                         or takeover_recon.blocker is not None
                         or operation is None
                     ):
-                        if independent_head:
+                        if may_analyze_read_only:
                             return analyze_while_publication_held(
                                 slot_status.last_reason_code or "v6_lease_hold"
                             )
@@ -2290,10 +2329,15 @@ class V6PilotRunner:
             except (V6CoordinatorError, ReviewSenseiError) as exc:
                 diag = getattr(exc, "diagnostic", None) or "v6_lease_reconciling"
                 if (
-                    independent_head
-                    and isinstance(exc, V6CoordinatorError)
+                    isinstance(exc, V6CoordinatorError)
                     and diag == "v6_lease_reconciliation_evidence_invalid"
-                    and recon_evidence.get("intent_resolutions")
+                    and (
+                        rescan_comment_id is not None
+                        or (
+                            independent_head
+                            and recon_evidence.get("intent_resolutions")
+                        )
+                    )
                 ):
                     # The coordinator's targeted native read is authoritative for
                     # publication. The new head can still use read-only admission.
@@ -2330,7 +2374,7 @@ class V6PilotRunner:
                 "incomplete",
             }:
                 diag = takeover_recon.blocker or "v6_lease_hold"
-                if independent_head and current_state in {"HOLD", "RECONCILING"}:
+                if may_analyze_read_only and current_state in {"HOLD", "RECONCILING"}:
                     return analyze_while_publication_held(diag)
                 return self._write_outcome(
                     config,

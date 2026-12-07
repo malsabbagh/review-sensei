@@ -301,6 +301,16 @@ requesting another. A full rescan can discover new findings or remain incomplete
 it does not waive evidence requirements or guarantee approval. This full-rescan
 route is already available in core 0.8.11 / hosted 0.3.12.
 
+If the previous writer is still in reconciliation after its credential was
+revoked, a verified maintainer full rescan may reserve one read-only analysis
+for the exact current head. The coordinator rereads the unedited source comment
+and verifies the actor's permission. This analysis uses the full current diff,
+not saved finding classifications or the earlier incremental baseline. Look
+for its findings in the Actions summary, not a new PR review. Existing findings
+and publication receipts remain intact. The reservation never issues a writer
+token, clears a hold, resolves a thread, or approves a PR. Repeated attempts
+cannot reserve the same head again while publication is blocked.
+
 ## Record legitimate maintainer decisions in batches
 
 Assess every finding against its source and evidence before accepting its risk.
