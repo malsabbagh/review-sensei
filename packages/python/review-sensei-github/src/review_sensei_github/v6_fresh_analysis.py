@@ -2840,7 +2840,11 @@ def prepare_v6_fresh_analysis_context(
     on_stage: Callable[[V6ReadOnlyAnalysisStage], None] | None = None,
     include_prior_findings: bool = True,
 ) -> V6FreshAnalysisContext:
-    """Resolve immutable ancestry/inventory, reconcile Compare, and build prompt-budgeted batches."""
+    """Build prompt-budgeted batches from verified ancestry and inventory.
+
+    Explicit read-only rescans skip the prior finding ledger so the returned
+    context has no prior findings or instructions derived from them.
+    """
 
     # Mypy checks each literal stage label against V6ReadOnlyAnalysisStage.
     record_stage: Callable[[V6ReadOnlyAnalysisStage], None] = on_stage or (
@@ -3700,17 +3704,15 @@ def execute_v6_batch(
             if window is not None
             else (lambda: int(time.time() * 1000))
         )
-        batch_outer_deadline = (
-            window.deadline_ms
-            if window is not None
-            else outer_deadline_ms
-            if outer_deadline_ms is not None
-            else (
+        batch_outer_deadline = outer_deadline_ms
+        if window is not None:
+            batch_outer_deadline = window.deadline_ms
+        elif (
+            batch_outer_deadline is None and context.review_deadline_seconds is not None
+        ):
+            batch_outer_deadline = (
                 int(time.time() * 1000) + context.review_deadline_seconds * 1000
-                if context.review_deadline_seconds is not None
-                else None
             )
-        )
         if budgeted_discovery and batch.hunk_checkpoints and window is not None:
             try:
                 run, calls, cause, progress = run_batch_pass(
@@ -4169,6 +4171,8 @@ def analyze_v6_context(
         reviewed_hunk_ids.extend(batch.primary_hunk_ids)
         batch_results.append(result)
 
+    if deadline_ms is not None and time.time() * 1000 >= deadline_ms:
+        raise V6FreshAnalysisError("deadline_exceeded", provider_calls=calls_used)
     verify_expected_hunks_reviewed(context, reviewed_hunk_ids)
     in_memory_parts: list[Any] = []
     local_plan_sha = canonical_sha256(

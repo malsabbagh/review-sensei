@@ -1022,11 +1022,12 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     const held = { ...active, state: "RECONCILING" as const, token_cleared: true,
       encrypted_escrow: null, token_expires_at_ms: null };
     await store.putSlot(held);
+    const defaultBranchSha = "d".repeat(40);
     const rescanOidc = makeClaims({ event_name: "issue_comment", ref: "refs/heads/main",
-      run_id: "20003", run_attempt: "1", sha: HEAD_SHA_2 });
+      run_id: "20003", run_attempt: "1", sha: defaultBranchSha });
     provider.registerOidc("oidc-rescan", rescanOidc);
     provider.runAttempts.set("20003:1", { run_id: "20003", run_attempt: 1,
-      status: "in_progress", conclusion: null, head_sha: HEAD_SHA_2 });
+      status: "in_progress", conclusion: null, head_sha: defaultBranchSha });
     let authorized = false;
     const verify = vi.fn(async () => authorized);
     Object.assign(provider, { verifyReadOnlyRescan: verify });
@@ -1035,14 +1036,25 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     expect((await engine.handleClaimAnalysis(env, claim)).status).toBe(403);
     authorized = true;
     expect((await engine.handleClaimAnalysis(env, { ...claim, oidc_token: "oidc-run-2" })).status).toBe(403);
-    expect((await engine.handleClaimAnalysis(env, { ...claim, head_sha: HEAD_SHA_2 })).status).toBe(403);
+    expect((await engine.handleClaimAnalysis(env, { ...claim, head_sha: defaultBranchSha })).status).toBe(403);
+    const livePr = provider.prBindings.get(42)!;
+    provider.prBindings.set(42, { ...livePr, head_sha: HEAD_SHA_2 });
+    expect((await engine.handleClaimAnalysis(env, claim)).status).toBe(403);
+    provider.prBindings.set(42, livePr);
+    const run = provider.runAttempts.get("20003:1")!;
+    provider.runAttempts.set("20003:1", { ...run, head_sha: HEAD_SHA_1 });
+    expect((await engine.handleClaimAnalysis(env, claim)).status).toBe(403);
+    provider.runAttempts.set("20003:1", run);
     await store.putSlot({ ...held, token_cleared: false });
+    expect((await engine.handleClaimAnalysis(env, claim)).status).toBe(409);
+    await store.putSlot({ ...held, token_cleared: true, encrypted_escrow: active.encrypted_escrow });
     expect((await engine.handleClaimAnalysis(env, claim)).status).toBe(409);
     await store.putSlot(held);
     expect(await store.analysisRun(slotKey42, HEAD_SHA_1)).toBeNull();
     const replies = await Promise.all([engine.handleClaimAnalysis(env, claim), engine.handleClaimAnalysis(env, claim)]);
     expect(replies.map(r => r.body.claimed).sort()).toEqual([false, true]);
     expect(replies.every(r => r.status === 200 && !("token" in r.body))).toBe(true);
+    expect(verify).toHaveBeenLastCalledWith(rescanOidc, 42, HEAD_SHA_1, 312, expect.any(String));
     expect(await store.getSlot(slotKey42)).toEqual(held);
     expect(provider.calls.mints).toBe(1);
     expect(provider.calls.writes).toBe(0);

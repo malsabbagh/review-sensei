@@ -5282,9 +5282,12 @@ export class V6PrCoordinatorEngine {
           (edge.firstPrAfter !== undefined && !(Date.parse(pr.created_at ?? "") > edge.firstPrAfter))) {
         return diagnosticResponse(403, "v6_lease_unauthorized_tuple", { rayId });
       }
+      // issue_comment executes on the default branch. Bind that Actions run
+      // to OIDC separately from the live PR snapshot checked above.
+      const expectedRunSha = rescan ? edge.claims.sha : headSha;
       const run = await this.provider.workflowRunAttempt(repository, run_id, run_attempt, edge.readToken, "current");
       if (run === null || run.run_id !== run_id || run.run_attempt !== Number(run_attempt) ||
-          run.head_sha !== (rescan ? edge.claims.sha : headSha) || run.status !== "in_progress" || run.conclusion !== null) {
+          run.head_sha !== expectedRunSha || run.status !== "in_progress" || run.conclusion !== null) {
         return diagnosticResponse(403, "v6_lease_unauthorized_tuple", { rayId });
       }
       if (rescan && !await this.provider.verifyReadOnlyRescan?.(
@@ -5297,7 +5300,7 @@ export class V6PrCoordinatorEngine {
         if (slot === null || !["HOLD", "RECONCILING"].includes(slot.state) ||
             slot.generation !== body.generation || slot.lease_epoch !== body.lease_epoch ||
             slot.owner_head_sha === null || (!rescan && slot.owner_head_sha === headSha) ||
-            (rescan && !slot.token_cleared)) {
+            (rescan && (slot.token_cleared !== true || slot.encrypted_escrow !== null))) {
           return diagnosticResponse(409, "v6_lease_slot_continuity_unproved", { rayId });
         }
         const claimed = await this.store.claimAnalysis(slotKey, headSha, run_id);

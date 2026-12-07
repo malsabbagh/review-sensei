@@ -867,6 +867,30 @@ class InstalledWorkflowTests(unittest.TestCase):
         self.assertEqual(dispatch.call_count, 1)
         self.assertEqual(dispatch.call_args.kwargs["outer_deadline_ms"], 101000)
 
+        # A slow final batch must not start deferred calls or report success
+        # after the absolute deadline, even if it returned a valid result.
+        with (
+            patch(
+                "review_sensei_github.v6_fresh_analysis.time.time",
+                side_effect=[100, 100, 101],
+            ),
+            patch(
+                "review_sensei_github.v6_fresh_analysis.execute_v6_batch",
+                return_value=(service.review.return_value, 1),
+            ),
+            patch(
+                "review_sensei_github.v6_fresh_analysis.run_deferred_decision_pass"
+            ) as deferred,
+            self.assertRaises(V6FreshAnalysisError) as expired,
+        ):
+            analyze_v6_context(
+                replace(two_batches, planned_batches=(batch,)),
+                enforce_whole_review_deadline=True,
+            )
+        self.assertEqual(expired.exception.diagnostic, "deadline_exceeded")
+        self.assertEqual(expired.exception.provider_calls, 1)
+        deferred.assert_not_called()
+
     def test_writes_off_and_mentions_off_for_actual_comment_events(self):
         config = self.tmp / ".reviewsensei.yml"
         config.write_text("schema: 1\ngithub:\n  writes: false\n", encoding="utf-8")

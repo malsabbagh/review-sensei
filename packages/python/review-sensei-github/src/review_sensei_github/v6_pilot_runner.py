@@ -1400,7 +1400,12 @@ class V6PilotRunner:
         held_publication: V6PilotRunOutcome | None = None,
         rescan_comment_id: int | None = None,
     ) -> V6PilotRunOutcome:
-        """Use read-only admission and the same immutable batch plan as the writer."""
+        """Use read-only admission and the same immutable batch plan as the writer.
+
+        An explicit held rescan starts without the old finding ledger and uses
+        one absolute deadline. The legacy automatic new-head lane is unchanged.
+        """
+        explicit_held_rescan = rescan_comment_id is not None
         calls: int | Literal["unknown"] = 0
         stage: V6ReadOnlyAnalysisStage = "coordinator_status"
 
@@ -1484,7 +1489,7 @@ class V6PilotRunner:
                     is_ghec=self.is_ghec,
                     clock=self.clock,
                     on_stage=record_stage,
-                    include_prior_findings=rescan_comment_id is None,
+                    include_prior_findings=not explicit_held_rescan,
                 )
                 if prepare is None:
                     raise ReviewInputError(
@@ -1536,7 +1541,7 @@ class V6PilotRunner:
                     context,
                     **(
                         {"enforce_whole_review_deadline": True}
-                        if rescan_comment_id is not None
+                        if explicit_held_rescan
                         else {}
                     ),
                 )
@@ -2178,7 +2183,13 @@ class V6PilotRunner:
 
             rescan_comment_id = (
                 operation.source_id
-                if explicit_full_rescan and operation is not None and token_cleared
+                if (
+                    explicit_full_rescan
+                    and operation is not None
+                    and type(operation.source_id) is int
+                    and operation.source_id > 0
+                    and token_cleared
+                )
                 else None
             )
             may_analyze_read_only = independent_head or rescan_comment_id is not None
