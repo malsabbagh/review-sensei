@@ -40,6 +40,7 @@ from review_sensei.convergence import (
     admit_review_result,
     resolve_review_convergence_policy,
 )
+from review_sensei.decision_diagnostics import DecisionReason
 from review_sensei.decision_provider import canonical as decision_canonical
 from review_sensei.decision_provider import digest as decision_digest
 from review_sensei.diff import (
@@ -2239,7 +2240,7 @@ def _merge_decision_passes(
             evidence_fetch_bytes=_sum_bounded("evidence_fetch_bytes"),
             unprocessed_reasons=dict(
                 Counter(
-                    c["dispatch_reason"]
+                    c["dispatch_reason"] or DecisionReason.UNKNOWN.value
                     for c in candidates
                     if c["status"] == "unprocessed"
                 )
@@ -2371,7 +2372,7 @@ def scope_v6_batch_result_to_paths(
                 if dp_copy.get("schema_version") == "2.0":
                     dp_copy["unprocessed_reasons"] = dict(
                         Counter(
-                            c["dispatch_reason"]
+                            c["dispatch_reason"] or DecisionReason.UNKNOWN.value
                             for c in kept_dp_candidates
                             if c["status"] == "unprocessed"
                         )

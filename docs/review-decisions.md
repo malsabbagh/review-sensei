@@ -127,13 +127,23 @@ Use `review-sensei plan --diff <patch> --config <file> --json`,
 settings without inference. The output may contain the name of a credential
 environment variable; it never contains its value.
 
-**Example:** A finding says “no caller checks this value.” A nearby valid guard
-and a high model score do not disprove that claim. The host may fetch a
-relevant caller/test pinned to the PR head. If its scope still does not
-establish that the reported path is guarded, the finding stays open. If
-a sound contradiction is verified, only that fresh obligation is cleared,
-without erasing its original report. A skipped or abstained suggestion
-recorded by *trusted policy* as nonblocking and requiring no human can avoid
+**Initial proof class.** Automatic contradiction clearance is limited to an
+exact, anchored Python literal-return claim (`None`, `True`, `False`, or an
+integer), on a current-head line in the initial docs/tests-only enforcement
+scope. The whole finding must state that single return claim. The pinned
+evidence must start at line 1 and show a direct, unconditional return as the
+only statement of a top-level, undecorated function. The final verifier must
+confirm the same scope. A nearby guard or a high model score cannot disprove
+“no caller checks this value”; such claims stay open. The original finding
+remains visible even when its obligation is cleared.
+
+Caller search is bounded to the changed-file inventory. The fetcher can also
+try explicit imported definitions and conventional test paths outside the
+diff when the configured allowlist permits them. It does not scan the whole
+repository and cannot prove that a caller or test does not exist.
+
+A skipped or abstained suggestion recorded by *trusted policy* as nonblocking
+and requiring no human can avoid
 a decision-only hold only if all primary coverage is complete and no fresh or
 carried blocker remains. Words like “optional” in a comment do not suffice.
 

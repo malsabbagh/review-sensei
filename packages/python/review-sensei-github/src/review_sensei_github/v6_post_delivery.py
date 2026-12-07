@@ -3585,6 +3585,7 @@ def run_v6_post_delivery(
                 carried_instances=carried_instances,
                 has_carried_obligation=cf_blocking or cf_needs_human,
                 resolved_instances=targets.cleared_instances(disposed_fps),
+                cleared_human_instances=targets.cleared_instances(cleared_human_fps),
             )
             cleared = _apply_maintainer_clearances(
                 projection.result,

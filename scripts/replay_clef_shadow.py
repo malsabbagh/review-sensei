@@ -190,7 +190,7 @@ def observation(receipt, head, primary):
     }
 
 
-def frozen_gates(s, request, primary, configuration, complete):
+def frozen_gates(s, request, primary, complete, evidence_binding):
     """Optional pre-inference capture of native gates, not assertions from a model."""
     g = s["native_gates"]
     require(
@@ -256,12 +256,14 @@ def frozen_gates(s, request, primary, configuration, complete):
         "pr_sha256": g["pr_sha256"],
         "diff_sha256": s["diff_sha256"],
         "primary_sha256": s["primary_sha256"],
+        **evidence_binding,
         "policy_sha256": digest(
             [
                 s["config_sha256"],
                 g,
                 s["finding_classification"],
                 s["unresolved_carried_blockers"],
+                evidence_binding,
             ]
         ),
     }
@@ -391,7 +393,13 @@ def main(argv=None):
     parser.add_argument(
         "--evidence-checkout",
         type=Path,
-        help="optional private, read-only checkout; admit pinned changed files only",
+        help="optional private, read-only checkout matching the exact frozen Git diff",
+    )
+    parser.add_argument(
+        "--evidence-scope",
+        choices=("changed-only", "configured"),
+        default="changed-only",
+        help="allow only changed paths (default), or opt into the pinned config's allowlist",
     )
     parser.add_argument(
         "--invoke-configured-providers",
@@ -399,10 +407,47 @@ def main(argv=None):
         help="make budgeted decision/verifier calls; default only checks inputs",
     )
     args = parser.parse_args(argv)
+    if args.evidence_scope == "configured" and args.evidence_checkout is None:
+        parser.error("--evidence-scope=configured requires --evidence-checkout")
     reg = None
     try:
         snap, req, primary, configuration, complete = inputs(args)
+        fetcher = None
+        scope = "none"
+        allowed_paths: tuple[str, ...] = ()
+        exact_paths: frozenset[str] | None = None
+        if args.evidence_checkout is not None:
+            analysis = analyze_diff(req.diff, limits=req.limits)
+            require(analysis.enumeration_complete)
+            changed = analysis.changed_paths
+            scope = args.evidence_scope
+            allowed_paths = (
+                configuration.advanced.context.symbol_context.allowed_paths or ("**",)
+            )
+            if scope == "changed-only":
+                exact_paths = frozenset(changed)
+            fetcher = local_decision_evidence_fetcher(
+                args.evidence_checkout,
+                req.head_sha,
+                req.diff,
+                base_sha=req.base_sha,
+                changed_paths=changed,
+                allowed_paths=allowed_paths,
+                exact_paths=exact_paths,
+            )
+            require(fetcher is not None)
+        evidence_binding = {
+            "evidence_scope": scope,
+            "evidence_scope_sha256": digest(
+                [
+                    scope,
+                    sorted(set(allowed_paths)),
+                    sorted(exact_paths) if exact_paths is not None else None,
+                ]
+            ),
+        }
         report = {
+            **evidence_binding,
             "snapshot_sha256": args.snapshot_sha256,
             "base_sha": req.base_sha,
             "head_sha": req.head_sha,
@@ -413,7 +458,7 @@ def main(argv=None):
             "projected_pr_verdict": None,
         }
         if "native_gates" in snap:
-            reg = frozen_gates(snap, req, primary, configuration, complete)
+            reg = frozen_gates(snap, req, primary, complete, evidence_binding)
             report["frozen_case"] = reg
         if reg is not None and not reg["eligible"] and args.invoke_configured_providers:
             report["pair"] = paired_observation(
@@ -421,18 +466,6 @@ def main(argv=None):
             )
             report["status"] = "ineligible_no_dispatch"
         elif args.invoke_configured_providers:
-            fetcher = None
-            if args.evidence_checkout is not None:
-                changed = analyze_diff(req.diff, limits=req.limits).changed_paths
-                fetcher = local_decision_evidence_fetcher(
-                    args.evidence_checkout,
-                    req.head_sha,
-                    req.diff,
-                    base_sha=req.base_sha,
-                    changed_paths=changed,
-                    allowed_paths=tuple(changed),
-                )
-                require(fetcher is not None)
             _, review_settings = v6_provider_settings(configuration)
             decision_provider = default_decision_registry().create(
                 configuration.decision,

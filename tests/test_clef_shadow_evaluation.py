@@ -58,6 +58,8 @@ def paired_example():
             "diff_sha256": hashlib.sha256((v1 / patches[i]).read_bytes()).hexdigest(),
             "primary_sha256": hashlib.sha256(primary).hexdigest(),
             "policy_sha256": D("policy"),
+            "evidence_scope": "none",
+            "evidence_scope_sha256": D(["none", []]),
         }
         inv = [D([i, n]) for n in range(amount)]
         c = {
@@ -127,6 +129,14 @@ class ShadowEvaluationTests(unittest.TestCase):
     def setUp(self):
         self.co, self.cap, self.keys = paired_example()
         self.truth, self.rec = verdicts(self.co, self.cap, self.keys)
+
+    def test_scope_drift_refuses_pair(self):
+        self.cap["pairs"][self.keys[0]]["shadow"]["binding"].update(
+            evidence_scope="configured",
+            evidence_scope_sha256=D(["configured", ["**"], None]),
+        )
+        with self.assertRaises(ValueError):
+            bench.prepare(self.co, self.cap)
 
     def test_blind_manifest_samples_both_arms_and_every_clearance_even_on_retained_hold(
         self,

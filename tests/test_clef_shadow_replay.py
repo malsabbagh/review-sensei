@@ -17,7 +17,9 @@ from review_sensei_github.v6_recovery_ledger import (
 )
 
 from review_sensei.coverage import CoverageManifest, FileCoverage, HunkCoverage
-from review_sensei.models import ReviewResult
+from review_sensei.decision_evidence_sources import PinnedSourceDecisionEvidenceFetcher
+from review_sensei.models import ReviewComment, ReviewResult
+from review_sensei.review_decision_evidence import DecisionEvidenceSession
 from scripts import evaluate_clef_shadow as bench
 from scripts import replay_clef_shadow as command
 
@@ -288,3 +290,154 @@ class DetachedShadowReplayTests(unittest.TestCase):
                     self.assertEqual((code, out), (2, ""))
                     path.write_bytes(frozen)
             provider.assert_not_called()
+
+    def test_scope_is_explicit_pinned_and_part_of_both_arm_bindings(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {}, clear=True),
+            patch("socket.socket.connect", side_effect=AssertionError),
+            patch.object(
+                command, "local_decision_evidence_fetcher", return_value=object()
+            ) as factory,
+        ):
+            root = Path(tmp)
+            snap = source_bundle(root)
+            config = (root / "config").read_bytes().decode("utf-8") + (
+                "advanced:\n  context:\n    symbol_context:\n"
+                "      allowed_paths:\n        - tests/**\n        - src/**\n"
+            )
+            write_exact(root / "config", config)
+            snap.update(
+                config_sha256=sha(config),
+                native_gates={
+                    "pr_sha256": sha("opaque pr"),
+                    "runtime_sha": "3" * 40,
+                    "base_repository_id": 42,
+                    "head_repository_id": 42,
+                    "app_authored": False,
+                    "open_review_threads": False,
+                    "qualification": "not-required",
+                    "carried_instances": [],
+                },
+            )
+            write_exact(root / "snapshot", json.dumps(snap))
+            code, out, err = execute(root)
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual(json.loads(out)["evidence_scope"], "none")
+            factory.assert_not_called()
+            checkout = ("--evidence-checkout", str(root))
+            bindings = []
+            for scope, flag in (
+                ("changed-only", ()),
+                ("configured", ("--evidence-scope=configured",)),
+            ):
+                with self.subTest(scope=scope):
+                    code, out, err = execute(root, *checkout, *flag)
+                    self.assertEqual((code, err), (0, ""))
+                    report = json.loads(out)
+                    self.assertEqual(report["evidence_scope"], scope)
+                    binding = report["frozen_case"]["binding"]
+                    self.assertEqual(binding["evidence_scope"], scope)
+                    self.assertEqual(
+                        binding["evidence_scope_sha256"],
+                        report["evidence_scope_sha256"],
+                    )
+                    bindings.append(binding)
+                    kwargs = factory.call_args.kwargs
+                    self.assertEqual(kwargs["allowed_paths"], ("tests/**", "src/**"))
+                    self.assertEqual(
+                        kwargs["exact_paths"],
+                        (
+                            frozenset(kwargs["changed_paths"])
+                            if scope == "changed-only"
+                            else None
+                        ),
+                    )
+                    code, out, err = execute(
+                        root, *checkout, *flag, "--invoke-configured-providers"
+                    )
+                    self.assertEqual((code, err), (0, ""))
+                    pair = json.loads(out)["pair"]
+                    self.assertEqual(pair["off"]["binding"], binding)
+                    self.assertEqual(pair["shadow"]["binding"], binding)
+            self.assertNotEqual(
+                bindings[0]["policy_sha256"], bindings[1]["policy_sha256"]
+            )
+            self.assertNotEqual(
+                bindings[0]["evidence_scope_sha256"],
+                bindings[1]["evidence_scope_sha256"],
+            )
+            with (
+                redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit) as refused,
+            ):
+                execute(root, "--evidence-scope=configured")
+            self.assertEqual(refused.exception.code, 2)
+            factory.return_value = None
+            with patch.object(
+                command, "default_decision_registry", side_effect=AssertionError
+            ) as registry:
+                code, out, _ = execute(
+                    root,
+                    *checkout,
+                    "--evidence-scope=configured",
+                    "--invoke-configured-providers",
+                )
+                self.assertEqual((code, out), (2, ""))
+                registry.assert_not_called()
+
+    def test_changed_paths_are_literal_and_intersect_configured_allowlist(self):
+        source = PinnedSourceDecisionEvidenceFetcher(
+            head_sha="a" * 40,
+            read=lambda path: None,
+            validate_head=lambda: True,
+            paths=("src/a[bc].py", "src/ab.py", "tests/test_a.py"),
+            allowed_paths=("src/**",),
+            exact_paths=frozenset({"src/a[bc].py", "tests/test_a.py"}),
+        )
+        self.assertEqual(source.paths, ("src/a[bc].py",))
+        self.assertFalse(source._allows("src/ab.py"))
+        self.assertFalse(source._allows("tests/test_a.py"))
+
+    def test_configured_scope_can_fetch_eligible_unchanged_source(self):
+        origin = "src/engine.py"
+        definition = "src/worker.py"
+        test = "tests/test_engine.py"
+        repo = {
+            origin: "from worker import validate\ndef route(v):\n    return validate(v)\n",
+            definition: "def validate(v):\n    assert v > 0\n    return v\n",
+            test: "def test_trip():\n    assert route(3)\n",
+        }
+        settings = command.parse_configuration_text(
+            "schema: 1\ndecision:\n  enabled: true\n  provider: ollama\n  model: clef\n"
+            "  verdict_mode: enforce\n"
+        ).decision
+        for exact, want in (
+            (frozenset({origin}), [origin]),
+            (None, [origin, definition]),
+        ):
+            with self.subTest(exact_paths=exact):
+                reads = []
+
+                def read(path):
+                    reads.append(path)
+                    return repo.get(path)
+
+                head = "a" * 40
+                fetcher = PinnedSourceDecisionEvidenceFetcher(
+                    head_sha=head,
+                    read=read,
+                    validate_head=lambda: True,
+                    paths=(origin,),
+                    allowed_paths=("src/**",),
+                    exact_paths=exact,
+                )
+                session = DecisionEvidenceSession(settings, fetcher, head)
+                candidate = ReviewComment(origin, 3, "Check the caller", blocking=True)
+                result = []
+                for _ in range(3):
+                    result.extend(session.fetch_next("k", candidate, []))
+                self.assertEqual([e.path for e in result], want)
+                self.assertNotIn(test, reads)
+                if exact is not None:
+                    self.assertNotIn(definition, reads)

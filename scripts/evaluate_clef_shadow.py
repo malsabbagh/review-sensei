@@ -21,6 +21,7 @@ STATES = ("never_sent", "possibly_accepted", "completed")
 REASONS = tuple(x.value for x in DecisionReason)
 CLEARANCES = ("disproven_verified", "optional_carveout")
 KINDS = ("synthetic", "checker_661", "shadow_capture")
+EVIDENCE_SCOPES = ("none", "changed-only", "configured")
 
 
 def require(ok):
@@ -45,14 +46,17 @@ def ids(v):
 def binding(b):
     fields(
         b,
-        "pr_sha256 base_sha head_sha runtime_sha diff_sha256 primary_sha256 policy_sha256",
+        "pr_sha256 base_sha head_sha runtime_sha diff_sha256 primary_sha256 policy_sha256 "
+        "evidence_scope evidence_scope_sha256",
     )
+    require(b["evidence_scope"] in EVIDENCE_SCOPES)
     require(
         all(
             sha256(v)
             if k.endswith("_sha256")
             else isinstance(v, str) and re.fullmatch("[0-9a-f]{40}", v)
             for k, v in b.items()
+            if k != "evidence_scope"
         )
     )
 
@@ -359,6 +363,11 @@ def score(cohort, capture, truth, reconciliation):
         "truth_sha256": digest(truth),
         "reconciliation_sha256": digest(reconciliation),
         "eligible_prs": eligible,
+        "eligible_evidence_scopes": dict(
+            Counter(
+                c["binding"]["evidence_scope"] for c in cohort["cases"] if c["eligible"]
+            )
+        ),
         "ineligible_prs": len(cohort["cases"]) - eligible,
         "selected_prs": len(manifest["full_diffs"]),
         "fully_audited_prs": len(verified),

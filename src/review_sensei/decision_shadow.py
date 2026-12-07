@@ -23,6 +23,8 @@ class ShadowReplayOutcome:
     status: str
     decision_pass: dict[str, Any] | None = None
     diagnostic: str | None = None
+    # A row-only receipt cannot tell us about findings outside publication selection.
+    has_unselected_obligation: bool | None = None
 
 
 def shadow_observation(
@@ -55,7 +57,11 @@ def shadow_observation(
         }
         for row in receipt["candidates"]
     ]
-    if not receipt["primary_complete"] or receipt["status"] != "complete":
+    if (
+        not receipt["primary_complete"]
+        or receipt["status"] != "complete"
+        or outcome.has_unselected_obligation is not False
+    ):
         proposed = "hold"
     elif any(
         row["settlement"] in {"supported_blocker", "same_as_open"} for row in candidates
@@ -132,8 +138,14 @@ def replay_finalized_shadow(
         )
         if projection.decision_pass is None:
             return ShadowReplayOutcome("error", diagnostic="shadow_receipt_missing")
+        verdict = primary_result.review_verdict
         return ShadowReplayOutcome(
-            "completed", deepcopy(dict(projection.decision_pass))
+            "completed",
+            deepcopy(dict(projection.decision_pass)),
+            has_unselected_obligation=verdict is not None
+            and (
+                verdict.unselected_blocking_defect or verdict.unselected_human_decision
+            ),
         )
     except Exception:
         # A shadow artifact may describe failure, never leak provider text or

@@ -983,7 +983,6 @@ def run_exception_followups(
     work: DecisionExecution,
     evidence_session: DecisionEvidenceSession | None,
     candidate_namespace: str = "",
-    finding_classification: str | None = None,
     unique_open_threads: Mapping[str, str] | None = None,
 ) -> bool:
     """Run bounded post-dispatch work, retaining original findings.
@@ -1098,7 +1097,8 @@ def run_exception_followups(
                 ):
                     stop = (
                         "budget_exhausted"
-                        if evidence_session
+                        if work.settings.max_evidence_fetch_rounds > 0
+                        and evidence_session is not None
                         else "incomplete_evidence"
                     )
         row["action"] = "human_review"
@@ -1375,7 +1375,6 @@ def run_decisions(
             work=work,
             evidence_session=evidence_session,
             candidate_namespace=candidate_namespace,
-            finding_classification=finding_classification,
         )
     verification_start = work.calls
     verification_did_not_fit = 0

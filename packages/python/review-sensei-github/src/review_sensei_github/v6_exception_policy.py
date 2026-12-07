@@ -75,6 +75,7 @@ def project_authenticated_result(
     carried_instances: frozenset[str],
     has_carried_obligation: bool,
     resolved_instances: frozenset[str] = frozenset(),
+    cleared_human_instances: frozenset[str] = frozenset(),
 ) -> ExceptionProjection:
     """Verdict-only projection. Never edit, delete or resolve a published finding.
 
@@ -127,6 +128,14 @@ def project_authenticated_result(
         if claim in resolved_instances:
             # Maintainer authority has already uniquely settled this instance.
             # The ordinary caller still owns its explicit disposition.
+            pass
+        elif (
+            claim in cleared_human_instances
+            and comment.needs_human
+            and comment.effective_blocking is False
+        ):
+            # A verified same-head human reassessment settles only the question.
+            # Post-delivery applies the clearance to the comment and its thread.
             pass
         elif (
             comment.effective_blocking is False

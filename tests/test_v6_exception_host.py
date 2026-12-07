@@ -17,6 +17,7 @@ from review_sensei_github.v6_recovery_ledger import (
     record_to_dict,
 )
 
+from review_sensei.decision_diagnostics import DecisionReason
 from review_sensei.errors import ReviewInputError
 from review_sensei.human_assessment import finding_instance_fingerprint
 from review_sensei.models import ReviewComment, ReviewResult
@@ -375,6 +376,86 @@ class HostedExceptionTests(unittest.TestCase):
         self.assertIsNone(cannot_widen.hold_blocker)
         self.assertEqual(len(adapter.requests), 1)
 
+        # A never-sent observation may legally lack a per-row diagnostic.
+        # Rebuilding the aggregate must neither invalidate the receipt nor admit it.
+        def never_sent(packets, request, provider, work, records, selected):
+            for packet in packets:
+                record_dispatch(
+                    records[packet["candidate_id"]], None, "never_sent", None
+                )
+            return None, DecisionReason.UNKNOWN.value
+
+        with patch(
+            "review_sensei.review_decision.dispatch_exception_batch", never_sent
+        ):
+            unsent = run_deferred_decision_pass(
+                existing_parts=[],
+                **(kw | {"operation_id": "unsent", "persist_part": lambda _: 1}),
+            )
+        self.assertIsNone(unsent.hold_blocker, unsent.hold_missing_evidence)
+        dp = unsent.batch_results[1].decision_pass
+        self.assertEqual(dp["status"], "incomplete")
+        self.assertIsNone(dp["candidates"][0]["dispatch_reason"])
+        self.assertEqual(
+            dp["unprocessed_reasons"],
+            {DecisionReason.UNKNOWN.value: 1, "transport_timeout": 1, "refusal": 1},
+        )
+        self.assertEqual(len(adapter.requests), 1)
+
+    def test_scope_and_merge_preserve_unsent_without_a_reason_as_unclassified(self):
+        from review_sensei_github.v6_fresh_analysis import (
+            _merge_decision_passes,
+            scope_v6_batch_result_to_paths,
+        )
+
+        from review_sensei.review_decision_receipt import canonical_decision_receipt
+
+        comments = tuple(
+            replace(CLAIM, path=f"tests/{name}.py") for name in ("first", "second")
+        )
+        dp = _make_sample_dp(comments, unprocessed_indices=(0, 1))
+        dp.update(
+            schema_version="2.0",
+            head_sha=HEAD,
+            primary_complete=True,
+            evidence_fetch_calls=0,
+            evidence_fetch_bytes=0,
+            unprocessed_reasons={
+                DecisionReason.UNKNOWN.value: 1,
+                "analysis_incomplete": 1,
+            },
+        )
+        for index, (row, comment) in enumerate(zip(dp["candidates"], comments)):
+            initialize_exception_record(
+                row, comment, finding_classification="validated-inputs-v1"
+            )
+            if index:
+                record_dispatch(row, None, "never_sent", "analysis_incomplete")
+        source = ReviewResult(
+            "Summary",
+            comments,
+            "fixture",
+            review_status="partial",
+            decision_pass=canonical_decision_receipt(dp),
+        )
+        scoped = tuple(
+            scope_v6_batch_result_to_paths(source, (c.path,)) for c in comments
+        )
+        first = canonical_decision_receipt(scoped[0].decision_pass)
+        self.assertEqual(
+            first["unprocessed_reasons"], {DecisionReason.UNKNOWN.value: 1}
+        )
+        self.assertIsNone(first["candidates"][0]["dispatch_reason"])
+        merged = _merge_decision_passes(
+            scoped,
+            kept_candidates=(),
+            merged_comments=comments,
+            merged_summary="Summary",
+        )
+        self.assertEqual(merged["status"], "incomplete")
+        self.assertEqual(merged["unprocessed_reasons"], dp["unprocessed_reasons"])
+        self.assertIsNone(merged["candidates"][0]["dispatch_reason"])
+
     def test_confirmed_native_check_and_approval_use_the_same_view_of_current_proof(
         self,
     ):
@@ -401,6 +482,12 @@ class HostedExceptionTests(unittest.TestCase):
         for case in (
             "witness",
             "optional",
+            "human_reassessed",
+            "human_unanswered",
+            "human_stale_reassessment",
+            "human_wrong_instance",
+            "human_missing_native_review",
+            "reassessed_blocker",
             "same_head_retarget",
             "wrong_repository",
             "missing_binding",
@@ -408,21 +495,27 @@ class HostedExceptionTests(unittest.TestCase):
             "native_id_on_reply",
         ):
             with self.subTest(case=case):
-                optional = case == "optional"
+                human = case.startswith("human_")
+                nonblocking = case == "optional" or human
 
                 claim = replace(
                     CLAIM,
                     path="tests/sample.py",
-                    blocking=not optional,
-                    effective_blocking=not optional,
+                    blocking=not nonblocking,
+                    effective_blocking=not nonblocking,
+                    needs_human=human,
                 )
                 result = examine(
                     claim,
                     diff=DIFF.replace("app.py", claim.path),
-                    decision=Fail("presend") if optional else None,
+                    decision=Fail("presend")
+                    if nonblocking or case == "reassessed_blocker"
+                    else None,
                     finding_classification="validated-inputs-v1",
                     unresolved_carried_blockers=False,
                 )
+                if human or case == "reassessed_blocker":
+                    self.assertEqual(result.review_status, "partial")
                 recid, operation = 900, "result-test-operation"
 
                 class Repository(host._FakeGitHub):
@@ -636,10 +729,27 @@ class HostedExceptionTests(unittest.TestCase):
                         review_published_payloads=tuple(payload),
                         recovery_outcome=fake_reply,
                     )
-                if case == "missing_native_review":
+                if (
+                    human and case != "human_unanswered"
+                ) or case == "reassessed_blocker":
+                    target = finding_instance_fingerprint(claim)
+                    kwargs["maintainer_state"] = host.V6MaintainerState(
+                        head_sha=HEAD,
+                        reassessed_human_by_head={
+                            (
+                                "d" * 40 if case == "human_stale_reassessment" else HEAD
+                            ): ("e" * 64 if case == "human_wrong_instance" else target,)
+                        },
+                    )
+                if case in {"missing_native_review", "human_missing_native_review"}:
                     gh.reviews.clear()
                 out = host.run_v6_post_delivery(**kwargs)
-                if case in {"witness", "optional", "native_id_on_reply"}:
+                if case in {
+                    "witness",
+                    "optional",
+                    "native_id_on_reply",
+                    "human_reassessed",
+                }:
                     self.assertTrue(out.approval_review_id, out)
                     self.assertEqual(gh.check_runs[-1]["conclusion"], "success")
                     self.assertEqual(
@@ -651,7 +761,8 @@ class HostedExceptionTests(unittest.TestCase):
                 self.assertTrue(
                     any(claim.body in c["body"] for c in native["comments"])
                 )
-                self.assertEqual(result.comments[0].blocking, not optional)
+                self.assertEqual(result.comments[0].blocking, not nonblocking)
+                self.assertEqual(result.comments[0].needs_human, human)
 
     def test_duplicate_annotation_requires_exactly_one_open_association_and_never_clears(
         self,

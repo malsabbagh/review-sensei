@@ -9,10 +9,16 @@ from test_review_decision_engine import DecisionFixture, configuration
 
 from review_sensei.decision_diagnostics import DecisionReason, DecisionUnavailable
 from review_sensei.decision_provider import canonical
+from review_sensei.decision_shadow import replay_finalized_shadow, shadow_observation
 from review_sensei.models import ReviewRequest, ReviewResult
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.review_decision import run_decisions
 from review_sensei.review_decision_evidence import PinnedEvidenceExcerpt
+from review_sensei.review_verdict import (
+    ReviewVerdict,
+    comment_admission,
+    comment_selection_digest,
+)
 
 
 def excerpt(path, text, line=1, kind="caller"):
@@ -185,6 +191,78 @@ class IntegratedDecisionTests(unittest.TestCase):
             (s.calls, row["dispatch_reason"], row["dispatch_state"]),
             (0, "deadline_exceeded", "never_sent"),
         )
+
+    def test_disabled_fetch_is_missing_evidence_not_a_consumed_round_budget(self):
+        for rounds, reason in ((0, "incomplete_evidence"), (1, "budget_exhausted")):
+            with self.subTest(rounds=rounds):
+                source = Source(
+                    [(excerpt("usage.py", "def consume():\n    return ready()\n"),)]
+                )
+                decision = SequenceDecisions(["insufficient_evidence"] * (1 + rounds))
+                result = self.execute(
+                    source=source,
+                    decisions=decision,
+                    settings=configuration(
+                        verdict_mode="enforce", max_evidence_fetch_rounds=rounds
+                    ),
+                )
+                receipt = result.decision_pass
+                row = receipt["candidates"][0]
+                self.assertEqual(
+                    (result.review_status, row["reason"]), ("partial", reason)
+                )
+                self.assertEqual(
+                    (source.calls, receipt["evidence_fetch_calls"]), (rounds, rounds)
+                )
+                self.assertEqual(len(decision.requests), 1 + rounds)
+
+    def test_detached_shadow_holds_unselected_obligations_even_if_selected_work_is_complete(
+        self,
+    ):
+        for selected in ((), (CLAIM,)):
+            for blocker, human in (
+                (False, False),
+                (True, False),
+                (False, True),
+                (True, True),
+            ):
+                with self.subTest(
+                    selected=bool(selected), blocker=blocker, human=human
+                ):
+                    primary = ReviewResult(
+                        "Complete.",
+                        selected,
+                        "fixture",
+                        review_status="complete",
+                        review_verdict=ReviewVerdict(
+                            policy_digest="c" * 64,
+                            selected_comments_sha256=comment_selection_digest(selected),
+                            selected_admission=comment_admission(selected),
+                            unselected_blocking_defect=blocker,
+                            unselected_human_decision=human,
+                        ),
+                    )
+                    outcome = replay_finalized_shadow(
+                        request=ReviewRequest(diff=DIFF, head_sha=HEAD),
+                        primary_result=primary,
+                        settings=configuration(verdict_mode="shadow"),
+                        decision_provider=SequenceDecisions(
+                            ["supported"] * len(selected)
+                        ),
+                        review_provider=Verifier(),
+                        primary_complete=True,
+                        unresolved_carried_blockers=False,
+                    )
+                    obs = shadow_observation(outcome, unresolved_carried_blockers=False)
+                    self.assertEqual(outcome.decision_pass["status"], "complete")
+                    expected = (
+                        "hold"
+                        if blocker or human
+                        else "request_changes"
+                        if selected
+                        else "approve"
+                    )
+                    self.assertEqual(obs["proposed_verdict"], expected)
 
     def test_shadow_off_and_shadow_real_pass_use_same_legacy_config_and_no_fetch(self):
         source = Source([])

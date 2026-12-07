@@ -55,14 +55,19 @@ class PinnedSourceDecisionEvidenceFetcher:
         paths: Iterable[str],
         validate_head: Callable[[], bool],
         allowed_paths: Sequence[str] = ("**",),
+        exact_paths: frozenset[str] | None = None,
     ) -> None:
         self.head_sha = head_sha
         self.read = read
         self.validate_head = validate_head
         self.allowed_paths = tuple(allowed_paths)
-        self.paths = tuple(
-            sorted(set(p for p in paths if _allowed(p, self.allowed_paths)))
-        )[:4000]
+        self.exact_paths = exact_paths
+        self.paths = tuple(sorted({p for p in paths if self._allows(p)}))[:4000]
+
+    def _allows(self, path: str) -> bool:
+        return (self.exact_paths is None or path in self.exact_paths) and _allowed(
+            path, self.allowed_paths
+        )
 
     def fetch(
         self,
@@ -78,7 +83,7 @@ class PinnedSourceDecisionEvidenceFetcher:
         if (
             head_sha != self.head_sha
             or head_sha != covered_evidence_index.head_sha
-            or not _allowed(c.path, self.allowed_paths)
+            or not self._allows(c.path)
             or not self.validate_head()
             or min(remaining_review_budget.bytes, remaining_finding_budget.bytes) <= 0
         ):
@@ -177,9 +182,9 @@ class PinnedSourceDecisionEvidenceFetcher:
             [f"tests/{test_filename}", str(origin.parent / "tests" / test_filename)]
         )
         paths.extend(p for p in self.paths if p != c.path)
-        candidates = list(
-            dict.fromkeys(p for p in paths if _allowed(p, self.allowed_paths))
-        )[:MAX_READ_PATHS_PER_HOP]
+        candidates = list(dict.fromkeys(p for p in paths if self._allows(p)))[
+            :MAX_READ_PATHS_PER_HOP
+        ]
         excerpts = []
         used = 0
         new_paths: set[str] = set()
@@ -343,6 +348,7 @@ def local_decision_evidence_fetcher(
     base_sha: str | None,
     changed_paths: Iterable[str],
     allowed_paths: Sequence[str] = ("**",),
+    exact_paths: frozenset[str] | None = None,
 ) -> PinnedSourceDecisionEvidenceFetcher | None:
     """Raw CLI input is not authenticated just because it was given a commit ID."""
     if head_sha is None:
@@ -379,4 +385,5 @@ def local_decision_evidence_fetcher(
         validate_head=store.live,
         paths=changed_paths,
         allowed_paths=allowed_paths,
+        exact_paths=exact_paths,
     )

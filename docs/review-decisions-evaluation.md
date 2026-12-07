@@ -124,7 +124,8 @@ and freeze that label file before mapping findings to labels.
   `kind` is `synthetic`, `checker_661`, or `shadow_capture`; never mix cases of
   different provenance. Each case has `binding, eligible, clean_control, inventory`.
   The `binding` has `pr_sha256, base_sha, head_sha, runtime_sha, diff_sha256,
-  primary_sha256, policy_sha256`. Salt the repository/PR pseudonym privately.
+  primary_sha256, policy_sha256, evidence_scope, evidence_scope_sha256`.
+  Salt the repository/PR pseudonym privately.
   Bind the shared policy (including model, eligibility, trusted classification,
   gate/thread snapshot and evaluation revision, excluding only the treatment
   switch). `inventory` lists **all** opaque primary/carried finding identities,
@@ -148,7 +149,9 @@ and freeze that label file before mapping findings to labels.
   settlement round is null, not zero; actual settlement uses 0–3.
   `unprocessed_reason` uses the runtime's closed vocabulary, or null.
   `clearance` is null unless the shadow policy actually applied
-  `disproven_verified` or `optional_carveout`. No free text.
+  `disproven_verified` or `optional_carveout`. No free text. The initial literal-return
+  proof is deliberately narrow; report zero observed clearances as zero, not as
+  proof of broader contradiction handling.
 - **truth.json**: `{manifest_sha256: digest(blind.json), audits: {CASE:
   {diff_sha256, status, blockers}}}`. `status: full_diff` requires an
   independent audit of the complete exact diff; a clean full audit has
@@ -201,10 +204,18 @@ All three file digests and the independently recorded snapshot digest bind exact
 bytes. By default the command checks inputs without resolving credentials or
 calling either provider. Only if the configured route, input and spend are
 authorized, add `--invoke-configured-providers`; an optional
-`--evidence-checkout DIR` must match the pinned head and exact Git diff, and
-limits new corroboration to the changed files. No reviewer/writer credential
-is passed to a provider. The result reports **decision-stage** observations
-only unless you supply the optional native gate facts below. Do not fill the
+`--evidence-checkout DIR` must match the pinned head and exact Git diff.
+With a checkout, `--evidence-scope=changed-only` is the default: newly fetched
+source must be both a literal changed path and within the pinned config's
+allowlist. Without a checkout the effective scope is `none`. Use
+`--evidence-scope=configured` with a pinned checkout only when authorized to
+send evidence from unchanged files: it uses the trusted config's
+`advanced.context.symbol_context.allowed_paths` (or `**` when empty), like
+hosted enforcement. Bounded discovery can read eligible imports and
+conventional tests; it does not search all callers in the repository. No
+reviewer/writer credential is passed to a provider. The result reports
+**decision-stage** observations only unless you supply the optional native
+gate facts below. Do not fill the
 shadow arm's PR verdict from the stage proposal.
 
 **Producing scorer-ready pairs automatically.** Include an optional
@@ -214,7 +225,15 @@ qualification, carried_instances`. Use the real prior live-thread/scope read
 for this head, authenticated numeric repo IDs, and instance digests for open
 carried blockers. Leave thread state null when it has not been established.
 The shared configuration file and these gate facts are included in the common
-pair's policy digest. The inspect-only command returns `frozen_case`: add the
+pair's policy digest. The evidence scope also binds both arms:
+`evidence_scope_sha256` hashes the canonical JSON array
+`[mode, sorted_unique_allowlist, sorted_literal_paths_or_null]` without emitting
+the paths. Configured scope uses null for the literal-path restriction.
+Use identical scope and checkout arguments for inspect and replay. Before
+promotion, match the live trusted allowlist and verify the configured-scope
+binding; a changed-only or no-source run cannot show scope parity. The score
+reports eligible counts by scope. Keep scope modes separate in promotion evidence.
+The inspect-only command returns `frozen_case`: add the
 independently determined `clean_control` flag and use it in the cohort. After
 freezing the cohort, the explicit replay returns `pair`; index it in
 `capture.pairs` under the canonical digest of `frozen_case.binding`. The

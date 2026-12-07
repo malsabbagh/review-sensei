@@ -1528,9 +1528,6 @@ def run_deferred_decision_pass(
                     work=work,
                     evidence_session=session,
                     candidate_namespace=b.batch_id,
-                    finding_classification="validated-inputs-v1"
-                    if context.review_quality == "high-signal"
-                    else None,
                 )
                 updates = [dict(records_by_id[cid]) for cid in cids]
             else:
@@ -1891,7 +1888,7 @@ def run_deferred_decision_pass(
                 else "incomplete",
                 unprocessed_reasons=dict(
                     Counter(
-                        r["dispatch_reason"]
+                        r["dispatch_reason"] or DecisionReason.UNKNOWN.value
                         for r in updated_candidates
                         if r["status"] == "unprocessed"
                     )
