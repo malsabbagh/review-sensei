@@ -211,7 +211,15 @@ class _LocalV6Cluster:
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(raw)))
                 for k, v in (headers or {}).items():
-                    self.send_header(k, v)
+                    raw_k = str(k)
+                    raw_v = str(v)
+                    if "\r" in raw_k or "\n" in raw_k or "\r" in raw_v or "\n" in raw_v:
+                        raise ValueError(
+                            "CRLF characters are not allowed in HTTP headers"
+                        )
+                    safe_k = raw_k.replace("\r", "").replace("\n", "")
+                    safe_v = raw_v.replace("\r", "").replace("\n", "")
+                    self.send_header(safe_k, safe_v)
                 self.end_headers()
                 if raw:
                     self.wfile.write(raw)
@@ -394,6 +402,7 @@ class _LocalV6Cluster:
 
         self.gh_server = _ThreadedHTTPServer(("127.0.0.1", 0), _GitHubCoordHandler)
         ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ssl_ctx.load_cert_chain(certfile=str(cert_pem), keyfile=str(key_pem))
         self.gh_server.socket = ssl_ctx.wrap_socket(
             self.gh_server.socket, server_side=True
