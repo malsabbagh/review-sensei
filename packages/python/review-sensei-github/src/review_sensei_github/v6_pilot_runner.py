@@ -1915,7 +1915,8 @@ class V6PilotRunner:
         )
         # Maintainer commands (e.g. override, accept-coverage-uncertainty) do not set
         # analyze_fresh_pr or review_remaining, and are restricted below to same-head
-        # v6_lease_reconciliation_evidence_invalid holds whose receipts are already clean.
+        # v6_lease_reconciliation_evidence_invalid / v6_lease_slot_continuity_unproved
+        # holds whose receipts are already clean.
         same_head_maintainer_command = (
             config.event == GitHubEventKind.ISSUE_COMMENT
             and resume is None
@@ -1927,7 +1928,11 @@ class V6PilotRunner:
         inspect_held_predecessor = (
             current_state == "HOLD"
             and slot_status.last_reason_code
-            in {"v6_lease_hold", "v6_lease_reconciliation_evidence_invalid"}
+            in {
+                "v6_lease_hold",
+                "v6_lease_reconciliation_evidence_invalid",
+                "v6_lease_slot_continuity_unproved",
+            }
             and slot_status.owner_head_sha is not None
             and (
                 (
@@ -1945,7 +1950,10 @@ class V6PilotRunner:
                     same_head_maintainer_command
                     and slot_status.owner_head_sha == config.head_sha
                     and slot_status.last_reason_code
-                    == "v6_lease_reconciliation_evidence_invalid"
+                    in {
+                        "v6_lease_reconciliation_evidence_invalid",
+                        "v6_lease_slot_continuity_unproved",
+                    }
                 )
             )
         )
@@ -2322,7 +2330,10 @@ class V6PilotRunner:
                         slot_status.last_reason_code == "v6_lease_hold"
                         or (
                             slot_status.last_reason_code
-                            == "v6_lease_reconciliation_evidence_invalid"
+                            in {
+                                "v6_lease_reconciliation_evidence_invalid",
+                                "v6_lease_slot_continuity_unproved",
+                            }
                             and takeover_recon.reconciliation_outcome
                             in {
                                 "clean_receipts",
@@ -2382,13 +2393,20 @@ class V6PilotRunner:
                             else anchor_comment_id
                         )
                     )
+                    continuity_hold_revokes_on_resolve = (
+                        slot_status.last_reason_code
+                        == "v6_lease_slot_continuity_unproved"
+                        and resolve_cid is not None
+                    )
                     if (
                         (
                             resolve_cid is None
                             and not stale_head_orphaned_recovery
                             and not ownerless_evidence_invalid_recovery
                         )
-                        or not token_cleared
+                        or (
+                            not token_cleared and not continuity_hold_revokes_on_resolve
+                        )
                         or not reconcilable_hold_reason
                         or (hold_cid is None and resolve_anchor_cid is None)
                         or reconciled_head_sha != slot_status.owner_head_sha
@@ -2423,6 +2441,7 @@ class V6PilotRunner:
                             diagnostic="v6_lease_slot_continuity_unproved",
                         )
                     current_state = transition.state
+                    token_cleared = True
                 comp = self.coordinator.complete_reconcile(
                     slot_key=slot_key,
                     generation=current_generation,

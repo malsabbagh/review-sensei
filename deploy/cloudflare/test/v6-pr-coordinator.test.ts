@@ -1534,6 +1534,162 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     });
     expect(reconciled.status).toBe(200);
     expect(reconciled.body.state).toBe("IDLE");
+    expect((await store.getSlot(slotKey42))?.owner_comment_id).toBe(9001);
+
+    // Generation 2 acquires ACTIVE while slot.owner_comment_id still holds Gen 1 owner (9001),
+    // then crashes without calling /release.
+    const acq2 = await engine.handleAcquire(env, {
+      oidc_token: "oidc-run-2",
+      pull_request: 42,
+      head_sha: HEAD_SHA_2,
+      capabilities: ["review_publish"],
+      predecessor_anchor_comment_id: 9001,
+    });
+    expect(acq2.status).toBe(200);
+    expect(acq2.body).toMatchObject({ state: "ACTIVE", generation: 2, lease_epoch: 2 });
+    const mac2 = await crypto.signOwnerAttestation({
+      slot_key: slotKey42,
+      generation: 2,
+      lease_epoch: 2,
+      reservation_id: acq2.body.reservation_id,
+      run_id: "20002",
+      run_attempt: 1,
+      pr_head_sha: HEAD_SHA_2,
+      workflow_sha: WORKFLOW_SHA,
+    });
+    provider.comments.set(
+      9002,
+      await buildLedgerComment(crypto, {
+        schema: "reviewsensei:v6:owner:v1",
+        record_id: "rec-owner-2",
+        slot_key: slotKey42,
+        generation: 2,
+        lease_epoch: 2,
+        reservation_id: acq2.body.reservation_id,
+        operation_id: "op-2",
+        run_id: "20002",
+        run_attempt: 1,
+        pr_head_sha: HEAD_SHA_2,
+        workflow_sha: WORKFLOW_SHA,
+        acquired_at: "2026-11-27T00:05:00Z",
+        expires_at: "2026-11-27T01:05:00Z",
+        coordinator_attestation_mac: mac2,
+      }),
+    );
+    provider.runAttempts.set("20002:1", {
+      run_id: "20002",
+      run_attempt: 1,
+      status: "completed",
+      conclusion: "failure",
+      head_sha: HEAD_SHA_2,
+    });
+
+    // Draining crashed Gen 2 with the inherited Gen 1 slot.owner_comment_id (9001) MUST succeed
+    // without triggering v6_lease_slot_continuity_unproved.
+    const drained2Inherited = await engine.handleDrain(env, {
+      oidc_token: "oidc-run-1-att2",
+      slot_key: slotKey42,
+      expected_generation: 2,
+      expected_lease_epoch: 2,
+      predecessor_anchor_comment_id: 9001,
+    });
+    expect(drained2Inherited.status).toBe(200);
+    expect(drained2Inherited.body).toMatchObject({
+      state: "RECONCILING",
+      generation: 2,
+      lease_epoch: 2,
+      token_cleared: true,
+    });
+    expect(provider.calls.revocations).toHaveLength(2);
+
+    // Draining a subsequent crashed Gen 3 using its own attested owner comment (9003) also succeeds,
+    // while passing an unrelated comment ID fails continuity and moves RECONCILING -> HOLD.
+    const reconciled2 = await engine.handleCompleteReconcile(env, {
+      oidc_token: "oidc-run-1-att2",
+      slot_key: slotKey42,
+      generation: 2,
+      reconciliation_outcome: "clean_receipts",
+      reconciliation_evidence: {
+        old_generation: 2,
+        old_owner_comment_id: 9002,
+        intent_resolutions: [],
+      },
+      anchor_comment_id: 9002,
+    });
+    expect(reconciled2.status).toBe(200);
+
+    const acq3 = await engine.handleAcquire(env, {
+      oidc_token: "oidc-run-1-att2",
+      pull_request: 42,
+      head_sha: HEAD_SHA_2,
+      capabilities: ["review_publish"],
+      predecessor_anchor_comment_id: 9002,
+    });
+    expect(acq3.status).toBe(200);
+    const mac3 = await crypto.signOwnerAttestation({
+      slot_key: slotKey42,
+      generation: 3,
+      lease_epoch: 3,
+      reservation_id: acq3.body.reservation_id,
+      run_id: "10001",
+      run_attempt: 2,
+      pr_head_sha: HEAD_SHA_2,
+      workflow_sha: WORKFLOW_SHA,
+    });
+    provider.comments.set(
+      9003,
+      await buildLedgerComment(crypto, {
+        schema: "reviewsensei:v6:owner:v1",
+        record_id: "rec-owner-3",
+        slot_key: slotKey42,
+        generation: 3,
+        lease_epoch: 3,
+        reservation_id: acq3.body.reservation_id,
+        operation_id: "op-3",
+        run_id: "10001",
+        run_attempt: 2,
+        pr_head_sha: HEAD_SHA_2,
+        workflow_sha: WORKFLOW_SHA,
+        acquired_at: "2026-11-27T00:10:00Z",
+        expires_at: "2026-11-27T01:10:00Z",
+        coordinator_attestation_mac: mac3,
+      }),
+    );
+    provider.runAttempts.set("10001:2", {
+      run_id: "10001",
+      run_attempt: 2,
+      status: "completed",
+      conclusion: "failure",
+      head_sha: HEAD_SHA_2,
+    });
+    const drained3Own = await engine.handleDrain(env, {
+      oidc_token: "oidc-run-2",
+      slot_key: slotKey42,
+      expected_generation: 3,
+      expected_lease_epoch: 3,
+      predecessor_anchor_comment_id: 9003,
+    });
+    expect(drained3Own.status).toBe(200);
+    expect(drained3Own.body).toMatchObject({
+      state: "RECONCILING",
+      generation: 3,
+      lease_epoch: 3,
+      token_cleared: true,
+    });
+
+    // Wrong comment ID on RECONCILING Gen 3 must fail continuity and move RECONCILING -> HOLD.
+    const wrongDrain = await engine.handleDrain(env, {
+      oidc_token: "oidc-run-2",
+      slot_key: slotKey42,
+      expected_generation: 3,
+      expected_lease_epoch: 3,
+      predecessor_anchor_comment_id: 9001,
+    });
+    expect(wrongDrain.status).toBe(409);
+    expect(wrongDrain.body.diagnostic).toMatchObject({
+      code: "v6_lease_slot_continuity_unproved",
+    });
+    expect((await store.getSlot(slotKey42))?.state).toBe("HOLD");
   });
 
   it("implements every DELETE /installation/token revocation rule including null-expiry and other-4xx guards", async () => {
@@ -7008,7 +7164,7 @@ describe("v6 resumable Gate 2 reconciliation", () => {
     for (const disallowedReason of [
       "v6_lease_escrow_lost",
       "v6_lease_revocation_uncertain",
-      "v6_lease_slot_continuity_unproved",
+      "v6_lease_clock_untrusted",
     ] as const) {
       const { env, engine, store, slotKey42, ownerCommentId } = await setupHoldlessSlot(
         `op-holdless-reason-${disallowedReason}`,
@@ -7026,6 +7182,56 @@ describe("v6 resumable Gate 2 reconciliation", () => {
       });
       expect(wrongReasonRes.status).toBe(409);
       expect(wrongReasonRes.body.diagnostic).toMatchObject({
+        code: "v6_lease_slot_continuity_unproved",
+      });
+      expect((await store.getSlot(slotKey42))?.state).toBe("HOLD");
+    }
+
+    // 2b. Negative: v6_lease_slot_continuity_unproved cold-start state-loss hold
+    //     (reservation_id === null && slot.owner_comment_id === holdCommentId) and
+    //     mismatched reservation_id MUST reject owner:v1.
+    {
+      const { env, engine, store, slotKey42, ownerCommentId } = await setupHoldlessSlot(
+        "op-holdless-continuity-cold-loss",
+        "v6_lease_hold",
+      );
+      const slot = (await store.getSlot(slotKey42))!;
+      await store.putSlot({
+        ...slot,
+        reservation_id: null,
+        owner_comment_id: ownerCommentId,
+        last_reason_code: "v6_lease_slot_continuity_unproved",
+      });
+      const coldLossRes = await engine.handleResolveHold(env, {
+        oidc_token: "oidc-run-2",
+        slot_key: slotKey42,
+        generation: 1,
+        hold_record_comment_id: ownerCommentId,
+        resolution_kind: "enter_reconcile",
+        anchor_comment_id: ownerCommentId,
+      });
+      expect(coldLossRes.status).toBe(409);
+      expect(coldLossRes.body.diagnostic).toMatchObject({
+        code: "v6_lease_slot_continuity_unproved",
+      });
+      expect((await store.getSlot(slotKey42))?.state).toBe("HOLD");
+
+      await store.putSlot({
+        ...slot,
+        reservation_id: "res-mismatch",
+        owner_comment_id: null,
+        last_reason_code: "v6_lease_slot_continuity_unproved",
+      });
+      const mismatchRes = await engine.handleResolveHold(env, {
+        oidc_token: "oidc-run-2",
+        slot_key: slotKey42,
+        generation: 1,
+        hold_record_comment_id: ownerCommentId,
+        resolution_kind: "enter_reconcile",
+        anchor_comment_id: ownerCommentId,
+      });
+      expect(mismatchRes.status).toBe(409);
+      expect(mismatchRes.body.diagnostic).toMatchObject({
         code: "v6_lease_slot_continuity_unproved",
       });
       expect((await store.getSlot(slotKey42))?.state).toBe("HOLD");
@@ -7216,6 +7422,151 @@ describe("v6 resumable Gate 2 reconciliation", () => {
           ],
         },
         anchor_comment_id: ownerCommentId,
+        head_sha: HEAD_SHA_1,
+      });
+      expect(recDone.status).toBe(200);
+      expect(recDone.body.state).toBe("IDLE");
+    }
+
+    // 6. Positive: Generation 2 slot held with v6_lease_slot_continuity_unproved,
+    //    token_cleared === false, encrypted_escrow intact, and owner_comment_id pointing to Gen 1
+    //    recovers via attested Gen 2 owner:v1, revoking Gen 2 token -> RECONCILING -> IDLE.
+    {
+      const harness = createHarness();
+      const { env, clock, engine, provider, store, slotKey42 } = harness;
+      provider.prBindings.set(42, {
+        head_sha: HEAD_SHA_1,
+        base_repo_id: 987654321,
+        state: "open",
+        head_repo_id: 987654321,
+        is_fork_pr: false,
+      });
+      const op1 = "op-cont-recover-1";
+      const acq1 = await engine.handleAcquire(env, {
+        oidc_token: "oidc-run-1",
+        pull_request: 42,
+        head_sha: HEAD_SHA_1,
+        capabilities: ["review_publish"],
+        operation_id: op1,
+      });
+      expect(acq1.status).toBe(200);
+      const owner1Id = 9821;
+      provider.comments.set(
+        owner1Id,
+        await buildLedgerComment(crypto, {
+          schema: "reviewsensei:v6:owner:v1",
+          record_id: `owner:${op1}:1:1`,
+          slot_key: slotKey42,
+          generation: 1,
+          lease_epoch: 1,
+          reservation_id: acq1.body.reservation_id,
+          operation_id: op1,
+          run_id: "10001",
+          run_attempt: 1,
+          pr_head_sha: HEAD_SHA_1,
+          workflow_sha: WORKFLOW_SHA,
+          acquired_at: new Date(clock.now).toISOString(),
+          expires_at: new Date(clock.now + 3_600_000).toISOString(),
+          coordinator_attestation_mac: acq1.body.coordinator_attestation_mac,
+        }),
+      );
+      expect(
+        (
+          await engine.handleRelease(env, {
+            oidc_token: "oidc-run-1",
+            slot_key: slotKey42,
+            generation: 1,
+            lease_epoch: 1,
+            reservation_id: acq1.body.reservation_id,
+          })
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await engine.handleCompleteReconcile(env, {
+            oidc_token: "oidc-run-1",
+            slot_key: slotKey42,
+            generation: 1,
+            reconciliation_outcome: "clean_receipts",
+            reconciliation_evidence: {
+              old_generation: 1,
+              old_owner_comment_id: owner1Id,
+              intent_resolutions: [],
+            },
+            anchor_comment_id: owner1Id,
+            head_sha: HEAD_SHA_1,
+          })
+        ).status,
+      ).toBe(200);
+
+      const op2 = "op-cont-recover-2";
+      const acq2 = await engine.handleAcquire(env, {
+        oidc_token: "oidc-run-1",
+        pull_request: 42,
+        head_sha: HEAD_SHA_1,
+        capabilities: ["review_publish"],
+        operation_id: op2,
+        predecessor_anchor_comment_id: owner1Id,
+      });
+      expect(acq2.status).toBe(200);
+      const owner2Id = 9822;
+      provider.comments.set(
+        owner2Id,
+        await buildLedgerComment(crypto, {
+          schema: "reviewsensei:v6:owner:v1",
+          record_id: `owner:${op2}:2:2`,
+          slot_key: slotKey42,
+          generation: 2,
+          lease_epoch: 2,
+          reservation_id: acq2.body.reservation_id,
+          operation_id: op2,
+          run_id: "10001",
+          run_attempt: 1,
+          pr_head_sha: HEAD_SHA_1,
+          workflow_sha: WORKFLOW_SHA,
+          acquired_at: new Date(clock.now).toISOString(),
+          expires_at: new Date(clock.now + 3_600_000).toISOString(),
+          coordinator_attestation_mac: acq2.body.coordinator_attestation_mac,
+        }),
+      );
+      const slotGen2 = (await store.getSlot(slotKey42))!;
+      await store.putSlot({
+        ...slotGen2,
+        state: "HOLD",
+        last_reason_code: "v6_lease_slot_continuity_unproved",
+      });
+
+      const enterRec = await engine.handleResolveHold(env, {
+        oidc_token: "oidc-run-2",
+        slot_key: slotKey42,
+        generation: 2,
+        hold_record_comment_id: owner2Id,
+        resolution_kind: "enter_reconcile",
+        anchor_comment_id: owner2Id,
+      });
+      expect(enterRec.status).toBe(200);
+      expect(enterRec.body).toMatchObject({
+        state: "RECONCILING",
+        generation: 2,
+        lease_epoch: 2,
+      });
+      const recSlot = (await store.getSlot(slotKey42))!;
+      expect(recSlot.token_cleared).toBe(true);
+      expect(recSlot.encrypted_escrow).toBeNull();
+      expect(recSlot.owner_comment_id).toBe(owner2Id);
+      expect(provider.calls.revocations).toHaveLength(2);
+
+      const recDone = await engine.handleCompleteReconcile(env, {
+        oidc_token: "oidc-run-2",
+        slot_key: slotKey42,
+        generation: 2,
+        reconciliation_outcome: "clean_receipts",
+        reconciliation_evidence: {
+          old_generation: 2,
+          old_owner_comment_id: owner2Id,
+          intent_resolutions: [],
+        },
+        anchor_comment_id: owner2Id,
         head_sha: HEAD_SHA_1,
       });
       expect(recDone.status).toBe(200);
