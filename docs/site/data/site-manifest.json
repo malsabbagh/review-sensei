@@ -202,7 +202,7 @@
     }
   ],
   "support_snapshot": {
-    "source_commit": "99d4047a17b89323e30eb72de1c339660e1f50c1",
+    "source_commit": "468b005e5e5f675b1596214db4f43e03177b34e5",
     "wheel": {
       "project": "review-sensei",
       "version": "0.9.3",
@@ -211,8 +211,8 @@
     },
     "workflow": {
       "tag": "v6",
-      "tag_object": "c04843abcbd30f7886cdadb9039b1b07d3847e2e",
-      "commit": "99d4047a17b89323e30eb72de1c339660e1f50c1",
+      "tag_object": "c121bf3d49d32af966abc1e23b4f94a32c754374",
+      "commit": "468b005e5e5f675b1596214db4f43e03177b34e5",
       "path": ".github/workflows/review-sensei-v6.yml"
     }
   }
