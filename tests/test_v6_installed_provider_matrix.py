@@ -179,6 +179,7 @@ class _MatrixHarnessMixin(unittest.TestCase):
             (h.tmp / ".reviewsensei.yml").write_text(
                 policy_text if policy_text is not None else _make_policy(route),
                 encoding="utf-8",
+                newline="\n",
             )
             requests: list[dict] = []
 
@@ -266,6 +267,7 @@ class _MatrixHarnessMixin(unittest.TestCase):
         event_path.write_text(
             json.dumps(payload if payload is not None else h._event(kind)),
             encoding="utf-8",
+            newline="\n",
         )
         output = h.tmp / "planning-output"
         if output.exists():
@@ -289,7 +291,10 @@ class _MatrixHarnessMixin(unittest.TestCase):
         }
         with patch.dict(os.environ, env):
             plan_workflow()
-        return dict(line.split("=", 1) for line in output.read_text().splitlines())
+        return dict(
+            line.split("=", 1)
+            for line in output.read_text(encoding="utf-8").splitlines()
+        )
 
     def invoke_v6(
         self,
@@ -309,6 +314,7 @@ class _MatrixHarnessMixin(unittest.TestCase):
         event_path.write_text(
             json.dumps(payload if payload is not None else h._event(kind)),
             encoding="utf-8",
+            newline="\n",
         )
         ref = (
             f"refs/pull/{PR_NUMBER}/merge"
@@ -607,7 +613,7 @@ class InstalledProviderRouteAndCredentialMatrixTests(_MatrixHarnessMixin):
 
         with self.matrix_fixture(ROUTES[0], policy_text=gemini_cfg) as (h, _):
             diff_file = h.tmp / "change.diff"
-            diff_file.write_text(diff_text, encoding="utf-8")
+            diff_file.write_text(diff_text, encoding="utf-8", newline="\n")
             stdout, stderr = io.StringIO(), io.StringIO()
             with (
                 patch("urllib.request.AbstractHTTPHandler.do_open", new=intercept),
@@ -776,7 +782,7 @@ class InstalledPolicyAndLearningMatrixTests(_MatrixHarnessMixin):
                 learnings_dir = h.tmp / ".github" / "review-sensei" / "learnings"
                 learnings_dir.mkdir(parents=True)
                 (learnings_dir / "auth.json").write_text(
-                    json.dumps(APPROVED_LEARNING), encoding="utf-8"
+                    json.dumps(APPROVED_LEARNING), encoding="utf-8", newline="\n"
                 )
                 plan = self.plan_event(h, "pull_request")
                 rc, outcome = self.invoke_v6(
