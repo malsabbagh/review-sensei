@@ -3637,6 +3637,7 @@ class V6RecoveryEngine:
         self.remaining_job_seconds = float(remaining_job_seconds)
         self.now_fn = now_fn
         self.broker_fence_verifier = broker_fence_verifier
+        self._known_owner_comment_ids: dict[tuple[str, int, int, str], int] = {}
         if throttle_ledger is not None:
             self.client.throttle_ledger = throttle_ledger
 
@@ -4238,6 +4239,17 @@ class V6RecoveryEngine:
                 expected_bot_login=request.expected_bot_login,
                 expected_bot_user_id=request.expected_bot_user_id,
             )
+            if isinstance(record, OwnerMarkerRecord) and isinstance(resp.body, Mapping):
+                cid = resp.body.get("id")
+                if type(cid) is int:
+                    self._known_owner_comment_ids[
+                        (
+                            record.slot_key,
+                            record.generation,
+                            record.lease_epoch,
+                            record.reservation_id,
+                        )
+                    ] = cid
         except (_AmbiguousWriteOutcomeError, OSError) as exc:
             raise ReviewInputError(
                 "unconfirmed throttle checkpoint write",
@@ -5120,6 +5132,12 @@ class V6RecoveryEngine:
         owner_marker = request.owner_marker
         if owner_marker is None:
             return None
+        owner_key = (
+            owner_marker.slot_key,
+            owner_marker.generation,
+            owner_marker.lease_epoch,
+            owner_marker.reservation_id,
+        )
         for existing in existing_owners:
             if (
                 existing.slot_key == owner_marker.slot_key
@@ -5127,13 +5145,20 @@ class V6RecoveryEngine:
                 and existing.lease_epoch == owner_marker.lease_epoch
                 and existing.reservation_id == owner_marker.reservation_id
             ):
-                if comment_ids_by_record_id is not None:
-                    return comment_ids_by_record_id.get(existing.record_id)
-                return None
+                cid = (
+                    comment_ids_by_record_id.get(existing.record_id)
+                    if comment_ids_by_record_id is not None
+                    else None
+                )
+                if cid is not None:
+                    self._known_owner_comment_ids[owner_key] = cid
+                return cid
         comment = self._post_publication_record(
             request, guard, prior_hint, owner_marker, "owner_marker"
         )
-        return int(comment["id"])
+        cid = int(comment["id"])
+        self._known_owner_comment_ids[owner_key] = cid
+        return cid
 
     def _post_publication_record(
         self,
@@ -10201,6 +10226,15 @@ class V6RecoveryEngine:
                 if request.generation is not None
                 else None
             )
+            if owner_cid is not None and request.owner_marker is not None:
+                self._known_owner_comment_ids[
+                    (
+                        request.owner_marker.slot_key,
+                        request.owner_marker.generation,
+                        request.owner_marker.lease_epoch,
+                        request.owner_marker.reservation_id,
+                    )
+                ] = owner_cid
 
             matching_hints = [
                 h for h in found_hints if h.operation_id == request.operation_id

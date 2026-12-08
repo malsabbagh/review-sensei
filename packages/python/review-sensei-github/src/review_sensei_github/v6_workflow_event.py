@@ -610,7 +610,7 @@ def resolve_workflow_event(
             or result.get("source") != digest
         ):
             raise refuse("v6_reassessment_queue_unverified")
-        checked = load_v6_reassessment_context(
+        checked_ctx = load_v6_reassessment_context(
             http=http,
             token=token,
             repository=repository,
@@ -619,7 +619,16 @@ def resolve_workflow_event(
             current_mention_digest=digest,
             fair_binding_only=True,
             include_published_reviews=False,
-        ).fair_turn
+        )
+        if "progress" not in assessment and "authority_sha256" in assessment:
+            expected_authority = assessment.get("authority_sha256")
+            if (
+                not isinstance(expected_authority, str)
+                or checked_ctx.authority_sha256 != expected_authority
+            ):
+                raise refuse("v6_reassessment_target_result_unverified")
+            return
+        checked = checked_ctx.fair_turn
         if checked is None or not checked.agrees(result):
             raise refuse("v6_reassessment_queue_unverified")
 
@@ -1021,7 +1030,17 @@ def analyze_mention(
             "provider_calls": outcome.provider_calls,
             "reassessment": {
                 **outcome.to_reassessment_dict(),
-                **({"progress": progress} if progress is not None else {}),
+                **(
+                    {"progress": progress}
+                    if progress is not None
+                    else (
+                        {
+                            "authority_sha256": effective_reassessment_ctx.authority_sha256
+                        }
+                        if effective_reassessment_ctx.authority_sha256 is not None
+                        else {}
+                    )
+                ),
             },
         }
         if outcome.resolved_inline_fingerprints:
