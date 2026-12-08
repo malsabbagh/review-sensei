@@ -28,6 +28,7 @@ from review_sensei_github.v6_recovery_ledger import (
     UnresolvedResultRecord,
     WriteIntentRecord,
     extract_v6_record_markers,
+    record_to_dict,
 )
 from review_sensei_github.v6_workflow_event import plan_workflow
 
@@ -811,6 +812,10 @@ class InstalledPolicyAndLearningMatrixTests(_MatrixHarnessMixin):
                 envelope = unresolved[0].findings_payload[0]
                 if mode == "disabled":
                     self.assertNotIn("learning_proposals", envelope)
+                    self.assertNotIn(
+                        PROPOSED_LEARNING["title"],
+                        json.dumps(record_to_dict(unresolved[0])),
+                    )
                 else:
                     self.assertEqual(
                         [p["title"] for p in envelope["learning_proposals"]],
@@ -980,14 +985,11 @@ class InstalledReadOnlyAndRefusalMatrixTests(_MatrixHarnessMixin):
         with self.matrix_fixture(ROUTES[0]) as (h, requests):
             stale_event = copy.deepcopy(h._event("pull_request"))
             stale_event["pull_request"]["head"]["sha"] = HEAD_B
-            h.pull["head"]["sha"] = HEAD_B
-            # Planner sees HEAD_B; tamper live PR head back to HEAD_A before v6-run? Or pass stale HEAD_A:
-            h.pull["head"]["sha"] = HEAD_A
             with self.assertRaises(Exception) as caught:
                 self.plan_event(h, "pull_request", payload=stale_event)
-            self.assertIn(
+            self.assertEqual(
                 getattr(caught.exception, "diagnostic", ""),
-                {"v6_pr_head_mismatch", "v6_event_binding_invalid"},
+                "v6_event_binding_invalid",
             )
             rc, outcome = self.invoke_v6(h, "pull_request", payload=stale_event)
             self.assertNotEqual(rc, 0)
@@ -995,14 +997,14 @@ class InstalledReadOnlyAndRefusalMatrixTests(_MatrixHarnessMixin):
             self.assert_zero_github_writes(h)
 
         # Mid-run head advance: live PR moves to HEAD_B after analysis, before publication.
+        def _advance_head_mid_run(_req, _body, _prompt) -> None:
+            h.pull["head"]["sha"] = HEAD_B
+            h.pr.head_sha = HEAD_B
+            h.store.live_head_sha = HEAD_B
+
         with self.matrix_fixture(
             ROUTES[0],
-            on_provider_prompt=lambda req, body, prompt: (
-                h.pull["head"].__setitem__("sha", HEAD_B)
-                or setattr(h.pr, "head_sha", HEAD_B)
-                or setattr(h.store, "live_head_sha", HEAD_B)
-                or None
-            ),
+            on_provider_prompt=_advance_head_mid_run,
         ) as (h, requests):
             plan = self.plan_event(h, "pull_request")
             rc, outcome = self.invoke_v6(h, "pull_request", plan_sha=plan["plan_sha"])
@@ -1027,7 +1029,7 @@ class InstalledReadOnlyAndRefusalMatrixTests(_MatrixHarnessMixin):
             (
                 "no_standalone_mention",
                 lambda h: h.source_comment.__setitem__(
-                    "body", "ping @reviewsensei-helper"
+                    "body", "@reviewsensei_extra please review"
                 ),
                 "issue_comment",
             ),
@@ -1039,7 +1041,8 @@ class InstalledReadOnlyAndRefusalMatrixTests(_MatrixHarnessMixin):
                 mutate(h)
                 rc, outcome = self.invoke_v6(h, kind)
                 self.assertNotEqual(rc, 0)
-                self.assertIn("v6_mention_unauthorized", json.dumps(outcome))
+                diag = outcome.get("diagnostic") or outcome.get("stderr", "")
+                self.assertIn("v6_mention_unauthorized", diag)
                 self.assertEqual(requests, [])
                 self.assert_zero_github_writes(h)
                 self.assertEqual(h.store.calls, [])
@@ -1388,10 +1391,54 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 r
                 for c in h.pr.comments
                 for r in extract_v6_record_markers(c["body"])
-                if isinstance(r, CompletionReceiptRecord)
-                and r.github_effect_id == native_replies_before[0]["id"]
+                if isinstance(rec_or_r := r, CompletionReceiptRecord)
+                and rec_or_r.github_effect_id == native_replies_before[0]["id"]
             ]
             self.assertEqual(len(receipts), 1)
+
+    def test_record_ledger_marker_does_not_match_legacy_effect_without_tag(self):
+        from review_sensei_github.v6_recovery_engine import (
+            _effect_tag,
+            _matches_effect_payload,
+        )
+
+        from tests.test_v6_wave2b_integration import APP_ID
+
+        op_id = "v6:17:42:issue_reply:9001"
+        payload_sha = "f" * 64
+        record_comment = {
+            "user": {"type": "Bot", "login": "reviewsensei[bot]"},
+            "performed_via_github_app": {"id": APP_ID},
+            "body": (
+                f"<!-- reviewsensei:v6:record sha256={'0' * 64} "
+                f'payload={{"operation_id":"{op_id}","payload_sha256":"{payload_sha}"}} -->\n'
+                "ReviewSensei saved a ledger record."
+            ),
+        }
+        self.assertFalse(
+            _matches_effect_payload(
+                record_comment,
+                operation_id=op_id,
+                payload_sha256=payload_sha,
+                expected_app_id=APP_ID,
+                expected_bot_login=None,
+                expected_bot_user_id=None,
+            )
+        )
+        tagged_comment = {
+            **record_comment,
+            "body": f"Reply.\n\n{_effect_tag(op_id, payload_sha)}",
+        }
+        self.assertTrue(
+            _matches_effect_payload(
+                tagged_comment,
+                operation_id=op_id,
+                payload_sha256=payload_sha,
+                expected_app_id=APP_ID,
+                expected_bot_login=None,
+                expected_bot_user_id=None,
+            )
+        )
 
 
 if __name__ == "__main__":
