@@ -1,6 +1,6 @@
 {
   "schema_version": "2.0",
-  "last_updated": "2026-12-06",
+  "last_updated": "2026-12-07",
   "release_facts": {
     "version": "0.9.3",
     "tag": "v0.9.3",
@@ -99,7 +99,7 @@
       "credential_ref": "OLLAMA_API_KEY",
       "selection": "opt-in",
       "source_path": "src/review_sensei/providers/decision.py",
-      "wheel_contains_route": false,
+      "wheel_contains_route": true,
       "hosted_route": "eligible",
       "qualification": null,
       "limitation": "Hosted use requires cloud-ollama primary, matching HTTPS origin and secret. Use clef directly, not clef:cloud; a local replay is not hosted qualification."
@@ -131,7 +131,7 @@
       "credential_ref": "OPENAI_API_KEY",
       "selection": "opt-in",
       "source_path": "src/review_sensei/providers/decision.py",
-      "wheel_contains_route": false,
+      "wheel_contains_route": true,
       "hosted_route": "eligible",
       "qualification": null,
       "limitation": "Native OpenAI only: hosted decisions require the official origin and the same named credential as the primary. This does not qualify third-party compatible endpoints."
@@ -179,7 +179,7 @@
       "credential_ref": "GEMINI_API_KEY",
       "selection": "opt-in",
       "source_path": "src/review_sensei/providers/gemini.py",
-      "wheel_contains_route": false,
+      "wheel_contains_route": true,
       "hosted_route": "not-routed",
       "qualification": null,
       "limitation": "CLI generateContent route. No Gemini credential route in this signed GitHub workflow."
@@ -195,24 +195,24 @@
       "credential_ref": "DECISION_GEMINI_KEY",
       "selection": "opt-in",
       "source_path": "src/review_sensei/providers/gemini_decision.py",
-      "wheel_contains_route": false,
+      "wheel_contains_route": true,
       "hosted_route": "not-routed",
       "qualification": null,
       "limitation": "Named CLI credential (example). The signed workflow rejects Gemini for either role before inference."
     }
   ],
   "support_snapshot": {
-    "source_commit": "99d4047a17b89323e30eb72de1c339660e1f50c1",
+    "source_commit": "468b005e5e5f675b1596214db4f43e03177b34e5",
     "wheel": {
       "project": "review-sensei",
-      "version": "0.9.2",
-      "filename": "review_sensei-0.9.2-py3-none-any.whl",
-      "sha256": "e306e2682b0754455ff109f79056217ac96a2101276ef73f277789bb827a8575"
+      "version": "0.9.3",
+      "filename": "review_sensei-0.9.3-py3-none-any.whl",
+      "sha256": "16ff96c9715dd761a4898f918498f9b48bba4ee119245ab19ed3d3a7f8e32557"
     },
     "workflow": {
       "tag": "v6",
-      "tag_object": "c04843abcbd30f7886cdadb9039b1b07d3847e2e",
-      "commit": "99d4047a17b89323e30eb72de1c339660e1f50c1",
+      "tag_object": "c121bf3d49d32af966abc1e23b4f94a32c754374",
+      "commit": "468b005e5e5f675b1596214db4f43e03177b34e5",
       "path": ".github/workflows/review-sensei-v6.yml"
     }
   }

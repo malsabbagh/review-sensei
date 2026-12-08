@@ -85,27 +85,16 @@ A repository can select its backend in a root `.reviewsensei.yml` file.
 ```yaml
 schema: 1
 
-api_request_limit: 512
-
 inference:
   backend: local-ollama
 ```
 
-`api_request_limit` bounds ReviewSensei caller HTTP attempts for one authenticated
-Actions run, across startup, review or conversation work, publication and cleanup.
-OIDC, GitHub reads and writes, and each Worker POST count; a Worker POST counts
-once regardless of its internal fanout. Inference keeps its separate resource
-limits. Checkout, package installation and artifact upload are infrastructure
-outside this allowance.
-
-The default is 512. Positive integers through 9,007,199,254,740,991 are accepted;
-admission requires at least 238 for review/reply or 240 for commands under the
-current finite reservation policy. These minimums do not promise completion.
-Independent pagination, retained-state, output and deadline limits still apply.
-Failed, uncertain and abandoned allocations stay charged. A supported successor
-attempt shares the original run's allowance and must prove predecessor cessation.
-See [the accounting decision](docs/adr/0111-caller-api-work-allowance.md) for the
-recovery and deployment contract.
+Hosted `v6` runs use GitHub-governed, PR-resident recovery
+([ADR 0144](docs/adr/0144-github-governed-recovery.md)) and per-invocation
+`advanced.resources` limits (`max_provider_calls`, `review_deadline_seconds`,
+`timeout_seconds`) rather than a fixed caller HTTP allowance. Legacy `v5`
+(`caller-requests-v2`) callers still honor `api_request_limit` (default `512`;
+see [the accounting decision](docs/adr/0111-caller-api-work-allowance.md)).
 
 Select a backend on the command line when one run needs a different one:
 
@@ -236,10 +225,23 @@ Optional App-identity publication is documented in
 authentication adapter for GitHub App JWTs and installation access tokens; it
 is not a hosted review service, webhook receiver, or durable delivery store.
 
-### GitHub App setup-v5 integration
+### GitHub App v6 integration (standard)
 
-The optional setup-v5 integration adds a reviewable, generated caller by using
-the operator-managed `v5` git tag as the only update channel:
+Standard GitHub App installations route pull-request reviews through the signed
+`v6` reusable workflow:
+`malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6`.
+Under `v6`, the pull request holds the durable review and recovery ledger
+(findings, intents, receipts, and holds; Actions artifacts remain optional)
+([ADR 0144](docs/adr/0144-github-governed-recovery.md)), bulk reads run on the
+workflow's read-only `GITHUB_TOKEN`, and GitHub mutations plus narrow `O(1)`
+checks stay behind the narrow per-PR `V6PrCoordinator` writer fence
+([ADR 0145](docs/adr/0145-v6-one-writer-per-pr-coordinator.md)), which stores
+only per-PR lease-fencing state, without fixed `v5` read/page ceilings.
+
+### GitHub App setup-v5 integration (legacy compatibility)
+
+Existing `setup-v5` callers and receipt-gated migrations continue using the
+operator-managed `v5` git tag as a legacy compatibility channel:
 `malsabbagh/review-sensei/.github/workflows/review-sensei-run.yml@v5`.
 The Worker validates the tag before writing the caller, and the Cloudflare
 broker resolves the same tag at capability exchange time and checks the
@@ -646,11 +648,18 @@ requests unless `--api-key-env` names it.
 
 ## Providers
 
-The core registry adapters are `ollama`, `openai-compatible`,
-`openrouter`, `gemini`, and the `fixture` test seam. Canonical backends — `local-ollama`,
-`cloud-ollama`, `openai-compatible`, `openrouter`, `gemini`, and `fixture` — are what
-`--provider`, `REVIEWSENSEI_PROVIDER`, and inference configuration name.
-The core CLI accepts independent selections for [Gemini review and native decisions](docs/gemini.md).
+Local Ollama (`qwen3.5:4b`) is the default CLI primary reviewer. The core
+registry adapters are `ollama`, `openai-compatible`, `openrouter`, `gemini`,
+and the `fixture` test seam. Canonical backends — `local-ollama`,
+`cloud-ollama`, `openai-compatible`, `openrouter`, `gemini`, and `fixture` — are
+what `--provider`, `REVIEWSENSEI_PROVIDER`, and inference configuration name.
+Decision providers (`local-ollama`, `cloud-ollama` `clef`, `openai-compatible`,
+`openrouter`, and `gemini`) are opt-in
+([`docs/review-decisions.md`](docs/review-decisions.md)); `clef` is enabled only
+in this repository's `.reviewsensei.yml`. For `gemini`, both primary review and
+native decision roles are available in the core CLI
+([`docs/gemini.md`](docs/gemini.md)) and are `not-routed` in the current signed
+`v6` GitHub workflow snapshot.
 Operator defaults, workflow modes, named profiles, credentials, and hosted
 OpenRouter allowlists are documented in [`docs/installation.md`](docs/installation.md).
 The release-aware public matrix lives at
@@ -684,10 +693,12 @@ network egress path for Ollama deployments.
 
 ## GitHub integration
 
-The setup-v5 caller follows the operator-managed `v5` public git tag. Its
-current workflow requires the exact core package from PyPI and permits a
-fallback to its own source for an unavailable hosted package. The v6 runner
-builds both wheels from its executing workflow commit. See the
+Standard GitHub App installs use the signed `v6` runner
+(`.github/workflows/review-sensei-v6.yml@v6`), which installs or builds the
+verified packages from its executing workflow commit. The legacy `setup-v5`
+caller follows the operator-managed `v5` public git tag (`@v5`), requires the
+exact core package from PyPI, and falls back to its own source only on
+package-not-found. See the
 [workflow installation contract](docs/installation.md#github-workflow-example).
 Setup creates no repository variables and
 manages 3 generated files: the caller, the uninstall workflow, and the root

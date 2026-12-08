@@ -48,8 +48,9 @@ class SiteEvidenceTests(unittest.TestCase):
             workflow_commit=self.data["support_snapshot"]["workflow"]["commit"],
             config_sha256="b" * 64,
         )
+        # Mismatched wheel presence is rejected first.
         row.update(
-            wheel_contains_route=True,
+            wheel_contains_route=False,
             hosted_route="eligible",
             deployment=obs,
             qualification=obs,
@@ -58,9 +59,31 @@ class SiteEvidenceTests(unittest.TestCase):
             validate_module.SiteManifestError, "wheel registry"
         ):
             validate_module.validate_site_manifest(self.data)
-        row.update(wheel_contains_route=None)
-        with self.assertRaisesRegex(validate_module.SiteManifestError, "signed runner"):
-            validate_module.validate_site_manifest(self.data)
+        # With the genuine 0.9.3 wheel state (True) or Unverified (None),
+        # forged hosted eligibility and fabricated observations still fail closed.
+        for wheel_state in (True, None):
+            with self.subTest(wheel_contains_route=wheel_state):
+                row.update(wheel_contains_route=wheel_state)
+                with self.assertRaisesRegex(
+                    validate_module.SiteManifestError, "signed runner"
+                ):
+                    validate_module.validate_site_manifest(self.data)
+        # Even on a genuinely wheel-present and hosted-eligible route,
+        # fabricated deployment/qualification records fail closed.
+        eligible_data = copy.deepcopy(self.data)
+        eligible_row = eligible_data["providers"][0]
+        eligible_obs = {field: eligible_row[field] for field in proof.IDENTITY}
+        eligible_obs.update(
+            run_id=7,
+            run_attempt=1,
+            workflow_commit=eligible_data["support_snapshot"]["workflow"]["commit"],
+            config_sha256="b" * 64,
+        )
+        eligible_row.update(deployment=eligible_obs, qualification=eligible_obs)
+        with self.assertRaisesRegex(
+            validate_module.SiteManifestError, "installed deployment"
+        ):
+            validate_module.validate_site_manifest(eligible_data)
 
     def test_snapshot_and_borrowed_routes_rejected_even_without_qualification(self):
         for surface, key, val in (
