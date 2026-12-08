@@ -1180,12 +1180,34 @@ def load_v6_reassessment_context(
                 and f.concern_fingerprint not in prior_cleared
             )
 
+        pending_confirmations: list[tuple[_LedgerPosition, set[str]]] = []
+        stop_position: _LedgerPosition | None = None
+
+        def drain_confirmations(before: _LedgerPosition | None) -> None:
+            remaining: list[tuple[_LedgerPosition, set[str]]] = []
+            for pos, fps in pending_confirmations:
+                if before is None or pos < before:
+                    prior_cleared.update(fps)
+                else:
+                    remaining.append((pos, fps))
+            pending_confirmations[:] = remaining
+
         for mention_position, m_rec in mention_records:
+            drain_confirmations(mention_position)
             entry = m_rec.findings_payload[0]
-            if mention_position <= latest_position or (
+            if mention_position <= latest_position:
+                continue
+            if (
                 current_mention_digest is not None
                 and entry.get("source") == current_mention_digest
             ):
+                if (target_binding_only or fair_binding_only) and delivered.get(
+                    (m_rec.operation_id, m_rec.payload_sha256), no_position
+                ) > mention_position:
+                    # An already-delivered result is validated against the state at
+                    # its own delivery, not subsequent mentions on the same review.
+                    stop_position = mention_position
+                    break
                 # An unfinished operation never retires its own target or moves its own cursor.
                 continue
             confirmation = reassessment_confirmations.get(m_rec.operation_id)
@@ -1231,20 +1253,27 @@ def load_v6_reassessment_context(
                 after = str(marker["visited"][-1])
                 # A delivered turn rotates the queue. Only an activated,
                 # confirmed finding-specific clearance removes any obligation.
-                if confirmed is not None:
-                    prior_cleared.update(
-                        set(block["cleared_fingerprints"])
-                        & set(confirmed.reassessed_human_fingerprints)
+                if confirmation is not None and confirmed is not None:
+                    pending_confirmations.append(
+                        (
+                            confirmation[0],
+                            set(block["cleared_fingerprints"])
+                            & set(confirmed.reassessed_human_fingerprints),
+                        )
                     )
                 continue
-            prior_cleared.update(
-                _cleared_fingerprints_from_mention_record(
-                    m_rec,
-                    head_sha=head_sha,
-                    current_authority_sha256=authority_sha256,
-                    targeted_confirmation=confirmed,
-                )
+            cleared_from_record = _cleared_fingerprints_from_mention_record(
+                m_rec,
+                head_sha=head_sha,
+                current_authority_sha256=authority_sha256,
+                targeted_confirmation=confirmed,
             )
+            if cleared_from_record:
+                if confirmation is not None and confirmed is not None:
+                    pending_confirmations.append((confirmation[0], cleared_from_record))
+                else:
+                    prior_cleared.update(cleared_from_record)
+        drain_confirmations(stop_position)
         pending_findings = active()
         if (
             target is None
