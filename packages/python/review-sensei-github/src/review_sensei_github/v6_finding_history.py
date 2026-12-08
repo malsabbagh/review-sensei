@@ -504,13 +504,15 @@ def _reconstruct_partitioned_unresolved_record(
     if not isinstance(producer, str) or not producer:
         return None
 
-    parts_by_id = {
-        part.record_id: part
+    matching_parts = [
+        part
         for part in result_parts
         if part.operation_id == manifest_rec.operation_id
         and part.pr_head_sha == manifest_rec.pr_head_sha
         and part.payload_sha256 == manifest_rec.payload_sha256
-    }
+    ]
+    part_counts = Counter(part.record_id for part in matching_parts)
+    parts_by_id = {part.record_id: part for part in matching_parts}
     manifest_parts = manifest_dict.get("parts")
     if not isinstance(manifest_parts, list) or len(manifest_parts) != len(
         manifest_rec.part_record_ids
@@ -534,7 +536,11 @@ def _reconstruct_partitioned_unresolved_record(
             return None
         storage_id = manifest_ref.get("storage_id")
         part_rec = parts_by_id.get(part_rec_id)
-        if not isinstance(storage_id, str) or part_rec is None:
+        if (
+            not isinstance(storage_id, str)
+            or part_rec is None
+            or part_counts.get(part_rec_id, 0) != 1
+        ):
             return None
         if part_rec.part_index != idx or part_rec.part_count != len(
             manifest_rec.part_record_ids
