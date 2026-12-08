@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -644,6 +645,7 @@ class V6MultipartScaleQualificationTests(unittest.TestCase):
                         }
                     ),
                     text=True,
+                    encoding="utf-8",
                     capture_output=True,
                     check=True,
                     timeout=30,
@@ -1460,13 +1462,17 @@ class V6MultipartScaleQualificationTests(unittest.TestCase):
                 accepted_result_sha256=canonical_sha256(payloads),
                 baseline_digest=inv_sha,
             )
-            expired_path = store.save(expired_bundle)
-            clock[0] = base_now + timedelta(seconds=3601)
-            active_path = store.save(active_bundle)
-            pruned = store.prune_expired()
-            self.assertEqual(pruned, (expired_path,))
-            self.assertFalse(expired_path.exists())
-            self.assertTrue(active_path.exists())
+            if os.name == "posix":
+                expired_path = store.save(expired_bundle)
+                clock[0] = base_now + timedelta(seconds=3601)
+                active_path = store.save(active_bundle)
+                pruned = store.prune_expired()
+                self.assertEqual(pruned, (expired_path,))
+                self.assertFalse(expired_path.exists())
+                self.assertTrue(active_path.exists())
+            else:
+                with self.assertRaises(ReviewInputError):
+                    store.save(expired_bundle)
 
     def test_preflight_refuses_multipart_write_when_mutation_bound_insufficient_without_partial_posts(
         self,
