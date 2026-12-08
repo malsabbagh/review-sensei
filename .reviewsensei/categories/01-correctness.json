@@ -1,0 +1,17 @@
+{
+  "id": "correctness",
+  "title": "Correctness",
+  "focus": [
+    "Broken control flow, invalid assumptions, and incorrect results",
+    "Boundary conditions, error handling, and data integrity"
+  ],
+  "applies_to": ["**"],
+  "context": {
+    "documents": [
+      {
+        "path": "docs/architecture/rules/core-boundaries-and-contracts.md",
+        "required": true
+      }
+    ]
+  }
+}

@@ -1,0 +1,22 @@
+# Security, Credentials, and Broker Boundaries
+
+- **Untrusted PR head isolation:** Never execute PR head code, interpolate untrusted refs, titles, paths, or comment text into shell commands, or load `.reviewsensei.yml`, stages, categories, or learnings from the PR head. Policy, backend, model, credential names, and GitHub rules come exclusively from the resolved trusted default-branch commit (`policy_root`).
+- **Workflow & Action supply-chain rules (ADR 0009, ADR 0011):**
+  - Default workflow permissions MUST stay `contents: read` (plus `id-token: write` only where OIDC token exchange is required).
+  - Third-party GitHub Actions MUST be pinned to exact 40-hex commit SHAs with a release-tag comment.
+  - `review-sensei prepare-diff` (`src/review_sensei/workflow.py`) validates `base_ref`, `head_ref`, `head_repository`, and `review_sensei_version` before `git`, uses list `argv`, and writes bounded triple-dot diffs without checking out or executing head commits.
+  - Fork PRs MUST be rejected before any OIDC exchange, broker call, or write job.
+- **OIDC & token broker isolation (`oidc.py`, `broker.py`, `broker_client.py`):**
+  - The broker is strictly an issuance-only boundary. It MUST NOT accept, persist, or forward diffs, prompts, source code, review prose, or provider output.
+  - Verify Actions OIDC identity, repository/PR scope, and installation state; reject forks, suspended/missing installations, HTTP redirects, and mismatched receipts.
+  - Enforce bounded upstream timeouts and abort I/O on deadline; never replay `POST` requests blindly; emit allowlisted non-secret diagnostics only.
+- **Cloudflare Worker boundary (`deploy/cloudflare/`):**
+  - Optional setup/broker ingress only — NEVER a hosted review engine.
+  - Apply Web Crypto HMAC verification and bounded 128 KiB strict UTF-8 reads over only the three generated setup files.
+  - Preserve static/contract bans on disallowed storage/runtime primitives (`ctx.storage`, `sql.exec`, `DurableObject`, `durable_objects`, `kv_namespaces`, `d1_databases`, `r2_buckets` where prohibited).
+- **Credential & secret hygiene:**
+  - Secrets (`OLLAMA_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, GitHub App private keys, installation tokens) are referenced by environment variable name only, never logged, printed, committed, or embedded in setup PRs, ledger records, or telemetry/GTM `dataLayer`.
+  - Setup migration (`ADR 0021`) touches only the generated setup paths, uses `force: false`, and fails closed on custom or unknown workflow content.
+- **Provider egress & completion contracts:**
+  - Cloud/remote egress requires explicit configuration opt-in (`inference.backend` / `allow_data_egress` / `allow_custom_endpoint`). Allowlisted endpoints cannot be redirected by dispatch inputs; per-stage `provider_profile` cannot expand a local run onto a remote endpoint.
+  - Production providers (`require_completion_metadata=True`) require normal completion, exact model match, and bounded integer token usage; incomplete or length-terminated responses fail closed.

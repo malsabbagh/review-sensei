@@ -746,11 +746,13 @@ class ConfigurationLoadingTests(unittest.TestCase):
 
 class ConfigurationRenderingTests(unittest.TestCase):
     def test_explain_shows_provenance_and_omitted_defaults(self):
-        configuration = parse(GITHUB_CONFIG)
-        resolved = resolve_inference(
-            configuration, environ={"REVIEWSENSEI_MODEL": "deepseek-v4.1-flash:cloud"}
-        )
-        output = render_configuration(configuration, resolved, explain=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            configuration = parse(GITHUB_CONFIG, root=Path(tmp))
+            resolved = resolve_inference(
+                configuration,
+                environ={"REVIEWSENSEI_MODEL": "deepseek-v4.1-flash:cloud"},
+            )
+            output = render_configuration(configuration, resolved, explain=True)
         self.assertIn("effective inference:", output)
         self.assertIn(
             "backend: cloud-ollama [.reviewsensei.yml inference.backend]", output

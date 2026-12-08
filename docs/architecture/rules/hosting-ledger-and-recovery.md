@@ -1,0 +1,21 @@
+# Hosting, PR Ledger, and Recovery Invariants
+
+- **Single merge authority (ADR 0057):** One head-bound `ReviewSensei` GitHub check run is the sole merge-gate enforcement authority. PR reviews MUST stay `COMMENT` (never `REQUEST_CHANGES` for enforcement, never dismiss reviews, never call merge or auto-merge endpoints, never request Administration permission or modify branch protection).
+- **Approval gating (ADR 0032, ADR 0034):** `github.reviews: auto-approve` emits `APPROVE` only when an eligible exact-head PR has a complete, qualified review with zero unresolved ReviewSensei roots classified blocking (explicit `blocking: true` or critical/high severity when omitted). Always preserve human comments and resolutions; `resolve` acts only on verified ReviewSensei-authored inline roots after exact-head GraphQL verification.
+- **Transaction & session ledger (ADR 0047, ADR 0052, ADR 0094, ADR 0098):**
+  - One reservation, one checkpoint, and one finite caller HTTP budget (`api_request_limit`) cover reads, writes, and broker calls.
+  - Ledger records store only bounded repository/PR/base/head/policy/evidence digests, phase, generation, and counters — NEVER diffs, prompts, credentials, or raw result bodies.
+  - Intent precedes data. Unknown or incomplete writes hold without silent recreation or budget refund; unconfirmed writes require complete owned readback before recovery or retry.
+  - Missing, malformed, foreign, conflicting, or future-version ledger records fail closed without resetting state or inventing approval.
+- **V6 coordinator & writer ownership:**
+  - Retain exclusive writer ownership fences; on definitive mint refusal, retain the last issued owner's fence and retry unissued generations with a fresh fence.
+  - Revalidate live repository, numeric repository/actor id, PR base/head SHAs, and exact-head eligibility before every mutation; close/merge races write nothing.
+- **Coverage, baselines & finding lifecycle (ADR 0046, ADR 0048, ADR 0055):**
+  - Run merge-focused blocker admission before any GitHub review/check write.
+  - Partial or fallback reviews MUST NOT replace a completed baseline, overwrite cache authority, close omitted prior findings, or authorize incremental reuse (`review-partial` blocks automatic approval).
+  - Unverified candidate findings never become published findings; every retained inline comment is revalidated against the exact reviewed diff snapshot before posting.
+- **Publication bounds & recovery (ADR 0093, ADR 0097):**
+  - Writers default to at most 64 findings (250 only under trusted `github.publication_inventory: complete` after reader-first compatibility); refuse overflow without silent truncation.
+  - Validate summary against `max_summary_bytes`, inline comments against `max_comment_body_bytes`, and complete framed reviews against the 65,536-byte transport ceiling.
+  - Opt-in recovery binds exact trusted policy, base/head diff, and prior baseline, skips provider credentials/inference, and verifies complete owned readback.
+- **Learning PR reconciliation (`learning_pr.py`, ADR 0026):** One ReviewSensei-owned draft PR per source PR; hash-bound provenance markers/trailers; latest-base non-force refreshes; manually edited, closed, or fork-owned artifacts fail closed.
