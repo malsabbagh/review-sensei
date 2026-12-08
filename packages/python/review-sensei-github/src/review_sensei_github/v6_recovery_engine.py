@@ -14,7 +14,7 @@ import json
 import os
 import re
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -2823,13 +2823,15 @@ def _reconstruct_partitioned_result(
     expected_binding = _evidence_binding_for_request(
         request, pr_head_sha=manifest_rec.pr_head_sha
     )
-    parts_by_record_id = {
-        part.record_id: part
+    matching_parts = [
+        part
         for part in result_parts
         if part.operation_id == manifest_rec.operation_id
         and part.pr_head_sha == manifest_rec.pr_head_sha
         and part.payload_sha256 == manifest_rec.payload_sha256
-    }
+    ]
+    part_counts = Counter(part.record_id for part in matching_parts)
+    parts_by_record_id = {part.record_id: part for part in matching_parts}
     manifest_dict = _to_json_compatible(manifest_rec.manifest)
     manifest_parts = (
         manifest_dict.get("parts") if isinstance(manifest_dict, Mapping) else None
@@ -2857,9 +2859,13 @@ def _reconstruct_partitioned_result(
             )
         storage_id = manifest_part_ref.get("storage_id")
         part_rec = parts_by_record_id.get(part_rec_id)
-        if not isinstance(storage_id, str) or part_rec is None:
+        if (
+            not isinstance(storage_id, str)
+            or part_rec is None
+            or part_counts.get(part_rec_id, 0) != 1
+        ):
             raise ReviewInputError(
-                f"missing result part {part_rec_id!r} referenced by manifest",
+                f"missing or duplicate result part {part_rec_id!r} referenced by manifest",
                 diagnostic="corrupted_pr_unresolved_result_digest",
             )
         if part_rec.part_index != idx or part_rec.part_count != len(

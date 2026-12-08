@@ -2989,14 +2989,13 @@ def _load_verified_v6_review_envelope(
                     key = (rec.operation_id, rec.payload_sha256, rec.record_id)
                     part_positions[key] = idx
                     comment_id = comment.get("id")
-                    if (
-                        type(comment_id) is int
-                        and comment_id > 0
-                        and canonical_sha256(_to_json_compatible(rec.part_payload))
-                        == rec.part_sha256
-                    ):
+                    if type(comment_id) is int and comment_id > 0:
                         physical_parts.setdefault(key, []).append(comment_id)
-                        result_parts.append(rec)
+                        if (
+                            canonical_sha256(_to_json_compatible(rec.part_payload))
+                            == rec.part_sha256
+                        ):
+                            result_parts.append(rec)
                 elif (
                     isinstance(rec, ResultManifestRecord)
                     and rec.pr_head_sha == head_sha
