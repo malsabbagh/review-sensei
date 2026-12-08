@@ -223,7 +223,7 @@ function setupMarkerVersion(content: string): number | null {
 
 // Both channels previously wrote these exact root configs on fresh installs.
 const PREVIOUS_FULL_CONFIG_SHA256 = "51475979c1354e5f6c5b0c4aad6350345d63d12023ed2f8b364ed6b4ee689bc6";
-const PREVIOUS_FULL_CONFIG_SHA256S = new Set([
+export const PREVIOUS_FULL_CONFIG_SHA256S = new Set([
   PREVIOUS_FULL_CONFIG_SHA256,
   // Starter v5 root config before adding review_deadline_seconds: 600.
   "186640f3a23648e779dee8c14ba65c3df384f4f432d99bc7885bd4fd56fe7366",

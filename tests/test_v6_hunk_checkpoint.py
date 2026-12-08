@@ -523,7 +523,7 @@ class HunkCheckpointTests(_Wave2BHarness):
                     (call.get("body") or {}).get("body", "")
                 )
             ):
-                self.now += 125
+                self.now += 605
             return response
 
         original = self.pr.handle_app
@@ -551,8 +551,8 @@ class HunkCheckpointTests(_Wave2BHarness):
         def timed_service_run(service, request, *args, **kwargs):
             result = original_service_run(service, request, *args, **kwargs)
             if self.bad and result.result and result.result.review_status == "partial":
-                # Spend 70s of the 120s deadline before the throttle pause (50s left).
-                self.now += 70
+                # Spend 550s of the 600s deadline before the throttle pause (50s left).
+                self.now += 550
             elif not self.bad and self.seen and self.seen[-1] == {37}:
                 # Sibling batch {37} on wake consumes post_wake_delay seconds.
                 self.now += post_wake_delay
@@ -570,7 +570,7 @@ class HunkCheckpointTests(_Wave2BHarness):
                     status,
                     {
                         "X-RateLimit-Remaining": "10",
-                        "X-RateLimit-Reset": str(int(start) + 670),
+                        "X-RateLimit-Reset": str(int(start) + 1150),
                     },
                     body,
                 )
@@ -621,8 +621,8 @@ class HunkCheckpointTests(_Wave2BHarness):
         self.assertEqual((rc, completed["status"]), (0, "completed"), completed)
         self.assertEqual(waits, [600])
         self.assertEqual(after_wake, [{37}, {35, 36}])
-        # 120s original deadline - 70s spent before pause = 50s remaining after wake at start+670.
-        expected_deadline_ms = int((start + 720) * 1000)
+        # 600s original deadline - 550s spent before pause = 50s remaining after wake at start+1150.
+        expected_deadline_ms = int((start + 1200) * 1000)
         self.assertEqual(
             [ms for _, ms in wake_windows],
             [expected_deadline_ms, expected_deadline_ms],
@@ -644,7 +644,7 @@ class HunkCheckpointTests(_Wave2BHarness):
         )
         self.assertEqual(waits, [600])
         # Only sibling {37} ran on wake; {35, 36} was blocked by the remaining 50s deadline
-        # even though 60s < 120s full timeout.
+        # even though 60s < 600s full timeout.
         self.assertEqual(after_wake, [{37}])
         waiting, claim = self.records(GitHubThrottleCheckpoint)
         self.assertEqual(claim, replace(waiting, claimed=True))
