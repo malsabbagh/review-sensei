@@ -82,7 +82,7 @@ sequenceDiagram
             Host->>Engine: Configured stages and bounded change/chunks
             loop Active stages in filename order
                 Engine->>Model: One prompt for the stage's active lenses
-                Note over Engine,Model: Default run: 8 calls, 120 s<br/> 1 MiB prompt/output per call
+                Note over Engine,Model: Default run: 8 calls, 600 s<br/> 1 MiB prompt/output per call
                 Model-->>Engine: Structured output or failure
                 Engine->>Engine: Validate<br/> bounded correction<br/> aggregate and deduplicate
             end
@@ -262,7 +262,7 @@ sequenceDiagram
     Host->>Planner: Pending finding requirements and shared run budget
     Planner->>Planner: Pack complete path groups and serialize actual prompts
     Note over Planner: Preferred diff 128 KiB<br/> prompt 256 KiB, unqualified cap 48 KiB
-    loop Admitted batches within 8 total dispatches and 120 s
+    loop Admitted batches within 8 total dispatches and 600 s
         Planner->>Model: Dedicated assessment prompt<br/> normally at most 4 findings
         Model-->>Planner: Decisions and citations<br/> response at most 16 KiB
         Planner->>Planner: Validate assigned identities, source and exact-path evidence
@@ -362,7 +362,7 @@ library-tightenable, not repository YAML knobs.
 | Ordinary diff | 1 MiB, 50,000 lines, 500 files, 5,000 hunks | `ReviewLimits`, library downward only; malformed/oversized input rejected |
 | Orchestrated total change | 8 MiB, 400,000 lines, 4,000 files, 40,000 hunks; 8 chunks/calls | `TotalWorkBudget`, downward only; direct CLI `--orchestrate-large-changes` or unified mode enables routing, without raising ceilings |
 | Core prompt / raw provider response | Public 4 MiB / 1 MiB | Library downward only; default `ResourceBudget` admits 1 MiB prompt and 1 MiB output per call |
-| Run resources | 8 dispatches; 2 transport retries; 2 structural retries; 120,000 ms | Shared tracked allowance; ordinary stage allows at most 2 output attempts; provider errors/budget exhaustion do not imply clean review |
+| Run resources | 8 dispatches; 2 transport retries; 2 structural retries; 600,000 ms | Shared tracked allowance; ordinary stage allows at most 2 output attempts; provider errors/budget exhaustion do not imply clean review |
 | Unified preferred batch / totals | 128 KiB diff, 256 KiB prompt; 2 MiB total prompt, 1 MiB total output | `advanced.review_work.*` targets, bounded by public/resource/provider admission |
 | Unified unqualified prompt | 48 KiB for discovery/reassessment | Fixed admission; YAML cannot qualify a model |
 | Unified reassessment response / packing | 16 KiB; normally 4 findings per batch | Fixed response ceiling; output token reservation can reduce packing below 4 |
@@ -375,7 +375,7 @@ library-tightenable, not repository YAML knobs.
 Sources: [ReviewLimits/TotalWorkBudget][limits], [resource tracking][outcomes],
 [work admission and token reservation][budgets], [stage retry/aggregation][service].
 Adapter request timeout (YAML `advanced.resources.timeout_seconds`, default 900 s
-for Ollama, 120 s for OpenRouter) is distinct from the 120 s run admission
+for Ollama, 120 s for OpenRouter) is distinct from the 600 s run admission
 deadline. An in-flight legacy provider call is not interrupted by the tracker;
 unified execution tightens supported adapter timeout/output settings to the
 remaining allowance. YAML timeout has a 3,600 s ceiling, and YAML calls accept
@@ -463,7 +463,7 @@ content or environment interpolation.
 | `advanced.context.symbol_context` | `enabled`, `allowed_paths`, `max_files`, `max_bytes`, `max_depth` | Parsed defaults: disabled; 16 / 131072 / 1. **Normal CLI does not consume this YAML section**; use its explicit symbol-context flags |
 | `advanced.egress` | `allow_data_egress` | Parsed default false; **normal inference does not consume this YAML field**. Explicit endpoint/profile gates still apply |
 | `advanced.large_changes` | `orchestrate` | Parsed default false; **normal CLI requires `--orchestrate-large-changes` or unified mode**, not this YAML value |
-| `advanced.resources` | `timeout_seconds`, `max_provider_calls`, `review_deadline_seconds` | Backend timeout; calls default 8, ceiling 64; whole-review deadline default 120, ceiling 600 seconds, planning included. Direct normal/reply CLI applies the YAML call cap only in unified routes, where it also raises the chunk cap to match; the deadline applies in every route |
+| `advanced.resources` | `timeout_seconds`, `max_provider_calls`, `review_deadline_seconds` | Backend timeout; calls default 8, ceiling 64; whole-review deadline default 600, ceiling 900 seconds, planning included. Direct normal/reply CLI applies the YAML call cap only in unified routes, where it also raises the chunk cap to match; the deadline applies in every route |
 | `advanced.review_work` | `mode`, `batch_diff_bytes`, `batch_prompt_bytes`, `max_total_prompt_bytes`, `max_total_output_bytes` | `legacy`, 131072, 262144, 2097152, 1048576 |
 
 Packaged backend defaults (not this repository's explicit YAML selection):

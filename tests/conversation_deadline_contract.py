@@ -61,7 +61,7 @@ class ConversationDeadlineContractTests(unittest.TestCase):
         )
         self.assertIsInstance(provider.requests[0].timeout_seconds, float)
         self.assertGreater(provider.requests[0].timeout_seconds, 0)
-        self.assertLessEqual(provider.requests[0].timeout_seconds, 120)
+        self.assertLessEqual(provider.requests[0].timeout_seconds, 600)
 
     def test_three_real_adapters_share_deadline_and_limits_across_correction(self):
         for kind in ("ollama", "openai-compatible", "openrouter"):

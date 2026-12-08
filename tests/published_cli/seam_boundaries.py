@@ -30,6 +30,7 @@ def main():
     assert importlib.metadata.version("review-sensei") == a.expected_version
     # scripts/qualify_published_cli.py pins 0.6.23 as the sole historical regression baseline.
     max_calls_ceiling = 32 if a.expected_version == "0.6.23" else 64
+    timeout_ms_ceiling = 600000 if a.expected_version == "0.6.23" else 900000
     a.report.mkdir(parents=True, exist_ok=True)
     rows = []
     inventory = []
@@ -65,7 +66,7 @@ def main():
         if cls is ResourceBudget:
             ceilings.update(
                 max_provider_calls=max_calls_ceiling,
-                timeout_ms=600000,
+                timeout_ms=timeout_ms_ceiling,
                 max_prompt_bytes=4194304,
             )
         for field, default in defaults.items():

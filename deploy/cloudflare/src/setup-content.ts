@@ -1453,7 +1453,9 @@ export function currentConfigFile(channel: SetupChannel = "v5"): string {
     "    # Provider request timeout in seconds\n" +
     "    timeout_seconds: 900\n" +
     "    # Maximum provider calls for one review\n" +
-    "    max_provider_calls: 8\n"
+    "    max_provider_calls: 8\n" +
+    "    # Whole-review wall clock deadline in seconds\n" +
+    "    review_deadline_seconds: 600\n"
   );
 }
 

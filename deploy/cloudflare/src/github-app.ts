@@ -221,8 +221,15 @@ function setupMarkerVersion(content: string): number | null {
   return Number.isSafeInteger(version) ? version : null;
 }
 
-// Both channels previously wrote this exact root config on fresh installs.
+// Both channels previously wrote these exact root configs on fresh installs.
 const PREVIOUS_FULL_CONFIG_SHA256 = "51475979c1354e5f6c5b0c4aad6350345d63d12023ed2f8b364ed6b4ee689bc6";
+const PREVIOUS_FULL_CONFIG_SHA256S = new Set([
+  PREVIOUS_FULL_CONFIG_SHA256,
+  // Starter v5 root config before adding review_deadline_seconds: 600.
+  "186640f3a23648e779dee8c14ba65c3df384f4f432d99bc7885bd4fd56fe7366",
+  // Starter v6 root config before adding review_deadline_seconds: 600.
+  "5b17db2a011851a2903f43247713b871d151fcc135054b8adad3361fdaf4fac9",
+]);
 
 const LEGACY_SHA256: Readonly<Record<string, readonly string[]>> = {
   ".github/workflows/review-sensei-review.yml": [
@@ -268,7 +275,7 @@ async function looksLikeCurrentSetup(
     (file) => file.path === path,
   );
   return canonical?.content === content ||
-    (path === CONFIG_PATH && await sha256Hex(content) === PREVIOUS_FULL_CONFIG_SHA256);
+    (path === CONFIG_PATH && PREVIOUS_FULL_CONFIG_SHA256S.has(await sha256Hex(content)));
 }
 
 function looksLikeManagedV3Setup(path: string, content: string): boolean {
@@ -1318,7 +1325,7 @@ export class GitHubSetupService {
         // Current bytes matched above. Before this update both channels used
         // the v5 renderer for retired imports and the same full starter config.
         const previousMatches = legacyConfig === null
-          ? await sha256Hex(actual) === PREVIOUS_FULL_CONFIG_SHA256
+          ? PREVIOUS_FULL_CONFIG_SHA256S.has(await sha256Hex(actual))
           : actual === importLegacySetupConfiguration(legacyConfig, "v5").content;
         if (!previousMatches) return false;
       }

@@ -75,6 +75,7 @@ advanced:
   resources:
     timeout_seconds: 300
     max_provider_calls: 8
+    review_deadline_seconds: 600
 ```
 
 Inference precedence is CLI `--provider`/`--model`, then environment

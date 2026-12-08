@@ -428,7 +428,9 @@ describe("setup-v4 public boundary", () => {
         "    # Provider request timeout in seconds\n" +
         "    timeout_seconds: 900\n" +
         "    # Maximum provider calls for one review\n" +
-        "    max_provider_calls: 8\n",
+        "    max_provider_calls: 8\n" +
+        "    # Whole-review wall clock deadline in seconds\n" +
+        "    review_deadline_seconds: 600\n",
     );
     expect(files[2].content).not.toContain("auto_approve");
     expect(files[2].content).not.toContain("learning_proposals");
@@ -454,7 +456,9 @@ describe("setup-v4 public boundary", () => {
     const v5 = previous.replace(
       "  large_changes:\n    # Split a large diff into bounded review slices\n    orchestrate: false\n",
       "",
-    );
+    ) +
+      "    # Whole-review wall clock deadline in seconds\n" +
+      "    review_deadline_seconds: 600\n";
     const v6 = v5.replace(
       "# ReviewSensei caller HTTP attempts per authenticated Actions run.\napi_request_limit: 512\n\n",
       "",
@@ -472,6 +476,7 @@ describe("setup-v4 public boundary", () => {
     expect(v6).not.toMatch(/api_request_limit|operation_entry|large_changes|orchestrate/);
     expect(v6).toContain("  # Reply to authorized @reviewsensei (or @sensei) mentions\n  mentions: true\n");
     expect(v6).toContain("    max_provider_calls: 8\n");
+    expect(v6).toContain("    review_deadline_seconds: 600\n");
   });
 });
 

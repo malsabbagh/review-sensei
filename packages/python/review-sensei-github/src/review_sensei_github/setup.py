@@ -129,9 +129,18 @@ def _setup_marker_version(content: str) -> int | None:
         return None
 
 
-# Both channels previously wrote this exact root config on fresh installs.
+# Both channels previously wrote these exact root configs on fresh installs.
 PREVIOUS_FULL_CONFIG_SHA256 = (
     "51475979c1354e5f6c5b0c4aad6350345d63d12023ed2f8b364ed6b4ee689bc6"
+)
+PREVIOUS_FULL_CONFIG_SHA256S = frozenset(
+    {
+        PREVIOUS_FULL_CONFIG_SHA256,
+        # Starter v5 root config before adding review_deadline_seconds: 600.
+        "186640f3a23648e779dee8c14ba65c3df384f4f432d99bc7885bd4fd56fe7366",
+        # Starter v6 root config before adding review_deadline_seconds: 600.
+        "5b17db2a011851a2903f43247713b871d151fcc135054b8adad3361fdaf4fac9",
+    }
 )
 
 LEGACY_SHA256 = {
@@ -192,7 +201,7 @@ def _looks_like_current_setup(
     return expected.get(path) == content or (
         path == CONFIG_PATH
         and hashlib.sha256(content.encode("utf-8")).hexdigest()
-        == PREVIOUS_FULL_CONFIG_SHA256
+        in PREVIOUS_FULL_CONFIG_SHA256S
     )
 
 
@@ -1875,6 +1884,8 @@ def _current_config_file() -> str:
         "    timeout_seconds: 900\n"
         "    # Maximum provider calls for one review\n"
         "    max_provider_calls: 8\n"
+        "    # Whole-review wall clock deadline in seconds\n"
+        "    review_deadline_seconds: 600\n"
     )
 
 
