@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import ast
+import re
 import tomllib
 import unittest
+from collections.abc import Iterable
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,6 +20,48 @@ HOSTED = (
     / "review_sensei_github"
 )
 FORBIDDEN = ("review_sensei_github", "review_sensei.hosting")
+_DEP_NAME_RE = re.compile(r"^\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(.*)$")
+_REQ_PIN_RE = re.compile(r"^cryptography==(\d+(?:\.\d+)*)\s*$")
+_CLAUSE_RE = re.compile(r"^(>=|<=|!=|==|>|<)\s*(\d+(?:\.\d+)*)\s*$")
+
+
+def _parse_dependency(spec: str) -> tuple[str, str]:
+    match = _DEP_NAME_RE.match(spec)
+    if match is None:
+        raise AssertionError(f"invalid dependency specifier: {spec!r}")
+    normalized = re.sub(r"[-_.]+", "-", match.group(1)).lower()
+    version_spec = match.group(2).split(";", 1)[0].strip()
+    return normalized, version_spec
+
+
+def _dependency_names(dependencies: Iterable[str]) -> set[str]:
+    return {_parse_dependency(spec)[0] for spec in dependencies}
+
+
+def _specifier_matches(version_text: str, spec_text: str) -> bool:
+    if not spec_text:
+        return False
+    raw_version = tuple(int(part) for part in version_text.split("."))
+    for raw_clause in spec_text.split(","):
+        clause_match = _CLAUSE_RE.match(raw_clause.strip())
+        if clause_match is None:
+            raise AssertionError(f"unsupported version clause: {raw_clause!r}")
+        op, raw_target_text = clause_match.groups()
+        raw_target = tuple(int(part) for part in raw_target_text.split("."))
+        width = max(len(raw_version), len(raw_target))
+        v = raw_version + (0,) * (width - len(raw_version))
+        t = raw_target + (0,) * (width - len(raw_target))
+        checks = {
+            ">=": v >= t,
+            "<=": v <= t,
+            "==": v == t,
+            "!=": v != t,
+            ">": v > t,
+            "<": v < t,
+        }
+        if not checks[op]:
+            return False
+    return True
 
 
 def _imported_roots(tree: ast.AST) -> set[str]:
@@ -71,8 +115,31 @@ class PackageBoundaryTests(unittest.TestCase):
         version = engine["project"]["version"]
         hosted_dependencies = hosted["project"]["dependencies"]
         self.assertIn(f"review-sensei=={version}", hosted_dependencies)
-        self.assertIn("cryptography>=44,<51", hosted_dependencies)
-        self.assertNotIn("cryptography>=44,<51", engine["project"]["dependencies"])
+        hosted_specs = {
+            name: spec
+            for name, spec in (_parse_dependency(d) for d in hosted_dependencies)
+        }
+        self.assertIn("cryptography", hosted_specs)
+        self.assertNotIn(
+            "cryptography", _dependency_names(engine["project"]["dependencies"])
+        )
+
+        test_reqs = (ROOT / "requirements" / "test.txt").read_text(encoding="utf-8")
+        pinned = next(
+            (
+                m.group(1)
+                for line in test_reqs.splitlines()
+                if (m := _REQ_PIN_RE.match(line.strip())) is not None
+            ),
+            None,
+        )
+        self.assertIsNotNone(pinned)
+        assert pinned is not None
+        self.assertTrue(
+            _specifier_matches(pinned, hosted_specs["cryptography"]),
+            f"hosted cryptography specifier {hosted_specs['cryptography']!r} "
+            f"must allow requirements/test.txt cryptography=={pinned}",
+        )
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ classifiers = [
   "Programming Language :: Python :: 3.11",
 ]
 dependencies = [
-  "cryptography>=44,<51",
+  "cryptography>=44,<52",
   "ijson>=3.6,<4",
   "review-sensei==0.9.3",
 ]
