@@ -691,7 +691,7 @@ class V6MultipartScaleQualificationTests(unittest.TestCase):
         now = 1_700_010_000.0
         pr = _ScalePRSurface(head_sha=HEAD_A)
         findings, inventory, _, payloads, tags, diff_text = _build_varied_workload(
-            100,
+            150,
             head_sha=HEAD_A,
             base_sha=pr.base_sha,
             policy_digest=policy_digest,
@@ -723,10 +723,31 @@ class V6MultipartScaleQualificationTests(unittest.TestCase):
             )
         )
         self.assertEqual(out1.status, "completed")
+        head_a_detail_comments = [
+            c for c in pr.comments if c["body"].startswith("## ReviewSensei Detail (")
+        ]
+        self.assertGreaterEqual(len(head_a_detail_comments), 2)
+        self.assertTrue(
+            any(
+                "Finding #" in c["body"] and "café-résumé" in c["body"]
+                for c in head_a_detail_comments
+            )
+        )
+        self.assertGreater(len(pr.reviews[0]["body"].encode("utf-8")), 1024)
+        self.assertGreaterEqual(
+            sum(
+                1
+                for c in pr.comments
+                if '"result_part"' in c["body"]
+                or "reviewsensei:v6:result-part" in c["body"]
+                or '"part_payload"' in c["body"]
+            ),
+            2,
+        )
         pr.attach_threads_for_review(pr.reviews[0]["id"], head_sha=HEAD_A)
 
-        # Advance to HEAD_B: resolve threads that exist? Leave open threads open and verify
-        # 20 body-level blocking findings as fixed, carry forward remaining, plus 1 new finding.
+        # Advance to HEAD_B: leave open threads open, verify 20 body-level
+        # blocking findings as fixed, carry forward remaining, plus 1 new finding.
         pr.head_sha = HEAD_B
         history = load_prior_finding_history(
             owner=OWNER,
@@ -740,16 +761,16 @@ class V6MultipartScaleQualificationTests(unittest.TestCase):
             granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
             workflow_token_transport=_ScriptedTransport(pr.handle_wf),
         )
-        self.assertEqual(len(history.prior_findings), 100)
+        self.assertEqual(len(history.prior_findings), 150)
 
         body_level_blocking = [
             pf
             for pf in history.prior_findings
             if pf.thread_id is None and pf.blocks_approval and not pf.needs_human
         ]
-        # Ensure we have at least 15+ body-level fixes; pick up to 20 verified fixed items.
+        self.assertGreaterEqual(len(body_level_blocking), 20)
         fixed_targets = body_level_blocking[:20]
-        self.assertGreaterEqual(len(fixed_targets), 10)
+        self.assertEqual(len(fixed_targets), 20)
         assessments = {
             pf.fingerprint: PriorFindingResolution(
                 fingerprint=pf.fingerprint,
@@ -863,7 +884,17 @@ class V6MultipartScaleQualificationTests(unittest.TestCase):
         for fixed_pf in fixed_targets:
             self.assertNotIn(fixed_pf.instance, remaining_instances)
         self.assertIn(finding_instance_fingerprint(new_finding), remaining_instances)
-        self.assertEqual(len(history_c.prior_findings), 100 - len(fixed_targets) + 1)
+        self.assertEqual(len(history_c.prior_findings), 150 - len(fixed_targets) + 1)
+        self.assertEqual(len(pr.reviews), 2)
+        self.assertGreater(len(pr.reviews[1]["body"].encode("utf-8")), 256)
+        self.assertTrue(
+            "New regression introduced on HEAD_B" in pr.reviews[1]["body"]
+            or any(
+                "New regression introduced on HEAD_B" in c["body"]
+                for c in pr.comments
+                if c["body"].startswith("## ReviewSensei Detail (")
+            )
+        )
 
         # Verify exact-head post-delivery on HEAD_B: withhold while unresolved, unlock only after
         # thread resolution + maintainer dispositions + human reassessments!
