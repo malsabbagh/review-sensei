@@ -89,6 +89,7 @@ from .v6_recovery_engine import (
 from .v6_recovery_ledger import (
     CompletionReceiptRecord,
     GitHubThrottleCheckpoint,
+    MaintainerStateRecord,
     OwnerMarkerRecord,
     WriterOwnershipProof,
     canonical_sha256,
@@ -1031,6 +1032,7 @@ class V6PilotRunner:
         expected_app_id: int | None,
         current_binding: V6ReviewBinding,
         owner_comment_id: int | None = None,
+        verify_post_write: Callable[[str, str, str], None] | None = None,
     ) -> tuple[
         RecoveryOutcome | None,
         str,
@@ -1062,6 +1064,7 @@ class V6PilotRunner:
 
         existing_owners: list[OwnerMarkerRecord] = []
         existing_record_ids: set[str] = set()
+        existing_state_operation_ids: set[str] = set()
         for comment in issue_comments:
             body_text = comment.get("body")
             if (
@@ -1084,6 +1087,8 @@ class V6PilotRunner:
                 rec_id = getattr(rec, "record_id", None)
                 if isinstance(rec_id, str):
                     existing_record_ids.add(rec_id)
+                if isinstance(rec, MaintainerStateRecord):
+                    existing_state_operation_ids.add(rec.operation_id)
                 if isinstance(rec, OwnerMarkerRecord):
                     existing_owners.append(rec)
 
@@ -1171,9 +1176,9 @@ class V6PilotRunner:
                     )
 
         reply_marker = f"<!-- reviewsensei:command-reply op={config.operation_id} -->"
-        state_already_persisted = (
-            cmd_result.state_record is not None
-            and cmd_result.state_record.record_id in existing_record_ids
+        state_already_persisted = cmd_result.state_record is not None and (
+            cmd_result.state_record.record_id in existing_record_ids
+            or cmd_result.state_record.operation_id in existing_state_operation_ids
         )
         inline_command = config.event == GitHubEventKind.PULL_REQUEST_REVIEW_COMMENT
         reply_comments = issue_comments
@@ -1210,7 +1215,24 @@ class V6PilotRunner:
             )
 
         if inline_command:
-            if cmd_result.state_record is not None and not state_already_persisted:
+            needs_inline_state = (
+                cmd_result.state_record is not None and not state_already_persisted
+            )
+            needs_inline_reply = (
+                bool(cmd_result.reply_body)
+                and op.root_id is not None
+                and not reply_already_posted
+            )
+            if (
+                needs_inline_state or needs_inline_reply
+            ) and config.workflow_operation is not None:
+                config.workflow_operation.verify()
+            if needs_inline_state:
+                assert cmd_result.state_record is not None
+                if verify_post_write is not None:
+                    verify_post_write(
+                        "maintainer_state", "write_intent_comment", issue_comments_path
+                    )
                 dual_client.execute(
                     "write_intent_comment",
                     method="POST",
@@ -1224,18 +1246,17 @@ class V6PilotRunner:
                     },
                     now_epoch=self.clock(),
                 )
-            if (
-                cmd_result.reply_body
-                and op.root_id is not None
-                and not reply_already_posted
-            ):
+            if needs_inline_reply:
+                inline_reply_path = (
+                    f"/repos/{config.owner}/{config.repo}/pulls/"
+                    f"{config.pull_request}/comments/{op.root_id}/replies"
+                )
+                if verify_post_write is not None:
+                    verify_post_write("inline_reply", "inline_reply", inline_reply_path)
                 dual_client.execute(
                     "inline_reply",
                     method="POST",
-                    path=(
-                        f"/repos/{config.owner}/{config.repo}/pulls/"
-                        f"{config.pull_request}/comments/{op.root_id}/replies"
-                    ),
+                    path=inline_reply_path,
                     event=config.event,
                     visibility=config.visibility,
                     granted_scopes=config.granted_scopes,
@@ -1244,11 +1265,24 @@ class V6PilotRunner:
                     now_epoch=self.clock(),
                 )
         else:
-            if (
+            needs_issue_state = (
                 cmd_result.state_comment_body is not None
                 and not state_already_persisted
                 and not reply_already_posted
-            ):
+            )
+            needs_issue_reply = (
+                not needs_issue_state
+                and bool(cmd_result.reply_body)
+                and not reply_already_posted
+            )
+            if (
+                needs_issue_state or needs_issue_reply
+            ) and config.workflow_operation is not None:
+                config.workflow_operation.verify()
+            if needs_issue_state:
+                assert cmd_result.state_comment_body is not None
+                if verify_post_write is not None:
+                    verify_post_write("issue_reply", "issue_reply", issue_comments_path)
                 dual_client.execute(
                     "issue_reply",
                     method="POST",
@@ -1260,7 +1294,9 @@ class V6PilotRunner:
                     body={"body": f"{cmd_result.state_comment_body}\n\n{reply_marker}"},
                     now_epoch=self.clock(),
                 )
-            elif cmd_result.reply_body and not reply_already_posted:
+            elif needs_issue_reply:
+                if verify_post_write is not None:
+                    verify_post_write("issue_reply", "issue_reply", issue_comments_path)
                 dual_client.execute(
                     "issue_reply",
                     method="POST",
@@ -3010,6 +3046,7 @@ class V6PilotRunner:
                     engine=engine,
                     request=request,
                     expected_app_id=effective_expected_app_id or grant.app_id,
+                    verify_post_write=verify_post_write,
                 )
                 skip_post_delivery = (
                     recovery_outcome is None and post_review_payloads is None
@@ -3121,7 +3158,19 @@ class V6PilotRunner:
                                 operation is not None
                                 and operation.targeted_reassessment
                             )
-                            if payload_targeted or op_targeted or payload_fair:
+                            payload_authority = (
+                                isinstance(payload, Mapping)
+                                and isinstance(
+                                    block := payload.get("reassessment"), Mapping
+                                )
+                                and "authority_sha256" in block
+                            )
+                            if (
+                                payload_targeted
+                                or op_targeted
+                                or payload_fair
+                                or payload_authority
+                            ):
                                 if (
                                     payload_targeted != op_targeted
                                     or payload is None
@@ -3147,6 +3196,15 @@ class V6PilotRunner:
                                         diag_code = exc.diagnostic
                                         skip_post_delivery = True
                                         post_delivery_diagnostics = (diag_code,)
+                            elif operation is not None:
+                                try:
+                                    operation.verify()
+                                except ReviewInputError as exc:
+                                    if not exc.diagnostic:
+                                        raise
+                                    diag_code = exc.diagnostic
+                                    skip_post_delivery = True
+                                    post_delivery_diagnostics = (diag_code,)
                             # Verify the latest review envelope and its visible continuations before
                             # persisting human reassessment clearances so unverified details never activate them.
                             if not skip_post_delivery:
@@ -3190,13 +3248,19 @@ class V6PilotRunner:
                                     )
                                 )
                                 if state_rec is not None:
+                                    state_path = (
+                                        f"/repos/{config.owner}/{config.repo}/issues/"
+                                        f"{config.pull_request}/comments"
+                                    )
+                                    verify_post_write(
+                                        "maintainer_state",
+                                        "write_intent_comment",
+                                        state_path,
+                                    )
                                     dual_client.execute(
                                         "write_intent_comment",
                                         method="POST",
-                                        path=(
-                                            f"/repos/{config.owner}/{config.repo}/issues/"
-                                            f"{config.pull_request}/comments"
-                                        ),
+                                        path=state_path,
                                         event=config.event,
                                         visibility=config.visibility,
                                         granted_scopes=config.granted_scopes,

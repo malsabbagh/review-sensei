@@ -10353,6 +10353,14 @@ class V6RecoveryEngine:
                     result_manifests=collected.result_manifests,
                     comment_ids_by_record_id=comment_ids_by_record_id,
                 )
+                if owner_cid is None and request.owner_marker is not None:
+                    owner_cid = self._persist_owner_marker_if_needed(
+                        request=request,
+                        guard=guard,
+                        prior_hint=prior_hint,
+                        existing_owners=owners,
+                        comment_ids_by_record_id=comment_ids_by_record_id,
+                    )
                 if (
                     isinstance(existing_res, UnresolvedResultRecord)
                     and existing_res.payload_sha256 == matched.payload_sha256

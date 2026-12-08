@@ -316,6 +316,7 @@ class V6ReassessmentContext:
     fair_turn: AssessmentTurn | None = None
     fair_review_digests: tuple[str, ...] = ()
     immutable_evidence: bool = False
+    authority_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1158,6 +1159,7 @@ def load_v6_reassessment_context(
 
     pending_findings: tuple[V6PendingFinding, ...] = ()
     latest_record: UnresolvedResultRecord | None = None
+    authority_sha256: str | None = None
     fair_turn = None
     if review_records:
         latest_position, latest_record = review_records[-1]
@@ -1268,7 +1270,10 @@ def load_v6_reassessment_context(
                 )
         if fair_binding_only:
             return V6ReassessmentContext(
-                head_sha=head_sha, base_sha=base_sha, fair_turn=fair_turn
+                head_sha=head_sha,
+                base_sha=base_sha,
+                fair_turn=fair_turn,
+                authority_sha256=authority_sha256,
             )
     elif target is None:
         prior_cleared = set()
@@ -1380,6 +1385,7 @@ def load_v6_reassessment_context(
         fair_review_digests=tuple(latest_record.required_evidence_digests)
         if fair_turn is not None and latest_record is not None
         else (),
+        authority_sha256=authority_sha256,
     )
 
 
