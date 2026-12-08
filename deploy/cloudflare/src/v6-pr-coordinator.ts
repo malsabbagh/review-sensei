@@ -3340,7 +3340,12 @@ export class V6PrCoordinatorEngine {
               slot.owner_comment_id !== null &&
               anchorCommentId === slot.owner_comment_id &&
               (slot.owner_record_sha256 === null ||
-                verifiedAnchorRecord.sha256 === slot.owner_record_sha256);
+                verifiedAnchorRecord.sha256 === slot.owner_record_sha256) &&
+              verifiedAnchorRecord.payload.slot_key === slotKey &&
+              isPositiveSafeInt(verifiedAnchorRecord.payload.generation) &&
+              (verifiedAnchorRecord.payload.generation as number) <= slot.generation &&
+              isPositiveSafeInt(verifiedAnchorRecord.payload.lease_epoch) &&
+              (verifiedAnchorRecord.payload.lease_epoch as number) <= slot.lease_epoch;
             if (!matchesStoredIdleAnchor) {
               try {
                 assertRecordMatchesSlot(verifiedAnchorRecord.payload, {

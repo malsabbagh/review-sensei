@@ -1537,6 +1537,16 @@ def _make_github_handler(
                     ]
                 start = (page - 1) * per_page
                 slice_items = items[start : start + per_page]
+                if (
+                    self.headers.get("X-Reviewsensei-Bridge-Origin")
+                    == "https://api.github.com"
+                ):
+                    app_issue_url = (
+                        f"https://api.github.com/repos/{REPO_FULL}/issues/{pr_num}"
+                    )
+                    slice_items = [
+                        {**c, "issue_url": app_issue_url} for c in slice_items
+                    ]
                 headers: dict[str, str] | None = None
                 if start + per_page < len(items):
                     safe_comments_path = (
@@ -1567,18 +1577,30 @@ def _make_github_handler(
             if single_comment_match:
                 cid = int(single_comment_match.group(1))
                 with state.lock:
-                    found = next(
+                    found_pair = next(
                         (
-                            c
-                            for pr in state.prs.values()
+                            (pr_num, c)
+                            for pr_num, pr in state.prs.items()
                             for c in pr["comments"]
                             if c["id"] == cid
                         ),
                         None,
                     )
-                if found is None:
+                if found_pair is None:
                     self._send_json(404, {"message": "Not Found"})
                     return
+                found_pr_num, found = found_pair
+                if (
+                    self.headers.get("X-Reviewsensei-Bridge-Origin")
+                    == "https://api.github.com"
+                ):
+                    found = {
+                        **found,
+                        "issue_url": (
+                            f"https://api.github.com/repos/{REPO_FULL}"
+                            f"/issues/{found_pr_num}"
+                        ),
+                    }
                 self._send_json(200, found)
                 return
 
@@ -6752,6 +6774,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         if proc_62_r2.stderr:
             proc_62_r2.stderr.close()
         self.assertEqual(rc_62_r2, -signal.SIGKILL)
+        self.assertTrue(self.gh_state.crash_hook.triggered)
         gen2_token_62 = self.gh_state.runner_write_tokens[-1]
         self.gh_state.set_run_attempt(
             "9962", 1, status="completed", conclusion="failure", head_sha=HEAD_SHA_B
@@ -6761,7 +6784,10 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         )
 
         # Force DO into HOLD(v6_lease_slot_continuity_unproved) with token_cleared=False
-        # by draining with a nonexistent predecessor anchor comment ID.
+        # by draining with a guaranteed-nonexistent predecessor anchor comment ID.
+        nonexistent_anchor_id = (
+            max((int(c["id"]) for c in pr_62["comments"]), default=0) + 1000
+        )
         drain_code, _drain_raw, drain_body = self._post_worker(
             "/github/v6/lease/drain",
             {
@@ -6771,7 +6797,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                 "slot_key": slot_62_g2["slot_key"],
                 "expected_generation": 2,
                 "expected_lease_epoch": slot_62_g2["lease_epoch"],
-                "predecessor_anchor_comment_id": 999999,
+                "predecessor_anchor_comment_id": nonexistent_anchor_id,
             },
         )
         self.assertEqual(drain_code, 409)
@@ -6789,17 +6815,20 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             slot_62_held["owner_comment_id"], slot_62_after_g1["owner_comment_id"]
         )
 
-        rescan_comment = {
-            "id": 88001,
-            "body": f"@reviewsensei rescan commit {HEAD_SHA_B[:12]}",
-            "issue_url": f"https://127.0.0.1:{self.gh_port}/repos/{REPO_FULL}/issues/62",
-            "html_url": f"https://github.com/{REPO_FULL}/pull/62#issuecomment-88001",
-            "user": {"type": "User", "id": 100, "login": "octocat"},
-            "author_association": "OWNER",
-            "created_at": "2026-11-27T00:10:00Z",
-            "updated_at": "2026-11-27T00:10:00Z",
-        }
+        rescan_ts = _iso_utc()
         with self.gh_state.lock:
+            self.gh_state.next_comment_id += 1
+            rescan_cid = self.gh_state.next_comment_id
+            rescan_comment = {
+                "id": rescan_cid,
+                "body": f"@reviewsensei rescan commit {HEAD_SHA_B[:12]}",
+                "issue_url": f"https://127.0.0.1:{self.gh_port}/repos/{REPO_FULL}/issues/62",
+                "html_url": f"https://github.com/{REPO_FULL}/pull/62#issuecomment-{rescan_cid}",
+                "user": {"type": "User", "id": 100, "login": "octocat"},
+                "author_association": "OWNER",
+                "created_at": rescan_ts,
+                "updated_at": rescan_ts,
+            }
             pr_62["comments"].append(rescan_comment)
             self.gh_state.maintainer_dispatch_runs.add("9963")
         self.gh_state.set_run_attempt(

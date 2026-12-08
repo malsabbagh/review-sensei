@@ -2393,10 +2393,35 @@ class V6PilotRunner:
                             else anchor_comment_id
                         )
                     )
+                    continuity_hold_owner_anchored = (
+                        hold_cid is None
+                        and verified_owner_anchor_cid is not None
+                        and resolve_cid == verified_owner_anchor_cid
+                        and len(gen_owners) == 1
+                        and slot_status.owner_run_id is not None
+                        and gen_owners[0].run_id == slot_status.owner_run_id
+                        and slot_status.owner_run_attempt is not None
+                        and gen_owners[0].run_attempt == slot_status.owner_run_attempt
+                        and slot_status.owner_head_sha is not None
+                        and gen_owners[0].pr_head_sha == slot_status.owner_head_sha
+                        and slot_status.owner_workflow_sha is not None
+                        and gen_owners[0].workflow_sha == slot_status.owner_workflow_sha
+                        and (
+                            (
+                                slot_status.reservation_id is not None
+                                and gen_owners[0].reservation_id
+                                == slot_status.reservation_id
+                            )
+                            or (
+                                slot_status.reservation_id is None
+                                and slot_status.owner_comment_id != resolve_cid
+                            )
+                        )
+                    )
                     continuity_hold_revokes_on_resolve = (
                         slot_status.last_reason_code
                         == "v6_lease_slot_continuity_unproved"
-                        and resolve_cid is not None
+                        and (hold_cid is not None or continuity_hold_owner_anchored)
                     )
                     if (
                         (
@@ -2440,8 +2465,24 @@ class V6PilotRunner:
                             "The prior writer changed during hold reconciliation.",
                             diagnostic="v6_lease_slot_continuity_unproved",
                         )
+                    if not token_cleared:
+                        post_resolve_status = self.coordinator.status(
+                            pull_request=config.pull_request,
+                            slot_key=slot_key,
+                        )
+                        if (
+                            post_resolve_status.slot_key != slot_key
+                            or post_resolve_status.state != "RECONCILING"
+                            or post_resolve_status.generation != current_generation
+                            or post_resolve_status.lease_epoch != current_epoch
+                            or not post_resolve_status.token_cleared
+                        ):
+                            raise V6CoordinatorError(
+                                "The prior writer token was not cleared during hold resolution.",
+                                diagnostic="v6_lease_revocation_uncertain",
+                            )
+                        token_cleared = True
                     current_state = transition.state
-                    token_cleared = True
                 comp = self.coordinator.complete_reconcile(
                     slot_key=slot_key,
                     generation=current_generation,

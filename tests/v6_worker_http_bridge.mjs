@@ -108,18 +108,25 @@ globalThis.fetch = async (input, init) => {
     parsed.origin === "https://token.actions.githubusercontent.com"
   ) {
     const targetUrl = `https://127.0.0.1:${config.githubPort}${parsed.pathname}${parsed.search}`;
+    const headers = new Headers(input instanceof Request ? input.headers : undefined);
+    if (init?.headers !== undefined) {
+      new Headers(init.headers).forEach((value, key) => {
+        headers.set(key, value);
+      });
+    }
+    headers.set("x-reviewsensei-bridge-origin", parsed.origin);
     if (input instanceof Request) {
       const reqInit = {
         method: input.method,
-        headers: input.headers,
         body: input.body,
         signal: input.signal,
         ...(input.body !== null ? { duplex: "half" } : {}),
         ...init,
+        headers,
       };
       return physicalFetch(targetUrl, reqInit);
     }
-    return physicalFetch(targetUrl, init);
+    return physicalFetch(targetUrl, { ...init, headers });
   }
   throw new Error(`unexpected_external_fetch:${parsed.origin}`);
 };

@@ -1034,7 +1034,12 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
                     )
                 return super().opener(request, timeout=timeout)
 
-        def make_store(reason: str) -> _ContinuityHoldStore:
+        def make_store(
+            reason: str,
+            *,
+            reservation_id: str | None = owner2.reservation_id,
+            owner_comment_id: int | None = owner1_cid,
+        ) -> _ContinuityHoldStore:
             st = _ContinuityHoldStore(clock=lambda: now, pr=pr)
             st.state = "HOLD"
             st.last_reason_code = reason
@@ -1042,9 +1047,12 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
             st.active_token = "ghs_gen2_escrowed"
             st.drain_revocation_outcome = "204"
             st.generation = st.lease_epoch = 2
+            st.reservation_id = reservation_id
+            st.owner_run_id = owner2.run_id
+            st.owner_run_attempt = owner2.run_attempt
             st.owner_head_sha = HEAD_A
             st.live_head_sha = HEAD_A
-            st.owner_comment_id = owner1_cid
+            st.owner_comment_id = owner_comment_id
             return st
 
         rescan_op = f"v6:{REPO_ID}:{PR_NUMBER}:rescan:1003"
@@ -1072,32 +1080,51 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
             ),
         )
 
-        # Negative: integrity holds stay held without calling /resolve-hold.
-        for integrity_reason in (
-            "v6_lease_escrow_lost",
-            "v6_lease_revocation_uncertain",
-        ):
-            bad_store = make_store(integrity_reason)
-            bad_runner = V6PilotRunner(
-                coordinator=V6CoordinatorClient(
-                    base_url="https://coordinator.invalid",
-                    oidc_token_provider=lambda: "fixture",
-                    opener=bad_store.opener,
-                    clock=lambda: now,
+        # Negative: integrity holds, cold-start state-loss continuity holds, and
+        # mismatched-reservation continuity holds stay held without calling /resolve-hold.
+        for label, bad_store in (
+            ("escrow_lost", make_store("v6_lease_escrow_lost")),
+            ("revocation_uncertain", make_store("v6_lease_revocation_uncertain")),
+            (
+                "cold_start_continuity_hold",
+                make_store(
+                    "v6_lease_slot_continuity_unproved",
+                    reservation_id=None,
+                    owner_comment_id=owner2_cid,
                 ),
-                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
-                app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
-                clock=lambda: now,
-            )
-            bad_out = bad_runner.run(config)
-            self.assertEqual(bad_out.status, "hold")
-            self.assertEqual(bad_out.diagnostic, integrity_reason)
-            self.assertFalse(
-                any(
-                    path == "/github/v6/lease/resolve-hold"
-                    for path, _ in bad_store.calls
+            ),
+            (
+                "mismatched_reservation_continuity_hold",
+                make_store(
+                    "v6_lease_slot_continuity_unproved",
+                    reservation_id="res-mismatch",
+                ),
+            ),
+        ):
+            with self.subTest(case=label):
+                bad_runner = V6PilotRunner(
+                    coordinator=V6CoordinatorClient(
+                        base_url="https://coordinator.invalid",
+                        oidc_token_provider=lambda: "fixture",
+                        opener=bad_store.opener,
+                        clock=lambda: now,
+                    ),
+                    workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                    app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
+                    clock=lambda: now,
                 )
-            )
+                bad_out = bad_runner.run(config)
+                self.assertEqual(bad_out.status, "hold")
+                self.assertEqual(
+                    bad_out.diagnostic,
+                    bad_store.last_reason_code,
+                )
+                self.assertFalse(
+                    any(
+                        path == "/github/v6/lease/resolve-hold"
+                        for path, _ in bad_store.calls
+                    )
+                )
 
         # Positive: v6_lease_slot_continuity_unproved with token_cleared=False resolves via
         # owner2_cid (revoking Gen 2 token), completes reconciliation, and acquires Gen 3.
@@ -1159,7 +1186,8 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         ):
             out = runner.run(config)
         self.assertEqual(out.status, "completed")
-        self.assertTrue(store.token_cleared or store.state == "IDLE")
+        self.assertTrue(store.token_cleared)
+        self.assertEqual(store.state, "IDLE")
         resolve_calls = [
             payload
             for path, payload in store.calls
