@@ -63,7 +63,7 @@ class RecoveryAdmissionTests(unittest.TestCase):
         fixture = self.fixture()
         with tempfile.TemporaryDirectory() as root:
             first, original, _ = self.run_plan(fixture, AdmissionStore(root))
-            store = AdmissionStore(root, offset=121)
+            store = AdmissionStore(root, offset=601)
             observed = []
 
             def render(batch):
@@ -83,7 +83,7 @@ class RecoveryAdmissionTests(unittest.TestCase):
             self.assertEqual(resumed.completed, first.completed)
             self.assertEqual(provider.calls, 0)
             self.assertEqual(tracker.execution_identity, original.execution_identity)
-            self.assertEqual(tracker.elapsed_ms(), 121000)
+            self.assertEqual(tracker.elapsed_ms(), 601000)
             for name in ("provider_calls", "prompt_bytes", "response_bytes"):
                 self.assertEqual(getattr(tracker, name), getattr(original, name))
             self.assertEqual(observed, validated)
@@ -93,7 +93,7 @@ class RecoveryAdmissionTests(unittest.TestCase):
         fixture = self.fixture()
         with tempfile.TemporaryDirectory() as root:
             _, original, _ = self.run_plan(fixture, AdmissionStore(root))
-            store = AdmissionStore(root, offset=121)
+            store = AdmissionStore(root, offset=601)
             tracker = ResourceBudgetTracker(fixture[1], monotonic=lambda: 1000.0)
             provider = Provider()
 
@@ -101,7 +101,7 @@ class RecoveryAdmissionTests(unittest.TestCase):
                 self.assertEqual(
                     tracker.execution_identity, original.execution_identity
                 )
-                self.assertEqual(tracker.elapsed_ms(), 121000)
+                self.assertEqual(tracker.elapsed_ms(), 601000)
                 raise ReviewInputError("deadline-dependent rendering refused")
 
             with self.assertRaisesRegex(
@@ -292,12 +292,12 @@ class RecoveryAdmissionTests(unittest.TestCase):
             self.run_plan(fixture, AdmissionStore(root))
             resumed, tracker, provider = self.run_plan(
                 fixture,
-                AdmissionStore(root, offset=121),
+                AdmissionStore(root, offset=601),
                 semantic=lambda value, batch: False,
             )
             self.assertEqual(resumed.completed, ())
             self.assertEqual(provider.calls, 0)
-            self.assertEqual(tracker.elapsed_ms(), 121000)
+            self.assertEqual(tracker.elapsed_ms(), 601000)
 
     def test_checkpoint_path_never_uses_diagnostic_admission(self):
         fixture = self.fixture()

@@ -53,11 +53,11 @@ MAX_STAGE_SUMMARY_KEY_LENGTH = 128
 MAX_STAGE_SUMMARY_VALUE_LENGTH = 128
 DEFAULT_RESOURCE_BUDGET_MAX_PROVIDER_CALLS = 8
 DEFAULT_RESOURCE_BUDGET_MAX_RETRY_ATTEMPTS = 2
-DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS = 120_000
+DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS = 600_000
 DEFAULT_RESOURCE_BUDGET_MAX_PROMPT_BYTES = 1_048_576
 DEFAULT_RESOURCE_BUDGET_MAX_OUTPUT_BYTES = 1_048_576
 RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING = TOTAL_WORK_MAX_PROVIDER_CALLS_CEILING
-RESOURCE_BUDGET_TIMEOUT_MS_CEILING = 600_000
+RESOURCE_BUDGET_TIMEOUT_MS_CEILING = 900_000
 DEFAULT_RECOVERY_TTL_SECONDS = 6 * 60 * 60
 MAX_RECOVERY_TTL_SECONDS = 24 * 60 * 60
 PUBLIC_SCHEMA_VERSION = "1.0"
@@ -301,8 +301,8 @@ class ResourceBudget:
     provider calls are not interrupted.
 
     Defaults are public ceilings, except that ``max_provider_calls`` (default
-    8) and ``timeout_ms`` (default 120 seconds) may be raised to 32 calls and
-    600 seconds.  Direct construction validates
+    8) and ``timeout_ms`` (default 600 seconds) may be raised to 64 calls and
+    900 seconds.  Direct construction validates
     field types only; ``create(limits=...)`` is the fail-closed entry point that
     enforces both the public profile and the active ``ReviewLimits`` profile.
     Published result size is governed separately by ``ReviewLimits.max_result_bytes``.

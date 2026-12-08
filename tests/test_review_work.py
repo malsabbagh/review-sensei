@@ -322,7 +322,7 @@ class SharedWorkTests(unittest.TestCase):
         self.assertEqual(len(provider.calls), 2)
         self.assertEqual(tracker.structural_retries, 1)
         self.assertNotIn("malformed", provider.calls[-1].prompt)
-        self.assertLessEqual(provider.calls[-1].timeout_seconds, 120)
+        self.assertLessEqual(provider.calls[-1].timeout_seconds, 600)
 
     def test_deadline_and_total_prompt_budget_stop_before_dispatch(self):
         bundle, requirements, resource, budgets, render = self.fixture()

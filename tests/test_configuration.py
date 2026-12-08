@@ -234,10 +234,10 @@ class ConfigurationDocumentTests(unittest.TestCase):
     def test_provider_calls_and_review_deadline_accept_their_ceilings(self):
         resources = parse(
             "schema: 1\nadvanced:\n  resources:\n"
-            "    max_provider_calls: 64\n    review_deadline_seconds: 600\n"
+            "    max_provider_calls: 64\n    review_deadline_seconds: 900\n"
         ).advanced.resources
         self.assertEqual(resources.max_provider_calls, 64)
-        self.assertEqual(resources.review_deadline_seconds, 600)
+        self.assertEqual(resources.review_deadline_seconds, 900)
         self.assertIsNone(parse(MINIMAL).advanced.resources.review_deadline_seconds)
 
     def test_advanced_hard_ceilings_are_not_configurable(self):
@@ -251,7 +251,7 @@ class ConfigurationDocumentTests(unittest.TestCase):
         self.assertIn("packaged ceiling", str(timeout.exception))
         for field, value in (
             ("max_provider_calls", 65),
-            ("review_deadline_seconds", 601),
+            ("review_deadline_seconds", 901),
         ):
             with (
                 self.subTest(field=field),
@@ -1055,17 +1055,17 @@ class ConfigurationScalarTests(unittest.TestCase):
 
 
 class RaisedResourceCeilingTests(unittest.TestCase):
-    def test_defaults_stay_at_eight_calls_eight_chunks_and_120_seconds(self):
+    def test_defaults_stay_at_eight_calls_eight_chunks_and_600_seconds(self):
         budget = ResourceBudget.create()
         self.assertEqual(budget.max_provider_calls, 8)
-        self.assertEqual(budget.timeout_ms, 120_000)
+        self.assertEqual(budget.timeout_ms, 600_000)
         work = TotalWorkBudget()
         self.assertEqual((work.max_chunks, work.max_provider_calls), (8, 8))
 
     def test_calls_chunks_and_deadline_may_rise_to_their_ceilings_only(self):
-        ResourceBudget.create(max_provider_calls=64, timeout_ms=600_000)
+        ResourceBudget.create(max_provider_calls=64, timeout_ms=900_000)
         TotalWorkBudget(max_chunks=64, max_provider_calls=64)
-        for overrides in ({"max_provider_calls": 65}, {"timeout_ms": 600_001}):
+        for overrides in ({"max_provider_calls": 65}, {"timeout_ms": 900_001}):
             with self.subTest(overrides=overrides), self.assertRaises(ReviewInputError):
                 ResourceBudget.create(**overrides)
         for overrides in ({"max_chunks": 65}, {"max_provider_calls": 65}):
@@ -1079,13 +1079,13 @@ class RaisedResourceCeilingTests(unittest.TestCase):
                     "schema: 1\nadvanced:\n"
                     f"  review_work:\n    mode: {mode}\n"
                     "  resources:\n"
-                    "    max_provider_calls: 64\n    review_deadline_seconds: 600\n"
+                    "    max_provider_calls: 64\n    review_deadline_seconds: 900\n"
                 )
                 budget = _configured_resource_budget(
                     ResourceBudget.create(), configuration
                 )
                 self.assertEqual(budget.max_provider_calls, expected_calls)
-                self.assertEqual(budget.timeout_ms, 600_000)
+                self.assertEqual(budget.timeout_ms, 900_000)
                 budget.validate_against_limits()
 
 

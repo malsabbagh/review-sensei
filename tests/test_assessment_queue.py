@@ -585,7 +585,7 @@ class AssessmentCheckpointTests(QueueFixture, unittest.TestCase):
             checkpoint=store.checkpoint(now=lambda: now[0]),
         )
         original = copy.deepcopy(store.document)
-        now[0] += timedelta(seconds=121)
+        now[0] += timedelta(seconds=601)
         tracker = ResourceBudgetTracker(ResourceBudget.create())
         render = HumanAssessmentService._request
         observed = []
@@ -609,7 +609,7 @@ class AssessmentCheckpointTests(QueueFixture, unittest.TestCase):
         # Planner preflight precedes the executor; its bounded render is not a
         # dispatch. The executor's final render sees restored original charges.
         self.assertEqual(observed[-1][0], 1)
-        self.assertGreaterEqual(observed[-1][1], 121000)
+        self.assertGreaterEqual(observed[-1][1], 601000)
         self.assertEqual(provider.calls, [])
         self.assertEqual(len(work.reply.decisions), 4)
         self.assertEqual(store.document["deadline_at"], original["deadline_at"])
@@ -1412,7 +1412,7 @@ class AssessmentCheckpointTests(QueueFixture, unittest.TestCase):
         deadline = store.document["deadline_at"]
         expiry = store.document["expires_at"]
         store.after_write = None
-        now[0] += timedelta(seconds=121)
+        now[0] += timedelta(seconds=601)
         provider = AssessingProvider()
         tracker = ResourceBudgetTracker(ResourceBudget.create(), monotonic=lambda: 5.0)
         work = self.run_work(

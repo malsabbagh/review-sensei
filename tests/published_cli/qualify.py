@@ -30,7 +30,7 @@ NUMERIC = {
     "advanced.context.symbol_context.max_depth": (1, 1, "int"),
     "advanced.resources.timeout_seconds": (900, 3600, "float"),
     "advanced.resources.max_provider_calls": (8, 64, "int"),
-    "advanced.resources.review_deadline_seconds": (120, 600, "int"),
+    "advanced.resources.review_deadline_seconds": (600, 900, "int"),
     "advanced.review_work.batch_diff_bytes": (131072, 1048576, "int"),
     "advanced.review_work.batch_prompt_bytes": (262144, 4194304, "int"),
     "advanced.review_work.max_total_prompt_bytes": (2097152, 2097152, "int"),
@@ -121,7 +121,11 @@ def many_hunks(count):
     )
 
 
-def cases(max_provider_calls_ceiling: int = 64):
+def cases(
+    max_provider_calls_ceiling: int = 64,
+    review_deadline_default: int = 600,
+    review_deadline_ceiling: int = 900,
+):
     out = []
 
     def add(id, group, argv=None, expected=0, **kw):
@@ -130,6 +134,11 @@ def cases(max_provider_calls_ceiling: int = 64):
     numeric = {
         **NUMERIC,
         "advanced.resources.max_provider_calls": (8, max_provider_calls_ceiling, "int"),
+        "advanced.resources.review_deadline_seconds": (
+            review_deadline_default,
+            review_deadline_ceiling,
+            "int",
+        ),
     }
 
     # Acceptance uses config validate to avoid spending inference work on maxima.
@@ -1030,8 +1039,15 @@ def main():
         p.error("qualification requires an installed package, not a source import")
     runner = Runner(args)
     # scripts/qualify_published_cli.py pins 0.6.23 as the sole historical regression baseline.
-    max_provider_calls_ceiling = 32 if args.expected_version == "0.6.23" else 64
-    all_cases = cases(max_provider_calls_ceiling=max_provider_calls_ceiling)
+    is_0623 = args.expected_version == "0.6.23"
+    max_provider_calls_ceiling = 32 if is_0623 else 64
+    review_deadline_default = 120 if is_0623 else 600
+    review_deadline_ceiling = 600 if is_0623 else 900
+    all_cases = cases(
+        max_provider_calls_ceiling=max_provider_calls_ceiling,
+        review_deadline_default=review_deadline_default,
+        review_deadline_ceiling=review_deadline_ceiling,
+    )
     selected = [
         c
         for c in all_cases

@@ -248,6 +248,8 @@ class CloudflarePackageTests(unittest.TestCase):
             '"    timeout_seconds: 900\\n"',
             '"    # Maximum provider calls for one review\\n"',
             '"    max_provider_calls: 8\\n"',
+            '"    # Whole-review wall clock deadline in seconds\\n"',
+            '"    review_deadline_seconds: 600\\n"',
         )
         for fragment in fragments:
             with self.subTest(fragment=fragment):
@@ -308,7 +310,9 @@ class CloudflarePackageTests(unittest.TestCase):
             "    # Provider request timeout in seconds\n"
             "    timeout_seconds: 900\n"
             "    # Maximum provider calls for one review\n"
-            "    max_provider_calls: 8\n",
+            "    max_provider_calls: 8\n"
+            "    # Whole-review wall clock deadline in seconds\n"
+            "    review_deadline_seconds: 600\n",
         )
 
     def test_current_config_lists_packaged_defaults(self):
@@ -332,6 +336,7 @@ class CloudflarePackageTests(unittest.TestCase):
         self.assertNotIn("large_changes:", content)
         self.assertEqual(configuration.advanced.resources.timeout_seconds, 900)
         self.assertEqual(configuration.advanced.resources.max_provider_calls, 8)
+        self.assertEqual(configuration.advanced.resources.review_deadline_seconds, 600)
         self.assertIn("# Configuration version. Leave this at 1.", content)
         self.assertIn(
             "# auto-approve (request changes or approve), blocking, or advisory",

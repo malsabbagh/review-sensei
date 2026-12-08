@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { mergeFocusedV4CallerBytes } from "../src/managed-v4-recognition-artifacts";
+import { PREVIOUS_FULL_CONFIG_SHA256S } from "../src/github-app";
 import {
   RELEASED_RUNNER_SWITCH_V4_SHA256,
   releasedRunnerSwitchV4CallerBytes,
@@ -428,7 +429,9 @@ describe("setup-v4 public boundary", () => {
         "    # Provider request timeout in seconds\n" +
         "    timeout_seconds: 900\n" +
         "    # Maximum provider calls for one review\n" +
-        "    max_provider_calls: 8\n",
+        "    max_provider_calls: 8\n" +
+        "    # Whole-review wall clock deadline in seconds\n" +
+        "    review_deadline_seconds: 600\n",
     );
     expect(files[2].content).not.toContain("auto_approve");
     expect(files[2].content).not.toContain("learning_proposals");
@@ -447,23 +450,43 @@ describe("setup-v4 public boundary", () => {
   });
 
   it("pins each starter config to the exact changes from the previous full config", () => {
+    const sha256Hex = (text: string) =>
+      createHash("sha256").update(text, "utf8").digest("hex");
     const previous = readFileSync(
       new URL("../../../tests/fixtures/setup-legacy/previous-generated-v5-full-config.yml", import.meta.url),
       "utf8",
     );
-    const v5 = previous.replace(
+    const preDeadlineV5 = previous.replace(
       "  large_changes:\n    # Split a large diff into bounded review slices\n    orchestrate: false\n",
       "",
     );
-    const v6 = v5.replace(
-      "# ReviewSensei caller HTTP attempts per authenticated Actions run.\napi_request_limit: 512\n\n",
-      "",
-    ).replace(
-      "  # enabled uses the shared operation entry. disabled keeps the previous paths.\n" +
-      "  # The measured P1 profile does not fit 60 ordinary dispatches (#267).\n" +
-      "  operation_entry: enabled\n",
-      "",
+    const stripV5OnlyFields = (text: string) =>
+      text
+        .replace(
+          "# ReviewSensei caller HTTP attempts per authenticated Actions run.\napi_request_limit: 512\n\n",
+          "",
+        )
+        .replace(
+          "  # enabled uses the shared operation entry. disabled keeps the previous paths.\n" +
+            "  # The measured P1 profile does not fit 60 ordinary dispatches (#267).\n" +
+            "  operation_entry: enabled\n",
+          "",
+        );
+    const preDeadlineV6 = stripV5OnlyFields(preDeadlineV5);
+    expect(preDeadlineV5).not.toContain("review_deadline_seconds");
+    expect(preDeadlineV6).not.toContain("review_deadline_seconds");
+    expect(PREVIOUS_FULL_CONFIG_SHA256S).toEqual(
+      new Set([
+        sha256Hex(previous),
+        sha256Hex(preDeadlineV5),
+        sha256Hex(preDeadlineV6),
+      ]),
     );
+    const v5 =
+      preDeadlineV5 +
+      "    # Whole-review wall clock deadline in seconds\n" +
+      "    review_deadline_seconds: 600\n";
+    const v6 = stripV5OnlyFields(v5);
     expect(buildSetupFiles("v5")[2].content).toBe(v5);
     expect(buildV6SetupFiles("v6")[2].content).toBe(v6);
     expect(buildV6NewInstallSetupFiles("fixture-receipt", 12, 34)[2].content).toBe(v6);
@@ -472,6 +495,7 @@ describe("setup-v4 public boundary", () => {
     expect(v6).not.toMatch(/api_request_limit|operation_entry|large_changes|orchestrate/);
     expect(v6).toContain("  # Reply to authorized @reviewsensei (or @sensei) mentions\n  mentions: true\n");
     expect(v6).toContain("    max_provider_calls: 8\n");
+    expect(v6).toContain("    review_deadline_seconds: 600\n");
   });
 });
 

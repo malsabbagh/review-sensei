@@ -22,6 +22,7 @@ from review_sensei_github.setup import (
     CALLER_CONTRACT_VERSION,
     CONFIG_PATH,
     LEGACY_CONFIG_PATH,
+    PREVIOUS_FULL_CONFIG_SHA256S,
     RELEASED_RUNNER_SWITCH_V4_SHA256,
     SETUP_FILE_PATHS,
     UNINSTALL_WORKFLOW_PATH,
@@ -778,14 +779,36 @@ class SetupPullRequestServiceTests(unittest.TestCase):
     def test_previous_full_root_config_stays_current(self):
         plan = SetupPlanBuilder().build("owner/repo")
         files = {file.path: file.content for file in plan.files}
-        files[CONFIG_PATH] = self.historical_fixture(
-            "previous-generated-v5-full-config.yml"
+        previous = self.historical_fixture("previous-generated-v5-full-config.yml")
+        pre_deadline_v5 = previous.replace(
+            "  large_changes:\n"
+            "    # Split a large diff into bounded review slices\n"
+            "    orchestrate: false\n",
+            "",
         )
-        transport = FileTransport(files=files)
-        results = SetupPullRequestService(transport).ensure_setup_pull_requests(
-            delivery(), installation_token="ghs_opaque"
+        pre_deadline_v6 = pre_deadline_v5.replace(
+            "# ReviewSensei caller HTTP attempts per authenticated Actions run.\n"
+            "api_request_limit: 512\n\n",
+            "",
+        ).replace(
+            "  # enabled uses the shared operation entry. disabled keeps the previous paths.\n"
+            "  # The measured P1 profile does not fit 60 ordinary dispatches (#267).\n"
+            "  operation_entry: enabled\n",
+            "",
         )
-        self.assertEqual(results[0].status, "skipped_current")
+        self.assertEqual(
+            {
+                hashlib.sha256(content.encode("utf-8")).hexdigest()
+                for content in (previous, pre_deadline_v5, pre_deadline_v6)
+            },
+            PREVIOUS_FULL_CONFIG_SHA256S,
+        )
+        for prior_config in (previous, pre_deadline_v5, pre_deadline_v6):
+            transport = FileTransport(files=files | {CONFIG_PATH: prior_config})
+            results = SetupPullRequestService(transport).ensure_setup_pull_requests(
+                delivery(), installation_token="ghs_opaque"
+            )
+            self.assertEqual(results[0].status, "skipped_current")
 
     def test_stale_v3_setup_with_unexpected_public_workflow_sha_is_migrated(self):
         plan = SetupPlanBuilder(
