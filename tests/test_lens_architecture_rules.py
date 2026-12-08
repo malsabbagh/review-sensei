@@ -31,7 +31,7 @@ from review_sensei.context import (
     build_review_context_selection,
 )
 from review_sensei.diff import analyze_diff
-from review_sensei.errors import ContextLoadError
+from review_sensei.errors import ContextLoadError, ReviewInputError
 from review_sensei.models import ProviderResponse, ReviewRequest
 from review_sensei.outcomes import ResourceBudget
 from review_sensei.schemas import validate_public_document
@@ -431,70 +431,74 @@ class LensArchitectureRulesTests(unittest.TestCase):
                 / "security-credentials-and-broker.md"
             )
             saved_bytes = target.read_bytes()
-            target.unlink()
-            with self.assertRaises(ContextLoadError):
-                build_review_context_selection(
+            try:
+                target.unlink()
+                with self.assertRaises(ContextLoadError):
+                    build_review_context_selection(
+                        stages[0].categories,
+                        changed_paths=("src/review_sensei/diff.py",),
+                        context_store=RepositoryContextStore(root),
+                    )
+
+                # 2. Required file exceeding MAX_CONTEXT_FILE_BYTES fails closed with ContextLoadError.
+                target.write_bytes(b"x" * (MAX_CONTEXT_FILE_BYTES + 1))
+                with self.assertRaises(ContextLoadError):
+                    build_review_context_selection(
+                        stages[0].categories,
+                        changed_paths=("src/review_sensei/diff.py",),
+                        context_store=RepositoryContextStore(root),
+                    )
+
+                # 3. Required file fitting MAX_CONTEXT_FILE_BYTES but overflowing 49,152-byte frame
+                # raises PromptContextOverflow and makes zero provider calls.
+                target.write_bytes(b"rule " + (b"x" * 44_000))
+                selection = build_review_context_selection(
                     stages[0].categories,
                     changed_paths=("src/review_sensei/diff.py",),
                     context_store=RepositoryContextStore(root),
                 )
-
-            # 2. Required file exceeding MAX_CONTEXT_FILE_BYTES fails closed with ContextLoadError.
-            target.write_bytes(b"x" * (MAX_CONTEXT_FILE_BYTES + 1))
-            with self.assertRaises(ContextLoadError):
-                build_review_context_selection(
-                    stages[0].categories,
-                    changed_paths=("src/review_sensei/diff.py",),
-                    context_store=RepositoryContextStore(root),
+                provider = _RecordingProvider()
+                service = ReviewService(
+                    provider,
+                    stages=stages,
+                    budget=ResourceBudget.create(max_provider_calls=4),
+                    work_budgets=ReviewWorkBudgets(mode="unified"),
                 )
-
-            # 3. Required file fitting MAX_CONTEXT_FILE_BYTES but overflowing 49,152-byte frame
-            # raises PromptContextOverflow and makes zero provider calls.
-            target.write_bytes(b"rule " + (b"x" * 44_000))
-            selection = build_review_context_selection(
-                stages[0].categories,
-                changed_paths=("src/review_sensei/diff.py",),
-                context_store=RepositoryContextStore(root),
-            )
-            provider = _RecordingProvider()
-            service = ReviewService(
-                provider,
-                stages=stages,
-                budget=ResourceBudget.create(max_provider_calls=4),
-                work_budgets=ReviewWorkBudgets(mode="unified"),
-            )
-            diff = _realistic_diff("src/review_sensei/diff.py", line_count=40)
-            request = ReviewRequest(
-                diff=diff,
-                active_category_ids=selection.active_category_ids,
-                lens_contexts=selection.lens_contexts,
-            )
-            budgets = service.work_budgets.effective(
-                limits=request.limits,
-                resource=service.budget,
-                mode="discovery",
-                capabilities=None,
-                output_tokens=None,
-            )
-            with self.assertRaises(PromptContextOverflow):
-                admit_prompt_context(
-                    request,
+                diff = _realistic_diff("src/review_sensei/diff.py", line_count=40)
+                request = ReviewRequest(
+                    diff=diff,
                     active_category_ids=selection.active_category_ids,
-                    changed_paths=("src/review_sensei/diff.py",),
-                    render=lambda selected: _rendered_complete_frame(
-                        service, selected, reviewed_paths=("src/review_sensei/diff.py",)
-                    ).removesuffix("\n\n" + _PROVIDER_OUTPUT_CORRECTION),
-                    fits=lambda prompt: budgets.fits_prompt(
-                        prompt + "\n\n" + _PROVIDER_OUTPUT_CORRECTION
-                    ),
+                    lens_contexts=selection.lens_contexts,
                 )
-            run = service.run(request)
-            self.assertEqual(len(provider.requests), 0)
-            self.assertEqual(run.result.review_status, "partial")
-            self.assertIn(
-                "mandatory-context-and-evidence-oversized", run.result.summary
-            )
-            target.write_bytes(saved_bytes)
+                budgets = service.work_budgets.effective(
+                    limits=request.limits,
+                    resource=service.budget,
+                    mode="discovery",
+                    capabilities=None,
+                    output_tokens=None,
+                )
+                with self.assertRaises(PromptContextOverflow):
+                    admit_prompt_context(
+                        request,
+                        active_category_ids=selection.active_category_ids,
+                        changed_paths=("src/review_sensei/diff.py",),
+                        render=lambda selected: _rendered_complete_frame(
+                            service,
+                            selected,
+                            reviewed_paths=("src/review_sensei/diff.py",),
+                        ).removesuffix("\n\n" + _PROVIDER_OUTPUT_CORRECTION),
+                        fits=lambda prompt: budgets.fits_prompt(
+                            prompt + "\n\n" + _PROVIDER_OUTPUT_CORRECTION
+                        ),
+                    )
+                run = service.run(request)
+                self.assertEqual(len(provider.requests), 0)
+                self.assertEqual(run.result.review_status, "partial")
+                self.assertIn(
+                    "mandatory-context-and-evidence-oversized", run.result.summary
+                )
+            finally:
+                target.write_bytes(saved_bytes)
 
     def test_v6_fresh_analysis_resolves_trusted_categories_and_fails_closed(
         self,
@@ -633,6 +637,29 @@ class LensArchitectureRulesTests(unittest.TestCase):
                         granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
                         policy_root=policy_root,
                     )
+
+            # Internal symlink under policy_root (even targeting another subdir inside
+            # policy_root) is rejected by _resolve_trusted_v6_subdir.
+            symlink_target = policy_root / "alt_categories"
+            symlink_target.mkdir()
+            (symlink_target / "01-correctness.json").write_bytes(
+                (
+                    policy_root / ".reviewsensei" / "categories" / "01-correctness.json"
+                ).read_bytes()
+            )
+            from review_sensei_github.v6_fresh_analysis import (
+                _resolve_trusted_v6_subdir,
+            )
+
+            internal_link = policy_root / ".reviewsensei" / "categories_link"
+            try:
+                internal_link.symlink_to(symlink_target, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"symlink creation unavailable: {exc}")
+            with self.assertRaisesRegex(ReviewInputError, "symbolic links"):
+                _resolve_trusted_v6_subdir(
+                    policy_root, internal_link, label="categories"
+                )
 
 
 if __name__ == "__main__":

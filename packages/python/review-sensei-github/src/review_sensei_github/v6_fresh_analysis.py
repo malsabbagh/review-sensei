@@ -444,21 +444,32 @@ def _resolve_trusted_v6_subdir(
 ) -> Path:
     resolved_root = source_root.resolve()
     try:
-        resolved_candidate = candidate.resolve()
+        rel_parts = candidate.relative_to(resolved_root).parts
+    except ValueError:
+        try:
+            rel_parts = candidate.relative_to(source_root).parts
+        except ValueError as exc:
+            raise ReviewInputError(
+                f"{label} directory must be contained inside trusted policy_root"
+            ) from exc
+    # Walk the unresolved candidate segments so symlinks whose target stays
+    # inside policy_root are rejected rather than dereferenced first.
+    current = resolved_root
+    for part in rel_parts:
+        current = current / part
+        if current.is_symlink():
+            raise ReviewInputError(
+                f"{label} directory must not traverse symbolic links"
+            )
+    try:
+        resolved_candidate = candidate.resolve(strict=True)
     except OSError as exc:
         raise ReviewInputError(f"{label} directory is unavailable") from exc
     if not resolved_candidate.is_relative_to(resolved_root):
         raise ReviewInputError(
             f"{label} directory must be contained inside trusted policy_root"
         )
-    current = resolved_root
-    for part in resolved_candidate.relative_to(resolved_root).parts:
-        current = current / part
-        if current.is_symlink():
-            raise ReviewInputError(
-                f"{label} directory must not traverse symbolic links"
-            )
-    if not resolved_candidate.exists() or not resolved_candidate.is_dir():
+    if not resolved_candidate.is_dir():
         raise ReviewInputError(f"{label} directory is unavailable")
     return resolved_candidate
 
@@ -468,7 +479,14 @@ def _resolve_trusted_v6_stages(
     *,
     policy_root: Path | None = None,
 ) -> tuple[Stage, ...]:
-    """Load trusted `.reviewsensei/{stages,categories}` when present on policy_root."""
+    """Load trusted `.reviewsensei/{stages,categories}` when present on policy_root.
+
+    When ``policy_root`` is supplied, it takes precedence as the trusted root for
+    loading `.reviewsensei/{stages,categories}` even if `.reviewsensei.yml` is absent
+    (``configuration.source is None``); packaged ``DEFAULT_STAGES`` are returned when
+    neither directory exists or when ``policy_root`` and ``configuration.source`` are
+    both ``None``.
+    """
 
     if policy_root is None and configuration.source is None:
         return DEFAULT_STAGES
@@ -524,6 +542,7 @@ def compute_trusted_policy_and_config_digests(
     timeout_seconds: float | None = 120.0,
     environ: Mapping[str, str] | None = None,
     policy_root: Path | None = None,
+    stages: tuple[Stage, ...] | None = None,
 ) -> tuple[str, str]:
     """Compute real 64-hex ``(policy_digest, configuration_digest)`` from trusted config."""
 
@@ -602,7 +621,11 @@ def compute_trusted_policy_and_config_digests(
         decision=configuration.decision,
         generated_mirrors=configuration.advanced.generated_mirrors,
     )
-    resolved_stages = _resolve_trusted_v6_stages(configuration, policy_root=policy_root)
+    resolved_stages = (
+        stages
+        if stages is not None
+        else _resolve_trusted_v6_stages(configuration, policy_root=policy_root)
+    )
     stage_identity, category_policy = transaction_stage_identity(resolved_stages)
     provider_identity: dict[str, object] = {
         "name": effective_provider,
@@ -3309,6 +3332,7 @@ def prepare_v6_fresh_analysis_context(
         upstream_provider=plan.upstream_provider,
         timeout_seconds=settings.timeout_seconds,
         policy_root=policy_root,
+        stages=resolved_stages,
     )
 
     mode_arg = "advisory" if configuration.github.reviews == "advisory" else None
