@@ -230,12 +230,13 @@ is not a hosted review service, webhook receiver, or durable delivery store.
 Standard GitHub App installations route pull-request reviews through the signed
 `v6` reusable workflow:
 `malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6`.
-Under `v6`, the pull request is the sole durable recovery ledger
+Under `v6`, the pull request holds the durable review and recovery ledger
+(findings, intents, receipts, and holds; Actions artifacts remain optional)
 ([ADR 0144](docs/adr/0144-github-governed-recovery.md)), bulk reads run on the
 workflow's read-only `GITHUB_TOKEN`, and GitHub mutations plus narrow `O(1)`
 checks stay behind the narrow per-PR `V6PrCoordinator` writer fence
-([ADR 0145](docs/adr/0145-v6-one-writer-per-pr-coordinator.md)) without fixed
-`v5` read/page ceilings.
+([ADR 0145](docs/adr/0145-v6-one-writer-per-pr-coordinator.md)), which stores
+only per-PR lease-fencing state, without fixed `v5` read/page ceilings.
 
 ### GitHub App setup-v5 integration (legacy compatibility)
 
@@ -653,10 +654,12 @@ and the `fixture` test seam. Canonical backends — `local-ollama`,
 `cloud-ollama`, `openai-compatible`, `openrouter`, `gemini`, and `fixture` — are
 what `--provider`, `REVIEWSENSEI_PROVIDER`, and inference configuration name.
 Decision providers (`local-ollama`, `cloud-ollama` `clef`, `openai-compatible`,
-`openrouter`, and CLI `gemini`) are opt-in
+`openrouter`, and `gemini`) are opt-in
 ([`docs/review-decisions.md`](docs/review-decisions.md)); `clef` is enabled only
-in this repository's `.reviewsensei.yml`, and `gemini` is available in the core
-CLI ([`docs/gemini.md`](docs/gemini.md)) with no hosted GitHub workflow route.
+in this repository's `.reviewsensei.yml`. For `gemini`, both primary review and
+native decision roles are available in the core CLI
+([`docs/gemini.md`](docs/gemini.md)) and are `not-routed` in the current signed
+`v6` GitHub workflow snapshot.
 Operator defaults, workflow modes, named profiles, credentials, and hosted
 OpenRouter allowlists are documented in [`docs/installation.md`](docs/installation.md).
 The release-aware public matrix lives at

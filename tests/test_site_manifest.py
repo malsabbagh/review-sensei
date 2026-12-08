@@ -59,9 +59,6 @@ class SiteManifestValidationTests(unittest.TestCase):
         return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
 
     def test_independent_states_render_in_both_tables(self):
-        data = self.load()
-        row = data["providers"][0]
-
         class TableRows(HTMLParser):
             def __init__(self):
                 super().__init__()
@@ -80,72 +77,139 @@ class SiteManifestValidationTests(unittest.TestCase):
                 if self.current is not None:
                     self.current.append(text)
 
-        for row_index, wheel, hosted, expected in (
-            (
-                0,
-                None,
-                "eligible",
-                ["Implemented", "Unverified", "Eligible", "Unverified", "Unverified"],
-            ),
-            (
-                0,
-                True,
-                "eligible",
-                ["Implemented", "Present", "Eligible", "Unverified", "Unverified"],
-            ),
-            (
-                8,
-                True,
-                "not-routed",
-                ["Implemented", "Present", "No route", "Unverified", "Unverified"],
-            ),
-        ):
-            with self.subTest(wheel=wheel, hosted=hosted):
-                row = data["providers"][row_index]
-                row.update(wheel_contains_route=wheel, hosted_route=hosted)
-                validate_module.validate_site_manifest(data)
+        # `wheel_contains_route` (True/False/None -> Present/Absent/Unverified)
+        # and `hosted_route` ("eligible"/"not-routed"/"unverified" ->
+        # Eligible/No route/Unverified) render in separate columns.
+        valid_cases = (
+            {
+                "row_index": 0,
+                "wheel_contains_route": None,
+                "hosted_route": "eligible",
+                "expected": [
+                    "Implemented",
+                    "Unverified",
+                    "Eligible",
+                    "Unverified",
+                    "Unverified",
+                ],
+            },
+            {
+                "row_index": 0,
+                "wheel_contains_route": True,
+                "hosted_route": "eligible",
+                "expected": [
+                    "Implemented",
+                    "Present",
+                    "Eligible",
+                    "Unverified",
+                    "Unverified",
+                ],
+            },
+            {
+                "row_index": 8,
+                "wheel_contains_route": True,
+                "hosted_route": "not-routed",
+                "expected": [
+                    "Implemented",
+                    "Present",
+                    "No route",
+                    "Unverified",
+                    "Unverified",
+                ],
+            },
+        )
+        for case in valid_cases:
+            with self.subTest(
+                row_index=case["row_index"],
+                wheel_contains_route=case["wheel_contains_route"],
+                hosted_route=case["hosted_route"],
+            ):
+                case_data = self.load()
+                row = case_data["providers"][case["row_index"]]
+                row.update(
+                    wheel_contains_route=case["wheel_contains_route"],
+                    hosted_route=case["hosted_route"],
+                )
+                validate_module.validate_site_manifest(case_data)
                 for render in (
                     build_module.render_providers_page,
                     build_module.render_releases_page,
                 ):
                     parser = TableRows()
-                    parser.feed(render(data))
+                    parser.feed(render(case_data))
                     self.assertEqual(
                         next(
                             r
                             for r in parser.rows
                             if r[0] == f"{row['title']} · {row['role']}"
                         ),
-                        [f"{row['title']} · {row['role']}", *expected],
+                        [f"{row['title']} · {row['role']}", *case["expected"]],
                     )
-        for row_index, hosted, expected in (
-            (
-                3,
-                "unverified",
-                ["Implemented", "Absent", "Unverified", "Unverified", "Unverified"],
-            ),
-            (
-                8,
-                "not-routed",
-                ["Implemented", "Absent", "No route", "Unverified", "Unverified"],
-            ),
-        ):
-            with self.subTest(wheel=False, hosted=hosted):
-                row = data["providers"][row_index]
-                row.update(wheel_contains_route=False, hosted_route=hosted)
+
+        # All 10 routes are shipped in 0.9.3, so validate `Absent` rendering
+        # against a fresh per-case manifest copy and a lock copy lacking the adapter.
+        proof_module = _load_module("site_claim_evidence")
+        base_lock = json.loads(
+            (ROOT / "scripts/site_evidence/cutoff.json").read_text(encoding="utf-8")
+        )
+        absent_cases = (
+            {
+                "row_index": 3,
+                "hosted_route": "unverified",
+                "expected": [
+                    "Implemented",
+                    "Absent",
+                    "Unverified",
+                    "Unverified",
+                    "Unverified",
+                ],
+            },
+            {
+                "row_index": 8,
+                "hosted_route": "not-routed",
+                "expected": [
+                    "Implemented",
+                    "Absent",
+                    "No route",
+                    "Unverified",
+                    "Unverified",
+                ],
+            },
+        )
+        for case in absent_cases:
+            with self.subTest(
+                row_index=case["row_index"],
+                wheel_contains_route=False,
+                hosted_route=case["hosted_route"],
+            ):
+                case_data = self.load()
+                row = case_data["providers"][case["row_index"]]
+                row.update(
+                    wheel_contains_route=False,
+                    hosted_route=case["hosted_route"],
+                )
+                lock_copy = json.loads(json.dumps(base_lock))
+                lock_copy["wheel"]["registry"][row["role"]] = [
+                    name
+                    for name in lock_copy["wheel"]["registry"][row["role"]]
+                    if name != row["adapter"]
+                ]
+                proof_module._check(
+                    case_data, lock_copy, ROOT / "scripts/site_evidence"
+                )
                 for render in (
                     build_module.render_providers_page,
                     build_module.render_releases_page,
                 ):
                     parser = TableRows()
-                    parser.feed(render(data))
+                    parser.feed(render(case_data))
                     self.assertEqual(
                         next(
                             r
                             for r in parser.rows
                             if r[0] == f"{row['title']} · {row['role']}"
                         ),
-                        [f"{row['title']} · {row['role']}", *expected],
+                        [f"{row['title']} · {row['role']}", *case["expected"]],
                     )
 
     def test_observation_is_bound_to_role_model_destination_and_workflow(self):
