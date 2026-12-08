@@ -357,12 +357,18 @@ class V6CanonicalCallerAndWorkflowMatrixTests(_MatrixTestBase):
                     self.sandbox.enter_context(tempfile.TemporaryDirectory())
                 )
                 (sandbox_root / ".github/workflows").mkdir(parents=True)
-                (sandbox_root / CALLER_PATH).write_text(caller_text, encoding="utf-8")
-                (sandbox_root / CALLEE_PATH).write_text(callee_text, encoding="utf-8")
+                (sandbox_root / CALLER_PATH).write_text(
+                    caller_text, encoding="utf-8", newline="\n"
+                )
+                (sandbox_root / CALLEE_PATH).write_text(
+                    callee_text, encoding="utf-8", newline="\n"
+                )
                 target_file = sandbox_root / target_rel
                 original = target_file.read_text(encoding="utf-8")
                 self.assertIn(old, original)
-                target_file.write_text(original.replace(old, new, 1), encoding="utf-8")
+                target_file.write_text(
+                    original.replace(old, new, 1), encoding="utf-8", newline="\n"
+                )
                 with self.assertRaises(ValueError):
                     surface.validate_v6_source_surface(sandbox_root)
 
@@ -382,6 +388,7 @@ class V6CanonicalCallerAndWorkflowMatrixTests(_MatrixTestBase):
         (policy_root / ".reviewsensei.yml").write_text(
             "schema: 1\ninference:\n  backend: cloud-ollama\n  model: qwen3.5:397b-cloud\ngithub:\n  writes: false\n",
             encoding="utf-8",
+            newline="\n",
         )
 
         for event_kind in SUPPORTED_EVENTS:
@@ -395,7 +402,9 @@ class V6CanonicalCallerAndWorkflowMatrixTests(_MatrixTestBase):
                     actor=actor,
                 )
                 event_file = self.repo / f"{event_kind}.json"
-                event_file.write_text(json.dumps(payload), encoding="utf-8")
+                event_file.write_text(
+                    json.dumps(payload), encoding="utf-8", newline="\n"
+                )
                 output_file = self.repo / f"{event_kind}.outputs"
                 bindings = _caller_bindings_for_event(
                     caller_text,
@@ -511,7 +520,7 @@ class V6CanonicalCallerAndWorkflowMatrixTests(_MatrixTestBase):
         )
         fork_payload["inputs"]["head_repository"] = "forker/widgets"
         fork_file = self.repo / "fork_dispatch.json"
-        fork_file.write_text(json.dumps(fork_payload), encoding="utf-8")
+        fork_file.write_text(json.dumps(fork_payload), encoding="utf-8", newline="\n")
         fork_env = {
             "GITHUB_EVENT_NAME": "workflow_dispatch",
             "GITHUB_REF": "refs/heads/main",
@@ -644,7 +653,9 @@ class V6CanonicalCallerAndWorkflowMatrixTests(_MatrixTestBase):
                 )
                 (sandbox_root / ".github/workflows").mkdir(parents=True)
                 (sandbox_root / CALLEE_PATH).write_text(
-                    callee_raw.replace(widened[0], widened[1]), encoding="utf-8"
+                    callee_raw.replace(widened[0], widened[1]),
+                    encoding="utf-8",
+                    newline="\n",
                 )
                 with self.assertRaisesRegex(ValueError, "write permissions"):
                     surface._validate_v6_surface(
@@ -844,7 +855,7 @@ class V6CanonicalCallerAndWorkflowMatrixTests(_MatrixTestBase):
             actor=actor,
         )
         event_file = self.repo / "pr.json"
-        event_file.write_text(json.dumps(payload), encoding="utf-8")
+        event_file.write_text(json.dumps(payload), encoding="utf-8", newline="\n")
         policy_root = self.repo / "policy"
         policy_root.mkdir()
         base_env = {
@@ -893,7 +904,7 @@ class V6CanonicalCallerAndWorkflowMatrixTests(_MatrixTestBase):
             with self.subTest(backend=label):
                 out_file = self.repo / f"{label}.out"
                 (policy_root / ".reviewsensei.yml").write_text(
-                    cfg_text, encoding="utf-8"
+                    cfg_text, encoding="utf-8", newline="\n"
                 )
                 with (
                     patch.dict(
@@ -935,7 +946,7 @@ class V6CanonicalCallerAndWorkflowMatrixTests(_MatrixTestBase):
             with self.subTest(bad_backend=bad_label):
                 out_file = self.repo / f"{bad_label}.out"
                 (policy_root / ".reviewsensei.yml").write_text(
-                    cfg_text, encoding="utf-8"
+                    cfg_text, encoding="utf-8", newline="\n"
                 )
                 with (
                     patch.dict(
@@ -955,6 +966,7 @@ class V6CanonicalCallerAndWorkflowMatrixTests(_MatrixTestBase):
         (policy_root / ".reviewsensei.yml").write_text(
             "schema: 1\ninference:\n  backend: cloud-ollama\n  model: qwen3.5:397b-cloud\n",
             encoding="utf-8",
+            newline="\n",
         )
         plan_out = self.repo / "drift.out"
         with (
@@ -1082,21 +1094,35 @@ class V6WorkerCompatibilityAndManagedUpgradeTests(_MatrixTestBase):
                 _historical_prepared_recovery_v5_workflow("v5").encode("utf-8"),
             ),
             ("historical-v5", _historical_v5_workflow("v5").encode("utf-8")),
-            ("v2-python", (LEGACY_FIXTURES / "v2-python-review.yml").read_bytes()),
-            ("v2-worker", (LEGACY_FIXTURES / "v2-worker-review.yml").read_bytes()),
+            (
+                "v2-python",
+                (LEGACY_FIXTURES / "v2-python-review.yml")
+                .read_text(encoding="utf-8")
+                .encode("utf-8"),
+            ),
+            (
+                "v2-worker",
+                (LEGACY_FIXTURES / "v2-worker-review.yml")
+                .read_text(encoding="utf-8")
+                .encode("utf-8"),
+            ),
             (
                 "pre-marker-python",
-                (LEGACY_FIXTURES / "pre-marker-python-review.yml").read_bytes(),
+                (LEGACY_FIXTURES / "pre-marker-python-review.yml")
+                .read_text(encoding="utf-8")
+                .encode("utf-8"),
             ),
             (
                 "pre-marker-worker",
-                (LEGACY_FIXTURES / "pre-marker-worker-review.yml").read_bytes(),
+                (LEGACY_FIXTURES / "pre-marker-worker-review.yml")
+                .read_text(encoding="utf-8")
+                .encode("utf-8"),
             ),
             (
                 "intermediate-pre-marker-worker",
-                (
-                    LEGACY_FIXTURES / "intermediate-pre-marker-worker-review.yml"
-                ).read_bytes(),
+                (LEGACY_FIXTURES / "intermediate-pre-marker-worker-review.yml")
+                .read_text(encoding="utf-8")
+                .encode("utf-8"),
             ),
         ):
             predecessors.append((label, raw))
@@ -1109,7 +1135,8 @@ class V6WorkerCompatibilityAndManagedUpgradeTests(_MatrixTestBase):
                 caller.write_bytes(old_bytes)
 
                 first_out = io.StringIO()
-                with redirect_stdout(first_out):
+                first_err = io.StringIO()
+                with redirect_stdout(first_out), redirect_stderr(first_err):
                     rc = cli(
                         [
                             "setup",
@@ -1122,7 +1149,11 @@ class V6WorkerCompatibilityAndManagedUpgradeTests(_MatrixTestBase):
                             "--json",
                         ]
                     )
-                self.assertEqual(rc, 0)
+                self.assertEqual(
+                    rc,
+                    0,
+                    f"stdout={first_out.getvalue()!r} stderr={first_err.getvalue()!r}",
+                )
                 first_json = json.loads(first_out.getvalue())
                 self.assertTrue(first_json["written"])
                 self.assertEqual(caller.read_bytes(), expected_caller)
@@ -1254,6 +1285,7 @@ class V6DisabledControlsPreservationTests(_MatrixTestBase):
         (policy_root / ".reviewsensei.yml").write_text(
             "schema: 1\ngithub:\n  writes: false\n  automatic_reviews: true\n",
             encoding="utf-8",
+            newline="\n",
         )
         batch = V6PlannedBatch(
             "b0", "@@ -1 +1 @@\n-old\n+new", "b" * 64, 32, ("app.py",), ("h0",), ()
@@ -1366,7 +1398,7 @@ class V6DisabledControlsPreservationTests(_MatrixTestBase):
         for label, cfg_text, event_kind, body, expected_enabled, expected_diag in cases:
             with self.subTest(control=label):
                 (policy_root / ".reviewsensei.yml").write_text(
-                    cfg_text, encoding="utf-8"
+                    cfg_text, encoding="utf-8", newline="\n"
                 )
                 payload, _r, pull, comment = _event_payload(
                     event_kind=event_kind,
@@ -1378,7 +1410,9 @@ class V6DisabledControlsPreservationTests(_MatrixTestBase):
                     comment_body=body,
                 )
                 event_file = self.repo / f"{label}.json"
-                event_file.write_text(json.dumps(payload), encoding="utf-8")
+                event_file.write_text(
+                    json.dumps(payload), encoding="utf-8", newline="\n"
+                )
                 out_file = self.repo / f"{label}.out"
                 env = {
                     "GITHUB_EVENT_NAME": event_kind,
@@ -1706,16 +1740,18 @@ class V6LegacyV5RejectionFixturesTests(_MatrixTestBase):
             actor=actor,
         )
         event_file = self.repo / "legacy_ignore.json"
-        event_file.write_text(json.dumps(payload), encoding="utf-8")
+        event_file.write_text(json.dumps(payload), encoding="utf-8", newline="\n")
         policy_root = self.repo / "legacy_policy"
         (policy_root / ".github/review-sensei").mkdir(parents=True)
         (policy_root / ".github/review-sensei/config.yml").write_text(
             "provider_mode: cloud\nmodel: retired-model\ngithub_writes: true\n",
             encoding="utf-8",
+            newline="\n",
         )
         (policy_root / ".reviewsensei.yml").write_text(
             "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: false\n",
             encoding="utf-8",
+            newline="\n",
         )
         out_file = self.repo / "legacy_ignore.out"
         env = {
