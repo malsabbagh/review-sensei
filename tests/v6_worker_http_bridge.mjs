@@ -114,15 +114,20 @@ globalThis.fetch = async (input, init) => {
         headers.set(key, value);
       });
     }
+    if (headers.has("x-reviewsensei-bridge-origin")) {
+      throw new Error("unexpected_caller_bridge_origin_header");
+    }
     headers.set("x-reviewsensei-bridge-origin", parsed.origin);
     if (input instanceof Request) {
+      const method = init?.method ?? input.method;
+      const body = init?.body !== undefined ? init.body : input.body;
       const reqInit = {
-        method: input.method,
-        body: input.body,
-        signal: input.signal,
-        ...(input.body !== null ? { duplex: "half" } : {}),
         ...init,
+        method,
+        body,
+        signal: init?.signal ?? input.signal,
         headers,
+        ...(body !== null && body !== undefined ? { duplex: "half" } : {}),
       };
       return physicalFetch(targetUrl, reqInit);
     }

@@ -1648,6 +1648,22 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
       code: "v6_lease_slot_continuity_unproved",
     });
     expect((await store.getSlot(slotKey42))?.state).toBe("IDLE");
+    await store.putSlot({
+      ...idleSnap,
+      owner_comment_id: 9001,
+      owner_record_sha256: null,
+    });
+    const idleNullDigestMismatch = await engine.handleDrain(env, {
+      oidc_token: "oidc-run-1-att2",
+      slot_key: slotKey42,
+      expected_generation: 2,
+      predecessor_anchor_comment_id: 9001,
+    });
+    expect(idleNullDigestMismatch.status).toBe(409);
+    expect(idleNullDigestMismatch.body.diagnostic).toMatchObject({
+      code: "v6_lease_slot_continuity_unproved",
+    });
+    expect((await store.getSlot(slotKey42))?.state).toBe("IDLE");
     await store.putSlot(idleSnap);
 
     const acq3 = await engine.handleAcquire(env, {
@@ -7658,8 +7674,31 @@ describe("v6 resumable Gate 2 reconciliation", () => {
       await store.putSlot({
         ...slotGen3Rel,
         state: "HOLD",
+        token_cleared: false,
+        encrypted_escrow: null,
+        token_expires_at_ms: null,
         last_reason_code: "v6_lease_slot_continuity_unproved",
       });
+      const unrevokedNoEscrowRes = await engine.handleResolveHold(env, {
+        oidc_token: "oidc-run-2",
+        slot_key: slotKey42,
+        generation: 3,
+        hold_record_comment_id: owner3Id,
+        resolution_kind: "enter_reconcile",
+        anchor_comment_id: owner3Id,
+      });
+      expect(unrevokedNoEscrowRes.status).toBe(409);
+      expect(unrevokedNoEscrowRes.body.diagnostic).toMatchObject({
+        code: "v6_lease_revocation_uncertain",
+      });
+      expect((await store.getSlot(slotKey42))?.state).toBe("HOLD");
+
+      await store.putSlot({
+        ...slotGen3Rel,
+        state: "HOLD",
+        last_reason_code: "v6_lease_slot_continuity_unproved",
+      });
+      const revCountBefore6b = provider.calls.revocations.length;
       const enterRec3 = await engine.handleResolveHold(env, {
         oidc_token: "oidc-run-2",
         slot_key: slotKey42,
@@ -7670,6 +7709,7 @@ describe("v6 resumable Gate 2 reconciliation", () => {
       });
       expect(enterRec3.status).toBe(200);
       expect(enterRec3.body.state).toBe("RECONCILING");
+      expect(provider.calls.revocations).toHaveLength(revCountBefore6b);
       const recDone3 = await engine.handleCompleteReconcile(env, {
         oidc_token: "oidc-run-2",
         slot_key: slotKey42,

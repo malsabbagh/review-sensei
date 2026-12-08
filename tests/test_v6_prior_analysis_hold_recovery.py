@@ -1126,6 +1126,100 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
                     )
                 )
 
+        # Negative: even with an explicit hold record present (hold_cid is not None),
+        # an unrevoked continuity hold with no active reservation stays held fail-closed.
+        pr_with_hold = copy.deepcopy(pr)
+        plan_h, plan_h_sha, prompts_h = _build_batch_plan(
+            operation_id=pr_op,
+            head_sha=HEAD_A,
+            batch_ids=("batch-000-111111111111",),
+        )
+        pr_with_hold.add_comment(format_v6_record_marker(plan_h), is_app=True)
+        pr_with_hold.add_comment(
+            format_v6_record_marker(
+                BatchDispatchRecord(
+                    record_id=f"batch-dispatch:{pr_op}:batch-000-111111111111:1",
+                    operation_id=pr_op,
+                    generation=2,
+                    batch_id="batch-000-111111111111",
+                    attempt=1,
+                    plan_sha256=plan_h_sha,
+                    prompt_sha256=prompts_h["batch-000-111111111111"],
+                )
+            ),
+            is_app=True,
+        )
+        pr_with_hold.add_comment(
+            format_v6_record_marker(
+                BatchAttemptRecord(
+                    record_id=f"batch-attempt:{pr_op}:{HEAD_A[:12]}:batch-000-111111111111:1",
+                    operation_id=pr_op,
+                    batch_id="batch-000-111111111111",
+                    attempt=1,
+                    plan_sha256=plan_h_sha,
+                    status="partial",
+                    provider_calls=1,
+                    diagnostic="v6_batch_unverified:invalid_provider_output",
+                )
+            ),
+            is_app=True,
+        )
+        pr_with_hold.add_comment(
+            format_v6_record_marker(
+                DurableHoldRecord(
+                    record_id=f"hold:{pr_op}:2:2",
+                    operation_id=pr_op,
+                    slot_key=slot_key,
+                    generation=2,
+                    lease_epoch=2,
+                    pr_head_sha=HEAD_A,
+                    held_at=owner2.acquired_at,
+                    reason_code="v6_batch_unverified:invalid_provider_output",
+                    missing_evidence=(
+                        "batch_attempt:batch-000-111111111111:attempt:1:calls:1:status:partial",
+                    ),
+                )
+            ),
+            is_app=True,
+        )
+        with self.subTest(case="hold_record_unrevoked_without_reservation"):
+            bad_hold_store = _ContinuityHoldStore(clock=lambda: now, pr=pr_with_hold)
+            bad_hold_store.state = "HOLD"
+            bad_hold_store.last_reason_code = "v6_lease_slot_continuity_unproved"
+            bad_hold_store.token_cleared = False
+            bad_hold_store.active_token = "ghs_gen2_escrowed"
+            bad_hold_store.generation = bad_hold_store.lease_epoch = 2
+            bad_hold_store.reservation_id = None
+            bad_hold_store.owner_run_id = owner2.run_id
+            bad_hold_store.owner_run_attempt = owner2.run_attempt
+            bad_hold_store.owner_head_sha = HEAD_A
+            bad_hold_store.live_head_sha = HEAD_A
+            bad_hold_store.owner_comment_id = owner1_cid
+            bad_hold_runner = V6PilotRunner(
+                coordinator=V6CoordinatorClient(
+                    base_url="https://coordinator.invalid",
+                    oidc_token_provider=lambda: "fixture",
+                    opener=bad_hold_store.opener,
+                    clock=lambda: now,
+                ),
+                workflow_token_transport=_ScriptedTransport(pr_with_hold.handle_wf),
+                app_transport_factory=lambda _g: _ScriptedTransport(
+                    pr_with_hold.handle_app
+                ),
+                clock=lambda: now,
+            )
+            bad_hold_out = bad_hold_runner.run(config)
+            self.assertEqual(bad_hold_out.status, "hold")
+            self.assertEqual(
+                bad_hold_out.diagnostic, "v6_lease_slot_continuity_unproved"
+            )
+            self.assertFalse(
+                any(
+                    path == "/github/v6/lease/resolve-hold"
+                    for path, _ in bad_hold_store.calls
+                )
+            )
+
         # Positive: v6_lease_slot_continuity_unproved with token_cleared=False resolves via
         # owner2_cid (revoking Gen 2 token), completes reconciliation, and acquires Gen 3.
         store = make_store("v6_lease_slot_continuity_unproved")

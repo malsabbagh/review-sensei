@@ -2393,11 +2393,10 @@ class V6PilotRunner:
                             else anchor_comment_id
                         )
                     )
-                    continuity_hold_owner_anchored = (
-                        hold_cid is None
-                        and verified_owner_anchor_cid is not None
-                        and resolve_cid == verified_owner_anchor_cid
-                        and len(gen_owners) == 1
+                    attested_continuity_owner_match = (
+                        len(gen_owners) == 1
+                        and gen_owners[0].slot_key == slot_key
+                        and gen_owners[0].lease_epoch == current_epoch
                         and slot_status.owner_run_id is not None
                         and gen_owners[0].run_id == slot_status.owner_run_id
                         and slot_status.owner_run_attempt is not None
@@ -2406,22 +2405,32 @@ class V6PilotRunner:
                         and gen_owners[0].pr_head_sha == slot_status.owner_head_sha
                         and slot_status.owner_workflow_sha is not None
                         and gen_owners[0].workflow_sha == slot_status.owner_workflow_sha
+                    )
+                    active_crash_reservation_match = (
+                        attested_continuity_owner_match
+                        and slot_status.reservation_id is not None
+                        and gen_owners[0].reservation_id == slot_status.reservation_id
+                    )
+                    post_drain_cleared_continuity_match = (
+                        attested_continuity_owner_match
+                        and token_cleared
+                        and slot_status.reservation_id is None
+                        and slot_status.owner_comment_id != resolve_cid
+                    )
+                    continuity_hold_owner_anchored = (
+                        hold_cid is None
+                        and verified_owner_anchor_cid is not None
+                        and resolve_cid == verified_owner_anchor_cid
                         and (
-                            (
-                                slot_status.reservation_id is not None
-                                and gen_owners[0].reservation_id
-                                == slot_status.reservation_id
-                            )
-                            or (
-                                slot_status.reservation_id is None
-                                and slot_status.owner_comment_id != resolve_cid
-                            )
+                            active_crash_reservation_match
+                            or post_drain_cleared_continuity_match
                         )
                     )
                     continuity_hold_revokes_on_resolve = (
                         slot_status.last_reason_code
                         == "v6_lease_slot_continuity_unproved"
-                        and (hold_cid is not None or continuity_hold_owner_anchored)
+                        and active_crash_reservation_match
+                        and (continuity_hold_owner_anchored or hold_cid is not None)
                     )
                     if (
                         (
@@ -2431,6 +2440,12 @@ class V6PilotRunner:
                         )
                         or (
                             not token_cleared and not continuity_hold_revokes_on_resolve
+                        )
+                        or (
+                            slot_status.last_reason_code
+                            == "v6_lease_slot_continuity_unproved"
+                            and hold_cid is None
+                            and not continuity_hold_owner_anchored
                         )
                         or not reconcilable_hold_reason
                         or (hold_cid is None and resolve_anchor_cid is None)
@@ -2465,7 +2480,11 @@ class V6PilotRunner:
                             "The prior writer changed during hold reconciliation.",
                             diagnostic="v6_lease_slot_continuity_unproved",
                         )
-                    if not token_cleared:
+                    if (
+                        not token_cleared
+                        or slot_status.last_reason_code
+                        == "v6_lease_slot_continuity_unproved"
+                    ):
                         post_resolve_status = self.coordinator.status(
                             pull_request=config.pull_request,
                             slot_key=slot_key,

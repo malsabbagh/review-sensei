@@ -1577,19 +1577,19 @@ def _make_github_handler(
             if single_comment_match:
                 cid = int(single_comment_match.group(1))
                 with state.lock:
-                    found_pair = next(
-                        (
-                            (pr_num, c)
-                            for pr_num, pr in state.prs.items()
-                            for c in pr["comments"]
-                            if c["id"] == cid
-                        ),
-                        None,
-                    )
-                if found_pair is None:
+                    matches = [
+                        (pr_num, c)
+                        for pr_num, pr in state.prs.items()
+                        for c in pr["comments"]
+                        if c["id"] == cid
+                    ]
+                if len(matches) > 1:
+                    self._send_json(500, {"message": "duplicate_simulated_comment_id"})
+                    return
+                if not matches:
                     self._send_json(404, {"message": "Not Found"})
                     return
-                found_pr_num, found = found_pair
+                found_pr_num, found = matches[0]
                 if (
                     self.headers.get("X-Reviewsensei-Bridge-Origin")
                     == "https://api.github.com"
@@ -6723,6 +6723,15 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self.assertEqual(
             slot_61_crashed["owner_comment_id"], slot_61_after_g1["owner_comment_id"]
         )
+        with self.gh_state.lock:
+            pr_61_owner_ids = [
+                int(c["id"])
+                for c in pr_61["comments"]
+                if "reviewsensei:v6:owner:v1" in c["body"]
+            ]
+        self.assertEqual(len(pr_61_owner_ids), 2, pr_61_owner_ids)
+        self.assertEqual(pr_61_owner_ids[0], slot_61_after_g1["owner_comment_id"])
+        self.assertGreater(pr_61_owner_ids[1], slot_61_after_g1["owner_comment_id"])
 
         # Gen 3 must drain Gen 2 via inherited owner1, reconcile Gen 2 -> IDLE, and complete.
         gen3_report = self._push_review(61, HEAD_SHA_B, 9953, policy_dir)
@@ -6782,6 +6791,20 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         slot_62_g2 = self._assert_coordinator_slot_state(
             pr_number=62, run_id=9962, expected_state="ACTIVE"
         )
+        self.assertEqual(slot_62_g2["generation"], 2)
+        self.assertEqual(
+            slot_62_g2["owner_comment_id"], slot_62_after_g1["owner_comment_id"]
+        )
+        with self.gh_state.lock:
+            pr_62_owner_ids = [
+                int(c["id"])
+                for c in pr_62["comments"]
+                if "reviewsensei:v6:owner:v1" in c["body"]
+            ]
+        self.assertEqual(len(pr_62_owner_ids), 2, pr_62_owner_ids)
+        self.assertEqual(pr_62_owner_ids[0], slot_62_after_g1["owner_comment_id"])
+        gen2_62_owner_cid = pr_62_owner_ids[1]
+        self.assertGreater(gen2_62_owner_cid, slot_62_after_g1["owner_comment_id"])
 
         # Force DO into HOLD(v6_lease_slot_continuity_unproved) with token_cleared=False
         # by draining with a guaranteed-nonexistent predecessor anchor comment ID.
@@ -6871,6 +6894,11 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             "--workflow-event-path",
             str(rescan_event_path),
         ]
+        with self.gh_state.lock:
+            req_before_rescan = len(self.gh_state.requests_log)
+        log_offset_before_rescan = (
+            self.worker_log.stat().st_size if self.worker_log.exists() else 0
+        )
         rescan_proc = subprocess.run(
             rescan_cmd,
             cwd=str(self.tmp_path),
@@ -6901,6 +6929,35 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self.assertEqual(parsed_62_r3["coordinator_state"], "IDLE", parsed_62_r3)
         self.assertEqual(parsed_62_r3["generation"], 3, parsed_62_r3)
         self.assertIn(gen2_token_62, self.gh_state.revoked_tokens)
+        with self.gh_state.lock:
+            rescan_requests = list(self.gh_state.requests_log[req_before_rescan:])
+        self.assertIn(
+            ("GET", f"/repos/{REPO_FULL}/issues/comments/{gen2_62_owner_cid}"),
+            rescan_requests,
+        )
+        new_worker_log = self.worker_log.read_bytes()[log_offset_before_rescan:].decode(
+            "utf-8", errors="replace"
+        )
+        resolve_hold_events = [
+            json.loads(line.split("v6_coordinator_event ", 1)[1])
+            for line in new_worker_log.splitlines()
+            if "v6_coordinator_event " in line
+        ]
+        resolve_hold_events = [
+            evt
+            for evt in resolve_hold_events
+            if evt.get("route") == "/github/v6/lease/resolve-hold"
+            and evt.get("slot_key") == slot_62_g2["slot_key"]
+        ]
+        self.assertTrue(
+            any(
+                evt.get("outcome") == "success"
+                and evt.get("state") == "RECONCILING"
+                and evt.get("generation") == 2
+                for evt in resolve_hold_events
+            ),
+            resolve_hold_events,
+        )
         self._assert_coordinator_slot_state(
             pr_number=62, run_id=9963, expected_state="IDLE"
         )

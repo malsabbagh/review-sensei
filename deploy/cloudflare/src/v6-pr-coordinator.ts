@@ -3339,8 +3339,8 @@ export class V6PrCoordinatorEngine {
             const matchesStoredIdleAnchor =
               slot.owner_comment_id !== null &&
               anchorCommentId === slot.owner_comment_id &&
-              (slot.owner_record_sha256 === null ||
-                verifiedAnchorRecord.sha256 === slot.owner_record_sha256) &&
+              slot.owner_record_sha256 !== null &&
+              verifiedAnchorRecord.sha256 === slot.owner_record_sha256 &&
               verifiedAnchorRecord.payload.slot_key === slotKey &&
               isPositiveSafeInt(verifiedAnchorRecord.payload.generation) &&
               (verifiedAnchorRecord.payload.generation as number) <= slot.generation &&
@@ -3384,6 +3384,8 @@ export class V6PrCoordinatorEngine {
           };
         }
         if (verifiedAnchorRecord !== null) {
+          // handleAcquire advances generation and lease_epoch together on every transition
+          // out of IDLE, so an inherited predecessor owner:v1 strictly precedes both.
           const isInheritedPredecessorAnchor =
             slot.owner_comment_id !== null &&
             anchorCommentId === slot.owner_comment_id &&
@@ -5786,15 +5788,28 @@ export class V6PrCoordinatorEngine {
     });
 
     if (applied.conflict) {
+      this.emitAudit("/github/v6/lease/resolve-hold", slotKey, "refused", {
+        state: applied.state,
+        diagnostic: "v6_lease_hold",
+      });
       return diagnosticResponse(409, "v6_lease_hold", { slotState: applied.state, rayId });
     }
     if (applied.failed) {
+      this.emitAudit("/github/v6/lease/resolve-hold", slotKey, "refused", {
+        state: "HOLD",
+        diagnostic: rev.diagnostic!,
+      });
       return diagnosticResponse(rev.errorStatus!, rev.diagnostic!, {
         slotState: "HOLD",
         rayId,
       });
     }
     const resolvedSlot = applied.slot!;
+    this.emitAudit("/github/v6/lease/resolve-hold", slotKey, "success", {
+      state: resolvedSlot.state,
+      generation: resolvedSlot.generation,
+      lease_epoch: resolvedSlot.lease_epoch,
+    });
     return {
       status: 200,
       body: {
