@@ -3,7 +3,7 @@
 # Installed-wheel qualification resolves runtime dependencies from wheel metadata
 # in a separate clean environment; this file does not constrain that consumer.
 coverage==7.18.0
-cryptography==50.0.2
+cryptography==51.0.1
 ijson==3.6.0
 jsonschema==4.26.0
 -r major-tag-validation.txt
