@@ -49,7 +49,7 @@ class SiteEvidenceTests(unittest.TestCase):
             config_sha256="b" * 64,
         )
         row.update(
-            wheel_contains_route=True,
+            wheel_contains_route=False,
             hosted_route="eligible",
             deployment=obs,
             qualification=obs,

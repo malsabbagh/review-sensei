@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 REPOSITORY = "malsabbagh/review-sensei"
-CUTOFF_SHA256 = "7653271ed5bcb63912ea1f4fc71d3aa4ffe7cf7f8eaadad161cd8fd25029ea0c"
+CUTOFF_SHA256 = "36cdfbf02a4f8c4d6369bb97ae23a2579b3dfdc6cc185e43b890db664f97aa05"
 IDENTITY = ("role", "adapter", "profile", "model", "destination", "credential_ref")
 
 

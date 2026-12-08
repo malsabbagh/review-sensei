@@ -88,12 +88,6 @@ class SiteManifestValidationTests(unittest.TestCase):
                 ["Implemented", "Unverified", "Eligible", "Unverified", "Unverified"],
             ),
             (
-                3,
-                False,
-                "unverified",
-                ["Implemented", "Absent", "Unverified", "Unverified", "Unverified"],
-            ),
-            (
                 0,
                 True,
                 "eligible",
@@ -101,15 +95,44 @@ class SiteManifestValidationTests(unittest.TestCase):
             ),
             (
                 8,
-                False,
+                True,
                 "not-routed",
-                ["Implemented", "Absent", "No route", "Unverified", "Unverified"],
+                ["Implemented", "Present", "No route", "Unverified", "Unverified"],
             ),
         ):
             with self.subTest(wheel=wheel, hosted=hosted):
                 row = data["providers"][row_index]
                 row.update(wheel_contains_route=wheel, hosted_route=hosted)
                 validate_module.validate_site_manifest(data)
+                for render in (
+                    build_module.render_providers_page,
+                    build_module.render_releases_page,
+                ):
+                    parser = TableRows()
+                    parser.feed(render(data))
+                    self.assertEqual(
+                        next(
+                            r
+                            for r in parser.rows
+                            if r[0] == f"{row['title']} · {row['role']}"
+                        ),
+                        [f"{row['title']} · {row['role']}", *expected],
+                    )
+        for row_index, hosted, expected in (
+            (
+                3,
+                "unverified",
+                ["Implemented", "Absent", "Unverified", "Unverified", "Unverified"],
+            ),
+            (
+                8,
+                "not-routed",
+                ["Implemented", "Absent", "No route", "Unverified", "Unverified"],
+            ),
+        ):
+            with self.subTest(wheel=False, hosted=hosted):
+                row = data["providers"][row_index]
+                row.update(wheel_contains_route=False, hosted_route=hosted)
                 for render in (
                     build_module.render_providers_page,
                     build_module.render_releases_page,
@@ -168,7 +191,8 @@ class SiteManifestValidationTests(unittest.TestCase):
         data = self.load()
         rows = {r["id"]: r for r in data["providers"]}
         self.assertTrue(rows["ollama-cloud-primary"]["wheel_contains_route"])
-        self.assertFalse(rows["ollama-cloud-decision"]["wheel_contains_route"])
+        self.assertTrue(rows["ollama-cloud-decision"]["wheel_contains_route"])
+        self.assertTrue(rows["gemini-decision"]["wheel_contains_route"])
         self.assertEqual(rows["gemini-decision"]["hosted_route"], "not-routed")
         self.assertIsNone(rows["ollama-cloud-decision"]["qualification"])
         for key in ("ollama-cloud-decision", "openrouter-decision"):
