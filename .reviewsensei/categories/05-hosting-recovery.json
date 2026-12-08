@@ -1,0 +1,29 @@
+{
+  "id": "hosting-recovery",
+  "title": "Hosting, Ledger, and Recovery",
+  "focus": [
+    "Single check-run merge authority and exact-head GitHub approval gating",
+    "Durable session ledger invariants, writer ownership fences, and finite HTTP budgets",
+    "Baseline authority, bounded publication inventory, and opt-in recovery safety"
+  ],
+  "applies_to": [
+    "src/review_sensei/hosting/**",
+    "src/review_sensei/session.py",
+    "src/review_sensei/baseline.py",
+    "src/review_sensei/convergence.py",
+    "packages/python/review-sensei-github/**",
+    "deploy/**"
+  ],
+  "context": {
+    "learnings": {
+      "categories": ["hosting-recovery", "architecture"],
+      "include_uncategorized": false
+    },
+    "documents": [
+      {
+        "path": "docs/architecture/rules/hosting-ledger-and-recovery.md",
+        "required": true
+      }
+    ]
+  }
+}

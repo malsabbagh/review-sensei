@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
+import review_sensei
 from review_sensei.budgets import (
     LEGACY_ASSESSMENT_PROMPT_BYTES,
     EffectiveWorkBudget,
@@ -26,6 +27,7 @@ from review_sensei.budgets import (
 from review_sensei.configuration import (
     DEFAULT_CONFIG_FILENAME,
     ProductConfiguration,
+    customization_directories,
     default_configuration,
     load_configuration,
 )
@@ -121,6 +123,11 @@ from review_sensei.service import (
     ReviewService,
     measure_review_prompt_bytes,
     review_work_policy_digest,
+)
+from review_sensei.stages import (
+    Stage,
+    category_catalog_for_configured_stages,
+    load_stages_from_dir,
 )
 from review_sensei.validation import (
     DEFAULT_REVIEW_LIMITS,
@@ -432,6 +439,80 @@ def filtered_hosted_environ(
     return {k: source[k] for k in _ALLOWED_ENV_KEYS if k in source}
 
 
+def _resolve_trusted_v6_subdir(
+    source_root: Path, candidate: Path, *, label: str
+) -> Path:
+    resolved_root = source_root.resolve()
+    try:
+        resolved_candidate = candidate.resolve()
+    except OSError as exc:
+        raise ReviewInputError(f"{label} directory is unavailable") from exc
+    if not resolved_candidate.is_relative_to(resolved_root):
+        raise ReviewInputError(
+            f"{label} directory must be contained inside trusted policy_root"
+        )
+    current = resolved_root
+    for part in resolved_candidate.relative_to(resolved_root).parts:
+        current = current / part
+        if current.is_symlink():
+            raise ReviewInputError(
+                f"{label} directory must not traverse symbolic links"
+            )
+    if not resolved_candidate.exists() or not resolved_candidate.is_dir():
+        raise ReviewInputError(f"{label} directory is unavailable")
+    return resolved_candidate
+
+
+def _resolve_trusted_v6_stages(
+    configuration: ProductConfiguration,
+    *,
+    policy_root: Path | None = None,
+) -> tuple[Stage, ...]:
+    """Load trusted `.reviewsensei/{stages,categories}` when present on policy_root."""
+
+    if policy_root is None and configuration.source is None:
+        return DEFAULT_STAGES
+    trusted_root = (
+        policy_root.resolve()
+        if policy_root is not None
+        else configuration.root.resolve()
+    )
+    dot_dir = trusted_root / ".reviewsensei"
+    if dot_dir.is_symlink():
+        raise ReviewInputError(".reviewsensei must not be a symbolic link")
+    effective_config = (
+        configuration
+        if configuration.root.resolve() == trusted_root
+        else replace(configuration, root=trusted_root)
+    )
+    custom = customization_directories(effective_config)
+    if custom.stages is None and custom.categories is None:
+        return DEFAULT_STAGES
+    if custom.stages is not None:
+        stages_dir = _resolve_trusted_v6_subdir(
+            trusted_root, custom.stages, label="stages"
+        )
+    else:
+        packaged_file = getattr(review_sensei, "__file__", None)
+        if not isinstance(packaged_file, str):
+            raise ReviewInputError("review_sensei package path is unavailable")
+        stages_dir = Path(packaged_file).parent / "default_stages"
+    categories_dir = (
+        _resolve_trusted_v6_subdir(trusted_root, custom.categories, label="categories")
+        if custom.categories is not None
+        else None
+    )
+    loaded = tuple(
+        load_stages_from_dir(
+            stages_dir,
+            category_catalog=category_catalog_for_configured_stages(categories_dir),
+        )
+    )
+    if not loaded:
+        raise ReviewInputError("review must contain at least one configured stage")
+    return loaded
+
+
 def compute_trusted_policy_and_config_digests(
     configuration: ProductConfiguration,
     *,
@@ -442,6 +523,7 @@ def compute_trusted_policy_and_config_digests(
     upstream_provider: str | None = None,
     timeout_seconds: float | None = 120.0,
     environ: Mapping[str, str] | None = None,
+    policy_root: Path | None = None,
 ) -> tuple[str, str]:
     """Compute real 64-hex ``(policy_digest, configuration_digest)`` from trusted config."""
 
@@ -520,7 +602,8 @@ def compute_trusted_policy_and_config_digests(
         decision=configuration.decision,
         generated_mirrors=configuration.advanced.generated_mirrors,
     )
-    stage_identity, category_policy = transaction_stage_identity(DEFAULT_STAGES)
+    resolved_stages = _resolve_trusted_v6_stages(configuration, policy_root=policy_root)
+    stage_identity, category_policy = transaction_stage_identity(resolved_stages)
     provider_identity: dict[str, object] = {
         "name": effective_provider,
         "profile": None,
@@ -3173,10 +3256,11 @@ def prepare_v6_fresh_analysis_context(
         provider_base_url=provider_base_url,
         allow_custom_endpoint=allow_custom_endpoint,
     )
+    resolved_stages = _resolve_trusted_v6_stages(configuration, policy_root=policy_root)
     review_provider, stage_providers = bind_stage_providers(
         registry=default_registry(),
         settings=settings,
-        stages=DEFAULT_STAGES,
+        stages=resolved_stages,
     )
     max_provider_calls = (
         configuration.advanced.resources.max_provider_calls
@@ -3193,7 +3277,7 @@ def prepare_v6_fresh_analysis_context(
 
     service = ReviewService(
         review_provider,
-        stages=DEFAULT_STAGES,
+        stages=resolved_stages,
         stage_providers=stage_providers,
         work_budgets=configuration.advanced.review_work,
         budget=resource_budget,
@@ -3224,6 +3308,7 @@ def prepare_v6_fresh_analysis_context(
         allow_custom_endpoint=settings.allow_custom_endpoint,
         upstream_provider=plan.upstream_provider,
         timeout_seconds=settings.timeout_seconds,
+        policy_root=policy_root,
     )
 
     mode_arg = "advisory" if configuration.github.reviews == "advisory" else None
@@ -3308,7 +3393,7 @@ def prepare_v6_fresh_analysis_context(
     document_policy = SupplementalDocumentPolicy.from_configuration(configuration)
 
     default_categories = tuple(
-        {cat.id: cat for stage in DEFAULT_STAGES for cat in stage.categories}.values()
+        {cat.id: cat for stage in resolved_stages for cat in stage.categories}.values()
     )
     service_categories = getattr(service, "review_categories", None)
     review_categories = (

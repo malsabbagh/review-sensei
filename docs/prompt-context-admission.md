@@ -76,3 +76,29 @@ continuation is not qualified here: C owns activation and restore ordering, and
 its reviewed integration remains required. Common partition authentication,
 aggregate multi-call decision authority, installed-runtime rollout and actual
 PR231 provider assessment also remain separate obligations.
+
+## V6 lens-targeted architectural rules (#270)
+
+To enforce governing architectural rules deterministically under the 49,152-byte
+unqualified frame without pinning the ~42 KB `docs/architecture/mandatory-rules.md`
+extract, ReviewSensei `v6` pairs compact concern-scoped rule files under
+[`docs/architecture/rules/`](architecture/rules/README.md) with trusted
+repository category/stage configuration under `.reviewsensei/categories/` and
+`.reviewsensei/stages/`:
+
+- Each lens (`correctness`, `security`, `architecture`, `maintainability`,
+  `tests`, and path-scoped `hosting-recovery`) pins only its compact curated
+  rule document(s) with `"required": true`, carrying exact `source_sha256`
+  provenance and failing closed (`ContextLoadError` / `PromptContextOverflow`)
+  when missing or oversized.
+- Shared documents (such as `core-boundaries-and-contracts.md` across
+  `correctness`, `architecture`, and `maintainability`) are serialized once per
+  prompt through `shared-review-documents-v1`.
+- Packaged defaults (`src/review_sensei/default_categories/*.json`) remain
+  optional/supplemental for third-party repositories that do not contain
+  `docs/architecture/rules/`.
+- Full `docs/architecture.md` and `docs/adr/**/*.md` remain relevance-ranked
+  supplemental context under `architecture` (while `.reviewsensei/categories/03-architecture.json`
+  excludes `mandatory-rules.md` and `rules/**` from the supplemental directory
+  glob so the monolithic extract is not re-admitted alongside the curated rules).
+

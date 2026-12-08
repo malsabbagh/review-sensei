@@ -1,0 +1,17 @@
+{
+  "id": "maintainability",
+  "title": "Maintainability",
+  "focus": [
+    "Architecture or dependency-boundary violations",
+    "Resource lifetime, duplicated logic, and contracts that become difficult to change"
+  ],
+  "applies_to": ["**"],
+  "context": {
+    "documents": [
+      {
+        "path": "docs/architecture/rules/core-boundaries-and-contracts.md",
+        "required": true
+      }
+    ]
+  }
+}

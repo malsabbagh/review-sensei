@@ -2711,6 +2711,7 @@ class V6PilotRunner:
                     base_url=config.provider_base_url,
                     allow_custom_endpoint=config.allow_custom_endpoint,
                     environ=hosted_env,
+                    policy_root=config.policy_root,
                 )
                 resolved_policy_digest = resolved_policy_digest or computed_pol
                 resolved_config_digest = resolved_config_digest or computed_cfg
@@ -2722,6 +2723,7 @@ class V6PilotRunner:
                     base_url=config.provider_base_url,
                     allow_custom_endpoint=config.allow_custom_endpoint,
                     environ=hosted_env,
+                    policy_root=config.policy_root,
                 )
                 resolved_policy_digest = computed_pol
                 resolved_config_digest = computed_cfg

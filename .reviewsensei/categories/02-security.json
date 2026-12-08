@@ -1,0 +1,21 @@
+{
+  "id": "security",
+  "title": "Security",
+  "focus": [
+    "Trust-boundary violations, injection paths, and unsafe input handling",
+    "Authentication, authorization, secret exposure, and sensitive data handling"
+  ],
+  "applies_to": ["**"],
+  "context": {
+    "learnings": {
+      "categories": ["security"],
+      "include_uncategorized": false
+    },
+    "documents": [
+      {
+        "path": "docs/architecture/rules/security-credentials-and-broker.md",
+        "required": true
+      }
+    ]
+  }
+}
