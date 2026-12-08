@@ -1,0 +1,1758 @@
+"""Preventive v6 caller, workflow, setup, and Worker contract mismatch matrix."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from review_sensei_github.cli import main as cli
+from review_sensei_github.errors import GitHubSetupError
+from review_sensei_github.http import GitHubHttp
+from review_sensei_github.setup import (
+    SetupPlanBuilder,
+    _historical_prepared_recovery_v5_workflow,
+    _historical_v5_workflow,
+    _prepared_recovery_workflow,
+    _tagged_workflow,
+    inspect_installed_caller_drift,
+    migrate_caller_preserving_customizations,
+)
+from review_sensei_github.v6_credential_matrix import (
+    BROKER_APP_READ_ALLOWLIST,
+    V6_ENDPOINT_CREDENTIAL_MATRIX,
+    WORKFLOW_READ_ONLY_SCOPES,
+    CredentialKind,
+    GitHubEventKind,
+    OperationKind,
+    V6CredentialPermissionError,
+    authorize_v6_endpoint_credential,
+)
+from review_sensei_github.v6_fresh_analysis import (
+    V6FreshAnalysisContext,
+    V6PlannedBatch,
+    filtered_hosted_environ,
+)
+from review_sensei_github.v6_pilot_runner import (
+    V6PilotRunConfig,
+    V6PilotRunner,
+    run_v6_pilot_cli,
+)
+from review_sensei_github.v6_workflow_event import (
+    main as run_planner,
+)
+from review_sensei_github.v6_workflow_event import (
+    workflow_reader,
+)
+
+from review_sensei.configuration import (
+    ConfigurationError,
+    import_legacy_setup_configuration,
+)
+from review_sensei.errors import ReviewInputError
+from review_sensei.models import ReviewResult
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    import major_tag_surface as surface
+finally:
+    sys.path.pop(0)
+
+CALLER_PATH = ".github/workflows/review-sensei-review.yml"
+CALLEE_PATH = ".github/workflows/review-sensei-v6.yml"
+PACKAGE_FIXTURES = (
+    ROOT / "packages/python/review-sensei-github/src/review_sensei_github/fixtures"
+)
+SKILL_RESOURCES = ROOT / ".agents/skills/migrate-reviewsensei-v6/resources"
+WORKER_DIR = ROOT / "deploy/cloudflare"
+WORKER_FIXTURES = WORKER_DIR / "fixtures"
+LEGACY_FIXTURES = ROOT / "tests/fixtures/setup-legacy"
+V5_EXAMPLE = ROOT / "examples/github-actions/review-sensei-review.yml"
+
+EXPECTED_READ_ONLY_PERMISSIONS = {
+    "contents": "read",
+    "pull-requests": "read",
+    "issues": "read",
+    "checks": "read",
+    "actions": "read",
+    "id-token": "write",
+}
+EXPECTED_PLAN_PERMISSIONS = {
+    "contents": "read",
+    "pull-requests": "read",
+    "issues": "read",
+}
+EXPECTED_SECRETS = ("OLLAMA_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY")
+SUPPORTED_EVENTS = (
+    "pull_request",
+    "issue_comment",
+    "pull_request_review_comment",
+    "workflow_dispatch",
+)
+
+
+def _caller_bindings_for_event(
+    caller_text: str,
+    *,
+    event_kind: str,
+    slug: str,
+    repo_id: int,
+    pr_number: int,
+    head_sha: str,
+    dispatch_head_repo: str = "",
+) -> dict[str, str]:
+    """Evaluate the canonical caller's `with:` expressions for a GitHub event."""
+
+    is_pr_event = event_kind in {"pull_request", "pull_request_review_comment"}
+    values = {
+        "${{ github.repository }}": slug,
+        "${{ github.repository_id }}": str(repo_id),
+        "${{ format('{0}', github.event.pull_request.number || github.event.issue.number || inputs.pull_request_number) }}": str(
+            pr_number
+        ),
+        "${{ github.event.pull_request.head.sha }}": head_sha if is_pr_event else "",
+        "${{ github.event.pull_request.head.repo.full_name || inputs.head_repository }}": (
+            slug if is_pr_event else dispatch_head_repo
+        ),
+        "${{ github.event_name }}": event_kind,
+    }
+    with_inputs = surface.workflow_data(caller_text)["jobs"]["review"]["with"]
+    return {name: values[expr] for name, expr in with_inputs.items()}
+
+
+def _event_payload(
+    *,
+    event_kind: str,
+    slug: str,
+    repo_id: int,
+    pr_number: int,
+    head_sha: str,
+    actor: dict[str, object],
+    head_repo: dict[str, object] | None = None,
+    comment_body: str = "@reviewsensei explain this",
+    comment_id: int = 27,
+) -> tuple[dict[str, object], dict[str, object], dict[str, object], dict[str, object]]:
+    repo = {
+        "full_name": slug,
+        "id": repo_id,
+        "fork": False,
+        "default_branch": "main",
+    }
+    pull = {
+        "number": pr_number,
+        "state": "open",
+        "draft": False,
+        "head": {
+            "sha": head_sha,
+            "ref": "feature",
+            "repo": head_repo if head_repo is not None else repo,
+        },
+        "base": {"repo": repo, "sha": "b" * 40, "ref": "main"},
+    }
+    comment = {
+        "id": comment_id,
+        "body": comment_body,
+        "user": actor,
+        "author_association": "OWNER",
+        "issue_url": f"https://github.invalid/repos/{slug}/issues/{pr_number}",
+        "pull_request_url": f"https://github.invalid/repos/{slug}/pulls/{pr_number}",
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "diff_hunk": "@@ -1 +1 @@\n-old\n+new",
+        "path": "app.py",
+    }
+    if event_kind == "pull_request":
+        payload = {
+            "action": "opened",
+            "repository": repo,
+            "pull_request": pull,
+            "sender": actor,
+        }
+    elif event_kind == "issue_comment":
+        payload = {
+            "action": "created",
+            "repository": repo,
+            "issue": {"number": pr_number, "pull_request": {}},
+            "comment": comment,
+            "sender": actor,
+        }
+    elif event_kind == "pull_request_review_comment":
+        payload = {
+            "action": "created",
+            "repository": repo,
+            "pull_request": pull,
+            "comment": comment,
+            "sender": actor,
+        }
+    elif event_kind == "workflow_dispatch":
+        payload = {
+            "repository": repo,
+            "sender": actor,
+            "inputs": {
+                "operation": "review",
+                "pull_request_number": str(pr_number),
+                "review_remaining": "false",
+            },
+        }
+    else:
+        raise ValueError(f"unexpected fixture event: {event_kind}")
+    return payload, repo, pull, comment
+
+
+class _MatrixTestBase(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.sandbox = ExitStack()
+        self.addCleanup(self.sandbox.close)
+        self.repo = Path(self.sandbox.enter_context(tempfile.TemporaryDirectory()))
+        self.sandbox.enter_context(
+            patch(
+                "socket.socket.connect",
+                side_effect=AssertionError("unexpected network"),
+            )
+        )
+
+
+class V6CanonicalCallerAndWorkflowMatrixTests(_MatrixTestBase):
+    """Canonical v6 caller/workflow identity, events, scopes, auth, and backend matrix."""
+
+    def test_canonical_v6_caller_artifacts_agree_and_reject_contract_drift(self):
+        canonical_caller = (ROOT / CALLER_PATH).read_bytes()
+        callee_bytes = (ROOT / CALLEE_PATH).read_bytes()
+        pkg_contract = json.loads(
+            (PACKAGE_FIXTURES / "v6-setup-contract.json").read_bytes()
+        )
+        skill_contract = json.loads(
+            (SKILL_RESOURCES / "v6-setup-contract.json").read_bytes()
+        )
+        self.assertEqual(pkg_contract, skill_contract)
+        self.assertEqual(pkg_contract["workflow_path"], CALLEE_PATH)
+        self.assertEqual(
+            hashlib.sha256(callee_bytes).hexdigest(),
+            pkg_contract["workflow_sha256"],
+        )
+        expected_caller_sha = pkg_contract["caller_sha256"]
+        for path in (
+            ROOT / CALLER_PATH,
+            PACKAGE_FIXTURES / "v6-caller.yml",
+            WORKER_FIXTURES / "v6-new-install-caller.yml",
+            SKILL_RESOURCES / "review-sensei-review-v6.yml",
+        ):
+            with self.subTest(path=str(path.relative_to(ROOT))):
+                raw = path.read_bytes()
+                self.assertEqual(raw, canonical_caller)
+                self.assertEqual(hashlib.sha256(raw).hexdigest(), expected_caller_sha)
+        self.assertEqual(
+            validate_result := surface.validate_v6_source_surface(ROOT),
+            {
+                "status": "PASS",
+                "data_only": True,
+                "caller_references": [
+                    "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6"
+                ],
+            },
+        )
+        self.assertEqual(validate_result["status"], "PASS")
+
+        # Preventive mismatch fixtures on copied caller + callee tree.
+        caller_text = canonical_caller.decode("utf-8")
+        callee_text = callee_bytes.decode("utf-8")
+        mismatch_cases = (
+            (
+                "caller-v5-tag",
+                CALLER_PATH,
+                "review-sensei-v6.yml@v6",
+                "review-sensei-v6.yml@v5",
+            ),
+            (
+                "caller-main-ref",
+                CALLER_PATH,
+                "review-sensei-v6.yml@v6",
+                "review-sensei-v6.yml@main",
+            ),
+            (
+                "caller-sha-ref",
+                CALLER_PATH,
+                "review-sensei-v6.yml@v6",
+                f"review-sensei-v6.yml@{'a' * 40}",
+            ),
+            (
+                "caller-v5-workflow",
+                CALLER_PATH,
+                "review-sensei-v6.yml@v6",
+                "review-sensei-run.yml@v6",
+            ),
+            (
+                "caller-missing-repo-id",
+                CALLER_PATH,
+                "      repository_id: ${{ github.repository_id }}\n",
+                "",
+            ),
+            (
+                "caller-wrong-head-sha",
+                CALLER_PATH,
+                "github.event.pull_request.head.sha",
+                "github.event.pull_request.base.sha",
+            ),
+            (
+                "caller-wrong-repo",
+                CALLER_PATH,
+                "      repository: ${{ github.repository }}",
+                "      repository: ${{ github.actor }}",
+            ),
+            (
+                "caller-secrets-inherit",
+                CALLER_PATH,
+                "    secrets:\n      OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}\n      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}\n      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}",
+                "    secrets: inherit",
+            ),
+            (
+                "caller-missing-ollama-secret",
+                CALLER_PATH,
+                "      OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}\n",
+                "",
+            ),
+            (
+                "caller-remapped-secret",
+                CALLER_PATH,
+                "${{ secrets.OLLAMA_API_KEY }}",
+                "${{ secrets.OTHER_KEY }}",
+            ),
+            (
+                "callee-persist-creds",
+                CALLEE_PATH,
+                "          persist-credentials: false",
+                "          persist-credentials: true",
+            ),
+            (
+                "callee-plan-ref-sha",
+                CALLEE_PATH,
+                "          ref: ${{ job.workflow_sha }}",
+                "          ref: ${{ github.sha }}",
+            ),
+            (
+                "callee-run-sha-drift",
+                CALLEE_PATH,
+                "REVIEW_SENSEI_WORKFLOW_SHA: ${{ job.workflow_sha }}",
+                "REVIEW_SENSEI_WORKFLOW_SHA: ${{ github.sha }}",
+            ),
+            ("callee-missing-no-deps", CALLEE_PATH, "            --no-deps \\\n", ""),
+        )
+        for label, target_rel, old, new in mismatch_cases:
+            with self.subTest(mismatch=label):
+                sandbox_root = Path(
+                    self.sandbox.enter_context(tempfile.TemporaryDirectory())
+                )
+                (sandbox_root / ".github/workflows").mkdir(parents=True)
+                (sandbox_root / CALLER_PATH).write_text(caller_text, encoding="utf-8")
+                (sandbox_root / CALLEE_PATH).write_text(callee_text, encoding="utf-8")
+                target_file = sandbox_root / target_rel
+                original = target_file.read_text(encoding="utf-8")
+                self.assertIn(old, original)
+                target_file.write_text(original.replace(old, new, 1), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    surface.validate_v6_source_surface(sandbox_root)
+
+    def test_all_four_v6_events_bind_and_reject_event_and_identity_mismatches(self):
+        caller_text = (ROOT / CALLER_PATH).read_text(encoding="utf-8")
+        callee_text = (ROOT / CALLEE_PATH).read_text(encoding="utf-8")
+        callee = surface.workflow_data(callee_text)
+        plan_step = next(
+            step
+            for step in callee["jobs"]["plan"]["steps"]
+            if step.get("id") == "entry"
+        )
+        slug, repo_id, pr_number, head_sha = "acme/widgets", 17, 42, "a" * 40
+        actor = {"id": 81, "login": "maintainer", "type": "User"}
+        policy_root = self.repo / "policy"
+        policy_root.mkdir()
+        (policy_root / ".reviewsensei.yml").write_text(
+            "schema: 1\ninference:\n  backend: cloud-ollama\n  model: qwen3.5:397b-cloud\ngithub:\n  writes: false\n",
+            encoding="utf-8",
+        )
+
+        for event_kind in SUPPORTED_EVENTS:
+            with self.subTest(event_kind=event_kind):
+                payload, _repo, pull, comment = _event_payload(
+                    event_kind=event_kind,
+                    slug=slug,
+                    repo_id=repo_id,
+                    pr_number=pr_number,
+                    head_sha=head_sha,
+                    actor=actor,
+                )
+                event_file = self.repo / f"{event_kind}.json"
+                event_file.write_text(json.dumps(payload), encoding="utf-8")
+                output_file = self.repo / f"{event_kind}.outputs"
+                bindings = _caller_bindings_for_event(
+                    caller_text,
+                    event_kind=event_kind,
+                    slug=slug,
+                    repo_id=repo_id,
+                    pr_number=pr_number,
+                    head_sha=head_sha,
+                )
+                context = {f"${{{{ inputs.{k} }}}}": v for k, v in bindings.items()}
+                env = {
+                    name: context[expr]
+                    for name, expr in plan_step["env"].items()
+                    if expr.startswith("${{ inputs.")
+                }
+                env.update(
+                    {
+                        "GITHUB_EVENT_NAME": event_kind,
+                        "GITHUB_REF": (
+                            f"refs/pull/{pr_number}/merge"
+                            if event_kind
+                            in {"pull_request", "pull_request_review_comment"}
+                            else "refs/heads/main"
+                        ),
+                        "GITHUB_ACTOR": "maintainer",
+                        "GITHUB_ACTOR_ID": "81",
+                        "GITHUB_TRIGGERING_ACTOR": "maintainer",
+                        "GITHUB_TOKEN": "fixture-token",
+                        "GITHUB_API_URL": "https://github.invalid",
+                        "GITHUB_REPOSITORY": slug,
+                        "GITHUB_REPOSITORY_ID": str(repo_id),
+                        "GITHUB_EVENT_PATH": str(event_file),
+                        "GITHUB_OUTPUT": str(output_file),
+                        "POLICY_ROOT": str(policy_root),
+                    }
+                )
+                responses = {
+                    f"/repos/{slug}/pulls/{pr_number}": pull,
+                    f"/repos/{slug}/collaborators/maintainer/permission": {
+                        "permission": "write",
+                        "user": actor,
+                    },
+                    f"/repos/{slug}/issues/comments/{comment['id']}": comment,
+                    f"/repos/{slug}/pulls/comments/{comment['id']}": comment,
+                }
+
+                def fake_get(method, path, *, token, _responses=responses):
+                    self.assertEqual((method, token), ("GET", "fixture-token"))
+                    return 200, _responses[path]
+
+                with (
+                    patch.dict(os.environ, env, clear=True),
+                    patch.object(GitHubHttp, "request", side_effect=fake_get),
+                ):
+                    run_planner()
+                outputs = dict(
+                    line.split("=", 1)
+                    for line in output_file.read_text(encoding="utf-8").splitlines()
+                )
+                self.assertEqual(outputs["head_sha"], head_sha)
+                self.assertEqual(outputs["runner_kind"], "hosted")
+                self.assertEqual(outputs["credential"], "OLLAMA_API_KEY")
+                self.assertEqual(outputs["enabled"], "true")
+
+                # Preventive mismatch cases per event boundary.
+                mismatch_env_cases = [
+                    ("bad-event", {"EVENT_KIND": "pull_request_target"}, ValueError),
+                    (
+                        "event-context-mismatch",
+                        {"GITHUB_EVENT_NAME": "push"},
+                        ReviewInputError,
+                    ),
+                    (
+                        "repo-context-mismatch",
+                        {"GITHUB_REPOSITORY": "evil/repo"},
+                        ReviewInputError,
+                    ),
+                    (
+                        "repo-id-mismatch",
+                        {"GITHUB_REPOSITORY_ID": "999"},
+                        ReviewInputError,
+                    ),
+                    (
+                        "wrong-ref",
+                        {
+                            "GITHUB_REF": (
+                                "refs/heads/main"
+                                if event_kind
+                                in {"pull_request", "pull_request_review_comment"}
+                                else f"refs/pull/{pr_number}/merge"
+                            )
+                        },
+                        ReviewInputError,
+                    ),
+                ]
+                for mismatch_name, overrides, exc_type in mismatch_env_cases:
+                    with (
+                        self.subTest(event_kind=event_kind, mismatch=mismatch_name),
+                        patch.dict(os.environ, {**env, **overrides}, clear=True),
+                        patch.object(GitHubHttp, "request", side_effect=fake_get),
+                        self.assertRaises(exc_type),
+                    ):
+                        run_planner()
+
+        # Fork head repository rejected even on workflow_dispatch/pull_request.
+        fork_payload, _r, _p, _c = _event_payload(
+            event_kind="workflow_dispatch",
+            slug=slug,
+            repo_id=repo_id,
+            pr_number=pr_number,
+            head_sha=head_sha,
+            actor=actor,
+        )
+        fork_payload["inputs"]["head_repository"] = "forker/widgets"
+        fork_file = self.repo / "fork_dispatch.json"
+        fork_file.write_text(json.dumps(fork_payload), encoding="utf-8")
+        fork_env = {
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_REF": "refs/heads/main",
+            "GITHUB_ACTOR": "maintainer",
+            "GITHUB_ACTOR_ID": "81",
+            "GITHUB_TRIGGERING_ACTOR": "maintainer",
+            "GITHUB_TOKEN": "fixture-token",
+            "GITHUB_API_URL": "https://github.invalid",
+            "GITHUB_REPOSITORY": slug,
+            "GITHUB_REPOSITORY_ID": str(repo_id),
+            "GITHUB_EVENT_PATH": str(fork_file),
+            "GITHUB_OUTPUT": str(self.repo / "fork.out"),
+            "POLICY_ROOT": str(policy_root),
+            "REPOSITORY": slug,
+            "REPOSITORY_ID": str(repo_id),
+            "PULL_REQUEST": str(pr_number),
+            "HEAD_SHA": "",
+            "HEAD_REPOSITORY": "forker/widgets",
+            "EVENT_KIND": "workflow_dispatch",
+        }
+        with (
+            patch.dict(os.environ, fork_env, clear=True),
+            patch.object(
+                GitHubHttp,
+                "request",
+                return_value=(200, {"permission": "write", "user": actor}),
+            ),
+            self.assertRaises(ReviewInputError) as exc,
+        ):
+            run_planner()
+        self.assertEqual(exc.exception.diagnostic, "v6_dispatch_binding_invalid")
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires Bash")
+    def test_v6_workflow_bash_identity_and_fork_gates_reject_malformed_inputs(self):
+        callee = surface.workflow_data((ROOT / CALLEE_PATH).read_text(encoding="utf-8"))
+        validate_step = next(
+            step
+            for step in callee["jobs"]["v6"]["steps"]
+            if step.get("name")
+            == "Validate trusted v6 inputs and reject fork head execution"
+        )
+        valid_env = {
+            "REPOSITORY": "acme/widgets",
+            "REPOSITORY_ID": "17",
+            "PULL_REQUEST": "42",
+            "HEAD_SHA": "a" * 40,
+            "HEAD_REPOSITORY": "acme/widgets",
+            "OPERATION_ID": "v6:17:42:aaaaaaaaaaaa:pr_review_publish",
+            "EVENT_KIND": "pull_request",
+            "EFFECT_KIND": "pr_review_publish",
+        }
+        bash = shutil.which("bash")
+        assert bash is not None
+        ok = subprocess.run(
+            [bash, "-c", validate_step["run"]],
+            env=valid_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+
+        gate_mismatches = (
+            ("bad-repo-slug", {"REPOSITORY": "acme"}, "repository input is invalid"),
+            (
+                "fork-head-repo",
+                {"HEAD_REPOSITORY": "forker/widgets"},
+                "refuses fork/untrusted head repository",
+            ),
+            (
+                "zero-repo-id",
+                {"REPOSITORY_ID": "0"},
+                "repository_id must be a positive decimal integer",
+            ),
+            (
+                "non-numeric-pr",
+                {"PULL_REQUEST": "abc"},
+                "pull_request_number must be a positive decimal integer",
+            ),
+            ("short-head-sha", {"HEAD_SHA": "abcd"}, "head_sha must be a 40-hex SHA-1"),
+            ("unsupported-event", {"EVENT_KIND": "push"}, "unsupported v6 event input"),
+            (
+                "bad-operation-id",
+                {"OPERATION_ID": "bad op id!"},
+                "operation_id contains unsupported characters",
+            ),
+            (
+                "bad-effect-kind",
+                {"EFFECT_KIND": "Bad-Effect"},
+                "effect_kind is invalid",
+            ),
+        )
+        for label, overrides, expected_err in gate_mismatches:
+            with self.subTest(gate=label):
+                res = subprocess.run(
+                    [bash, "-c", validate_step["run"]],
+                    env={**valid_env, **overrides},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn(expected_err, res.stderr)
+
+    def test_runner_read_scopes_and_app_write_auth_contract_reject_widening(self):
+        caller = surface.workflow_data((ROOT / CALLER_PATH).read_text(encoding="utf-8"))
+        callee = surface.workflow_data((ROOT / CALLEE_PATH).read_text(encoding="utf-8"))
+        self.assertEqual(caller["permissions"], EXPECTED_READ_ONLY_PERMISSIONS)
+        self.assertEqual(callee["permissions"], EXPECTED_READ_ONLY_PERMISSIONS)
+        self.assertEqual(
+            callee["jobs"]["v6"]["permissions"], EXPECTED_READ_ONLY_PERMISSIONS
+        )
+        self.assertEqual(
+            callee["jobs"]["plan"]["permissions"], EXPECTED_PLAN_PERMISSIONS
+        )
+        self.assertNotIn("id-token", callee["jobs"]["plan"]["permissions"])
+
+        # Widening any repository permission in callee fails surface check.
+        callee_raw = (ROOT / CALLEE_PATH).read_text(encoding="utf-8")
+        for widened in (
+            ("contents: read", "contents: write"),
+            ("pull-requests: read", "pull-requests: write"),
+            ("issues: read", "issues: write"),
+            ("checks: read", "checks: write"),
+            ("actions: read", "actions: write"),
+        ):
+            with self.subTest(widened=widened[1]):
+                sandbox_root = Path(
+                    self.sandbox.enter_context(tempfile.TemporaryDirectory())
+                )
+                (sandbox_root / ".github/workflows").mkdir(parents=True)
+                (sandbox_root / CALLEE_PATH).write_text(
+                    callee_raw.replace(widened[0], widened[1]), encoding="utf-8"
+                )
+                with self.assertRaisesRegex(ValueError, "write permissions"):
+                    surface._validate_v6_surface(
+                        sandbox_root, caller, workflow_source=True
+                    )
+
+        # Credential matrix least-privilege enforcement:
+        # 1. Bulk reads use workflow_github_token only and forbid app_broker.
+        # 2. Broker authority reads (exact 5-item allowlist) & mutations use app_broker only.
+        broker_reads = {
+            eid
+            for eid, rule in V6_ENDPOINT_CREDENTIAL_MATRIX.items()
+            if rule.operation_kind == OperationKind.BROKER_AUTHORITY_READ
+        }
+        self.assertEqual(broker_reads, set(BROKER_APP_READ_ALLOWLIST))
+        for endpoint_id, rule in V6_ENDPOINT_CREDENTIAL_MATRIX.items():
+            event = next(iter(rule.supported_events))
+            visibility = next(iter(rule.supported_visibilities))
+            if rule.operation_kind == OperationKind.BULK_READ:
+                self.assertTrue(
+                    set(rule.required_permissions) <= WORKFLOW_READ_ONLY_SCOPES
+                )
+                authorize_v6_endpoint_credential(
+                    endpoint_id,
+                    CredentialKind.WORKFLOW_GITHUB_TOKEN,
+                    event=event,
+                    visibility=visibility,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                )
+                with self.assertRaises(ReviewInputError) as app_err:
+                    authorize_v6_endpoint_credential(
+                        endpoint_id,
+                        CredentialKind.APP_BROKER,
+                        event=event,
+                        visibility=visibility,
+                        granted_scopes=(),
+                    )
+                self.assertEqual(
+                    app_err.exception.diagnostic, "v6_app_fallback_forbidden"
+                )
+                missing = rule.required_permissions[0]
+                reduced_scopes = WORKFLOW_READ_ONLY_SCOPES - {missing}
+                with self.assertRaises(V6CredentialPermissionError):
+                    authorize_v6_endpoint_credential(
+                        endpoint_id,
+                        CredentialKind.WORKFLOW_GITHUB_TOKEN,
+                        event=event,
+                        visibility=visibility,
+                        granted_scopes=reduced_scopes,
+                    )
+            else:
+                with self.assertRaises(ReviewInputError) as wf_err:
+                    authorize_v6_endpoint_credential(
+                        endpoint_id,
+                        CredentialKind.WORKFLOW_GITHUB_TOKEN,
+                        event=event,
+                        visibility=visibility,
+                        granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    )
+                self.assertEqual(
+                    wf_err.exception.diagnostic, "v6_workflow_token_forbidden"
+                )
+
+        # workflow_reader only permits GET requests inside the target repo prefix.
+        reader = workflow_reader("https://api.github.com", "acme/widgets")
+        for method, path in (
+            ("POST", "/repos/acme/widgets/issues/1/comments"),
+            ("GET", "/repos/other/repo/pulls/1"),
+        ):
+            with (
+                self.subTest(method=method, path=path),
+                self.assertRaises(ReviewInputError) as err,
+            ):
+                reader.request(method, path, token="fixture")
+            self.assertEqual(err.exception.diagnostic, "v6_untrusted_context_request")
+
+    def test_credential_backend_overrides_hosted_runner_and_name_only_ollama_secret(
+        self,
+    ):
+        callee_text = (ROOT / CALLEE_PATH).read_text(encoding="utf-8")
+        callee = surface.workflow_data(callee_text)
+        plan_entry_env = next(
+            step
+            for step in callee["jobs"]["plan"]["steps"]
+            if step.get("id") == "entry"
+        )["env"]
+        v6_run_env = next(
+            step
+            for step in callee["jobs"]["v6"]["steps"]
+            if step.get("name") == "Run ReviewSensei v6 review"
+        )["env"]
+
+        # Only REVIEWSENSEI_PROVIDER and REVIEWSENSEI_MODEL are read from vars.*.
+        for env_map in (plan_entry_env, v6_run_env):
+            vars_refs = {
+                k: v for k, v in env_map.items() if isinstance(v, str) and "vars." in v
+            }
+            self.assertEqual(
+                vars_refs,
+                {
+                    "REVIEWSENSEI_PROVIDER": "${{ vars.REVIEWSENSEI_PROVIDER }}",
+                    "REVIEWSENSEI_MODEL": "${{ vars.REVIEWSENSEI_MODEL }}",
+                },
+            )
+        # Plan job never receives secrets; v6 job binds each secret conditionally by name only.
+        self.assertFalse(any("secrets." in str(v) for v in plan_entry_env.values()))
+        for secret_name in EXPECTED_SECRETS:
+            self.assertEqual(
+                v6_run_env[secret_name],
+                f"${{{{ needs.plan.outputs.credential == '{secret_name}' && secrets.{secret_name} || '' }}}}",
+            )
+
+        # hosted_runner default/override/local-bypass contract in review-sensei-v6.yml.
+        self.assertEqual(
+            callee["on"]["workflow_call"]["inputs"]["hosted_runner"]["default"],
+            "ubuntu-latest",
+        )
+        self.assertEqual(
+            callee["jobs"]["plan"]["runs-on"],
+            "${{ inputs.hosted_runner || 'ubuntu-latest' }}",
+        )
+        self.assertIn(
+            '["self-hosted","linux","x64","ollama"]',
+            callee["jobs"]["v6"]["runs-on"],
+        )
+        self.assertIn(
+            "needs.plan.outputs.hosted_runner",
+            callee["jobs"]["v6"]["runs-on"],
+        )
+        if os.name == "posix" and (bash := shutil.which("bash")):
+            hr_step = next(
+                step
+                for step in callee["jobs"]["plan"]["steps"]
+                if step.get("id") == "hosted-runner"
+            )
+            for supplied, expected_label in (
+                ("", "ubuntu-latest"),
+                ("ubuntu-latest", "ubuntu-latest"),
+                ("company-linux-x64", "company-linux-x64"),
+                ("bad runner", None),
+                ('["self-hosted","linux"]', None),
+            ):
+                with self.subTest(hosted_runner=supplied):
+                    hr_out = self.repo / "hr_out"
+                    hr_out.unlink(missing_ok=True)
+                    res = subprocess.run(
+                        [bash, "-c", hr_step["run"]],
+                        env={"GITHUB_OUTPUT": str(hr_out), "HOSTED_RUNNER": supplied},
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if expected_label is None:
+                        self.assertNotEqual(res.returncode, 0)
+                        self.assertFalse(hr_out.exists())
+                    else:
+                        self.assertEqual(res.returncode, 0, res.stderr)
+                        self.assertEqual(
+                            hr_out.read_text(encoding="utf-8"),
+                            f"label={expected_label}\n",
+                        )
+
+        # filtered_hosted_environ retains only the 5 documented keys.
+        filtered = filtered_hosted_environ(
+            {
+                "REVIEWSENSEI_PROVIDER": "cloud-ollama",
+                "REVIEWSENSEI_MODEL": "qwen3.5:397b-cloud",
+                "OLLAMA_API_KEY": "secret-ollama",
+                "OPENROUTER_API_KEY": "secret-openrouter",
+                "OPENAI_API_KEY": "secret-openai",
+                "REVIEWSENSEI_PROVIDER_MODE": "cloud",
+                "REVIEWSENSEI_LOCAL_MODEL": "stale-local",
+                "REVIEWSENSEI_CLOUD_MODEL": "stale-cloud",
+                "AWS_SECRET_ACCESS_KEY": "unrelated",
+            }
+        )
+        self.assertEqual(
+            set(filtered),
+            {
+                "REVIEWSENSEI_PROVIDER",
+                "REVIEWSENSEI_MODEL",
+                "OLLAMA_API_KEY",
+                "OPENROUTER_API_KEY",
+                "OPENAI_API_KEY",
+            },
+        )
+
+        # Backend/runner_kind/credential resolution matrix in plan_workflow().
+        slug, repo_id, pr_number, head_sha = "acme/widgets", 17, 42, "a" * 40
+        actor = {"id": 81, "login": "maintainer", "type": "User"}
+        payload, _r, pull, _c = _event_payload(
+            event_kind="pull_request",
+            slug=slug,
+            repo_id=repo_id,
+            pr_number=pr_number,
+            head_sha=head_sha,
+            actor=actor,
+        )
+        event_file = self.repo / "pr.json"
+        event_file.write_text(json.dumps(payload), encoding="utf-8")
+        policy_root = self.repo / "policy"
+        policy_root.mkdir()
+        base_env = {
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_REF": f"refs/pull/{pr_number}/merge",
+            "GITHUB_TOKEN": "fixture",
+            "GITHUB_API_URL": "https://github.invalid",
+            "GITHUB_REPOSITORY": slug,
+            "GITHUB_REPOSITORY_ID": str(repo_id),
+            "GITHUB_EVENT_PATH": str(event_file),
+            "POLICY_ROOT": str(policy_root),
+            "REPOSITORY": slug,
+            "REPOSITORY_ID": str(repo_id),
+            "PULL_REQUEST": str(pr_number),
+            "HEAD_SHA": head_sha,
+            "EVENT_KIND": "pull_request",
+        }
+        backend_cases = (
+            ("default-local", "schema: 1\n", {}, "local", ""),
+            (
+                "cloud-ollama-override",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\n",
+                {
+                    "REVIEWSENSEI_PROVIDER": "cloud-ollama",
+                    "REVIEWSENSEI_MODEL": "qwen3.5:397b-cloud",
+                },
+                "hosted",
+                "OLLAMA_API_KEY",
+            ),
+            (
+                "openrouter",
+                "schema: 1\ninference:\n  backend: openrouter\n  model: anthropic/claude-sonnet-4\n",
+                {},
+                "hosted",
+                "OPENROUTER_API_KEY",
+            ),
+            (
+                "openai-compatible",
+                "schema: 1\ninference:\n  backend: openai-compatible\n  model: gpt-4.1\nadvanced:\n  endpoint:\n    base_url: https://gateway.example.invalid/v1\n    allow_custom_endpoint: true\n    credential_env: OPENAI_API_KEY\n",
+                {},
+                "hosted",
+                "OPENAI_API_KEY",
+            ),
+        )
+        for label, cfg_text, extra_env, expected_runner, expected_cred in backend_cases:
+            with self.subTest(backend=label):
+                out_file = self.repo / f"{label}.out"
+                (policy_root / ".reviewsensei.yml").write_text(
+                    cfg_text, encoding="utf-8"
+                )
+                with (
+                    patch.dict(
+                        os.environ,
+                        {**base_env, **extra_env, "GITHUB_OUTPUT": str(out_file)},
+                        clear=True,
+                    ),
+                    patch.object(GitHubHttp, "request", return_value=(200, pull)),
+                ):
+                    run_planner()
+                parsed = dict(
+                    line.split("=", 1)
+                    for line in out_file.read_text(encoding="utf-8").splitlines()
+                )
+                self.assertEqual(parsed["runner_kind"], expected_runner)
+                self.assertEqual(parsed["credential"], expected_cred)
+
+        # Disallowed backends and undeclared credentials fail closed.
+        for bad_label, cfg_text, exc_type, diag in (
+            (
+                "gemini-disallowed",
+                "schema: 1\ninference:\n  backend: gemini\n  model: gemini-2.5-pro\n",
+                ConfigurationError,
+                None,
+            ),
+            (
+                "fixture-disallowed",
+                "schema: 1\ninference:\n  backend: fixture\n  model: fixture\n",
+                ConfigurationError,
+                None,
+            ),
+            (
+                "undeclared-secret",
+                "schema: 1\ninference:\n  backend: openai-compatible\n  model: gpt-4.1\nadvanced:\n  endpoint:\n    base_url: https://gateway.example.invalid/v1\n    allow_custom_endpoint: true\n    credential_env: ANTHROPIC_API_KEY\n",
+                ReviewInputError,
+                "v6_undeclared_provider_credential",
+            ),
+        ):
+            with self.subTest(bad_backend=bad_label):
+                out_file = self.repo / f"{bad_label}.out"
+                (policy_root / ".reviewsensei.yml").write_text(
+                    cfg_text, encoding="utf-8"
+                )
+                with (
+                    patch.dict(
+                        os.environ,
+                        {**base_env, "GITHUB_OUTPUT": str(out_file)},
+                        clear=True,
+                    ),
+                    patch.object(GitHubHttp, "request", return_value=(200, pull)),
+                    self.assertRaises(exc_type) as err,
+                ):
+                    run_planner()
+                if diag is not None:
+                    self.assertEqual(err.exception.diagnostic, diag)
+                self.assertFalse(out_file.exists())
+
+        # Plan drift between plan and v6 jobs fails closed via V6_EXPECTED_PLAN_SHA.
+        (policy_root / ".reviewsensei.yml").write_text(
+            "schema: 1\ninference:\n  backend: cloud-ollama\n  model: qwen3.5:397b-cloud\n",
+            encoding="utf-8",
+        )
+        plan_out = self.repo / "drift.out"
+        with (
+            patch.dict(
+                os.environ,
+                {**base_env, "GITHUB_OUTPUT": str(plan_out)},
+                clear=True,
+            ),
+            patch.object(GitHubHttp, "request", return_value=(200, pull)),
+        ):
+            run_planner()
+        plan_sha = dict(
+            line.split("=", 1)
+            for line in plan_out.read_text(encoding="utf-8").splitlines()
+        )["plan_sha"]
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    **base_env,
+                    "V6_EXPECTED_PLAN_SHA": plan_sha,
+                    "REVIEWSENSEI_PROVIDER": "openrouter",
+                    "REVIEWSENSEI_MODEL": "anthropic/claude-sonnet-4",
+                },
+                clear=True,
+            ),
+            patch(
+                "review_sensei_github.v6_workflow_event.workflow_reader",
+                return_value=Mock(
+                    request=Mock(return_value=(200, pull)),
+                    repository_path=lambda r, p: f"/repos/{r}{p}",
+                ),
+            ),
+            self.assertRaises(ReviewInputError) as drift_err,
+        ):
+            run_v6_pilot_cli(
+                [
+                    "--repository",
+                    slug,
+                    "--repository-id",
+                    str(repo_id),
+                    "--pull-request",
+                    str(pr_number),
+                    "--workflow-sha",
+                    "c" * 40,
+                    "--event",
+                    "pull_request",
+                    "--head-sha",
+                    head_sha,
+                    "--analyze-fresh-pr",
+                    "--workflow-event-path",
+                    str(event_file),
+                    "--policy-root",
+                    str(policy_root),
+                ]
+            )
+        self.assertEqual(drift_err.exception.diagnostic, "v6_workflow_plan_changed")
+
+
+class V6WorkerCompatibilityAndManagedUpgradeTests(_MatrixTestBase):
+    """Worker compatibility and idempotent managed upgrades (`setup-v6` / `v5 -> v6`)."""
+
+    def test_worker_and_python_v6_contracts_and_fixtures_stay_aligned(self):
+        wrangler = json.loads(
+            (WORKER_DIR / "wrangler.jsonc").read_text(encoding="utf-8")
+        )
+        self.assertEqual(wrangler["vars"]["PUBLIC_WORKFLOW_TAG"], "v5")
+        self.assertEqual(wrangler["vars"]["V6_WORKFLOW_TAG"], "v6")
+
+        onboarding_ts = (WORKER_DIR / "src/v6-onboarding.ts").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('export const V6_ONBOARDING_TAG = "v6";', onboarding_ts)
+        self.assertIn(
+            f'export const V6_ONBOARDING_WORKFLOW = "{CALLEE_PATH}";', onboarding_ts
+        )
+        for event_kind in SUPPORTED_EVENTS:
+            self.assertIn(f'"{event_kind}"', onboarding_ts)
+
+        coordinator_ts = (WORKER_DIR / "src/v6-pr-coordinator.ts").read_text(
+            encoding="utf-8"
+        )
+        allowed_match = re.search(
+            r"const ALLOWED_EVENTS = new Set\(\[(.*?)\]\);",
+            coordinator_ts,
+            flags=re.S,
+        )
+        self.assertIsNotNone(allowed_match)
+        ts_events = set(re.findall(r'"([^"]+)"', allowed_match.group(1)))
+        self.assertEqual(ts_events, {e.value for e in GitHubEventKind})
+
+        github_app_ts = (WORKER_DIR / "src/github-app.ts").read_text(encoding="utf-8")
+        self.assertIn("review-sensei/setup-v6-", github_app_ts)
+        self.assertIn(
+            "# ReviewSensei v6 installation ID: [1-9][0-9]*\\n"
+            "# ReviewSensei v6 repository ID: [1-9][0-9]*\\n"
+            "# ReviewSensei v6 enrollment receipt: [A-Za-z0-9_-]{43}\\n",
+            github_app_ts,
+        )
+        self.assertIn("v6_setup_caller_contract_mismatch", github_app_ts)
+        self.assertIn("v6_setup_runner_contract_mismatch", github_app_ts)
+        self.assertEqual(
+            (WORKER_FIXTURES / "v6-new-install-caller.yml").read_bytes(),
+            (PACKAGE_FIXTURES / "v6-caller.yml").read_bytes(),
+        )
+
+    def test_idempotent_managed_upgrades_across_predecessors_and_receipt_callers(self):
+        contract = json.loads(
+            (PACKAGE_FIXTURES / "v6-setup-contract.json").read_bytes()
+        )
+        expected_caller = (ROOT / CALLER_PATH).read_bytes()
+        predecessors: list[tuple[str, bytes]] = []
+        for name, digest in contract["managed_predecessors"].items():
+            raw = (
+                V5_EXAMPLE if name == V5_EXAMPLE.name else WORKER_FIXTURES / name
+            ).read_bytes()
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), digest)
+            predecessors.append((name, raw))
+        # Also cover additional exact managed v5/v3/v2 predecessors recognized by setup.py.
+        for label, raw in (
+            ("tagged-v5", _tagged_workflow("v5").encode("utf-8")),
+            ("prepared-recovery-v5", _prepared_recovery_workflow("v5").encode("utf-8")),
+            (
+                "historical-prepared-recovery-v5",
+                _historical_prepared_recovery_v5_workflow("v5").encode("utf-8"),
+            ),
+            ("historical-v5", _historical_v5_workflow("v5").encode("utf-8")),
+            ("v2-python", (LEGACY_FIXTURES / "v2-python-review.yml").read_bytes()),
+            ("v2-worker", (LEGACY_FIXTURES / "v2-worker-review.yml").read_bytes()),
+            (
+                "pre-marker-python",
+                (LEGACY_FIXTURES / "pre-marker-python-review.yml").read_bytes(),
+            ),
+            (
+                "pre-marker-worker",
+                (LEGACY_FIXTURES / "pre-marker-worker-review.yml").read_bytes(),
+            ),
+            (
+                "intermediate-pre-marker-worker",
+                (
+                    LEGACY_FIXTURES / "intermediate-pre-marker-worker-review.yml"
+                ).read_bytes(),
+            ),
+        ):
+            predecessors.append((label, raw))
+
+        for label, old_bytes in predecessors:
+            with self.subTest(predecessor=label):
+                work = Path(self.sandbox.enter_context(tempfile.TemporaryDirectory()))
+                caller = work / CALLER_PATH
+                caller.parent.mkdir(parents=True)
+                caller.write_bytes(old_bytes)
+
+                first_out = io.StringIO()
+                with redirect_stdout(first_out):
+                    rc = cli(
+                        [
+                            "setup",
+                            "--context-root",
+                            str(work),
+                            "--public-workflow-tag",
+                            "v6",
+                            "--migrate",
+                            "--write",
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                first_json = json.loads(first_out.getvalue())
+                self.assertTrue(first_json["written"])
+                self.assertEqual(caller.read_bytes(), expected_caller)
+                self.assertEqual(
+                    hashlib.sha256(caller.read_bytes()).hexdigest(),
+                    contract["caller_sha256"],
+                )
+
+                # Idempotent repeat with both v6 and default (v5) tags makes zero writes.
+                with (
+                    patch.object(
+                        Path,
+                        "write_bytes",
+                        side_effect=AssertionError("unexpected rewrite"),
+                    ),
+                    patch.object(
+                        Path,
+                        "write_text",
+                        side_effect=AssertionError("unexpected rewrite"),
+                    ),
+                ):
+                    for tag_args in (["--public-workflow-tag", "v6"], []):
+                        second_out = io.StringIO()
+                        with redirect_stdout(second_out):
+                            rc2 = cli(
+                                [
+                                    "setup",
+                                    "--context-root",
+                                    str(work),
+                                    *tag_args,
+                                    "--migrate",
+                                    "--write",
+                                    "--json",
+                                ]
+                            )
+                        self.assertEqual(rc2, 0)
+                        payload = json.loads(second_out.getvalue())
+                        self.assertFalse(payload["written"])
+                        self.assertEqual(payload["diff"], "")
+                        self.assertTrue(payload["drift"]["is_current"])
+                        self.assertEqual(
+                            payload["drift"]["target_contract_version"], "v6"
+                        )
+
+        # Worker-enrolled receipt-headed v6 caller stays current and never downgrades.
+        receipt_caller = (
+            "# ReviewSensei v6 installation ID: 42\n"
+            "# ReviewSensei v6 repository ID: 101\n"
+            f"# ReviewSensei v6 enrollment receipt: {'B' * 43}\n"
+            + expected_caller.decode("utf-8")
+        )
+        drift_v5 = inspect_installed_caller_drift(
+            receipt_caller, public_workflow_tag="v5"
+        )
+        drift_v6 = inspect_installed_caller_drift(
+            receipt_caller, public_workflow_tag="v6"
+        )
+        self.assertTrue(drift_v5.is_current)
+        self.assertTrue(drift_v6.is_current)
+        self.assertEqual(drift_v5.target_contract_version, "v6")
+        self.assertEqual(
+            migrate_caller_preserving_customizations(
+                receipt_caller, public_workflow_tag="v5"
+            ),
+            (receipt_caller, ""),
+        )
+
+
+class V6DisabledControlsPreservationTests(_MatrixTestBase):
+    """Explicit disabled-control preservation across migration, planning, and runtime."""
+
+    def test_v6_migration_preserves_disabled_controls_byte_for_byte(self):
+        v5_caller = V5_EXAMPLE.read_bytes()
+        policies = (
+            ("writes-false", b"schema: 1\ngithub:\n  writes: false\n"),
+            (
+                "all-disabled",
+                b"schema: 1\ngithub:\n  automatic_reviews: false\n  writes: false\n  mentions: false\n  learning: disabled\n  artifacts: none\n  operation_entry: disabled\n",
+            ),
+            (
+                "custom-comments-preserved",
+                b"# operator header\nschema: 1\ngithub:\n  writes: false  # explicit off\n  mentions: false\n",
+            ),
+        )
+        for label, policy_bytes in policies:
+            with self.subTest(policy=label):
+                work = Path(self.sandbox.enter_context(tempfile.TemporaryDirectory()))
+                caller = work / CALLER_PATH
+                caller.parent.mkdir(parents=True)
+                caller.write_bytes(v5_caller)
+                uninstall = caller.with_name("review-sensei-uninstall.yml")
+                uninstall.write_bytes(b"# custom uninstall\n")
+                policy = work / ".reviewsensei.yml"
+                policy.write_bytes(policy_bytes)
+
+                with redirect_stdout(io.StringIO()):
+                    rc = cli(
+                        [
+                            "setup",
+                            "--context-root",
+                            str(work),
+                            "--public-workflow-tag",
+                            "v6",
+                            "--migrate",
+                            "--write",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                self.assertEqual(policy.read_bytes(), policy_bytes)
+                self.assertEqual(uninstall.read_bytes(), b"# custom uninstall\n")
+
+        # Retired flat config import preserves explicit disabled flags without enabling writes.
+        imported = import_legacy_setup_configuration(
+            "github_writes: false\nauto_review: false\nmention_replies: false\nlearning_proposals: false\nupload_artifacts: false\n"
+        )
+        self.assertIn("  writes: false\n", imported.content)
+        self.assertIn("  automatic_reviews: false\n", imported.content)
+        self.assertIn("  mentions: false\n", imported.content)
+        self.assertIn("  learning: disabled\n", imported.content)
+        self.assertIn("  artifacts: none\n", imported.content)
+
+    def test_disabled_controls_prevent_writes_and_execution(self):
+        slug, repo_id, pr_number, head_sha = "acme/widgets", 17, 42, "a" * 40
+        actor = {"id": 81, "login": "maintainer", "type": "User"}
+        policy_root = self.repo / "policy"
+        policy_root.mkdir()
+
+        # 1. github.writes: false + automatic_reviews: true -> read-only summary, zero App calls.
+        (policy_root / ".reviewsensei.yml").write_text(
+            "schema: 1\ngithub:\n  writes: false\n  automatic_reviews: true\n",
+            encoding="utf-8",
+        )
+        batch = V6PlannedBatch(
+            "b0", "@@ -1 +1 @@\n-old\n+new", "b" * 64, 32, ("app.py",), ("h0",), ()
+        )
+        service = SimpleNamespace(
+            review=Mock(
+                return_value=ReviewResult(
+                    summary="Read-only check",
+                    comments=(),
+                    provider="fixture",
+                    model="fixture",
+                    review_status="complete",
+                )
+            )
+        )
+        context = V6FreshAnalysisContext(
+            owner="acme",
+            repo="widgets",
+            pull_request=pr_number,
+            pr_title="Test",
+            base_sha="b" * 40,
+            merge_base_sha="b" * 40,
+            head_sha=head_sha,
+            inventory_sha256="c" * 64,
+            inventory=(),
+            non_text_changes=(),
+            policy_digest="d" * 64,
+            configuration_digest="e" * 64,
+            max_provider_calls=1,
+            planned_batches=(batch,),
+            all_expected_hunk_ids=("h0",),
+            sub_hunks_by_parent={},
+            combined_diff_sha256="f" * 64,
+            provider_name="fixture",
+            model_name="fixture",
+            service=service,
+        )
+        coordinator = Mock(spec=["status"])
+        coordinator.status.return_value = SimpleNamespace(state="IDLE", slot_key="slot")
+        app_factory = Mock(
+            side_effect=AssertionError("writes=false must not mint App token")
+        )
+        runner = V6PilotRunner(
+            coordinator=coordinator,
+            workflow_token_transport=Mock(spec=["request"]),
+            app_transport_factory=app_factory,
+        )
+        summary: list[str] = []
+        config = V6PilotRunConfig(
+            owner="acme",
+            repo="widgets",
+            repository_id=repo_id,
+            pull_request=pr_number,
+            head_sha=head_sha,
+            operation_id="op-ro",
+            analyze_fresh_pr=True,
+            policy_root=policy_root,
+            fresh_analysis_context_loader=lambda: context,
+            pre_publish_head_verifier=Mock(),
+            step_summary_sink=summary.append,
+        )
+        outcome = runner.run(config)
+        self.assertEqual(outcome.status, "analyzed")
+        self.assertEqual(outcome.model_calls_started, 1)
+        app_factory.assert_not_called()
+
+        # 2. automatic_reviews: false, mentions: false, operation_entry: disabled in planner & runner.
+        cases = (
+            (
+                "auto-reviews-disabled",
+                "schema: 1\ngithub:\n  writes: false\n  automatic_reviews: false\n",
+                "pull_request",
+                "@reviewsensei explain",
+                "false",
+                "v6_policy_automatic_reviews_disabled",
+            ),
+            (
+                "mentions-disabled",
+                "schema: 1\ngithub:\n  writes: true\n  mentions: false\n",
+                "issue_comment",
+                "@reviewsensei explain",
+                "false",
+                "v6_policy_mentions_disabled",
+            ),
+            (
+                "mentions-disabled-allows-rescan",
+                "schema: 1\ngithub:\n  writes: true\n  mentions: false\n",
+                "issue_comment",
+                "@sensei rescan",
+                "true",
+                None,
+            ),
+            (
+                "operation-entry-disabled-pr",
+                "schema: 1\ngithub:\n  operation_entry: disabled\n  writes: true\n  automatic_reviews: true\n  mentions: true\n",
+                "pull_request",
+                "@reviewsensei explain",
+                "false",
+                "v6_policy_operation_entry_disabled",
+            ),
+            (
+                "operation-entry-disabled-dispatch",
+                "schema: 1\ngithub:\n  operation_entry: disabled\n  writes: true\n  automatic_reviews: true\n",
+                "workflow_dispatch",
+                "@reviewsensei explain",
+                "false",
+                "v6_policy_operation_entry_disabled",
+            ),
+        )
+        for label, cfg_text, event_kind, body, expected_enabled, expected_diag in cases:
+            with self.subTest(control=label):
+                (policy_root / ".reviewsensei.yml").write_text(
+                    cfg_text, encoding="utf-8"
+                )
+                payload, _r, pull, comment = _event_payload(
+                    event_kind=event_kind,
+                    slug=slug,
+                    repo_id=repo_id,
+                    pr_number=pr_number,
+                    head_sha=head_sha,
+                    actor=actor,
+                    comment_body=body,
+                )
+                event_file = self.repo / f"{label}.json"
+                event_file.write_text(json.dumps(payload), encoding="utf-8")
+                out_file = self.repo / f"{label}.out"
+                env = {
+                    "GITHUB_EVENT_NAME": event_kind,
+                    "GITHUB_REF": (
+                        f"refs/pull/{pr_number}/merge"
+                        if event_kind in {"pull_request", "pull_request_review_comment"}
+                        else "refs/heads/main"
+                    ),
+                    "GITHUB_ACTOR": "maintainer",
+                    "GITHUB_ACTOR_ID": "81",
+                    "GITHUB_TRIGGERING_ACTOR": "maintainer",
+                    "GITHUB_TOKEN": "fixture",
+                    "GITHUB_API_URL": "https://github.invalid",
+                    "GITHUB_REPOSITORY": slug,
+                    "GITHUB_REPOSITORY_ID": str(repo_id),
+                    "GITHUB_EVENT_PATH": str(event_file),
+                    "GITHUB_OUTPUT": str(out_file),
+                    "POLICY_ROOT": str(policy_root),
+                    "REPOSITORY": slug,
+                    "REPOSITORY_ID": str(repo_id),
+                    "PULL_REQUEST": str(pr_number),
+                    "HEAD_SHA": head_sha if event_kind == "pull_request" else "",
+                    "EVENT_KIND": event_kind,
+                }
+                responses = {
+                    f"/repos/{slug}/pulls/{pr_number}": pull,
+                    f"/repos/{slug}/collaborators/maintainer/permission": {
+                        "permission": "write",
+                        "user": actor,
+                    },
+                    f"/repos/{slug}/issues/comments/{comment['id']}": comment,
+                }
+                with (
+                    patch.dict(os.environ, env, clear=True),
+                    patch.object(
+                        GitHubHttp,
+                        "request",
+                        side_effect=lambda m, p, *, token: (200, responses[p]),
+                    ),
+                ):
+                    run_planner()
+                parsed = dict(
+                    line.split("=", 1)
+                    for line in out_file.read_text(encoding="utf-8").splitlines()
+                )
+                self.assertEqual(parsed["enabled"], expected_enabled)
+                if expected_diag is not None:
+                    effect = (
+                        "issue_reply"
+                        if event_kind == "issue_comment"
+                        else "pr_review_publish"
+                    )
+                    res = runner.run(
+                        replace(
+                            config,
+                            event=GitHubEventKind(event_kind),
+                            effect_kind=effect,
+                        )
+                    )
+                    self.assertEqual(res.status, "skipped")
+                    self.assertEqual(res.diagnostic, expected_diag)
+                    self.assertEqual(res.model_calls_started, 0)
+
+
+class V6CustomFutureUnknownCallerNoWriteTests(_MatrixTestBase):
+    """Custom, future, and unknown callers must fail closed with zero writes."""
+
+    def test_custom_future_and_unknown_callers_never_overwrite(self):
+        canonical_v6 = (ROOT / CALLER_PATH).read_text(encoding="utf-8")
+        v5_text = V5_EXAMPLE.read_text(encoding="utf-8")
+        released_switch = (
+            WORKER_FIXTURES / "released-v4-resolve-trigger-runner-switch.yml"
+        ).read_text(encoding="utf-8")
+        receipt = (
+            "# ReviewSensei v6 installation ID: 12\n"
+            "# ReviewSensei v6 repository ID: 34\n"
+            f"# ReviewSensei v6 enrollment receipt: {'a' * 43}\n"
+        )
+        matrix = (
+            (
+                "custom-v5-comment",
+                v5_text + "# local team override\n",
+                "unrecognized caller",
+            ),
+            (
+                "custom-v5-hosted-runner",
+                v5_text.replace(
+                    "\n    with:\n",
+                    "\n    with:\n      hosted_runner: custom-linux\n",
+                    1,
+                ),
+                "unrecognized caller",
+            ),
+            (
+                "custom-v5-runs-on",
+                v5_text.replace(
+                    "    runs-on: ubuntu-latest\n", "    runs-on: custom-runner\n", 1
+                ),
+                "unrecognized caller",
+            ),
+            (
+                "custom-v6-secret",
+                canonical_v6.replace("secrets.OPENAI_API_KEY", "secrets.CORP_KEY"),
+                "unrecognized caller",
+            ),
+            (
+                "custom-v6-runner",
+                canonical_v6.replace(
+                    "      event: ${{ github.event_name }}\n",
+                    "      event: ${{ github.event_name }}\n      hosted_runner: corp-linux\n",
+                ),
+                "unrecognized caller",
+            ),
+            (
+                "custom-v6-main-ref",
+                canonical_v6.replace(
+                    "review-sensei-v6.yml@v6", "review-sensei-v6.yml@main"
+                ),
+                "unrecognized caller",
+            ),
+            (
+                "edited-receipt-v6",
+                receipt + canonical_v6 + "# operator note\n",
+                "unrecognized caller",
+            ),
+            (
+                "midfile-receipt-v6",
+                canonical_v6 + receipt,
+                "unrecognized caller",
+            ),
+            (
+                "future-version-6",
+                v5_text.replace(
+                    "# ReviewSensei setup version: 5", "# ReviewSensei setup version: 6"
+                ),
+                "unrecognized caller",
+            ),
+            (
+                "future-version-99",
+                "# ReviewSensei setup version: 99\nname: ReviewSensei review\n",
+                "unrecognized caller",
+            ),
+            (
+                "malformed-version-marker",
+                "# ReviewSensei setup version: next\nname: ReviewSensei review\n",
+                "unrecognized caller",
+            ),
+            (
+                "unrelated-ci",
+                "name: CI\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n",
+                "unrecognized caller",
+            ),
+            ("empty-workflow", "", "unrecognized caller"),
+            (
+                "released-v4-runner-switch",
+                released_switch,
+                "v6_setup_runner_selection_requires_manual_migration",
+            ),
+        )
+        policy_bytes = b"schema: 1\ngithub:\n  writes: false\n"
+        for label, content, expected_err in matrix:
+            with self.subTest(caller=label):
+                work = Path(self.sandbox.enter_context(tempfile.TemporaryDirectory()))
+                caller = work / CALLER_PATH
+                caller.parent.mkdir(parents=True)
+                raw = content.encode("utf-8")
+                caller.write_bytes(raw)
+                policy = work / ".reviewsensei.yml"
+                policy.write_bytes(policy_bytes)
+
+                with self.assertRaisesRegex(GitHubSetupError, expected_err):
+                    migrate_caller_preserving_customizations(
+                        content, public_workflow_tag="v6"
+                    )
+                with (
+                    patch.object(
+                        Path,
+                        "write_bytes",
+                        side_effect=AssertionError("no-write violated"),
+                    ),
+                    patch.object(
+                        Path,
+                        "write_text",
+                        side_effect=AssertionError("no-write violated"),
+                    ),
+                    redirect_stdout(io.StringIO()),
+                    redirect_stderr(io.StringIO()) as err,
+                ):
+                    rc = cli(
+                        [
+                            "setup",
+                            "--context-root",
+                            str(work),
+                            "--public-workflow-tag",
+                            "v6",
+                            "--migrate",
+                            "--write",
+                        ]
+                    )
+                self.assertNotEqual(rc, 0)
+                self.assertIn(expected_err, err.getvalue())
+                self.assertEqual(caller.read_bytes(), raw)
+                self.assertEqual(policy.read_bytes(), policy_bytes)
+
+        # Customized v6 caller also refuses downgrade when setup runs with default tag (v5).
+        customized_v6 = canonical_v6.replace(
+            "secrets.OPENAI_API_KEY", "secrets.CORP_KEY"
+        )
+        drift = inspect_installed_caller_drift(customized_v6, public_workflow_tag="v5")
+        self.assertEqual(drift.target_contract_version, "v6")
+        self.assertFalse(drift.is_current)
+        with self.assertRaisesRegex(GitHubSetupError, "unrecognized caller"):
+            migrate_caller_preserving_customizations(
+                customized_v6, public_workflow_tag="v5"
+            )
+
+
+class V6LegacyV5RejectionFixturesTests(_MatrixTestBase):
+    """Legacy v5 input/env/config rejection and caller/runner drift matrix."""
+
+    def test_retired_v5_inputs_and_old_caller_runner_drift_are_rejected(self):
+        callee = surface.workflow_data((ROOT / CALLEE_PATH).read_text(encoding="utf-8"))
+        call = callee["on"]["workflow_call"]
+        v6_inputs = call["inputs"]
+        v6_required = {
+            name for name, spec in v6_inputs.items() if spec.get("required") is True
+        }
+        v6_secrets = call["secrets"]
+
+        # Historical v4/v5 incompatible pairs.
+        pairs = json.loads(
+            (LEGACY_FIXTURES / "incompatible-caller-pairs.json").read_bytes()
+        )
+        for row, retired in zip(pairs, ("model", "review_mode"), strict=True):
+            caller, runner = row["caller"], row["runner"]
+            with (
+                self.subTest(historical=caller["commit"], retired=retired),
+                self.assertRaisesRegex(
+                    ValueError, rf"undeclared workflow input\(s\): {retired}$"
+                ),
+            ):
+                surface._validate_caller_jobs(
+                    {
+                        "jobs": {
+                            "review": {
+                                "uses": caller["uses"],
+                                "with": dict.fromkeys(caller["inputs"]),
+                                "secrets": dict.fromkeys(caller["secrets"]),
+                            }
+                        }
+                    },
+                    workflow_fragment="/.github/workflows/review-sensei-run.yml@",
+                    inputs=dict.fromkeys(runner["inputs"]),
+                    required_inputs=set(runner["required"]),
+                    secrets=dict.fromkeys(runner["secrets"]),
+                )
+
+        # Every retired v5 input is rejected by the v6 reusable workflow contract.
+        retired_v5_inputs = (
+            "model",
+            "review_mode",
+            "provider_mode",
+            "provider_profile",
+            "allow_unqualified_profile",
+            "mode",
+            "operation",
+            "base_ref",
+            "base_sha",
+            "head_ref",
+            "source_kind",
+            "source_comment_id",
+            "source_updated_at",
+            "root_comment_id",
+            "review_sensei_version",
+            "pull_request_title",
+            "stages_dir",
+            "categories_dir",
+            "enable_review",
+            "enable_auto_approve",
+            "enable_learning_proposals",
+            "enable_github_writes",
+            "enable_learning_prs",
+            "enable_mention_replies",
+            "upload_artifacts",
+        )
+        base_v6_with = {name: "fixture" for name in v6_required}
+        for retired_input in retired_v5_inputs:
+            with (
+                self.subTest(retired_input=retired_input),
+                self.assertRaisesRegex(
+                    ValueError, rf"undeclared workflow input\(s\): {retired_input}$"
+                ),
+            ):
+                surface._validate_caller_jobs(
+                    {
+                        "jobs": {
+                            "review": {
+                                "uses": f"malsabbagh/review-sensei/{CALLEE_PATH}@v6",
+                                "with": {**base_v6_with, retired_input: "legacy"},
+                                "secrets": dict.fromkeys(
+                                    EXPECTED_SECRETS, "${{ secrets.X }}"
+                                ),
+                            }
+                        }
+                    },
+                    workflow_fragment=f"/{CALLEE_PATH}@",
+                    inputs=v6_inputs,
+                    required_inputs=v6_required,
+                    secrets=v6_secrets,
+                )
+
+        # Legacy SetupPlanBuilder cannot emit v6 proposals.
+        with self.assertRaisesRegex(GitHubSetupError, "v6 migration CLI"):
+            SetupPlanBuilder(public_workflow_tag="v6")
+
+        # Legacy v5 environment variables and retired .github/review-sensei/config.yml are ignored.
+        slug, repo_id, pr_number, head_sha = "acme/widgets", 17, 42, "a" * 40
+        actor = {"id": 81, "login": "maintainer", "type": "User"}
+        payload, _r, pull, _c = _event_payload(
+            event_kind="pull_request",
+            slug=slug,
+            repo_id=repo_id,
+            pr_number=pr_number,
+            head_sha=head_sha,
+            actor=actor,
+        )
+        event_file = self.repo / "legacy_ignore.json"
+        event_file.write_text(json.dumps(payload), encoding="utf-8")
+        policy_root = self.repo / "legacy_policy"
+        (policy_root / ".github/review-sensei").mkdir(parents=True)
+        (policy_root / ".github/review-sensei/config.yml").write_text(
+            "provider_mode: cloud\nmodel: retired-model\ngithub_writes: true\n",
+            encoding="utf-8",
+        )
+        (policy_root / ".reviewsensei.yml").write_text(
+            "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: false\n",
+            encoding="utf-8",
+        )
+        out_file = self.repo / "legacy_ignore.out"
+        env = {
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_REF": f"refs/pull/{pr_number}/merge",
+            "GITHUB_TOKEN": "fixture",
+            "GITHUB_API_URL": "https://github.invalid",
+            "GITHUB_REPOSITORY": slug,
+            "GITHUB_REPOSITORY_ID": str(repo_id),
+            "GITHUB_EVENT_PATH": str(event_file),
+            "GITHUB_OUTPUT": str(out_file),
+            "POLICY_ROOT": str(policy_root),
+            "REPOSITORY": slug,
+            "REPOSITORY_ID": str(repo_id),
+            "PULL_REQUEST": str(pr_number),
+            "HEAD_SHA": head_sha,
+            "EVENT_KIND": "pull_request",
+            "REVIEWSENSEI_PROVIDER_MODE": "cloud",
+            "REVIEWSENSEI_LOCAL_MODEL": "retired-local",
+            "REVIEWSENSEI_CLOUD_MODEL": "retired-cloud",
+            "REVIEWSENSEI_PROVIDER_PROFILE": "cloud-balanced",
+            "REVIEWSENSEI_REVIEW_MODE": "strict",
+            "REVIEWSENSEI_AUTO_REVIEW": "true",
+            "REVIEWSENSEI_GITHUB_WRITES": "true",
+        }
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(GitHubHttp, "request", return_value=(200, pull)),
+        ):
+            run_planner()
+        outputs = dict(
+            line.split("=", 1)
+            for line in out_file.read_text(encoding="utf-8").splitlines()
+        )
+        self.assertEqual(outputs["runner_kind"], "local")
+        self.assertEqual(outputs["credential"], "")
+
+
+if __name__ == "__main__":
+    unittest.main()
