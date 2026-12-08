@@ -65,9 +65,14 @@ from tests.test_v6_wave2b_integration import BASE_SHA, _Wave2BHarness
 from tests.v6_one_writer_worker_qualification import _generate_tls_materials
 
 ROOT = Path(__file__).resolve().parents[1]
-SRC_PATH = (
-    f"{ROOT / 'src'}:{ROOT / 'packages' / 'python' / 'review-sensei-github' / 'src'}"
+SRC_PATH = os.pathsep.join(
+    [
+        str(ROOT / "src"),
+        str(ROOT / "packages" / "python" / "review-sensei-github" / "src"),
+    ]
 )
+_KILL_SIGNAL: int = getattr(signal, "SIGKILL", signal.SIGTERM)
+_TERM_SIGNAL: int = getattr(signal, "SIGTERM", _KILL_SIGNAL)
 WF_TOKEN = "ghp_crash_matrix_readonly_token_0001"
 PROVIDER_KEY = "sk-test-crash-matrix-0001"
 
@@ -79,7 +84,7 @@ class _ProcessKillHook:
     method: str
     path_suffix: str
     process: subprocess.Popen[str]
-    sig: int = signal.SIGKILL
+    sig: int = _KILL_SIGNAL
     body_contains: str | None = None
     record_id_prefix: str | None = None
     record_predicate: Callable[[Any], bool] | None = None
@@ -124,7 +129,10 @@ class _ProcessKillHook:
 
     def fire(self) -> None:
         self.triggered = True
-        os.kill(self.process.pid, self.sig)
+        if os.name == "nt":
+            self.process.kill()
+        else:
+            os.kill(self.process.pid, self.sig)
 
 
 class _FakeRequest:
@@ -613,11 +621,19 @@ class _LocalV6Cluster:
         return self.pr.handle_wf(call)
 
 
+@unittest.skipUnless(
+    os.name == "posix" and hasattr(signal, "SIGKILL") and hasattr(signal, "SIGTERM"),
+    "requires POSIX signals",
+)
 class V6ChildProcessCrashRecoveryTests(unittest.TestCase):
     """Real SIGKILL/SIGTERM child-process cold recovery at remaining v6 boundaries."""
 
     def setUp(self) -> None:
-        if not hasattr(signal, "SIGKILL") or not hasattr(signal, "SIGTERM"):
+        if (
+            os.name != "posix"
+            or not hasattr(signal, "SIGKILL")
+            or not hasattr(signal, "SIGTERM")
+        ):
             self.skipTest("requires POSIX signals")
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.cluster = _LocalV6Cluster(self.tmp)
@@ -676,6 +692,7 @@ class V6ChildProcessCrashRecoveryTests(unittest.TestCase):
             "    allow_custom_endpoint: true\n"
             "  resources:\n" + "\n".join(resources) + "\n",
             encoding="utf-8",
+            newline="\n",
         )
 
     def _records(self, kind: type[Any]) -> list[Any]:
@@ -752,7 +769,7 @@ class V6ChildProcessCrashRecoveryTests(unittest.TestCase):
             ref = f"refs/pull/{PR_NUMBER}/merge"
         else:
             raise ValueError(event_kind)
-        event_path.write_text(json.dumps(ev), encoding="utf-8")
+        event_path.write_text(json.dumps(ev), encoding="utf-8", newline="\n")
 
         outputs_path = job_dir / "plan.outputs"
         plan_env = {
@@ -901,8 +918,8 @@ class V6ChildProcessCrashRecoveryTests(unittest.TestCase):
             stdout, stderr = proc.communicate()
             self.fail(f"child process timed out before {hook.sig}:\n{stderr}")
         self.assertTrue(hook.triggered, f"kill hook did not fire:\n{stdout}\n{stderr}")
-        if hook.sig == signal.SIGTERM:
-            self.assertIn(proc.returncode, (-signal.SIGTERM, 130, 1), stderr)
+        if hook.sig == _TERM_SIGNAL:
+            self.assertIn(proc.returncode, (-_TERM_SIGNAL, 130, 1), stderr)
             self.assertIn(self.cluster.store.state, {"ACTIVE", "RECONCILING"})
         else:
             self.assertEqual(proc.returncode, -hook.sig, stderr)
@@ -928,7 +945,11 @@ class V6ChildProcessCrashRecoveryTests(unittest.TestCase):
             (job_dir / ".reviewsensei").exists(),
             "github.artifacts: none must not create private artifact dir",
         )
-        return proc.returncode, json.loads(outcome_path.read_text()), job_dir
+        return (
+            proc.returncode,
+            json.loads(outcome_path.read_text(encoding="utf-8")),
+            job_dir,
+        )
 
     def test_sigkill_after_batch_dispatch_before_attempt_holds_with_zero_re_inference(
         self,
@@ -942,7 +963,7 @@ class V6ChildProcessCrashRecoveryTests(unittest.TestCase):
                 method="POST",
                 path_suffix=f"/issues/{PR_NUMBER}/comments",
                 process=proc,
-                sig=signal.SIGKILL,
+                sig=_KILL_SIGNAL,
                 body_contains="reviewsensei:v6:batch-dispatch:v1",
                 after_accept=True,
             )
@@ -985,7 +1006,7 @@ class V6ChildProcessCrashRecoveryTests(unittest.TestCase):
                 method="POST",
                 path_suffix=f"/issues/{PR_NUMBER}/comments",
                 process=proc,
-                sig=signal.SIGTERM,
+                sig=_TERM_SIGNAL,
                 body_contains="batch-part:",
                 after_accept=True,
             )
@@ -1018,7 +1039,7 @@ class V6ChildProcessCrashRecoveryTests(unittest.TestCase):
                 method="POST",
                 path_suffix=f"/issues/{PR_NUMBER}/comments",
                 process=proc,
-                sig=signal.SIGTERM,
+                sig=_TERM_SIGNAL,
                 body_contains="reviewsensei:v6:batch-attempt:v1",
                 after_accept=True,
             )
@@ -1065,7 +1086,7 @@ class V6ChildProcessCrashRecoveryTests(unittest.TestCase):
                 method="POST",
                 path_suffix=f"/issues/{PR_NUMBER}/comments",
                 process=proc,
-                sig=signal.SIGKILL,
+                sig=_KILL_SIGNAL,
                 record_id_prefix="result-part:",
                 after_accept=True,
             )
@@ -1098,7 +1119,7 @@ class V6ChildProcessCrashRecoveryTests(unittest.TestCase):
                 method="POST",
                 path_suffix=f"/issues/{PR_NUMBER}/comments",
                 process=proc,
-                sig=signal.SIGKILL,
+                sig=_KILL_SIGNAL,
                 body_contains="reviewsensei:v6:result-manifest:v1",
                 after_accept=True,
             )
@@ -1131,7 +1152,7 @@ class V6ChildProcessCrashRecoveryTests(unittest.TestCase):
                 method="POST",
                 path_suffix=f"/issues/{PR_NUMBER}/comments",
                 process=proc,
-                sig=signal.SIGKILL,
+                sig=_KILL_SIGNAL,
                 body_contains="reviewsensei:v6:receipt:v1",
                 hit_target=1,
                 after_accept=True,
@@ -1149,7 +1170,7 @@ class V6ChildProcessCrashRecoveryTests(unittest.TestCase):
                 method="POST",
                 path_suffix=f"/issues/{PR_NUMBER}/comments",
                 process=proc,
-                sig=signal.SIGKILL,
+                sig=_KILL_SIGNAL,
                 body_contains="reviewsensei:v6:receipt:v1",
                 hit_target=1,
                 after_accept=True,
@@ -1168,7 +1189,7 @@ class V6ChildProcessCrashRecoveryTests(unittest.TestCase):
                 path_suffix="/github/v6/lease/release",
                 target="coordinator",
                 process=proc,
-                sig=signal.SIGKILL,
+                sig=_KILL_SIGNAL,
                 after_accept=False,
             )
         )
@@ -1306,7 +1327,7 @@ class V6ChildProcessCrashRecoveryTests(unittest.TestCase):
                 method="POST",
                 path_suffix=f"/issues/{PR_NUMBER}/comments",
                 process=proc,
-                sig=signal.SIGKILL,
+                sig=_KILL_SIGNAL,
                 body_contains="reviewsensei:v6:maintainer-state:v1",
                 after_accept=False,
             ),
@@ -1355,7 +1376,7 @@ class V6ChildProcessCrashRecoveryTests(unittest.TestCase):
                 method="POST",
                 path_suffix="/replies",
                 process=proc,
-                sig=signal.SIGKILL,
+                sig=_KILL_SIGNAL,
                 after_accept=False,
             ),
             event_kind="pull_request_review_comment",
@@ -1512,7 +1533,7 @@ class V6ChildProcessCrashRecoveryTests(unittest.TestCase):
                 method="PATCH",
                 path_suffix="",
                 process=proc,
-                sig=signal.SIGKILL,
+                sig=_KILL_SIGNAL,
                 record_predicate=lambda r: (
                     isinstance(r, ReassessmentPartRecord)
                     and r.record_id.endswith(":cursor")
@@ -1552,7 +1573,7 @@ class V6ChildProcessCrashRecoveryTests(unittest.TestCase):
                 method="PATCH",
                 path_suffix="",
                 process=proc,
-                sig=signal.SIGKILL,
+                sig=_KILL_SIGNAL,
                 record_predicate=lambda r: (
                     isinstance(r, ReassessmentPartRecord)
                     and r.record_id.endswith(":cursor")
@@ -1863,6 +1884,7 @@ class V6OriginalRunThrottleRecoveryTests(_Wave2BHarness):
         (self.tmp / ".reviewsensei.yml").write_text(
             "schema: 1\ngithub:\n  writes: true\n  reviews: auto-approve\n  artifacts: none\n",
             encoding="utf-8",
+            newline="\n",
         )
         batches = tuple(
             V6PlannedBatch(
