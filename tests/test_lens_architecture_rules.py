@@ -383,8 +383,10 @@ class LensArchitectureRulesTests(unittest.TestCase):
         ).encode("utf-8")
         self.assertLessEqual(len(complete_frame), LEGACY_ASSESSMENT_PROMPT_BYTES)
         self.assertIn(SHARED_DOCUMENT_PROMPT_FORMAT, admission.prompt)
-        core_rule_text = (RULES_DIR / "core-boundaries-and-contracts.md").read_text(
-            encoding="utf-8"
+        core_rule_text = (
+            (RULES_DIR / "core-boundaries-and-contracts.md")
+            .read_bytes()
+            .decode("utf-8")
         )
         self.assertEqual(
             admission.prompt.count(
@@ -409,7 +411,9 @@ class LensArchitectureRulesTests(unittest.TestCase):
             root = Path(directory)
             shutil.copytree(ROOT / ".reviewsensei", root / ".reviewsensei")
             shutil.copytree(RULES_DIR, root / "docs" / "architecture" / "rules")
-            (root / "AGENTS.md").write_text("# Agents\nRules.\n", encoding="utf-8")
+            (root / "AGENTS.md").write_text(
+                "# Agents\nRules.\n", encoding="utf-8", newline="\n"
+            )
 
             catalog = load_review_categories_from_dir(
                 root / ".reviewsensei" / "categories"
@@ -522,17 +526,21 @@ class LensArchitectureRulesTests(unittest.TestCase):
                 "advanced:\n  endpoint:\n    base_url: https://api.openai.com/v1\n"
                 "    allow_custom_endpoint: true\n",
                 encoding="utf-8",
+                newline="\n",
             )
             shutil.copytree(ROOT / ".reviewsensei", policy_root / ".reviewsensei")
             shutil.copytree(RULES_DIR, policy_root / "docs" / "architecture" / "rules")
-            (policy_root / "AGENTS.md").write_text("# Policy\n", encoding="utf-8")
+            (policy_root / "AGENTS.md").write_text(
+                "# Policy\n", encoding="utf-8", newline="\n"
+            )
 
             repo = tmp / "repo"
             repo.mkdir()
             _git(repo, "init")
+            _git(repo, "config", "core.autocrlf", "false")
             (repo / "src" / "review_sensei").mkdir(parents=True)
             (repo / "src" / "review_sensei" / "diff.py").write_text(
-                "def parse():\n    return 1\n", encoding="utf-8"
+                "def parse():\n    return 1\n", encoding="utf-8", newline="\n"
             )
             _git(repo, "add", ".")
             _git(
@@ -547,7 +555,7 @@ class LensArchitectureRulesTests(unittest.TestCase):
             )
             base_sha = _git(repo, "rev-parse", "HEAD")
             (repo / "src" / "review_sensei" / "diff.py").write_text(
-                "def parse():\n    return 2\n", encoding="utf-8"
+                "def parse():\n    return 2\n", encoding="utf-8", newline="\n"
             )
             _git(repo, "add", ".")
             _git(
