@@ -1911,6 +1911,7 @@ def _utc_now_iso() -> str:
 
 
 _LEDGER_MARKER_PREFIXES: tuple[str, ...] = (
+    "<!-- reviewsensei:v6:record",
     "<!-- reviewsensei:v6:intent",
     "<!-- reviewsensei:v6:receipt",
     "<!-- reviewsensei:v6:owner",

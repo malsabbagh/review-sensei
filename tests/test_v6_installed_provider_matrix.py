@@ -1,0 +1,1474 @@
+"""Comprehensive positive/negative installed-package v6 provider & policy matrix (#117)."""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import io
+import json
+import os
+import runpy
+import ssl
+import sys
+import unittest
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from email.message import Message
+from functools import partial
+from pathlib import Path
+from unittest.mock import patch
+from urllib.response import addinfourl
+
+from review_sensei_github import v6_pilot_runner
+from review_sensei_github.v6_recovery_ledger import (
+    BatchDispatchRecord,
+    BatchOutputRecord,
+    BatchPlanRecord,
+    CompletionReceiptRecord,
+    OwnerMarkerRecord,
+    UnresolvedResultRecord,
+    WriteIntentRecord,
+    extract_v6_record_markers,
+    record_to_dict,
+)
+from review_sensei_github.v6_workflow_event import plan_workflow
+
+from review_sensei.configuration import ConfigurationError, parse_configuration_text
+from review_sensei.errors import ReviewInputError
+from review_sensei.hosted import plan_hosted_execution
+from review_sensei.providers.gemini import GEMINI_BASE_URL
+from review_sensei.providers.ollama import OllamaProvider
+from review_sensei.providers.openai_compatible import OpenAICompatibleProvider
+from review_sensei.providers.openrouter import OpenRouterProvider
+from review_sensei.providers.registry import default_registry
+from tests.test_v6_operation_provider_routes import (
+    EVENTS,
+    KEYS,
+    MENTIONS,
+    ROUTES,
+    Route,
+)
+from tests.test_v6_wave2b_integration import HEAD_A, PR_NUMBER, REPO_ID, _Wave2BHarness
+
+HEAD_B = "e" * 40
+
+ALL_SENTINELS = {
+    **KEYS,
+    "GEMINI_API_KEY": "fixture-only-gemini-sentinel",
+    "DECISION_GEMINI_KEY": "fixture-only-gemini-decision-sentinel",
+    "CUSTOM_SECRET_KEY": "fixture-only-undeclared-sentinel",
+}
+
+APPROVED_LEARNING = {
+    "id": "validate-len",
+    "title": "Check input bounds",
+    "rule": "Validate sequence lengths before processing data in src/a.py.",
+    "scope": ["src/a.py"],
+    "category": "correctness",
+}
+
+PROPOSED_LEARNING = {
+    "title": "Validate auth tokens early",
+    "rule": "Reject empty tokens at entrypoints in src/b.py.",
+    "scope": ["src/b.py"],
+    "rationale": "Prevents unauthenticated requests from progressing.",
+    "category": "security",
+}
+
+GEMINI_MODEL = "gemini-3.6-flash"
+GEMINI_REVIEW_URL = f"{GEMINI_BASE_URL}/models/{GEMINI_MODEL}:generateContent"
+
+
+def _make_policy(
+    route: Route,
+    *,
+    writes: bool = True,
+    automatic_reviews: bool = True,
+    reviews: str = "auto-approve",
+    mentions: bool = True,
+    learning: str = "disabled",
+    artifacts: str = "none",
+    operation_entry: str = "enabled",
+    allow_data_egress: bool = True,
+    extra_advanced: str = "",
+) -> str:
+    lines = [
+        "schema: 1",
+        "inference:",
+        f"  backend: {route.backend}",
+        f"  model: {route.model}",
+        "github:",
+        f"  writes: {str(writes).lower()}",
+        f"  automatic_reviews: {str(automatic_reviews).lower()}",
+        f"  reviews: {reviews}",
+        f"  mentions: {str(mentions).lower()}",
+        f"  learning: {learning}",
+        f"  artifacts: {artifacts}",
+        f"  operation_entry: {operation_entry}",
+        "advanced:",
+        "  egress:",
+        f"    allow_data_egress: {str(allow_data_egress).lower()}",
+    ]
+    if route.backend == "openrouter":
+        lines.extend(
+            [
+                "  routing:",
+                "    upstream_provider: morph",
+            ]
+        )
+    if extra_advanced:
+        lines.append(extra_advanced.rstrip("\n"))
+    return "\n".join(lines) + "\n"
+
+
+class _MatrixHarnessMixin(unittest.TestCase):
+    @contextmanager
+    def matrix_fixture(
+        self,
+        route: Route = ROUTES[0],
+        *,
+        policy_text: str | None = None,
+        review_answer: dict | None = None,
+        mention_answer: dict | None = None,
+        on_provider_prompt=None,
+        step_summary_path: Path | None = None,
+    ):
+        h = _Wave2BHarness()
+        try:
+            h.setUp()
+            h.source_comment["body"] = "@reviewsensei What does the validation change?"
+            h.registry.side_effect = default_registry
+
+            old_read = h.pr.handle_wf
+
+            def workflow_read(call):
+                if "/compare/" in call["path"] or "/git/" in call["path"]:
+                    return v6_pilot_runner.UrllibGitHubTransport().request(**call)
+                return old_read(call)
+
+            h.pr.handle_wf = workflow_read
+            h.sandbox.enter_context(
+                patch(
+                    "socket.socket.connect",
+                    side_effect=AssertionError("unexpected network"),
+                )
+            )
+            h.sandbox.enter_context(patch.dict(os.environ, ALL_SENTINELS))
+            h.cli_streams = []
+
+            def capture(redirect):
+                def opened(stream):
+                    h.cli_streams.append(stream)
+                    return redirect(stream)
+
+                return opened
+
+            for name, redirect in (
+                ("redirect_stdout", redirect_stdout),
+                ("redirect_stderr", redirect_stderr),
+            ):
+                h.sandbox.enter_context(
+                    patch(f"tests.test_v6_wave2b_integration.{name}", capture(redirect))
+                )
+
+            if step_summary_path is not None:
+                h.sandbox.enter_context(
+                    patch.dict(
+                        os.environ, {"GITHUB_STEP_SUMMARY": str(step_summary_path)}
+                    )
+                )
+
+            (h.tmp / ".reviewsensei.yml").write_text(
+                policy_text if policy_text is not None else _make_policy(route),
+                encoding="utf-8",
+                newline="\n",
+            )
+            requests: list[dict] = []
+
+            def respond(request, **kwargs):
+                body = json.loads(request.data)
+                headers = {k.lower(): v for k, v in request.header_items()}
+                prompt = body.get("prompt") or json.dumps(body["messages"])
+                requests.append(
+                    {
+                        "url": request.full_url,
+                        "method": request.method,
+                        "model": body["model"],
+                        "headers": headers,
+                        "body": body,
+                        "prompt": prompt,
+                    }
+                )
+                for sentinel in ALL_SENTINELS.values():
+                    self.assertNotIn(sentinel, request.data.decode("utf-8"))
+                if on_provider_prompt is not None:
+                    custom = on_provider_prompt(request, body, prompt)
+                    if custom is not None:
+                        return custom
+                if "<pull-request-diff>" in prompt:
+                    answer = (
+                        review_answer
+                        if review_answer is not None
+                        else {
+                            "summary": "Checked the matrix fixture.",
+                            "comments": [],
+                        }
+                    )
+                else:
+                    answer = (
+                        mention_answer
+                        if mention_answer is not None
+                        else {
+                            "body": "The matrix fixture was checked.",
+                            "resolve": False,
+                        }
+                    )
+                encoded = json.dumps(answer)
+                envelope = (
+                    {
+                        "model": body["model"],
+                        "response": encoded,
+                        "done": True,
+                        "done_reason": "stop",
+                        "eval_count": 1,
+                    }
+                    if request.full_url.endswith("/api/generate")
+                    else {
+                        "model": body["model"],
+                        "choices": [
+                            {"finish_reason": "stop", "message": {"content": encoded}}
+                        ],
+                    }
+                )
+                return io.BytesIO(json.dumps(envelope).encode("utf-8"))
+
+            for cls, seam in (
+                (OllamaProvider, "opener"),
+                (OpenRouterProvider, "_test_opener"),
+                (OpenAICompatibleProvider, "opener"),
+            ):
+                h.sandbox.enter_context(
+                    patch(
+                        f"review_sensei.providers.registry.{cls.__name__}",
+                        partial(cls, **{seam: respond}),
+                    )
+                )
+            yield h, requests
+        finally:
+            h.doCleanups()
+
+    def plan_event(
+        self,
+        h: _Wave2BHarness,
+        kind: str,
+        *,
+        payload: dict | None = None,
+        extra_env: dict[str, str] | None = None,
+    ) -> dict[str, str]:
+        event_path = h.tmp / "planning-event.json"
+        event_path.write_text(
+            json.dumps(payload if payload is not None else h._event(kind)),
+            encoding="utf-8",
+            newline="\n",
+        )
+        output = h.tmp / "planning-output"
+        if output.exists():
+            output.unlink()
+        env = {
+            "GITHUB_EVENT_NAME": kind,
+            "EVENT_KIND": kind,
+            "REPOSITORY": h.slug,
+            "REPOSITORY_ID": str(REPO_ID),
+            "PULL_REQUEST": str(PR_NUMBER),
+            "HEAD_SHA": ""
+            if kind in {"issue_comment", "workflow_dispatch"}
+            else h.pull["head"]["sha"],
+            "GITHUB_EVENT_PATH": str(event_path),
+            "GITHUB_REF": "refs/heads/main"
+            if kind in {"issue_comment", "workflow_dispatch"}
+            else f"refs/pull/{PR_NUMBER}/merge",
+            "POLICY_ROOT": str(h.tmp),
+            "GITHUB_OUTPUT": str(output),
+            **(extra_env or {}),
+        }
+        with patch.dict(os.environ, env):
+            plan_workflow()
+        return dict(
+            line.split("=", 1)
+            for line in output.read_text(encoding="utf-8").splitlines()
+        )
+
+    def invoke_v6(
+        self,
+        h: _Wave2BHarness,
+        kind: str,
+        *,
+        payload: dict | None = None,
+        plan_sha: str | None = None,
+        extra_env: dict[str, str] | None = None,
+        extra_args: list[str] | None = None,
+        analyze_fresh_pr: bool = True,
+        run_id: int | None = None,
+    ) -> tuple[int, dict]:
+        if run_id is not None:
+            h.pr.run_id = run_id
+        event_path = h.tmp / "event.json"
+        event_path.write_text(
+            json.dumps(payload if payload is not None else h._event(kind)),
+            encoding="utf-8",
+            newline="\n",
+        )
+        ref = (
+            f"refs/pull/{PR_NUMBER}/merge"
+            if kind in {"pull_request", "pull_request_review_comment"}
+            else "refs/heads/main"
+        )
+        head = h.pull["head"]["sha"] if ref.endswith("/merge") else ""
+        h.invocations += 1
+        outcome_path = h.tmp / f"outcome-{h.invocations}.json"
+        summary_path = h.tmp / f"summary-{h.invocations}"
+        env = {
+            "GITHUB_EVENT_NAME": kind,
+            "GITHUB_EVENT_PATH": str(event_path),
+            "GITHUB_REF": ref,
+            "EVENT_KIND": kind,
+            "PULL_REQUEST": str(PR_NUMBER),
+            "HEAD_SHA": head,
+            "REPOSITORY": h.slug,
+            "REPOSITORY_ID": str(REPO_ID),
+            "POLICY_ROOT": str(h.tmp),
+            "GITHUB_RUN_ID": str(h.pr.run_id),
+            **(extra_env or {}),
+        }
+        if plan_sha is not None:
+            env["V6_EXPECTED_PLAN_SHA"] = plan_sha
+        cli_args = [
+            "v6-run",
+            "--repository",
+            h.slug,
+            "--repository-id",
+            str(REPO_ID),
+            "--pull-request",
+            str(PR_NUMBER),
+            "--workflow-sha",
+            "c" * 40,
+            "--event",
+            kind,
+            "--head-sha",
+            head,
+            "--workflow-event-path",
+            str(event_path),
+            "--policy-root",
+            str(h.tmp),
+            "--outcome",
+            str(outcome_path),
+            "--step-summary-path",
+            str(summary_path),
+        ]
+        if analyze_fresh_pr:
+            cli_args.append("--analyze-fresh-pr")
+        if extra_args:
+            cli_args.extend(extra_args)
+        stderr = io.StringIO()
+        stdout = io.StringIO()
+        from review_sensei_github.cli import main as github_cli
+
+        with (
+            patch.dict(os.environ, env),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            rc = github_cli(cli_args)
+        h.cli_streams.extend([stdout, stderr])
+        if not outcome_path.exists():
+            return rc, {"stderr": stderr.getvalue(), "stdout": stdout.getvalue()}
+        result = json.loads(outcome_path.read_text(encoding="utf-8"))
+        result["_summary_path"] = str(summary_path)
+        return rc, result
+
+    def assert_no_secret_outputs(self, h: _Wave2BHarness, outcome: dict) -> None:
+        retained = json.dumps(
+            [
+                outcome,
+                h.pr.comments,
+                h.pr.review_comments,
+                h.pr.reviews,
+                h.pr.check_runs,
+                h.store.calls,
+            ]
+        )
+        retained += "".join(stream.getvalue() for stream in h.cli_streams)
+        for file in h.tmp.rglob("*"):
+            if file.is_file():
+                retained += file.read_text(encoding="utf-8", errors="replace")
+        for secret in ALL_SENTINELS.values():
+            self.assertNotIn(secret, retained)
+
+    def assert_zero_github_writes(self, h: _Wave2BHarness) -> None:
+        self.assertEqual(h.pr.comments, [])
+        self.assertEqual(h.pr.review_comments, [])
+        self.assertEqual(h.pr.reviews, [])
+        self.assertEqual(h.pr.check_runs, [])
+        self.assertEqual(h.pr.review_threads, [])
+
+
+class InstalledProviderRouteAndCredentialMatrixTests(_MatrixHarnessMixin):
+    def test_all_backends_automatic_manual_and_mentions_with_all_sentinels_present(
+        self,
+    ):
+        for route in ROUTES:
+            for op_name, kind, comment_body in (
+                ("auto_review", "pull_request", None),
+                ("manual_dispatch", "workflow_dispatch", None),
+                ("manual_rescan_mention", "issue_comment", "@reviewsensei rescan"),
+                (
+                    "issue_mention",
+                    "issue_comment",
+                    "@reviewsensei What does the validation change?",
+                ),
+                (
+                    "inline_mention",
+                    "pull_request_review_comment",
+                    "@sensei What does the validation change?",
+                ),
+            ):
+                with (
+                    self.subTest(backend=route.backend, operation=op_name),
+                    self.matrix_fixture(route) as (h, requests),
+                ):
+                    if comment_body is not None:
+                        h.source_comment["body"] = comment_body
+                    plan = self.plan_event(h, kind)
+                    self.assertEqual(plan["enabled"], "true")
+                    self.assertEqual(plan["credential"], route.credential)
+                    self.assertEqual(
+                        plan["runner_kind"],
+                        "local" if route.backend == "local-ollama" else "hosted",
+                    )
+                    self.assertEqual(plan["artifacts"], "none")
+                    self.assertEqual(plan["head_sha"], HEAD_A)
+
+                    rc, outcome = self.invoke_v6(h, kind, plan_sha=plan["plan_sha"])
+                    self.assertEqual(rc, 0, outcome)
+                    self.assertEqual(outcome["status"], "completed", outcome)
+                    self.assertEqual([r["url"] for r in requests], [route.endpoint])
+                    sent_auth = requests[0]["headers"].get("authorization")
+                    expected_auth = (
+                        f"Bearer {ALL_SENTINELS[route.credential]}"
+                        if route.credential
+                        else None
+                    )
+                    self.assertEqual(sent_auth, expected_auth)
+                    if route.backend == "openrouter":
+                        self.assertEqual(
+                            requests[0]["body"]["provider"],
+                            {
+                                "order": ["morph"],
+                                "allow_fallbacks": False,
+                                "require_parameters": True,
+                                "data_collection": "deny",
+                                "zdr": True,
+                            },
+                        )
+                    self.assertEqual(h.store.state, "IDLE")
+                    self.assert_no_secret_outputs(h, outcome)
+
+    def test_env_overrides_and_cross_backend_model_and_plan_tamper_refusals(self):
+        # 1. Valid REV-env override switches local-ollama -> openrouter cleanly.
+        with self.matrix_fixture(ROUTES[1]) as (h, requests):
+            override_env = {
+                "REVIEWSENSEI_PROVIDER": "openrouter",
+                "REVIEWSENSEI_MODEL": "deepseek/deepseek-v4.1-flash",
+            }
+            plan = self.plan_event(h, "pull_request", extra_env=override_env)
+            self.assertEqual(plan["credential"], "OPENROUTER_API_KEY")
+            self.assertEqual(plan["runner_kind"], "hosted")
+            rc, outcome = self.invoke_v6(
+                h, "pull_request", plan_sha=plan["plan_sha"], extra_env=override_env
+            )
+            self.assertEqual(rc, 0, outcome)
+            self.assertEqual([r["url"] for r in requests], [ROUTES[2].endpoint])
+            self.assertEqual(
+                requests[0]["headers"].get("authorization"),
+                f"Bearer {ALL_SENTINELS['OPENROUTER_API_KEY']}",
+            )
+            self.assert_no_secret_outputs(h, outcome)
+
+        # 2. Cross-backend model mismatch (openrouter slug forced onto cloud-ollama) fails closed.
+        with self.matrix_fixture(ROUTES[2]) as (h, requests):
+            bad_env = {"REVIEWSENSEI_PROVIDER": "cloud-ollama"}
+            with self.assertRaises(ConfigurationError):
+                self.plan_event(h, "pull_request", extra_env=bad_env)
+            rc, outcome = self.invoke_v6(h, "pull_request", extra_env=bad_env)
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(requests, [])
+            self.assert_zero_github_writes(h)
+            self.assert_no_secret_outputs(h, outcome)
+
+        # 3. Undeclared custom credential_env is refused in both planner and v6-run.
+        undeclared_policy = _make_policy(
+            ROUTES[3],
+            extra_advanced=(
+                "  endpoint:\n"
+                "    base_url: https://gateway.example.invalid/v1\n"
+                "    allow_custom_endpoint: true\n"
+                "    credential_env: CUSTOM_SECRET_KEY\n"
+            ),
+        )
+        with self.matrix_fixture(ROUTES[3], policy_text=undeclared_policy) as (
+            h,
+            requests,
+        ):
+            with self.assertRaises(ReviewInputError) as caught:
+                self.plan_event(h, "pull_request")
+            self.assertEqual(
+                caught.exception.diagnostic, "v6_undeclared_provider_credential"
+            )
+            rc, outcome = self.invoke_v6(h, "pull_request")
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(requests, [])
+            self.assertEqual(outcome["status"], "hold")
+            self.assertEqual(outcome["diagnostic"], "v6_undeclared_provider_credential")
+            self.assertEqual(outcome["check_conclusion"], "action_required")
+            self.assertEqual(h.pr.reviews, [])
+            self.assertEqual(h.pr.review_comments, [])
+            self.assert_no_secret_outputs(h, outcome)
+
+        # 4. Plan SHA tamper between planner and v6-run fails closed with zero provider/GitHub writes.
+        with self.matrix_fixture(ROUTES[0]) as (h, requests):
+            plan = self.plan_event(h, "pull_request")
+            rc, outcome = self.invoke_v6(
+                h,
+                "pull_request",
+                plan_sha=plan["plan_sha"],
+                extra_env={"REVIEWSENSEI_MODEL": "deepseek-v4.1-pro:cloud"},
+            )
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(requests, [])
+            self.assert_zero_github_writes(h)
+            self.assert_no_secret_outputs(h, outcome)
+
+    def test_missing_selected_credential_never_falls_back(self):
+        for route in (r for r in ROUTES if r.credential):
+            with (
+                self.subTest(backend=route.backend),
+                self.matrix_fixture(route) as (h, requests),
+            ):
+                del os.environ[route.credential]
+                rc, outcome = self.invoke_v6(h, "pull_request")
+                self.assertEqual(requests, [])
+                self.assertIn("v6_missing_provider_credential", json.dumps(outcome))
+                self.assertFalse(h.pr.reviews)
+                self.assertFalse(h.pr.review_comments)
+                self.assert_no_secret_outputs(h, outcome)
+
+    def test_gemini_cli_only_succeeds_while_v6_hosted_refuses(self):
+        gemini_cfg = (
+            f"schema: 1\ninference:\n  backend: gemini\n  model: {GEMINI_MODEL}\n"
+            "github:\n  writes: true\n  reviews: auto-approve\n"
+        )
+        # 1. Core CLI succeeds with GEMINI_API_KEY via x-goog-api-key and never leaks other sentinels.
+        diff_text = (
+            "diff --git a/src/a.py b/src/a.py\n"
+            "--- a/src/a.py\n+++ b/src/a.py\n"
+            "@@ -1 +1 @@\n-x = 0\n+x = 1\n"
+        )
+        seen_calls = []
+
+        def intercept(handler, connection, request, *, context):
+            self.assertTrue(context.check_hostname)
+            self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+            payload = json.loads(request.data)
+            seen_calls.append((request.full_url, dict(request.header_items()), payload))
+            for sentinel in ALL_SENTINELS.values():
+                self.assertNotIn(sentinel, request.data.decode("utf-8"))
+            reply = {
+                "modelVersion": GEMINI_MODEL,
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "summary": "Gemini CLI checked the diff.",
+                                            "comments": [],
+                                            "learning_proposals": [],
+                                        }
+                                    )
+                                }
+                            ],
+                        },
+                    }
+                ],
+            }
+            resp = addinfourl(
+                io.BytesIO(json.dumps(reply).encode("utf-8")),
+                Message(),
+                request.full_url,
+                200,
+            )
+            resp.msg = "ok"
+            return resp
+
+        with self.matrix_fixture(ROUTES[0], policy_text=gemini_cfg) as (h, _):
+            diff_file = h.tmp / "change.diff"
+            diff_file.write_text(diff_text, encoding="utf-8", newline="\n")
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with (
+                patch("urllib.request.AbstractHTTPHandler.do_open", new=intercept),
+                patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "review-sensei",
+                        "--config",
+                        str(h.tmp / ".reviewsensei.yml"),
+                        "--diff",
+                        str(diff_file),
+                        "--no-learning-proposals",
+                        "--format",
+                        "json",
+                    ],
+                ),
+                redirect_stdout(stdout),
+                redirect_stderr(stderr),
+                self.assertRaises(SystemExit) as exited,
+            ):
+                runpy.run_module("review_sensei", run_name="__main__")
+            self.assertEqual(exited.exception.code, 0, stderr.getvalue())
+            parsed = json.loads(stdout.getvalue())
+            self.assertEqual(parsed["provider"], "gemini")
+            self.assertEqual(parsed["summary"], "Gemini CLI checked the diff.")
+            self.assertEqual([c[0] for c in seen_calls], [GEMINI_REVIEW_URL])
+            headers = {k.lower(): v for k, v in seen_calls[0][1].items()}
+            self.assertEqual(
+                headers.get("x-goog-api-key"), ALL_SENTINELS["GEMINI_API_KEY"]
+            )
+            self.assertNotIn("authorization", headers)
+
+        # 2. Hosted v6 refuses Gemini both for inference.backend and decision.provider.
+        decision_gemini_cfg = (
+            _make_policy(ROUTES[0])
+            + "decision:\n"
+            + "  enabled: true\n"
+            + "  provider: gemini\n"
+            + "  model: gemini-decision-1\n"
+            + "  allow_remote: true\n"
+            + "  api_key_env: DECISION_GEMINI_KEY\n"
+        )
+        for label, cfg_text in (
+            ("inference_gemini", gemini_cfg),
+            ("decision_gemini", decision_gemini_cfg),
+        ):
+            with (
+                self.subTest(case=label),
+                self.matrix_fixture(ROUTES[0], policy_text=cfg_text) as (h, requests),
+            ):
+                with self.assertRaises(ConfigurationError) as hosted_err:
+                    plan_hosted_execution(
+                        parse_configuration_text(cfg_text, source=".reviewsensei.yml")
+                    )
+                self.assertIn("core CLI", str(hosted_err.exception))
+                with self.assertRaises(ConfigurationError):
+                    self.plan_event(h, "pull_request")
+                rc, outcome = self.invoke_v6(h, "pull_request")
+                self.assertNotEqual(rc, 0)
+                self.assertEqual(requests, [])
+                self.assertFalse(h.pr.reviews)
+                self.assert_no_secret_outputs(h, outcome)
+
+
+class InstalledPolicyAndLearningMatrixTests(_MatrixHarnessMixin):
+    def test_automatic_reviews_disabled_allows_manual_dispatch_and_rescan(self):
+        policy = _make_policy(ROUTES[0], automatic_reviews=False)
+        with self.matrix_fixture(ROUTES[0], policy_text=policy) as (h, requests):
+            plan = self.plan_event(h, "pull_request")
+            self.assertEqual(plan["enabled"], "false")
+            rc, outcome = self.invoke_v6(h, "pull_request", plan_sha=plan["plan_sha"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(outcome["status"], "skipped")
+            self.assertEqual(
+                outcome["diagnostic"], "v6_policy_automatic_reviews_disabled"
+            )
+            self.assertEqual(outcome["model_calls_started"], 0)
+            self.assertEqual(requests, [])
+            self.assert_zero_github_writes(h)
+            self.assertEqual(h.store.calls, [])
+
+        # Manual workflow_dispatch succeeds even with automatic_reviews: false.
+        with self.matrix_fixture(ROUTES[0], policy_text=policy) as (h, requests):
+            plan = self.plan_event(h, "workflow_dispatch")
+            self.assertEqual(plan["enabled"], "true")
+            rc, outcome = self.invoke_v6(
+                h, "workflow_dispatch", plan_sha=plan["plan_sha"]
+            )
+            self.assertEqual(rc, 0, outcome)
+            self.assertEqual(outcome["status"], "completed")
+            self.assertEqual(len(requests), 1)
+            self.assertEqual(
+                [r["state"] for r in h.pr.reviews], ["COMMENTED", "APPROVED"]
+            )
+
+        # Manual @reviewsensei rescan mention succeeds even with automatic_reviews: false.
+        with self.matrix_fixture(ROUTES[0], policy_text=policy) as (h, requests):
+            h.source_comment["body"] = "@reviewsensei rescan"
+            plan = self.plan_event(h, "issue_comment")
+            self.assertEqual(plan["enabled"], "true")
+            rc, outcome = self.invoke_v6(h, "issue_comment", plan_sha=plan["plan_sha"])
+            self.assertEqual(rc, 0, outcome)
+            self.assertEqual(outcome["status"], "completed")
+            self.assertEqual(len(requests), 1)
+            self.assertEqual(
+                [r["state"] for r in h.pr.reviews], ["COMMENTED", "APPROVED"]
+            )
+
+    def test_operation_entry_disabled_and_mentions_disabled(self):
+        entry_off = _make_policy(ROUTES[0], operation_entry="disabled")
+        for kind, body in (
+            ("pull_request", None),
+            ("workflow_dispatch", None),
+            ("issue_comment", "@reviewsensei hello"),
+        ):
+            with (
+                self.subTest(case="operation_entry_disabled", kind=kind),
+                self.matrix_fixture(ROUTES[0], policy_text=entry_off) as (h, requests),
+            ):
+                if body:
+                    h.source_comment["body"] = body
+                plan = self.plan_event(h, kind)
+                self.assertEqual(plan["enabled"], "false")
+                rc, outcome = self.invoke_v6(h, kind, plan_sha=plan["plan_sha"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(outcome["status"], "skipped")
+                self.assertEqual(
+                    outcome["diagnostic"], "v6_policy_operation_entry_disabled"
+                )
+                self.assertEqual(requests, [])
+                self.assert_zero_github_writes(h)
+
+        mentions_off = _make_policy(ROUTES[0], mentions=False)
+        for kind in MENTIONS:
+            with (
+                self.subTest(case="mentions_disabled", kind=kind),
+                self.matrix_fixture(ROUTES[0], policy_text=mentions_off) as (
+                    h,
+                    requests,
+                ),
+            ):
+                plan = self.plan_event(h, kind)
+                self.assertEqual(plan["enabled"], "false")
+                rc, outcome = self.invoke_v6(h, kind, plan_sha=plan["plan_sha"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(outcome["status"], "skipped")
+                self.assertEqual(outcome["diagnostic"], "v6_policy_mentions_disabled")
+                self.assertEqual(requests, [])
+                self.assert_zero_github_writes(h)
+
+    def test_learning_modes_disabled_proposals_and_pull_requests(self):
+        for mode in ("disabled", "proposals", "pull-requests"):
+            policy = _make_policy(ROUTES[0], learning=mode)
+            review_payload = {
+                "summary": f"Learning mode {mode} review.",
+                "comments": [],
+                "learning_proposals": [PROPOSED_LEARNING],
+            }
+            with (
+                self.subTest(learning=mode),
+                self.matrix_fixture(
+                    ROUTES[0], policy_text=policy, review_answer=review_payload
+                ) as (h, requests),
+            ):
+                learnings_dir = h.tmp / ".github" / "review-sensei" / "learnings"
+                learnings_dir.mkdir(parents=True)
+                (learnings_dir / "auth.json").write_text(
+                    json.dumps(APPROVED_LEARNING), encoding="utf-8", newline="\n"
+                )
+                plan = self.plan_event(h, "pull_request")
+                rc, outcome = self.invoke_v6(
+                    h, "pull_request", plan_sha=plan["plan_sha"]
+                )
+                self.assertEqual(rc, 0, outcome)
+                self.assertEqual(outcome["status"], "completed", outcome)
+                self.assertEqual(len(requests), 1)
+                prompt = requests[0]["prompt"]
+                # Approved repository learnings are always preserved even when learning=disabled.
+                self.assertIn(APPROVED_LEARNING["rule"], prompt)
+                if mode == "disabled":
+                    self.assertIn("Do not propose repository learnings", prompt)
+                else:
+                    self.assertIn(
+                        "return an empty learning_proposals array when there is nothing durable",
+                        prompt,
+                    )
+                unresolved = [
+                    rec
+                    for c in h.pr.comments
+                    for rec in extract_v6_record_markers(c["body"])
+                    if isinstance(rec, UnresolvedResultRecord)
+                ]
+                self.assertEqual(len(unresolved), 1)
+                envelope = unresolved[0].findings_payload[0]
+                if mode == "disabled":
+                    self.assertNotIn("learning_proposals", envelope)
+                    self.assertNotIn(
+                        PROPOSED_LEARNING["title"],
+                        json.dumps(record_to_dict(unresolved[0])),
+                    )
+                else:
+                    self.assertEqual(
+                        [p["title"] for p in envelope["learning_proposals"]],
+                        [PROPOSED_LEARNING["title"]],
+                    )
+                # v6 never requests learning_write or mutates repository branches/PRs.
+                acquire_caps = [
+                    payload["capabilities"]
+                    for route_path, payload in h.store.calls
+                    if route_path == "/github/v6/lease/acquire"
+                ]
+                self.assertEqual(len(acquire_caps), 1)
+                self.assertNotIn("learning_write", acquire_caps[0])
+                self.assert_no_secret_outputs(h, outcome)
+
+    def test_review_policies_auto_approve_blocking_and_advisory(self):
+        blocking_finding = {
+            "path": "src/a.py",
+            "line": 2,
+            "body": "Missing bounds check before indexing.",
+            "blocking": True,
+            "severity": "high",
+            "category": "correctness",
+        }
+        cases = (
+            ("auto-approve", [], "success", ["COMMENTED", "APPROVED"]),
+            ("blocking", [], "success", ["COMMENTED"]),
+            ("blocking", [blocking_finding], "failure", ["COMMENTED"]),
+            ("advisory", [blocking_finding], "neutral", ["COMMENTED"]),
+        )
+        for policy_mode, findings, expected_conclusion, expected_states in cases:
+            policy = _make_policy(ROUTES[0], reviews=policy_mode)
+            answer = {"summary": f"Policy {policy_mode}.", "comments": findings}
+            with (
+                self.subTest(reviews=policy_mode, findings=len(findings)),
+                self.matrix_fixture(
+                    ROUTES[0], policy_text=policy, review_answer=answer
+                ) as (h, _),
+            ):
+                plan = self.plan_event(h, "pull_request")
+                rc, outcome = self.invoke_v6(
+                    h, "pull_request", plan_sha=plan["plan_sha"]
+                )
+                self.assertEqual(rc, 0, outcome)
+                self.assertEqual(outcome["status"], "completed", outcome)
+                self.assertEqual(outcome["check_conclusion"], expected_conclusion)
+                self.assertEqual([r["state"] for r in h.pr.reviews], expected_states)
+                self.assertEqual(
+                    [c["conclusion"] for c in h.pr.check_runs], [expected_conclusion]
+                )
+
+
+class InstalledReadOnlyAndRefusalMatrixTests(_MatrixHarnessMixin):
+    def test_github_writes_false_read_only_mode_across_operations(self):
+        policy = _make_policy(ROUTES[0], writes=False)
+        for kind in EVENTS:
+            with (
+                self.subTest(writes=False, event=kind),
+                self.matrix_fixture(ROUTES[0], policy_text=policy) as (h, requests),
+            ):
+                plan = self.plan_event(h, kind)
+                self.assertEqual(plan["enabled"], "true")
+                rc, outcome = self.invoke_v6(
+                    h, kind, plan_sha=plan["plan_sha"], analyze_fresh_pr=True
+                )
+                self.assertEqual(rc, 0, outcome)
+                self.assertEqual(outcome["status"], "analyzed", outcome)
+                self.assertEqual(outcome["model_calls_started"], 1)
+                self.assertEqual(len(requests), 1)
+                self.assert_zero_github_writes(h)
+                # Read-only analysis never acquires or releases a writer lease.
+                self.assertEqual(
+                    [path for path, _ in h.store.calls],
+                    ["/github/v6/lease/status"],
+                )
+                summary_text = Path(outcome["_summary_path"]).read_text(
+                    encoding="utf-8"
+                )
+                self.assertIn("read-only", summary_text.lower())
+                self.assert_no_secret_outputs(h, outcome)
+
+        # Without --analyze-fresh-pr (no workflow-event-path) or for a maintainer command, writes: false skips cleanly.
+        with self.matrix_fixture(ROUTES[0], policy_text=policy) as (h, requests):
+            from review_sensei_github.cli import main as github_cli
+
+            outcome_path = h.tmp / "outcome-no-fresh.json"
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                rc = github_cli(
+                    [
+                        "v6-run",
+                        "--repository",
+                        h.slug,
+                        "--repository-id",
+                        str(REPO_ID),
+                        "--pull-request",
+                        str(PR_NUMBER),
+                        "--workflow-sha",
+                        "c" * 40,
+                        "--event",
+                        "pull_request",
+                        "--head-sha",
+                        HEAD_A,
+                        "--policy-root",
+                        str(h.tmp),
+                        "--outcome",
+                        str(outcome_path),
+                    ]
+                )
+            outcome = json.loads(outcome_path.read_text(encoding="utf-8"))
+            self.assertEqual(rc, 0, outcome)
+            self.assertEqual(outcome["status"], "skipped")
+            self.assertEqual(outcome["diagnostic"], "v6_policy_writes_disabled")
+            self.assertEqual(outcome["model_calls_started"], 0)
+            self.assertEqual(requests, [])
+            self.assert_zero_github_writes(h)
+
+        with self.matrix_fixture(ROUTES[0], policy_text=policy) as (h, requests):
+            h.source_comment["body"] = (
+                "@reviewsensei dismiss 0123456789abcdef --reason already addressed"
+            )
+            rc, outcome = self.invoke_v6(h, "issue_comment", analyze_fresh_pr=True)
+            self.assertEqual(rc, 0, outcome)
+            self.assertEqual(outcome["status"], "skipped")
+            self.assertEqual(outcome["diagnostic"], "v6_policy_writes_disabled")
+            self.assertEqual(requests, [])
+            self.assert_zero_github_writes(h)
+
+    def test_draft_closed_fork_and_stale_head_refusals(self):
+        scenarios = (
+            (
+                "draft_pr",
+                lambda h: h.pull.__setitem__("draft", True),
+                "v6_pr_not_reviewable",
+            ),
+            (
+                "closed_pr",
+                lambda h: h.pull.__setitem__("state", "closed"),
+                "v6_pr_not_reviewable",
+            ),
+            (
+                "fork_pr",
+                lambda h: h.pull["head"].__setitem__(
+                    "repo", {**h.repo_info, "fork": True}
+                ),
+                "v6_untrusted_head_repository",
+            ),
+        )
+        for label, mutate, expected_diag in scenarios:
+            with (
+                self.subTest(scenario=label),
+                self.matrix_fixture(ROUTES[0]) as (h, requests),
+            ):
+                mutate(h)
+                with self.assertRaises(Exception) as caught:
+                    self.plan_event(h, "pull_request")
+                self.assertEqual(
+                    getattr(caught.exception, "diagnostic", None), expected_diag
+                )
+                rc, outcome = self.invoke_v6(h, "pull_request")
+                self.assertNotEqual(rc, 0)
+                self.assertIn(expected_diag, json.dumps(outcome))
+                self.assertEqual(requests, [])
+                self.assert_zero_github_writes(h)
+                self.assertEqual(h.store.calls, [])
+
+        # Stale event head (event SHA != live PR head SHA) refuses before provider calls.
+        with self.matrix_fixture(ROUTES[0]) as (h, requests):
+            stale_event = copy.deepcopy(h._event("pull_request"))
+            stale_event["pull_request"]["head"]["sha"] = HEAD_B
+            with self.assertRaises(Exception) as caught:
+                self.plan_event(h, "pull_request", payload=stale_event)
+            self.assertEqual(
+                getattr(caught.exception, "diagnostic", ""),
+                "v6_event_binding_invalid",
+            )
+            rc, outcome = self.invoke_v6(h, "pull_request", payload=stale_event)
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(requests, [])
+            self.assert_zero_github_writes(h)
+
+        # Mid-run head advance: live PR moves to HEAD_B after analysis, before publication.
+        def _advance_head_mid_run(_req, _body, _prompt) -> None:
+            h.pull["head"]["sha"] = HEAD_B
+            h.pr.head_sha = HEAD_B
+            h.store.live_head_sha = HEAD_B
+
+        with self.matrix_fixture(
+            ROUTES[0],
+            on_provider_prompt=_advance_head_mid_run,
+        ) as (h, requests):
+            plan = self.plan_event(h, "pull_request")
+            rc, outcome = self.invoke_v6(h, "pull_request", plan_sha=plan["plan_sha"])
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(outcome["status"], "hold")
+            self.assertEqual(h.pr.reviews, [])
+            self.assertEqual(h.pr.check_runs, [])
+
+    def test_unauthorized_actors_and_edited_rescan_refusals(self):
+        # 1. Unauthorized mentions: NONE association, bot user, and non-standalone mention.
+        for label, mutate, kind in (
+            (
+                "none_association",
+                lambda h: h.source_comment.__setitem__("author_association", "NONE"),
+                "issue_comment",
+            ),
+            (
+                "bot_author",
+                lambda h: h.source_comment["user"].__setitem__("type", "Bot"),
+                "pull_request_review_comment",
+            ),
+            (
+                "no_standalone_mention",
+                lambda h: h.source_comment.__setitem__(
+                    "body", "@reviewsensei_extra please review"
+                ),
+                "issue_comment",
+            ),
+        ):
+            with (
+                self.subTest(case=label),
+                self.matrix_fixture(ROUTES[0]) as (h, requests),
+            ):
+                mutate(h)
+                rc, outcome = self.invoke_v6(h, kind)
+                self.assertNotEqual(rc, 0)
+                diag = outcome.get("diagnostic") or outcome.get("stderr", "")
+                self.assertIn("v6_mention_unauthorized", diag)
+                self.assertEqual(requests, [])
+                self.assert_zero_github_writes(h)
+                self.assertEqual(h.store.calls, [])
+
+        # 2. Unauthorized workflow_dispatch permission & actor mismatch.
+        with self.matrix_fixture(ROUTES[0]) as (h, requests):
+            h.actor_permission = "read"
+            rc, outcome = self.invoke_v6(h, "workflow_dispatch")
+            self.assertNotEqual(rc, 0)
+            self.assertIn("v6_rescan_permission_unverified", json.dumps(outcome))
+            self.assertEqual(requests, [])
+            self.assert_zero_github_writes(h)
+
+        with self.matrix_fixture(ROUTES[0]) as (h, requests):
+            rc, outcome = self.invoke_v6(
+                h, "workflow_dispatch", extra_env={"GITHUB_ACTOR": "impostor"}
+            )
+            self.assertNotEqual(rc, 0)
+            self.assertIn("v6_rescan_actor_invalid", json.dumps(outcome))
+            self.assertEqual(requests, [])
+            self.assert_zero_github_writes(h)
+
+        # 3. Edited @reviewsensei rescan mention is rejected.
+        with self.matrix_fixture(ROUTES[0]) as (h, requests):
+            h.source_comment["body"] = "@reviewsensei rescan"
+            h.source_comment["updated_at"] = "2026-11-29T02:00:00Z"
+            rc, outcome = self.invoke_v6(h, "issue_comment")
+            self.assertNotEqual(rc, 0)
+            self.assertIn("v6_mention_edited_rescan", json.dumps(outcome))
+            self.assertEqual(requests, [])
+            self.assert_zero_github_writes(h)
+
+
+class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
+    def test_artifacts_none_persists_pr_ledger_and_recovers_multi_batch_restart(self):
+        # Set batch_prompt_bytes and per-file patches so src/a.py and src/b.py split into two batches.
+        policy = _make_policy(
+            ROUTES[0],
+            artifacts="none",
+            extra_advanced="  review_work:\n    mode: unified\n    batch_prompt_bytes: 16000\n",
+        )
+        with self.matrix_fixture(ROUTES[0], policy_text=policy) as (h, requests):
+            pad_a = "\n".join(f"+    val_{i} = {i}" for i in range(400))
+            pad_b = "\n".join(f"+    tok_{i} = {i}" for i in range(400))
+            h.files = [
+                {
+                    "filename": "src/a.py",
+                    "status": "modified",
+                    "patch": f"@@ -1,2 +1,402 @@\n def check(data):\n{pad_a}\n     return data\n",
+                },
+                {
+                    "filename": "src/b.py",
+                    "status": "modified",
+                    "patch": f"@@ -1,2 +1,402 @@\n def validate(token):\n{pad_b}\n     return token\n",
+                },
+            ]
+            h.reassessment_head = {
+                "src/a.py": f"def check(data):\n{pad_a.replace('+', '')}\n    return data\n",
+                "src/b.py": f"def validate(token):\n{pad_b.replace('+', '')}\n    return token\n",
+            }
+            plan = self.plan_event(h, "pull_request")
+            self.assertEqual(plan["artifacts"], "none")
+
+            # Crash Run 1 right before batch-001 dispatch (after batch-000 output is persisted).
+            crash_once = True
+            real_handle_app = h.pr.handle_app
+            real_release = h.coordinator.release
+
+            def crash_before_second_batch(call):
+                nonlocal crash_once
+                body_str = str((call.get("body") or {}).get("body", ""))
+                if (
+                    crash_once
+                    and call["method"] == "POST"
+                    and "batch-dispatch:v1" in body_str
+                    and "batch-001" in body_str
+                ):
+                    crash_once = False
+                    raise RuntimeError("simulated runner crash after batch-000")
+                return real_handle_app(call)
+
+            h.pr.handle_app = crash_before_second_batch
+            with (
+                patch(
+                    "review_sensei_github.v6_pilot_runner.run_v6_post_delivery",
+                    side_effect=AssertionError("hard crash skips post_delivery"),
+                ),
+                patch.object(
+                    h.coordinator,
+                    "release",
+                    side_effect=RuntimeError("simulated sudden death before release"),
+                ),
+                self.assertRaises(RuntimeError),
+            ):
+                self.invoke_v6(
+                    h, "pull_request", plan_sha=plan["plan_sha"], run_id=5002
+                )
+
+            self.assertEqual(len(requests), 1)
+            self.assertIn("src/a.py", requests[0]["prompt"])
+            self.assertEqual(h.store.state, "ACTIVE")
+            self.assertEqual(h.pr.reviews, [])
+            batch_outputs_after_crash = [
+                r
+                for c in h.pr.comments
+                for r in extract_v6_record_markers(c["body"])
+                if isinstance(r, BatchOutputRecord)
+            ]
+            self.assertEqual(len(batch_outputs_after_crash), 1)
+            self.assertTrue(
+                batch_outputs_after_crash[0].batch_id.startswith("batch-000")
+            )
+
+            # Run 2 (fresh runner job, zero local artifacts, run_id=5003) restarts from PR ledger.
+            requests.clear()
+            h.pr.handle_app = real_handle_app
+            h.coordinator.release = real_release
+            h.pr.run_status = "completed"
+            rc, outcome = self.invoke_v6(
+                h, "pull_request", plan_sha=plan["plan_sha"], run_id=5003
+            )
+            self.assertEqual(rc, 0, outcome)
+            self.assertEqual(outcome["status"], "completed", outcome)
+            self.assertTrue(outcome["lease_released"])
+            self.assertEqual(h.store.state, "IDLE")
+            # Only batch-001 (src/b.py) diff runs inference; batch-000 is reconstructed from PR ledger!
+            self.assertEqual(len(requests), 1)
+            diff_section = requests[0]["prompt"].split("<pull-request-diff>", 1)[1]
+            self.assertIn("diff --git a/src/b.py", diff_section)
+            self.assertNotIn("diff --git a/src/a.py", diff_section)
+            self.assertEqual(outcome["model_calls_started"], 1)
+            self.assertEqual(
+                [r["state"] for r in h.pr.reviews], ["COMMENTED", "APPROVED"]
+            )
+            self.assertEqual([c["conclusion"] for c in h.pr.check_runs], ["success"])
+            records = [
+                r for c in h.pr.comments for r in extract_v6_record_markers(c["body"])
+            ]
+            self.assertTrue(any(isinstance(r, BatchPlanRecord) for r in records))
+            self.assertTrue(any(isinstance(r, BatchDispatchRecord) for r in records))
+            self.assertEqual(
+                len([r for r in records if isinstance(r, BatchOutputRecord)]), 2
+            )
+
+    def test_partial_coverage_withholds_approval_and_requires_attention(self):
+        policy = _make_policy(ROUTES[0], artifacts="none", reviews="auto-approve")
+        with self.matrix_fixture(ROUTES[0], policy_text=policy) as (h, requests):
+            # Include a binary blob (NUL byte) without patch so fresh analysis coverage is partial.
+            h.files.append(
+                {
+                    "filename": "assets/logo.png",
+                    "status": "added",
+                    "changes": 0,
+                }
+            )
+            h.reassessment_head["assets/logo.png"] = "\x00PNG\x0d\x0a"
+            plan = self.plan_event(h, "pull_request")
+            rc, outcome = self.invoke_v6(
+                h, "pull_request", plan_sha=plan["plan_sha"], run_id=5002
+            )
+            self.assertEqual(rc, 0, outcome)
+            self.assertEqual(outcome["status"], "completed", outcome)
+            self.assertEqual(outcome["check_conclusion"], "action_required")
+            self.assertIsNone(outcome.get("approval_review_id"))
+            self.assertEqual([r["state"] for r in h.pr.reviews], ["COMMENTED"])
+            self.assertEqual(
+                [c["conclusion"] for c in h.pr.check_runs], ["action_required"]
+            )
+
+    def test_lost_write_reconciles_native_review_without_artifacts_or_reinference(self):
+        policy = _make_policy(ROUTES[0], artifacts="none", reviews="auto-approve")
+        with self.matrix_fixture(ROUTES[0], policy_text=policy) as (h, requests):
+            plan = self.plan_event(h, "pull_request")
+            real_handle_app = h.pr.handle_app
+            crashed_after_review = False
+
+            def crash_after_native_review(call):
+                nonlocal crashed_after_review
+                resp = real_handle_app(call)
+                if (
+                    not crashed_after_review
+                    and call["method"] == "POST"
+                    and call["path"].endswith(f"/pulls/{PR_NUMBER}/reviews")
+                    and resp[0] in (200, 201)
+                ):
+                    crashed_after_review = True
+                    raise RuntimeError(
+                        "simulated crash after native review before receipt"
+                    )
+                return resp
+
+            h.pr.handle_app = crash_after_native_review
+            with (
+                patch(
+                    "review_sensei_github.v6_pilot_runner.run_v6_post_delivery",
+                    side_effect=AssertionError("hard crash skips post_delivery"),
+                ),
+                patch.object(
+                    h.coordinator,
+                    "release",
+                    side_effect=RuntimeError("simulated sudden death before release"),
+                ),
+                self.assertRaises(RuntimeError),
+            ):
+                self.invoke_v6(
+                    h, "pull_request", plan_sha=plan["plan_sha"], run_id=5002
+                )
+
+            self.assertEqual(len(requests), 1)
+            self.assertEqual(len(h.pr.reviews), 1)
+            self.assertEqual(h.pr.reviews[0]["state"], "COMMENTED")
+            self.assertEqual(h.store.state, "ACTIVE")
+            records_before = [
+                r for c in h.pr.comments for r in extract_v6_record_markers(c["body"])
+            ]
+            self.assertTrue(
+                any(isinstance(r, OwnerMarkerRecord) for r in records_before)
+            )
+            self.assertTrue(
+                any(
+                    isinstance(r, WriteIntentRecord)
+                    and r.effect_kind == "pr_review_publish"
+                    for r in records_before
+                )
+            )
+            self.assertFalse(
+                any(isinstance(r, CompletionReceiptRecord) for r in records_before)
+            )
+
+            # Restart job (run_id=5003, artifacts=none): reconciles native review, 0 re-inference!
+            requests.clear()
+            h.pr.handle_app = real_handle_app
+            h.pr.run_status = "completed"
+            rc, outcome = self.invoke_v6(
+                h, "pull_request", plan_sha=plan["plan_sha"], run_id=5003
+            )
+            self.assertEqual(rc, 0, outcome)
+            self.assertEqual(outcome["status"], "completed", outcome)
+            self.assertEqual(outcome["model_calls_started"], 0)
+            self.assertEqual(requests, [])
+            self.assertTrue(outcome["lease_released"])
+            self.assertEqual(h.store.state, "IDLE")
+            self.assertIn("/github/v6/lease/drain", [p for p, _ in h.store.calls])
+            self.assertIn(
+                "/github/v6/lease/complete-reconcile", [p for p, _ in h.store.calls]
+            )
+            self.assertEqual(
+                [r["state"] for r in h.pr.reviews], ["COMMENTED", "APPROVED"]
+            )
+            self.assertEqual([c["conclusion"] for c in h.pr.check_runs], ["success"])
+            records_after = [
+                r for c in h.pr.comments for r in extract_v6_record_markers(c["body"])
+            ]
+            self.assertTrue(
+                any(
+                    isinstance(r, CompletionReceiptRecord)
+                    and r.github_effect_id == h.pr.reviews[0]["id"]
+                    for r in records_after
+                )
+            )
+
+            # Unchanged-head replay (run_id=5004): zero calls and zero duplicate native writes.
+            reviews_snapshot = copy.deepcopy(h.pr.reviews)
+            checks_snapshot = copy.deepcopy(h.pr.check_runs)
+            comments_snapshot = copy.deepcopy(h.pr.comments)
+            rc_replay, outcome_replay = self.invoke_v6(
+                h, "pull_request", plan_sha=plan["plan_sha"], run_id=5004
+            )
+            self.assertEqual(rc_replay, 0, outcome_replay)
+            self.assertEqual(outcome_replay["model_calls_started"], 0)
+            self.assertEqual(requests, [])
+            self.assertEqual(h.pr.reviews, reviews_snapshot)
+            self.assertEqual(h.pr.check_runs, checks_snapshot)
+            self.assertEqual(h.pr.comments, comments_snapshot)
+
+    def test_artifacts_diagnostics_and_mention_lost_write_reconciliation(self):
+        policy = _make_policy(ROUTES[0], artifacts="diagnostics")
+        with self.matrix_fixture(ROUTES[0], policy_text=policy) as (h, requests):
+            plan = self.plan_event(h, "issue_comment")
+            self.assertEqual(plan["artifacts"], "diagnostics")
+
+            real_handle_app = h.pr.handle_app
+            crashed_after_reply = False
+
+            def crash_after_native_reply(call):
+                nonlocal crashed_after_reply
+                resp = real_handle_app(call)
+                body = str((call.get("body") or {}).get("body", ""))
+                if (
+                    not crashed_after_reply
+                    and call["method"] == "POST"
+                    and call["path"].endswith(f"/issues/{PR_NUMBER}/comments")
+                    and "<!-- reviewsensei:v6:effect " in body
+                    and resp[0] in (200, 201)
+                ):
+                    crashed_after_reply = True
+                    raise RuntimeError("simulated crash after native mention reply")
+                return resp
+
+            h.pr.handle_app = crash_after_native_reply
+            with (
+                patch(
+                    "review_sensei_github.v6_pilot_runner.run_v6_post_delivery",
+                    side_effect=AssertionError("hard crash skips post_delivery"),
+                ),
+                patch.object(
+                    h.coordinator,
+                    "release",
+                    side_effect=RuntimeError("simulated sudden death before release"),
+                ),
+                self.assertRaises(RuntimeError),
+            ):
+                self.invoke_v6(
+                    h, "issue_comment", plan_sha=plan["plan_sha"], run_id=5002
+                )
+
+            self.assertEqual(len(requests), 1)
+            self.assertEqual(h.store.state, "ACTIVE")
+            native_replies_before = [
+                c
+                for c in h.pr.comments
+                if c["body"].startswith("The matrix fixture was checked.")
+            ]
+            self.assertEqual(len(native_replies_before), 1)
+
+            # Restart job (run_id=5003): adopts native reply, 0 re-inference, 0 duplicate reply.
+            requests.clear()
+            h.pr.handle_app = real_handle_app
+            h.pr.run_status = "completed"
+            rc, outcome = self.invoke_v6(
+                h, "issue_comment", plan_sha=plan["plan_sha"], run_id=5003
+            )
+            self.assertEqual(rc, 0, outcome)
+            self.assertEqual(outcome["status"], "completed", outcome)
+            self.assertEqual(outcome["model_calls_started"], 0)
+            self.assertEqual(requests, [])
+            self.assertTrue(outcome["lease_released"])
+            self.assertEqual(h.store.state, "IDLE")
+            native_replies_after = [
+                c
+                for c in h.pr.comments
+                if c["body"].startswith("The matrix fixture was checked.")
+            ]
+            self.assertEqual(len(native_replies_after), 1)
+            receipts = [
+                r
+                for c in h.pr.comments
+                for r in extract_v6_record_markers(c["body"])
+                if isinstance(rec_or_r := r, CompletionReceiptRecord)
+                and rec_or_r.github_effect_id == native_replies_before[0]["id"]
+            ]
+            self.assertEqual(len(receipts), 1)
+
+    def test_record_ledger_marker_does_not_match_legacy_effect_without_tag(self):
+        from review_sensei_github.v6_recovery_engine import (
+            _effect_tag,
+            _matches_effect_payload,
+        )
+
+        from tests.test_v6_wave2b_integration import APP_ID
+
+        op_id = "v6:17:42:issue_reply:9001"
+        payload_sha = "f" * 64
+        record_comment = {
+            "user": {"type": "Bot", "login": "reviewsensei[bot]"},
+            "performed_via_github_app": {"id": APP_ID},
+            "body": (
+                f"<!-- reviewsensei:v6:record sha256={'0' * 64} "
+                f'payload={{"operation_id":"{op_id}","payload_sha256":"{payload_sha}"}} -->\n'
+                "ReviewSensei saved a ledger record."
+            ),
+        }
+        self.assertFalse(
+            _matches_effect_payload(
+                record_comment,
+                operation_id=op_id,
+                payload_sha256=payload_sha,
+                expected_app_id=APP_ID,
+                expected_bot_login=None,
+                expected_bot_user_id=None,
+            )
+        )
+        tagged_comment = {
+            **record_comment,
+            "body": f"Reply.\n\n{_effect_tag(op_id, payload_sha)}",
+        }
+        self.assertTrue(
+            _matches_effect_payload(
+                tagged_comment,
+                operation_id=op_id,
+                payload_sha256=payload_sha,
+                expected_app_id=APP_ID,
+                expected_bot_login=None,
+                expected_bot_user_id=None,
+            )
+        )
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 4:
+        import review_sensei_github
+
+        import review_sensei
+        from tests.v6_qualification_transport import _qualification_artifacts
+
+        source, core_wheel, hosted_wheel = sys.argv[1:]
+        for package in (review_sensei, review_sensei_github):
+            if (
+                not Path(package.__file__)
+                .resolve()
+                .is_relative_to(Path(sys.prefix).resolve())
+            ):
+                raise RuntimeError(
+                    "Provider matrix qualification must import the candidate wheels"
+                )
+        _qualification_artifacts(
+            {
+                "review-sensei": hashlib.sha256(
+                    Path(core_wheel).read_bytes()
+                ).hexdigest(),
+                "review-sensei-github": hashlib.sha256(
+                    Path(hosted_wheel).read_bytes()
+                ).hexdigest(),
+            },
+            source,
+        )
+        unittest.main(argv=[sys.argv[0]], verbosity=2)
+    else:
+        unittest.main(verbosity=2)
