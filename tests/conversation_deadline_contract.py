@@ -60,7 +60,7 @@ class ConversationDeadlineContractTests(unittest.TestCase):
             ConversationService(provider).reply(ConversationContext()).body, "ok"
         )
         self.assertIsInstance(provider.requests[0].timeout_seconds, float)
-        self.assertGreater(provider.requests[0].timeout_seconds, 0)
+        self.assertGreater(provider.requests[0].timeout_seconds, 120)
         self.assertLessEqual(provider.requests[0].timeout_seconds, 600)
 
     def test_three_real_adapters_share_deadline_and_limits_across_correction(self):

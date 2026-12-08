@@ -181,7 +181,7 @@ class HumanJsonCorrectionTests(unittest.TestCase):
         tracker = ResourceBudgetTracker(
             ResourceBudget.create(), monotonic=lambda: clock[0]
         )
-        clock[0] = 120.0
+        clock[0] = 600.0
         provider = SequenceProvider(self.valid)
         with self.assertRaises(ReviewInputError) as caught:
             self.reply(provider, tracker=tracker)
@@ -310,7 +310,7 @@ class HumanJsonCorrectionTests(unittest.TestCase):
 
         def after_deadline(request):
             response = complete(request)
-            clock[0] = 120.0
+            clock[0] = 600.0
             return response
 
         provider.complete = after_deadline

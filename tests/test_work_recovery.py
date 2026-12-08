@@ -47,7 +47,7 @@ class WorkRecoveryTests(unittest.TestCase):
                 Path(root),
                 key=b"k" * 32,
                 artifacts="diagnostics",
-                now=lambda: NOW + timedelta(seconds=121),
+                now=lambda: NOW + timedelta(seconds=601),
             )
             tracker = ResourceBudgetTracker(resource)
             admitted = resumed.load_admission(
@@ -58,7 +58,7 @@ class WorkRecoveryTests(unittest.TestCase):
             self.assertEqual(execution.completed, first.completed)
             self.assertEqual(tracker.execution_identity, original.execution_identity)
             self.assertEqual(tracker.provider_calls, original.provider_calls)
-            self.assertGreaterEqual(tracker.elapsed_ms(), 121000)
+            self.assertGreaterEqual(tracker.elapsed_ms(), 601000)
             self.assertEqual(set(digests), {batch.batch_id for batch in plan.batches})
             self.assertEqual(provider.calls, 2)
 
