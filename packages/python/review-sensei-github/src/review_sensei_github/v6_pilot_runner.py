@@ -2941,6 +2941,7 @@ class V6PilotRunner:
                 *,
                 allow_head_mismatch: bool = False,
             ) -> None:
+                nonlocal current_gen_owner_cid
                 engine.mutation_bound.consume(endpoint, effect_kind)
                 engine._make_write_pre_attempt_hook(
                     request=request,
@@ -2950,6 +2951,31 @@ class V6PilotRunner:
                     target_path=path,
                     allow_head_mismatch=allow_head_mismatch,
                 )()
+                if (
+                    not allow_head_mismatch
+                    and current_gen_owner_cid is None
+                    and request.owner_marker is not None
+                ):
+                    owner_key = (
+                        request.owner_marker.slot_key,
+                        request.owner_marker.generation,
+                        request.owner_marker.lease_epoch,
+                        request.owner_marker.reservation_id,
+                    )
+                    known_cid = engine._known_owner_comment_ids.get(owner_key)
+                    if known_cid is not None:
+                        current_gen_owner_cid = known_cid
+                    else:
+                        current_gen_owner_cid = engine._persist_owner_marker_if_needed(
+                            request=request,
+                            guard=NoProgressGuard(operation_id=request.operation_id),
+                            prior_hint=None,
+                            existing_owners=(
+                                takeover_recon.owner_lineage
+                                if takeover_recon is not None
+                                else ()
+                            ),
+                        )
 
             approval_writer = V6ApprovalWriter(
                 grant.generation,
