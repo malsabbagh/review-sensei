@@ -91,9 +91,13 @@ def _live_pr_refs_match(
     base = resp.body.get("base")
     live_head = head.get("sha") if isinstance(head, Mapping) else None
     live_base = base.get("sha") if isinstance(base, Mapping) else None
-    if not (_is_40_hex_sha(live_head) and _is_40_hex_sha(live_base)):
+    if not (
+        isinstance(live_head, str)
+        and isinstance(live_base, str)
+        and _is_40_hex_sha(live_head)
+        and _is_40_hex_sha(live_base)
+    ):
         return False
-    assert isinstance(live_head, str) and isinstance(live_base, str)
     return (
         live_head.lower() == expected_head_sha.lower()
         and live_base.lower() == expected_base_sha.lower()
@@ -150,9 +154,14 @@ def fetch_pr_file_rename_hints(
                     diagnostic="v6_invalid_pagination_body",
                 )
             seen_in_page.add(fname)
-            rec_id = hashlib.sha256(
-                fname.encode("utf-8", errors="surrogatepass")
-            ).hexdigest()
+            try:
+                encoded_name = fname.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise ReviewInputError(
+                    "pr_files filename is not valid UTF-8",
+                    diagnostic="v6_invalid_pagination_body",
+                ) from exc
+            rec_id = hashlib.sha256(encoded_name).hexdigest()
             slim: dict[str, Any] = {
                 "filename": fname,
                 "status": item.get("status"),
@@ -226,14 +235,107 @@ def fetch_pr_file_rename_hints(
     hints: dict[str, Mapping[str, Any]] = {}
     for rec in page_res.records:
         payload = rec.payload
+        fname_val = payload.get("filename") if isinstance(payload, Mapping) else None
+        prev_val = (
+            payload.get("previous_filename") if isinstance(payload, Mapping) else None
+        )
         if (
             isinstance(payload, Mapping)
+            and isinstance(fname_val, str)
+            and fname_val
             and str(payload.get("status") or "") == "renamed"
-            and isinstance(payload.get("previous_filename"), str)
-            and payload["previous_filename"]
+            and isinstance(prev_val, str)
+            and prev_val
         ):
-            hints[str(payload["filename"])] = payload
+            hints[fname_val] = payload
     return PrFileRenameHintsResult(hints=hints, status="verified", diagnostic=None)
+
+
+def resolve_pr_file_edited_renames(
+    *,
+    read_client: DualCredentialGitHubClient,
+    owner: str,
+    repo: str,
+    pull_request: int | None,
+    expected_base_sha: str | None,
+    head_sha: str,
+    event: GitHubEventKind,
+    visibility: RepositoryVisibility,
+    granted_scopes: Collection[str],
+    clock: Callable[[], float],
+    base_blobs: Mapping[str, Any],
+    head_blobs: Mapping[str, Any],
+    pure_rename_pairs: Mapping[str, str],
+    modified_rename_pairs: dict[str, str],
+    suppressed_deleted: set[str],
+    compare_files_by_path: Mapping[str, Mapping[str, Any]],
+    required_paths: Collection[str] | None,
+    allow_pr_files_rename_fallback: bool,
+    fail_closed_on_pr_files_error: bool,
+) -> Mapping[str, Mapping[str, Any]]:
+    """Pair unpaired delete+add tree blobs via ``pr_files`` hints when truncated."""
+
+    unpaired_deleted = {
+        p
+        for p, b in base_blobs.items()
+        if p not in head_blobs
+        and p not in suppressed_deleted
+        and b.entry_type == "blob"
+    }
+    unpaired_added = {
+        p
+        for p, h in head_blobs.items()
+        if p not in base_blobs
+        and p not in pure_rename_pairs
+        and p not in modified_rename_pairs
+        and h.entry_type == "blob"
+    }
+    if not (
+        allow_pr_files_rename_fallback
+        and type(pull_request) is int
+        and pull_request > 0
+        and isinstance(expected_base_sha, str)
+        and unpaired_deleted
+        and unpaired_added
+        and (
+            required_paths is None
+            or bool((unpaired_added | unpaired_deleted).intersection(required_paths))
+        )
+    ):
+        return compare_files_by_path
+
+    hint_res = fetch_pr_file_rename_hints(
+        read_client=read_client,
+        owner=owner,
+        repo=repo,
+        pull_request=pull_request,
+        expected_base_sha=expected_base_sha,
+        expected_head_sha=head_sha,
+        event=event,
+        visibility=visibility,
+        granted_scopes=granted_scopes,
+        clock=clock,
+    )
+    if hint_res.status == "unavailable" and fail_closed_on_pr_files_error:
+        raise ReviewInputError(
+            "v6 reassessment rename hints unavailable",
+            diagnostic=hint_res.diagnostic or "v6_pr_files_scan_failed",
+        )
+    if hint_res.status == "verified" and hint_res.hints:
+        effective = {**compare_files_by_path, **hint_res.hints}
+        for new_p in sorted(hint_res.hints):
+            prev = hint_res.hints[new_p].get("previous_filename")
+            if (
+                isinstance(prev, str)
+                and prev in unpaired_deleted
+                and new_p in unpaired_added
+            ):
+                modified_rename_pairs[new_p] = prev
+                suppressed_deleted.add(prev)
+                unpaired_deleted.remove(prev)
+                unpaired_added.remove(new_p)
+        return effective
+    return compare_files_by_path
 
 
 def utf8_prefix(text: str, max_bytes: int) -> str:

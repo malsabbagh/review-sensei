@@ -178,7 +178,7 @@ from .v6_finding_history import (
 from .v6_finding_targets import FindingTarget, FindingTargets
 from .v6_large_pr_merge import (
     bound_merged_summary,
-    fetch_pr_file_rename_hints,
+    resolve_pr_file_edited_renames,
     select_bounded_merge_entries,
 )
 from .v6_prior_finding_verification import (
@@ -1254,65 +1254,27 @@ def _build_authoritative_inventory_and_diffs(
             modified_rename_pairs[new_p] = prev
             suppressed_deleted.add(prev)
 
-    effective_compare_files: Mapping[str, Mapping[str, Any]] = compare_files_by_path
-    unpaired_deleted = {
-        p
-        for p, b in base_blobs.items()
-        if p not in head_blobs
-        and p not in suppressed_deleted
-        and b.entry_type == "blob"
-    }
-    unpaired_added = {
-        p
-        for p, h in head_blobs.items()
-        if p not in base_blobs
-        and p not in pure_rename_pairs
-        and p not in modified_rename_pairs
-        and h.entry_type == "blob"
-    }
-    # Fetch pr_files only when unpaired delete+add blobs prove an edited rename is possible.
-    if (
-        allow_pr_files_rename_fallback
-        and type(pull_request) is int
-        and pull_request > 0
-        and isinstance(expected_base_sha, str)
-        and unpaired_deleted
-        and unpaired_added
-        and (
-            required_paths is None
-            or bool((unpaired_added | unpaired_deleted).intersection(required_paths))
-        )
-    ):
-        hint_res = fetch_pr_file_rename_hints(
-            read_client=read_client,
-            owner=owner,
-            repo=repo,
-            pull_request=pull_request,
-            expected_base_sha=expected_base_sha,
-            expected_head_sha=head_sha,
-            event=event,
-            visibility=visibility,
-            granted_scopes=granted_scopes,
-            clock=clock,
-        )
-        if hint_res.status == "unavailable" and fail_closed_on_pr_files_error:
-            raise ReviewInputError(
-                "v6 reassessment rename hints unavailable",
-                diagnostic=hint_res.diagnostic or "v6_pr_files_scan_failed",
-            )
-        if hint_res.status == "verified" and hint_res.hints:
-            effective_compare_files = {**compare_files_by_path, **hint_res.hints}
-            for new_p in sorted(hint_res.hints):
-                prev = hint_res.hints[new_p].get("previous_filename")
-                if (
-                    isinstance(prev, str)
-                    and prev in unpaired_deleted
-                    and new_p in unpaired_added
-                ):
-                    modified_rename_pairs[new_p] = prev
-                    suppressed_deleted.add(prev)
-                    unpaired_deleted.remove(prev)
-                    unpaired_added.remove(new_p)
+    effective_compare_files = resolve_pr_file_edited_renames(
+        read_client=read_client,
+        owner=owner,
+        repo=repo,
+        pull_request=pull_request,
+        expected_base_sha=expected_base_sha,
+        head_sha=head_sha,
+        event=event,
+        visibility=visibility,
+        granted_scopes=granted_scopes,
+        clock=clock,
+        base_blobs=base_blobs,
+        head_blobs=head_blobs,
+        pure_rename_pairs=pure_rename_pairs,
+        modified_rename_pairs=modified_rename_pairs,
+        suppressed_deleted=suppressed_deleted,
+        compare_files_by_path=compare_files_by_path,
+        required_paths=required_paths,
+        allow_pr_files_rename_fallback=allow_pr_files_rename_fallback,
+        fail_closed_on_pr_files_error=fail_closed_on_pr_files_error,
+    )
 
     text_diffs: list[str] = []
     inventory: list[dict[str, Any]] = []
@@ -2308,7 +2270,7 @@ def _merge_decision_passes(
                     models.append(dict(item))
 
     candidates: list[dict[str, object]] = []
-    if kept_candidates:
+    if len(kept_candidates) == len(merged_comments):
         for idx, cand in enumerate(kept_candidates[:250]):
             copied = dict(cand)
             copied["candidate_id"] = f"c{idx:04d}"
@@ -3268,31 +3230,33 @@ def prepare_v6_fresh_analysis_context(
     compare_files_complete = False
     compare_files_truncated = False
     if not compare_too_large and compare_json is not None:
-        compare_entries = compare_json.get("files")
-        if isinstance(compare_entries, list):
-            if len(compare_entries) < _COMPARE_MAX_FILES_THRESHOLD:
-                all_have_patch = True
-                for entry in compare_entries:
-                    if not isinstance(entry, Mapping):
-                        all_have_patch = False
-                        continue
-                    fname = entry.get("filename")
-                    if isinstance(fname, str) and fname.strip():
-                        compare_files_by_path[fname] = entry
-                    patch = entry.get("patch")
-                    if not isinstance(patch, str) or not patch.strip():
-                        all_have_patch = False
-                compare_files_complete = all_have_patch
-            else:
-                compare_files_truncated = True
-                for entry in compare_entries:
-                    if (
-                        isinstance(entry, Mapping)
-                        and str(entry.get("status") or "") == "renamed"
-                        and isinstance(fname := entry.get("filename"), str)
-                        and fname.strip()
-                    ):
-                        compare_files_by_path[fname] = entry
+        raw_files = compare_json.get("files")
+        if (
+            isinstance(raw_files, list)
+            and len(raw_files) < _COMPARE_MAX_FILES_THRESHOLD
+        ):
+            all_have_patch = True
+            for entry in raw_files:
+                if not isinstance(entry, Mapping):
+                    all_have_patch = False
+                    continue
+                fname = entry.get("filename")
+                if isinstance(fname, str) and fname.strip():
+                    compare_files_by_path[fname] = entry
+                patch = entry.get("patch")
+                if not isinstance(patch, str) or not patch.strip():
+                    all_have_patch = False
+            compare_files_complete = all_have_patch
+        elif isinstance(raw_files, list):
+            compare_files_truncated = True
+            for entry in raw_files:
+                if (
+                    isinstance(entry, Mapping)
+                    and str(entry.get("status") or "") == "renamed"
+                    and isinstance(fname := entry.get("filename"), str)
+                    and fname.strip()
+                ):
+                    compare_files_by_path[fname] = entry
 
     compare_diff_records_by_path: dict[str, DiffFileRecord] = {}
     if compare_files_complete:
