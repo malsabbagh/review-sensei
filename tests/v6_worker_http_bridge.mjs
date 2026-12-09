@@ -131,7 +131,13 @@ globalThis.fetch = async (input, init) => {
       };
       return physicalFetch(targetUrl, reqInit);
     }
-    return physicalFetch(targetUrl, { ...init, headers });
+    return physicalFetch(targetUrl, {
+      ...init,
+      headers,
+      ...(init?.body !== null && init?.body !== undefined
+        ? { duplex: "half" }
+        : {}),
+    });
   }
   throw new Error(`unexpected_external_fetch:${parsed.origin}`);
 };

@@ -1281,6 +1281,7 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
             out = runner.run(config)
         self.assertEqual(out.status, "completed")
         self.assertTrue(store.token_cleared)
+        self.assertIsNone(store.active_token)
         self.assertEqual(store.state, "IDLE")
         resolve_calls = [
             payload

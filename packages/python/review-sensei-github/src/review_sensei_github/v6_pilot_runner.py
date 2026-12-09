@@ -2349,6 +2349,7 @@ class V6PilotRunner:
                             and takeover_recon.old_owner_comment_id == anchor_comment_id
                             and len(gen_owners) == 1
                             and gen_owners[0].slot_key == slot_key
+                            and gen_owners[0].generation == current_generation
                             and gen_owners[0].lease_epoch == current_epoch
                             and gen_owners[0].pr_head_sha == slot_status.owner_head_sha
                         )
@@ -2396,6 +2397,7 @@ class V6PilotRunner:
                     attested_continuity_owner_match = (
                         len(gen_owners) == 1
                         and gen_owners[0].slot_key == slot_key
+                        and gen_owners[0].generation == current_generation
                         and gen_owners[0].lease_epoch == current_epoch
                         and slot_status.owner_run_id is not None
                         and gen_owners[0].run_id == slot_status.owner_run_id

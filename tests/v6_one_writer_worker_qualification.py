@@ -6785,6 +6785,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self.assertEqual(rc_62_r2, -signal.SIGKILL)
         self.assertTrue(self.gh_state.crash_hook.triggered)
         gen2_token_62 = self.gh_state.runner_write_tokens[-1]
+        self.assertNotIn(gen2_token_62, self.gh_state.revoked_tokens)
         self.gh_state.set_run_attempt(
             "9962", 1, status="completed", conclusion="failure", head_sha=HEAD_SHA_B
         )

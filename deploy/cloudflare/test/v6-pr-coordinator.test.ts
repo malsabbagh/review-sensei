@@ -7581,6 +7581,8 @@ describe("v6 resumable Gate 2 reconciliation", () => {
       const slotGen2 = (await store.getSlot(slotKey42))!;
       expect(slotGen2.reservation_id).toBe(acq2.body.reservation_id);
       expect(slotGen2.owner_comment_id).toBe(owner1Id);
+      expect(slotGen2.token_cleared).toBe(false);
+      expect(slotGen2.encrypted_escrow).not.toBeNull();
       await store.putSlot({
         ...slotGen2,
         state: "HOLD",
