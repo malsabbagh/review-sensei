@@ -91,6 +91,18 @@ automatically uploaded or placed in the public ledger.
 
 ## Scope and contracts
 
+Hosted V6 unified discovery can fulfill a request across its outer batch
+boundary. The host indexes the verified changed-file patches for the PR
+snapshot and applies the trusted path restrictions to both sides of renames.
+A bounded follow-up binds its parent plan, accepted request and exact patch
+digests. Supplemental paths provide context for the assigned reference. A
+denied selector receives one opportunity to supply a permitted replacement
+under the original retry and call allowance. Unresolved requests keep the
+batch incomplete. This path defaults on, with an independent
+`advanced.context.targeted_diff_evidence: false` opt-out. It requires only
+the existing PR diff reads and provider route. The trusted-base symbol
+selector retains its own opt-in.
+
 V1 finding fingerprints, inventory fields, published eligibility prefix and
 ordinary conversation limits remain intact. Reader support for a v2 human
 inventory adds explicit `required_paths` to findings. Such groups require cited

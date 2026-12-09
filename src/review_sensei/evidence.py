@@ -5,8 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
+from types import MappingProxyType
 from typing import Mapping
 
 from .bounded_evidence import canonical_bytes
@@ -283,6 +284,38 @@ class EvidenceRecord:
             provenance="canonical-diff",
             old_path=record.old_path,
             original_diff=record.text,
+        )
+
+
+@dataclass(frozen=True)
+class TargetedDiffEvidence:
+    """Runtime-only index of complete file diffs admitted by the host at one snapshot."""
+
+    snapshot: EvidenceSnapshot
+    by_path: Mapping[str, EvidenceRecord] = field(repr=False)
+
+    def __post_init__(self) -> None:
+        records = dict(self.by_path)
+        if (
+            not self.snapshot.base_sha
+            or not self.snapshot.head_sha
+            or any(
+                record.snapshot != self.snapshot
+                or record.path != path
+                or record.provenance != "canonical-diff"
+                for path, record in records.items()
+            )
+        ):
+            raise ReviewInputError("targeted diff evidence identity is invalid")
+        object.__setattr__(self, "by_path", MappingProxyType(records))
+
+    @cached_property
+    def digest(self) -> str:
+        return evidence_digest(
+            {
+                "snapshot": self.snapshot.to_dict(),
+                "records": {p: r.evidence_id for p, r in self.by_path.items()},
+            }
         )
 
 

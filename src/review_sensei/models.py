@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 from .coverage import CoverageManifest
 from .errors import ReviewInputError
+from .evidence import EvidenceSnapshot, TargetedDiffEvidence
 from .generated_mirrors import VerifiedMirrorAttestation
 from .review_verdict import ReviewVerdict, comment_admission, comment_selection_digest
 from .validation import (
@@ -541,8 +542,22 @@ class ReviewRequest:
     decision_whole_diff_paths: tuple[str, ...] | None = None
     # Exact file sections a trusted host derived from subdivided diff evidence.
     discovery_hunk_record_digests: tuple[str, ...] = ()
+    # Private host input. Only requested records may enter an evidence follow-up.
+    targeted_diff_evidence: TargetedDiffEvidence | None = field(
+        default=None, repr=False
+    )
 
     def __post_init__(self) -> None:
+        if self.targeted_diff_evidence is not None and (
+            not isinstance(self.targeted_diff_evidence, TargetedDiffEvidence)
+            or self.targeted_diff_evidence.snapshot
+            != EvidenceSnapshot(
+                self.repository, self.pull_request_number, self.base_sha, self.head_sha
+            )
+        ):
+            raise ReviewInputError(
+                "targeted diff evidence does not match the review snapshot"
+            )
         if not isinstance(self.discovery_hunk_record_digests, tuple) or any(
             not isinstance(digest, str) or not _SHA256.fullmatch(digest)
             for digest in self.discovery_hunk_record_digests

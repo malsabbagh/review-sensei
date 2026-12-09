@@ -35,6 +35,7 @@ from review_sensei.context import (
     ContextSnapshot,
     RepositoryContextStore,
     SymbolAwareContextPolicy,
+    _matches,
     build_review_context_selection,
     finding_lifecycle_for_comment,
 )
@@ -45,6 +46,7 @@ from review_sensei.convergence import (
 from review_sensei.decision_diagnostics import DecisionReason
 from review_sensei.decision_provider import canonical as decision_canonical
 from review_sensei.decision_provider import digest as decision_digest
+from review_sensei.dependencies import lockfile_kind
 from review_sensei.diff import (
     DiffFileRecord,
     analyze_diff,
@@ -52,9 +54,14 @@ from review_sensei.diff import (
 )
 from review_sensei.document_context import SupplementalDocumentPolicy
 from review_sensei.errors import ReviewInputError
-from review_sensei.evidence import EvidenceSnapshot
+from review_sensei.evidence import (
+    EvidenceRecord,
+    EvidenceSnapshot,
+    TargetedDiffEvidence,
+)
 from review_sensei.generated_mirrors import (
     VerifiedMirrorAttestation,
+    mirror_path_matches,
     verify_generated_mirrors,
 )
 from review_sensei.hosted import (
@@ -79,6 +86,7 @@ from review_sensei.outcomes import (
     ResourceBudget,
     ResourceBudgetTracker,
 )
+from review_sensei.planning import is_generated_path
 from review_sensei.presentation import render_review_markdown
 from review_sensei.primary_diff_planner import (
     DEFAULT_PRIMARY_BATCH_MAX_BYTES,
@@ -105,6 +113,7 @@ from review_sensei.remaining_progress import (
     coverage_units,
     matches_remaining_coverage,
 )
+from review_sensei.review_decision_evidence import safe_source_path
 from review_sensei.review_decision_receipt import (
     MAX_RECEIPT_BYTES,
     canonical_decision_receipt,
@@ -186,7 +195,12 @@ from .v6_prior_finding_verification import (
     MAX_VERIFICATION_RESPONSE_BYTES,
     verify_carried_forward_prior_findings,
 )
-from .v6_recovery_ledger import PARTIAL_BATCH_REASONS, canonical_sha256
+from .v6_recovery_ledger import (
+    PARTIAL_BATCH_REASONS,
+    V6LedgerIntegrityError,
+    assert_no_secrets_in_text,
+    canonical_sha256,
+)
 from .v6_review_presentation import (
     ReviewStyle,
     render_inline_finding,
@@ -424,6 +438,9 @@ class V6FreshAnalysisContext:
     # Enforce-only acquisition; never attach to the real legacy/shadow service.
     evidence_session: Any = field(default=None, compare=False, repr=False)
     exception_eligible: bool = False
+    targeted_diff_evidence: TargetedDiffEvidence | None = field(
+        default=None, repr=False
+    )
 
     @property
     def budgeted_discovery(self) -> bool:
@@ -604,6 +621,14 @@ def compute_trusted_policy_and_config_digests(
         },
         "review_quality": configuration.review.quality,
     }
+    if (
+        configuration.advanced.review_work.mode == "unified"
+        and configuration.advanced.context.targeted_diff_evidence
+    ):
+        policy_payload["targeted_diff_evidence"] = {
+            "policy": "verified-changed-diffs-v1",
+            "allowed_paths": configuration.advanced.context.symbol_context.allowed_paths,
+        }
     policy_digest = canonical_sha256(policy_payload)
 
     max_calls = (
@@ -3142,6 +3167,51 @@ def v6_provider_settings(
     return plan, settings
 
 
+def _targeted_diff_evidence(
+    snapshot: EvidenceSnapshot,
+    inventory: Sequence[Mapping[str, Any]],
+    files: Sequence[tuple[DiffFileRecord, tuple[str, ...]]],
+    *,
+    allowed_paths: Sequence[str],
+    max_diff_bytes: int,
+    verified_mirrors: Sequence[VerifiedMirrorAttestation],
+) -> TargetedDiffEvidence:
+    """Index only reviewable, blob-reconciled changes, including both sides of renames."""
+    approved = {
+        row["path"]: {row["path"], row.get("previous_path", row["path"])}
+        for row in inventory
+        if row["disposition"] == "text"
+    }
+    mirrors = tuple(
+        path for rule in verified_mirrors if rule.verified for path in rule.mirror_paths
+    )
+    selected = {}
+    for record, _ in files:
+        path = record.canonical_path
+        if not path or set(record.coverage_paths) != approved.get(path):
+            continue
+        if not all(
+            safe_source_path(p)
+            and not is_generated_path(p)
+            and lockfile_kind(p) != "unsupported"
+            and (
+                not allowed_paths
+                or any(_matches(p, pattern) for pattern in allowed_paths)
+            )
+            and not any(mirror_path_matches(p, pattern) for pattern in mirrors)
+            for p in record.coverage_paths
+        ):
+            continue
+        if len(record.text.encode("utf-8")) > max_diff_bytes:
+            continue
+        try:
+            assert_no_secrets_in_text(record.text, context="targeted diff")
+        except V6LedgerIntegrityError:
+            continue
+        selected[path] = EvidenceRecord.from_diff_record(record, snapshot)
+    return TargetedDiffEvidence(snapshot, selected)
+
+
 def prepare_v6_fresh_analysis_context(
     *,
     owner: str,
@@ -3761,6 +3831,19 @@ def prepare_v6_fresh_analysis_context(
     )
 
     context = V6FreshAnalysisContext(
+        targeted_diff_evidence=(
+            _targeted_diff_evidence(
+                snapshot,
+                inventory_tuple,
+                parsed_decision_records,
+                allowed_paths=symbol_cfg.allowed_paths,
+                max_diff_bytes=effective_work_budget.batch_diff_bytes,
+                verified_mirrors=verified_mirrors,
+            )
+            if configuration.advanced.review_work.mode == "unified"
+            and configuration.advanced.context.targeted_diff_evidence
+            else None
+        ),
         exception_eligible=exception_eligible,
         owner=owner,
         repo=repo,
@@ -4014,6 +4097,10 @@ def execute_v6_batch(
         ),
         0,
     )
+    if context.targeted_diff_evidence is not None and (
+        not context.planned_batches or batch != context.planned_batches[batch_index]
+    ):
+        raise V6FreshAnalysisError("v6_targeted_diff_batch_mismatch", provider_calls=0)
     max_inventory_bytes = _resolve_batch_inventory_budget(
         context,
         batch,
@@ -4034,6 +4121,7 @@ def execute_v6_batch(
     )
     req = ReviewRequest(
         diff=batch.diff_text,
+        targeted_diff_evidence=context.targeted_diff_evidence,
         repository=f"{context.owner}/{context.repo}",
         pull_request_number=context.pull_request,
         title=context.pr_title,

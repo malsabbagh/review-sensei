@@ -461,6 +461,7 @@ content or environment interpolation.
 | `advanced.endpoint` | `base_url`, `allow_custom_endpoint`, `credential_env` | Default endpoint; custom endpoint permission false |
 | `advanced.routing` | `upstream_provider` | Backend/routing-specific trusted setting |
 | `advanced.context.symbol_context` | `enabled`, `allowed_paths`, `max_files`, `max_bytes`, `max_depth` | Parsed defaults: disabled; 16 / 131072 / 1. **Normal CLI does not consume this YAML section**; use its explicit symbol-context flags |
+| `advanced.context.targeted_diff_evidence` | Boolean | Defaults to `true` for hosted V6 unified discovery. Allows one bounded follow-up with verified changed-file diffs from sibling batches. |
 | `advanced.egress` | `allow_data_egress` | Parsed default false; **normal inference does not consume this YAML field**. Explicit endpoint/profile gates still apply |
 | `advanced.large_changes` | `orchestrate` | Parsed default false; **normal CLI requires `--orchestrate-large-changes` or unified mode**, not this YAML value |
 | `advanced.resources` | `timeout_seconds`, `max_provider_calls`, `review_deadline_seconds` | Backend timeout; calls default 8, ceiling 64; whole-review deadline default 600, ceiling 900 seconds, planning included. Direct normal/reply CLI applies the YAML call cap only in unified routes, where it also raises the chunk cap to match; the deadline applies in every route |

@@ -2656,6 +2656,11 @@ def build_review_context_cache_key(
                 "domain": "reviewsensei:incremental-execution:v2",
                 "stages": stage_configuration_digest(stages),
                 "work_policy": request.work_policy_digest,
+                **(
+                    {"targeted_diff_evidence": request.targeted_diff_evidence.digest}
+                    if request.targeted_diff_evidence is not None
+                    else {}
+                ),
                 "bindings": bindings,
             }
         ),

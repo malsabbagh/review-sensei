@@ -117,6 +117,27 @@ the original tracker. Compatible completed batches retain their evidence and
 request identities. A second wave, unknown path or oversized group remains
 pending. Newly widened pending requirements are persisted in v2 authority.
 
+In hosted V6 unified discovery, `advanced.context.targeted_diff_evidence`
+defaults to `true`. A batch can request a changed file assigned to a sibling
+batch. The host supplies the complete changed-file diffs for the reference
+and requested paths from the verified merge base and PR head. Each path must
+be a literal inventory entry. The request must fit the existing evidence,
+prompt, output, chunk, call and time limits. Each batch earns coverage for its
+own hunks. The follow-up can report findings on its assigned references.
+
+The follow-up reuses already verified PR diffs from memory. Hidden and
+secret-like paths, recognized token patterns, generated mirrors, unsupported
+changes and incomplete diffs are ineligible. A configured symbol-context
+path allowlist further restricts the eligible paths, including the old name
+of a rename. Unchanged-source lookup follows its separate trusted-base
+symbol policy.
+
+A denied request permits one correction within the original batch allowance.
+The model can choose approved changed paths that answer the same question.
+An omitted request, a second denial or an unfunded follow-up leaves the batch
+incomplete and withholds approval. Set `advanced.context.targeted_diff_evidence`
+to `false` in the trusted configuration to use the original batch-local behavior.
+
 A broader discovery request remains a separate mode. A trusted library host may
 provide `broader_service` to `reassess` and receive its full `ReviewRun` in
 `HumanAssessmentWork.discovery`; this consumes the same remaining envelope and

@@ -8,6 +8,15 @@ from .errors import ReviewInputError
 from .validation import validate_bounded_text, validate_repository_path
 
 
+class ScopeRequestDenied(ReviewInputError):
+    """A request supplied an unapproved path or reference. Never echo its contents."""
+
+    def __init__(
+        self, message: str = "scope request exceeds host-approved evidence"
+    ) -> None:
+        super().__init__(message)
+
+
 @dataclass(frozen=True)
 class ContextRequest:
     reference: str
@@ -27,7 +36,10 @@ class ContextRequest:
         ):
             raise ReviewInputError("scope request is invalid")
         for path in self.required_paths:
-            validate_repository_path(path, label="scope required path")
+            try:
+                validate_repository_path(path, label="scope required path")
+            except ReviewInputError as exc:
+                raise ScopeRequestDenied(str(exc)) from exc
         if len(set(self.required_paths)) != len(self.required_paths):
             raise ReviewInputError("scope request paths conflict")
         object.__setattr__(self, "required_paths", tuple(sorted(self.required_paths)))
@@ -64,11 +76,58 @@ def parse_context_requests(
             request.reference not in references
             or not set(request.required_paths) <= allowed_paths
         ):
-            raise ReviewInputError("scope request exceeds host-approved evidence")
+            raise ScopeRequestDenied()
         requests.append(request)
     if len({item.reference for item in requests}) != len(requests):
         raise ReviewInputError("scope request identities conflict")
     return tuple(sorted(requests, key=lambda item: item.reference))
+
+
+class TargetedScopeValidator:
+    """A single stage's scope corrections retain each batch's original obligations."""
+
+    def __init__(self, allowed_paths: set[str]) -> None:
+        self.allowed_paths = allowed_paths
+        self.denied: dict[str, tuple[int, dict[str, set[str]]]] = {}
+
+    def parse(
+        self, value: object, batch_id: str, references: set[str]
+    ) -> tuple[ContextRequest, ...]:
+        references = references.intersection(self.allowed_paths)
+        try:
+            requests = parse_context_requests(
+                value, references=references, allowed_paths=self.allowed_paths
+            )
+        except ScopeRequestDenied:
+            # Keep only approved identifiers. The denied selector and free-form
+            # explanation never enter the correction or diagnostics.
+            assert isinstance(value, list)
+            retained: dict[str, set[str]] = {}
+            for item in value:
+                if not isinstance(item, dict) or not isinstance(
+                    item.get("reference"), str
+                ):
+                    continue
+                ref, paths = item["reference"], item.get("required_paths")
+                if ref in references and isinstance(paths, list):
+                    retained.setdefault(ref, set()).update(
+                        p
+                        for p in paths
+                        if isinstance(p, str) and p in self.allowed_paths
+                    )
+            self.denied[batch_id] = (len(value), retained)
+            raise ScopeRequestDenied() from None
+        if batch_id in self.denied:
+            count, retained = self.denied[batch_id]
+            replacements = {
+                item.reference: set(item.required_paths) for item in requests
+            }
+            if len(requests) < count or any(
+                ref not in replacements or not paths <= replacements[ref]
+                for ref, paths in retained.items()
+            ):
+                raise ScopeRequestDenied()
+        return requests
 
 
 CONTEXT_REQUEST_INSTRUCTION = (

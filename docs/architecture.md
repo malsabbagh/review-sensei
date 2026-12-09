@@ -901,6 +901,12 @@ reassessment use immutable snapshot-bound evidence, one deterministic rendered
 request planner, and one executor for provider calls, retries and aggregate
 budgets. Mode adapters retain distinct prompts and validators. Complete file groups are atomic for reassessment; exhaustive parsed hunks are permitted only for discovery. Publisher validation uses the original per-batch evidence map, without concatenating it into the bounded conversation diff field. Failed or unprocessed work retains pending findings and conservative coverage.
 
+Hosted V6 unified discovery indexes eligible changed-file diffs from the
+verified base and head. A batch may use this index for its bounded context
+wave. The index identity binds recovery and cache reuse to its exact
+evidence. Only primary hunks contribute coverage. See
+[shared review work](shared-review-work.md).
+
 For the installed v6 reply path, the workflow token rebuilds pending files'
 complete diffs from the current immutable Git objects, with the same merge-base
 and blob reader as ordinary v6 discovery.
