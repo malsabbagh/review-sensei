@@ -35,9 +35,9 @@ from review_sensei.context import (
     ContextSnapshot,
     RepositoryContextStore,
     SymbolAwareContextPolicy,
-    _matches,
     build_review_context_selection,
     finding_lifecycle_for_comment,
+    repository_path_matches,
 )
 from review_sensei.convergence import (
     admit_review_result,
@@ -3178,11 +3178,16 @@ def _targeted_diff_evidence(
 ) -> TargetedDiffEvidence:
     """Index only reviewable, blob-reconciled changes, including both sides of renames."""
     counts = Counter(row["path"] for row in inventory)
-    approved = {
-        row["path"]: {row["path"], row.get("previous_path", row["path"])}
-        for row in inventory
-        if row["disposition"] == "text" and counts[row["path"]] == 1
-    }
+    approved: dict[str, set[str]] = {}
+    for row in inventory:
+        path = row["path"]
+        if row["disposition"] != "text" or counts[path] != 1:
+            continue
+        previous_path = row.get("previous_path")
+        if previous_path is None:
+            approved[path] = {path}
+        elif isinstance(previous_path, str) and previous_path:
+            approved[path] = {path, previous_path}
     mirrors = tuple(
         path for rule in verified_mirrors if rule.verified for path in rule.mirror_paths
     )
@@ -3197,7 +3202,7 @@ def _targeted_diff_evidence(
             and lockfile_kind(p) != "unsupported"
             and (
                 not allowed_paths
-                or any(_matches(p, pattern) for pattern in allowed_paths)
+                or any(repository_path_matches(p, pattern) for pattern in allowed_paths)
             )
             and not any(mirror_path_matches(p, pattern) for pattern in mirrors)
             for p in record.coverage_paths

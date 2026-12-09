@@ -401,6 +401,20 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
         self.assertIsNone(outcome.get("approval_review_id"))
         self.assertTrue(all("+cents = 100" not in prompt for prompt in self.prompts))
 
+    def test_correction_cannot_replace_an_approved_whole_diff_with_a_range(self):
+        self.reassessment_head["units.py"] = "cents = 100\nscale = 2\n"
+        self.materialize_changes()
+        original = request_for("units.py")
+        original["context_requests"][0]["required_paths"].append("unchanged.txt")
+        narrowed = request_for("units.py")
+        narrowed["context_requests"][0]["head_ranges"] = {"units.py": [1, 1]}
+        with self.assertLogs("review_sensei.execution"):
+            _, outcome = self.run_review([original, narrowed])
+        self.assertNotEqual(outcome["status"], "completed")
+        self.assertIsNone(outcome.get("approval_review_id"))
+        self.assertEqual(len(self.prompts), 2)
+        self.assertTrue(all("+cents = 100" not in prompt for prompt in self.prompts))
+
     def test_configured_path_filter_applies_even_with_symbol_crawl_off(self):
         self.policy.write_text(
             POLICY + "  context:\n    symbol_context:\n"
@@ -536,6 +550,7 @@ class TargetedInventoryTests(unittest.TestCase):
         snapshot = EvidenceSnapshot("org/repo", 1, BASE_SHA, HEAD_A)
         changes = (
             ("src/ok.py", None, "text", "safe"),
+            ("src/renamed_ok.py", "src/before.py", "text", "safe rename"),
             ("src/.env", None, "text", "private"),
             ("src/code.py", None, "text", "Bearer " + "synthetic_fixture"),
             ("src/renamed.py", "src/credentials.json", "text", "private"),
@@ -548,9 +563,7 @@ class TargetedInventoryTests(unittest.TestCase):
         inventory = []
         records = []
         for path, old, disposition, line in changes:
-            row = {"path": path, "disposition": disposition}
-            if old:
-                row["previous_path"] = old
+            row = {"path": path, "disposition": disposition, "previous_path": old}
             inventory.append(row)
             diff = patch_diff(path, f"@@ -1 +1 @@\n-old\n+{line}\n", old_path=old)
             records.append((analyze_diff(diff).file_records[0], ()))
@@ -562,7 +575,7 @@ class TargetedInventoryTests(unittest.TestCase):
             max_diff_bytes=4096,
             verified_mirrors=(),
         )
-        self.assertEqual(set(index.by_path), {"src/ok.py"})
+        self.assertEqual(set(index.by_path), {"src/ok.py", "src/renamed_ok.py"})
         for changed in (
             {"repository": "other/repo"},
             {"pull_request_number": 2},

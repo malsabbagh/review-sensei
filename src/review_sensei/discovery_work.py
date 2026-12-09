@@ -88,7 +88,7 @@ _TARGETED_OUTPUT_CORRECTION = """<review-output-correction>
 Return fresh, valid stage JSON with findings bound to the assigned diff. For a
 denied context request, replace each request with one anchored to an assigned
 path and literal, permitted changed paths that answer the same concern. Preserve
-the original permitted evidence and its requested line ranges. You may
+each approved path-only request as a full diff and keep each approved line range. You may
 request the assigned diff itself if it contains the necessary evidence. If no
 permitted evidence suffices, keep requesting the missing evidence so the review
 stays incomplete. Do not omit an unresolved request or infer a clean result.

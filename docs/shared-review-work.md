@@ -134,13 +134,18 @@ The follow-up reuses already verified PR diffs from memory. Hidden and
 secret-like paths, recognized token patterns, generated mirrors, unsupported
 changes and incomplete diffs are ineligible. A configured symbol-context
 path allowlist further restricts the eligible paths, including the old name
-of a rename, even when symbol lookup is disabled. Unchanged-source lookup
-follows its separate trusted-base symbol policy.
+of a rename, even when symbol lookup is disabled. Changes to those rules
+invalidate the targeted evidence policy identity. Unchanged-source lookup
+follows its separate trusted-base symbol policy. The approved index stays in
+memory for the run. Each follow-up renders the selected evidence within its
+batch limits and charges it against the original aggregate budget.
 
 A denied request permits one correction within the original batch allowance.
-The model can choose approved changed paths that answer the same question.
-It must keep any originally permitted ranges. It can replace an unavailable
-range with an eligible alternative or narrow it to available lines.
+The model preserves every approved path-only request as a whole diff and keeps
+the exact coordinates of each approved line range. A denied selector can use
+another eligible path that answers the same question. When keeping the same
+path for an unavailable range, the correction can select available lines
+within the original coordinates.
 An omitted request, a second denial or an unfunded follow-up leaves the batch
 incomplete and withholds approval. Set `advanced.context.targeted_diff_evidence`
 to `false` in the trusted configuration to use the original batch-local behavior.

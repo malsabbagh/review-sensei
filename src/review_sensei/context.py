@@ -151,7 +151,7 @@ def _is_interface_class(node: ast.ClassDef) -> bool:
     return any(_base_identifier(base) in _INTERFACE_BASE_NAMES for base in node.bases)
 
 
-def _matches(path: str, pattern: str) -> bool:
+def repository_path_matches(path: str, pattern: str) -> bool:
     """Match repository paths with ``**`` spanning zero or more segments."""
 
     path_parts = PurePosixPath(path).parts
@@ -186,6 +186,10 @@ def _matches(path: str, pattern: str) -> bool:
         if not states:
             return False
     return len(pattern_parts) in globstar_closure(states)
+
+
+# Existing core callers and older adapters also import this name.
+_matches = repository_path_matches
 
 
 def stage_applies_to_paths(stage: Stage, changed_paths: Sequence[str]) -> bool:

@@ -187,9 +187,11 @@ class TargetedScopeValidator:
     def _preserves(
         self, original: _ScopeObligations, replacement: ContextRequest
     ) -> bool:
+        new_ranges = {r.path: r for r in replacement.head_ranges}
         if not original.paths.issubset(replacement.required_paths):
             return False
-        new_ranges = {r.path: r for r in replacement.head_ranges}
+        if not original.paths.isdisjoint(new_ranges):
+            return False
         for path, prior in original.ranges.items():
             if prior is not None and self.range_available(prior):
                 if new_ranges.get(path) != prior:

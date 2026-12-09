@@ -289,7 +289,7 @@ class EvidenceRecord:
 
 @dataclass(frozen=True)
 class TargetedDiffEvidence:
-    """Runtime-only index of complete file diffs admitted by the host at one snapshot."""
+    """Run-scoped in-memory index of complete, host-admitted diffs at one snapshot."""
 
     snapshot: EvidenceSnapshot
     by_path: Mapping[str, EvidenceRecord] = field(repr=False)
