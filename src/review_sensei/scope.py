@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 from .errors import ReviewInputError
 from .validation import validate_bounded_text, validate_repository_path
@@ -23,6 +23,17 @@ class RequestedHeadRange:
     path: str
     start_line: int
     end_line: int
+
+    @classmethod
+    def from_pair(cls, path: str, pair: object) -> RequestedHeadRange | None:
+        if (
+            not isinstance(pair, list)
+            or len(pair) != 2
+            or any(type(n) is not int for n in pair)
+            or not 1 <= pair[0] <= pair[1] < pair[0] + MAX_REQUESTED_HEAD_LINES
+        ):
+            return None
+        return cls(path, pair[0], pair[1])
 
 
 MAX_REQUESTED_HEAD_LINES = 32
@@ -104,6 +115,12 @@ def parse_context_requests(
     return tuple(sorted(requests, key=lambda item: item.reference))
 
 
+@dataclass
+class _ScopeObligations:
+    paths: set[str] = field(default_factory=set)
+    ranges: dict[str, RequestedHeadRange | None] = field(default_factory=dict)
+
+
 class TargetedScopeValidator:
     """A single stage's scope corrections retain each batch's original obligations."""
 
@@ -114,9 +131,7 @@ class TargetedScopeValidator:
     ) -> None:
         self.allowed_paths = allowed_paths
         self.range_available = range_available
-        self.denied: dict[
-            str, tuple[int, dict[str, set[str]], dict[str, set[str]]]
-        ] = {}
+        self.denied: dict[str, tuple[int, dict[str, _ScopeObligations]]] = {}
 
     def _ranges(
         self, selectors: object, request: ContextRequest
@@ -129,41 +144,91 @@ class TargetedScopeValidator:
             raise ScopeRequestDenied()
         ranges = []
         for path, pair in selectors.items():
+            selector = RequestedHeadRange.from_pair(path, pair)
             if (
                 path == request.reference
-                or not isinstance(pair, list)
-                or len(pair) != 2
-                or any(type(n) is not int for n in pair)
-                or not 1 <= pair[0] <= pair[1] < pair[0] + MAX_REQUESTED_HEAD_LINES
+                or selector is None
+                or not self.range_available(selector)
             ):
-                raise ScopeRequestDenied()
-            selector = RequestedHeadRange(path, pair[0], pair[1])
-            if not self.range_available(selector):
                 raise ScopeRequestDenied()
             ranges.append(selector)
         return tuple(sorted(ranges))
 
+    def _obligations(
+        self, value: list, references: set[str]
+    ) -> dict[str, _ScopeObligations]:
+        """Remember only host-known names and bounded numeric coordinates, without fetching."""
+        retained: dict[str, _ScopeObligations] = {}
+        for item in value:
+            if not isinstance(item, dict):
+                continue
+            ref, paths = item.get("reference"), item.get("required_paths")
+            if (
+                not isinstance(ref, str)
+                or ref not in references
+                or not isinstance(paths, list)
+            ):
+                continue
+            original = retained.setdefault(ref, _ScopeObligations())
+            selectors = item.get("head_ranges", {})
+            for path in paths:
+                if not isinstance(path, str) or path not in self.allowed_paths:
+                    continue
+                if not isinstance(selectors, dict):
+                    original.ranges[path] = None
+                elif path in selectors:
+                    original.ranges[path] = RequestedHeadRange.from_pair(
+                        path, selectors[path]
+                    )
+                else:
+                    original.paths.add(path)
+        return retained
+
+    def _preserves(
+        self, original: _ScopeObligations, replacement: ContextRequest
+    ) -> bool:
+        if not original.paths.issubset(replacement.required_paths):
+            return False
+        new_ranges = {r.path: r for r in replacement.head_ranges}
+        for path, prior in original.ranges.items():
+            if prior is not None and self.range_available(prior):
+                if new_ranges.get(path) != prior:
+                    return False
+            elif path in replacement.required_paths:
+                # An unavailable range may be narrowed to available lines or
+                # replaced with another permitted path, never widened or shifted.
+                current = new_ranges.get(path)
+                if (
+                    prior is None
+                    or current is None
+                    or not (
+                        prior.start_line
+                        <= current.start_line
+                        <= current.end_line
+                        <= prior.end_line
+                    )
+                ):
+                    return False
+        return True
+
     def parse(
         self, value: object, batch_id: str, references: set[str]
     ) -> tuple[ContextRequest, ...]:
+        if not isinstance(value, list) or len(value) > 4:
+            raise ReviewInputError("scope request array is invalid")
         references = references.intersection(self.allowed_paths)
         try:
             # Validate every path before resolving any range. The original wire
             # contract stays closed in reassessment and when targeted lookup is off.
-            basic = (
-                [
-                    {k: v for k, v in item.items() if k != "head_ranges"}
-                    if isinstance(item, dict)
-                    else item
-                    for item in value
-                ]
-                if isinstance(value, list) and len(value) <= 4
-                else value
-            )
+            basic = [
+                {k: v for k, v in item.items() if k != "head_ranges"}
+                if isinstance(item, dict)
+                else item
+                for item in value
+            ]
             requests = parse_context_requests(
                 basic, references=references, allowed_paths=self.allowed_paths
             )
-            assert isinstance(value, list)
             ranges = {
                 item["reference"]: item["head_ranges"]
                 for item in value
@@ -178,41 +243,17 @@ class TargetedScopeValidator:
         except ScopeRequestDenied:
             # Keep only approved identifiers. The denied selector and free-form
             # explanation never enter the correction or diagnostics.
-            assert isinstance(value, list)
-            retained: dict[str, set[str]] = {}
-            bounded: dict[str, set[str]] = {}
-            for item in value:
-                if not isinstance(item, dict) or not isinstance(
-                    item.get("reference"), str
-                ):
-                    continue
-                ref, paths = item["reference"], item.get("required_paths")
-                if ref in references and isinstance(paths, list):
-                    retained.setdefault(ref, set()).update(
-                        p
-                        for p in paths
-                        if isinstance(p, str) and p in self.allowed_paths
-                    )
-                    if isinstance(item.get("head_ranges"), dict):
-                        bounded[ref] = retained[ref].intersection(item["head_ranges"])
-            self.denied.setdefault(batch_id, (len(value), retained, bounded))
+            self.denied.setdefault(
+                batch_id, (len(value), self._obligations(value, references))
+            )
             raise ScopeRequestDenied() from None
         if batch_id in self.denied:
-            count, retained, bounded = self.denied[batch_id]
-            replacements = {
-                item.reference: set(item.required_paths) for item in requests
-            }
-            if (
-                len(requests) < count
-                or any(
-                    ref not in replacements or not paths <= replacements[ref]
-                    for ref, paths in retained.items()
-                )
-                or any(
-                    not bounded.get(item.reference, set())
-                    <= {r.path for r in item.head_ranges}
-                    for item in requests
-                )
+            count, retained = self.denied[batch_id]
+            replacements = {item.reference: item for item in requests}
+            if len(requests) < count or any(
+                ref not in replacements
+                or not self._preserves(original, replacements[ref])
+                for ref, original in retained.items()
             ):
                 raise ScopeRequestDenied()
         return requests

@@ -139,6 +139,8 @@ follows its separate trusted-base symbol policy.
 
 A denied request permits one correction within the original batch allowance.
 The model can choose approved changed paths that answer the same question.
+It must keep any originally permitted ranges. It can replace an unavailable
+range with an eligible alternative or narrow it to available lines.
 An omitted request, a second denial or an unfunded follow-up leaves the batch
 incomplete and withholds approval. Set `advanced.context.targeted_diff_evidence`
 to `false` in the trusted configuration to use the original batch-local behavior.

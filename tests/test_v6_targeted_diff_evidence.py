@@ -31,6 +31,8 @@ from review_sensei.evidence import (
 )
 from review_sensei.models import ProviderResponse, ReviewRequest
 from review_sensei.providers.ollama import OllamaProvider
+from review_sensei.review_decision_evidence import original_head_range
+from review_sensei.scope import RequestedHeadRange
 from review_sensei.service import ReviewService
 from review_sensei.validation import DEFAULT_TOTAL_WORK_BUDGET
 from tests.qualify_v6_installed_convergence import POLICY
@@ -188,9 +190,16 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
                     reply.update(scope)
             return ProviderResponse(json.dumps(reply), "ollama")
 
-        with patch.object(OllamaProvider, "complete", side_effect=respond):
+        with (
+            patch.object(OllamaProvider, "complete", side_effect=respond),
+            patch(
+                "review_sensei.discovery_work.original_head_range",
+                wraps=original_head_range,
+            ) as extract,
+        ):
             rc, outcome = self._invoke_cli("pull_request")
         if budget or lines != (2, 3):
+            extract.assert_not_called()
             self.assertNotEqual(outcome["status"], "completed")
             self.assertEqual(len(self.prompts), 1 if budget else 2)
             self.assertTrue(
@@ -204,6 +213,7 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
             self.assertFalse(self.decisions)
             return
         self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
+        extract.assert_called_once()
         self.assertEqual(len(self.prompts), 3)
         first, followup, independent = self.prompts
         self.assertIn("b_caller.py", first)  # The hosted inventory names the sibling.
@@ -373,6 +383,24 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
         self.assertEqual(len(self.prompts), 2)
         self.assertNotIn("+cents = 100", self.prompts[-1])
 
+    def test_correction_cannot_shift_an_approved_line_range(self):
+        # A different field in the first request is denied. The original
+        # permitted range remains an obligation through the retry.
+        self.reassessment_head["units.py"] = "cents = 100\nscale = 2\n"
+        self.materialize_changes()
+        original = request_for("units.py")
+        original["context_requests"][0].update(
+            required_paths=["units.py", "unchanged.txt"],
+            head_ranges={"units.py": [1, 1]},
+        )
+        replaced = request_for("units.py")
+        replaced["context_requests"][0]["head_ranges"] = {"units.py": [2, 2]}
+        with self.assertLogs("review_sensei.execution"):
+            _, outcome = self.run_review([original, replaced])
+        self.assertNotEqual(outcome["status"], "completed")
+        self.assertIsNone(outcome.get("approval_review_id"))
+        self.assertTrue(all("+cents = 100" not in prompt for prompt in self.prompts))
+
     def test_configured_path_filter_applies_even_with_symbol_crawl_off(self):
         self.policy.write_text(
             POLICY + "  context:\n    symbol_context:\n"
@@ -429,6 +457,22 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
 
 
 class TargetedInventoryTests(unittest.TestCase):
+    def test_head_range_uses_exact_hunk_coordinates_and_inclusive_bounds(self):
+        snapshot = EvidenceSnapshot("org/repo", 1, BASE_SHA, HEAD_A)
+        diff = patch_diff(
+            "src/a.py",
+            "@@ -40,2 +40,3 @@\n same\n-old\n+one\n+two\n\\ No newline at end of file\n",
+        )
+        record = EvidenceRecord.from_diff_record(
+            analyze_diff(diff).file_records[0], snapshot
+        )
+        excerpt = original_head_range(record, 41, 42)
+        self.assertIsNotNone(excerpt)
+        self.assertEqual(excerpt.text, "one\ntwo")
+        self.assertIsNone(original_head_range(record, 39, 42))
+        self.assertIsNotNone(RequestedHeadRange.from_pair("src/a.py", [40, 71]))
+        self.assertIsNone(RequestedHeadRange.from_pair("src/a.py", [40, 72]))
+
     def test_continuation_identity_binds_every_authorized_patch(self):
         snapshot = EvidenceSnapshot("org/repo", 1, BASE_SHA, HEAD_A)
 

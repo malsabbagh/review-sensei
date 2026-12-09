@@ -87,7 +87,8 @@ PENDING_APPENDIX_RESERVE = 2048
 _TARGETED_OUTPUT_CORRECTION = """<review-output-correction>
 Return fresh, valid stage JSON with findings bound to the assigned diff. For a
 denied context request, replace each request with one anchored to an assigned
-path and literal, permitted changed paths that answer the same concern. You may
+path and literal, permitted changed paths that answer the same concern. Preserve
+the original permitted evidence and its requested line ranges. You may
 request the assigned diff itself if it contains the necessary evidence. If no
 permitted evidence suffices, keep requesting the missing evidence so the review
 stays incomplete. Do not omit an unresolved request or infer a clean result.
@@ -529,17 +530,20 @@ def discover(
         excerpts: dict[RequestedHeadRange, PinnedEvidenceExcerpt] = {}
 
         def range_available(selector: RequestedHeadRange) -> bool:
-            if selector in excerpts:
-                return True
             if targeted is None:
                 return False
-            excerpt = original_head_range(
-                targeted.by_path[selector.path], selector.start_line, selector.end_line
+            record = targeted.by_path[selector.path]
+            return (
+                record.complete
+                and record.analysis is not None
+                and any(
+                    h.new_start
+                    <= selector.start_line
+                    <= selector.end_line
+                    < h.new_start + h.new_count
+                    for h in record.analysis.hunk_records
+                )
             )
-            if excerpt is None:
-                return False
-            excerpts[selector] = excerpt
-            return True
 
         scope_validator = (
             TargetedScopeValidator(allowed_paths, range_available)
@@ -947,7 +951,19 @@ def discover(
             if (
                 not allow_expansion
                 or tracker.discovery_expansion_used
-                or (targeted is not None and bridge_limit < 1)
+                or (
+                    targeted is not None
+                    and (
+                        bridge_limit < 1
+                        or (
+                            recovery is None
+                            and (
+                                tracker.provider_calls >= tracker.discovery_call_limit
+                                or tracker.remaining_seconds() <= 0
+                            )
+                        )
+                    )
+                )
             ):
                 bridge_pending = list(scopes)
             else:
@@ -977,6 +993,19 @@ def discover(
                         else:
                             keys.append(bridge_record.evidence_id)
                             bridge_records[bridge_record.evidence_id] = bridge_record
+                    for selector in scope.head_ranges:
+                        if selector not in excerpts:
+                            excerpt = original_head_range(
+                                whole_records[selector.path],
+                                selector.start_line,
+                                selector.end_line,
+                            )
+                            if excerpt is None:
+                                keys.append(
+                                    evidence_digest({"missing_range": scope.to_dict()})
+                                )
+                                break
+                            excerpts[selector] = excerpt
                     identity = "bridge:" + evidence_digest(scope.to_dict())
                     bridge_scopes[identity] = scope
                     bridge_requirements.append(WorkRequirement(identity, tuple(keys)))
