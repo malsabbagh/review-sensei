@@ -491,6 +491,7 @@ def resolve_workflow_event(
             event=event,
             visibility=visibility,
             granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            pull_request=pull_request,
         )
 
     def load_reassessment() -> V6ReassessmentContext | None:

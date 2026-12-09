@@ -65,9 +65,7 @@ from review_sensei.hosted import (
 from review_sensei.human_assessment import finding_instance_fingerprint
 from review_sensei.learnings import load_repository_learnings
 from review_sensei.models import (
-    FindingLifecycleRecord,
     LearningEntry,
-    LearningProposal,
     ReviewComment,
     ReviewLensContext,
     ReviewRequest,
@@ -132,9 +130,13 @@ from review_sensei.stages import (
 from review_sensei.validation import (
     DEFAULT_REVIEW_LIMITS,
     DEFAULT_TOTAL_WORK_MAX_PROVIDER_CALLS,
+    ReviewLimits,
 )
 
-from .errors import GitHubHTTPError, GitHubResponseTooLargeError
+from .errors import (
+    GitHubHTTPError,
+    GitHubResponseTooLargeError,
+)
 from .publication import finding_instance_marker, finding_marker
 from .v6_batch_progress import (
     BatchProgress,
@@ -174,15 +176,17 @@ from .v6_finding_history import (
     verified_diff_renames,
 )
 from .v6_finding_targets import FindingTarget, FindingTargets
+from .v6_large_pr_merge import (
+    bound_merged_summary,
+    resolve_pr_file_edited_renames,
+    select_bounded_merge_entries,
+)
 from .v6_prior_finding_verification import (
     MAX_VERIFICATION_PROMPT_BYTES,
     MAX_VERIFICATION_RESPONSE_BYTES,
     verify_carried_forward_prior_findings,
 )
-from .v6_recovery_ledger import (
-    PARTIAL_BATCH_REASONS,
-    canonical_sha256,
-)
+from .v6_recovery_ledger import PARTIAL_BATCH_REASONS, canonical_sha256
 from .v6_review_presentation import (
     ReviewStyle,
     render_inline_finding,
@@ -1180,6 +1184,10 @@ def _build_authoritative_inventory_and_diffs(
     granted_scopes: Collection[str],
     clock: Callable[[], float],
     required_paths: Collection[str] | None = None,
+    pull_request: int | None = None,
+    expected_base_sha: str | None = None,
+    allow_pr_files_rename_fallback: bool = False,
+    fail_closed_on_pr_files_error: bool = False,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """Build authoritative tree/blob inventory and reconcile Compare fast-path against it."""
 
@@ -1228,7 +1236,8 @@ def _build_authoritative_inventory_and_diffs(
 
     # Pair renames with edits only when trees prove old_p was removed and new_p was added.
     modified_rename_pairs: dict[str, str] = {}
-    for new_p, compare_meta in compare_files_by_path.items():
+    for new_p in sorted(compare_files_by_path):
+        compare_meta = compare_files_by_path[new_p]
         if str(compare_meta.get("status") or "") != "renamed":
             continue
         prev = compare_meta.get("previous_filename")
@@ -1244,6 +1253,28 @@ def _build_authoritative_inventory_and_diffs(
         ):
             modified_rename_pairs[new_p] = prev
             suppressed_deleted.add(prev)
+
+    effective_compare_files = resolve_pr_file_edited_renames(
+        read_client=read_client,
+        owner=owner,
+        repo=repo,
+        pull_request=pull_request,
+        expected_base_sha=expected_base_sha,
+        head_sha=head_sha,
+        event=event,
+        visibility=visibility,
+        granted_scopes=granted_scopes,
+        clock=clock,
+        base_blobs=base_blobs,
+        head_blobs=head_blobs,
+        pure_rename_pairs=pure_rename_pairs,
+        modified_rename_pairs=modified_rename_pairs,
+        suppressed_deleted=suppressed_deleted,
+        compare_files_by_path=compare_files_by_path,
+        required_paths=required_paths,
+        allow_pr_files_rename_fallback=allow_pr_files_rename_fallback,
+        fail_closed_on_pr_files_error=fail_closed_on_pr_files_error,
+    )
 
     text_diffs: list[str] = []
     inventory: list[dict[str, Any]] = []
@@ -1376,7 +1407,7 @@ def _build_authoritative_inventory_and_diffs(
                 continue
 
         cmp_rec = compare_diff_records_by_path.get(path)
-        cmp_entry: Mapping[str, Any] | None = compare_files_by_path.get(path)
+        cmp_entry: Mapping[str, Any] | None = effective_compare_files.get(path)
         if base_err is not None or head_err is not None:
             # A Compare patch cannot prove coverage if either immutable blob is unavailable.
             err_reason = base_err or head_err or "blob_response_too_large"
@@ -1466,6 +1497,7 @@ def materialize_v6_reassessment_diffs(
     event: GitHubEventKind,
     visibility: RepositoryVisibility,
     granted_scopes: Collection[str],
+    pull_request: int | None = None,
     clock: Callable[[], float] = time.time,
 ) -> dict[str, str]:
     """Rebuild only pending paths from the same immutable inputs as a fresh review."""
@@ -1491,7 +1523,7 @@ def materialize_v6_reassessment_diffs(
     # cannot establish completeness; the exact text comes from both Git blobs.
     rename_hints: dict[str, Mapping[str, Any]] = {}
     files = compare.get("files") if compare is not None and not oversized else None
-    if isinstance(files, list) and len(files) < _COMPARE_MAX_FILES_THRESHOLD:
+    if isinstance(files, list):
         for entry in files:
             if isinstance(entry, Mapping) and isinstance(
                 path := entry.get("filename"), str
@@ -1510,6 +1542,14 @@ def materialize_v6_reassessment_diffs(
         granted_scopes=granted_scopes,
         clock=clock,
         required_paths=wanted,
+        pull_request=pull_request,
+        expected_base_sha=base_sha,
+        allow_pr_files_rename_fallback=(
+            oversized
+            or compare is None
+            or (isinstance(files, list) and len(files) >= _COMPARE_MAX_FILES_THRESHOLD)
+        ),
+        fail_closed_on_pr_files_error=True,
     )
     result: dict[str, str] = {}
     for text in diffs:
@@ -2187,9 +2227,17 @@ def _merge_decision_passes(
     kept_candidates: Sequence[Mapping[str, Any]],
     merged_comments: Sequence[ReviewComment],
     merged_summary: str,
+    all_candidates: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, object] | None:
-    """Merge per-batch ``decision_pass`` triage receipts into one valid receipt."""
+    """Merge per-batch ``decision_pass`` triage receipts into one valid receipt.
 
+    ``kept_candidates`` aligns 1:1 with ``merged_comments`` while optional
+    ``all_candidates`` preserves the pre-selection snapshot for completeness checks.
+    """
+
+    pre_merge_all: tuple[Mapping[str, Any], ...] | None = (
+        tuple(dict(c) for c in all_candidates) if all_candidates is not None else None
+    )
     decision_passes = [
         res.decision_pass for res in batch_results if res.decision_pass is not None
     ]
@@ -2222,7 +2270,7 @@ def _merge_decision_passes(
                     models.append(dict(item))
 
     candidates: list[dict[str, object]] = []
-    if kept_candidates:
+    if len(kept_candidates) == len(merged_comments):
         for idx, cand in enumerate(kept_candidates[:250]):
             copied = dict(cand)
             copied["candidate_id"] = f"c{idx:04d}"
@@ -2238,6 +2286,10 @@ def _merge_decision_passes(
                     copied["candidate_id"] = f"c{len(candidates):04d}"
                     candidates.append(copied)
 
+    full_candidates: Sequence[Mapping[str, Any]] = (
+        pre_merge_all if pre_merge_all is not None else candidates
+    )
+
     def _sum_bounded(field: str) -> int:
         total = 0
         for dp in decision_passes:
@@ -2252,7 +2304,7 @@ def _merge_decision_passes(
         and all(
             c.get("status") == "assessed"
             and c.get("action") in {"continue", "optional_suggestion"}
-            for c in candidates
+            for c in full_candidates
         )
     )
     summed_reasons: dict[str, int] = {}
@@ -2369,11 +2421,11 @@ def _merge_decision_passes(
             merged_dp["primary_complete"] is True
             and all(dp.get("status") == "complete" for dp in decision_passes)
             and not (
-                any(c.get("reason") == "optional_abstention" for c in candidates)
+                any(c.get("reason") == "optional_abstention" for c in full_candidates)
                 and any(
                     not c.get("optional_by_policy")
                     and c.get("settlement") != "disproven_verified"
-                    for c in candidates
+                    for c in full_candidates
                 )
             )
         ):
@@ -2627,8 +2679,9 @@ def _merge_batch_results(
     provider_name: str,
     model_name: str | None,
     has_unsupported: bool,
+    limits: ReviewLimits = DEFAULT_REVIEW_LIMITS,
 ) -> ReviewResult:
-    """Deterministically deduplicate findings, proposals, and decision/verdict state across batches."""
+    """Deterministically deduplicate and bound findings, proposals, and decision/verdict state across batches."""
 
     if not batch_results:
         summary = (
@@ -2642,63 +2695,39 @@ def _merge_batch_results(
             provider=provider_name,
             model=model_name,
             review_status="partial" if has_unsupported else "complete",
+            limits=limits,
         )
 
-    seen_keys: set[tuple[str, int | None, str, str]] = set()
-    merged_comments: list[ReviewComment] = []
-    kept_decision_candidates: list[Mapping[str, Any]] = []
-    seen_proposals: set[tuple[str, str, tuple[str, ...]]] = set()
-    merged_proposals: list[LearningProposal] = []
-    seen_lifecycles: set[str] = set()
-    merged_lifecycles: list[FindingLifecycleRecord] = []
-    summaries: list[str] = []
-    all_complete = not has_unsupported
+    try:
+        sel = select_bounded_merge_entries(
+            batch_results,
+            limits=limits,
+            has_unsupported=has_unsupported,
+        )
+    except ReviewInputError as exc:
+        if exc.diagnostic == "v6_batch_decision_inventory_conflict":
+            raise V6FreshAnalysisError("v6_batch_decision_inventory_conflict") from exc
+        raise
 
-    for res in batch_results:
-        if res.review_status != "complete":
-            all_complete = False
-        trimmed_summary = res.summary.strip()
-        if trimmed_summary:
-            summaries.append(trimmed_summary)
-        dp_candidates: list[object] | None = None
-        if isinstance(res.decision_pass, Mapping):
-            raw_dp_candidates = res.decision_pass.get("candidates")
-            if isinstance(raw_dp_candidates, list) and len(raw_dp_candidates) == len(
-                res.comments
-            ):
-                dp_candidates = raw_dp_candidates
-        for idx, comment in enumerate(res.comments):
-            key = (comment.path, comment.line, comment.side, comment.body.strip())
-            if key not in seen_keys:
-                seen_keys.add(key)
-                merged_comments.append(comment)
-                if dp_candidates is not None:
-                    cand = dp_candidates[idx]
-                    if isinstance(cand, Mapping):
-                        kept_decision_candidates.append(cand)
-        for proposal in res.learning_proposals:
-            prop_key = (proposal.title.strip(), proposal.rule.strip(), proposal.scope)
-            if prop_key not in seen_proposals:
-                seen_proposals.add(prop_key)
-                merged_proposals.append(proposal)
-        for lifecycle in res.finding_lifecycles:
-            if lifecycle.fingerprint not in seen_lifecycles:
-                seen_lifecycles.add(lifecycle.fingerprint)
-                merged_lifecycles.append(lifecycle)
-
-    merged_summary = (
-        summaries[0]
-        if len(summaries) == 1
-        else "\n\n".join(summaries)
-        if summaries
-        else "Review completed."
+    all_complete = sel.all_complete
+    merged_comments_tuple = sel.merged_comments
+    capacity_note = (
+        "Note: Additional required or human-decision findings exceeded the "
+        "review comment limit and were omitted for capacity."
+        if (sel.omitted_blocking or sel.omitted_needs_human)
+        else ""
     )
-    merged_comments_tuple = tuple(merged_comments)
+    merged_summary = bound_merged_summary(
+        sel.summaries,
+        max_bytes=limits.max_summary_bytes,
+        capacity_note=capacity_note,
+    )
     merged_decision_pass = _merge_decision_passes(
         batch_results,
-        kept_candidates=kept_decision_candidates,
+        kept_candidates=sel.kept_decision_candidates,
         merged_comments=merged_comments_tuple,
         merged_summary=merged_summary,
+        all_candidates=sel.all_decision_candidates,
     )
     if (
         merged_decision_pass is not None
@@ -2722,14 +2751,27 @@ def _merge_batch_results(
         merged_verdict = ReviewVerdict(
             policy_digest=verdicts[0].policy_digest,
             selected_comments_sha256=comment_selection_digest(merged_comments_tuple),
-            unselected_blocking_defect=any(
-                v.unselected_blocking_defect for v in verdicts
+            unselected_blocking_defect=(
+                any(v.unselected_blocking_defect for v in verdicts)
+                or sel.omitted_blocking
             ),
-            unselected_human_decision=any(
-                v.unselected_human_decision for v in verdicts
+            unselected_human_decision=(
+                any(v.unselected_human_decision for v in verdicts)
+                or sel.omitted_needs_human
             ),
             selected_admission=comment_admission(merged_comments_tuple),
         )
+
+    # Optional advisory/proposal truncation keeps review_status complete; any dropped
+    # blocking/human obligation marks partial + capacity-exceeded to block approval.
+    persistence_status: str | None = None
+    if (
+        any(res.persistence_status == "capacity-exceeded" for res in batch_results)
+        or sel.omitted_blocking
+        or sel.omitted_needs_human
+    ):
+        persistence_status = "capacity-exceeded"
+        all_complete = False
 
     evidence_policy = (
         "confirmed"
@@ -2749,13 +2791,15 @@ def _merge_batch_results(
         comments=merged_comments_tuple,
         provider=provider_name,
         model=model_name,
-        learning_proposals=tuple(merged_proposals),
+        learning_proposals=sel.kept_proposals,
         review_status="complete" if all_complete else "partial",
         evidence_policy=evidence_policy,
         coverage_mode=coverage_mode,
-        finding_lifecycles=tuple(merged_lifecycles),
+        finding_lifecycles=sel.merged_lifecycles,
         review_verdict=merged_verdict,
         decision_pass=merged_decision_pass,
+        persistence_status=persistence_status,
+        limits=limits,
     )
 
 
@@ -3184,6 +3228,7 @@ def prepare_v6_fresh_analysis_context(
 
     compare_files_by_path: dict[str, Mapping[str, Any]] = {}
     compare_files_complete = False
+    compare_files_truncated = False
     if not compare_too_large and compare_json is not None:
         raw_files = compare_json.get("files")
         if (
@@ -3202,6 +3247,16 @@ def prepare_v6_fresh_analysis_context(
                 if not isinstance(patch, str) or not patch.strip():
                     all_have_patch = False
             compare_files_complete = all_have_patch
+        elif isinstance(raw_files, list):
+            compare_files_truncated = True
+            for entry in raw_files:
+                if (
+                    isinstance(entry, Mapping)
+                    and str(entry.get("status") or "") == "renamed"
+                    and isinstance(fname := entry.get("filename"), str)
+                    and fname.strip()
+                ):
+                    compare_files_by_path[fname] = entry
 
     compare_diff_records_by_path: dict[str, DiffFileRecord] = {}
     if compare_files_complete:
@@ -3244,6 +3299,12 @@ def prepare_v6_fresh_analysis_context(
             visibility=visibility,
             granted_scopes=granted_scopes,
             clock=clock,
+            pull_request=pull_request,
+            expected_base_sha=base_sha,
+            allow_pr_files_rename_fallback=(
+                compare_too_large or compare_json is None or compare_files_truncated
+            ),
+            fail_closed_on_pr_files_error=False,
         )
     except ReviewInputError as exc:
         if exc.diagnostic != "v6_github_response_incomplete":
@@ -4205,12 +4266,24 @@ def verify_expected_hunks_reviewed(
 def _merge_and_admit_batch_results(
     context: V6FreshAnalysisContext,
     batch_results: Sequence[ReviewResult],
+    *,
+    limits: ReviewLimits | None = None,
 ) -> ReviewResult:
     if len(batch_results) != len(context.planned_batches):
         raise V6FreshAnalysisError(
             "v6_batch_incomplete_coverage",
             f"expected {len(context.planned_batches)} batch result(s), got {len(batch_results)}",
         )
+    svc_limits = getattr(context.service, "limits", None)
+    effective_limits = (
+        limits
+        if limits is not None
+        else (
+            svc_limits
+            if isinstance(svc_limits, ReviewLimits)
+            else DEFAULT_REVIEW_LIMITS
+        )
+    )
     scoped_batch_results: Sequence[ReviewResult] = tuple(
         scope_v6_batch_result_to_paths(
             res,
@@ -4220,12 +4293,24 @@ def _merge_and_admit_batch_results(
         )
         for batch, res in zip(context.planned_batches, batch_results, strict=True)
     )
+    if context.review_quality == "high-signal":
+        unique_comments = {
+            (c.path, c.line, c.side, c.body.strip())
+            for res in scoped_batch_results
+            for c in res.comments
+        }
+        if len(unique_comments) > effective_limits.max_comments:
+            scoped_batch_results = tuple(
+                _admit_primary_for_current_policy(context, res)
+                for res in scoped_batch_results
+            )
 
     merged_result = _merge_batch_results(
         scoped_batch_results,
         provider_name=context.provider_name,
         model_name=context.model_name,
         has_unsupported=context.has_unsupported,
+        limits=effective_limits,
     )
     return _admit_primary_for_current_policy(context, merged_result)
 
