@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 from urllib.parse import urlsplit
@@ -32,6 +32,7 @@ from .errors import ReviewInputError
 from .outcomes import (
     DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS,
     RESOURCE_BUDGET_TIMEOUT_MS_CEILING,
+    ResourceBudget,
 )
 from .provider_config import (
     DEFAULT_CLOUD_BASE_URL,
@@ -524,6 +525,20 @@ class AdvancedSection:
     resources: ResourceSection = field(default_factory=ResourceSection)
     review_work: ReviewWorkBudgets = field(default_factory=ReviewWorkBudgets)
     generated_mirrors: tuple[GeneratedMirrorRule, ...] = ()
+
+    def apply_review_budget(self, budget: ResourceBudget) -> ResourceBudget:
+        """Apply the unified call cap and whole-review deadline to a budget."""
+        resources = self.resources
+        if (
+            self.review_work.mode == "unified"
+            and resources.max_provider_calls is not None
+        ):
+            budget = replace(budget, max_provider_calls=resources.max_provider_calls)
+        if resources.review_deadline_seconds is not None:
+            budget = replace(
+                budget, timeout_ms=resources.review_deadline_seconds * 1000
+            )
+        return budget
 
 
 @dataclass(frozen=True)
@@ -1101,7 +1116,10 @@ def _build_configuration(
         declared=dict(lines),
         api_request_limit=api_request_limit,
         review=review,
-        decision=DecisionConfiguration.from_dict(values.get("decision")),
+        decision=DecisionConfiguration.from_dict(
+            values.get("decision"),
+            review_budget=advanced.apply_review_budget(ResourceBudget()),
+        ),
     )
 
 

@@ -1952,17 +1952,7 @@ def _add_work_recovery_arguments(parser: argparse.ArgumentParser) -> None:
 def _configured_resource_budget(
     budget: ResourceBudget, configuration: ProductConfiguration
 ) -> ResourceBudget:
-    """Apply the YAML call cap (unified routes only) and run deadline."""
-
-    resources = configuration.advanced.resources
-    if (
-        configuration.advanced.review_work.mode == "unified"
-        and resources.max_provider_calls is not None
-    ):
-        budget = replace(budget, max_provider_calls=resources.max_provider_calls)
-    if resources.review_deadline_seconds is not None:
-        budget = replace(budget, timeout_ms=resources.review_deadline_seconds * 1000)
-    return budget
+    return configuration.advanced.apply_review_budget(budget)
 
 
 def _work_recovery_from_cli(

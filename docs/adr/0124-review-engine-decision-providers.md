@@ -33,6 +33,21 @@ allowance covering every decision batch and follow-up. Unknown attempts retain
 their allowance. Failed/partial analysis and analysis transport retries withhold
 new decision work. No fallback, recursive review, shell execution or model pull.
 
+### Relative Decision defaults (2026-12-09)
+
+Fixed Decision limits left larger review budgets unable to assess more
+candidates. In unified mode, the configured whole-review call limit supplies
+the default Decision share. Decision gets half the calls up to eight and a
+proportional time allowance inside the original deadline. Explicit Decision
+limits still apply subject to the shared tracker. This keeps one ordinary
+budget setting while preserving the bounded follow-up.
+
+The resolved limits enter the existing Decision policy digest, so a change
+in effective policy uses the established recovery binding checks. An operator
+can restore the earlier Decision defaults on a larger review by setting
+`max_calls: 4` and `timeout_ms: 30000` under `decision`. Local CLI fixtures
+verify exhaustion and completed assessment under different whole-review caps.
+
 ## Scope
 
 Core library/CLI/configuration, explicit wire adapters, result receipt/schema,

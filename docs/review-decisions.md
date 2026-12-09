@@ -53,10 +53,6 @@ decision:
   provider: ollama
   model: qwen3.5:4b
   base_url: http://127.0.0.1:11434/api
-  max_calls: 4
-  max_input_bytes: 65536
-  max_output_bytes: 32768
-  timeout_ms: 30000
 ```
 
 The model example is an explicitly selected installed model, not a tested small
@@ -73,10 +69,6 @@ decision:
   api_key_env: DECISION_OPENROUTER_API_KEY
   allow_remote: true
   upstream_provider: typesafe
-  max_calls: 4
-  max_input_bytes: 65536
-  max_output_bytes: 32768
-  timeout_ms: 30000
 ```
 
 This requests the fixed SystemOne endpoint, separately selected upstream, no
@@ -84,6 +76,35 @@ fallbacks, required parameters, denied data collection and ZDR. The upstream/mod
 combination is an unqualified example; an unavailable compliant route fails
 without downgrading privacy controls. Unknown configuration fields are rejected.
 Requested and returned model revisions are recorded separately.
+
+### Shared review budget
+
+In unified review, set `advanced.resources.max_provider_calls` to size the
+whole review and its default Decision allowance together.
+
+```yaml
+advanced:
+  review_work:
+    mode: unified
+  resources:
+    max_provider_calls: 16
+```
+
+Decision defaults to half the review call limit rounded down, with a minimum
+of one and a maximum of eight. The default Decision deadline is 7.5 seconds
+per allotted Decision call, bounded by the whole-review deadline.
+
+| Whole-review call limit | Default Decision call limit | Default Decision time limit |
+| --- | --- | --- |
+| 8 (packaged default) | 4 | 30 seconds |
+| 16 | 8 | 60 seconds |
+| 64 (ceiling) | 8 | 60 seconds |
+
+Analysis, Decision, and its follow-up verification draw from the same
+provider call budget and original deadline. Each stage can use up to the
+remaining allowance. Set `decision.max_calls` or `decision.timeout_ms` to
+override the corresponding derived limit. The whole-review deadline and the
+per-request transport timeout remain available as separate bounds.
 
 ### Review-by-exception policy
 
