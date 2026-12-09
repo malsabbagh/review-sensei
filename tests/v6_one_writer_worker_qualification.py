@@ -1262,6 +1262,7 @@ def _make_github_handler(
                         "draft": False,
                         "user": pr.get("user"),
                         "head": {
+                            "ref": pr.get("head_ref", "feat/bounds-fix"),
                             "sha": pr["head_sha"],
                             "repo": {
                                 "id": REPO_ID,
@@ -1270,6 +1271,7 @@ def _make_github_handler(
                             },
                         },
                         "base": {
+                            "ref": pr.get("base_ref", "main"),
                             "sha": pr.get("base_sha", BASE_SHA),
                             "repo": {
                                 "id": REPO_ID,
@@ -1535,6 +1537,16 @@ def _make_github_handler(
                     ]
                 start = (page - 1) * per_page
                 slice_items = items[start : start + per_page]
+                if (
+                    self.headers.get("X-Reviewsensei-Bridge-Origin")
+                    == "https://api.github.com"
+                ):
+                    app_issue_url = (
+                        f"https://api.github.com/repos/{REPO_FULL}/issues/{pr_num}"
+                    )
+                    slice_items = [
+                        {**c, "issue_url": app_issue_url} for c in slice_items
+                    ]
                 headers: dict[str, str] | None = None
                 if start + per_page < len(items):
                     safe_comments_path = (
@@ -1565,18 +1577,30 @@ def _make_github_handler(
             if single_comment_match:
                 cid = int(single_comment_match.group(1))
                 with state.lock:
-                    found = next(
-                        (
-                            c
-                            for pr in state.prs.values()
-                            for c in pr["comments"]
-                            if c["id"] == cid
-                        ),
-                        None,
-                    )
-                if found is None:
+                    matches = [
+                        (pr_num, c)
+                        for pr_num, pr in state.prs.items()
+                        for c in pr["comments"]
+                        if c["id"] == cid
+                    ]
+                if len(matches) > 1:
+                    self._send_json(500, {"message": "duplicate_simulated_comment_id"})
+                    return
+                if not matches:
                     self._send_json(404, {"message": "Not Found"})
                     return
+                found_pr_num, found = matches[0]
+                if (
+                    self.headers.get("X-Reviewsensei-Bridge-Origin")
+                    == "https://api.github.com"
+                ):
+                    found = {
+                        **found,
+                        "issue_url": (
+                            f"https://api.github.com/repos/{REPO_FULL}"
+                            f"/issues/{found_pr_num}"
+                        ),
+                    }
                 self._send_json(200, found)
                 return
 
@@ -6616,6 +6640,335 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                         stdout_text=stdout_candidate,
                         step_summary_path=summary_candidate,
                     )
+
+    def test_generation_two_active_crash_and_continuity_hold_recovery(self) -> None:
+        """Exercise real Worker + wheel runner for Gen >= 2 ACTIVE crash drain and continuity HOLD recovery."""
+        provider_state, provider_port = self._start_mock_provider()
+        policy_dir = self._write_trusted_policy(
+            "trusted-policy-gen2-continuity", provider_port
+        )
+        provider_env = {
+            "OPENAI_API_KEY": PROVIDER_API_KEY,
+            "REVIEWSENSEI_PROVIDER": "openai-compatible",
+            "REVIEWSENSEI_MODEL": "gpt-4o-mini",
+        }
+
+        # Part 1: Gen 1 settles cleanly with owner1; Gen 2 crashes in ACTIVE after
+        # posting owner2; Gen 3 drains crashed Gen 2 via inherited owner1 without HOLD.
+        pr_61 = self.gh_state.ensure_pr(61, head_sha=HEAD_SHA)
+        pr_61["user"] = {"type": "User", "id": 100, "login": "octocat"}
+        gen1_report = self._push_review(61, HEAD_SHA, 9951, policy_dir)
+        self.assertEqual(gen1_report["generation"], 1)
+        slot_61_after_g1 = self._assert_coordinator_slot_state(
+            pr_number=61, run_id=9951, expected_state="IDLE"
+        )
+        self.assertIsNotNone(slot_61_after_g1["owner_comment_id"])
+
+        with self.gh_state.lock:
+            pr_61["head_sha"] = HEAD_SHA_B
+            head_b_blob = self.gh_state.store_blob(
+                b"def pick(items, idx):\n    # check index bounds\n    return items[idx]\n"
+            )
+            self.gh_state.trees[(HEAD_SHA_B, True)] = {
+                "sha": HEAD_SHA_B,
+                "truncated": False,
+                "tree": [
+                    {
+                        "path": "src/app.py",
+                        "type": "blob",
+                        "sha": head_b_blob,
+                        "mode": "100644",
+                    }
+                ],
+            }
+            self.gh_state.commits[HEAD_SHA_B] = [BASE_SHA]
+
+        job_61_r2 = self.tmp_path / "job-61-r2"
+        job_61_r2.mkdir()
+        args_61_r2, base_env_61_r2 = self._push_review_command(
+            61, HEAD_SHA_B, 9952, policy_dir, job_61_r2
+        )
+        env_61_r2 = {**base_env_61_r2, **provider_env}
+        proc_61_r2 = subprocess.Popen(
+            args_61_r2,
+            cwd=str(job_61_r2),
+            env=env_61_r2,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        with self.gh_state.lock:
+            self.gh_state.crash_hook = _CrashHook(
+                method="POST",
+                path=f"/repos/{REPO_FULL}/issues/61/comments",
+                body_contains="reviewsensei:v6:owner:v1",
+                runner=proc_61_r2,
+                after_review_accept=True,
+            )
+        rc_61_r2 = proc_61_r2.wait(timeout=30)
+        if proc_61_r2.stdout:
+            proc_61_r2.stdout.close()
+        if proc_61_r2.stderr:
+            proc_61_r2.stderr.close()
+        self.assertEqual(rc_61_r2, -signal.SIGKILL)
+        self.assertTrue(self.gh_state.crash_hook.triggered)
+        gen2_token_61 = self.gh_state.runner_write_tokens[-1]
+        self.gh_state.set_run_attempt(
+            "9952", 1, status="completed", conclusion="failure", head_sha=HEAD_SHA_B
+        )
+        slot_61_crashed = self._assert_coordinator_slot_state(
+            pr_number=61, run_id=9952, expected_state="ACTIVE"
+        )
+        self.assertEqual(slot_61_crashed["generation"], 2)
+        self.assertEqual(
+            slot_61_crashed["owner_comment_id"], slot_61_after_g1["owner_comment_id"]
+        )
+        with self.gh_state.lock:
+            pr_61_owner_ids = [
+                int(c["id"])
+                for c in pr_61["comments"]
+                if "reviewsensei:v6:owner:v1" in c["body"]
+            ]
+        self.assertEqual(len(pr_61_owner_ids), 2, pr_61_owner_ids)
+        self.assertEqual(pr_61_owner_ids[0], slot_61_after_g1["owner_comment_id"])
+        self.assertGreater(pr_61_owner_ids[1], slot_61_after_g1["owner_comment_id"])
+
+        # Gen 3 must drain Gen 2 via inherited owner1, reconcile Gen 2 -> IDLE, and complete.
+        gen3_report = self._push_review(61, HEAD_SHA_B, 9953, policy_dir)
+        self.assertEqual(gen3_report["status"], "completed", gen3_report)
+        self.assertEqual(gen3_report["coordinator_state"], "IDLE", gen3_report)
+        self.assertEqual(gen3_report["generation"], 3, gen3_report)
+        self.assertIn(gen2_token_61, self.gh_state.revoked_tokens)
+        self._assert_coordinator_slot_state(
+            pr_number=61, run_id=9953, expected_state="IDLE"
+        )
+
+        # Part 2: Forced v6_lease_slot_continuity_unproved HOLD with unrevoked escrow
+        # recovers via @reviewsensei rescan using attested Gen 2 owner:v1.
+        pr_62 = self.gh_state.ensure_pr(62, head_sha=HEAD_SHA)
+        pr_62["user"] = {"type": "User", "id": 100, "login": "octocat"}
+        gen1_62 = self._push_review(62, HEAD_SHA, 9961, policy_dir)
+        self.assertEqual(gen1_62["generation"], 1)
+        slot_62_after_g1 = self._assert_coordinator_slot_state(
+            pr_number=62, run_id=9961, expected_state="IDLE"
+        )
+
+        with self.gh_state.lock:
+            pr_62["head_sha"] = HEAD_SHA_B
+        job_62_r2 = self.tmp_path / "job-62-r2"
+        job_62_r2.mkdir()
+        args_62_r2, base_env_62_r2 = self._push_review_command(
+            62, HEAD_SHA_B, 9962, policy_dir, job_62_r2
+        )
+        env_62_r2 = {**base_env_62_r2, **provider_env}
+        proc_62_r2 = subprocess.Popen(
+            args_62_r2,
+            cwd=str(job_62_r2),
+            env=env_62_r2,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        with self.gh_state.lock:
+            self.gh_state.crash_hook = _CrashHook(
+                method="POST",
+                path=f"/repos/{REPO_FULL}/issues/62/comments",
+                body_contains="reviewsensei:v6:owner:v1",
+                runner=proc_62_r2,
+                after_review_accept=True,
+            )
+        rc_62_r2 = proc_62_r2.wait(timeout=30)
+        if proc_62_r2.stdout:
+            proc_62_r2.stdout.close()
+        if proc_62_r2.stderr:
+            proc_62_r2.stderr.close()
+        self.assertEqual(rc_62_r2, -signal.SIGKILL)
+        self.assertTrue(self.gh_state.crash_hook.triggered)
+        gen2_token_62 = self.gh_state.runner_write_tokens[-1]
+        self.assertNotIn(gen2_token_62, self.gh_state.revoked_tokens)
+        self.gh_state.set_run_attempt(
+            "9962", 1, status="completed", conclusion="failure", head_sha=HEAD_SHA_B
+        )
+        slot_62_g2 = self._assert_coordinator_slot_state(
+            pr_number=62, run_id=9962, expected_state="ACTIVE"
+        )
+        self.assertEqual(slot_62_g2["generation"], 2)
+        self.assertEqual(
+            slot_62_g2["owner_comment_id"], slot_62_after_g1["owner_comment_id"]
+        )
+        with self.gh_state.lock:
+            pr_62_owner_ids = [
+                int(c["id"])
+                for c in pr_62["comments"]
+                if "reviewsensei:v6:owner:v1" in c["body"]
+            ]
+        self.assertEqual(len(pr_62_owner_ids), 2, pr_62_owner_ids)
+        self.assertEqual(pr_62_owner_ids[0], slot_62_after_g1["owner_comment_id"])
+        gen2_62_owner_cid = pr_62_owner_ids[1]
+        self.assertGreater(gen2_62_owner_cid, slot_62_after_g1["owner_comment_id"])
+
+        # Force DO into HOLD(v6_lease_slot_continuity_unproved) with token_cleared=False
+        # by draining with a guaranteed-nonexistent predecessor anchor comment ID.
+        nonexistent_anchor_id = (
+            max((int(c["id"]) for c in pr_62["comments"]), default=0) + 1000
+        )
+        drain_code, _drain_raw, drain_body = self._post_worker(
+            "/github/v6/lease/drain",
+            {
+                "oidc_token": self.gh_state.issue_oidc_jwt(
+                    run_id="9969", run_attempt=1
+                ),
+                "slot_key": slot_62_g2["slot_key"],
+                "expected_generation": 2,
+                "expected_lease_epoch": slot_62_g2["lease_epoch"],
+                "predecessor_anchor_comment_id": nonexistent_anchor_id,
+            },
+        )
+        self.assertEqual(drain_code, 409)
+        self.assertEqual(
+            drain_body["diagnostic"]["code"], "v6_lease_slot_continuity_unproved"
+        )
+        slot_62_held = self._assert_coordinator_slot_state(
+            pr_number=62, run_id=9963, expected_state="HOLD"
+        )
+        self.assertEqual(
+            slot_62_held["last_reason_code"], "v6_lease_slot_continuity_unproved"
+        )
+        self.assertFalse(slot_62_held["token_cleared"])
+        self.assertEqual(
+            slot_62_held["owner_comment_id"], slot_62_after_g1["owner_comment_id"]
+        )
+
+        rescan_ts = _iso_utc()
+        with self.gh_state.lock:
+            self.gh_state.next_comment_id += 1
+            rescan_cid = self.gh_state.next_comment_id
+            rescan_comment = {
+                "id": rescan_cid,
+                "body": f"@reviewsensei rescan commit {HEAD_SHA_B[:12]}",
+                "issue_url": f"https://127.0.0.1:{self.gh_port}/repos/{REPO_FULL}/issues/62",
+                "html_url": f"https://github.com/{REPO_FULL}/pull/62#issuecomment-{rescan_cid}",
+                "user": {"type": "User", "id": 100, "login": "octocat"},
+                "author_association": "OWNER",
+                "created_at": rescan_ts,
+                "updated_at": rescan_ts,
+            }
+            pr_62["comments"].append(rescan_comment)
+            self.gh_state.maintainer_dispatch_runs.add("9963")
+        self.gh_state.set_run_attempt(
+            "9963", 1, status="in_progress", conclusion=None, head_sha=HEAD_SHA_B
+        )
+        rescan_event_path = self.tmp_path / "event-rescan-62.json"
+        rescan_event_path.write_text(
+            json.dumps(
+                {
+                    "action": "created",
+                    "repository": {
+                        "id": REPO_ID,
+                        "full_name": REPO_FULL,
+                        "fork": False,
+                        "default_branch": "main",
+                    },
+                    "sender": {"id": 100, "login": "octocat", "type": "User"},
+                    "issue": {"number": 62, "pull_request": {}},
+                    "comment": rescan_comment,
+                }
+            ),
+            encoding="utf-8",
+        )
+        out_62_r3 = self.tmp_path / "outcome-62-r3.json"
+        sum_62_r3 = self.tmp_path / "summary-62-r3.md"
+        rescan_cmd = self._runner_argv(
+            pr_number=62,
+            operation_id=None,
+            run_id=9963,
+            run_attempt=1,
+            head_sha=HEAD_SHA_B,
+            outcome_path=out_62_r3,
+            step_summary_path=sum_62_r3,
+            analyze_fresh_pr=True,
+            policy_root=policy_dir,
+            expected_bot_login=None,
+        ) + [
+            "--event",
+            "issue_comment",
+            "--workflow-event-path",
+            str(rescan_event_path),
+        ]
+        with self.gh_state.lock:
+            req_before_rescan = len(self.gh_state.requests_log)
+        log_offset_before_rescan = (
+            self.worker_log.stat().st_size if self.worker_log.exists() else 0
+        )
+        rescan_proc = subprocess.run(
+            rescan_cmd,
+            cwd=str(self.tmp_path),
+            env=self._runner_env(
+                run_id=9963,
+                run_attempt=1,
+                pr_number=62,
+                extra_env={
+                    **provider_env,
+                    "GITHUB_REF": "refs/heads/main",
+                    "GITHUB_EVENT_NAME": "issue_comment",
+                    "GITHUB_REPOSITORY": REPO_FULL,
+                    "GITHUB_REPOSITORY_ID": str(REPO_ID),
+                    "GITHUB_ACTOR": "octocat",
+                    "GITHUB_ACTOR_ID": "100",
+                    "GITHUB_TRIGGERING_ACTOR": "octocat",
+                },
+            ),
+            capture_output=True,
+            text=True,
+            timeout=55,
+        )
+        self.assertEqual(
+            rescan_proc.returncode, 0, rescan_proc.stderr + rescan_proc.stdout
+        )
+        parsed_62_r3 = json.loads(out_62_r3.read_text(encoding="utf-8"))
+        self.assertEqual(parsed_62_r3["status"], "completed", parsed_62_r3)
+        self.assertEqual(parsed_62_r3["coordinator_state"], "IDLE", parsed_62_r3)
+        self.assertEqual(parsed_62_r3["generation"], 3, parsed_62_r3)
+        self.assertIn(gen2_token_62, self.gh_state.revoked_tokens)
+        with self.gh_state.lock:
+            rescan_requests = list(self.gh_state.requests_log[req_before_rescan:])
+        self.assertIn(
+            ("GET", f"/repos/{REPO_FULL}/issues/comments/{gen2_62_owner_cid}"),
+            rescan_requests,
+        )
+        new_worker_log = self.worker_log.read_bytes()[log_offset_before_rescan:].decode(
+            "utf-8", errors="replace"
+        )
+        resolve_hold_events = [
+            json.loads(line.split("v6_coordinator_event ", 1)[1])
+            for line in new_worker_log.splitlines()
+            if "v6_coordinator_event " in line
+        ]
+        resolve_hold_events = [
+            evt
+            for evt in resolve_hold_events
+            if evt.get("route") == "/github/v6/lease/resolve-hold"
+            and evt.get("slot_key") == slot_62_g2["slot_key"]
+        ]
+        self.assertTrue(
+            any(
+                evt.get("outcome") == "success"
+                and evt.get("state") == "RECONCILING"
+                and evt.get("generation") == 2
+                for evt in resolve_hold_events
+            ),
+            resolve_hold_events,
+        )
+        self._assert_coordinator_slot_state(
+            pr_number=62, run_id=9963, expected_state="IDLE"
+        )
+        self._assert_no_secret_leaks(
+            self.worker_log,
+            rescan_proc.stdout,
+            rescan_proc.stderr,
+            out_62_r3,
+            sum_62_r3,
+        )
 
 
 if __name__ == "__main__":

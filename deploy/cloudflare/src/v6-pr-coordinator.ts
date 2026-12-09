@@ -102,11 +102,13 @@ const VALID_V6_DIAGNOSTIC_CODES = new Set<V6DiagnosticCode>([
 ]);
 
 // Deliberate allowlist of HOLD reasons eligible for owner-anchored HOLD -> RECONCILING
-// re-entry (never HOLD -> IDLE). Integrity holds such as v6_lease_escrow_lost and
-// v6_lease_revocation_uncertain are intentionally excluded.
+// re-entry (never HOLD -> IDLE). Integrity holds such as v6_lease_escrow_lost,
+// v6_lease_revocation_uncertain, and cold-start state-loss holds with no reservation
+// are intentionally excluded.
 const OWNER_ANCHORED_RECONCILABLE_HOLD_CODES = new Set<V6DiagnosticCode>([
   "v6_lease_hold",
   "v6_lease_reconciliation_evidence_invalid",
+  "v6_lease_slot_continuity_unproved",
 ]);
 
 const TRANSIENT_LEDGER_COMMENT_ERRORS = new Set<string>([
@@ -3251,12 +3253,26 @@ export class V6PrCoordinatorEngine {
     let verifiedAnchorRecord: ParsedPrLedgerRecord | null = null;
     if (anchorCommentId !== undefined) {
       try {
-        const verified = await this.verifyLedgerComment(edge, pullRequest, anchorCommentId, "owner");
+        const verified = await this.verifyLedgerComment(
+          edge,
+          pullRequest,
+          anchorCommentId,
+          "owner",
+          { retryOnTransient: true },
+        );
         assertRecordMatchesSlot(verified.parsed.payload, {
           slot_key: slotKey,
-          generation: expectedGen,
-          lease_epoch: expectedEpoch,
         });
+        const anchorGen = verified.parsed.payload.generation;
+        const anchorEpoch = verified.parsed.payload.lease_epoch;
+        if (
+          !isPositiveSafeInt(anchorGen) ||
+          !isPositiveSafeInt(anchorEpoch) ||
+          (expectedGen !== undefined && anchorGen > expectedGen) ||
+          (expectedEpoch !== undefined && anchorEpoch > expectedEpoch)
+        ) {
+          throw new Error("v6_lease_slot_continuity_unproved");
+        }
         verifiedAnchorRecord = verified.parsed;
       } catch {
         try {
@@ -3310,6 +3326,45 @@ export class V6PrCoordinatorEngine {
               }),
             };
           }
+          if (verifiedAnchorRecord !== null) {
+            if (slot === null) {
+              return {
+                kind: "error" as const,
+                result: diagnosticResponse(409, "v6_lease_slot_continuity_unproved", {
+                  slotState: "IDLE",
+                  rayId,
+                }),
+              };
+            }
+            const matchesStoredIdleAnchor =
+              slot.owner_comment_id !== null &&
+              anchorCommentId === slot.owner_comment_id &&
+              slot.owner_record_sha256 !== null &&
+              verifiedAnchorRecord.sha256 === slot.owner_record_sha256 &&
+              verifiedAnchorRecord.payload.slot_key === slotKey &&
+              isPositiveSafeInt(verifiedAnchorRecord.payload.generation) &&
+              (verifiedAnchorRecord.payload.generation as number) <= slot.generation &&
+              isPositiveSafeInt(verifiedAnchorRecord.payload.lease_epoch) &&
+              (verifiedAnchorRecord.payload.lease_epoch as number) <= slot.lease_epoch;
+            if (!matchesStoredIdleAnchor) {
+              try {
+                assertRecordMatchesSlot(verifiedAnchorRecord.payload, {
+                  slot_key: slotKey,
+                  generation: slot.generation,
+                  lease_epoch: slot.lease_epoch,
+                  owner_head_sha: slot.owner_head_sha,
+                });
+              } catch {
+                return {
+                  kind: "error" as const,
+                  result: diagnosticResponse(409, "v6_lease_slot_continuity_unproved", {
+                    slotState: "IDLE",
+                    rayId,
+                  }),
+                };
+              }
+            }
+          }
           return {
             kind: "already_idle" as const,
             generation: slot?.generation ?? 0,
@@ -3329,27 +3384,41 @@ export class V6PrCoordinatorEngine {
           };
         }
         if (verifiedAnchorRecord !== null) {
-          try {
-            assertRecordMatchesSlot(verifiedAnchorRecord.payload, {
-              slot_key: slotKey,
-              generation: slot.generation,
-              lease_epoch: slot.lease_epoch,
-              owner_head_sha: slot.owner_head_sha,
-            });
-          } catch {
-            await this.store.putSlot({
-              ...slot,
-              state: "HOLD",
-              last_reason_code: "v6_lease_slot_continuity_unproved",
-              updated_at_ms: this.clock.nowMs(),
-            });
-            return {
-              kind: "error" as const,
-              result: diagnosticResponse(409, "v6_lease_slot_continuity_unproved", {
-                slotState: "HOLD",
-                rayId,
-              }),
-            };
+          // handleAcquire advances generation and lease_epoch together on every transition
+          // out of IDLE, so an inherited predecessor owner:v1 strictly precedes both.
+          const isInheritedPredecessorAnchor =
+            slot.owner_comment_id !== null &&
+            anchorCommentId === slot.owner_comment_id &&
+            (slot.owner_record_sha256 === null ||
+              verifiedAnchorRecord.sha256 === slot.owner_record_sha256) &&
+            verifiedAnchorRecord.payload.slot_key === slotKey &&
+            isPositiveSafeInt(verifiedAnchorRecord.payload.generation) &&
+            (verifiedAnchorRecord.payload.generation as number) < slot.generation &&
+            isPositiveSafeInt(verifiedAnchorRecord.payload.lease_epoch) &&
+            (verifiedAnchorRecord.payload.lease_epoch as number) < slot.lease_epoch;
+          if (!isInheritedPredecessorAnchor) {
+            try {
+              assertRecordMatchesSlot(verifiedAnchorRecord.payload, {
+                slot_key: slotKey,
+                generation: slot.generation,
+                lease_epoch: slot.lease_epoch,
+                owner_head_sha: slot.owner_head_sha,
+              });
+            } catch {
+              await this.store.putSlot({
+                ...slot,
+                state: "HOLD",
+                last_reason_code: "v6_lease_slot_continuity_unproved",
+                updated_at_ms: this.clock.nowMs(),
+              });
+              return {
+                kind: "error" as const,
+                result: diagnosticResponse(409, "v6_lease_slot_continuity_unproved", {
+                  slotState: "HOLD",
+                  rayId,
+                }),
+              };
+            }
           }
         }
         if (slot.state === "HOLD") {
@@ -5510,6 +5579,11 @@ export class V6PrCoordinatorEngine {
           holdRecord !== null &&
           (slot.last_reason_code === null ||
             !OWNER_ANCHORED_RECONCILABLE_HOLD_CODES.has(slot.last_reason_code) ||
+            (slot.reservation_id !== null &&
+              holdRecord.payload.reservation_id !== slot.reservation_id) ||
+            (slot.last_reason_code === "v6_lease_slot_continuity_unproved" &&
+              slot.reservation_id === null &&
+              slot.owner_comment_id === holdCommentId) ||
             slot.owner_run_id === null ||
             holdRecord.payload.run_id !== slot.owner_run_id ||
             slot.owner_run_attempt === null ||
@@ -5714,15 +5788,28 @@ export class V6PrCoordinatorEngine {
     });
 
     if (applied.conflict) {
+      this.emitAudit("/github/v6/lease/resolve-hold", slotKey, "refused", {
+        state: applied.state,
+        diagnostic: "v6_lease_hold",
+      });
       return diagnosticResponse(409, "v6_lease_hold", { slotState: applied.state, rayId });
     }
     if (applied.failed) {
+      this.emitAudit("/github/v6/lease/resolve-hold", slotKey, "refused", {
+        state: "HOLD",
+        diagnostic: rev.diagnostic!,
+      });
       return diagnosticResponse(rev.errorStatus!, rev.diagnostic!, {
         slotState: "HOLD",
         rayId,
       });
     }
     const resolvedSlot = applied.slot!;
+    this.emitAudit("/github/v6/lease/resolve-hold", slotKey, "success", {
+      state: resolvedSlot.state,
+      generation: resolvedSlot.generation,
+      lease_epoch: resolvedSlot.lease_epoch,
+    });
     return {
       status: 200,
       body: {

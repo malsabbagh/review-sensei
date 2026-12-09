@@ -1915,7 +1915,8 @@ class V6PilotRunner:
         )
         # Maintainer commands (e.g. override, accept-coverage-uncertainty) do not set
         # analyze_fresh_pr or review_remaining, and are restricted below to same-head
-        # v6_lease_reconciliation_evidence_invalid holds whose receipts are already clean.
+        # v6_lease_reconciliation_evidence_invalid / v6_lease_slot_continuity_unproved
+        # holds whose receipts are already clean.
         same_head_maintainer_command = (
             config.event == GitHubEventKind.ISSUE_COMMENT
             and resume is None
@@ -1927,7 +1928,11 @@ class V6PilotRunner:
         inspect_held_predecessor = (
             current_state == "HOLD"
             and slot_status.last_reason_code
-            in {"v6_lease_hold", "v6_lease_reconciliation_evidence_invalid"}
+            in {
+                "v6_lease_hold",
+                "v6_lease_reconciliation_evidence_invalid",
+                "v6_lease_slot_continuity_unproved",
+            }
             and slot_status.owner_head_sha is not None
             and (
                 (
@@ -1945,7 +1950,10 @@ class V6PilotRunner:
                     same_head_maintainer_command
                     and slot_status.owner_head_sha == config.head_sha
                     and slot_status.last_reason_code
-                    == "v6_lease_reconciliation_evidence_invalid"
+                    in {
+                        "v6_lease_reconciliation_evidence_invalid",
+                        "v6_lease_slot_continuity_unproved",
+                    }
                 )
             )
         )
@@ -2322,7 +2330,10 @@ class V6PilotRunner:
                         slot_status.last_reason_code == "v6_lease_hold"
                         or (
                             slot_status.last_reason_code
-                            == "v6_lease_reconciliation_evidence_invalid"
+                            in {
+                                "v6_lease_reconciliation_evidence_invalid",
+                                "v6_lease_slot_continuity_unproved",
+                            }
                             and takeover_recon.reconciliation_outcome
                             in {
                                 "clean_receipts",
@@ -2338,6 +2349,7 @@ class V6PilotRunner:
                             and takeover_recon.old_owner_comment_id == anchor_comment_id
                             and len(gen_owners) == 1
                             and gen_owners[0].slot_key == slot_key
+                            and gen_owners[0].generation == current_generation
                             and gen_owners[0].lease_epoch == current_epoch
                             and gen_owners[0].pr_head_sha == slot_status.owner_head_sha
                         )
@@ -2382,13 +2394,61 @@ class V6PilotRunner:
                             else anchor_comment_id
                         )
                     )
+                    attested_continuity_owner_match = (
+                        len(gen_owners) == 1
+                        and gen_owners[0].slot_key == slot_key
+                        and gen_owners[0].generation == current_generation
+                        and gen_owners[0].lease_epoch == current_epoch
+                        and slot_status.owner_run_id is not None
+                        and gen_owners[0].run_id == slot_status.owner_run_id
+                        and slot_status.owner_run_attempt is not None
+                        and gen_owners[0].run_attempt == slot_status.owner_run_attempt
+                        and slot_status.owner_head_sha is not None
+                        and gen_owners[0].pr_head_sha == slot_status.owner_head_sha
+                        and slot_status.owner_workflow_sha is not None
+                        and gen_owners[0].workflow_sha == slot_status.owner_workflow_sha
+                    )
+                    active_crash_reservation_match = (
+                        attested_continuity_owner_match
+                        and slot_status.reservation_id is not None
+                        and gen_owners[0].reservation_id == slot_status.reservation_id
+                    )
+                    post_drain_cleared_continuity_match = (
+                        attested_continuity_owner_match
+                        and token_cleared
+                        and slot_status.reservation_id is None
+                        and slot_status.owner_comment_id != resolve_cid
+                    )
+                    continuity_hold_owner_anchored = (
+                        hold_cid is None
+                        and verified_owner_anchor_cid is not None
+                        and resolve_cid == verified_owner_anchor_cid
+                        and (
+                            active_crash_reservation_match
+                            or post_drain_cleared_continuity_match
+                        )
+                    )
+                    continuity_hold_revokes_on_resolve = (
+                        slot_status.last_reason_code
+                        == "v6_lease_slot_continuity_unproved"
+                        and active_crash_reservation_match
+                        and (continuity_hold_owner_anchored or hold_cid is not None)
+                    )
                     if (
                         (
                             resolve_cid is None
                             and not stale_head_orphaned_recovery
                             and not ownerless_evidence_invalid_recovery
                         )
-                        or not token_cleared
+                        or (
+                            not token_cleared and not continuity_hold_revokes_on_resolve
+                        )
+                        or (
+                            slot_status.last_reason_code
+                            == "v6_lease_slot_continuity_unproved"
+                            and hold_cid is None
+                            and not continuity_hold_owner_anchored
+                        )
                         or not reconcilable_hold_reason
                         or (hold_cid is None and resolve_anchor_cid is None)
                         or reconciled_head_sha != slot_status.owner_head_sha
@@ -2422,6 +2482,27 @@ class V6PilotRunner:
                             "The prior writer changed during hold reconciliation.",
                             diagnostic="v6_lease_slot_continuity_unproved",
                         )
+                    if (
+                        not token_cleared
+                        or slot_status.last_reason_code
+                        == "v6_lease_slot_continuity_unproved"
+                    ):
+                        post_resolve_status = self.coordinator.status(
+                            pull_request=config.pull_request,
+                            slot_key=slot_key,
+                        )
+                        if (
+                            post_resolve_status.slot_key != slot_key
+                            or post_resolve_status.state != "RECONCILING"
+                            or post_resolve_status.generation != current_generation
+                            or post_resolve_status.lease_epoch != current_epoch
+                            or not post_resolve_status.token_cleared
+                        ):
+                            raise V6CoordinatorError(
+                                "The prior writer token was not cleared during hold resolution.",
+                                diagnostic="v6_lease_revocation_uncertain",
+                            )
+                        token_cleared = True
                     current_state = transition.state
                 comp = self.coordinator.complete_reconcile(
                     slot_key=slot_key,
