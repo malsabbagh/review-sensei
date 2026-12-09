@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import heapq
-import json
 import logging
 import os
 import subprocess
@@ -66,9 +65,7 @@ from review_sensei.hosted import (
 from review_sensei.human_assessment import finding_instance_fingerprint
 from review_sensei.learnings import load_repository_learnings
 from review_sensei.models import (
-    FindingLifecycleRecord,
     LearningEntry,
-    LearningProposal,
     ReviewComment,
     ReviewLensContext,
     ReviewRequest,
@@ -138,7 +135,6 @@ from review_sensei.validation import (
 
 from .errors import (
     GitHubHTTPError,
-    GitHubHTTPRateLimitError,
     GitHubResponseTooLargeError,
 )
 from .publication import finding_instance_marker, finding_marker
@@ -180,21 +176,17 @@ from .v6_finding_history import (
     verified_diff_renames,
 )
 from .v6_finding_targets import FindingTarget, FindingTargets
-from .v6_pagination import (
-    NoProgressGuard,
-    PaginatedRecord,
-    StabilityVerifiedPaginator,
+from .v6_large_pr_merge import (
+    bound_merged_summary,
+    fetch_pr_file_rename_hints,
+    select_bounded_merge_entries,
 )
 from .v6_prior_finding_verification import (
     MAX_VERIFICATION_PROMPT_BYTES,
     MAX_VERIFICATION_RESPONSE_BYTES,
     verify_carried_forward_prior_findings,
 )
-from .v6_recovery_ledger import (
-    PARTIAL_BATCH_REASONS,
-    canonical_sha256,
-    redact_secrets,
-)
+from .v6_recovery_ledger import PARTIAL_BATCH_REASONS, canonical_sha256
 from .v6_review_presentation import (
     ReviewStyle,
     render_inline_finding,
@@ -1010,159 +1002,6 @@ def _fetch_compare_and_merge_base(
     return merge_base_sha, None, compare_too_large
 
 
-def _live_pr_refs_match(
-    *,
-    read_client: DualCredentialGitHubClient,
-    owner: str,
-    repo: str,
-    pull_request: int,
-    expected_base_sha: str,
-    expected_head_sha: str,
-    event: GitHubEventKind,
-    visibility: RepositoryVisibility,
-    granted_scopes: Collection[str],
-    clock: Callable[[], float],
-) -> bool:
-    resp = read_client.execute(
-        "pr_metadata",
-        method="GET",
-        path=f"/repos/{owner}/{repo}/pulls/{pull_request}",
-        event=event,
-        visibility=visibility,
-        granted_scopes=granted_scopes,
-        credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
-        now_epoch=clock(),
-    )
-    if resp.status != 200 or not isinstance(resp.body, Mapping):
-        return False
-    head = resp.body.get("head")
-    base = resp.body.get("base")
-    live_head = head.get("sha") if isinstance(head, Mapping) else None
-    live_base = base.get("sha") if isinstance(base, Mapping) else None
-    return (
-        isinstance(live_head, str)
-        and isinstance(live_base, str)
-        and live_head.strip().lower() == expected_head_sha.strip().lower()
-        and live_base.strip().lower() == expected_base_sha.strip().lower()
-    )
-
-
-def _fetch_pr_file_rename_hints(
-    *,
-    read_client: DualCredentialGitHubClient,
-    owner: str,
-    repo: str,
-    pull_request: int,
-    expected_base_sha: str,
-    expected_head_sha: str,
-    event: GitHubEventKind,
-    visibility: RepositoryVisibility,
-    granted_scopes: Collection[str],
-    clock: Callable[[], float],
-    verify_refs_before: bool = False,
-) -> dict[str, Mapping[str, Any]]:
-    """Fetch slim ``pr_files`` rename hints fenced to the verified ``(base, head)``."""
-
-    if pull_request <= 0:
-        return {}
-    try:
-        if verify_refs_before and not _live_pr_refs_match(
-            read_client=read_client,
-            owner=owner,
-            repo=repo,
-            pull_request=pull_request,
-            expected_base_sha=expected_base_sha,
-            expected_head_sha=expected_head_sha,
-            event=event,
-            visibility=visibility,
-            granted_scopes=granted_scopes,
-            clock=clock,
-        ):
-            return {}
-
-        def _record_extractor(body: Any) -> tuple[PaginatedRecord, ...]:
-            if not isinstance(body, Sequence) or isinstance(
-                body, (str, bytes, bytearray)
-            ):
-                raise ReviewInputError(
-                    "expected JSON array body for pr_files page",
-                    diagnostic="v6_invalid_pagination_body",
-                )
-            records: list[PaginatedRecord] = []
-            for item in body:
-                if not isinstance(item, Mapping):
-                    raise ReviewInputError(
-                        "expected mapping entries in pr_files page",
-                        diagnostic="v6_invalid_pagination_body",
-                    )
-                fname = item.get("filename")
-                if not isinstance(fname, str) or fname == "":
-                    raise ReviewInputError(
-                        "pr_files entry missing non-empty filename",
-                        diagnostic="v6_invalid_pagination_body",
-                    )
-                rec_id = hashlib.sha256(
-                    fname.encode("utf-8", errors="surrogatepass")
-                ).hexdigest()
-                slim: dict[str, Any] = {
-                    "filename": fname,
-                    "status": item.get("status"),
-                }
-                prev = item.get("previous_filename")
-                if isinstance(prev, str) and prev:
-                    slim["previous_filename"] = prev
-                records.append(PaginatedRecord.from_payload(rec_id, slim))
-            return tuple(records)
-
-        page_res = StabilityVerifiedPaginator(read_client).scan_rest(
-            endpoint_id="pr_files",
-            path=f"/repos/{owner}/{repo}/pulls/{pull_request}/files?per_page=100",
-            event=event,
-            visibility=visibility,
-            granted_scopes=granted_scopes,
-            progress_guard=NoProgressGuard(
-                operation_id=f"v6:pr_files:{pull_request}:{expected_head_sha[:12]}"
-            ),
-            record_extractor=_record_extractor,
-            phase_name="pr_files_scan",
-            now_epoch=clock(),
-        )
-        if not _live_pr_refs_match(
-            read_client=read_client,
-            owner=owner,
-            repo=repo,
-            pull_request=pull_request,
-            expected_base_sha=expected_base_sha,
-            expected_head_sha=expected_head_sha,
-            event=event,
-            visibility=visibility,
-            granted_scopes=granted_scopes,
-            clock=clock,
-        ):
-            return {}
-    except GitHubHTTPRateLimitError:
-        raise
-    except (GitHubResponseTooLargeError, GitHubHTTPError, ReviewInputError) as exc:
-        diag = getattr(exc, "diagnostic", None) or "v6_pr_files_scan_failed"
-        _LOGGER.warning(
-            "v6 pr_files rename hint scan unavailable (%s); falling back to tree comparison",
-            redact_secrets(str(diag)),
-        )
-        return {}
-
-    hints: dict[str, Mapping[str, Any]] = {}
-    for rec in page_res.records:
-        payload = rec.payload
-        if (
-            isinstance(payload, Mapping)
-            and str(payload.get("status") or "") == "renamed"
-            and isinstance(payload.get("previous_filename"), str)
-            and payload["previous_filename"]
-        ):
-            hints[str(payload["filename"])] = payload
-    return hints
-
-
 def _fetch_complete_tree(
     *,
     read_client: DualCredentialGitHubClient,
@@ -1345,6 +1184,10 @@ def _build_authoritative_inventory_and_diffs(
     granted_scopes: Collection[str],
     clock: Callable[[], float],
     required_paths: Collection[str] | None = None,
+    pull_request: int | None = None,
+    expected_base_sha: str | None = None,
+    allow_pr_files_rename_fallback: bool = False,
+    fail_closed_on_pr_files_error: bool = False,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """Build authoritative tree/blob inventory and reconcile Compare fast-path against it."""
 
@@ -1410,6 +1253,66 @@ def _build_authoritative_inventory_and_diffs(
         ):
             modified_rename_pairs[new_p] = prev
             suppressed_deleted.add(prev)
+
+    effective_compare_files: Mapping[str, Mapping[str, Any]] = compare_files_by_path
+    unpaired_deleted = {
+        p
+        for p, b in base_blobs.items()
+        if p not in head_blobs
+        and p not in suppressed_deleted
+        and b.entry_type == "blob"
+    }
+    unpaired_added = {
+        p
+        for p, h in head_blobs.items()
+        if p not in base_blobs
+        and p not in pure_rename_pairs
+        and p not in modified_rename_pairs
+        and h.entry_type == "blob"
+    }
+    # Fetch pr_files only when unpaired delete+add blobs prove an edited rename is possible.
+    if (
+        allow_pr_files_rename_fallback
+        and type(pull_request) is int
+        and pull_request > 0
+        and isinstance(expected_base_sha, str)
+        and unpaired_deleted
+        and unpaired_added
+        and (
+            required_paths is None
+            or bool((unpaired_added | unpaired_deleted).intersection(required_paths))
+        )
+    ):
+        hint_res = fetch_pr_file_rename_hints(
+            read_client=read_client,
+            owner=owner,
+            repo=repo,
+            pull_request=pull_request,
+            expected_base_sha=expected_base_sha,
+            expected_head_sha=head_sha,
+            event=event,
+            visibility=visibility,
+            granted_scopes=granted_scopes,
+            clock=clock,
+        )
+        if hint_res.status == "unavailable" and fail_closed_on_pr_files_error:
+            raise ReviewInputError(
+                "v6 reassessment rename hints unavailable",
+                diagnostic=hint_res.diagnostic or "v6_pr_files_scan_failed",
+            )
+        if hint_res.status == "verified" and hint_res.hints:
+            effective_compare_files = {**compare_files_by_path, **hint_res.hints}
+            for new_p in sorted(hint_res.hints):
+                prev = hint_res.hints[new_p].get("previous_filename")
+                if (
+                    isinstance(prev, str)
+                    and prev in unpaired_deleted
+                    and new_p in unpaired_added
+                ):
+                    modified_rename_pairs[new_p] = prev
+                    suppressed_deleted.add(prev)
+                    unpaired_deleted.remove(prev)
+                    unpaired_added.remove(new_p)
 
     text_diffs: list[str] = []
     inventory: list[dict[str, Any]] = []
@@ -1542,7 +1445,7 @@ def _build_authoritative_inventory_and_diffs(
                 continue
 
         cmp_rec = compare_diff_records_by_path.get(path)
-        cmp_entry: Mapping[str, Any] | None = compare_files_by_path.get(path)
+        cmp_entry: Mapping[str, Any] | None = effective_compare_files.get(path)
         if base_err is not None or head_err is not None:
             # A Compare patch cannot prove coverage if either immutable blob is unavailable.
             err_reason = base_err or head_err or "blob_response_too_large"
@@ -1664,30 +1567,6 @@ def materialize_v6_reassessment_diffs(
                 path := entry.get("filename"), str
             ):
                 rename_hints[path] = entry
-    if (
-        type(pull_request) is int
-        and pull_request > 0
-        and (
-            oversized
-            or compare is None
-            or (isinstance(files, list) and len(files) >= _COMPARE_MAX_FILES_THRESHOLD)
-        )
-    ):
-        rename_hints.update(
-            _fetch_pr_file_rename_hints(
-                read_client=read_client,
-                owner=owner,
-                repo=repo,
-                pull_request=pull_request,
-                expected_base_sha=base_sha,
-                expected_head_sha=head_sha,
-                event=event,
-                visibility=visibility,
-                granted_scopes=granted_scopes,
-                clock=clock,
-                verify_refs_before=True,
-            )
-        )
     diffs, _ = _build_authoritative_inventory_and_diffs(
         read_client=read_client,
         owner=owner,
@@ -1701,6 +1580,14 @@ def materialize_v6_reassessment_diffs(
         granted_scopes=granted_scopes,
         clock=clock,
         required_paths=wanted,
+        pull_request=pull_request,
+        expected_base_sha=base_sha,
+        allow_pr_files_rename_fallback=(
+            oversized
+            or compare is None
+            or (isinstance(files, list) and len(files) >= _COMPARE_MAX_FILES_THRESHOLD)
+        ),
+        fail_closed_on_pr_files_error=True,
     )
     result: dict[str, str] = {}
     for text in diffs:
@@ -2380,8 +2267,15 @@ def _merge_decision_passes(
     merged_summary: str,
     all_candidates: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, object] | None:
-    """Merge per-batch ``decision_pass`` triage receipts into one valid receipt."""
+    """Merge per-batch ``decision_pass`` triage receipts into one valid receipt.
 
+    ``kept_candidates`` aligns 1:1 with ``merged_comments`` while optional
+    ``all_candidates`` preserves the pre-selection snapshot for completeness checks.
+    """
+
+    pre_merge_all: tuple[Mapping[str, Any], ...] | None = (
+        tuple(dict(c) for c in all_candidates) if all_candidates is not None else None
+    )
     decision_passes = [
         res.decision_pass for res in batch_results if res.decision_pass is not None
     ]
@@ -2431,7 +2325,7 @@ def _merge_decision_passes(
                     candidates.append(copied)
 
     full_candidates: Sequence[Mapping[str, Any]] = (
-        list(all_candidates) if all_candidates is not None else candidates
+        pre_merge_all if pre_merge_all is not None else candidates
     )
 
     def _sum_bounded(field: str) -> int:
@@ -2817,96 +2711,6 @@ def scope_v6_batch_result_to_paths(
     )
 
 
-def _utf8_prefix(text: str, max_bytes: int) -> str:
-    if max_bytes <= 0 or not text:
-        return ""
-    encoded = text.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return text
-    return encoded[:max_bytes].decode("utf-8", errors="ignore")
-
-
-def _bound_merged_summary(
-    summaries: Sequence[str],
-    *,
-    max_bytes: int = DEFAULT_REVIEW_LIMITS.max_summary_bytes,
-    capacity_note: str = "",
-) -> str:
-    """Bound merged batch summaries within ``max_summary_bytes``."""
-
-    note_suffix = f"\n\n{capacity_note}" if capacity_note else ""
-    note_suffix_bytes = len(note_suffix.encode("utf-8"))
-    if note_suffix_bytes >= max_bytes:
-        trimmed_note = _utf8_prefix(capacity_note.strip(), max_bytes).strip()
-        return (
-            trimmed_note
-            or _utf8_prefix("Review completed.", max_bytes)
-            or "Review completed."
-        )
-
-    if not summaries:
-        base = "Review completed."
-        if len((base + note_suffix).encode("utf-8")) <= max_bytes:
-            return base + note_suffix
-        return (
-            _utf8_prefix(base + note_suffix, max_bytes).strip() or "Review completed."
-        )
-
-    if len(summaries) == 1:
-        single = summaries[0] + note_suffix
-        if len(single.encode("utf-8")) <= max_bytes:
-            return single
-    else:
-        joined = "\n\n".join(summaries) + note_suffix
-        if len(joined.encode("utf-8")) <= max_bytes:
-            return joined
-
-    total = len(summaries)
-    kept: list[str] = []
-    for candidate_summary in summaries:
-        candidate_kept = [*kept, candidate_summary]
-        omitted = total - len(candidate_kept)
-        omission_notice = (
-            f"\n\n... ({omitted} additional batch summary section(s) omitted "
-            "to fit review summary budget.)"
-            if omitted > 0
-            else ""
-        )
-        candidate_text = "\n\n".join(candidate_kept) + omission_notice + note_suffix
-        if len(candidate_text.encode("utf-8")) <= max_bytes:
-            kept = candidate_kept
-        else:
-            break
-    if kept:
-        omitted = total - len(kept)
-        omission_notice = (
-            f"\n\n... ({omitted} additional batch summary section(s) omitted "
-            "to fit review summary budget.)"
-            if omitted > 0
-            else ""
-        )
-        return "\n\n".join(kept) + omission_notice + note_suffix
-
-    trunc_suffix = (
-        "\n\n... (summary truncated to fit review summary budget.)"
-        if total == 1
-        else f"\n\n... (first summary truncated; {total - 1} additional batch summary section(s) omitted "
-        "to fit review summary budget.)"
-    ) + note_suffix
-    trunc_bytes = len(trunc_suffix.encode("utf-8"))
-    head_budget = max(0, max_bytes - trunc_bytes)
-    head = _utf8_prefix(summaries[0], head_budget).rstrip()
-    if head:
-        result = head + trunc_suffix
-        if len(result.encode("utf-8")) <= max_bytes:
-            return result
-        return _utf8_prefix(result, max_bytes).strip() or "Review completed."
-    clamped = _utf8_prefix(trunc_suffix.strip(), max_bytes).strip()
-    return (
-        clamped or _utf8_prefix("Review completed.", max_bytes) or "Review completed."
-    )
-
-
 def _merge_batch_results(
     batch_results: Sequence[ReviewResult],
     *,
@@ -2932,185 +2736,36 @@ def _merge_batch_results(
             limits=limits,
         )
 
-    seen_keys: set[tuple[str, int | None, str, str]] = set()
-    # Store (comment, decision_candidate, batch_uses_v2_decision_schema) per unique comment.
-    deduped_entries: list[tuple[ReviewComment, Mapping[str, Any] | None, bool]] = []
-    seen_proposals: set[tuple[str, str, tuple[str, ...]]] = set()
-    merged_proposals: list[LearningProposal] = []
-    seen_lifecycles: set[str] = set()
-    merged_lifecycles: list[FindingLifecycleRecord] = []
-    summaries: list[str] = []
-    all_complete = not has_unsupported
-
-    for res in batch_results:
-        if res.review_status != "complete":
-            all_complete = False
-        trimmed_summary = res.summary.strip()
-        if trimmed_summary:
-            summaries.append(trimmed_summary)
-        dp_candidates: list[object] | None = None
-        batch_is_v2 = False
-        if isinstance(res.decision_pass, Mapping):
-            batch_is_v2 = res.decision_pass.get("schema_version") == "2.0"
-            raw_dp_candidates = res.decision_pass.get("candidates")
-            if isinstance(raw_dp_candidates, list) and len(raw_dp_candidates) == len(
-                res.comments
-            ):
-                dp_candidates = raw_dp_candidates
-        for idx, comment in enumerate(res.comments):
-            key = (comment.path, comment.line, comment.side, comment.body.strip())
-            if key not in seen_keys:
-                seen_keys.add(key)
-                cand: Mapping[str, Any] | None = None
-                if dp_candidates is not None and isinstance(
-                    dp_candidates[idx], Mapping
-                ):
-                    cand = dp_candidates[idx]  # type: ignore[assignment]
-                deduped_entries.append((comment, cand, batch_is_v2))
-        for proposal in res.learning_proposals:
-            prop_key = (proposal.title.strip(), proposal.rule.strip(), proposal.scope)
-            if prop_key not in seen_proposals:
-                seen_proposals.add(prop_key)
-                merged_proposals.append(proposal)
-        for lifecycle in res.finding_lifecycles:
-            if lifecycle.fingerprint not in seen_lifecycles:
-                seen_lifecycles.add(lifecycle.fingerprint)
-                merged_lifecycles.append(lifecycle)
-
-    max_comments = limits.max_comments
-    omitted_blocking = False
-    omitted_needs_human = False
-    selected_idx_set: set[int] = set(range(len(deduped_entries)))
-    if len(deduped_entries) <= max_comments:
-        selected_entries = deduped_entries
-    else:
-        sev_order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
-
-        def _comment_tier(
-            comment: ReviewComment,
-            dp_cand: Mapping[str, Any] | None,
-            entry_is_v2: bool,
-        ) -> int:
-            is_v2_disproven = bool(
-                entry_is_v2
-                and isinstance(dp_cand, Mapping)
-                and dp_cand.get("settlement") == "disproven_verified"
-            )
-            is_settled_v2_optional = bool(
-                entry_is_v2
-                and isinstance(dp_cand, Mapping)
-                and not comment.blocks_approval
-                and not comment.needs_human
-                and comment.blocking is not None
-                and dp_cand.get("optional_by_policy") is True
-                and dp_cand.get("reason")
-                in {"optional_abstention", "optional_supported"}
-            )
-            if comment.blocks_approval and not is_v2_disproven:
-                return 0
-            if comment.needs_human or (
-                entry_is_v2 and not is_settled_v2_optional and not is_v2_disproven
-            ):
-                return 1
-            return 2
-
-        tier_of = [
-            _comment_tier(c, cand, entry_is_v2)
-            for c, cand, entry_is_v2 in deduped_entries
-        ]
-        ranked = sorted(
-            range(len(deduped_entries)),
-            key=lambda idx: (
-                tier_of[idx],
-                sev_order.get(
-                    (deduped_entries[idx][0].severity or "").strip().lower(), 4
-                ),
-                idx,
-            ),
+    try:
+        sel = select_bounded_merge_entries(
+            batch_results,
+            limits=limits,
+            has_unsupported=has_unsupported,
         )
-        selected_idx_set = set(ranked[:max_comments])
-        selected_entries = [
-            deduped_entries[i]
-            for i in range(len(deduped_entries))
-            if i in selected_idx_set
-        ]
-        omitted_blocking = any(
-            tier_of[i] == 0
-            for i in range(len(deduped_entries))
-            if i not in selected_idx_set
-        )
-        omitted_needs_human = any(
-            tier_of[i] == 1
-            for i in range(len(deduped_entries))
-            if i not in selected_idx_set
-        )
+    except ReviewInputError as exc:
+        if exc.diagnostic == "v6_batch_decision_inventory_conflict":
+            raise V6FreshAnalysisError("v6_batch_decision_inventory_conflict") from exc
+        raise
 
-    merged_comments_tuple = tuple(c for c, _, _ in selected_entries)
-    # Keep decision candidates 1:1 with merged_comments_tuple so _merge_decision_passes
-    # preserves positional candidate_id / claim_digest binding; batch completeness still
-    # checks every batch's decision_pass status, and dropped obligations fail closed below.
-    kept_decision_candidates: list[Mapping[str, Any]] = [
-        cand for _, cand, _ in selected_entries if cand is not None
-    ]
-    all_decision_candidates: list[Mapping[str, Any]] = [
-        cand for _, cand, _ in deduped_entries if cand is not None
-    ]
-
-    if len(deduped_entries) > len(selected_entries):
-        selected_fps = {
-            finding_lifecycle_for_comment(c).fingerprint for c in merged_comments_tuple
-        }
-        omitted_only_fps = {
-            finding_lifecycle_for_comment(deduped_entries[i][0]).fingerprint
-            for i in range(len(deduped_entries))
-            if i not in selected_idx_set
-        } - selected_fps
-        merged_lifecycles = [
-            lc for lc in merged_lifecycles if lc.fingerprint not in omitted_only_fps
-        ]
-    merged_lifecycles = merged_lifecycles[:max_comments]
-
-    max_props = limits.max_learning_proposals
-    max_prop_bytes = limits.max_learning_proposal_bytes
-    max_props_total = limits.max_learning_proposals_total_bytes
-    kept_proposals: list[LearningProposal] = []
-    props_bytes = 2
-    for proposal in merged_proposals:
-        if len(kept_proposals) >= max_props:
-            break
-        encoded_size = len(
-            json.dumps(
-                proposal.to_dict(),
-                sort_keys=True,
-                separators=(",", ":"),
-                ensure_ascii=False,
-            ).encode("utf-8")
-        )
-        sep = 1 if kept_proposals else 0
-        if encoded_size > max_prop_bytes:
-            continue
-        if props_bytes + sep + encoded_size > max_props_total:
-            break
-        kept_proposals.append(proposal)
-        props_bytes += sep + encoded_size
-
+    all_complete = sel.all_complete
+    merged_comments_tuple = sel.merged_comments
     capacity_note = (
         "Note: Additional required or human-decision findings exceeded the "
         "review comment limit and were omitted for capacity."
-        if (omitted_blocking or omitted_needs_human)
+        if (sel.omitted_blocking or sel.omitted_needs_human)
         else ""
     )
-    merged_summary = _bound_merged_summary(
-        summaries,
+    merged_summary = bound_merged_summary(
+        sel.summaries,
         max_bytes=limits.max_summary_bytes,
         capacity_note=capacity_note,
     )
     merged_decision_pass = _merge_decision_passes(
         batch_results,
-        kept_candidates=kept_decision_candidates,
+        kept_candidates=sel.kept_decision_candidates,
         merged_comments=merged_comments_tuple,
         merged_summary=merged_summary,
-        all_candidates=all_decision_candidates,
+        all_candidates=sel.all_decision_candidates,
     )
     if (
         merged_decision_pass is not None
@@ -3135,20 +2790,23 @@ def _merge_batch_results(
             policy_digest=verdicts[0].policy_digest,
             selected_comments_sha256=comment_selection_digest(merged_comments_tuple),
             unselected_blocking_defect=(
-                any(v.unselected_blocking_defect for v in verdicts) or omitted_blocking
+                any(v.unselected_blocking_defect for v in verdicts)
+                or sel.omitted_blocking
             ),
             unselected_human_decision=(
                 any(v.unselected_human_decision for v in verdicts)
-                or omitted_needs_human
+                or sel.omitted_needs_human
             ),
             selected_admission=comment_admission(merged_comments_tuple),
         )
 
+    # Optional advisory/proposal truncation keeps review_status complete; any dropped
+    # blocking/human obligation marks partial + capacity-exceeded to block approval.
     persistence_status: str | None = None
     if (
         any(res.persistence_status == "capacity-exceeded" for res in batch_results)
-        or omitted_blocking
-        or omitted_needs_human
+        or sel.omitted_blocking
+        or sel.omitted_needs_human
     ):
         persistence_status = "capacity-exceeded"
         all_complete = False
@@ -3171,11 +2829,11 @@ def _merge_batch_results(
         comments=merged_comments_tuple,
         provider=provider_name,
         model=model_name,
-        learning_proposals=tuple(kept_proposals),
+        learning_proposals=sel.kept_proposals,
         review_status="complete" if all_complete else "partial",
         evidence_policy=evidence_policy,
         coverage_mode=coverage_mode,
-        finding_lifecycles=tuple(merged_lifecycles),
+        finding_lifecycles=sel.merged_lifecycles,
         review_verdict=merged_verdict,
         decision_pass=merged_decision_pass,
         persistence_status=persistence_status,
@@ -3635,24 +3293,6 @@ def prepare_v6_fresh_analysis_context(
                         and fname.strip()
                     ):
                         compare_files_by_path[fname] = entry
-    if pull_request > 0 and (
-        compare_too_large or compare_json is None or compare_files_truncated
-    ):
-        compare_files_by_path.update(
-            _fetch_pr_file_rename_hints(
-                read_client=read_client,
-                owner=owner,
-                repo=repo,
-                pull_request=pull_request,
-                expected_base_sha=base_sha,
-                expected_head_sha=head_sha,
-                event=event,
-                visibility=visibility,
-                granted_scopes=granted_scopes,
-                clock=clock,
-                verify_refs_before=False,
-            )
-        )
 
     compare_diff_records_by_path: dict[str, DiffFileRecord] = {}
     if compare_files_complete:
@@ -3695,6 +3335,12 @@ def prepare_v6_fresh_analysis_context(
             visibility=visibility,
             granted_scopes=granted_scopes,
             clock=clock,
+            pull_request=pull_request,
+            expected_base_sha=base_sha,
+            allow_pr_files_rename_fallback=(
+                compare_too_large or compare_json is None or compare_files_truncated
+            ),
+            fail_closed_on_pr_files_error=False,
         )
     except ReviewInputError as exc:
         if exc.diagnostic != "v6_github_response_incomplete":

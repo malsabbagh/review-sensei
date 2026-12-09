@@ -22,6 +22,7 @@ from review_sensei_github.approval import (
     evaluate_approval_facts,
 )
 from review_sensei_github.checks import check_outcome_for_result
+from review_sensei_github.errors import GitHubHTTPError
 from review_sensei_github.v6_credential_matrix import (
     WORKFLOW_READ_ONLY_SCOPES,
     GitHubEventKind,
@@ -32,9 +33,9 @@ from review_sensei_github.v6_fresh_analysis import (
     V6FreshAnalysisContext,
     V6FreshAnalysisError,
     V6PlannedBatch,
-    _bound_merged_summary,
     _merge_and_admit_batch_results,
     _merge_batch_results,
+    _ReadOnlyAppTransport,
     _resolve_batch_inventory_budget,
     _review_result_to_unresolved_payload,
     analyze_v6_context,
@@ -47,6 +48,13 @@ from review_sensei_github.v6_fresh_analysis import (
     require_classified_review_findings,
     scope_v6_batch_result_to_paths,
 )
+from review_sensei_github.v6_large_pr_merge import (
+    PrFileRenameHintsResult,
+    _live_pr_refs_match,
+    bound_merged_summary,
+    fetch_pr_file_rename_hints,
+    select_bounded_merge_entries,
+)
 from review_sensei_github.v6_post_delivery import _reconstruct_review_envelope_details
 from review_sensei_github.v6_recovery_engine import (
     RecoveryRequest,
@@ -57,11 +65,13 @@ from review_sensei_github.v6_recovery_ledger import (
     WriterOwnershipProof,
     canonical_sha256,
 )
+from review_sensei_github.v6_transport import DualCredentialGitHubClient
 
 from review_sensei.budgets import ReviewWorkBudgets
 from review_sensei.configuration import load_configuration
 from review_sensei.context import finding_lifecycle_for_comment
 from review_sensei.convergence import resolve_review_convergence_policy
+from review_sensei.decision_diagnostics import DecisionReason
 from review_sensei.decision_provider import digest as decision_digest
 from review_sensei.diff import analyze_diff
 from review_sensei.errors import ReviewInputError
@@ -87,6 +97,7 @@ from review_sensei.providers.decision import (
     ReviewDecisionRequest,
     ReviewDecisionResponse,
 )
+from review_sensei.review_decision_exception import initialize_exception_record
 from review_sensei.review_decision_receipt import validate_decision_receipt
 from review_sensei.review_verdict import (
     ReviewVerdict,
@@ -3304,13 +3315,33 @@ class V6LargePRAndBoundedMergeTests(unittest.TestCase):
             self.assertEqual(merged_dp.review_status, "partial")
 
         with self.subTest(summary_tiny_max_bytes=True):
-            bounded = _bound_merged_summary(
+            bounded = bound_merged_summary(
                 ["A" * 100, "B" * 100],
                 max_bytes=24,
                 capacity_note="Dropped findings",
             )
             self.assertLessEqual(len(bounded.encode("utf-8")), 24)
             self.assertTrue(bounded)
+            self.assertEqual(
+                bound_merged_summary(["Anything"], max_bytes=0),
+                "",
+            )
+            bounded_10 = bound_merged_summary(["Anything"], max_bytes=10)
+            self.assertLessEqual(len(bounded_10.encode("utf-8")), 10)
+            note_only = bound_merged_summary(
+                ["Summary body"],
+                max_bytes=20,
+                capacity_note="  Leading note words here",
+            )
+            self.assertLessEqual(len(note_only.encode("utf-8")), 20)
+            self.assertTrue(note_only.lstrip().startswith("Leading"))
+            tailed = bound_merged_summary(
+                ["S0 " + ("x" * 20), "S1 " + ("y" * 200)],
+                max_bytes=120,
+                capacity_note="CapNote.",
+            )
+            self.assertLessEqual(len(tailed.encode("utf-8")), 120)
+            self.assertLess(tailed.index("CapNote."), tailed.rindex("omitted"))
 
         with self.subTest(quality="high-signal-unadmitted"):
             two_batches = tuple(
@@ -3384,6 +3415,618 @@ class V6LargePRAndBoundedMergeTests(unittest.TestCase):
                 merged_hs.review_verdict.unselected_blocking_defect
                 or merged_hs.review_verdict.unselected_human_decision
             )
+
+        with self.subTest(quality="high-signal-verdict-capacity-blocks"):
+            assert merged_verdict.review_verdict is not None
+            verdict_only = replace(
+                merged_verdict,
+                comments=(),
+                review_verdict=replace(
+                    merged_verdict.review_verdict,
+                    selected_comments_sha256=comment_selection_digest(()),
+                    selected_admission=comment_admission(()),
+                ),
+            )
+            chk_v = check_outcome_for_result(verdict_only, policy="auto-approve")
+            self.assertEqual(chk_v.conclusion, "action_required")
+            eval_v = evaluate_approval_facts(
+                approval_facts_from_result(
+                    verdict_only,
+                    enabled=True,
+                    app_authored=False,
+                    has_open_review_threads=False,
+                ),
+                coverage_uncertainty_accepted=True,
+            )
+            self.assertFalse(eval_v.approved)
+            self.assertIn("baseline-capacity-exceeded", eval_v.blockers)
+
+    def test_large_pr_skips_pr_files_without_unpaired_delete_and_add(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            _git(root, "init")
+            for idx in range(300):
+                (root / f"f_{idx:03d}.py").write_text(f"v = {idx}\n", encoding="utf-8")
+            _git(root, "add", ".")
+            _git(root, "commit", "-m", "base")
+            base_sha = _git(root, "rev-parse", "HEAD")
+
+            for idx in range(300):
+                (root / f"f_{idx:03d}.py").write_text(
+                    f"v = {idx + 1}\n", encoding="utf-8"
+                )
+            (root / "added_only.py").write_text("added = True\n", encoding="utf-8")
+            _git(root, "add", ".")
+            _git(root, "commit", "-m", "head")
+            head_sha = _git(root, "rev-parse", "HEAD")
+            base_export = _export_repo_transport(
+                root, base_sha=base_sha, head_sha=head_sha
+            )
+            compare_files = [
+                {"filename": f"f_{idx:03d}.py", "status": "modified"}
+                for idx in range(300)
+            ]
+
+            class _NoPrFilesTransport(_LargePRGitTransport):
+                def request(
+                    self,
+                    method: str,
+                    path: str,
+                    *,
+                    headers: Mapping[str, str] | None = None,
+                    body: dict[str, Any] | None = None,
+                    timeout_seconds: float | None = None,
+                ) -> tuple[int, Mapping[str, str], Any]:
+                    if "/files" in path:
+                        raise AssertionError(f"unexpected pr_files call: {path}")
+                    return super().request(
+                        method,
+                        path,
+                        headers=headers,
+                        body=body,
+                        timeout_seconds=timeout_seconds,
+                    )
+
+            for oversized in (False, True):
+                transport = _NoPrFilesTransport(
+                    commits=base_export.commits,
+                    trees=base_export.trees,
+                    blobs=base_export.blobs,
+                    pr_base_sha=base_sha,
+                    pr_head_sha=head_sha,
+                    compare_files=compare_files,
+                    pr_files=[],
+                    compare_oversized=oversized,
+                )
+                with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
+                    ctx = prepare_v6_fresh_analysis_context(
+                        owner=OWNER,
+                        repo=REPO,
+                        pull_request=PR_NUMBER,
+                        head_sha=head_sha,
+                        workflow_token_transport=transport,
+                        granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                        provider="openai-compatible",
+                        model="gpt-4o-mini",
+                        allow_custom_endpoint=True,
+                    )
+                self.assertEqual(len(ctx.inventory), 301)
+                reassessed = materialize_v6_reassessment_diffs(
+                    workflow_token_transport=transport,
+                    owner=OWNER,
+                    repo=REPO,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    required_paths=["f_000.py"],
+                    event=GitHubEventKind.PULL_REQUEST,
+                    visibility=RepositoryVisibility.PUBLIC,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    pull_request=PR_NUMBER,
+                )
+                self.assertIn("f_000.py", reassessed)
+
+    def test_pr_files_fencing_error_and_reassessment_fail_closed(self) -> None:
+        base_sha = "a" * 40
+        head_sha = "b" * 40
+
+        def _client_for(handler: Any) -> DualCredentialGitHubClient:
+            class _Tr(_GitTransport):
+                def __init__(self) -> None:
+                    super().__init__(
+                        commits={},
+                        trees={},
+                        blobs={},
+                        pr_base_sha=base_sha,
+                        pr_head_sha=head_sha,
+                        merge_base_sha=base_sha,
+                    )
+
+                def request(
+                    self,
+                    method: str,
+                    path: str,
+                    *,
+                    headers: Mapping[str, str] | None = None,
+                    body: dict[str, Any] | None = None,
+                    timeout_seconds: float | None = None,
+                ) -> tuple[int, Mapping[str, str], Any]:
+                    return handler(method, path)
+
+            return DualCredentialGitHubClient(
+                workflow_token_transport=_Tr(),
+                broker_app_transport=_ReadOnlyAppTransport(),
+            )
+
+        # Case-insensitive 40-hex match succeeds; short or non-200 fails closed.
+        upper_client = _client_for(
+            lambda _m, _p: (
+                200,
+                {},
+                {"base": {"sha": base_sha.upper()}, "head": {"sha": head_sha.upper()}},
+            )
+        )
+        self.assertTrue(
+            _live_pr_refs_match(
+                read_client=upper_client,
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                expected_base_sha=base_sha,
+                expected_head_sha=head_sha,
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PUBLIC,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                clock=lambda: 100.0,
+            )
+        )
+        self.assertFalse(
+            _live_pr_refs_match(
+                read_client=upper_client,
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                expected_base_sha="short",
+                expected_head_sha=head_sha,
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PUBLIC,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                clock=lambda: 100.0,
+            )
+        )
+        fail_client = _client_for(lambda _m, _p: (500, {}, {"message": "err"}))
+        self.assertFalse(
+            _live_pr_refs_match(
+                read_client=fail_client,
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                expected_base_sha=base_sha,
+                expected_head_sha=head_sha,
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PUBLIC,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                clock=lambda: 100.0,
+            )
+        )
+
+        # Duplicate filename inside a pr_files page fails closed as unavailable.
+        dup_client = _client_for(
+            lambda _m, path: (
+                (
+                    200,
+                    {},
+                    [
+                        {
+                            "filename": "dup.py",
+                            "status": "renamed",
+                            "previous_filename": "old.py",
+                        },
+                        {"filename": "dup.py", "status": "modified"},
+                    ],
+                )
+                if "/files" in path
+                else (200, {}, {"base": {"sha": base_sha}, "head": {"sha": head_sha}})
+            )
+        )
+        dup_res = fetch_pr_file_rename_hints(
+            read_client=dup_client,
+            owner=OWNER,
+            repo=REPO,
+            pull_request=PR_NUMBER,
+            expected_base_sha=base_sha,
+            expected_head_sha=head_sha,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            clock=lambda: 100.0,
+        )
+        self.assertEqual(
+            dup_res,
+            PrFileRenameHintsResult(
+                hints={},
+                status="unavailable",
+                diagnostic="v6_invalid_pagination_body",
+            ),
+        )
+
+        # HTTP 500 on pr_files fails closed for reassessment, degrades for fresh context.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            b_sha, h_sha, compare_files, _, base_export = self._build_large_rename_repo(
+                root
+            )
+
+            class _ErrPrFilesTransport(_LargePRGitTransport):
+                def request(
+                    self,
+                    method: str,
+                    path: str,
+                    *,
+                    headers: Mapping[str, str] | None = None,
+                    body: dict[str, Any] | None = None,
+                    timeout_seconds: float | None = None,
+                ) -> tuple[int, Mapping[str, str], Any]:
+                    if "/files" in path:
+                        raise GitHubHTTPError("pr_files failed", http_status=500)
+                    return super().request(
+                        method,
+                        path,
+                        headers=headers,
+                        body=body,
+                        timeout_seconds=timeout_seconds,
+                    )
+
+            err_transport = _ErrPrFilesTransport(
+                commits=base_export.commits,
+                trees=base_export.trees,
+                blobs=base_export.blobs,
+                pr_base_sha=b_sha,
+                pr_head_sha=h_sha,
+                compare_files=compare_files,
+                pr_files=[],
+                compare_oversized=True,
+            )
+            with self.assertRaises(ReviewInputError) as exc_info:
+                materialize_v6_reassessment_diffs(
+                    workflow_token_transport=err_transport,
+                    owner=OWNER,
+                    repo=REPO,
+                    base_sha=b_sha,
+                    head_sha=h_sha,
+                    required_paths=["new_dir/m_000.py"],
+                    event=GitHubEventKind.PULL_REQUEST,
+                    visibility=RepositoryVisibility.PUBLIC,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    pull_request=PR_NUMBER,
+                )
+            self.assertEqual(exc_info.exception.diagnostic, "v6_pr_files_scan_failed")
+
+            with (
+                mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}),
+                self.assertLogs(
+                    "review_sensei_github.v6_large_pr_merge", level="WARNING"
+                ),
+            ):
+                degraded_ctx = prepare_v6_fresh_analysis_context(
+                    owner=OWNER,
+                    repo=REPO,
+                    pull_request=PR_NUMBER,
+                    head_sha=h_sha,
+                    workflow_token_transport=err_transport,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    allow_custom_endpoint=True,
+                )
+            degraded_inv = {row["path"]: row for row in degraded_ctx.inventory}
+            self.assertEqual(degraded_inv["new_dir/m_000.py"]["status"], "added")
+
+    def test_merge_lifecycle_priority_and_v2_candidate_validation(self) -> None:
+        tight = ReviewLimits(max_comments=3)
+        carryover = tuple(
+            FindingLifecycleRecord(canonical_sha256({"carry": idx}), "fixed")
+            for idx in range(5)
+        )
+        kept_comments = tuple(
+            ReviewComment(
+                path=f"src/k_{idx}.py",
+                line=1,
+                side="RIGHT",
+                body=f"Keeping {idx}",
+                blocking=True,
+                severity="high",
+            )
+            for idx in range(3)
+        )
+        kept_lcs = tuple(
+            FindingLifecycleRecord(finding_lifecycle_for_comment(c).fingerprint, "new")
+            for c in kept_comments
+        )
+        sel = select_bounded_merge_entries(
+            (
+                ReviewResult(
+                    summary="Batch 0",
+                    comments=(kept_comments[0],),
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    finding_lifecycles=(*carryover, kept_lcs[0]),
+                    review_status="complete",
+                ),
+                ReviewResult(
+                    summary="Batch 1",
+                    comments=kept_comments[1:],
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    finding_lifecycles=kept_lcs[1:],
+                    review_status="complete",
+                ),
+            ),
+            limits=tight,
+            has_unsupported=False,
+        )
+        self.assertEqual(len(sel.merged_lifecycles), 3)
+        self.assertEqual(
+            {lc.fingerprint for lc in sel.merged_lifecycles},
+            {lc.fingerprint for lc in kept_lcs},
+        )
+
+        # Mixed v2 + no-dp batch: v2 non-Mapping candidate fails closed, and
+        # no-dp advisory comment is tiered below unsettled v2 needs_human.
+        v2_opt_comment = ReviewComment(
+            path="src/v2.py",
+            line=1,
+            side="RIGHT",
+            body="Unsettled note",
+            blocking=False,
+            needs_human=False,
+            effective_blocking=False,
+        )
+        bad_v2: Any = SimpleNamespace(
+            summary="Bad v2",
+            comments=(v2_opt_comment,),
+            learning_proposals=(),
+            finding_lifecycles=(),
+            review_status="complete",
+            decision_pass={
+                "schema_version": "2.0",
+                "candidates": ["not-a-mapping"],
+            },
+        )
+        with self.assertRaises(V6FreshAnalysisError) as exc_info:
+            _merge_batch_results(
+                (bad_v2,),
+                provider_name="openai-compatible",
+                model_name="gpt-4o-mini",
+                has_unsupported=False,
+            )
+        self.assertEqual(
+            exc_info.exception.diagnostic, "v6_batch_decision_inventory_conflict"
+        )
+
+        # Mixed v2 + no-decision-pass batch over max_comments tiers legacy entry at tier 2.
+        v2_unsettled = ReviewComment(
+            path="src/v2_unsettled.py",
+            line=1,
+            side="RIGHT",
+            body="V2 unsettled",
+            blocking=False,
+            needs_human=False,
+            effective_blocking=False,
+            severity="low",
+        )
+        legacy_low = ReviewComment(
+            path="src/legacy_low.py",
+            line=1,
+            side="RIGHT",
+            body="Legacy advisory",
+            blocking=False,
+            needs_human=False,
+            severity="low",
+        )
+        base_v2_dp = _sample_decision_pass(
+            comments=(v2_unsettled,),
+            summary="V2 batch",
+            status="incomplete",
+        )
+        v2_cand = dict(base_v2_dp["candidates"][0])
+        initialize_exception_record(v2_cand, v2_unsettled)
+        v2_dp_batch = ReviewResult(
+            summary="V2 batch",
+            comments=(v2_unsettled,),
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="partial",
+            decision_pass={
+                **base_v2_dp,
+                "schema_version": "2.0",
+                "head_sha": "b" * 40,
+                "primary_complete": True,
+                "evidence_fetch_calls": 0,
+                "evidence_fetch_bytes": 0,
+                "unprocessed_reasons": {DecisionReason.UNKNOWN.value: 1},
+                "candidates": [v2_cand],
+            },
+        )
+        legacy_batch = ReviewResult(
+            summary="Legacy batch",
+            comments=(legacy_low,),
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="complete",
+        )
+        mixed_sel = select_bounded_merge_entries(
+            (legacy_batch, v2_dp_batch),
+            limits=ReviewLimits(max_comments=1),
+            has_unsupported=False,
+        )
+        self.assertEqual(mixed_sel.merged_comments, (v2_unsettled,))
+        self.assertFalse(mixed_sel.omitted_blocking)
+        self.assertFalse(mixed_sel.omitted_needs_human)
+
+    def test_pilot_runner_mutation_sanity_bound_scales_with_adopted_count(self) -> None:
+        from review_sensei_github.v6_coordinator_client import V6CoordinatorClient
+        from review_sensei_github.v6_pilot_runner import (
+            V6PilotRunConfig,
+            V6PilotRunner,
+        )
+        from review_sensei_github.v6_recovery_engine import (
+            RecoveryCompleted,
+            TakeoverReconciliationResult,
+            V6RecoveryEngine,
+        )
+        from review_sensei_github.v6_recovery_ledger import (
+            CompletionReceiptRecord,
+            WriteIntentRecord,
+        )
+
+        from tests.test_v6_one_writer_runner import (
+            APP_ID,
+            BOT_LOGIN,
+            BOT_USER_ID,
+            HEAD_A,
+            WORKFLOW_SHA,
+            _ScriptedTransport,
+            _SimulatedCoordinatorStore,
+            _SimulatedPRSurface,
+        )
+        from tests.test_v6_one_writer_runner import (
+            OWNER as RUNNER_OWNER,
+        )
+        from tests.test_v6_one_writer_runner import (
+            PR_NUMBER as RUNNER_PR,
+        )
+        from tests.test_v6_one_writer_runner import (
+            REPO as RUNNER_REPO,
+        )
+        from tests.test_v6_one_writer_runner import (
+            REPO_ID as RUNNER_REPO_ID,
+        )
+
+        observed_bounds: list[int] = []
+        pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        coord_store = _SimulatedCoordinatorStore(pr=pr, clock=lambda: 100.0)
+        coord_client = V6CoordinatorClient(
+            base_url="https://coordinator.invalid",
+            oidc_token_provider=lambda: "oidc-jwt-token",
+            opener=coord_store.opener,
+            clock=lambda: 100.0,
+        )
+
+        def _fake_recovery_factory(adopted_effects: tuple[Any, ...]):
+            def _make_engine(*args: Any, **kwargs: Any) -> Any:
+                real_ro = V6RecoveryEngine(*args, **kwargs)
+                bound = kwargs.get("mutation_bound")
+                if bound is not None:
+                    observed_bounds.append(bound.max_writes)
+
+                fake_receipt = CompletionReceiptRecord(
+                    record_id="rcpt-1",
+                    operation_id="op-bound",
+                    writer_epoch=coord_store.lease_epoch or 1,
+                    github_effect_id=901,
+                    payload_sha256="a" * 64,
+                    completed_at="2026-12-09T00:00:00Z",
+                )
+
+                class _WrapEngine:
+                    def summarize_operation_provider_calls_read_only(
+                        self, **_kw: Any
+                    ) -> tuple[int, bool]:
+                        return 0, False
+
+                    def reconcile_takeover_read_only(
+                        self, **_kw: Any
+                    ) -> TakeoverReconciliationResult:
+                        return TakeoverReconciliationResult(
+                            reconciliation_outcome="clean_receipts",
+                            adopted_effects=adopted_effects,
+                            unsubmitted_intents=(),
+                            pending_unresolved_results=(),
+                            owner_lineage=(),
+                            unresolved_holds=(),
+                            completed_operations=(),
+                            reconciliation_evidence={
+                                "old_generation": 1,
+                                "intent_resolutions": [],
+                            },
+                            blocker=None,
+                        )
+
+                    def recover_or_execute(
+                        self, req: Any, **_kw: Any
+                    ) -> RecoveryCompleted:
+                        return RecoveryCompleted(
+                            operation_id=req.operation_id,
+                            pr_head_sha=req.pr_head_sha,
+                            receipt=fake_receipt,
+                            github_effect_id=901,
+                            reconciled_from_existing_effect=False,
+                            used_pr_resident_result=False,
+                        )
+
+                    def __getattr__(self, name: str) -> Any:
+                        return getattr(real_ro, name)
+
+                return _WrapEngine()
+
+            return _make_engine
+
+        dummy_intent = WriteIntentRecord(
+            record_id="int-1",
+            operation_id="op-prior",
+            writer_epoch=1,
+            pr_head_sha=HEAD_A,
+            effect_kind="pr_review_publish",
+            payload_sha256="b" * 64,
+            target_digest="c" * 64,
+            generation=1,
+            target_location="/repos/octo/repo/pulls/12/reviews",
+        )
+
+        # Case 1: IDLE slot -> adopted_count = 0 -> max_writes == 512.
+        runner = V6PilotRunner(
+            coordinator=coord_client,
+            workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+            app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
+            clock=lambda: 100.0,
+        )
+        cfg = V6PilotRunConfig(
+            owner=RUNNER_OWNER,
+            repo=RUNNER_REPO,
+            repository_id=RUNNER_REPO_ID,
+            pull_request=RUNNER_PR,
+            head_sha=HEAD_A,
+            operation_id="op-bound-0",
+            run_id=5002,
+            workflow_sha=WORKFLOW_SHA,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        with mock.patch(
+            "review_sensei_github.v6_pilot_runner.V6RecoveryEngine",
+            side_effect=_fake_recovery_factory(()),
+        ):
+            runner.run(cfg)
+        self.assertEqual(observed_bounds[-1], 512)
+
+        # Case 2: RECONCILING takeover with 3 adopted effects -> 518.
+        coord_store.pr = None
+        coord_store.state = "RECONCILING"
+        coord_store.token_cleared = True
+        coord_store.generation = 1
+        coord_store.lease_epoch = 1
+        coord_store.owner_head_sha = HEAD_A
+        with mock.patch(
+            "review_sensei_github.v6_pilot_runner.V6RecoveryEngine",
+            side_effect=_fake_recovery_factory(
+                ((dummy_intent, 1), (dummy_intent, 2), (dummy_intent, 3))
+            ),
+        ):
+            runner.run(replace(cfg, operation_id="op-bound-3"))
+        self.assertEqual(observed_bounds[-1], 518)
 
 
 if __name__ == "__main__":
