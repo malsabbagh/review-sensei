@@ -2782,7 +2782,7 @@ class V6PilotRunner:
                 mutation_bound=MutationSanityBound(
                     max_writes=max(
                         DEFAULT_MUTATION_SANITY_MAX_WRITES,
-                        128 + (adopted_count * 2),
+                        512 + (adopted_count * 2),
                     )
                 ),
             )

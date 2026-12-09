@@ -27,6 +27,7 @@ from review_sensei_github.v6_fresh_analysis import (
     V6FreshAnalysisContext,
     V6FreshAnalysisError,
     V6PlannedBatch,
+    _merge_and_admit_batch_results,
     _merge_batch_results,
     _resolve_batch_inventory_budget,
     _review_result_to_unresolved_payload,
@@ -35,10 +36,12 @@ from review_sensei_github.v6_fresh_analysis import (
     execute_v6_batch,
     finalize_v6_fresh_analysis_result,
     format_batch_inventory_instructions,
+    materialize_v6_reassessment_diffs,
     prepare_v6_fresh_analysis_context,
     require_classified_review_findings,
     scope_v6_batch_result_to_paths,
 )
+from review_sensei_github.v6_post_delivery import _reconstruct_review_envelope_details
 from review_sensei_github.v6_recovery_engine import (
     RecoveryRequest,
     _plan_review_and_detail_comments,
@@ -81,6 +84,7 @@ from review_sensei.providers.decision import (
 from review_sensei.review_decision_receipt import validate_decision_receipt
 from review_sensei.review_verdict import (
     ReviewVerdict,
+    bind_review_verdict,
     comment_admission,
     comment_selection_digest,
 )
@@ -2617,6 +2621,535 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
         )
         assert other_instructions is not None
         self.assertNotIn("<prior-finding-history", other_instructions)
+
+
+class _LargePRGitTransport(_GitTransport):
+    """Git transport simulating >=300-file /compare truncation and paginated /pulls/files."""
+
+    def __init__(
+        self,
+        *,
+        commits: Mapping[str, Mapping[str, Any]],
+        trees: Mapping[tuple[str, bool], Mapping[str, Any]],
+        blobs: Mapping[str, bytes],
+        pr_base_sha: str,
+        pr_head_sha: str,
+        compare_files: list[dict[str, Any]],
+        pr_files: list[dict[str, Any]],
+        compare_oversized: bool = False,
+        head_sha_sequence: list[str] | None = None,
+    ) -> None:
+        super().__init__(
+            commits=commits,
+            trees=trees,
+            blobs=blobs,
+            pr_base_sha=pr_base_sha,
+            pr_head_sha=pr_head_sha,
+            merge_base_sha=pr_base_sha,
+        )
+        self.compare_files = list(compare_files)
+        self.pr_files = list(pr_files)
+        self.compare_oversized = compare_oversized
+        self.head_sha_sequence = list(head_sha_sequence) if head_sha_sequence else None
+        self.pr_metadata_calls = 0
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        body: dict[str, Any] | None = None,
+        timeout_seconds: float | None = None,
+    ) -> tuple[int, Mapping[str, str], Any]:
+        parsed = urlsplit(path)
+        qs = parse_qs(parsed.query)
+
+        if parsed.path == f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}":
+            idx = self.pr_metadata_calls
+            self.pr_metadata_calls += 1
+            head_sha = (
+                self.head_sha_sequence[min(idx, len(self.head_sha_sequence) - 1)]
+                if self.head_sha_sequence
+                else self.pr_head_sha
+            )
+            return (
+                200,
+                {},
+                {
+                    "number": PR_NUMBER,
+                    "title": "Large PR fidelity test",
+                    "state": "open",
+                    "head": {"sha": head_sha},
+                    "base": {"sha": self.pr_base_sha, "repo": {"id": REPO_ID}},
+                },
+            )
+
+        if parsed.path.startswith(f"/repos/{OWNER}/{REPO}/compare/"):
+            page = int(qs.get("page", ["1"])[0])
+            if self.compare_oversized and page == 1:
+                return 422, {}, {"message": "Compare too large"}
+            if page == 2:
+                return 200, {}, {"merge_base_commit": {"sha": self.merge_base_sha}}
+            return (
+                200,
+                {},
+                {
+                    "merge_base_commit": {"sha": self.merge_base_sha},
+                    "files": self.compare_files,
+                },
+            )
+
+        if parsed.path == f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/files":
+            per_page = int(qs.get("per_page", ["100"])[0])
+            page = int(qs.get("page", ["1"])[0])
+            start = (page - 1) * per_page
+            end = start + per_page
+            slice_items = self.pr_files[start:end]
+            resp_headers: dict[str, str] = {}
+            if end < len(self.pr_files):
+                next_url = (
+                    f"https://api.github.com/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/files"
+                    f"?per_page={per_page}&page={page + 1}"
+                )
+                resp_headers["Link"] = f'<{next_url}>; rel="next"'
+            return 200, resp_headers, slice_items
+
+        return super().request(
+            method,
+            path,
+            headers=headers,
+            body=body,
+            timeout_seconds=timeout_seconds,
+        )
+
+
+class V6LargePRAndBoundedMergeTests(unittest.TestCase):
+    def _build_large_rename_repo(
+        self, root: Path
+    ) -> tuple[str, str, list[dict[str, Any]], list[dict[str, Any]], _GitTransport]:
+        _git(root, "init")
+        (root / "old_dir").mkdir()
+        for idx in range(300):
+            (root / f"f_{idx:03d}.py").write_text(f"val_{idx} = 1\n", encoding="utf-8")
+        for idx in range(5):
+            (root / "old_dir" / f"m_{idx:03d}.py").write_text(
+                "".join(f"line_{line_no} = {line_no}\n" for line_no in range(12))
+                + f"target = {idx}\n",
+                encoding="utf-8",
+            )
+        _git(root, "add", ".")
+        _git(root, "commit", "-m", "base")
+        base_sha = _git(root, "rev-parse", "HEAD")
+
+        (root / "new_dir").mkdir()
+        for idx in range(300):
+            (root / f"f_{idx:03d}.py").write_text(f"val_{idx} = 2\n", encoding="utf-8")
+        for idx in range(5):
+            old_p = root / "old_dir" / f"m_{idx:03d}.py"
+            new_p = root / "new_dir" / f"m_{idx:03d}.py"
+            old_p.unlink()
+            new_p.write_text(
+                "".join(f"line_{line_no} = {line_no}\n" for line_no in range(12))
+                + f"target = {idx + 100}\n",
+                encoding="utf-8",
+            )
+        _git(root, "add", "-A")
+        _git(root, "commit", "-m", "head")
+        head_sha = _git(root, "rev-parse", "HEAD")
+
+        base_export = _export_repo_transport(root, base_sha=base_sha, head_sha=head_sha)
+        compare_files = [
+            {
+                "filename": f"f_{idx:03d}.py",
+                "status": "modified",
+                "patch": f"@@ -1 +1 @@\n-val_{idx} = 1\n+val_{idx} = 2",
+            }
+            for idx in range(300)
+        ]
+        pr_files = [
+            *compare_files,
+            *(
+                {
+                    "filename": f"new_dir/m_{idx:03d}.py",
+                    "previous_filename": f"old_dir/m_{idx:03d}.py",
+                    "status": "renamed",
+                }
+                for idx in range(5)
+            ),
+        ]
+        return base_sha, head_sha, compare_files, pr_files, base_export
+
+    def test_large_pr_over_300_files_pairs_edited_renames_via_pr_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            base_sha, head_sha, compare_files, pr_files, base_export = (
+                self._build_large_rename_repo(root)
+            )
+            for label, oversized in (("truncated_compare", False), ("oversized", True)):
+                with self.subTest(mode=label):
+                    transport = _LargePRGitTransport(
+                        commits=base_export.commits,
+                        trees=base_export.trees,
+                        blobs=base_export.blobs,
+                        pr_base_sha=base_sha,
+                        pr_head_sha=head_sha,
+                        compare_files=compare_files,
+                        pr_files=pr_files,
+                        compare_oversized=oversized,
+                    )
+                    with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
+                        ctx = prepare_v6_fresh_analysis_context(
+                            owner=OWNER,
+                            repo=REPO,
+                            pull_request=PR_NUMBER,
+                            head_sha=head_sha,
+                            workflow_token_transport=transport,
+                            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                            provider="openai-compatible",
+                            model="gpt-4o-mini",
+                            allow_custom_endpoint=True,
+                        )
+
+                    inv_by_path = {row["path"]: row for row in ctx.inventory}
+                    self.assertEqual(len(inv_by_path), 305)
+                    for idx in range(5):
+                        new_path = f"new_dir/m_{idx:03d}.py"
+                        old_path = f"old_dir/m_{idx:03d}.py"
+                        self.assertIn(new_path, inv_by_path)
+                        self.assertNotIn(old_path, inv_by_path)
+                        self.assertEqual(inv_by_path[new_path]["status"], "renamed")
+                        self.assertEqual(
+                            inv_by_path[new_path]["previous_path"], old_path
+                        )
+                    all_aliases = {
+                        a for b in ctx.planned_batches for a in b.alias_paths
+                    }
+                    self.assertTrue(
+                        {f"old_dir/m_{idx:03d}.py" for idx in range(5)}.issubset(
+                            all_aliases
+                        )
+                    )
+
+                    reassessed = materialize_v6_reassessment_diffs(
+                        workflow_token_transport=transport,
+                        owner=OWNER,
+                        repo=REPO,
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        required_paths=["new_dir/m_000.py"],
+                        event=GitHubEventKind.PULL_REQUEST,
+                        visibility=RepositoryVisibility.PUBLIC,
+                        granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                        pull_request=PR_NUMBER,
+                    )
+                    self.assertIn("new_dir/m_000.py", reassessed)
+                    self.assertIn(
+                        "diff --git a/old_dir/m_000.py b/new_dir/m_000.py",
+                        reassessed["new_dir/m_000.py"],
+                    )
+
+    def test_large_pr_pr_files_mid_scan_head_change_discards_hints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            base_sha, head_sha, compare_files, pr_files, base_export = (
+                self._build_large_rename_repo(root)
+            )
+            transport = _LargePRGitTransport(
+                commits=base_export.commits,
+                trees=base_export.trees,
+                blobs=base_export.blobs,
+                pr_base_sha=base_sha,
+                pr_head_sha=head_sha,
+                compare_files=compare_files,
+                pr_files=pr_files,
+                head_sha_sequence=[head_sha, "f" * 40],
+            )
+            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
+                ctx = prepare_v6_fresh_analysis_context(
+                    owner=OWNER,
+                    repo=REPO,
+                    pull_request=PR_NUMBER,
+                    head_sha=head_sha,
+                    workflow_token_transport=transport,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    allow_custom_endpoint=True,
+                )
+
+            inv_by_path = {row["path"]: row for row in ctx.inventory}
+            self.assertEqual(inv_by_path["new_dir/m_000.py"]["status"], "added")
+            self.assertEqual(inv_by_path["old_dir/m_000.py"]["status"], "removed")
+
+    def test_merge_batch_results_bounds_summary_proposals_and_advisory_comment_overflow(
+        self,
+    ) -> None:
+        batch_results: list[ReviewResult] = []
+        prop_idx = 0
+        adv_idx = 0
+        for batch_num in range(40):
+            batch_comments: list[ReviewComment] = []
+            batch_lifecycles: list[FindingLifecycleRecord] = []
+            b_comment = ReviewComment(
+                path=f"src/mod_{batch_num}.py",
+                line=10,
+                side="RIGHT",
+                body=f"Blocking defect {batch_num}",
+                blocking=True,
+                severity="high",
+            )
+            batch_comments.append(b_comment)
+            batch_lifecycles.append(
+                FindingLifecycleRecord(
+                    finding_lifecycle_for_comment(b_comment).fingerprint, "new"
+                )
+            )
+
+            if batch_num < 20:
+                h_comment = ReviewComment(
+                    path=f"src/mod_{batch_num}.py",
+                    line=20,
+                    side="RIGHT",
+                    body=f"Needs human check {batch_num}",
+                    blocking=False,
+                    needs_human=True,
+                    severity="medium",
+                )
+                batch_comments.append(h_comment)
+                batch_lifecycles.append(
+                    FindingLifecycleRecord(
+                        finding_lifecycle_for_comment(h_comment).fingerprint, "new"
+                    )
+                )
+
+            advisory_count = 7 if batch_num < 10 else 6
+            for _ in range(advisory_count):
+                a_comment = ReviewComment(
+                    path=f"src/adv_{adv_idx}.py",
+                    line=30,
+                    side="RIGHT",
+                    body=f"Optional note {adv_idx}",
+                    blocking=False,
+                    severity="low",
+                )
+                batch_comments.append(a_comment)
+                batch_lifecycles.append(
+                    FindingLifecycleRecord(
+                        finding_lifecycle_for_comment(a_comment).fingerprint, "new"
+                    )
+                )
+                adv_idx += 1
+
+            batch_proposals = tuple(
+                LearningProposal(
+                    title=f"Proposal {prop_idx + offset}",
+                    rule=f"Rule {prop_idx + offset}",
+                    scope=("src/**",),
+                )
+                for offset in range(3)
+            )
+            prop_idx += 3
+
+            batch_results.append(
+                ReviewResult(
+                    summary=f"Batch {batch_num:03d}: " + ("summary text " * 90),
+                    comments=tuple(batch_comments),
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    learning_proposals=batch_proposals,
+                    finding_lifecycles=tuple(batch_lifecycles),
+                    review_status="complete",
+                )
+            )
+
+        merged = _merge_batch_results(
+            batch_results,
+            provider_name="openai-compatible",
+            model_name="gpt-4o-mini",
+            has_unsupported=False,
+        )
+        self.assertLessEqual(
+            len(merged.summary.encode("utf-8")),
+            DEFAULT_REVIEW_LIMITS.max_summary_bytes,
+        )
+        self.assertIn("omitted to fit review summary budget", merged.summary)
+        self.assertEqual(len(merged.comments), DEFAULT_REVIEW_LIMITS.max_comments)
+        self.assertEqual(
+            sum(1 for c in merged.comments if c.blocks_approval),
+            40,
+        )
+        self.assertEqual(
+            sum(1 for c in merged.comments if c.needs_human),
+            20,
+        )
+        self.assertLessEqual(
+            len(merged.finding_lifecycles), DEFAULT_REVIEW_LIMITS.max_comments
+        )
+        self.assertEqual(
+            len(merged.learning_proposals),
+            DEFAULT_REVIEW_LIMITS.max_learning_proposals,
+        )
+        self.assertEqual(merged.review_status, "complete")
+        self.assertIsNone(merged.persistence_status)
+
+        payloads, _ = _review_result_to_unresolved_payload(merged, diff_sha256="a" * 64)
+        reconstructed, has_envelope, _, _ = _reconstruct_review_envelope_details(
+            payloads
+        )
+        self.assertTrue(has_envelope)
+        self.assertEqual(len(reconstructed.comments), 250)
+
+    def test_merge_batch_results_over_250_blocking_obligations_fails_closed(
+        self,
+    ) -> None:
+        all_comments = tuple(
+            ReviewComment(
+                path=f"src/blk_{idx}.py",
+                line=5,
+                side="RIGHT",
+                body=f"Required fix {idx}",
+                blocking=True,
+                severity="high",
+            )
+            for idx in range(260)
+        )
+        batches = [
+            ReviewResult(
+                summary=f"Batch {idx}",
+                comments=all_comments[idx * 130 : (idx + 1) * 130],
+                provider="openai-compatible",
+                model="gpt-4o-mini",
+                review_status="complete",
+            )
+            for idx in range(2)
+        ]
+
+        with self.subTest(quality="current"):
+            merged = _merge_batch_results(
+                batches,
+                provider_name="openai-compatible",
+                model_name="gpt-4o-mini",
+                has_unsupported=False,
+            )
+            self.assertEqual(len(merged.comments), 250)
+            self.assertEqual(merged.review_status, "partial")
+            self.assertEqual(merged.persistence_status, "capacity-exceeded")
+
+        with self.subTest(quality="high-signal-pre-admitted"):
+            policy = resolve_review_convergence_policy(quality="high-signal")
+            verdict_batches = []
+            for idx in range(2):
+                admitted_comments = tuple(
+                    ReviewComment(
+                        path=f"src/blk_{idx * 130 + j}.py",
+                        line=5,
+                        side="RIGHT",
+                        body=f"Verified blocker {idx * 130 + j}",
+                        blocking=True,
+                        severity="high",
+                        effective_blocking=True,
+                        needs_human=False,
+                    )
+                    for j in range(130)
+                )
+                verdict_batches.append(
+                    bind_review_verdict(
+                        ReviewResult(
+                            summary=f"Admitted batch {idx}",
+                            comments=admitted_comments,
+                            provider="openai-compatible",
+                            model="gpt-4o-mini",
+                            review_status="complete",
+                        ),
+                        policy=policy,
+                    )
+                )
+            merged_verdict = _merge_batch_results(
+                verdict_batches,
+                provider_name="openai-compatible",
+                model_name="gpt-4o-mini",
+                has_unsupported=False,
+            )
+            self.assertEqual(len(merged_verdict.comments), 250)
+            self.assertIsNotNone(merged_verdict.review_verdict)
+            assert merged_verdict.review_verdict is not None
+            self.assertTrue(merged_verdict.review_verdict.unselected_blocking_defect)
+
+        with self.subTest(quality="high-signal-unadmitted"):
+            two_batches = tuple(
+                V6PlannedBatch(
+                    batch_id=f"batch-{i:03d}-" + ("a" * 12),
+                    diff_text="",
+                    diff_sha256="a" * 64,
+                    prompt_bytes=100,
+                    paths=tuple(
+                        f"src/blk_{idx}.py" for idx in range(i * 130, (i + 1) * 130)
+                    ),
+                    primary_hunk_ids=(f"h-{i}",),
+                    parent_hunk_ids=(f"h-{i}",),
+                )
+                for i in range(2)
+            )
+            ctx = V6FreshAnalysisContext(
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                pr_title="High-signal overflow test",
+                base_sha="a" * 40,
+                merge_base_sha="a" * 40,
+                head_sha="b" * 40,
+                inventory_sha256="c" * 64,
+                inventory=tuple(
+                    {"path": f"src/blk_{idx}.py", "disposition": "text"}
+                    for idx in range(260)
+                ),
+                non_text_changes=(),
+                policy_digest="d" * 64,
+                configuration_digest="e" * 64,
+                max_provider_calls=8,
+                planned_batches=two_batches,
+                all_expected_hunk_ids=("h-0", "h-1"),
+                sub_hunks_by_parent={},
+                combined_diff_sha256="f" * 64,
+                provider_name="openai-compatible",
+                model_name="gpt-4o-mini",
+                service=SimpleNamespace(),
+                review_quality="high-signal",
+                changed_lines={
+                    f"src/blk_{idx}.py": frozenset({1}) for idx in range(260)
+                },
+            )
+            unadmitted_batches = [
+                ReviewResult(
+                    summary=f"Batch {i}",
+                    comments=tuple(
+                        ReviewComment(
+                            path=f"src/blk_{idx}.py",
+                            line=1,
+                            side="RIGHT",
+                            body=f"High impact {idx}",
+                            blocking=True,
+                            severity="high",
+                        )
+                        for idx in range(i * 130, (i + 1) * 130)
+                    ),
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    review_status="complete",
+                )
+                for i in range(2)
+            ]
+            merged_hs = _merge_and_admit_batch_results(ctx, unadmitted_batches)
+            self.assertEqual(len(merged_hs.comments), 250)
+            self.assertIsNotNone(merged_hs.review_verdict)
+            assert merged_hs.review_verdict is not None
+            self.assertTrue(
+                merged_hs.review_verdict.unselected_blocking_defect
+                or merged_hs.review_verdict.unselected_human_decision
+            )
 
 
 if __name__ == "__main__":

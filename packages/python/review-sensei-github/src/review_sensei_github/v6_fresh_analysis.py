@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import heapq
+import json
 import logging
 import os
 import subprocess
@@ -134,7 +135,11 @@ from review_sensei.validation import (
     DEFAULT_TOTAL_WORK_MAX_PROVIDER_CALLS,
 )
 
-from .errors import GitHubHTTPError, GitHubResponseTooLargeError
+from .errors import (
+    GitHubHTTPError,
+    GitHubHTTPRateLimitError,
+    GitHubResponseTooLargeError,
+)
 from .publication import finding_instance_marker, finding_marker
 from .v6_batch_progress import (
     BatchProgress,
@@ -174,6 +179,11 @@ from .v6_finding_history import (
     verified_diff_renames,
 )
 from .v6_finding_targets import FindingTarget, FindingTargets
+from .v6_pagination import (
+    NoProgressGuard,
+    PaginatedRecord,
+    StabilityVerifiedPaginator,
+)
 from .v6_prior_finding_verification import (
     MAX_VERIFICATION_PROMPT_BYTES,
     MAX_VERIFICATION_RESPONSE_BYTES,
@@ -998,6 +1008,152 @@ def _fetch_compare_and_merge_base(
     return merge_base_sha, None, compare_too_large
 
 
+def _live_pr_refs_match(
+    *,
+    read_client: DualCredentialGitHubClient,
+    owner: str,
+    repo: str,
+    pull_request: int,
+    expected_base_sha: str,
+    expected_head_sha: str,
+    event: GitHubEventKind,
+    visibility: RepositoryVisibility,
+    granted_scopes: Collection[str],
+    clock: Callable[[], float],
+) -> bool:
+    resp = read_client.execute(
+        "pr_metadata",
+        method="GET",
+        path=f"/repos/{owner}/{repo}/pulls/{pull_request}",
+        event=event,
+        visibility=visibility,
+        granted_scopes=granted_scopes,
+        credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
+        now_epoch=clock(),
+    )
+    if resp.status != 200 or not isinstance(resp.body, Mapping):
+        return False
+    head = resp.body.get("head")
+    base = resp.body.get("base")
+    return (
+        isinstance(head, Mapping)
+        and head.get("sha") == expected_head_sha
+        and isinstance(base, Mapping)
+        and base.get("sha") == expected_base_sha
+    )
+
+
+def _fetch_pr_file_rename_hints(
+    *,
+    read_client: DualCredentialGitHubClient,
+    owner: str,
+    repo: str,
+    pull_request: int,
+    expected_base_sha: str,
+    expected_head_sha: str,
+    event: GitHubEventKind,
+    visibility: RepositoryVisibility,
+    granted_scopes: Collection[str],
+    clock: Callable[[], float],
+    verify_refs_before: bool = False,
+) -> dict[str, Mapping[str, Any]]:
+    """Fetch slim ``pr_files`` rename hints fenced to the verified ``(base, head)``."""
+
+    if pull_request <= 0:
+        return {}
+    try:
+        if verify_refs_before and not _live_pr_refs_match(
+            read_client=read_client,
+            owner=owner,
+            repo=repo,
+            pull_request=pull_request,
+            expected_base_sha=expected_base_sha,
+            expected_head_sha=expected_head_sha,
+            event=event,
+            visibility=visibility,
+            granted_scopes=granted_scopes,
+            clock=clock,
+        ):
+            return {}
+
+        def _record_extractor(body: Any) -> tuple[PaginatedRecord, ...]:
+            if not isinstance(body, Sequence) or isinstance(
+                body, (str, bytes, bytearray)
+            ):
+                raise ReviewInputError(
+                    "expected JSON array body for pr_files page",
+                    diagnostic="v6_invalid_pagination_body",
+                )
+            records: list[PaginatedRecord] = []
+            for item in body:
+                if not isinstance(item, Mapping):
+                    raise ReviewInputError(
+                        "expected mapping entries in pr_files page",
+                        diagnostic="v6_invalid_pagination_body",
+                    )
+                fname = item.get("filename")
+                if not isinstance(fname, str) or fname == "":
+                    raise ReviewInputError(
+                        "pr_files entry missing non-empty filename",
+                        diagnostic="v6_invalid_pagination_body",
+                    )
+                rec_id = hashlib.sha256(
+                    fname.encode("utf-8", errors="surrogatepass")
+                ).hexdigest()
+                slim: dict[str, Any] = {
+                    "filename": fname,
+                    "status": item.get("status"),
+                }
+                prev = item.get("previous_filename")
+                if isinstance(prev, str) and prev:
+                    slim["previous_filename"] = prev
+                records.append(PaginatedRecord.from_payload(rec_id, slim))
+            return tuple(records)
+
+        page_res = StabilityVerifiedPaginator(read_client).scan_rest(
+            endpoint_id="pr_files",
+            path=f"/repos/{owner}/{repo}/pulls/{pull_request}/files?per_page=100",
+            event=event,
+            visibility=visibility,
+            granted_scopes=granted_scopes,
+            progress_guard=NoProgressGuard(
+                operation_id=f"v6:pr_files:{pull_request}:{expected_head_sha[:12]}"
+            ),
+            record_extractor=_record_extractor,
+            phase_name="pr_files_scan",
+            now_epoch=clock(),
+        )
+        if not _live_pr_refs_match(
+            read_client=read_client,
+            owner=owner,
+            repo=repo,
+            pull_request=pull_request,
+            expected_base_sha=expected_base_sha,
+            expected_head_sha=expected_head_sha,
+            event=event,
+            visibility=visibility,
+            granted_scopes=granted_scopes,
+            clock=clock,
+        ):
+            return {}
+    except GitHubHTTPRateLimitError:
+        raise
+    except (GitHubResponseTooLargeError, GitHubHTTPError, ReviewInputError):
+        return {}
+
+    hints: dict[str, Mapping[str, Any]] = {}
+    for rec in page_res.records:
+        payload = rec.payload
+        if (
+            isinstance(payload, Mapping)
+            and str(payload.get("status") or "") == "renamed"
+            and isinstance(payload.get("previous_filename"), str)
+            and payload["previous_filename"]
+        ):
+            hints[str(payload["filename"])] = payload
+    return hints
+
+
 def _fetch_complete_tree(
     *,
     read_client: DualCredentialGitHubClient,
@@ -1228,7 +1384,8 @@ def _build_authoritative_inventory_and_diffs(
 
     # Pair renames with edits only when trees prove old_p was removed and new_p was added.
     modified_rename_pairs: dict[str, str] = {}
-    for new_p, compare_meta in compare_files_by_path.items():
+    for new_p in sorted(compare_files_by_path):
+        compare_meta = compare_files_by_path[new_p]
         if str(compare_meta.get("status") or "") != "renamed":
             continue
         prev = compare_meta.get("previous_filename")
@@ -1466,6 +1623,7 @@ def materialize_v6_reassessment_diffs(
     event: GitHubEventKind,
     visibility: RepositoryVisibility,
     granted_scopes: Collection[str],
+    pull_request: int | None = None,
     clock: Callable[[], float] = time.time,
 ) -> dict[str, str]:
     """Rebuild only pending paths from the same immutable inputs as a fresh review."""
@@ -1491,12 +1649,36 @@ def materialize_v6_reassessment_diffs(
     # cannot establish completeness; the exact text comes from both Git blobs.
     rename_hints: dict[str, Mapping[str, Any]] = {}
     files = compare.get("files") if compare is not None and not oversized else None
-    if isinstance(files, list) and len(files) < _COMPARE_MAX_FILES_THRESHOLD:
+    if isinstance(files, list):
         for entry in files:
             if isinstance(entry, Mapping) and isinstance(
                 path := entry.get("filename"), str
             ):
                 rename_hints[path] = entry
+    if (
+        type(pull_request) is int
+        and pull_request > 0
+        and (
+            oversized
+            or compare is None
+            or (isinstance(files, list) and len(files) >= _COMPARE_MAX_FILES_THRESHOLD)
+        )
+    ):
+        rename_hints.update(
+            _fetch_pr_file_rename_hints(
+                read_client=read_client,
+                owner=owner,
+                repo=repo,
+                pull_request=pull_request,
+                expected_base_sha=base_sha,
+                expected_head_sha=head_sha,
+                event=event,
+                visibility=visibility,
+                granted_scopes=granted_scopes,
+                clock=clock,
+                verify_refs_before=True,
+            )
+        )
     diffs, _ = _build_authoritative_inventory_and_diffs(
         read_client=read_client,
         owner=owner,
@@ -2621,6 +2803,72 @@ def scope_v6_batch_result_to_paths(
     )
 
 
+def _bound_merged_summary(
+    summaries: Sequence[str],
+    *,
+    max_bytes: int = DEFAULT_REVIEW_LIMITS.max_summary_bytes,
+) -> str:
+    """Bound merged batch summaries within ``max_summary_bytes``."""
+
+    if not summaries:
+        return "Review completed."
+    if len(summaries) == 1:
+        single = summaries[0]
+        if len(single.encode("utf-8")) <= max_bytes:
+            return single
+    joined = "\n\n".join(summaries)
+    if len(joined.encode("utf-8")) <= max_bytes:
+        return joined
+
+    total = len(summaries)
+    kept: list[str] = []
+    for candidate_summary in summaries:
+        candidate_kept = [*kept, candidate_summary]
+        omitted = total - len(candidate_kept)
+        notice = (
+            f"\n\n... ({omitted} additional batch summary section(s) omitted "
+            "to fit review summary budget.)"
+            if omitted > 0
+            else ""
+        )
+        candidate_text = "\n\n".join(candidate_kept) + notice
+        if len(candidate_text.encode("utf-8")) <= max_bytes:
+            kept = candidate_kept
+        else:
+            break
+    if kept:
+        omitted = total - len(kept)
+        notice = (
+            f"\n\n... ({omitted} additional batch summary section(s) omitted "
+            "to fit review summary budget.)"
+        )
+        return "\n\n".join(kept) + notice
+
+    fallback_notice = (
+        "\n\n... (summary truncated to fit review summary budget.)"
+        if total == 1
+        else f"\n\n... ({total - 1} additional batch summary section(s) omitted "
+        "to fit review summary budget.)"
+    )
+    notice_bytes = len(fallback_notice.encode("utf-8"))
+    head_budget = max(0, max_bytes - notice_bytes)
+    head = (
+        summaries[0]
+        .encode("utf-8")[:head_budget]
+        .decode("utf-8", errors="ignore")
+        .rstrip()
+    )
+    if head:
+        return head + fallback_notice
+    return (
+        fallback_notice.strip()
+        .encode("utf-8")[:max_bytes]
+        .decode("utf-8", errors="ignore")
+        .strip()
+        or "Review completed."
+    )
+
+
 def _merge_batch_results(
     batch_results: Sequence[ReviewResult],
     *,
@@ -2628,7 +2876,7 @@ def _merge_batch_results(
     model_name: str | None,
     has_unsupported: bool,
 ) -> ReviewResult:
-    """Deterministically deduplicate findings, proposals, and decision/verdict state across batches."""
+    """Deterministically deduplicate and bound findings, proposals, and decision/verdict state across batches."""
 
     if not batch_results:
         summary = (
@@ -2645,8 +2893,7 @@ def _merge_batch_results(
         )
 
     seen_keys: set[tuple[str, int | None, str, str]] = set()
-    merged_comments: list[ReviewComment] = []
-    kept_decision_candidates: list[Mapping[str, Any]] = []
+    deduped_entries: list[tuple[ReviewComment, Mapping[str, Any] | None]] = []
     seen_proposals: set[tuple[str, str, tuple[str, ...]]] = set()
     merged_proposals: list[LearningProposal] = []
     seen_lifecycles: set[str] = set()
@@ -2671,11 +2918,12 @@ def _merge_batch_results(
             key = (comment.path, comment.line, comment.side, comment.body.strip())
             if key not in seen_keys:
                 seen_keys.add(key)
-                merged_comments.append(comment)
-                if dp_candidates is not None:
-                    cand = dp_candidates[idx]
-                    if isinstance(cand, Mapping):
-                        kept_decision_candidates.append(cand)
+                cand: Mapping[str, Any] | None = None
+                if dp_candidates is not None and isinstance(
+                    dp_candidates[idx], Mapping
+                ):
+                    cand = dp_candidates[idx]  # type: ignore[assignment]
+                deduped_entries.append((comment, cand))
         for proposal in res.learning_proposals:
             prop_key = (proposal.title.strip(), proposal.rule.strip(), proposal.scope)
             if prop_key not in seen_proposals:
@@ -2686,14 +2934,118 @@ def _merge_batch_results(
                 seen_lifecycles.add(lifecycle.fingerprint)
                 merged_lifecycles.append(lifecycle)
 
-    merged_summary = (
-        summaries[0]
-        if len(summaries) == 1
-        else "\n\n".join(summaries)
-        if summaries
-        else "Review completed."
+    is_v2_decision = any(
+        isinstance(res.decision_pass, Mapping)
+        and res.decision_pass.get("schema_version") == "2.0"
+        for res in batch_results
     )
-    merged_comments_tuple = tuple(merged_comments)
+    max_comments = DEFAULT_REVIEW_LIMITS.max_comments
+    omitted_blocking = False
+    omitted_needs_human = False
+    if len(deduped_entries) <= max_comments:
+        selected_entries = deduped_entries
+        selected_idx_set = set(range(len(deduped_entries)))
+    else:
+        sev_order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+
+        def _comment_tier(
+            comment: ReviewComment, dp_cand: Mapping[str, Any] | None
+        ) -> int:
+            is_v2_disproven = bool(
+                is_v2_decision
+                and isinstance(dp_cand, Mapping)
+                and dp_cand.get("settlement") == "disproven_verified"
+            )
+            is_settled_v2_optional = bool(
+                is_v2_decision
+                and isinstance(dp_cand, Mapping)
+                and not comment.blocks_approval
+                and not comment.needs_human
+                and comment.blocking is not None
+                and dp_cand.get("optional_by_policy") is True
+                and dp_cand.get("reason")
+                in {"optional_abstention", "optional_supported"}
+            )
+            if comment.blocks_approval and not is_v2_disproven:
+                return 0
+            if comment.needs_human or (
+                is_v2_decision and not is_settled_v2_optional and not is_v2_disproven
+            ):
+                return 1
+            return 2
+
+        tier_of = [_comment_tier(c, cand) for c, cand in deduped_entries]
+        ranked = sorted(
+            range(len(deduped_entries)),
+            key=lambda idx: (
+                tier_of[idx],
+                sev_order.get(
+                    (deduped_entries[idx][0].severity or "").strip().lower(), 4
+                ),
+                idx,
+            ),
+        )
+        selected_idx_set = set(ranked[:max_comments])
+        selected_entries = [
+            deduped_entries[i]
+            for i in range(len(deduped_entries))
+            if i in selected_idx_set
+        ]
+        omitted_blocking = any(
+            tier_of[i] == 0
+            for i in range(len(deduped_entries))
+            if i not in selected_idx_set
+        )
+        omitted_needs_human = any(
+            tier_of[i] == 1
+            for i in range(len(deduped_entries))
+            if i not in selected_idx_set
+        )
+
+    merged_comments_tuple = tuple(c for c, _ in selected_entries)
+    kept_decision_candidates: list[Mapping[str, Any]] = [
+        cand for _, cand in selected_entries if cand is not None
+    ]
+
+    if len(deduped_entries) > len(selected_entries):
+        selected_fps = {
+            finding_lifecycle_for_comment(c).fingerprint for c in merged_comments_tuple
+        }
+        omitted_only_fps = {
+            finding_lifecycle_for_comment(deduped_entries[i][0]).fingerprint
+            for i in range(len(deduped_entries))
+            if i not in selected_idx_set
+        } - selected_fps
+        merged_lifecycles = [
+            lc for lc in merged_lifecycles if lc.fingerprint not in omitted_only_fps
+        ]
+    merged_lifecycles = merged_lifecycles[:max_comments]
+
+    max_props = DEFAULT_REVIEW_LIMITS.max_learning_proposals
+    max_prop_bytes = DEFAULT_REVIEW_LIMITS.max_learning_proposal_bytes
+    max_props_total = DEFAULT_REVIEW_LIMITS.max_learning_proposals_total_bytes
+    kept_proposals: list[LearningProposal] = []
+    props_bytes = 2
+    for proposal in merged_proposals:
+        if len(kept_proposals) >= max_props:
+            break
+        encoded_size = len(
+            json.dumps(
+                proposal.to_dict(),
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode("utf-8")
+        )
+        sep = 1 if kept_proposals else 0
+        if encoded_size > max_prop_bytes:
+            continue
+        if props_bytes + sep + encoded_size > max_props_total:
+            break
+        kept_proposals.append(proposal)
+        props_bytes += sep + encoded_size
+
+    merged_summary = _bound_merged_summary(summaries)
     merged_decision_pass = _merge_decision_passes(
         batch_results,
         kept_candidates=kept_decision_candidates,
@@ -2722,14 +3074,22 @@ def _merge_batch_results(
         merged_verdict = ReviewVerdict(
             policy_digest=verdicts[0].policy_digest,
             selected_comments_sha256=comment_selection_digest(merged_comments_tuple),
-            unselected_blocking_defect=any(
-                v.unselected_blocking_defect for v in verdicts
+            unselected_blocking_defect=(
+                any(v.unselected_blocking_defect for v in verdicts) or omitted_blocking
             ),
-            unselected_human_decision=any(
-                v.unselected_human_decision for v in verdicts
+            unselected_human_decision=(
+                any(v.unselected_human_decision for v in verdicts)
+                or omitted_needs_human
             ),
             selected_admission=comment_admission(merged_comments_tuple),
         )
+
+    persistence_status: str | None = None
+    if any(res.persistence_status == "capacity-exceeded" for res in batch_results) or (
+        merged_verdict is None and (omitted_blocking or omitted_needs_human)
+    ):
+        persistence_status = "capacity-exceeded"
+        all_complete = False
 
     evidence_policy = (
         "confirmed"
@@ -2749,13 +3109,14 @@ def _merge_batch_results(
         comments=merged_comments_tuple,
         provider=provider_name,
         model=model_name,
-        learning_proposals=tuple(merged_proposals),
+        learning_proposals=tuple(kept_proposals),
         review_status="complete" if all_complete else "partial",
         evidence_policy=evidence_policy,
         coverage_mode=coverage_mode,
         finding_lifecycles=tuple(merged_lifecycles),
         review_verdict=merged_verdict,
         decision_pass=merged_decision_pass,
+        persistence_status=persistence_status,
     )
 
 
@@ -3184,14 +3545,12 @@ def prepare_v6_fresh_analysis_context(
 
     compare_files_by_path: dict[str, Mapping[str, Any]] = {}
     compare_files_complete = False
+    raw_compare_files: Any = None
     if not compare_too_large and compare_json is not None:
-        raw_files = compare_json.get("files")
-        if (
-            isinstance(raw_files, list)
-            and len(raw_files) < _COMPARE_MAX_FILES_THRESHOLD
-        ):
-            all_have_patch = True
-            for entry in raw_files:
+        raw_compare_files = compare_json.get("files")
+        if isinstance(raw_compare_files, list):
+            all_have_patch = len(raw_compare_files) < _COMPARE_MAX_FILES_THRESHOLD
+            for entry in raw_compare_files:
                 if not isinstance(entry, Mapping):
                     all_have_patch = False
                     continue
@@ -3202,6 +3561,30 @@ def prepare_v6_fresh_analysis_context(
                 if not isinstance(patch, str) or not patch.strip():
                     all_have_patch = False
             compare_files_complete = all_have_patch
+    need_pr_file_rename_hints = pull_request > 0 and (
+        compare_too_large
+        or compare_json is None
+        or (
+            isinstance(raw_compare_files, list)
+            and len(raw_compare_files) >= _COMPARE_MAX_FILES_THRESHOLD
+        )
+    )
+    if need_pr_file_rename_hints:
+        compare_files_by_path.update(
+            _fetch_pr_file_rename_hints(
+                read_client=read_client,
+                owner=owner,
+                repo=repo,
+                pull_request=pull_request,
+                expected_base_sha=base_sha,
+                expected_head_sha=head_sha,
+                event=event,
+                visibility=visibility,
+                granted_scopes=granted_scopes,
+                clock=clock,
+                verify_refs_before=False,
+            )
+        )
 
     compare_diff_records_by_path: dict[str, DiffFileRecord] = {}
     if compare_files_complete:
@@ -4220,6 +4603,19 @@ def _merge_and_admit_batch_results(
         )
         for batch, res in zip(context.planned_batches, batch_results, strict=True)
     )
+    if context.review_quality == "high-signal" and any(
+        res.review_verdict is None for res in scoped_batch_results
+    ):
+        unique_comments = {
+            (c.path, c.line, c.side, c.body.strip())
+            for res in scoped_batch_results
+            for c in res.comments
+        }
+        if len(unique_comments) > DEFAULT_REVIEW_LIMITS.max_comments:
+            scoped_batch_results = tuple(
+                _admit_primary_for_current_policy(context, res)
+                for res in scoped_batch_results
+            )
 
     merged_result = _merge_batch_results(
         scoped_batch_results,
