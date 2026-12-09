@@ -745,6 +745,249 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         )
         self.assertEqual(recon_cmd_only.blocker, "unresolved_durable_hold")
 
+    def test_takeover_recovers_orphaned_batch_dispatch_on_new_head_or_rescan_only(
+        self,
+    ) -> None:
+        slot_key = build_v6_slot_key(
+            host="github.com",
+            app_id=APP_ID,
+            installation_id=INSTALLATION_ID,
+            base_repo_id=REPO_ID,
+            pr_number=PR_NUMBER,
+        )
+        old_op = f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A[:12]}:pr_review_publish"
+
+        def build_pr(
+            *,
+            include_owner: bool = True,
+            plan_sha_override: str | None = None,
+            prompt_sha_override: str | None = None,
+            duplicate_dispatch: bool = False,
+            conflicting_attempt: bool = False,
+        ) -> _SimulatedPRSurface:
+            pr = _SimulatedPRSurface(head_sha=HEAD_A)
+            if include_owner:
+                pr.add_comment(
+                    format_v6_record_marker(
+                        _make_owner_record(
+                            slot_key=slot_key,
+                            operation_id=old_op,
+                            generation=1,
+                            lease_epoch=1,
+                            pr_head_sha=HEAD_A,
+                        )
+                    ),
+                    is_app=True,
+                )
+            plan, plan_sha, prompts = _build_batch_plan(
+                operation_id=old_op,
+                head_sha=HEAD_A,
+                batch_ids=("batch-000-111111111111", "batch-003-d12e65e78278"),
+            )
+            pr.add_comment(format_v6_record_marker(plan), is_app=True)
+            completed = BatchOutputRecord(
+                record_id=f"batch-output:{old_op}:{HEAD_A[:12]}:batch-000-111111111111:1",
+                operation_id=old_op,
+                batch_id="batch-000-111111111111",
+                plan_sha256=plan_sha,
+                hunk_ids_reviewed=("src/batch-000-111111111111.py#h0",),
+                findings=(),
+                summary="Batch 0 clean.",
+                provider="fixture",
+                model="fixture-model",
+                review_status="complete",
+                attempt=1,
+                provider_calls=1,
+            )
+            pr.add_comment(format_v6_record_marker(completed), is_app=True)
+            orphan_dispatch = BatchDispatchRecord(
+                record_id=f"batch-dispatch:{old_op}:batch-003-d12e65e78278:1",
+                operation_id=old_op,
+                generation=1,
+                batch_id="batch-003-d12e65e78278",
+                attempt=1,
+                plan_sha256=plan_sha_override or plan_sha,
+                prompt_sha256=prompt_sha_override or prompts["batch-003-d12e65e78278"],
+            )
+            pr.add_comment(format_v6_record_marker(orphan_dispatch), is_app=True)
+            if duplicate_dispatch:
+                pr.add_comment(
+                    format_v6_record_marker(
+                        BatchDispatchRecord(
+                            record_id=f"batch-dispatch:{old_op}:batch-003-d12e65e78278:1:dup",
+                            operation_id=old_op,
+                            generation=1,
+                            batch_id="batch-003-d12e65e78278",
+                            attempt=1,
+                            plan_sha256=plan_sha,
+                            prompt_sha256="2" * 64,
+                        )
+                    ),
+                    is_app=True,
+                )
+            if conflicting_attempt:
+                pr.add_comment(
+                    format_v6_record_marker(
+                        BatchAttemptRecord(
+                            record_id=f"batch-attempt:{old_op}:{HEAD_A[:12]}:batch-003-d12e65e78278:1",
+                            operation_id=old_op,
+                            batch_id="batch-003-d12e65e78278",
+                            attempt=1,
+                            plan_sha256=plan_sha,
+                            status="failed",
+                            provider_calls=1,
+                            diagnostic="v6_secret_in_ledger",
+                        )
+                    ),
+                    is_app=True,
+                )
+            check_op = f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A[:12]}:check"
+            check_sha = canonical_sha256({"conclusion": "action_required"})
+            pr.add_comment(
+                format_v6_record_marker(
+                    WriteIntentRecord(
+                        record_id=f"intent:{check_op}:1",
+                        operation_id=check_op,
+                        writer_epoch=1,
+                        pr_head_sha=HEAD_A,
+                        effect_kind="check_run",
+                        payload_sha256=check_sha,
+                        target_digest=check_sha,
+                        generation=1,
+                        target_location=f"/repos/{OWNER}/{REPO}/check-runs",
+                    )
+                ),
+                is_app=True,
+            )
+            pr.add_comment(
+                format_v6_record_marker(
+                    CompletionReceiptRecord(
+                        record_id=f"receipt:{check_op}:1",
+                        operation_id=check_op,
+                        writer_epoch=1,
+                        github_effect_id=5001,
+                        payload_sha256=check_sha,
+                        completed_at="2026-12-09T01:31:39Z",
+                    )
+                ),
+                is_app=True,
+            )
+            return pr
+
+        negative_cases = [
+            (
+                "same_op_retry_stays_held",
+                build_pr(),
+                {
+                    "current_head_sha": HEAD_B,
+                    "operation_id": old_op,
+                    "fresh_pull_request_review": True,
+                },
+            ),
+            (
+                "same_head_non_rescan_stays_held",
+                build_pr(),
+                {
+                    "current_head_sha": HEAD_A,
+                    "operation_id": f"v6:{REPO_ID}:{PR_NUMBER}:command:2003",
+                    "fresh_pull_request_review": False,
+                    "allow_same_head_rescan": False,
+                },
+            ),
+            (
+                "different_head_non_fresh_stays_held",
+                build_pr(),
+                {
+                    "current_head_sha": HEAD_B,
+                    "operation_id": f"v6:{REPO_ID}:{PR_NUMBER}:command:2004",
+                    "fresh_pull_request_review": False,
+                    "allow_same_head_rescan": False,
+                },
+            ),
+            (
+                "tampered_plan_sha_stays_held",
+                build_pr(plan_sha_override="0" * 64),
+                {
+                    "current_head_sha": HEAD_B,
+                    "operation_id": f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_B[:12]}:pr_review_publish",
+                    "fresh_pull_request_review": True,
+                },
+            ),
+            (
+                "tampered_prompt_sha_stays_held",
+                build_pr(prompt_sha_override="1" * 64),
+                {
+                    "current_head_sha": HEAD_B,
+                    "operation_id": f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_B[:12]}:pr_review_publish",
+                    "fresh_pull_request_review": True,
+                },
+            ),
+            (
+                "missing_attested_owner_stays_held",
+                build_pr(include_owner=False),
+                {
+                    "current_head_sha": HEAD_B,
+                    "operation_id": f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_B[:12]}:pr_review_publish",
+                    "fresh_pull_request_review": True,
+                },
+            ),
+            (
+                "conflicting_duplicate_dispatch_stays_held",
+                build_pr(duplicate_dispatch=True),
+                {
+                    "current_head_sha": HEAD_B,
+                    "operation_id": f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_B[:12]}:pr_review_publish",
+                    "fresh_pull_request_review": True,
+                },
+            ),
+            (
+                "unheld_attempt_conflict_stays_held",
+                build_pr(conflicting_attempt=True),
+                {
+                    "current_head_sha": HEAD_B,
+                    "operation_id": f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_B[:12]}:pr_review_publish",
+                    "fresh_pull_request_review": True,
+                },
+            ),
+        ]
+        for label, pr_neg, kwargs in negative_cases:
+            with self.subTest(case=label):
+                recon = self._reconcile_takeover(
+                    pr_neg,
+                    slot_key=slot_key,
+                    old_generation=1,
+                    old_lease_epoch=1,
+                    **kwargs,
+                )
+                self.assertEqual(recon.blocker, "ambiguous_batch_inference_outcome")
+
+        recon_fresh = self._reconcile_takeover(
+            build_pr(),
+            slot_key=slot_key,
+            current_head_sha=HEAD_B,
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_B[:12]}:pr_review_publish",
+            old_generation=1,
+            old_lease_epoch=1,
+            fresh_pull_request_review=True,
+        )
+        self.assertIsNone(recon_fresh.blocker)
+        self.assertEqual(recon_fresh.reconciliation_outcome, "clean_receipts")
+        self.assertEqual(len(recon_fresh.completed_operations), 1)
+
+        recon_rescan = self._reconcile_takeover(
+            build_pr(),
+            slot_key=slot_key,
+            current_head_sha=HEAD_A,
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:rescan:2005",
+            old_generation=1,
+            old_lease_epoch=1,
+            fresh_pull_request_review=True,
+            allow_same_head_rescan=True,
+        )
+        self.assertIsNone(recon_rescan.blocker)
+        self.assertEqual(recon_rescan.reconciliation_outcome, "clean_receipts")
+        self.assertEqual(len(recon_rescan.completed_operations), 1)
+
     def test_pilot_runner_review_remaining_resolves_holdless_v6_lease_hold_via_owner_anchor(
         self,
     ) -> None:
@@ -1631,6 +1874,72 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
         self.assertFalse(self.pr.review_threads[0]["isResolved"])
         self.assertEqual(self.pr.check_runs[:-1], old_checks)
         self.assertEqual(self.pr.check_runs[-1]["head_sha"], self.new_head)
+
+    def test_batch_output_redacts_secret_patterns_in_llm_prose_before_ledger_write(
+        self,
+    ) -> None:
+        token_like = "ghs" + "_test_token_12345"
+        self.provider.complete.return_value = ProviderResponse(
+            (
+                '{"summary":"Observed literal '
+                + token_like
+                + ' in test fixture.","comments":[{"path":"count.py","line":1,'
+                '"body":"Fixture assigns '
+                + token_like
+                + ' directly.","blocking":false,"severity":"low",'
+                '"category":"maintainability"}]}'
+            ),
+            "fixture",
+        )
+        rc, outcome = self.push(self.old_head)
+        self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
+        outputs = self.records(BatchOutputRecord)
+        self.assertEqual(len(outputs), 1)
+        self.assertNotIn(token_like, outputs[0].summary)
+        self.assertIn("[REDACTED]", outputs[0].summary)
+        self.assertEqual(len(outputs[0].findings), 1)
+        self.assertIn("[REDACTED]", str(outputs[0].findings[0]["body"]))
+        for comment in self.pr.comments:
+            self.assertNotIn(token_like, comment["body"])
+
+    def test_v6_secret_in_ledger_key_persists_accounted_failed_attempt_and_hold(
+        self,
+    ) -> None:
+        from review_sensei_github import v6_fresh_analysis as _fa
+
+        self.provider.complete.return_value = ProviderResponse(
+            (
+                '{"summary":"Checked.","comments":[{"path":"count.py","line":1,'
+                '"body":"Finding to serialize.","blocking":false,"severity":"low",'
+                '"category":"maintainability"}]}'
+            ),
+            "fixture",
+        )
+
+        def _poison_finding(comment: ReviewComment) -> dict[str, object]:
+            row = _fa.serialize_v6_finding(comment)
+            row["workflow_github_token"] = "forbidden-field-value"
+            return row
+
+        with patch(
+            "review_sensei_github.v6_recovery_engine.serialize_v6_finding",
+            side_effect=_poison_finding,
+        ):
+            rc_hold, held = self.push(self.old_head)
+        self.assertEqual(
+            (rc_hold, held["status"], held["diagnostic"]),
+            (1, "hold", "v6_secret_in_ledger"),
+            held,
+        )
+        self.assertEqual(self.records(BatchOutputRecord), [])
+        (attempt,) = self.records(BatchAttemptRecord)
+        self.assertEqual(attempt.status, "failed")
+        self.assertEqual(attempt.diagnostic, "v6_secret_in_ledger")
+        (hold,) = self.records(DurableHoldRecord)
+        self.assertEqual(hold.reason_code, "v6_secret_in_ledger")
+
+        rc_fresh, fresh = self.push(self.new_head)
+        self.assertEqual((rc_fresh, fresh["status"]), (0, "completed"), fresh)
 
     def test_fresh_head_after_deadline_holds_when_broker_fence_reports_old_head(self):
         old_hold = self.stop_at_deadline()

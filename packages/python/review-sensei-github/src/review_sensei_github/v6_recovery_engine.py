@@ -33,6 +33,7 @@ from review_sensei.bounded_evidence import (
 from review_sensei.configuration import default_configuration
 from review_sensei.diff import DiffFileRecord, analyze_diff
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
+from review_sensei.models import ReviewResult
 from review_sensei.outcomes import (
     DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS,
     RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING,
@@ -642,6 +643,7 @@ _ANALYSIS_STOP_HOLD_REASON_CODES = frozenset(
         "review_provider_call_budget_exhausted",
         "v6_batch_continuation_unverified",
         "v6_batch_inference_failed",
+        "v6_secret_in_ledger",
         "v6_event_binding_invalid",
         "provider_failed",
         "invalid_provider_output",
@@ -696,6 +698,38 @@ class _CollectedLedger:
     batch_attempts: tuple[BatchAttemptRecord, ...] = ()
     batch_outputs: tuple[BatchOutputRecord, ...] = ()
     malformed_app_markers: tuple[tuple[int | None, str], ...] = ()
+
+    def verified_plan_and_prompts(
+        self, *, operation_id: str, pr_head_sha: str
+    ) -> tuple[BatchPlanRecord, str, dict[str, str]] | None:
+        """Return the unique verified batch plan, digest, and prompt digests or ``None``."""
+
+        plans = [
+            p
+            for p in self.batch_plans
+            if p.operation_id == operation_id and p.pr_head_sha == pr_head_sha
+        ]
+        for manifest in self.batch_plan_manifests:
+            if (
+                manifest.operation_id == operation_id
+                and manifest.pr_head_sha == pr_head_sha
+            ):
+                try:
+                    plans.append(
+                        reconstruct_split_batch_plan(
+                            manifest_rec=manifest, plan_parts=self.batch_plan_parts
+                        )
+                    )
+                except ReviewInputError:
+                    return None
+        if not plans or any(p != plans[0] for p in plans):
+            return None
+        plan = plans[0]
+        plan_sha = canonical_sha256(record_to_dict(plan))
+        prompts = {b["batch_id"]: canonical_sha256(dict(b)) for b in plan.batches}
+        if len(prompts) != len(plan.batches):
+            return None
+        return plan, plan_sha, prompts
 
     def _confirmed_batch_attempts(
         self,
@@ -794,31 +828,13 @@ class _CollectedLedger:
             return False
         if hold.reason_code in _ACCOUNTED_UNVERIFIED_BATCH_HOLD_REASONS:
             return self._accounted_unverified_batch_hold(hold)
-        plans = [
-            p
-            for p in self.batch_plans
-            if p.operation_id == hold.operation_id and p.pr_head_sha == hold.pr_head_sha
-        ]
-        for manifest in self.batch_plan_manifests:
-            if (
-                manifest.operation_id == hold.operation_id
-                and manifest.pr_head_sha == hold.pr_head_sha
-            ):
-                try:
-                    plans.append(
-                        reconstruct_split_batch_plan(
-                            manifest_rec=manifest, plan_parts=self.batch_plan_parts
-                        )
-                    )
-                except ReviewInputError:
-                    return False
-        if not plans or any(p != plans[0] for p in plans):
+        plan_info = self.verified_plan_and_prompts(
+            operation_id=hold.operation_id,
+            pr_head_sha=hold.pr_head_sha,
+        )
+        if plan_info is None:
             return False
-        plan = plans[0]
-        plan_sha = canonical_sha256(record_to_dict(plan))
-        prompts = {b["batch_id"]: canonical_sha256(dict(b)) for b in plan.batches}
-        if len(prompts) != len(plan.batches):
-            return False
+        plan, plan_sha, prompts = plan_info
         dispatched: dict[tuple[str, int], BatchDispatchRecord] = {}
         for d in self.batch_dispatches:
             if d.operation_id != hold.operation_id or d.generation != hold.generation:
@@ -1281,6 +1297,48 @@ def _normalize_hold_blocker(
     if isinstance(raw_code, str) and _HOLD_BLOCKER_CODE_RE.fullmatch(raw_code):
         return raw_code
     return default
+
+
+def _redact_json_strings(value: Any) -> Any:
+    """Redact secret-like token patterns from string values while preserving dict keys."""
+
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, Mapping):
+        return {k: _redact_json_strings(v) for k, v in value.items()}
+    if isinstance(value, tuple):
+        return tuple(_redact_json_strings(item) for item in value)
+    if isinstance(value, list):
+        return [_redact_json_strings(item) for item in value]
+    return value
+
+
+def _redact_batch_result_secrets(batch_res: ReviewResult) -> ReviewResult:
+    """Scrub token-like substrings from LLM prose before persisting batch output."""
+
+    return replace(
+        batch_res,
+        summary=redact_secrets(batch_res.summary),
+        comments=tuple(
+            replace(
+                c,
+                body=redact_secrets(c.body),
+                symbol=redact_secrets(c.symbol) if c.symbol is not None else None,
+                defect_kind=(
+                    redact_secrets(c.defect_kind) if c.defect_kind is not None else None
+                ),
+                evidence_id=(
+                    redact_secrets(c.evidence_id) if c.evidence_id is not None else None
+                ),
+            )
+            for c in batch_res.comments
+        ),
+        decision_pass=(
+            _redact_json_strings(batch_res.decision_pass)
+            if batch_res.decision_pass is not None
+            else None
+        ),
+    )
 
 
 # Qualify the missing result with the tracker's confirmed dispatch count. This
@@ -6367,6 +6425,62 @@ class V6RecoveryEngine:
                 witnessed[key] = None
             else:
                 witnessed[key] = charge if confirmed else None
+
+        def _orphaned_dispatch_superseded_by_new_review(d: BatchDispatchRecord) -> bool:
+            if (
+                expected_app_id is None
+                or current_head_sha is None
+                or d.operation_id == operation_id
+                or not (fresh_pull_request_review or allow_same_head_rescan)
+                or (d.operation_id, d.plan_sha256, d.batch_id, d.attempt) in witnessed
+                or any(
+                    other != d
+                    and other.operation_id == d.operation_id
+                    and other.generation == d.generation
+                    and other.batch_id == d.batch_id
+                    and other.attempt == d.attempt
+                    for other in collected.batch_dispatches
+                )
+            ):
+                return False
+            matching_owners = [
+                o
+                for o in validated_owners
+                if o.slot_key == slot_key
+                and o.generation == effective_old_gen
+                and (old_lease_epoch is None or o.lease_epoch == old_lease_epoch)
+                and (
+                    o.operation_id == d.operation_id
+                    or (
+                        (m := _COMMAND_OWNER_OPERATION_RE.fullmatch(o.operation_id))
+                        is not None
+                        and d.operation_id
+                        == f"{m.group(1)}:{o.pr_head_sha[:12]}:pr_review_publish"
+                    )
+                )
+            ]
+            if len(matching_owners) != 1:
+                return False
+            old_owner = matching_owners[0]
+            if not (
+                (
+                    fresh_pull_request_review
+                    and old_owner.pr_head_sha != current_head_sha
+                )
+                or allow_same_head_rescan
+            ):
+                return False
+            plan_info = collected.verified_plan_and_prompts(
+                operation_id=d.operation_id,
+                pr_head_sha=old_owner.pr_head_sha,
+            )
+            if plan_info is None:
+                return False
+            _, plan_sha, prompts = plan_info
+            return d.plan_sha256 == plan_sha and d.prompt_sha256 == prompts.get(
+                d.batch_id
+            )
+
         pending_dispatches = tuple(
             d
             for d in collected.batch_dispatches
@@ -6374,6 +6488,7 @@ class V6RecoveryEngine:
             and d.operation_id not in superseded_analysis_operations
             and witnessed.get((d.operation_id, d.plan_sha256, d.batch_id, d.attempt))
             is None
+            and not _orphaned_dispatch_superseded_by_new_review(d)
         )
         pending_deferred_intents: list[str] = []
         prior_ops = {
@@ -8876,89 +8991,110 @@ class V6RecoveryEngine:
                     batch_id=b.batch_id,
                     diff_text=b.diff_text,
                 )
+                batch_res = _redact_batch_result_secrets(batch_res)
                 incomplete_batches.pop(b.batch_id, None)
                 batch_results_by_id[b.batch_id] = batch_res
 
                 serialized_findings = tuple(
                     serialize_v6_finding(c) for c in batch_res.comments
                 )
-                output_rec = BatchOutputRecord(
-                    record_id=(
-                        f"batch-output:{scoped_request.operation_id}:"
-                        f"{context.head_sha[:12]}:{input_digest}:{b.batch_id}:{attempt}"
-                    ),
-                    operation_id=scoped_request.operation_id,
-                    batch_id=b.batch_id,
-                    plan_sha256=plan_sha256,
-                    hunk_ids_reviewed=b.primary_hunk_ids,
-                    findings=serialized_findings,
-                    summary=batch_res.summary,
-                    provider=batch_res.provider,
-                    model=batch_res.model,
-                    review_status=batch_res.review_status,
-                    attempt=attempt,
-                    provider_calls=batch_calls,
-                    decision_pass=batch_res.decision_pass,
-                )
+                partitioned_mode = False
+                candidate_bparts: list[ResultPartRecord] = []
+                b_manifest: dict[str, Any] = {}
+                b_sha = ""
                 try:
-                    format_v6_record_comment(output_rec)
-                except V6LedgerIntegrityError as marker_exc:
-                    if marker_exc.diagnostic != "v6_marker_too_large":
+                    output_rec = BatchOutputRecord(
+                        record_id=(
+                            f"batch-output:{scoped_request.operation_id}:"
+                            f"{context.head_sha[:12]}:{input_digest}:{b.batch_id}:{attempt}"
+                        ),
+                        operation_id=scoped_request.operation_id,
+                        batch_id=b.batch_id,
+                        plan_sha256=plan_sha256,
+                        hunk_ids_reviewed=b.primary_hunk_ids,
+                        findings=serialized_findings,
+                        summary=batch_res.summary,
+                        provider=batch_res.provider,
+                        model=batch_res.model,
+                        review_status=batch_res.review_status,
+                        attempt=attempt,
+                        provider_calls=batch_calls,
+                        decision_pass=batch_res.decision_pass,
+                    )
+                    try:
+                        format_v6_record_comment(output_rec)
+                    except V6LedgerIntegrityError as marker_exc:
+                        if marker_exc.diagnostic != "v6_marker_too_large":
+                            raise
+                        partitioned_mode = True
+                        # Partition large batch output losslessly into ResultPartRecords <= 64 KiB.
+                        b_binding = _evidence_binding_for_request(
+                            scoped_request, pr_head_sha=context.head_sha
+                        )
+                        b_env: dict[str, Any] = {
+                            "summary": batch_res.summary,
+                            "findings": _to_json_compatible(serialized_findings),
+                        }
+                        if batch_res.decision_pass is not None:
+                            b_env["decision_pass"] = _to_json_compatible(
+                                dict(batch_res.decision_pass)
+                            )
+                        b_sha = canonical_sha256(b_env)
+                        raw_bparts = partition_evidence(
+                            b_env,
+                            binding=b_binding,
+                            item_count=len(serialized_findings),
+                        )
+                        b_storage_ids = tuple(
+                            _partition_storage_id(
+                                idx_p,
+                                f"batch-part:{scoped_request.operation_id}:{context.head_sha[:12]}:{input_digest}:{b.batch_id}:{idx_p:03d}",
+                            )
+                            for idx_p in range(len(raw_bparts))
+                        )
+                        b_manifest = evidence_manifest(
+                            b_env,
+                            binding=b_binding,
+                            item_count=len(serialized_findings),
+                            parts=raw_bparts,
+                            storage_ids=b_storage_ids,
+                        )
+                        for idx_p, part_d in enumerate(raw_bparts):
+                            payload_copy = dict(part_d)
+                            if idx_p == 0:
+                                payload_copy["_batch_manifest"] = b_manifest
+                            part_rid = (
+                                f"batch-part:{scoped_request.operation_id}:"
+                                f"{context.head_sha[:12]}:{input_digest}:{b.batch_id}:{idx_p:03d}"
+                            )
+                            bp_rec = ResultPartRecord(
+                                record_id=part_rid,
+                                operation_id=scoped_request.operation_id,
+                                pr_head_sha=context.head_sha,
+                                payload_sha256=b_sha,
+                                part_index=idx_p,
+                                part_count=len(raw_bparts),
+                                part_sha256=canonical_sha256(payload_copy),
+                                part_payload=payload_copy,
+                            )
+                            format_v6_record_comment(bp_rec)
+                            candidate_bparts.append(bp_rec)
+                except V6LedgerIntegrityError as secret_exc:
+                    if secret_exc.diagnostic != "v6_secret_in_ledger":
                         raise
-                    # Partition large batch output losslessly into ResultPartRecords <= 64 KiB.
-                    b_binding = _evidence_binding_for_request(
-                        scoped_request, pr_head_sha=context.head_sha
+                    batch_results_by_id.pop(b.batch_id, None)
+                    terminal = _persist_incomplete_attempt(
+                        attempt_status="failed",
+                        attempt_calls=batch_calls,
+                        attempt_diag="v6_secret_in_ledger",
+                        run_calls=calls_started_this_run,
+                        total_calls=known_op_calls,
+                        total_unknown=op_calls_unknown,
                     )
-                    b_env: dict[str, Any] = {
-                        "summary": batch_res.summary,
-                        "findings": _to_json_compatible(serialized_findings),
-                    }
-                    if batch_res.decision_pass is not None:
-                        b_env["decision_pass"] = _to_json_compatible(
-                            dict(batch_res.decision_pass)
-                        )
-                    b_sha = canonical_sha256(b_env)
-                    raw_bparts = partition_evidence(
-                        b_env,
-                        binding=b_binding,
-                        item_count=len(serialized_findings),
-                    )
-                    b_storage_ids = tuple(
-                        _partition_storage_id(
-                            idx_p,
-                            f"batch-part:{scoped_request.operation_id}:{context.head_sha[:12]}:{input_digest}:{b.batch_id}:{idx_p:03d}",
-                        )
-                        for idx_p in range(len(raw_bparts))
-                    )
-                    b_manifest = evidence_manifest(
-                        b_env,
-                        binding=b_binding,
-                        item_count=len(serialized_findings),
-                        parts=raw_bparts,
-                        storage_ids=b_storage_ids,
-                    )
-                    candidate_bparts: list[ResultPartRecord] = []
-                    for idx_p, part_d in enumerate(raw_bparts):
-                        payload_copy = dict(part_d)
-                        if idx_p == 0:
-                            payload_copy["_batch_manifest"] = b_manifest
-                        part_rid = (
-                            f"batch-part:{scoped_request.operation_id}:"
-                            f"{context.head_sha[:12]}:{input_digest}:{b.batch_id}:{idx_p:03d}"
-                        )
-                        bp_rec = ResultPartRecord(
-                            record_id=part_rid,
-                            operation_id=scoped_request.operation_id,
-                            pr_head_sha=context.head_sha,
-                            payload_sha256=b_sha,
-                            part_index=idx_p,
-                            part_count=len(raw_bparts),
-                            part_sha256=canonical_sha256(payload_copy),
-                            part_payload=payload_copy,
-                        )
-                        format_v6_record_comment(bp_rec)
-                        candidate_bparts.append(bp_rec)
+                    assert terminal is not None
+                    return terminal
 
+                if partitioned_mode:
                     if (
                         self.mutation_bound.writes_attempted + len(candidate_bparts) + 1
                         > self.mutation_bound.max_writes
