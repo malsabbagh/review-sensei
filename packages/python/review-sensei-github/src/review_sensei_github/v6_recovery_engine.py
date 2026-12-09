@@ -490,6 +490,10 @@ class RecoveryRequest:
     review_remaining: bool = False
     full_rescan: bool = False
     required_throttle_checkpoint: GitHubThrottleCheckpoint | None = None
+    requests_changes: (
+        Callable[[UnresolvedResultRecord, BatchPlanRecord | None], bool] | None
+    ) = None
+    review_plan: BatchPlanRecord | None = None
 
 
 @dataclass(frozen=True)
@@ -2627,7 +2631,9 @@ def _classify_effect(
             return _EffectMatch.MATCHED
         return _EffectMatch.CONTRADICTORY
     expected_state = {
-        "pr_review_publish": "COMMENTED",
+        "pr_review_publish": intent.finding_review_state
+        if intent is not None
+        else "COMMENTED",
         "companion_prose_review_publish": "COMMENTED",
         "pr_approval_publish": "APPROVED",
     }.get(effect_kind)
@@ -3340,6 +3346,7 @@ class _PlannedDelivery:
     native_lead_body: str
     native_inline_comments: tuple[Mapping[str, Any], ...]
     payload_sha256: str
+    review_event: str = "COMMENT"
 
 
 def _utf8_prefix(text: str, max_bytes: int) -> str:
@@ -3578,6 +3585,7 @@ def _render_native_review_with_detail_links(
     inline_comments: Sequence[Mapping[str, Any]],
     payload_sha256: str,
     detail_links: Sequence[tuple[int, str]],
+    review_event: str,
 ) -> dict[str, Any]:
     effect_tag = _effect_tag(request.operation_id, payload_sha256)
     parts: list[str] = []
@@ -3602,7 +3610,7 @@ def _render_native_review_with_detail_links(
         )
     return {
         "commit_id": request.ownership_proof.pr_head_sha,
-        "event": "COMMENT",
+        "event": review_event,
         "body": joined,
         "comments": [dict(c) for c in inline_comments],
     }
@@ -3781,6 +3789,14 @@ def _plan_review_and_detail_comments(
         )
 
     # Verify worst-case native review payload strictly respects bounds upfront.
+    review_event = (
+        "REQUEST_CHANGES"
+        if request.effect_kind == "pr_review_publish"
+        and request.effect_endpoint_id == "pr_review_publish"
+        and request.requests_changes is not None
+        and request.requests_changes(pr_result, request.review_plan)
+        else "COMMENT"
+    )
     worst_links = [
         (
             d.index,
@@ -3794,6 +3810,7 @@ def _plan_review_and_detail_comments(
         inline_comments=inline_kept,
         payload_sha256=payload_sha256,
         detail_links=worst_links,
+        review_event=review_event,
     )
     if len(inline_kept) > request.max_native_review_inline_comments:
         raise ReviewInputError(
@@ -3806,6 +3823,7 @@ def _plan_review_and_detail_comments(
         native_lead_body=lead_body,
         native_inline_comments=tuple(inline_kept),
         payload_sha256=payload_sha256,
+        review_event=review_event,
     )
 
 
@@ -3844,6 +3862,7 @@ def _build_review_effect_payload(
         inline_comments=planned.native_inline_comments,
         payload_sha256=payload_sha256,
         detail_links=effective_links,
+        review_event=planned.review_event,
     )
 
 
@@ -8179,6 +8198,7 @@ class V6RecoveryEngine:
             prior_window.primary_call_budget = plan_rec.primary_call_budget
             plan_sha256 = canonical_sha256(record_to_dict(plan_rec))
             plan_sha256_for_deferred = plan_sha256
+            scoped_request = replace(scoped_request, review_plan=plan_rec)
             planned_by_id = {b.batch_id: b for b in context.planned_batches}
             matching_dispatches = [
                 d
@@ -11573,6 +11593,18 @@ class V6RecoveryEngine:
                     )
 
             try:
+                if (
+                    effective_request.requests_changes is not None
+                    and effective_request.review_plan is None
+                ):
+                    retained_plan = collected.verified_plan_and_prompts(
+                        operation_id=effective_request.operation_id,
+                        pr_head_sha=effective_request.ownership_proof.pr_head_sha,
+                    )
+                    if retained_plan:
+                        effective_request = replace(
+                            effective_request, review_plan=retained_plan[0]
+                        )
                 planned_delivery = _plan_review_and_detail_comments(
                     effective_request,
                     pr_result=pr_result,
@@ -11652,6 +11684,7 @@ class V6RecoveryEngine:
                 inline_comments=planned_delivery.native_inline_comments,
                 payload_sha256=payload_sha256,
                 detail_links=detail_links,
+                review_event=planned_delivery.review_event,
             )
             effect_payload_sha256 = canonical_sha256(effect_payload)
 
@@ -11724,6 +11757,9 @@ class V6RecoveryEngine:
                     target_digest=target_digest,
                     generation=request.generation,
                     target_location=effect_path,
+                    review_event="REQUEST_CHANGES"
+                    if planned_delivery.review_event == "REQUEST_CHANGES"
+                    else None,
                 )
                 confirmed = self._post_publication_record(
                     request, guard, prior_hint, current_intent, "write_intent"

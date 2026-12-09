@@ -2,7 +2,7 @@
 
 Status: Proposed
 Date: 2026-09-26
-Last amended: 2026-09-27
+Last amended: 2026-12-09
 GitHub Issue: #181
 Pull Request: [#187](https://github.com/malsabbagh/review-sensei/pull/187)
 Owners/Reviewers: Maintainers
@@ -100,6 +100,15 @@ and never approves. `advisory` stays `COMMENT` and `neutral`. GitHub's
 review decision is not bound to one commit. Incomplete reviews stay
 `action_required` in `auto-approve` and `blocking`, so a review that did not
 finish does not look clean.
+
+The v6 Actions job reports execution success for a verified clean verdict or
+a verified change request. Its check still represents merge eligibility.
+The finding-bearing write intent records `REQUEST_CHANGES` when selected,
+and older intents retain their `COMMENTED` readback contract. Recovery binds
+the live App review to that intent, receipt, operation and head. The installed
+workflow qualification exercises both verdicts, replay, permission denial and
+stale publication. Rollback uses the prior workflow and matching runner on a
+quiescent PR. An older runner encountering a new intent field holds for review.
 
 Approval is emitted only in the default `auto-approve` mode, and only for an
 eligible exact head: trusted complete review evidence for that head, no

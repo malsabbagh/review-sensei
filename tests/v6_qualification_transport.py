@@ -397,7 +397,23 @@ def _worker(request_file, mode, argv):
             )
 
         read = _git_reader(repo, h.pr.handle_wf)
-        write = _app_writer(h.pr, h.pr.handle_app, events)
+        original_write = h.pr.handle_app
+
+        def permitted_write(call):
+            if (
+                fault.get("deny_review")
+                and call["method"] == "POST"
+                and urlsplit(call["path"]).path.endswith("/reviews")
+                and (call.get("body") or {}).get("event") == fault["deny_review"]
+            ):
+                return (
+                    403,
+                    {"X-RateLimit-Remaining": "100"},
+                    {"message": "Review publication denied"},
+                )
+            return original_write(call)
+
+        write = _app_writer(h.pr, permitted_write, events)
         kill_after = fault.get("kill_after")
         advance_to = fault.get("advance_during_check_read")
 
@@ -514,6 +530,7 @@ def run_installed(
     if fault:
         if set(fault) == {"kill_after"} and fault["kill_after"] in {
             "COMMENT",
+            "REQUEST_CHANGES",
             "check",
             "APPROVE",
             "resolve_thread",
@@ -525,6 +542,13 @@ def run_installed(
         }:
             if not hasattr(signal, "SIGKILL"):
                 raise ValueError("the crash fixture requires a POSIX runner")
+        elif set(fault) == {"deny_review"} and fault["deny_review"] in {
+            "REQUEST_CHANGES",
+            "APPROVE",
+        }:
+            pass
+        elif fault == {"invalid_runner_input": "pull_request"}:
+            pass
         elif (
             set(fault) in ({"advance_during_check_read"}, {"advance_after_thread_scan"})
             and re.fullmatch(r"[0-9a-f]{40}", next(iter(fault.values())))
@@ -615,6 +639,8 @@ def run_installed(
         if plan["head_sha"] != head or plan["enabled"] != "true":
             raise AssertionError(f"workflow did not enable this exact head: {plan}")
         env["V6_EXPECTED_PLAN_SHA"] = plan["plan_sha"]
+        if fault == {"invalid_runner_input": "pull_request"}:
+            env["PULL_REQUEST"] = "invalid-number"
         completed = subprocess.run(
             ["bash", "-c", textwrap.dedent(block)],
             cwd=repo,

@@ -362,6 +362,7 @@ jobs:
             --effect-kind "$EFFECT_KIND"
             --workflow-sha "$REVIEW_SENSEI_WORKFLOW_SHA"
             --analyze-fresh-pr
+            --require-published-verdict
             --workflow-event-path "$GITHUB_EVENT_PATH"
             --policy-root "$GITHUB_WORKSPACE/trusted-policy"
             --outcome "$RUNNER_TEMP/v6-outcome.json"
