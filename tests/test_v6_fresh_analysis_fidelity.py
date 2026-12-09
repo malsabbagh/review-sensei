@@ -17,6 +17,11 @@ from typing import Any
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
+from review_sensei_github.approval import (
+    approval_facts_from_result,
+    evaluate_approval_facts,
+)
+from review_sensei_github.checks import check_outcome_for_result
 from review_sensei_github.v6_credential_matrix import (
     WORKFLOW_READ_ONLY_SCOPES,
     GitHubEventKind,
@@ -27,6 +32,7 @@ from review_sensei_github.v6_fresh_analysis import (
     V6FreshAnalysisContext,
     V6FreshAnalysisError,
     V6PlannedBatch,
+    _bound_merged_summary,
     _merge_and_admit_batch_results,
     _merge_batch_results,
     _resolve_batch_inventory_budget,
@@ -89,7 +95,7 @@ from review_sensei.review_verdict import (
     comment_selection_digest,
 )
 from review_sensei.service import DEFAULT_STAGES, ReviewService, Stage
-from review_sensei.validation import DEFAULT_REVIEW_LIMITS
+from review_sensei.validation import DEFAULT_REVIEW_LIMITS, ReviewLimits
 
 OWNER = "octo-org"
 REPO = "widget"
@@ -3037,6 +3043,21 @@ class V6LargePRAndBoundedMergeTests(unittest.TestCase):
             self.assertEqual(len(merged.comments), 250)
             self.assertEqual(merged.review_status, "partial")
             self.assertEqual(merged.persistence_status, "capacity-exceeded")
+            cleared_shown = replace(merged, comments=())
+            chk = check_outcome_for_result(cleared_shown, policy="auto-approve")
+            self.assertEqual(chk.conclusion, "action_required")
+            self.assertIn("baseline capacity exceeded", chk.title.lower())
+            eval_res = evaluate_approval_facts(
+                approval_facts_from_result(
+                    cleared_shown,
+                    enabled=True,
+                    app_authored=False,
+                    has_open_review_threads=False,
+                ),
+                coverage_uncertainty_accepted=True,
+            )
+            self.assertFalse(eval_res.approved)
+            self.assertIn("baseline-capacity-exceeded", eval_res.blockers)
 
         with self.subTest(quality="high-signal-pre-admitted"):
             policy = resolve_review_convergence_policy(quality="high-signal")
@@ -3074,9 +3095,222 @@ class V6LargePRAndBoundedMergeTests(unittest.TestCase):
                 has_unsupported=False,
             )
             self.assertEqual(len(merged_verdict.comments), 250)
+            self.assertEqual(merged_verdict.review_status, "partial")
+            self.assertEqual(merged_verdict.persistence_status, "capacity-exceeded")
             self.assertIsNotNone(merged_verdict.review_verdict)
             assert merged_verdict.review_verdict is not None
             self.assertTrue(merged_verdict.review_verdict.unselected_blocking_defect)
+
+        with self.subTest(quality="high-signal-mixed-decision-passes"):
+            opt_comment = ReviewComment(
+                path="src/opt.py",
+                line=1,
+                side="RIGHT",
+                body="Optional style note",
+                blocking=False,
+                needs_human=False,
+                effective_blocking=False,
+            )
+            legacy_dp_batch = ReviewResult(
+                summary="Batch with v1 decision pass",
+                comments=(opt_comment,),
+                provider="openai-compatible",
+                model="gpt-4o-mini",
+                review_status="complete",
+                decision_pass=_sample_decision_pass(
+                    comments=(opt_comment,),
+                    summary="Batch with v1 decision pass",
+                ),
+            )
+            legacy_no_dp_250 = ReviewResult(
+                summary="Batch without decision pass",
+                comments=tuple(
+                    ReviewComment(
+                        path=f"src/leg_{i}.py",
+                        line=1,
+                        side="RIGHT",
+                        body=f"Legacy advisory {i}",
+                        blocking=False,
+                        severity="low",
+                    )
+                    for i in range(250)
+                ),
+                provider="openai-compatible",
+                model="gpt-4o-mini",
+                review_status="complete",
+            )
+            mixed = _merge_batch_results(
+                (legacy_dp_batch, legacy_no_dp_250),
+                provider_name="openai-compatible",
+                model_name="gpt-4o-mini",
+                has_unsupported=False,
+            )
+            self.assertEqual(len(mixed.comments), 250)
+            self.assertEqual(mixed.review_status, "partial")
+            self.assertIsNone(mixed.persistence_status)
+
+        with self.subTest(tight_review_limits=True):
+            tight_limits = ReviewLimits(max_comments=4)
+            policy = resolve_review_convergence_policy(quality="high-signal")
+            pre_admitted_comments = tuple(
+                ReviewComment(
+                    path=f"src/pre_{idx}.py",
+                    line=1,
+                    side="RIGHT",
+                    body=f"Optional pre {idx}",
+                    blocking=False,
+                    effective_blocking=False,
+                    needs_human=False,
+                )
+                for idx in range(3)
+            )
+            batch_pre = bind_review_verdict(
+                ReviewResult(
+                    summary="Pre-admitted batch",
+                    comments=pre_admitted_comments,
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    review_status="complete",
+                ),
+                policy=policy,
+            )
+            batch_unadmitted = ReviewResult(
+                summary="Unadmitted batch",
+                comments=tuple(
+                    ReviewComment(
+                        path=f"src/un_{idx}.py",
+                        line=1,
+                        side="RIGHT",
+                        body=f"Advisory {idx}",
+                        blocking=False,
+                        severity="low",
+                    )
+                    for idx in range(3)
+                ),
+                provider="openai-compatible",
+                model="gpt-4o-mini",
+                review_status="complete",
+            )
+            ctx_tight = V6FreshAnalysisContext(
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                pr_title="Tight limits overflow test",
+                base_sha="a" * 40,
+                merge_base_sha="a" * 40,
+                head_sha="b" * 40,
+                inventory_sha256="c" * 64,
+                inventory=tuple(
+                    {"path": p, "disposition": "text"}
+                    for p in (
+                        *(f"src/pre_{i}.py" for i in range(3)),
+                        *(f"src/un_{i}.py" for i in range(3)),
+                    )
+                ),
+                non_text_changes=(),
+                policy_digest="d" * 64,
+                configuration_digest="e" * 64,
+                max_provider_calls=8,
+                planned_batches=(
+                    V6PlannedBatch(
+                        batch_id="batch-000-" + ("a" * 12),
+                        diff_text="",
+                        diff_sha256="a" * 64,
+                        prompt_bytes=100,
+                        paths=tuple(f"src/pre_{i}.py" for i in range(3)),
+                        primary_hunk_ids=("h-0",),
+                        parent_hunk_ids=("h-0",),
+                    ),
+                    V6PlannedBatch(
+                        batch_id="batch-001-" + ("b" * 12),
+                        diff_text="",
+                        diff_sha256="b" * 64,
+                        prompt_bytes=100,
+                        paths=tuple(f"src/un_{i}.py" for i in range(3)),
+                        primary_hunk_ids=("h-1",),
+                        parent_hunk_ids=("h-1",),
+                    ),
+                ),
+                all_expected_hunk_ids=("h-0", "h-1"),
+                sub_hunks_by_parent={},
+                combined_diff_sha256="f" * 64,
+                provider_name="openai-compatible",
+                model_name="gpt-4o-mini",
+                service=SimpleNamespace(),
+                review_quality="high-signal",
+            )
+            merged_tight = _merge_and_admit_batch_results(
+                ctx_tight,
+                (batch_pre, batch_unadmitted),
+                limits=tight_limits,
+            )
+            self.assertEqual(len(merged_tight.comments), 4)
+            self.assertIsNotNone(merged_tight.review_verdict)
+
+        with self.subTest(dropped_unprocessed_decision_candidate=True):
+            tight_limits = ReviewLimits(max_comments=2)
+            kept_blk = tuple(
+                ReviewComment(
+                    path=f"src/k_{i}.py",
+                    line=1,
+                    side="RIGHT",
+                    body=f"Blocker {i}",
+                    blocking=True,
+                    severity="high",
+                )
+                for i in range(2)
+            )
+            dropped_adv = ReviewComment(
+                path="src/drop.py",
+                line=1,
+                side="RIGHT",
+                body="Dropped unprocessed optional",
+                blocking=False,
+                severity="low",
+            )
+            dp_complete = _sample_decision_pass(
+                comments=kept_blk, summary="Keep", status="complete"
+            )
+            dp_dropped = _sample_decision_pass(
+                comments=(dropped_adv,), summary="Drop", status="incomplete"
+            )
+            merged_dp = _merge_batch_results(
+                (
+                    ReviewResult(
+                        summary="Keep",
+                        comments=kept_blk,
+                        provider="openai-compatible",
+                        model="gpt-4o-mini",
+                        review_status="complete",
+                        decision_pass=dp_complete,
+                    ),
+                    ReviewResult(
+                        summary="Drop",
+                        comments=(dropped_adv,),
+                        provider="openai-compatible",
+                        model="gpt-4o-mini",
+                        review_status="partial",
+                        decision_pass=dp_dropped,
+                    ),
+                ),
+                provider_name="openai-compatible",
+                model_name="gpt-4o-mini",
+                has_unsupported=False,
+                limits=tight_limits,
+            )
+            self.assertEqual(len(merged_dp.comments), 2)
+            assert merged_dp.decision_pass is not None
+            self.assertEqual(merged_dp.decision_pass["status"], "incomplete")
+            self.assertEqual(merged_dp.review_status, "partial")
+
+        with self.subTest(summary_tiny_max_bytes=True):
+            bounded = _bound_merged_summary(
+                ["A" * 100, "B" * 100],
+                max_bytes=24,
+                capacity_note="Dropped findings",
+            )
+            self.assertLessEqual(len(bounded.encode("utf-8")), 24)
+            self.assertTrue(bounded)
 
         with self.subTest(quality="high-signal-unadmitted"):
             two_batches = tuple(

@@ -133,6 +133,7 @@ from review_sensei.stages import (
 from review_sensei.validation import (
     DEFAULT_REVIEW_LIMITS,
     DEFAULT_TOTAL_WORK_MAX_PROVIDER_CALLS,
+    ReviewLimits,
 )
 
 from .errors import (
@@ -192,6 +193,7 @@ from .v6_prior_finding_verification import (
 from .v6_recovery_ledger import (
     PARTIAL_BATCH_REASONS,
     canonical_sha256,
+    redact_secrets,
 )
 from .v6_review_presentation import (
     ReviewStyle,
@@ -1035,11 +1037,13 @@ def _live_pr_refs_match(
         return False
     head = resp.body.get("head")
     base = resp.body.get("base")
+    live_head = head.get("sha") if isinstance(head, Mapping) else None
+    live_base = base.get("sha") if isinstance(base, Mapping) else None
     return (
-        isinstance(head, Mapping)
-        and head.get("sha") == expected_head_sha
-        and isinstance(base, Mapping)
-        and base.get("sha") == expected_base_sha
+        isinstance(live_head, str)
+        and isinstance(live_base, str)
+        and live_head.strip().lower() == expected_head_sha.strip().lower()
+        and live_base.strip().lower() == expected_base_sha.strip().lower()
     )
 
 
@@ -1138,7 +1142,12 @@ def _fetch_pr_file_rename_hints(
             return {}
     except GitHubHTTPRateLimitError:
         raise
-    except (GitHubResponseTooLargeError, GitHubHTTPError, ReviewInputError):
+    except (GitHubResponseTooLargeError, GitHubHTTPError, ReviewInputError) as exc:
+        diag = getattr(exc, "diagnostic", None) or "v6_pr_files_scan_failed"
+        _LOGGER.warning(
+            "v6 pr_files rename hint scan unavailable (%s); falling back to tree comparison",
+            redact_secrets(str(diag)),
+        )
         return {}
 
     hints: dict[str, Mapping[str, Any]] = {}
@@ -2369,6 +2378,7 @@ def _merge_decision_passes(
     kept_candidates: Sequence[Mapping[str, Any]],
     merged_comments: Sequence[ReviewComment],
     merged_summary: str,
+    all_candidates: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, object] | None:
     """Merge per-batch ``decision_pass`` triage receipts into one valid receipt."""
 
@@ -2420,6 +2430,10 @@ def _merge_decision_passes(
                     copied["candidate_id"] = f"c{len(candidates):04d}"
                     candidates.append(copied)
 
+    full_candidates: Sequence[Mapping[str, Any]] = (
+        list(all_candidates) if all_candidates is not None else candidates
+    )
+
     def _sum_bounded(field: str) -> int:
         total = 0
         for dp in decision_passes:
@@ -2434,7 +2448,7 @@ def _merge_decision_passes(
         and all(
             c.get("status") == "assessed"
             and c.get("action") in {"continue", "optional_suggestion"}
-            for c in candidates
+            for c in full_candidates
         )
     )
     summed_reasons: dict[str, int] = {}
@@ -2551,11 +2565,11 @@ def _merge_decision_passes(
             merged_dp["primary_complete"] is True
             and all(dp.get("status") == "complete" for dp in decision_passes)
             and not (
-                any(c.get("reason") == "optional_abstention" for c in candidates)
+                any(c.get("reason") == "optional_abstention" for c in full_candidates)
                 and any(
                     not c.get("optional_by_policy")
                     and c.get("settlement") != "disproven_verified"
-                    for c in candidates
+                    for c in full_candidates
                 )
             )
         ):
@@ -2803,69 +2817,93 @@ def scope_v6_batch_result_to_paths(
     )
 
 
+def _utf8_prefix(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0 or not text:
+        return ""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
 def _bound_merged_summary(
     summaries: Sequence[str],
     *,
     max_bytes: int = DEFAULT_REVIEW_LIMITS.max_summary_bytes,
+    capacity_note: str = "",
 ) -> str:
     """Bound merged batch summaries within ``max_summary_bytes``."""
 
+    note_suffix = f"\n\n{capacity_note}" if capacity_note else ""
+    note_suffix_bytes = len(note_suffix.encode("utf-8"))
+    if note_suffix_bytes >= max_bytes:
+        trimmed_note = _utf8_prefix(capacity_note.strip(), max_bytes).strip()
+        return (
+            trimmed_note
+            or _utf8_prefix("Review completed.", max_bytes)
+            or "Review completed."
+        )
+
     if not summaries:
-        return "Review completed."
+        base = "Review completed."
+        if len((base + note_suffix).encode("utf-8")) <= max_bytes:
+            return base + note_suffix
+        return (
+            _utf8_prefix(base + note_suffix, max_bytes).strip() or "Review completed."
+        )
+
     if len(summaries) == 1:
-        single = summaries[0]
+        single = summaries[0] + note_suffix
         if len(single.encode("utf-8")) <= max_bytes:
             return single
-    joined = "\n\n".join(summaries)
-    if len(joined.encode("utf-8")) <= max_bytes:
-        return joined
+    else:
+        joined = "\n\n".join(summaries) + note_suffix
+        if len(joined.encode("utf-8")) <= max_bytes:
+            return joined
 
     total = len(summaries)
     kept: list[str] = []
     for candidate_summary in summaries:
         candidate_kept = [*kept, candidate_summary]
         omitted = total - len(candidate_kept)
-        notice = (
+        omission_notice = (
             f"\n\n... ({omitted} additional batch summary section(s) omitted "
             "to fit review summary budget.)"
             if omitted > 0
             else ""
         )
-        candidate_text = "\n\n".join(candidate_kept) + notice
+        candidate_text = "\n\n".join(candidate_kept) + omission_notice + note_suffix
         if len(candidate_text.encode("utf-8")) <= max_bytes:
             kept = candidate_kept
         else:
             break
     if kept:
         omitted = total - len(kept)
-        notice = (
+        omission_notice = (
             f"\n\n... ({omitted} additional batch summary section(s) omitted "
             "to fit review summary budget.)"
+            if omitted > 0
+            else ""
         )
-        return "\n\n".join(kept) + notice
+        return "\n\n".join(kept) + omission_notice + note_suffix
 
-    fallback_notice = (
+    trunc_suffix = (
         "\n\n... (summary truncated to fit review summary budget.)"
         if total == 1
-        else f"\n\n... ({total - 1} additional batch summary section(s) omitted "
+        else f"\n\n... (first summary truncated; {total - 1} additional batch summary section(s) omitted "
         "to fit review summary budget.)"
-    )
-    notice_bytes = len(fallback_notice.encode("utf-8"))
-    head_budget = max(0, max_bytes - notice_bytes)
-    head = (
-        summaries[0]
-        .encode("utf-8")[:head_budget]
-        .decode("utf-8", errors="ignore")
-        .rstrip()
-    )
+    ) + note_suffix
+    trunc_bytes = len(trunc_suffix.encode("utf-8"))
+    head_budget = max(0, max_bytes - trunc_bytes)
+    head = _utf8_prefix(summaries[0], head_budget).rstrip()
     if head:
-        return head + fallback_notice
+        result = head + trunc_suffix
+        if len(result.encode("utf-8")) <= max_bytes:
+            return result
+        return _utf8_prefix(result, max_bytes).strip() or "Review completed."
+    clamped = _utf8_prefix(trunc_suffix.strip(), max_bytes).strip()
     return (
-        fallback_notice.strip()
-        .encode("utf-8")[:max_bytes]
-        .decode("utf-8", errors="ignore")
-        .strip()
-        or "Review completed."
+        clamped or _utf8_prefix("Review completed.", max_bytes) or "Review completed."
     )
 
 
@@ -2875,6 +2913,7 @@ def _merge_batch_results(
     provider_name: str,
     model_name: str | None,
     has_unsupported: bool,
+    limits: ReviewLimits = DEFAULT_REVIEW_LIMITS,
 ) -> ReviewResult:
     """Deterministically deduplicate and bound findings, proposals, and decision/verdict state across batches."""
 
@@ -2890,10 +2929,12 @@ def _merge_batch_results(
             provider=provider_name,
             model=model_name,
             review_status="partial" if has_unsupported else "complete",
+            limits=limits,
         )
 
     seen_keys: set[tuple[str, int | None, str, str]] = set()
-    deduped_entries: list[tuple[ReviewComment, Mapping[str, Any] | None]] = []
+    # Store (comment, decision_candidate, batch_uses_v2_decision_schema) per unique comment.
+    deduped_entries: list[tuple[ReviewComment, Mapping[str, Any] | None, bool]] = []
     seen_proposals: set[tuple[str, str, tuple[str, ...]]] = set()
     merged_proposals: list[LearningProposal] = []
     seen_lifecycles: set[str] = set()
@@ -2908,7 +2949,9 @@ def _merge_batch_results(
         if trimmed_summary:
             summaries.append(trimmed_summary)
         dp_candidates: list[object] | None = None
+        batch_is_v2 = False
         if isinstance(res.decision_pass, Mapping):
+            batch_is_v2 = res.decision_pass.get("schema_version") == "2.0"
             raw_dp_candidates = res.decision_pass.get("candidates")
             if isinstance(raw_dp_candidates, list) and len(raw_dp_candidates) == len(
                 res.comments
@@ -2923,7 +2966,7 @@ def _merge_batch_results(
                     dp_candidates[idx], Mapping
                 ):
                     cand = dp_candidates[idx]  # type: ignore[assignment]
-                deduped_entries.append((comment, cand))
+                deduped_entries.append((comment, cand, batch_is_v2))
         for proposal in res.learning_proposals:
             prop_key = (proposal.title.strip(), proposal.rule.strip(), proposal.scope)
             if prop_key not in seen_proposals:
@@ -2934,30 +2977,27 @@ def _merge_batch_results(
                 seen_lifecycles.add(lifecycle.fingerprint)
                 merged_lifecycles.append(lifecycle)
 
-    is_v2_decision = any(
-        isinstance(res.decision_pass, Mapping)
-        and res.decision_pass.get("schema_version") == "2.0"
-        for res in batch_results
-    )
-    max_comments = DEFAULT_REVIEW_LIMITS.max_comments
+    max_comments = limits.max_comments
     omitted_blocking = False
     omitted_needs_human = False
+    selected_idx_set: set[int] = set(range(len(deduped_entries)))
     if len(deduped_entries) <= max_comments:
         selected_entries = deduped_entries
-        selected_idx_set = set(range(len(deduped_entries)))
     else:
         sev_order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 
         def _comment_tier(
-            comment: ReviewComment, dp_cand: Mapping[str, Any] | None
+            comment: ReviewComment,
+            dp_cand: Mapping[str, Any] | None,
+            entry_is_v2: bool,
         ) -> int:
             is_v2_disproven = bool(
-                is_v2_decision
+                entry_is_v2
                 and isinstance(dp_cand, Mapping)
                 and dp_cand.get("settlement") == "disproven_verified"
             )
             is_settled_v2_optional = bool(
-                is_v2_decision
+                entry_is_v2
                 and isinstance(dp_cand, Mapping)
                 and not comment.blocks_approval
                 and not comment.needs_human
@@ -2969,12 +3009,15 @@ def _merge_batch_results(
             if comment.blocks_approval and not is_v2_disproven:
                 return 0
             if comment.needs_human or (
-                is_v2_decision and not is_settled_v2_optional and not is_v2_disproven
+                entry_is_v2 and not is_settled_v2_optional and not is_v2_disproven
             ):
                 return 1
             return 2
 
-        tier_of = [_comment_tier(c, cand) for c, cand in deduped_entries]
+        tier_of = [
+            _comment_tier(c, cand, entry_is_v2)
+            for c, cand, entry_is_v2 in deduped_entries
+        ]
         ranked = sorted(
             range(len(deduped_entries)),
             key=lambda idx: (
@@ -3002,9 +3045,15 @@ def _merge_batch_results(
             if i not in selected_idx_set
         )
 
-    merged_comments_tuple = tuple(c for c, _ in selected_entries)
+    merged_comments_tuple = tuple(c for c, _, _ in selected_entries)
+    # Keep decision candidates 1:1 with merged_comments_tuple so _merge_decision_passes
+    # preserves positional candidate_id / claim_digest binding; batch completeness still
+    # checks every batch's decision_pass status, and dropped obligations fail closed below.
     kept_decision_candidates: list[Mapping[str, Any]] = [
-        cand for _, cand in selected_entries if cand is not None
+        cand for _, cand, _ in selected_entries if cand is not None
+    ]
+    all_decision_candidates: list[Mapping[str, Any]] = [
+        cand for _, cand, _ in deduped_entries if cand is not None
     ]
 
     if len(deduped_entries) > len(selected_entries):
@@ -3021,9 +3070,9 @@ def _merge_batch_results(
         ]
     merged_lifecycles = merged_lifecycles[:max_comments]
 
-    max_props = DEFAULT_REVIEW_LIMITS.max_learning_proposals
-    max_prop_bytes = DEFAULT_REVIEW_LIMITS.max_learning_proposal_bytes
-    max_props_total = DEFAULT_REVIEW_LIMITS.max_learning_proposals_total_bytes
+    max_props = limits.max_learning_proposals
+    max_prop_bytes = limits.max_learning_proposal_bytes
+    max_props_total = limits.max_learning_proposals_total_bytes
     kept_proposals: list[LearningProposal] = []
     props_bytes = 2
     for proposal in merged_proposals:
@@ -3045,12 +3094,23 @@ def _merge_batch_results(
         kept_proposals.append(proposal)
         props_bytes += sep + encoded_size
 
-    merged_summary = _bound_merged_summary(summaries)
+    capacity_note = (
+        "Note: Additional required or human-decision findings exceeded the "
+        "review comment limit and were omitted for capacity."
+        if (omitted_blocking or omitted_needs_human)
+        else ""
+    )
+    merged_summary = _bound_merged_summary(
+        summaries,
+        max_bytes=limits.max_summary_bytes,
+        capacity_note=capacity_note,
+    )
     merged_decision_pass = _merge_decision_passes(
         batch_results,
         kept_candidates=kept_decision_candidates,
         merged_comments=merged_comments_tuple,
         merged_summary=merged_summary,
+        all_candidates=all_decision_candidates,
     )
     if (
         merged_decision_pass is not None
@@ -3085,8 +3145,10 @@ def _merge_batch_results(
         )
 
     persistence_status: str | None = None
-    if any(res.persistence_status == "capacity-exceeded" for res in batch_results) or (
-        merged_verdict is None and (omitted_blocking or omitted_needs_human)
+    if (
+        any(res.persistence_status == "capacity-exceeded" for res in batch_results)
+        or omitted_blocking
+        or omitted_needs_human
     ):
         persistence_status = "capacity-exceeded"
         all_complete = False
@@ -3117,6 +3179,7 @@ def _merge_batch_results(
         review_verdict=merged_verdict,
         decision_pass=merged_decision_pass,
         persistence_status=persistence_status,
+        limits=limits,
     )
 
 
@@ -3545,31 +3608,36 @@ def prepare_v6_fresh_analysis_context(
 
     compare_files_by_path: dict[str, Mapping[str, Any]] = {}
     compare_files_complete = False
-    raw_compare_files: Any = None
+    compare_files_truncated = False
     if not compare_too_large and compare_json is not None:
-        raw_compare_files = compare_json.get("files")
-        if isinstance(raw_compare_files, list):
-            all_have_patch = len(raw_compare_files) < _COMPARE_MAX_FILES_THRESHOLD
-            for entry in raw_compare_files:
-                if not isinstance(entry, Mapping):
-                    all_have_patch = False
-                    continue
-                fname = entry.get("filename")
-                if isinstance(fname, str) and fname.strip():
-                    compare_files_by_path[fname] = entry
-                patch = entry.get("patch")
-                if not isinstance(patch, str) or not patch.strip():
-                    all_have_patch = False
-            compare_files_complete = all_have_patch
-    need_pr_file_rename_hints = pull_request > 0 and (
-        compare_too_large
-        or compare_json is None
-        or (
-            isinstance(raw_compare_files, list)
-            and len(raw_compare_files) >= _COMPARE_MAX_FILES_THRESHOLD
-        )
-    )
-    if need_pr_file_rename_hints:
+        compare_entries = compare_json.get("files")
+        if isinstance(compare_entries, list):
+            if len(compare_entries) < _COMPARE_MAX_FILES_THRESHOLD:
+                all_have_patch = True
+                for entry in compare_entries:
+                    if not isinstance(entry, Mapping):
+                        all_have_patch = False
+                        continue
+                    fname = entry.get("filename")
+                    if isinstance(fname, str) and fname.strip():
+                        compare_files_by_path[fname] = entry
+                    patch = entry.get("patch")
+                    if not isinstance(patch, str) or not patch.strip():
+                        all_have_patch = False
+                compare_files_complete = all_have_patch
+            else:
+                compare_files_truncated = True
+                for entry in compare_entries:
+                    if (
+                        isinstance(entry, Mapping)
+                        and str(entry.get("status") or "") == "renamed"
+                        and isinstance(fname := entry.get("filename"), str)
+                        and fname.strip()
+                    ):
+                        compare_files_by_path[fname] = entry
+    if pull_request > 0 and (
+        compare_too_large or compare_json is None or compare_files_truncated
+    ):
         compare_files_by_path.update(
             _fetch_pr_file_rename_hints(
                 read_client=read_client,
@@ -4588,12 +4656,24 @@ def verify_expected_hunks_reviewed(
 def _merge_and_admit_batch_results(
     context: V6FreshAnalysisContext,
     batch_results: Sequence[ReviewResult],
+    *,
+    limits: ReviewLimits | None = None,
 ) -> ReviewResult:
     if len(batch_results) != len(context.planned_batches):
         raise V6FreshAnalysisError(
             "v6_batch_incomplete_coverage",
             f"expected {len(context.planned_batches)} batch result(s), got {len(batch_results)}",
         )
+    svc_limits = getattr(context.service, "limits", None)
+    effective_limits = (
+        limits
+        if limits is not None
+        else (
+            svc_limits
+            if isinstance(svc_limits, ReviewLimits)
+            else DEFAULT_REVIEW_LIMITS
+        )
+    )
     scoped_batch_results: Sequence[ReviewResult] = tuple(
         scope_v6_batch_result_to_paths(
             res,
@@ -4603,15 +4683,13 @@ def _merge_and_admit_batch_results(
         )
         for batch, res in zip(context.planned_batches, batch_results, strict=True)
     )
-    if context.review_quality == "high-signal" and any(
-        res.review_verdict is None for res in scoped_batch_results
-    ):
+    if context.review_quality == "high-signal":
         unique_comments = {
             (c.path, c.line, c.side, c.body.strip())
             for res in scoped_batch_results
             for c in res.comments
         }
-        if len(unique_comments) > DEFAULT_REVIEW_LIMITS.max_comments:
+        if len(unique_comments) > effective_limits.max_comments:
             scoped_batch_results = tuple(
                 _admit_primary_for_current_policy(context, res)
                 for res in scoped_batch_results
@@ -4622,6 +4700,7 @@ def _merge_and_admit_batch_results(
         provider_name=context.provider_name,
         model_name=context.model_name,
         has_unsupported=context.has_unsupported,
+        limits=effective_limits,
     )
     return _admit_primary_for_current_policy(context, merged_result)
 

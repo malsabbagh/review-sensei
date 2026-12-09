@@ -2780,6 +2780,8 @@ class V6PilotRunner:
                 now_fn=self.clock,
                 broker_fence_verifier=fence_verifier,
                 mutation_bound=MutationSanityBound(
+                    # Accommodate up to ~250 batches (2 ledger writes each) plus
+                    # owner, plan, result, intent, and receipt writes.
                     max_writes=max(
                         DEFAULT_MUTATION_SANITY_MAX_WRITES,
                         512 + (adopted_count * 2),
