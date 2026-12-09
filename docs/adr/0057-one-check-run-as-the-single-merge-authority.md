@@ -178,30 +178,30 @@ Positive:
 
 Tradeoffs:
 
-- Enforcement is opt-in at the host: until an administrator requires
-  `ReviewSensei`, the check is informative rather than blocking, and a
-  misconfigured repository can believe it is gated when it is not. `doctor`
-  reports the identity to reduce that risk; it cannot remove it.
+- The `ReviewSensei` App check gates merging where an administrator configures
+  it as required. `review-sensei doctor` reports the check name and producing App.
 - If `Checks: write` or `check_publish` is unavailable, eligible exact-head
   reviews can still be approved while the merge gate is absent. A repository
   that requires the gate must provision both before relying on it; the
   `check_permission` diagnostic makes this degraded enforcement state visible.
 - App-authored pull requests can never be gated by their own check, so they are
   reported and never approved rather than silently ungated.
-- `auto-approve` submits `REQUEST_CHANGES` when required fixes remain and
-  keeps the check successful. That GitHub review state lasts until a later
-  review from the App replaces it, including across a new head. A repository
-  that only requires the ReviewSensei check will not stop that pull request.
+- In `auto-approve`, a completed review with required fixes can give the v6
+  Actions job a successful conclusion after the runner verifies the native
+  `REQUEST_CHANGES` review and the App's `failure` check for the current head.
+  GitHub can retain the App's review decision across head changes.
 
 ## Alternatives Considered
 
 ### Keep `REQUEST_CHANGES` alongside the check
 
-Adopted for `auto-approve`, and that mode no longer fails the check when the
-review completed with required fixes. Changes requested and Approve are the
-pull request decision. The review state is still not head-bound. `blocking`
-keeps the failing check and does not submit `REQUEST_CHANGES`. `advisory`
-does not submit `REQUEST_CHANGES` and does not fail the check.
+Adopted for `auto-approve`. The change request carries the findings, and the
+check records the verdict for the reviewed head. When required fixes remain,
+`blocking` pairs a `COMMENT` review with a `failure` check. `advisory` pairs a
+`COMMENT` review with a `neutral` check.
+
+The earlier policy paired `REQUEST_CHANGES` with a passing check. The current
+Decision supersedes that policy. [PR #197](https://github.com/malsabbagh/review-sensei/pull/197)
 
 ### Encode non-passing enforcement as `neutral` or `skipped`
 
