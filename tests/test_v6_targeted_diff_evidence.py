@@ -23,11 +23,18 @@ from review_sensei_github.v6_recovery_ledger import (
 from review_sensei.diff import analyze_diff
 from review_sensei.discovery_work import _targeted_work_fits
 from review_sensei.errors import ReviewInputError
-from review_sensei.evidence import EvidenceRecord, EvidenceSnapshot, patch_diff
+from review_sensei.evidence import (
+    EvidenceRecord,
+    EvidenceSnapshot,
+    TargetedDiffEvidence,
+    patch_diff,
+)
 from review_sensei.models import ProviderResponse, ReviewRequest
 from review_sensei.providers.ollama import OllamaProvider
+from review_sensei.service import ReviewService
 from review_sensei.validation import DEFAULT_TOTAL_WORK_BUDGET
 from tests.qualify_v6_installed_convergence import POLICY
+from tests.test_service import FakeProvider
 from tests.test_v6_wave2b_integration import BASE_SHA, HEAD_A, _Wave2BHarness
 from tests.v6_qualification_provider import install
 
@@ -63,30 +70,14 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
             "units.py": "cents = 100\n",
             "notes.txt": "UNRELATED_DIFF_BYTES\n",
         }
-        self.files = [
-            {
-                "filename": path,
-                "status": "modified",
-                "patch": "".join(
-                    list(
-                        difflib.unified_diff(
-                            self.reassessment_base[path].splitlines(True),
-                            self.reassessment_head[path].splitlines(True),
-                        )
-                    )[2:]
-                ),
-            }
-            for path in self.reassessment_head
-            if self.reassessment_head[path] != self.reassessment_base[path]
-        ]
+        self.materialize_changes()
         self.policy = self.tmp / ".reviewsensei.yml"
         self.policy.write_text(POLICY)
-        git = v6_pilot_runner.UrllibGitHubTransport()
         original = self.pr.handle_wf
 
         def read(call):
             if "/compare/" in call["path"] or "/git/" in call["path"]:
-                return git.request(**call)
+                return self.git.request(**call)
             return original(call)
 
         self.pr.handle_wf = read
@@ -99,6 +90,24 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
             )
         )
         install(self.sandbox, {}, self.decisions)
+
+    def materialize_changes(self):
+        self.files = []
+        for path, head in self.reassessment_head.items():
+            base = self.reassessment_base[path]
+            if head != base:
+                patch_lines = list(
+                    difflib.unified_diff(base.splitlines(True), head.splitlines(True))
+                )[2:]
+                self.files.append(
+                    {
+                        "filename": path,
+                        "status": "modified",
+                        "patch": "".join(patch_lines),
+                    }
+                )
+
+        self.git = v6_pilot_runner.UrllibGitHubTransport()
 
     def run_review(self, replies):
         responses = iter(replies)
@@ -115,6 +124,142 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
             rc, outcome = self._invoke_cli("pull_request")
         self.assertIsNone(next(responses, None), outcome)
         return rc, outcome
+
+    def exercise_caller_range(
+        self, *, guarded, lines=(2, 3), budget=None, drop_range=False
+    ):
+        self.reassessment_base = {
+            "a_helper.py": "def fee(units):\n    return max(0, units) * 2\n",
+            "b_caller.py": "def bill(units):\n    existing_check(units)\n    return fee(units)\n\noutside = 'old caller marker'\n",
+        }
+        caller = (
+            "    if units < 0: raise ValueError('negative units')\n"
+            if guarded
+            else "    record_units(units)\n"
+        )
+        self.reassessment_head = {
+            "a_helper.py": "def fee(units):\n    return units * 2\n",
+            "b_caller.py": "def bill(units):\n"
+            + caller
+            + "    return fee(units)\n\noutside = 'new caller marker'\n",
+        }
+        self.materialize_changes()
+        self.policy.write_text(
+            POLICY
+            + "  context:\n    symbol_context:\n      enabled: false\n"
+            + (f"  resources:\n    max_provider_calls: {budget}\n" if budget else "")
+        )
+        requests = 0
+        excerpt = None
+
+        def respond(req):
+            nonlocal requests, excerpt
+            prompt = req.prompt
+            self.prompts.append(prompt)
+            self.reads_at_dispatch.append(tuple(self.reassessment_reads))
+            reply = {"summary": "Reviewed.", "comments": []}
+            if "+++ b/a_helper.py" in prompt:
+                if "Targeted diff evidence for the final context wave." in prompt:
+                    evidence = json.loads(
+                        next(
+                            row
+                            for row in prompt.splitlines()
+                            if row.startswith('{"base_sha":')
+                        )
+                    )
+                    [excerpt] = evidence["head_excerpts"]
+                    if "if units < 0:" not in excerpt["text"]:
+                        reply["comments"].append(
+                            {
+                                "path": "a_helper.py",
+                                "line": 2,
+                                "severity": "high",
+                                "blocking": True,
+                                "body": "Negative units now produce a negative fee through the caller.",
+                            }
+                        )
+                else:
+                    scope = request_for("b_caller.py", reference="a_helper.py")
+                    if not drop_range or requests == 0:
+                        scope["context_requests"][0]["head_ranges"] = {
+                            "b_caller.py": list(lines)
+                        }
+                    requests += 1
+                    reply.update(scope)
+            return ProviderResponse(json.dumps(reply), "ollama")
+
+        with patch.object(OllamaProvider, "complete", side_effect=respond):
+            rc, outcome = self._invoke_cli("pull_request")
+        if budget or lines != (2, 3):
+            self.assertNotEqual(outcome["status"], "completed")
+            self.assertEqual(len(self.prompts), 1 if budget else 2)
+            self.assertTrue(
+                all(
+                    caller.strip() not in p and "new caller marker" not in p
+                    for p in self.prompts
+                )
+            )
+            self.assertIsNone(excerpt)
+            self.assertIsNone(outcome.get("approval_review_id"))
+            self.assertFalse(self.decisions)
+            return
+        self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
+        self.assertEqual(len(self.prompts), 3)
+        first, followup, independent = self.prompts
+        self.assertIn("b_caller.py", first)  # The hosted inventory names the sibling.
+        self.assertNotIn(caller.strip(), first)
+        self.assertNotIn("+++ b/b_caller.py", followup)
+        self.assertNotIn("old caller marker", followup)
+        self.assertNotIn("new caller marker", followup)
+        self.assertIn("new caller marker", independent)
+        self.assertEqual(self.reads_at_dispatch[0], self.reads_at_dispatch[1])
+        text = caller + "    return fee(units)\n"
+        self.assertEqual(
+            (
+                excerpt["path"],
+                excerpt["head_sha"],
+                excerpt["start_line"],
+                excerpt["end_line"],
+            ),
+            ("b_caller.py", HEAD_A, 2, 3),
+        )
+        self.assertEqual(
+            (excerpt["text"], excerpt["sha256"]),
+            (text, hashlib.sha256(text.encode()).hexdigest()),
+        )
+        records = [
+            r
+            for c in self.pr.comments
+            for r in extract_v6_record_markers(c["body"])
+            if isinstance(r, BatchOutputRecord)
+        ]
+        self.assertCountEqual(
+            [r.review_status for r in records], ["complete", "complete"]
+        )
+        self.assertEqual(
+            {h.split("#h")[0] for r in records for h in r.hunk_ids_reviewed},
+            {"a_helper.py", "b_caller.py"},
+        )
+        self.assertEqual(
+            self.pr.check_runs[-1]["conclusion"], "success" if guarded else "failure"
+        )
+        self.assertEqual(outcome.get("approval_review_id") is not None, guarded)
+        self.assertEqual(len(self.decisions), 0 if guarded else 1)
+
+    def test_caller_validation_resolves_the_helper_concern(self):
+        self.exercise_caller_range(guarded=True)
+
+    def test_unvalidated_caller_makes_the_helper_a_blocker(self):
+        self.exercise_caller_range(guarded=False)
+
+    def test_unavailable_range_never_discloses_caller_bytes(self):
+        self.exercise_caller_range(guarded=False, lines=(45, 46))
+
+    def test_denied_range_cannot_be_replaced_with_the_whole_file(self):
+        self.exercise_caller_range(guarded=False, lines=(45, 46), drop_range=True)
+
+    def test_unfunded_range_never_discloses_caller_bytes(self):
+        self.exercise_caller_range(guarded=False, budget=1)
 
     def test_sibling_diff_informs_a_blocker_without_credit_for_the_sibling(self):
         finding = {
@@ -284,6 +429,46 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
 
 
 class TargetedInventoryTests(unittest.TestCase):
+    def test_continuation_identity_binds_every_authorized_patch(self):
+        snapshot = EvidenceSnapshot("org/repo", 1, BASE_SHA, HEAD_A)
+
+        def record(path, line):
+            diff = patch_diff(path, f"@@ -1 +1 @@\n-old\n+{line}\n")
+            return EvidenceRecord.from_diff_record(
+                analyze_diff(diff).file_records[0], snapshot
+            )
+
+        primary, sibling = record("a.py", "new"), record("b.py", "other")
+        request = ReviewRequest(
+            diff=primary.diff,
+            repository="org/repo",
+            pull_request_number=1,
+            base_sha=BASE_SHA,
+            head_sha=HEAD_A,
+        )
+        provider = FakeProvider('{"summary":"reviewed","comments":[]}')
+        service = ReviewService(provider)
+
+        def key(*records):
+            index = (
+                TargetedDiffEvidence(snapshot, {r.path: r for r in records})
+                if records
+                else None
+            )
+            return service._continuation_scope_digest(
+                replace(request, targeted_diff_evidence=index),
+                provider=provider,
+                profile="default",
+                budget=service.budget,
+                incremental=None,
+            )
+
+        self.assertEqual(key(primary, sibling), key(sibling, primary))
+        self.assertNotEqual(
+            key(primary, sibling), key(primary, record("b.py", "different"))
+        )
+        self.assertNotEqual(key(primary, sibling), key())
+
     def test_primary_and_supplemental_diffs_share_one_aggregate_budget(self):
         snapshot = EvidenceSnapshot("org/repo", 1, BASE_SHA, HEAD_A)
         primary = analyze_diff(patch_diff("a.py", "@@ -1 +1 @@\n-old\n+new\n"))
@@ -313,6 +498,8 @@ class TargetedInventoryTests(unittest.TestCase):
             ("src/moved.py", "outside/moved.py", "text", "outside"),
             ("src/partial.py", None, "partial_text", "partial"),
             ("src/unverified.py", None, "unsupported", "unsupported"),
+            ("src/ambiguous.py", "src/old.py", "text", "old alias"),
+            ("src/ambiguous.py", None, "text", "second candidate"),
         )
         inventory = []
         records = []

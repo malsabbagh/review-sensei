@@ -118,9 +118,14 @@ request identities. A second wave, unknown path or oversized group remains
 pending. Newly widened pending requirements are persisted in v2 authority.
 
 In hosted V6 unified discovery, `advanced.context.targeted_diff_evidence`
-defaults to `true`. A batch can request a changed file assigned to a sibling
-batch. The host supplies the complete changed-file diffs for the reference
-and requested paths from the verified merge base and PR head. Each path must
+defaults to `true`. A batch can request evidence from a changed sibling file.
+For example, a helper review can request its caller with
+`"required_paths": ["src/caller.py"], "head_ranges": {"src/caller.py": [17, 20]}`.
+The follow-up includes only those four head lines from the caller, together
+with their head SHA, line numbers, content hash and parent patch hash.
+Line numbers are one-based and inclusive. Each range must fit within one
+verified changed-file hunk and span at most 32 lines. A path-only request
+supplies the verified changed-file diff. Each path must
 be a literal inventory entry. The request must fit the existing evidence,
 prompt, output, chunk, call and time limits. Each batch earns coverage for its
 own hunks. The follow-up can report findings on its assigned references.
@@ -129,8 +134,8 @@ The follow-up reuses already verified PR diffs from memory. Hidden and
 secret-like paths, recognized token patterns, generated mirrors, unsupported
 changes and incomplete diffs are ineligible. A configured symbol-context
 path allowlist further restricts the eligible paths, including the old name
-of a rename. Unchanged-source lookup follows its separate trusted-base
-symbol policy.
+of a rename, even when symbol lookup is disabled. Unchanged-source lookup
+follows its separate trusted-base symbol policy.
 
 A denied request permits one correction within the original batch allowance.
 The model can choose approved changed paths that answer the same question.

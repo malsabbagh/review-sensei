@@ -904,7 +904,7 @@ budgets. Mode adapters retain distinct prompts and validators. Complete file gro
 Hosted V6 unified discovery indexes eligible changed-file diffs from the
 verified base and head. A batch may use this index for its bounded context
 wave. The index identity binds recovery and cache reuse to its exact
-evidence. Only primary hunks contribute coverage. See
+evidence. Hunk coverage comes from the original primary batch assignments. See
 [shared review work](shared-review-work.md).
 
 For the installed v6 reply path, the workflow token rebuilds pending files'

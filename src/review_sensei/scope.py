@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 
 from .errors import ReviewInputError
 from .validation import validate_bounded_text, validate_repository_path
@@ -17,12 +18,23 @@ class ScopeRequestDenied(ReviewInputError):
         super().__init__(message)
 
 
+@dataclass(frozen=True, order=True)
+class RequestedHeadRange:
+    path: str
+    start_line: int
+    end_line: int
+
+
+MAX_REQUESTED_HEAD_LINES = 32
+
+
 @dataclass(frozen=True)
 class ContextRequest:
     reference: str
     kind: str
     required_paths: tuple[str, ...]
     reason: str
+    head_ranges: tuple[RequestedHeadRange, ...] = ()
 
     def __post_init__(self) -> None:
         validate_bounded_text(
@@ -50,6 +62,15 @@ class ContextRequest:
             "kind": self.kind,
             "required_paths": list(self.required_paths),
             "reason": self.reason,
+            **(
+                {
+                    "head_ranges": {
+                        r.path: [r.start_line, r.end_line] for r in self.head_ranges
+                    }
+                }
+                if self.head_ranges
+                else {}
+            ),
         }
 
 
@@ -86,23 +107,80 @@ def parse_context_requests(
 class TargetedScopeValidator:
     """A single stage's scope corrections retain each batch's original obligations."""
 
-    def __init__(self, allowed_paths: set[str]) -> None:
+    def __init__(
+        self,
+        allowed_paths: set[str],
+        range_available: Callable[[RequestedHeadRange], bool],
+    ) -> None:
         self.allowed_paths = allowed_paths
-        self.denied: dict[str, tuple[int, dict[str, set[str]]]] = {}
+        self.range_available = range_available
+        self.denied: dict[
+            str, tuple[int, dict[str, set[str]], dict[str, set[str]]]
+        ] = {}
+
+    def _ranges(
+        self, selectors: object, request: ContextRequest
+    ) -> tuple[RequestedHeadRange, ...]:
+        if (
+            not isinstance(selectors, dict)
+            or not selectors
+            or not selectors.keys() <= set(request.required_paths)
+        ):
+            raise ScopeRequestDenied()
+        ranges = []
+        for path, pair in selectors.items():
+            if (
+                path == request.reference
+                or not isinstance(pair, list)
+                or len(pair) != 2
+                or any(type(n) is not int for n in pair)
+                or not 1 <= pair[0] <= pair[1] < pair[0] + MAX_REQUESTED_HEAD_LINES
+            ):
+                raise ScopeRequestDenied()
+            selector = RequestedHeadRange(path, pair[0], pair[1])
+            if not self.range_available(selector):
+                raise ScopeRequestDenied()
+            ranges.append(selector)
+        return tuple(sorted(ranges))
 
     def parse(
         self, value: object, batch_id: str, references: set[str]
     ) -> tuple[ContextRequest, ...]:
         references = references.intersection(self.allowed_paths)
         try:
+            # Validate every path before resolving any range. The original wire
+            # contract stays closed in reassessment and when targeted lookup is off.
+            basic = (
+                [
+                    {k: v for k, v in item.items() if k != "head_ranges"}
+                    if isinstance(item, dict)
+                    else item
+                    for item in value
+                ]
+                if isinstance(value, list) and len(value) <= 4
+                else value
+            )
             requests = parse_context_requests(
-                value, references=references, allowed_paths=self.allowed_paths
+                basic, references=references, allowed_paths=self.allowed_paths
+            )
+            assert isinstance(value, list)
+            ranges = {
+                item["reference"]: item["head_ranges"]
+                for item in value
+                if "head_ranges" in item
+            }
+            requests = tuple(
+                replace(item, head_ranges=self._ranges(ranges[item.reference], item))
+                if item.reference in ranges
+                else item
+                for item in requests
             )
         except ScopeRequestDenied:
             # Keep only approved identifiers. The denied selector and free-form
             # explanation never enter the correction or diagnostics.
             assert isinstance(value, list)
             retained: dict[str, set[str]] = {}
+            bounded: dict[str, set[str]] = {}
             for item in value:
                 if not isinstance(item, dict) or not isinstance(
                     item.get("reference"), str
@@ -115,16 +193,26 @@ class TargetedScopeValidator:
                         for p in paths
                         if isinstance(p, str) and p in self.allowed_paths
                     )
-            self.denied[batch_id] = (len(value), retained)
+                    if isinstance(item.get("head_ranges"), dict):
+                        bounded[ref] = retained[ref].intersection(item["head_ranges"])
+            self.denied.setdefault(batch_id, (len(value), retained, bounded))
             raise ScopeRequestDenied() from None
         if batch_id in self.denied:
-            count, retained = self.denied[batch_id]
+            count, retained, bounded = self.denied[batch_id]
             replacements = {
                 item.reference: set(item.required_paths) for item in requests
             }
-            if len(requests) < count or any(
-                ref not in replacements or not paths <= replacements[ref]
-                for ref, paths in retained.items()
+            if (
+                len(requests) < count
+                or any(
+                    ref not in replacements or not paths <= replacements[ref]
+                    for ref, paths in retained.items()
+                )
+                or any(
+                    not bounded.get(item.reference, set())
+                    <= {r.path for r in item.head_ranges}
+                    for item in requests
+                )
             ):
                 raise ScopeRequestDenied()
         return requests

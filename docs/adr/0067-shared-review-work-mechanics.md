@@ -94,6 +94,9 @@ automatically uploaded or placed in the public ledger.
 Hosted V6 unified discovery can fulfill a request across its outer batch
 boundary. The host indexes the verified changed-file patches for the PR
 snapshot and applies the trusted path restrictions to both sides of renames.
+For a requested head-line range, the renderer extracts only those bytes from
+one verified PR hunk. The enclosing patch still counts toward admission and
+the excerpt carries its own content hash, coordinates and commit identity.
 A bounded follow-up binds its parent plan, accepted request and exact patch
 digests. Supplemental paths provide context for the assigned reference. A
 denied selector receives one opportunity to supply a permitted replacement

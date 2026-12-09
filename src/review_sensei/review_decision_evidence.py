@@ -17,6 +17,7 @@ from .context import _is_secret_like
 from .decision_configuration import DecisionConfiguration
 from .decision_provider import digest
 from .errors import ReviewInputError
+from .evidence import EvidenceRecord
 from .models import ReviewComment
 from .validation import validate_repository_path
 
@@ -177,6 +178,45 @@ def original_head_excerpts(
             )
         )
     return tuple(result)
+
+
+def original_head_range(
+    record: EvidenceRecord, start_line: int, end_line: int
+) -> PinnedEvidenceExcerpt | None:
+    """Read a contiguous range entirely present in one verified changed-file hunk."""
+    head = record.snapshot.head_sha
+    if not head or not record.complete or record.analysis is None:
+        return None
+    for hunk in record.analysis.hunk_records:
+        if hunk.new_start <= start_line <= end_line < hunk.new_start + hunk.new_count:
+            excerpts = original_head_excerpts(
+                record.path,
+                head,
+                [
+                    {
+                        "kind": "reviewed_diff_hunk",
+                        "text": hunk.text,
+                        "sha256": digest(hunk.text),
+                    }
+                ],
+            )
+            if len(excerpts) != 1:
+                return None
+            first = excerpts[0].start_line
+            text = "".join(
+                _lines(excerpts[0].text)[start_line - first : end_line - first + 1]
+            )
+            return PinnedEvidenceExcerpt(
+                record.path,
+                head,
+                start_line,
+                end_line,
+                None,
+                "related_diff_hunk",
+                text,
+                _sha(text),
+            )
+    return None
 
 
 def _substantive(line: str) -> bool:

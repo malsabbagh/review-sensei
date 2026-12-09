@@ -59,9 +59,12 @@ from .planning import (
     plan_work,
 )
 from .providers.base import ReviewProvider
+from .review_decision_evidence import PinnedEvidenceExcerpt, original_head_range
 from .scope import (
     CONTEXT_REQUEST_INSTRUCTION,
+    MAX_REQUESTED_HEAD_LINES,
     ContextRequest,
+    RequestedHeadRange,
     ScopeRequestDenied,
     TargetedScopeValidator,
     parse_context_requests,
@@ -505,6 +508,13 @@ def discover(
             output_tokens=provider_output_tokens(stage_provider),
         )
         suffix = "\n" + CONTEXT_REQUEST_INSTRUCTION
+        if targeted is not None:
+            suffix += (
+                "Prefer the smallest useful head range from a sibling changed file. "
+                'Optionally include "head_ranges": {"path": [first, last]} in the request. '
+                f"Use inclusive, one-based lines (at most {MAX_REQUESTED_HEAD_LINES}) inside "
+                "one supplied PR hunk. Each range path must also appear in required_paths.\n"
+            )
         if compact_summary:
             # Reserve the correction and the shorter output contract during
             # prompt admission. A truncated or malformed response earns no credit.
@@ -516,8 +526,25 @@ def discover(
         frame_bytes = len(suffix.encode("utf-8")) + correction_bytes
         admissions: dict[str, PromptContextAdmission] = {}
         bridge_scopes: dict[str, ContextRequest] = {}
+        excerpts: dict[RequestedHeadRange, PinnedEvidenceExcerpt] = {}
+
+        def range_available(selector: RequestedHeadRange) -> bool:
+            if selector in excerpts:
+                return True
+            if targeted is None:
+                return False
+            excerpt = original_head_range(
+                targeted.by_path[selector.path], selector.start_line, selector.end_line
+            )
+            if excerpt is None:
+                return False
+            excerpts[selector] = excerpt
+            return True
+
         scope_validator = (
-            TargetedScopeValidator(allowed_paths) if targeted is not None else None
+            TargetedScopeValidator(allowed_paths, range_available)
+            if targeted is not None
+            else None
         )
 
         def check_deadline() -> None:
@@ -535,10 +562,7 @@ def discover(
         def render(batch: WorkBatch) -> ProviderRequest:
             # All metadata/documents and JSON escaping are included before
             # admission. ReviewRequest also revalidates line/file/hunk limits.
-            batch_request = replace(
-                request, diff=batch.diff_context, orchestrate_large_changes=False
-            )
-            batch_analysis = analyze_diff(batch.diff_context, limits=request.limits)
+            diff = batch.diff_context
             max_other_paths_bytes = (
                 min(2048, max(512, budgets.batch_prompt_bytes // 16))
                 if budgets.batch_prompt_bytes <= 65_536
@@ -557,6 +581,18 @@ def discover(
             ]
             if targeted is not None and requested:
                 review_paths = tuple(sorted({item.reference for item in requested}))
+                full_paths = set(review_paths)
+                selected_ranges: set[RequestedHeadRange] = set()
+                for item in requested:
+                    full_paths.update(
+                        set(item.required_paths) - {r.path for r in item.head_ranges}
+                    )
+                    selected_ranges.update(item.head_ranges)
+                # The planner charges and authenticates the parent patch. Only
+                # exact requested bytes from a ranged sibling enter the prompt.
+                diff = "".join(
+                    rec.diff for rec in batch.records if rec.path in full_paths
+                )
                 scope_note = (
                     "\n\nTargeted diff evidence for the final context wave. Evaluate the requested "
                     "relationships. Report findings only on the assigned references and their "
@@ -567,6 +603,10 @@ def discover(
                         {
                             "base_sha": snapshot.base_sha,
                             "head_sha": snapshot.head_sha,
+                            "head_excerpts": [
+                                excerpts[r].as_evidence()
+                                for r in sorted(selected_ranges)
+                            ],
                             "relationships": [item.to_dict() for item in requested],
                             "patch_sha256": {
                                 r.path: r.patch_sha256 for r in batch.records
@@ -575,6 +615,8 @@ def discover(
                         sort_keys=True,
                     )
                 )
+            batch_request = replace(request, diff=diff, orchestrate_large_changes=False)
+            batch_analysis = analyze_diff(diff, limits=request.limits)
             batch_frame_bytes = frame_bytes + len(scope_note.encode("utf-8"))
             prompt_ceiling_bytes, clamped_by_legacy_48k = (
                 budgets.effective_prompt_ceiling_bytes(

@@ -3177,10 +3177,11 @@ def _targeted_diff_evidence(
     verified_mirrors: Sequence[VerifiedMirrorAttestation],
 ) -> TargetedDiffEvidence:
     """Index only reviewable, blob-reconciled changes, including both sides of renames."""
+    counts = Counter(row["path"] for row in inventory)
     approved = {
         row["path"]: {row["path"], row.get("previous_path", row["path"])}
         for row in inventory
-        if row["disposition"] == "text"
+        if row["disposition"] == "text" and counts[row["path"]] == 1
     }
     mirrors = tuple(
         path for rule in verified_mirrors if rule.verified for path in rule.mirror_paths
