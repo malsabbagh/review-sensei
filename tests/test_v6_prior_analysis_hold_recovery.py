@@ -1044,7 +1044,7 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
             st.state = "HOLD"
             st.last_reason_code = reason
             st.token_cleared = False
-            st.active_token = "ghs_gen2_escrowed"
+            st.active_token = "escrowed-gen2-token"
             st.drain_revocation_outcome = "204"
             st.generation = st.lease_epoch = 2
             st.reservation_id = reservation_id
@@ -1187,7 +1187,7 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
             bad_hold_store.state = "HOLD"
             bad_hold_store.last_reason_code = "v6_lease_slot_continuity_unproved"
             bad_hold_store.token_cleared = False
-            bad_hold_store.active_token = "ghs_gen2_escrowed"
+            bad_hold_store.active_token = "escrowed-gen2-token"
             bad_hold_store.generation = bad_hold_store.lease_epoch = 2
             bad_hold_store.reservation_id = None
             bad_hold_store.owner_run_id = owner2.run_id
