@@ -1204,3 +1204,92 @@ class TargetedInventoryTests(unittest.TestCase):
         self.assertEqual(run.result.review_status, "partial")
         self.assertIn("mandatory-context-and-evidence-oversized", run.pending_reasons)
         self.assertTrue(all(oversized_marker not in p for p in prompts))
+
+    def test_split_reference_bridge_uses_assigned_hunks_instead_of_oversized_whole_file(
+        self,
+    ) -> None:
+        snapshot = EvidenceSnapshot("org/repo", 1, BASE_SHA, HEAD_A)
+        assigned_diff = patch_diff(
+            "split_ref.py", "@@ -1,1 +1,2 @@\n base\n+assigned_hunk\n"
+        )
+        unassigned_marker = "UNASSIGNED_WHOLE_FILE_" + ("z" * 10000)
+        full_split_diff = patch_diff(
+            "split_ref.py",
+            f"@@ -1,1 +1,2 @@\n base\n+assigned_hunk\n@@ -200,1 +201,2 @@\n tail\n+{unassigned_marker}\n",
+        )
+        helper_diff = patch_diff("helper.py", "@@ -1 +1 @@\n-old\n+helper_new\n")
+        targeted = TargetedDiffEvidence(
+            snapshot,
+            {
+                "split_ref.py": EvidenceRecord.from_diff_record(
+                    analyze_diff(full_split_diff).file_records[0], snapshot
+                ),
+                "helper.py": EvidenceRecord.from_diff_record(
+                    analyze_diff(helper_diff).file_records[0], snapshot
+                ),
+            },
+        )
+        req_reply = json.dumps(
+            {
+                "summary": "Need helper.",
+                "context_requests": [
+                    {
+                        "reference": "split_ref.py",
+                        "kind": "discovery",
+                        "required_paths": ["helper.py"],
+                        "reason": "Verify helper compatibility.",
+                    }
+                ],
+            }
+        )
+        prompts: list[str] = []
+
+        class _SplitRefProvider(FakeProvider):
+            def __init__(self) -> None:
+                super().__init__(req_reply)
+
+            def complete(self, request):
+                prompts.append(request.prompt)
+                if (
+                    "Targeted diff evidence for the final context wave."
+                    in request.prompt
+                ):
+                    return ProviderResponse(
+                        json.dumps(
+                            {"summary": "Verified with helper.", "comments": []}
+                        ),
+                        "fake",
+                    )
+                return ProviderResponse(req_reply, "fake")
+
+        request = ReviewRequest(
+            diff=assigned_diff,
+            repository="org/repo",
+            pull_request_number=1,
+            base_sha=BASE_SHA,
+            head_sha=HEAD_A,
+            targeted_diff_evidence=targeted,
+            orchestrate_large_changes=True,
+        )
+        service = ReviewService(
+            _SplitRefProvider(),
+            work_budgets=ReviewWorkBudgets(
+                mode="unified", batch_prompt_bytes=12 * 1024
+            ),
+        )
+        run = service.run(request)
+        self.assertEqual(run.outcome.status, "reviewed")
+        self.assertIsNotNone(run.result)
+        self.assertEqual(run.result.review_status, "complete")
+        self.assertGreaterEqual(len(prompts), 2)
+        self.assertIn("never unchanged repository files", prompts[0])
+        self.assertIn("never include reference itself in head_ranges", prompts[0])
+        bridge_prompts = [
+            p
+            for p in prompts
+            if "Targeted diff evidence for the final context wave." in p
+        ]
+        self.assertEqual(len(bridge_prompts), 1)
+        self.assertIn("+assigned_hunk", bridge_prompts[0])
+        self.assertIn("+helper_new", bridge_prompts[0])
+        self.assertNotIn(unassigned_marker, bridge_prompts[0])
