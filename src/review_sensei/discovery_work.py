@@ -89,10 +89,15 @@ _TARGETED_OUTPUT_CORRECTION = """<review-output-correction>
 Return fresh, valid stage JSON with findings bound to the assigned diff. For a
 denied context request, replace each request with one anchored to an assigned
 path and literal, permitted changed paths that answer the same concern. Preserve
-each approved path-only request as a full diff and keep each approved line range. You may
-request the assigned diff itself if it contains the necessary evidence. If no
-permitted evidence suffices, keep requesting the missing evidence so the review
-stays incomplete. Do not omit an unresolved request or infer a clean result.
+each approved path-only request as a full diff and keep each approved line range.
+Omit head_ranges unless preserving an already-approved range (never emit {{}} or
+null, never guess sibling line numbers, and never put reference in head_ranges;
+an unavailable range on a sibling path cannot be widened to a full diff of that
+same path, so narrow it or replace it with another permitted path or the assigned
+reference path). You may request the assigned diff itself if it contains the
+necessary evidence. If no permitted evidence suffices, keep requesting the missing
+evidence so the review stays incomplete. Do not omit an unresolved request or
+infer a clean result.
 Permitted literal changed paths (bounded list): {paths}
 </review-output-correction>"""
 
@@ -521,11 +526,11 @@ def discover(
                 "itself in head_ranges. Only emit context_requests when a permitted "
                 "sibling changed diff is required to verify a concrete defect in this "
                 "batch; otherwise omit context_requests. "
-                'Optionally include "head_ranges": {"path": [first, last]} only when you '
-                f"already know exact inclusive, one-based head line numbers (at most "
-                f"{MAX_REQUESTED_HEAD_LINES}) inside a sibling PR hunk; otherwise omit "
-                '"head_ranges" and request the sibling path in required_paths only. '
-                "Each range path must also appear in required_paths.\n"
+                'Omit "head_ranges" unless exact inclusive, one-based head line numbers '
+                f"(at most {MAX_REQUESTED_HEAD_LINES}) inside a sibling PR hunk are "
+                'already shown in this prompt (never emit "head_ranges" as {} or null '
+                "and never guess sibling line numbers); request sibling paths via "
+                "required_paths only. Each range path must also appear in required_paths.\n"
             )
         if compact_summary:
             # Reserve the correction and the shorter output contract during

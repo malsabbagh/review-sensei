@@ -174,7 +174,9 @@ class TargetedScopeValidator:
             or not selectors
             or not selectors.keys() <= set(request.required_paths)
         ):
-            raise ScopeRequestDenied()
+            raise ScopeRequestDenied(
+                "scope request head range exceeds host-approved evidence"
+            )
         ranges = []
         for path, pair in selectors.items():
             selector = RequestedHeadRange.from_pair(path, pair)
@@ -183,7 +185,9 @@ class TargetedScopeValidator:
                 or selector is None
                 or not self.range_available(selector)
             ):
-                raise ScopeRequestDenied()
+                raise ScopeRequestDenied(
+                    "scope request head range exceeds host-approved evidence"
+                )
             ranges.append(selector)
         return tuple(sorted(ranges))
 
@@ -203,7 +207,9 @@ class TargetedScopeValidator:
             ):
                 continue
             original = retained.setdefault(ref, _ScopeObligations())
-            selectors = item.get("head_ranges", {})
+            selectors = item.get("head_ranges")
+            if selectors is None:
+                selectors = {}
             for path in paths:
                 if not isinstance(path, str) or (
                     path != ref and path not in self.allowed_paths
@@ -273,7 +279,9 @@ class TargetedScopeValidator:
             ranges = {
                 item["reference"]: item["head_ranges"]
                 for item in value
-                if "head_ranges" in item
+                if isinstance(item, dict)
+                and "head_ranges" in item
+                and item["head_ranges"] not in (None, {})
             }
             requests = tuple(
                 replace(item, head_ranges=self._ranges(ranges[item.reference], item))
@@ -281,13 +289,13 @@ class TargetedScopeValidator:
                 else item
                 for item in requests
             )
-        except ScopeRequestDenied:
+        except ScopeRequestDenied as exc:
             # Keep only approved identifiers. The denied selector and free-form
             # explanation never enter the correction or diagnostics.
             self.denied.setdefault(
                 batch_id, (len(value), self._obligations(value, references))
             )
-            raise ScopeRequestDenied() from None
+            raise ScopeRequestDenied(str(exc)) from None
         if batch_id in self.denied:
             count, retained = self.denied[batch_id]
             replacements = {item.reference: item for item in requests}
@@ -296,7 +304,9 @@ class TargetedScopeValidator:
                 or not self._preserves(original, replacements[ref])
                 for ref, original in retained.items()
             ):
-                raise ScopeRequestDenied()
+                raise ScopeRequestDenied(
+                    "scope request retry did not preserve obligations"
+                )
         return requests
 
 

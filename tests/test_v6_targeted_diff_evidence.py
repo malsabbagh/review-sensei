@@ -1036,7 +1036,7 @@ class TargetedInventoryTests(unittest.TestCase):
         with self.assertLogs("review_sensei.execution"):
             service.run(request)
         self.assertEqual(len(prompts), 2)
-        self.assertIn("only when you already know exact inclusive", prompts[0])
+        self.assertIn('Omit "head_ranges" unless exact inclusive', prompts[0])
         self.assertIn(paths[-1], prompts[1])
 
     def test_oversized_sibling_diff_splits_across_bridge_hunk_chunks(self) -> None:
@@ -1405,3 +1405,107 @@ class TargetedInventoryTests(unittest.TestCase):
         self.assertEqual(len(run.result.comments), 1)
         self.assertEqual(run.result.comments[0].path, "split_ref.py")
         self.assertEqual(run.result.comments[0].side, "FILE")
+
+    def test_empty_and_null_head_ranges_normalize_without_poisoning_obligations(
+        self,
+    ) -> None:
+        available = {RequestedHeadRange("units.py", 1, 1)}
+        validator = TargetedScopeValidator(
+            {"app.py", "units.py"}, lambda r: r in available
+        )
+        for empty_ranges in ({}, None):
+            parsed = validator.parse(
+                [
+                    {
+                        "reference": "app.py",
+                        "kind": "discovery",
+                        "required_paths": ["units.py"],
+                        "reason": "Inspect sibling units.",
+                        "head_ranges": empty_ranges,
+                    }
+                ],
+                f"batch-{type(empty_ranges).__name__}",
+                {"app.py"},
+            )
+            self.assertEqual(len(parsed), 1)
+            self.assertEqual(parsed[0].head_ranges, ())
+
+        with self.assertRaises(ScopeRequestDenied) as first_err:
+            validator.parse(
+                [
+                    {
+                        "reference": "app.py",
+                        "kind": "discovery",
+                        "required_paths": ["unchanged.txt"],
+                        "reason": "Inspect sibling.",
+                        "head_ranges": None,
+                    }
+                ],
+                "batch-retry",
+                {"app.py"},
+            )
+        self.assertEqual(
+            classify_invalid_provider_output(
+                first_err.exception, stage="output_validation"
+            ),
+            "scope_request_out_of_scope",
+        )
+        retried = validator.parse(
+            [
+                {
+                    "reference": "app.py",
+                    "kind": "discovery",
+                    "required_paths": ["units.py"],
+                    "reason": "Inspect sibling units instead.",
+                }
+            ],
+            "batch-retry",
+            {"app.py"},
+        )
+        self.assertEqual(len(retried), 1)
+        self.assertEqual(retried[0].required_paths, ("units.py",))
+        self.assertEqual(retried[0].head_ranges, ())
+
+    def test_scope_validator_distinguishes_range_and_obligation_denials(self) -> None:
+        validator = TargetedScopeValidator({"app.py", "units.py"}, lambda r: False)
+        with self.assertRaises(ScopeRequestDenied) as range_err:
+            validator.parse(
+                [
+                    {
+                        "reference": "app.py",
+                        "kind": "discovery",
+                        "required_paths": ["units.py"],
+                        "reason": "Guess line 99.",
+                        "head_ranges": {"units.py": [99, 100]},
+                    }
+                ],
+                "batch-range",
+                {"app.py"},
+            )
+        self.assertNotIn("units.py", str(range_err.exception))
+        self.assertNotIn("99", str(range_err.exception))
+        self.assertEqual(
+            classify_invalid_provider_output(
+                range_err.exception, stage="output_validation"
+            ),
+            "scope_request_head_range_out_of_scope",
+        )
+        with self.assertRaises(ScopeRequestDenied) as retry_err:
+            validator.parse(
+                [
+                    {
+                        "reference": "app.py",
+                        "kind": "discovery",
+                        "required_paths": ["units.py"],
+                        "reason": "Widen denied range to full diff.",
+                    }
+                ],
+                "batch-range",
+                {"app.py"},
+            )
+        self.assertEqual(
+            classify_invalid_provider_output(
+                retry_err.exception, stage="output_validation"
+            ),
+            "scope_request_obligations_not_preserved",
+        )
