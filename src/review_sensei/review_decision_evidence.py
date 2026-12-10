@@ -203,9 +203,12 @@ def original_head_range(
             if len(excerpts) != 1:
                 return None
             first = excerpts[0].start_line
-            text = "".join(
-                _lines(excerpts[0].text)[start_line - first : end_line - first + 1]
-            )
+            if start_line < first or end_line > excerpts[0].end_line:
+                return None
+            sliced = _lines(excerpts[0].text)[start_line - first : end_line - first + 1]
+            if len(sliced) != end_line - start_line + 1:
+                return None
+            text = "".join(sliced)
             return PinnedEvidenceExcerpt(
                 record.path,
                 head,

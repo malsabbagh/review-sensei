@@ -304,6 +304,7 @@ class TargetedDiffEvidence:
                 or record.path != path
                 or record.provenance != "canonical-diff"
                 or record.original_diff is None
+                or record.analysis is None
                 or not record.supplied_complete
                 for path, record in records.items()
             )

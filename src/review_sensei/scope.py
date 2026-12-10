@@ -18,6 +18,9 @@ class ScopeRequestDenied(ReviewInputError):
         super().__init__(message)
 
 
+MAX_REQUESTED_HEAD_LINES = 32
+
+
 @dataclass(frozen=True, order=True)
 class RequestedHeadRange:
     path: str
@@ -34,9 +37,6 @@ class RequestedHeadRange:
         ):
             return None
         return cls(path, pair[0], pair[1])
-
-
-MAX_REQUESTED_HEAD_LINES = 32
 
 
 @dataclass(frozen=True)
@@ -62,10 +62,34 @@ class ContextRequest:
             try:
                 validate_repository_path(path, label="scope required path")
             except ReviewInputError as exc:
-                raise ScopeRequestDenied(str(exc)) from exc
+                raise ScopeRequestDenied() from exc
         if len(set(self.required_paths)) != len(self.required_paths):
             raise ReviewInputError("scope request paths conflict")
-        object.__setattr__(self, "required_paths", tuple(sorted(self.required_paths)))
+        sorted_required = tuple(sorted(self.required_paths))
+        object.__setattr__(self, "required_paths", sorted_required)
+        required_set = set(sorted_required)
+        if not isinstance(self.head_ranges, tuple) or len(self.head_ranges) > len(
+            sorted_required
+        ):
+            raise ReviewInputError("scope request head ranges are invalid")
+        seen_range_paths: set[str] = set()
+        for item in self.head_ranges:
+            if (
+                not isinstance(item, RequestedHeadRange)
+                or type(item.start_line) is not int
+                or type(item.end_line) is not int
+                or not 1
+                <= item.start_line
+                <= item.end_line
+                < item.start_line + MAX_REQUESTED_HEAD_LINES
+            ):
+                raise ReviewInputError("scope request head ranges are invalid")
+            if item.path not in required_set or item.path == self.reference:
+                raise ScopeRequestDenied()
+            if item.path in seen_range_paths:
+                raise ReviewInputError("scope request head ranges conflict")
+            seen_range_paths.add(item.path)
+        object.__setattr__(self, "head_ranges", tuple(sorted(self.head_ranges)))
 
     def to_dict(self) -> dict[str, object]:
         return {

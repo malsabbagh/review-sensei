@@ -20,6 +20,7 @@ from review_sensei_github.v6_recovery_ledger import (
     extract_v6_record_markers,
 )
 
+from review_sensei.configuration import ReviewWorkBudgets
 from review_sensei.diff import analyze_diff
 from review_sensei.discovery_work import _targeted_work_fits
 from review_sensei.errors import ReviewInputError
@@ -27,12 +28,21 @@ from review_sensei.evidence import (
     EvidenceRecord,
     EvidenceSnapshot,
     TargetedDiffEvidence,
+    evidence_digest,
     patch_diff,
 )
 from review_sensei.models import ProviderResponse, ReviewRequest
 from review_sensei.providers.ollama import OllamaProvider
-from review_sensei.review_decision_evidence import original_head_range
-from review_sensei.scope import RequestedHeadRange
+from review_sensei.review_decision_evidence import (
+    PinnedEvidenceExcerpt,
+    original_head_range,
+)
+from review_sensei.scope import (
+    MAX_REQUESTED_HEAD_LINES,
+    ContextRequest,
+    RequestedHeadRange,
+    ScopeRequestDenied,
+)
 from review_sensei.service import ReviewService
 from review_sensei.validation import DEFAULT_TOTAL_WORK_BUDGET
 from tests.qualify_v6_installed_convergence import POLICY
@@ -597,3 +607,191 @@ class TargetedInventoryTests(unittest.TestCase):
                     targeted_diff_evidence=index,
                     **(fields | changed),
                 )
+
+    def test_targeted_work_fits_counts_distinct_paths_with_identical_diff_text(
+        self,
+    ) -> None:
+        from types import SimpleNamespace
+
+        primary_diff = patch_diff("a.py", "@@ -1 +1 @@\n-x\n+y\n")
+        primary = analyze_diff(primary_diff)
+
+        dup_rec = SimpleNamespace(
+            path="b.py",
+            diff=primary.file_records[0].text,
+            analysis=primary,
+        )
+        bounded = replace(
+            DEFAULT_TOTAL_WORK_BUDGET,
+            max_total_diff_bytes=primary.diff_bytes,
+            max_total_files=1,
+        )
+        self.assertFalse(_targeted_work_fits(primary, (dup_rec,), bounded))
+
+    def test_original_head_range_returns_none_for_truncated_excerpt_slice(
+        self,
+    ) -> None:
+        from types import SimpleNamespace
+
+        snapshot = EvidenceSnapshot("org/repo", 1, BASE_SHA, HEAD_A)
+        diff = patch_diff(
+            "src/a.py",
+            "@@ -10,1 +10,3 @@\n keep\n+one\n+two\n",
+        )
+        record = EvidenceRecord.from_diff_record(
+            analyze_diff(diff).file_records[0], snapshot
+        )
+        shifted_excerpt = PinnedEvidenceExcerpt(
+            "src/a.py",
+            HEAD_A,
+            11,
+            12,
+            None,
+            "related_diff_hunk",
+            "one\ntwo",
+            hashlib.sha256(b"one\ntwo").hexdigest(),
+        )
+        with patch(
+            "review_sensei.review_decision_evidence.original_head_excerpts",
+            return_value=(shifted_excerpt,),
+        ):
+            self.assertIsNone(original_head_range(record, 10, 12))
+
+        truncated_stub = SimpleNamespace(start_line=10, end_line=12, text="keep\none\n")
+        with patch(
+            "review_sensei.review_decision_evidence.original_head_excerpts",
+            return_value=(truncated_stub,),
+        ):
+            self.assertIsNone(original_head_range(record, 10, 12))
+
+    def test_context_request_and_targeted_diff_evidence_invariants(self) -> None:
+        # ContextRequest validates head_ranges bounds, uniqueness, membership, and redacts denied paths.
+        with self.assertRaises(ScopeRequestDenied) as denied_ctx:
+            ContextRequest("app.py", "joint", ("../secret.py",), "Check helper.")
+        self.assertNotIn("secret.py", str(denied_ctx.exception))
+
+        for bad_ranges in (
+            (RequestedHeadRange("other.py", 1, 2),),
+            (RequestedHeadRange("app.py", 1, 2),),
+            (
+                RequestedHeadRange("units.py", 1, 2),
+                RequestedHeadRange("units.py", 3, 4),
+            ),
+            (RequestedHeadRange("units.py", 1, MAX_REQUESTED_HEAD_LINES + 5),),
+        ):
+            with self.subTest(bad_ranges=bad_ranges):
+                with self.assertRaises(ReviewInputError):
+                    ContextRequest(
+                        "app.py",
+                        "joint",
+                        ("units.py",),
+                        "Check units.",
+                        head_ranges=bad_ranges,
+                    )
+
+        ok = ContextRequest(
+            "app.py",
+            "joint",
+            ("units.py",),
+            "Check units.",
+            head_ranges=(RequestedHeadRange("units.py", 1, 1),),
+        )
+        self.assertEqual(len(ok.head_ranges), 1)
+
+        # TargetedDiffEvidence rejects a record whose parsed analysis is None.
+        snapshot = EvidenceSnapshot("org/repo", 1, BASE_SHA, HEAD_A)
+        bad_diff = "not a valid diff"
+        unparsed_record = EvidenceRecord(
+            path="src/a.py",
+            patch=bad_diff,
+            snapshot=snapshot,
+            supplied_complete=True,
+            provenance="canonical-diff",
+            original_diff=bad_diff,
+        )
+        self.assertIsNone(unparsed_record.analysis)
+        with self.assertRaisesRegex(ReviewInputError, "targeted diff evidence"):
+            TargetedDiffEvidence(snapshot, {"src/a.py": unparsed_record})
+
+    def test_missing_range_drops_prior_bridge_keys_and_records(self) -> None:
+        from review_sensei import discovery_work as dw
+
+        snapshot = EvidenceSnapshot("org/repo", 1, BASE_SHA, HEAD_A)
+        app_diff = patch_diff("app.py", "@@ -1 +1 @@\n-a\n+b\n")
+        units_diff = patch_diff("units.py", "@@ -1 +1 @@\n-c\n+d\n")
+        targeted = TargetedDiffEvidence(
+            snapshot,
+            {
+                "app.py": EvidenceRecord.from_diff_record(
+                    analyze_diff(app_diff).file_records[0], snapshot
+                ),
+                "units.py": EvidenceRecord.from_diff_record(
+                    analyze_diff(units_diff).file_records[0], snapshot
+                ),
+            },
+        )
+        req_payload = {
+            "summary": "Reviewed.",
+            "context_requests": [
+                {
+                    "kind": "discovery",
+                    "reference": "app.py",
+                    "required_paths": ["units.py"],
+                    "reason": "Inspect line 1 in units.",
+                    "head_ranges": {"units.py": [1, 1]},
+                }
+            ],
+        }
+
+        class _SeqProvider(FakeProvider):
+            def __init__(self) -> None:
+                super().__init__(json.dumps(req_payload))
+
+            def complete(self, request):
+                return ProviderResponse(json.dumps(req_payload), "fake")
+
+        recorded_calls = []
+        orig_plan_work = dw.plan_work
+
+        def _spy_plan_work(stage_name, bundle, requirements, **kwargs):
+            recorded_calls.append((bundle, tuple(requirements)))
+            return orig_plan_work(stage_name, bundle, requirements, **kwargs)
+
+        request = ReviewRequest(
+            diff=app_diff,
+            repository="org/repo",
+            pull_request_number=1,
+            base_sha=BASE_SHA,
+            head_sha=HEAD_A,
+            targeted_diff_evidence=targeted,
+            orchestrate_large_changes=True,
+        )
+        service = ReviewService(
+            _SeqProvider(), work_budgets=ReviewWorkBudgets(mode="unified")
+        )
+        with (
+            patch.object(dw, "plan_work", side_effect=_spy_plan_work),
+            patch.object(dw, "original_head_range", return_value=None),
+        ):
+            service.run(request)
+
+        bridge_calls = [
+            call
+            for call in recorded_calls
+            if call[1] and call[1][0].identity.startswith("bridge:")
+        ]
+        self.assertEqual(len(bridge_calls), 1)
+        bridge_bundle, bridge_reqs = bridge_calls[0]
+        self.assertEqual(bridge_bundle.records, ())
+        self.assertEqual(len(bridge_reqs), 1)
+        expected_scope = {
+            "reference": "app.py",
+            "kind": "discovery",
+            "required_paths": ["units.py"],
+            "reason": "Inspect line 1 in units.",
+            "head_ranges": {"units.py": [1, 1]},
+        }
+        self.assertEqual(
+            bridge_reqs[0].evidence_ids,
+            (evidence_digest({"missing_range": expected_scope}),),
+        )

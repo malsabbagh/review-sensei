@@ -100,11 +100,11 @@ def _targeted_work_fits(
     primary: DiffAnalysis, records: Sequence[EvidenceRecord], work: TotalWorkBudget
 ) -> bool:
     """Charge supplemental diffs against this invocation's original aggregate ceilings."""
-    supplied = {record.text for record in primary.file_records}
+    supplied = {(record.canonical_path, record.text) for record in primary.file_records}
     additions = [
         record.analysis
         for record in records
-        if record.diff not in supplied and record.analysis is not None
+        if (record.path, record.diff) not in supplied and record.analysis is not None
     ]
     return (
         primary.diff_bytes + sum(item.diff_bytes for item in additions)
@@ -986,26 +986,34 @@ def discover(
                         bridge_pending.append(scope)
                         continue
                     keys = []
+                    scope_records: dict[str, EvidenceRecord] = {}
                     for path in paths:
                         bridge_record = whole_records.get(path)
                         if bridge_record is None or not bridge_record.complete:
                             keys.append(evidence_digest({"missing_bridge": path}))
                         else:
                             keys.append(bridge_record.evidence_id)
-                            bridge_records[bridge_record.evidence_id] = bridge_record
+                            scope_records[bridge_record.evidence_id] = bridge_record
                     for selector in scope.head_ranges:
                         if selector not in excerpts:
-                            excerpt = original_head_range(
-                                whole_records[selector.path],
-                                selector.start_line,
-                                selector.end_line,
+                            target = whole_records.get(selector.path)
+                            excerpt = (
+                                None
+                                if target is None
+                                else original_head_range(
+                                    target,
+                                    selector.start_line,
+                                    selector.end_line,
+                                )
                             )
                             if excerpt is None:
-                                keys.append(
+                                keys = [
                                     evidence_digest({"missing_range": scope.to_dict()})
-                                )
+                                ]
+                                scope_records.clear()
                                 break
                             excerpts[selector] = excerpt
+                    bridge_records.update(scope_records)
                     identity = "bridge:" + evidence_digest(scope.to_dict())
                     bridge_scopes[identity] = scope
                     bridge_requirements.append(WorkRequirement(identity, tuple(keys)))
