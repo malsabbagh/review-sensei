@@ -110,7 +110,11 @@ class ContextRequest:
 
 
 def parse_context_requests(
-    value: object, *, references: set[str], allowed_paths: set[str]
+    value: object,
+    *,
+    references: set[str],
+    allowed_paths: set[str],
+    allow_self_reference: bool = False,
 ) -> tuple[ContextRequest, ...]:
     if not isinstance(value, list) or len(value) > 4:
         raise ReviewInputError("scope request array is invalid")
@@ -128,9 +132,14 @@ def parse_context_requests(
             tuple(item["required_paths"]),
             item["reason"],
         )
+        permitted = (
+            allowed_paths | {request.reference}
+            if allow_self_reference
+            else allowed_paths
+        )
         if (
             request.reference not in references
-            or not set(request.required_paths) <= allowed_paths
+            or not set(request.required_paths) <= permitted
         ):
             raise ScopeRequestDenied()
         requests.append(request)
@@ -196,7 +205,9 @@ class TargetedScopeValidator:
             original = retained.setdefault(ref, _ScopeObligations())
             selectors = item.get("head_ranges", {})
             for path in paths:
-                if not isinstance(path, str) or path not in self.allowed_paths:
+                if not isinstance(path, str) or (
+                    path != ref and path not in self.allowed_paths
+                ):
                     continue
                 if path == ref:
                     original.paths.add(path)
@@ -244,7 +255,6 @@ class TargetedScopeValidator:
     ) -> tuple[ContextRequest, ...]:
         if not isinstance(value, list) or len(value) > 4:
             raise ReviewInputError("scope request array is invalid")
-        references = references.intersection(self.allowed_paths)
         try:
             # Validate every path before resolving any range. The original wire
             # contract stays closed in reassessment and when targeted lookup is off.
@@ -255,7 +265,10 @@ class TargetedScopeValidator:
                 for item in value
             ]
             requests = parse_context_requests(
-                basic, references=references, allowed_paths=self.allowed_paths
+                basic,
+                references=references,
+                allowed_paths=self.allowed_paths,
+                allow_self_reference=True,
             )
             ranges = {
                 item["reference"]: item["head_ranges"]

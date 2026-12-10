@@ -472,10 +472,6 @@ def discover(
     allowed_paths = (
         set(targeted.by_path) if targeted is not None else set(analysis.changed_paths)
     )
-    correction = _PROVIDER_OUTPUT_CORRECTION
-    if targeted is not None:
-        permitted, _ = _bounded_scope_manifest(sorted(allowed_paths), max_bytes=512)
-        correction = _TARGETED_OUTPUT_CORRECTION.format(paths=permitted or "(none)")
     for stage in service.stages:
         categories = tuple(
             category
@@ -508,13 +504,21 @@ def discover(
             capabilities=service.capabilities,
             output_tokens=provider_output_tokens(stage_provider),
         )
+        correction = _PROVIDER_OUTPUT_CORRECTION
+        if targeted is not None:
+            manifest_cap = min(2048, max(512, budgets.batch_prompt_bytes // 16))
+            permitted, _ = _bounded_scope_manifest(
+                sorted(allowed_paths), max_bytes=manifest_cap
+            )
+            correction = _TARGETED_OUTPUT_CORRECTION.format(paths=permitted or "(none)")
         suffix = "\n" + CONTEXT_REQUEST_INSTRUCTION
         if targeted is not None:
             suffix += (
-                "Prefer the smallest useful head range from a sibling changed file. "
-                'Optionally include "head_ranges": {"path": [first, last]} in the request. '
-                f"Use inclusive, one-based lines (at most {MAX_REQUESTED_HEAD_LINES}) inside "
-                "one supplied PR hunk. Each range path must also appear in required_paths.\n"
+                'Optionally include "head_ranges": {"path": [first, last]} only when you '
+                f"already know exact inclusive, one-based head line numbers (at most "
+                f"{MAX_REQUESTED_HEAD_LINES}) inside a sibling PR hunk; otherwise omit "
+                '"head_ranges" and request the sibling path in required_paths only. '
+                "Each range path must also appear in required_paths.\n"
             )
         if compact_summary:
             # Reserve the correction and the shorter output contract during
@@ -970,15 +974,14 @@ def discover(
                 bridge_pending = list(scopes)
             else:
                 tracker.discovery_expansion_used = True
+                assigned_records = {
+                    record.canonical_path: EvidenceRecord.from_diff_record(
+                        record, snapshot
+                    )
+                    for record in records
+                }
                 whole_records = (
-                    targeted.by_path
-                    if targeted is not None
-                    else {
-                        record.canonical_path: EvidenceRecord.from_diff_record(
-                            record, snapshot
-                        )
-                        for record in records
-                    }
+                    targeted.by_path if targeted is not None else assigned_records
                 )
                 bridge_requirements = []
                 bridge_records = {}
@@ -990,7 +993,11 @@ def discover(
                     keys = []
                     scope_records: dict[str, EvidenceRecord] = {}
                     for path in paths:
-                        bridge_record = whole_records.get(path)
+                        bridge_record = (
+                            whole_records.get(path) or assigned_records.get(path)
+                            if path == scope.reference
+                            else whole_records.get(path)
+                        )
                         if bridge_record is None or not bridge_record.complete:
                             keys.append(evidence_digest({"missing_bridge": path}))
                         else:
