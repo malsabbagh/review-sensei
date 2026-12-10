@@ -31,6 +31,7 @@ from review_sensei.evidence import (
     evidence_digest,
     patch_diff,
 )
+from review_sensei.execution import classify_invalid_provider_output
 from review_sensei.models import ProviderResponse, ReviewRequest
 from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.review_decision_evidence import (
@@ -1293,3 +1294,114 @@ class TargetedInventoryTests(unittest.TestCase):
         self.assertIn("+assigned_hunk", bridge_prompts[0])
         self.assertIn("+helper_new", bridge_prompts[0])
         self.assertNotIn(unassigned_marker, bridge_prompts[0])
+
+    def test_bridge_accepts_file_level_finding_on_assigned_split_reference_and_classifies_sibling_rejection(
+        self,
+    ) -> None:
+        self.assertEqual(
+            classify_invalid_provider_output(
+                ReviewInputError("targeted finding exceeds its assigned paths"),
+                stage="output_validation",
+            ),
+            "targeted_finding_out_of_scope",
+        )
+        snapshot = EvidenceSnapshot("org/repo", 1, BASE_SHA, HEAD_A)
+        assigned_diff = patch_diff(
+            "split_ref.py", "@@ -1,1 +1,2 @@\n base\n+assigned_hunk\n"
+        )
+        full_split_diff = patch_diff(
+            "split_ref.py",
+            "@@ -1,1 +1,2 @@\n base\n+assigned_hunk\n@@ -200,1 +201,2 @@\n tail\n+second_hunk\n",
+        )
+        helper_diff = patch_diff("helper.py", "@@ -1 +1 @@\n-old\n+helper_new\n")
+        targeted = TargetedDiffEvidence(
+            snapshot,
+            {
+                "split_ref.py": EvidenceRecord.from_diff_record(
+                    analyze_diff(full_split_diff).file_records[0], snapshot
+                ),
+                "helper.py": EvidenceRecord.from_diff_record(
+                    analyze_diff(helper_diff).file_records[0], snapshot
+                ),
+            },
+        )
+        req_reply = json.dumps(
+            {
+                "summary": "Need helper.",
+                "context_requests": [
+                    {
+                        "reference": "split_ref.py",
+                        "kind": "discovery",
+                        "required_paths": ["helper.py"],
+                        "reason": "Verify helper contract.",
+                    }
+                ],
+            }
+        )
+        bridge_reply = json.dumps(
+            {
+                "summary": "Confirmed file-level defect on split_ref.py.",
+                "comments": [
+                    {
+                        "path": "split_ref.py",
+                        "line": 999,
+                        "severity": "medium",
+                        "blocking": True,
+                        "body": "Mismatch with helper.",
+                    }
+                ],
+            }
+        )
+        prompts: list[str] = []
+
+        class _FileAnchorBridgeProvider(FakeProvider):
+            def __init__(self) -> None:
+                super().__init__(req_reply)
+
+            def complete(self, request):
+                prompts.append(request.prompt)
+                if (
+                    "Targeted diff evidence for the final context wave."
+                    in request.prompt
+                ):
+                    return ProviderResponse(bridge_reply, "fake")
+                return ProviderResponse(req_reply, "fake")
+
+        patch_digest = EvidenceRecord.from_diff_record(
+            analyze_diff(assigned_diff).file_records[0], snapshot
+        ).patch_sha256
+        request = ReviewRequest(
+            diff=assigned_diff,
+            repository="org/repo",
+            pull_request_number=1,
+            base_sha=BASE_SHA,
+            head_sha=HEAD_A,
+            targeted_diff_evidence=targeted,
+            orchestrate_large_changes=True,
+            discovery_hunk_record_digests=(patch_digest,),
+        )
+        service = ReviewService(
+            _FileAnchorBridgeProvider(),
+            work_budgets=ReviewWorkBudgets(mode="unified"),
+        )
+        with self.assertLogs("review_sensei", level="INFO"):
+            run = service.run(request)
+        self.assertEqual(run.outcome.status, "reviewed")
+        self.assertIsNotNone(run.result)
+        self.assertEqual(run.result.review_status, "complete")
+        bridge_prompts = [
+            p
+            for p in prompts
+            if "Targeted diff evidence for the final context wave." in p
+        ]
+        self.assertEqual(len(bridge_prompts), 1)
+        self.assertIn(
+            "This is the final context wave: omit context_requests",
+            bridge_prompts[0],
+        )
+        self.assertNotIn(
+            "You may optionally return context_requests", bridge_prompts[0]
+        )
+        self.assertEqual(len(run.result.comments), 1)
+        self.assertEqual(run.result.comments[0].path, "split_ref.py")
+        self.assertEqual(run.result.comments[0].side, "FILE")

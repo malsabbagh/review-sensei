@@ -606,7 +606,11 @@ def discover(
                 else correction_bytes
             )
             active_suffix = (
-                ("\n" + CONTEXT_REQUEST_INSTRUCTION) if is_bridge else suffix
+                "\nThis is the final context wave: omit context_requests, and report "
+                "findings only on the assigned reference path(s) (never on sibling "
+                "context diff paths).\n"
+                if is_bridge
+                else suffix
             )
             active_frame_bytes = (
                 len(active_suffix.encode("utf-8")) + active_correction_bytes
@@ -1278,12 +1282,23 @@ def discover(
                             for key in batch.requirement_ids
                             for record in scope_origins[bridge_scopes[key]]
                         ]
+                        expanded_ref_paths = {
+                            bridge_scopes[key].reference
+                            for key in batch.requirement_ids
+                            if key in bridge_scopes
+                            and bridge_scopes[key].reference
+                            in bridge_scopes[key].required_paths
+                        }
                         if any(
                             not any(
                                 rec.path == comment.path
                                 and rec.analysis is not None
                                 and _location_valid(comment, rec.analysis)
-                                and (comment.side != "FILE" or rec.complete)
+                                and (
+                                    comment.side != "FILE"
+                                    or rec.complete
+                                    or rec.path not in expanded_ref_paths
+                                )
                                 for rec in anchors
                             )
                             for comment in output.comments

@@ -109,6 +109,7 @@ _EXACT_OUTPUT_VALIDATION_REASONS = {
     "scope request identities conflict": "scope_request_conflict",
     "scope request paths conflict": "scope_request_paths_conflict",
     "scope expansion wave exhausted": "scope_expansion_exhausted",
+    "targeted finding exceeds its assigned paths": "targeted_finding_out_of_scope",
 }
 
 
