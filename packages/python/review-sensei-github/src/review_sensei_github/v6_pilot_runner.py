@@ -4257,10 +4257,7 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
     )
     sys.stdout.write(json.dumps(outcome.to_dict(), indent=2, sort_keys=True) + "\n")
     if config.require_published_verdict:
-        return (
-            0
-            if outcome.status == "completed"
-            and outcome.published_review_verdict in (0, 1)
-            else 1
-        )
+        if outcome.status == "completed":
+            return 0 if outcome.published_review_verdict in (0, 1) else 1
+        return 0 if outcome.status in {"analyzed", "paused", "skipped"} else 1
     return 0 if outcome.status in {"analyzed", "completed", "paused", "skipped"} else 1

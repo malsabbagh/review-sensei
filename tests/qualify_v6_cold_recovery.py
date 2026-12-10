@@ -259,7 +259,9 @@ class InstalledColdRecovery(InstalledPRCase):
     def assert_order_limit_blocks(self, job, head):
         self.assertEqual((job["rc"], job["outcome"]["status"]), (0, "completed"))
         (review,) = job["pr"]["reviews"]
-        self.assertEqual((review["commit_id"], review["state"]), (head, "COMMENTED"))
+        self.assertEqual(
+            (review["commit_id"], review["state"]), (head, "CHANGES_REQUESTED")
+        )
         (inline,) = job["pr"]["review_comments"]
         self.assertIn(D, inline["body"])
         self.assertEqual(inline["original_commit_id"], head)

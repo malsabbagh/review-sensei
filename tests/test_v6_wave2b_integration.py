@@ -3029,6 +3029,21 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertIn("v6_native_verdict_unconfirmed", out["post_delivery_diagnostics"])
         self.assertNotIn("published_review_verdict", out)
 
+    def test_workflow_paused_pr_skips_cleanly_with_exit_zero(self) -> None:
+        paused_rec = MaintainerStateRecord(
+            record_id="maintainer-state:seed-pause",
+            operation_id="op-seed-pause",
+            pr_head_sha=HEAD_A,
+            paused=True,
+            actor="maintainer",
+            updated_at="2025-11-29T00:10:00Z",
+        )
+        self.pr.add_comment(format_v6_record_marker(paused_rec), is_app=True)
+        rc, out = self._invoke_cli("pull_request", require_published_verdict=True)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(out["diagnostic"], "v6_paused_by_maintainer")
+
     def test_verify_without_a_complete_review_runs_fresh_verification(self) -> None:
         context = self._fresh_context()
         self.source_comment.update(id=420, body="@reviewsensei verify")
