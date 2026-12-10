@@ -480,34 +480,28 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
         self.assertNotIn("+cents = 100", self.prompts[0])
         self.assertFalse(self.decisions)
 
-    def test_assigned_dotfile_can_reference_safe_sibling_and_self_only(self):
+    def test_assigned_dotfile_can_reference_safe_sibling(self):
         self.reassessment_base[".github/workflows/ci.yml"] = "on: pull_request\n"
         self.reassessment_head[".github/workflows/ci.yml"] = (
             "on:\n  workflow_dispatch:\n"
         )
         self.materialize_changes()
 
-        def run_for(trigger, replies, dotfile_only=False):
-            self.prompts.clear()
-            responses = iter(replies)
+        def respond(request):
+            self.prompts.append(request.prompt)
+            output = {"summary": "Reviewed.", "comments": []}
+            if (
+                "+  workflow_dispatch:" in request.prompt
+                and "Targeted diff evidence for the final context wave."
+                not in request.prompt
+            ):
+                output.update(
+                    request_for("units.py", reference=".github/workflows/ci.yml")
+                )
+            return ProviderResponse(json.dumps(output), "ollama")
 
-            def respond(request):
-                self.prompts.append(request.prompt)
-                output = {"summary": "Reviewed.", "comments": []}
-                if trigger in request.prompt:
-                    reply = next(responses, None)
-                    if reply is not None:
-                        output.update(reply)
-                return ProviderResponse(json.dumps(output), "ollama")
-
-            with patch.object(OllamaProvider, "complete", side_effect=respond):
-                return self._invoke_cli("pull_request")
-
-        # 1. Assigned dotfile can reference an allowed sibling changed file.
-        rc, outcome = run_for(
-            "+  workflow_dispatch:",
-            [request_for("units.py", reference=".github/workflows/ci.yml")],
-        )
+        with patch.object(OllamaProvider, "complete", side_effect=respond):
+            rc, outcome = self._invoke_cli("pull_request")
         self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
         self.assertIsNotNone(outcome.get("approval_review_id"))
         self.assertTrue(
@@ -519,17 +513,13 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
             )
         )
 
-    def test_assigned_dotfile_can_replace_denied_request_with_self_while_sibling_cannot_pull_dotfile(
-        self,
-    ):
+    def test_sibling_cannot_request_assigned_dotfile(self):
         self.reassessment_base[".github/workflows/ci.yml"] = "on: pull_request\n"
         self.reassessment_head[".github/workflows/ci.yml"] = (
             "on:\n  workflow_dispatch:\n"
         )
         self.materialize_changes()
 
-        # Reset harness between invocations by asserting denial first, then self-correction
-        # in a separate subtest helper using a fresh temp state via run_review.
         with self.assertLogs("review_sensei.execution") as logs:
             _, denied_outcome = self.run_review(
                 [request_for(".github/workflows/ci.yml")] * 2
@@ -537,12 +527,13 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
         self.assertNotEqual(denied_outcome["status"], "completed")
         self.assertIsNone(denied_outcome.get("approval_review_id"))
         self.assertIn('"reason":"scope_request_out_of_scope"', str(logs.output))
+        app_prompts = [p for p in self.prompts if "+price = cents * 100" in p]
+        self.assertEqual(len(app_prompts), 2)
         self.assertTrue(
             all(
                 "Targeted diff evidence for the final context wave." not in p
                 and "workflow_dispatch" not in p
-                for p in self.prompts
-                if "+price = cents * 100" in p
+                for p in app_prompts
             )
         )
 

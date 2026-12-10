@@ -975,10 +975,10 @@ def discover(
             else:
                 tracker.discovery_expansion_used = True
                 assigned_records = {
-                    record.canonical_path: EvidenceRecord.from_diff_record(
-                        record, snapshot
-                    )
+                    ev.path: ev
                     for record in records
+                    for ev in (EvidenceRecord.from_diff_record(record, snapshot),)
+                    if ev.complete
                 }
                 whole_records = (
                     targeted.by_path if targeted is not None else assigned_records
@@ -993,11 +993,9 @@ def discover(
                     keys = []
                     scope_records: dict[str, EvidenceRecord] = {}
                     for path in paths:
-                        bridge_record = (
-                            whole_records.get(path) or assigned_records.get(path)
-                            if path == scope.reference
-                            else whole_records.get(path)
-                        )
+                        bridge_record = whole_records.get(path)
+                        if bridge_record is None and path == scope.reference:
+                            bridge_record = assigned_records.get(path)
                         if bridge_record is None or not bridge_record.complete:
                             keys.append(evidence_digest({"missing_bridge": path}))
                         else:
