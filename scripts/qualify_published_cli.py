@@ -37,6 +37,25 @@ HISTORICAL_DIGESTS = (
 HISTORICAL_SUITES = SUITES[:-1]
 
 
+def expected_review_deadline_ceiling(version, *, called_source):
+    """Select the expected contract from provenance, not the wheel's code."""
+    version = exact_version(version)
+    if version == HISTORICAL_PAIR[0]:
+        return 600
+    release = tuple(map(int, version.partition("rc")[0].split(".")))
+    # The called-source launcher and the candidate are checked out together.
+    # The 0.9.3 candidate can share metadata with the pre-change PyPI wheel.
+    if called_source and release == (0, 9, 3):
+        return 1800
+    return 900 if release <= (0, 9, 3) else 1800
+
+
+def deadline_suite_options(suite, *, deadline_ceiling):
+    if suite in {"qualify", "seam_boundaries"}:
+        return ["--review-deadline-ceiling-seconds", str(deadline_ceiling)]
+    return []
+
+
 def qualification_mode(args, suites):
     """An explicit pinned regression is never a fallback for a current release."""
     if not args.historical_baseline:
@@ -481,6 +500,10 @@ def qualify_installed(
                 raise ValueError(
                     "installed v6 wheel digests differ from the source build"
                 )
+        deadline_ceiling = expected_review_deadline_ceiling(
+            version, called_source=workflow_source is not None
+        )
+        report["expected_review_deadline_ceiling_seconds"] = deadline_ceiling
         for name in suites:
             destination = root / name
             command = [
@@ -494,6 +517,7 @@ def qualify_installed(
                 "--report",
                 str(destination),
             ]
+            command += deadline_suite_options(name, deadline_ceiling=deadline_ceiling)
             if name in HOSTED_SUITES:
                 command += ["--expected-github-version", github_version]
             try:

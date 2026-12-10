@@ -28,8 +28,10 @@ from qualify_published_cli import (
     HISTORICAL_SUITES,
     HOSTED_MANIFEST,
     clean_environment,
+    deadline_suite_options,
     download_command,
     exact_version,
+    expected_review_deadline_ceiling,
     propagation_download,
     qualification_mode,
     require_hosted_pin,
@@ -46,6 +48,36 @@ from qualify_published_cli import (
 
 
 class BootstrapContracts(unittest.TestCase):
+    def test_review_deadline_ceiling_distinguishes_same_version_wheels(self):
+        for version, called_source, expected in (
+            ("0.6.23", False, 600),
+            ("0.6.23", True, 600),
+            ("0.8.14", False, 900),
+            ("0.8.14", True, 900),
+            ("0.9.3", False, 900),
+            ("0.9.3", True, 1800),
+            ("0.9.4", False, 1800),
+        ):
+            with self.subTest(version=version, called_source=called_source):
+                self.assertEqual(
+                    expected_review_deadline_ceiling(
+                        version, called_source=called_source
+                    ),
+                    expected,
+                )
+
+    def test_only_deadline_suites_get_the_expected_ceiling(self):
+        for suite in ("qualify", "seam_boundaries", "operations"):
+            with self.subTest(suite=suite):
+                self.assertEqual(
+                    deadline_suite_options(suite, deadline_ceiling=1800),
+                    ["--review-deadline-ceiling-seconds", "1800"]
+                    if suite != "operations"
+                    else [],
+                )
+        with self.assertRaisesRegex(argparse.ArgumentTypeError, "exact X.Y.Z"):
+            expected_review_deadline_ceiling("0.9", called_source=True)
+
     def test_missing_current_fixture_fails_before_install_with_error_receipt(self):
         import shutil
 

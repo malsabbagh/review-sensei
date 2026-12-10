@@ -25,12 +25,13 @@ from review_sensei.validation import ReviewLimits, TotalWorkBudget
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--expected-version", required=True)
+    p.add_argument("--review-deadline-ceiling-seconds", type=int, required=True)
     p.add_argument("--report", type=Path, required=True)
     a = p.parse_args()
     assert importlib.metadata.version("review-sensei") == a.expected_version
     # scripts/qualify_published_cli.py pins 0.6.23 as the sole historical regression baseline.
     max_calls_ceiling = 32 if a.expected_version == "0.6.23" else 64
-    timeout_ms_ceiling = 600000 if a.expected_version == "0.6.23" else 900000
+    timeout_ms_ceiling = a.review_deadline_ceiling_seconds * 1000
     a.report.mkdir(parents=True, exist_ok=True)
     rows = []
     inventory = []

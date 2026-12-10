@@ -56,6 +56,10 @@ effects, not successful publication or a universal 100-comment capacity claim.
 See the [complete old-to-current oracle mapping](../../docs/validation/published-consumer-run-paths.md).
 `seam_boundaries.py` supplements console tests with installed
 model/budget constructor boundaries; those are not evidence of live inference.
+The launcher supplies `--review-deadline-ceiling-seconds` to both `qualify.py`
+and `seam_boundaries.py`. When running either directly, supply the expected
+ceiling for the installed artifact (1,800 for the updated called source, 900 for
+the original 0.9.3 release, or 600 for the pinned 0.6.23 baseline).
 Cases test numeric/type limits, canonical config precedence, diff admission,
 chunking and cumulative calls, normalized output, retry/correction, persistence
 replay, CLI help/version, and coverage safety. Nine very large packing cases are

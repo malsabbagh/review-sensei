@@ -1017,6 +1017,7 @@ class Runner:
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--expected-version", required=True)
+    p.add_argument("--review-deadline-ceiling-seconds", type=int, required=True)
     p.add_argument("--expected-github-version", required=True)
     p.add_argument("--report", type=Path, required=True)
     p.add_argument("--jobs", type=int, default=4)
@@ -1042,19 +1043,10 @@ def main():
     is_0623 = args.expected_version == "0.6.23"
     max_provider_calls_ceiling = 32 if is_0623 else 64
     review_deadline_default = 120 if is_0623 else 600
-    # Existing published wheels still enforce their original deadline ceilings.
-    legacy_deadline_versions = {"0.9.0", "0.9.1", "0.9.2", "0.9.3"}
-    review_deadline_ceiling = (
-        600
-        if is_0623
-        else 900
-        if args.expected_version in legacy_deadline_versions
-        else 1800
-    )
     all_cases = cases(
         max_provider_calls_ceiling=max_provider_calls_ceiling,
         review_deadline_default=review_deadline_default,
-        review_deadline_ceiling=review_deadline_ceiling,
+        review_deadline_ceiling=args.review_deadline_ceiling_seconds,
     )
     selected = [
         c
