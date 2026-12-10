@@ -111,7 +111,11 @@ class InstalledColdRecovery(InstalledPRCase):
     def effect_ids(job, name):
         if name == "check":
             return [r["id"] for r in job["pr"]["check_runs"]]
-        state = {"COMMENT": "COMMENTED", "APPROVE": "APPROVED"}[name]
+        state = {
+            "COMMENT": "COMMENTED",
+            "REQUEST_CHANGES": "CHANGES_REQUESTED",
+            "APPROVE": "APPROVED",
+        }[name]
         return [r["id"] for r in job["pr"]["reviews"] if r["state"] == state]
 
     def assert_interrupted(self, killed, stage):
@@ -373,7 +377,8 @@ class InstalledColdRecovery(InstalledPRCase):
         self.assertNotEqual(recovered["pid"], killed["pid"])
         self.assert_no_new_inference(recovered, original_calls)
         self.assertEqual(self.selected(recovered, UnresolvedResultRecord), [result])
-        self.assertEqual(len(self.effect_ids(recovered, "COMMENT")), 1)
+        review_stage = "REQUEST_CHANGES" if findings else "COMMENT"
+        self.assertEqual(len(self.effect_ids(recovered, review_stage)), 1)
         self.assertEqual(len(self.effect_ids(recovered, "check")), 1)
         self.assertEqual(
             recovered["outcome"]["check_conclusion"],
