@@ -928,6 +928,11 @@ The digest remains separate from the frozen v1 content digest and existing
 transaction fences, and consumes bytes under the original result ceiling. See
 [ADR 0102](adr/0102-bind-partial-continuation-to-review-input.md).
 
+Unified review derives the default Decision allowance from the same
+configured provider call limit as primary analysis. The Decision pass uses the
+original run tracker and deadline. Effective limits enter the Decision policy
+identity used for continuation and recovery. [ADR 0124](adr/0124-review-engine-decision-providers.md)
+
 Closed context requests permit one host-validated joint or discovery wave using
 the same planner and tracker. Broader discovery uses configured full-review policy and its normal publisher; the merged eligibility retains exact prior findings, blockers, coverage and qualification. Source reply, latest authority
 and base/head fence mutations, and result replay preserves persisted concerns.

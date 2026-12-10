@@ -4,10 +4,19 @@ from __future__ import annotations
 
 import re
 from dataclasses import asdict, dataclass, fields, replace
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from .decision_provider import digest
 from .errors import ReviewInputError
+
+if TYPE_CHECKING:
+    from .outcomes import ResourceBudget
+
+_DEFAULT_CALLS = 4
+_DEFAULT_TIMEOUT_MS = 30_000
+_MAX_CALLS = 8
+_MAX_TIMEOUT_MS = 120_000
 
 
 @dataclass(frozen=True)
@@ -34,10 +43,10 @@ _FETCH_BOUNDS = {
     "max_total_evidence_fetch_bytes": 262_144,
 }
 _SHADOW_BOUNDS = {
-    "shadow_max_calls": 8,
+    "shadow_max_calls": _MAX_CALLS,
     "shadow_max_input_bytes": 262_144,
     "shadow_max_output_bytes": 65_536,
-    "shadow_timeout_ms": 120_000,
+    "shadow_timeout_ms": _MAX_TIMEOUT_MS,
 }
 _EXCEPTION_FIELDS = frozenset({"verdict_mode", *_FETCH_BOUNDS, *_SHADOW_BOUNDS})
 
@@ -51,20 +60,20 @@ class DecisionConfiguration:
     api_key_env: str | None = None
     allow_remote: bool = False
     upstream_provider: str | None = None
-    max_calls: int = 4
+    max_calls: int = _DEFAULT_CALLS
     max_input_bytes: int = 65_536
     max_output_bytes: int = 32_768
-    timeout_ms: int = 30_000
+    timeout_ms: int = _DEFAULT_TIMEOUT_MS
     verdict_mode: str | None = None
     max_evidence_fetch_rounds: int = 2
     max_evidence_fetch_files: int = 4
     max_evidence_fetch_bytes: int = 24_576
     max_total_evidence_fetch_calls: int = 8
     max_total_evidence_fetch_bytes: int = 65_536
-    shadow_max_calls: int = 4
+    shadow_max_calls: int = _DEFAULT_CALLS
     shadow_max_input_bytes: int = 65_536
     shadow_max_output_bytes: int = 32_768
-    shadow_timeout_ms: int = 30_000
+    shadow_timeout_ms: int = _DEFAULT_TIMEOUT_MS
 
     def __post_init__(self) -> None:
         if type(self.enabled) is not bool or type(self.allow_remote) is not bool:
@@ -93,10 +102,10 @@ class DecisionConfiguration:
                     f"decision.{setting.name} is inactive in this mode"
                 )
         for field, ceiling in (
-            ("max_calls", 8),
+            ("max_calls", _MAX_CALLS),
             ("max_input_bytes", 262_144),
             ("max_output_bytes", 65_536),
-            ("timeout_ms", 120_000),
+            ("timeout_ms", _MAX_TIMEOUT_MS),
         ):
             value = getattr(self, field)
             if type(value) is not int or not 1 <= value <= ceiling:
@@ -280,7 +289,10 @@ class DecisionConfiguration:
         return digest({"policy": "review-decision-v1", **self.to_dict()})
 
     @classmethod
-    def from_dict(cls, value: object) -> DecisionConfiguration:
+    def from_dict(
+        cls, value: object, *, review_budget: ResourceBudget | None = None
+    ) -> DecisionConfiguration:
+        """Validate settings and derive omitted limits from the configured review."""
         if value is None:
             return cls()
         if not isinstance(value, dict) or set(value) - set(cls.__dataclass_fields__):
@@ -296,4 +308,24 @@ class DecisionConfiguration:
             raise ReviewInputError(
                 "shadow decision limits require verdict_mode: shadow"
             )
-        return cls(**value)
+        decision = cls(**value)
+        if review_budget is None or not decision.enabled:
+            return decision
+
+        # The historical default (four calls out of eight) sets the share.
+        # Both stages still spend from the same original review allowance.
+        max_calls = decision.max_calls
+        if "max_calls" not in value:
+            max_calls = min(_MAX_CALLS, max(1, review_budget.max_provider_calls // 2))
+        timeout_ms = decision.timeout_ms
+        if "timeout_ms" not in value:
+            funded_calls = max(1, min(max_calls, review_budget.max_provider_calls))
+            timeout_ms = max(
+                1,
+                min(
+                    review_budget.timeout_ms,
+                    _MAX_TIMEOUT_MS,
+                    _DEFAULT_TIMEOUT_MS * funded_calls // _DEFAULT_CALLS,
+                ),
+            )
+        return replace(decision, max_calls=max_calls, timeout_ms=timeout_ms)

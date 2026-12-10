@@ -92,6 +92,37 @@ class ReviewDecisionConfigurationTests(unittest.TestCase):
             self.assertEqual(getattr(configuration.decision, name), values[name])
         self.assertTrue(configuration.is_declared("decision.model"))
 
+    def test_decision_defaults_follow_the_effective_review_budget(self):
+        for mode, calls, deadline, expected in (
+            ("legacy", 64, 600, (4, 30_000)),
+            ("unified", 1, 600, (1, 7_500)),
+            ("unified", 6, 600, (3, 22_500)),
+            ("unified", 8, 600, (4, 30_000)),
+            ("unified", 16, 600, (8, 60_000)),
+            ("unified", 64, 600, (8, 60_000)),
+            ("unified", 64, 10, (8, 10_000)),
+        ):
+            with self.subTest(mode=mode, calls=calls, deadline=deadline):
+                configuration = parse_configuration_text(
+                    configuration_text(LOCAL)
+                    + f"advanced:\n  review_work:\n    mode: {mode}\n  resources:\n"
+                    + f"    max_provider_calls: {calls}\n    review_deadline_seconds: {deadline}\n"
+                )
+                settings = configuration.decision
+                self.assertEqual((settings.max_calls, settings.timeout_ms), expected)
+                self.assertEqual(
+                    plan_hosted_execution(configuration, environ={}).decision, settings
+                )
+
+    def test_explicit_decision_limits_override_the_derived_defaults(self):
+        values = {**LOCAL, "max_calls": 2, "timeout_ms": 5000}
+        configuration = parse_configuration_text(
+            configuration_text(values)
+            + "advanced:\n  review_work:\n    mode: unified\n  resources:\n"
+            + "    max_provider_calls: 64\n"
+        )
+        self.assertEqual(configuration.decision, parse(values).decision)
+
     def test_remote_configuration_requires_independent_explicit_route(self):
         configuration = parse(REMOTE)
         self.assertEqual(configuration.decision.model, "decision/model")
@@ -327,6 +358,56 @@ class ReviewDecisionCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
         self.assertEqual(receipt["candidates"][0]["action"], "continue")
         self.assertEqual(document["comments"][0]["severity"], "high")
         self.assertEqual(document["comments"][0]["path"], "src/app.py")
+
+    def test_unified_local_review_uses_the_relative_decision_allowance(self):
+        self.diff.write_text(
+            "diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n"
+            "@@ -1 +1,18 @@\n keep\n"
+            + "".join(f"+setting_{index} = None\n" for index in range(17)),
+            encoding="utf-8",
+            newline="\n",
+        )
+        self.fixture.write_text(
+            json.dumps(
+                {
+                    "summary": "The synthetic settings need validation.",
+                    "comments": [
+                        {
+                            "path": "src/app.py",
+                            "line": index + 2,
+                            "body": f"The caller uses setting_{index} before validating it.",
+                            "severity": "high",
+                            "category": "correctness",
+                        }
+                        for index in range(17)
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        for budget, expected_exit, expected_calls in ((8, 2, 4), (16, 1, 5)):
+            with self.subTest(budget=budget):
+                adapter = FakeDecisionProvider()
+                registry = DecisionRegistry()
+                registry.register("ollama", lambda settings, environment: adapter)
+                self.config.write_text(
+                    configuration_text(LOCAL)
+                    + "advanced:\n  review_work:\n    mode: unified\n  resources:\n"
+                    + f"    max_provider_calls: {budget}\n",
+                    encoding="utf-8",
+                )
+                with patch(
+                    "review_sensei.cli.default_decision_registry", return_value=registry
+                ):
+                    status, stdout, stderr = self.review()
+                self.assertEqual(status, expected_exit, stderr)
+                self.assertEqual(len(adapter.requests), expected_calls)
+                result = ReviewResult.from_dict(json.loads(stdout))
+                self.assertEqual(len(result.comments), 17)
+                self.assertEqual(
+                    result.review_status,
+                    "complete" if expected_exit == 1 else "partial",
+                )
 
     def test_cli_reports_only_observed_clef_failure_and_keeps_candidate(self):
         sentinel = "DO_NOT_RECORD_PRIVATE_PROVIDER_TEXT"

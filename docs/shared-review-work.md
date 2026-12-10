@@ -45,6 +45,8 @@ The shared run envelope defaults to eight actual provider dispatches, two
 transport retries, two structural retries and 600 seconds. Failed dispatches
 consume calls. `advanced.resources.max_provider_calls` sets the dispatch cap for
 both opt-in CLI routes, up to 64, and raises the unified chunk cap to match.
+When Decision is enabled, the same setting derives its default call and time
+allowances within the original review budget. See [Decision budget defaults](review-decisions.md#shared-review-budget).
 `advanced.resources.review_deadline_seconds` sets the whole-review deadline, up
 to 900 seconds; planning counts against it. Adapter output limits and remaining deadline are tightened per request;
 adapter settings never expand. Total prompt/output accounting is separate from

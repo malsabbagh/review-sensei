@@ -356,6 +356,9 @@ hunks for discovery. Missing or oversized evidence and failed batches stay
 pending and withhold approval. See [shared review work](docs/shared-review-work.md)
 for budgets, provider qualification and reader-safe rollout.
 
+In unified mode, `advanced.resources.max_provider_calls` sets the whole-review
+call budget and derives the default Decision allowance. [Decision budget defaults](docs/review-decisions.md#shared-review-budget)
+
 Npm `package-lock.json` and `npm-shrinkwrap.json` changes are reviewed as
 material dependency input. Every original hunk remains in the request; a
 bounded aid identifies visible dependency members with exact diff hashes and
