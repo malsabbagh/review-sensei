@@ -1037,3 +1037,170 @@ class TargetedInventoryTests(unittest.TestCase):
         self.assertEqual(len(prompts), 2)
         self.assertIn("only when you already know exact inclusive", prompts[0])
         self.assertIn(paths[-1], prompts[1])
+
+    def test_oversized_sibling_diff_splits_across_bridge_hunk_chunks(self) -> None:
+        snapshot = EvidenceSnapshot("org/repo", 1, BASE_SHA, HEAD_A)
+        app_diff = patch_diff("app.py", "@@ -1 +1 @@\n-old\n+new\n")
+        hunk_specs = [
+            (idx * 100 + 10, f"MARKER_HUNK_{idx}_" + ("x" * 2400))
+            for idx in range(1, 5)
+        ]
+        sib_hunks = "".join(
+            f"@@ -{pos},1 +{pos},2 @@\n keep_{idx}\n+{marker}\n"
+            for idx, (pos, marker) in enumerate(hunk_specs)
+        )
+        sib_diff = patch_diff("big_sibling.py", sib_hunks)
+        targeted = TargetedDiffEvidence(
+            snapshot,
+            {
+                "app.py": EvidenceRecord.from_diff_record(
+                    analyze_diff(app_diff).file_records[0], snapshot
+                ),
+                "big_sibling.py": EvidenceRecord.from_diff_record(
+                    analyze_diff(sib_diff).file_records[0], snapshot
+                ),
+            },
+        )
+        req_reply = json.dumps(
+            {
+                "summary": "Need sibling.",
+                "context_requests": [
+                    {
+                        "reference": "app.py",
+                        "kind": "discovery",
+                        "required_paths": ["big_sibling.py"],
+                        "reason": "Inspect big sibling hunks.",
+                    }
+                ],
+            }
+        )
+        prompts: list[str] = []
+
+        class _BridgeProvider(FakeProvider):
+            def __init__(self) -> None:
+                super().__init__(req_reply)
+
+            def complete(self, request):
+                prompts.append(request.prompt)
+                if (
+                    "Targeted diff evidence for the final context wave."
+                    in request.prompt
+                ):
+                    if (
+                        sum(
+                            1
+                            for p in prompts
+                            if "Targeted diff evidence for the final context wave." in p
+                        )
+                        == 1
+                    ):
+                        return ProviderResponse("not json", "fake")
+                    return ProviderResponse(
+                        json.dumps(
+                            {"summary": "Verified sibling hunk.", "comments": []}
+                        ),
+                        "fake",
+                    )
+                return ProviderResponse(req_reply, "fake")
+
+        request = ReviewRequest(
+            diff=app_diff,
+            repository="org/repo",
+            pull_request_number=1,
+            base_sha=BASE_SHA,
+            head_sha=HEAD_A,
+            targeted_diff_evidence=targeted,
+            orchestrate_large_changes=True,
+        )
+        service = ReviewService(
+            _BridgeProvider(),
+            work_budgets=ReviewWorkBudgets(
+                mode="unified", batch_prompt_bytes=12 * 1024
+            ),
+        )
+        with self.assertLogs("review_sensei.execution"):
+            run = service.run(request)
+
+        self.assertEqual(run.outcome.status, "reviewed")
+        self.assertIsNotNone(run.result)
+        self.assertEqual(run.result.review_status, "complete")
+        bridge_prompts = [
+            p
+            for p in prompts
+            if "Targeted diff evidence for the final context wave." in p
+        ]
+        self.assertGreaterEqual(len(bridge_prompts), 3)
+        for _, marker in hunk_specs:
+            self.assertTrue(any(marker in p for p in bridge_prompts), marker)
+        retry_bridge_prompts = [
+            p for p in bridge_prompts if "<review-output-correction>" in p
+        ]
+        self.assertTrue(retry_bridge_prompts)
+        self.assertTrue(
+            all(
+                "Permitted literal changed paths" not in p for p in retry_bridge_prompts
+            )
+        )
+
+    def test_oversized_single_hunk_sibling_stays_fail_closed(self) -> None:
+        snapshot = EvidenceSnapshot("org/repo", 1, BASE_SHA, HEAD_A)
+        app_diff = patch_diff("app.py", "@@ -1 +1 @@\n-old\n+new\n")
+        oversized_marker = "OVERSIZED_SINGLE_HUNK_" + ("y" * 9000)
+        sib_diff = patch_diff(
+            "huge_hunk.py", f"@@ -1,1 +1,2 @@\n keep\n+{oversized_marker}\n"
+        )
+        targeted = TargetedDiffEvidence(
+            snapshot,
+            {
+                "app.py": EvidenceRecord.from_diff_record(
+                    analyze_diff(app_diff).file_records[0], snapshot
+                ),
+                "huge_hunk.py": EvidenceRecord.from_diff_record(
+                    analyze_diff(sib_diff).file_records[0], snapshot
+                ),
+            },
+        )
+        req_reply = json.dumps(
+            {
+                "summary": "Need sibling.",
+                "context_requests": [
+                    {
+                        "reference": "app.py",
+                        "kind": "discovery",
+                        "required_paths": ["huge_hunk.py"],
+                        "reason": "Inspect huge hunk.",
+                    }
+                ],
+            }
+        )
+        prompts: list[str] = []
+
+        class _SingleHunkProvider(FakeProvider):
+            def __init__(self) -> None:
+                super().__init__(req_reply)
+
+            def complete(self, request):
+                prompts.append(request.prompt)
+                return ProviderResponse(req_reply, "fake")
+
+        request = ReviewRequest(
+            diff=app_diff,
+            repository="org/repo",
+            pull_request_number=1,
+            base_sha=BASE_SHA,
+            head_sha=HEAD_A,
+            targeted_diff_evidence=targeted,
+            orchestrate_large_changes=True,
+        )
+        service = ReviewService(
+            _SingleHunkProvider(),
+            work_budgets=ReviewWorkBudgets(
+                mode="unified", batch_prompt_bytes=12 * 1024
+            ),
+        )
+        run = service.run(request)
+        self.assertEqual(run.outcome.status, "partial")
+        self.assertIsNotNone(run.result)
+        self.assertEqual(run.result.review_status, "partial")
+        self.assertIn("mandatory-context-and-evidence-oversized", run.pending_reasons)
+        self.assertTrue(all(oversized_marker not in p for p in prompts))

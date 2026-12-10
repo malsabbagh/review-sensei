@@ -17,7 +17,7 @@ from .context import (
     admit_prompt_context,
     stage_applies_to_paths,
 )
-from .diff import DiffAnalysis, DiffFileRecord, analyze_diff
+from .diff import DiffAnalysis, DiffFileRecord, DiffHunk, analyze_diff
 from .document_context import DocumentSelectionReport
 from .errors import ReviewFormatError, ReviewInputError
 from .evidence import EvidenceBundle, EvidenceRecord, EvidenceSnapshot, evidence_digest
@@ -54,6 +54,7 @@ from .planning import (
     _format_scoped_summary,
     _hunk_record,
     _reconcile_file_outcomes_from_hunks,
+    _slice_record,
     apply_chunk_outcomes,
     extract_prior_reviewed_coverage,
     plan_work,
@@ -584,12 +585,29 @@ def discover(
                 max_other_paths_bytes=max_other_paths_bytes,
             )
             review_paths = batch.paths
-            requested = [
-                bridge_scopes[key]
-                for key in batch.requirement_ids
-                if key in bridge_scopes
-            ]
-            if targeted is not None and requested:
+            requested = list(
+                dict.fromkeys(
+                    bridge_scopes[key]
+                    for key in batch.requirement_ids
+                    if key in bridge_scopes
+                )
+            )
+            is_bridge = targeted is not None and bool(requested)
+            active_correction = _PROVIDER_OUTPUT_CORRECTION if is_bridge else correction
+            active_correction_bytes = (
+                len(("\n\n" + active_correction).encode("utf-8"))
+                if is_bridge
+                else correction_bytes
+            )
+            active_suffix = (
+                ("\n" + CONTEXT_REQUEST_INSTRUCTION) if is_bridge else suffix
+            )
+            active_frame_bytes = (
+                len(active_suffix.encode("utf-8")) + active_correction_bytes
+                if is_bridge
+                else frame_bytes
+            )
+            if is_bridge:
                 review_paths = tuple(sorted({item.reference for item in requested}))
                 full_paths = set(review_paths)
                 selected_ranges: set[RequestedHeadRange] = set()
@@ -627,7 +645,7 @@ def discover(
                 )
             batch_request = replace(request, diff=diff, orchestrate_large_changes=False)
             batch_analysis = analyze_diff(diff, limits=request.limits)
-            batch_frame_bytes = frame_bytes + len(scope_note.encode("utf-8"))
+            batch_frame_bytes = active_frame_bytes + len(scope_note.encode("utf-8"))
             prompt_ceiling_bytes, clamped_by_legacy_48k = (
                 budgets.effective_prompt_ceiling_bytes(
                     output_tokens=budgets.max_output_tokens
@@ -651,15 +669,15 @@ def discover(
                         analysis=batch_analysis,
                     )
                     + scope_note
-                    + suffix
+                    + active_suffix
                 ),
                 fits=lambda prompt: budgets.fits_prompt(
-                    prompt + "\n\n" + correction,
+                    prompt + "\n\n" + active_correction,
                     output_tokens=budgets.max_output_tokens,
                 ),
                 before_probe=check_deadline,
                 prompt_ceiling_bytes=prompt_ceiling_bytes,
-                extra_prompt_bytes=correction_bytes,
+                extra_prompt_bytes=active_correction_bytes,
                 clamped_by_legacy_48k=clamped_by_legacy_48k,
             )
             if len(admissions) >= 8:
@@ -1030,6 +1048,9 @@ def discover(
                     bridge_pending = list(scopes)
                     bridge_records.clear()
                     bridge_requirements.clear()
+                bridge_correction = (
+                    _PROVIDER_OUTPUT_CORRECTION if targeted is not None else correction
+                )
                 bridge_bundle = EvidenceBundle(
                     snapshot,
                     tuple(bridge_records.values()),
@@ -1041,7 +1062,7 @@ def discover(
                     bridge_requirements,
                     budgets=budgets,
                     render=render,
-                    correction=correction,
+                    correction=bridge_correction,
                     max_batches=bridge_limit
                     if targeted is not None
                     else DEFAULT_TOTAL_WORK_MAX_CHUNKS,
@@ -1049,6 +1070,177 @@ def discover(
                     if targeted is not None
                     else plan.authority_digest,
                 )
+                oversized_ids = {
+                    identity
+                    for identity, reason in bridge_plan.unprocessed
+                    if reason
+                    in {
+                        "mandatory-context-and-evidence-oversized",
+                        "required-evidence-oversized",
+                    }
+                    and identity in bridge_scopes
+                }
+                if targeted is not None and oversized_ids:
+
+                    def _bridge_part_fits(
+                        scope_id: str, part_records: Sequence[EvidenceRecord]
+                    ) -> bool:
+                        try:
+                            check_deadline()
+                        except PromptContextDeadline:
+                            return False
+                        probe_req = WorkRequirement(
+                            scope_id,
+                            tuple(dict.fromkeys(r.evidence_id for r in part_records)),
+                        )
+                        probe_bundle = EvidenceBundle(
+                            snapshot,
+                            tuple({r.evidence_id: r for r in part_records}.values()),
+                            analysis.enumeration_complete,
+                        )
+                        return bool(
+                            plan_work(
+                                "discovery",
+                                probe_bundle,
+                                (probe_req,),
+                                budgets=budgets,
+                                render=render,
+                                correction=bridge_correction,
+                            ).batches
+                        )
+
+                    expanded_requirements: list[WorkRequirement] = []
+                    expanded_records = dict(bridge_records)
+                    for req in bridge_requirements:
+                        if req.identity not in oversized_ids:
+                            expanded_requirements.append(req)
+                            continue
+                        scope = bridge_scopes[req.identity]
+                        ref_record = whole_records.get(
+                            scope.reference
+                        ) or assigned_records.get(scope.reference)
+                        ranged_paths = {selector.path for selector in scope.head_ranges}
+                        ranged_records = [
+                            whole_records[path]
+                            for path in sorted(ranged_paths)
+                            if path in whole_records and whole_records[path].complete
+                        ]
+                        full_sibling_paths = [
+                            path
+                            for path in scope.required_paths
+                            if path != scope.reference and path not in ranged_paths
+                        ]
+                        if (
+                            ref_record is None
+                            or not ref_record.complete
+                            or len(ranged_records) != len(ranged_paths)
+                            or not full_sibling_paths
+                        ):
+                            expanded_requirements.append(req)
+                            continue
+                        base_records = (ref_record, *ranged_records)
+                        sibling_chunks: list[EvidenceRecord] = []
+                        splittable = True
+                        for path in full_sibling_paths:
+                            sib = whole_records.get(path)
+                            if (
+                                sib is None
+                                or not sib.complete
+                                or sib.analysis is None
+                                or not sib.analysis.file_records
+                            ):
+                                splittable = False
+                                break
+                            if _bridge_part_fits(req.identity, (*base_records, sib)):
+                                sibling_chunks.append(sib)
+                                continue
+                            file_rec = sib.analysis.file_records[0]
+                            if len(file_rec.hunks) <= 1:
+                                splittable = False
+                                break
+                            cur_hunks: list[DiffHunk] = []
+                            cur_rec: EvidenceRecord | None = None
+                            for hunk in file_rec.hunks:
+                                trial_hunks = (*cur_hunks, hunk)
+                                sliced = _slice_record(file_rec, trial_hunks)
+                                trial_rec = replace(
+                                    EvidenceRecord.from_diff_record(sliced, snapshot),
+                                    provenance="discovery-hunk",
+                                    supplied_complete=False,
+                                )
+                                if _bridge_part_fits(
+                                    req.identity, (*base_records, trial_rec)
+                                ):
+                                    cur_hunks = list(trial_hunks)
+                                    cur_rec = trial_rec
+                                elif cur_rec is not None:
+                                    sibling_chunks.append(cur_rec)
+                                    single_sliced = _slice_record(file_rec, (hunk,))
+                                    single_rec = replace(
+                                        EvidenceRecord.from_diff_record(
+                                            single_sliced, snapshot
+                                        ),
+                                        provenance="discovery-hunk",
+                                        supplied_complete=False,
+                                    )
+                                    if not _bridge_part_fits(
+                                        req.identity, (*base_records, single_rec)
+                                    ):
+                                        splittable = False
+                                        cur_rec = None
+                                        break
+                                    cur_hunks = [hunk]
+                                    cur_rec = single_rec
+                                else:
+                                    splittable = False
+                                    break
+                            if not splittable:
+                                break
+                            if cur_rec is not None:
+                                sibling_chunks.append(cur_rec)
+                        if not splittable or not sibling_chunks:
+                            expanded_requirements.append(req)
+                            continue
+                        for part_idx, chunk in enumerate(sibling_chunks):
+                            sub_id = f"{req.identity}:part:{part_idx}"
+                            bridge_scopes[sub_id] = scope
+                            expanded_records[chunk.evidence_id] = chunk
+                            sub_records = (*base_records, chunk)
+                            expanded_requirements.append(
+                                WorkRequirement(
+                                    sub_id,
+                                    tuple(
+                                        dict.fromkeys(
+                                            r.evidence_id for r in sub_records
+                                        )
+                                    ),
+                                )
+                            )
+                    if expanded_requirements != bridge_requirements:
+                        needed_ids = {
+                            eid
+                            for req in expanded_requirements
+                            for eid in req.evidence_ids
+                        }
+                        bridge_bundle = EvidenceBundle(
+                            snapshot,
+                            tuple(
+                                rec
+                                for eid, rec in expanded_records.items()
+                                if eid in needed_ids
+                            ),
+                            analysis.enumeration_complete,
+                        )
+                        bridge_plan = plan_work(
+                            "discovery",
+                            bridge_bundle,
+                            expanded_requirements,
+                            budgets=budgets,
+                            render=render,
+                            correction=bridge_correction,
+                            max_batches=bridge_limit,
+                            authority_digest=plan.plan_id,
+                        )
                 if targeted is not None and remaining_chunks is not None:
                     remaining_chunks[stage.name] -= len(bridge_plan.batches)
                 if len(bridge_plan.batches) > 1 or len(plan.batches) > 1:
@@ -1095,7 +1287,7 @@ def discover(
                     validate=validate_bridge,
                     tracker=tracker,
                     budgets=budgets,
-                    correction=correction,
+                    correction=bridge_correction,
                     accept=accept,
                     repairable_validation=lambda exc: isinstance(
                         exc, (ReviewFormatError, json.JSONDecodeError)
@@ -1122,10 +1314,19 @@ def discover(
                 for _, reason in bridge.pending:
                     refusal_reasons[reason] = refusal_reasons.get(reason, 0) + 1
                 failed_bridge_ids = set(bridge.pending_ids)
+                if bridge_plan.unprocessed_diagnostics:
+                    overflow_details.extend(
+                        detail
+                        for detail in bridge_plan.unprocessed_diagnostics
+                        if detail.requirement_identity in failed_bridge_ids
+                    )
+                failed_scopes = {
+                    bridge_scopes[identity]
+                    for identity in failed_bridge_ids
+                    if identity in bridge_scopes
+                }
                 bridge_pending.extend(
-                    scope
-                    for scope in scopes
-                    if "bridge:" + evidence_digest(scope.to_dict()) in failed_bridge_ids
+                    scope for scope in scopes if scope in failed_scopes
                 )
             if bridge_pending:
                 refusal_reasons["scope-expansion-pending"] = len(bridge_pending)
