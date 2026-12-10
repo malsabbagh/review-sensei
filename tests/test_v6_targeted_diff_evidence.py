@@ -42,6 +42,7 @@ from review_sensei.scope import (
     ContextRequest,
     RequestedHeadRange,
     ScopeRequestDenied,
+    TargetedScopeValidator,
 )
 from review_sensei.service import ReviewService
 from review_sensei.validation import DEFAULT_TOTAL_WORK_BUDGET
@@ -795,3 +796,93 @@ class TargetedInventoryTests(unittest.TestCase):
             bridge_reqs[0].evidence_ids,
             (evidence_digest({"missing_range": expected_scope}),),
         )
+
+    def test_targeted_scope_validator_retains_self_reference_as_path_obligation(
+        self,
+    ) -> None:
+        validator = TargetedScopeValidator(
+            {"app.py", "units.py"},
+            range_available=lambda selector: selector.path == "units.py",
+        )
+        denied_payload = [
+            {
+                "reference": "app.py",
+                "kind": "discovery",
+                "required_paths": ["app.py", "units.py"],
+                "reason": "Inspect app and units.",
+                "head_ranges": {"app.py": [1, 1], "units.py": [1, 1]},
+            }
+        ]
+        with self.assertRaises(ScopeRequestDenied):
+            validator.parse(denied_payload, "batch-1", {"app.py"})
+
+        retained = validator.denied["batch-1"][1]["app.py"]
+        self.assertEqual(retained.paths, {"app.py"})
+        self.assertEqual(
+            retained.ranges, {"units.py": RequestedHeadRange("units.py", 1, 1)}
+        )
+
+        accepted = validator.parse(
+            [
+                {
+                    "reference": "app.py",
+                    "kind": "discovery",
+                    "required_paths": ["app.py", "units.py"],
+                    "reason": "Inspect app and units.",
+                    "head_ranges": {"units.py": [1, 1]},
+                }
+            ],
+            "batch-1",
+            {"app.py"},
+        )
+        self.assertEqual(len(accepted), 1)
+        self.assertEqual(
+            accepted[0].head_ranges, (RequestedHeadRange("units.py", 1, 1),)
+        )
+
+    def test_missing_targeted_path_range_returns_false_without_key_error(self) -> None:
+        from review_sensei import discovery_work as dw
+
+        snapshot = EvidenceSnapshot("org/repo", 1, BASE_SHA, HEAD_A)
+        app_diff = patch_diff("app.py", "@@ -1 +1 @@\n-a\n+b\n")
+        targeted = TargetedDiffEvidence(
+            snapshot,
+            {
+                "app.py": EvidenceRecord.from_diff_record(
+                    analyze_diff(app_diff).file_records[0], snapshot
+                )
+            },
+        )
+        captured_validators = []
+        orig_validator = dw.TargetedScopeValidator
+
+        def _spy_validator(allowed_paths, range_available):
+            validator = orig_validator(allowed_paths, range_available)
+            captured_validators.append((validator, range_available))
+            return validator
+
+        request = ReviewRequest(
+            diff=app_diff,
+            repository="org/repo",
+            pull_request_number=1,
+            base_sha=BASE_SHA,
+            head_sha=HEAD_A,
+            targeted_diff_evidence=targeted,
+            orchestrate_large_changes=True,
+        )
+        service = ReviewService(
+            FakeProvider(json.dumps({"summary": "Reviewed."})),
+            work_budgets=ReviewWorkBudgets(mode="unified"),
+        )
+        with patch.object(dw, "TargetedScopeValidator", side_effect=_spy_validator):
+            service.run(request)
+
+        self.assertTrue(captured_validators)
+        for validator, range_available in captured_validators:
+            self.assertFalse(range_available(RequestedHeadRange("missing.py", 1, 1)))
+            self.assertTrue(range_available(RequestedHeadRange("app.py", 1, 1)))
+            with self.assertRaises(ScopeRequestDenied):
+                validator._ranges(
+                    {"missing.py": [1, 1]},
+                    ContextRequest("app.py", "discovery", ("missing.py",), "Check."),
+                )

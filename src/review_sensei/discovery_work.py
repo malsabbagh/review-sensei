@@ -532,7 +532,9 @@ def discover(
         def range_available(selector: RequestedHeadRange) -> bool:
             if targeted is None:
                 return False
-            record = targeted.by_path[selector.path]
+            record = targeted.by_path.get(selector.path)
+            if record is None:
+                return False
             return (
                 record.complete
                 and record.analysis is not None

@@ -198,7 +198,9 @@ class TargetedScopeValidator:
             for path in paths:
                 if not isinstance(path, str) or path not in self.allowed_paths:
                     continue
-                if not isinstance(selectors, dict):
+                if path == ref:
+                    original.paths.add(path)
+                elif not isinstance(selectors, dict):
                     original.ranges[path] = None
                 elif path in selectors:
                     original.ranges[path] = RequestedHeadRange.from_pair(
