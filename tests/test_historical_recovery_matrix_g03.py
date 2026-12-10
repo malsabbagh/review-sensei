@@ -17,6 +17,7 @@ import json
 import tempfile
 import unittest
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone, tzinfo
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -85,6 +86,7 @@ from test_action_run import (
 )
 from test_review_run import EntryFixture, _CompletionFixture
 
+from review_sensei import session
 from review_sensei.api_work import (
     PARTITIONED_ACTION_ACCOUNTING_VERSION,
     ApiExecutionOwner,
@@ -112,6 +114,8 @@ HEAD_A = "b" * 40
 HEAD_B = "e" * 40
 POLICY_SHA = "c" * 40
 PRODUCER = "github-bot:999"
+# Keep historical fixtures inside their original validity window on every runner.
+FIXTURE_NOW = datetime(2026, 11, 13, 12, tzinfo=timezone.utc)
 
 
 def _make_accounting(
@@ -394,7 +398,12 @@ def _make_terminal_action_accounting(
 
 
 class HistoricalRecoveryMatrixG03Tests(unittest.TestCase):
-    """Comprehensive verification of G03 classification, refusals, and recovery."""
+    """Replay G03 classification, refusals and recovery as of FIXTURE_NOW.
+
+    Only the ledger's implicit session clock is fixed throughout this class;
+    explicit times, other clocks, and real ledger authentication still apply.
+    The expiration test advances that clock to the original expiry boundary.
+    """
 
     def test_terminal_packet_requires_positive_result_authentication(self):
         for partitioned in (False, True):
@@ -438,10 +447,74 @@ class HistoricalRecoveryMatrixG03Tests(unittest.TestCase):
                 )
 
     def setUp(self) -> None:
+        # The entry points deliberately use the real session parser and its
+        # expiry check. Freeze only their implicit time, not explicit controls,
+        # other clock consumers, or the ledger decisions that use this clock.
+        self.session_now = FIXTURE_NOW
+        fixture = self
+
+        class FixtureDateTime(datetime):
+            @classmethod
+            def now(cls, tz: tzinfo | None = None) -> datetime:
+                current = fixture.session_now.astimezone(tz)
+                return current.replace(tzinfo=None) if tz is None else current
+
+        clock = patch.object(session, "datetime", FixtureDateTime)
+        clock.start()
+        self.addCleanup(clock.stop)
         for target in ("socket.create_connection", "socket.socket.connect"):
             guard = patch(target, side_effect=AssertionError("unexpected network"))
             guard.start()
             self.addCleanup(guard.stop)
+
+    def test_historical_ledger_expires_at_its_original_boundary(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            f = CommandEntryFixture(directory)
+            accounting, _ = _make_terminal_action_accounting(
+                head_sha=ACTION_HEAD, job="command"
+            )
+            record = _make_record(accounting=accounting)
+            f.comment = {
+                "id": 601,
+                "body": render_session_comment(
+                    repository_id=123, pull_request=7, record=record
+                ),
+                "user": {"type": "Bot", "login": "reviewsensei[bot]", "id": 999},
+                "issue_url": "https://api.github.test/repos/owner/repo/issues/7",
+            }
+            expiry = datetime.fromisoformat(record.expires_at.replace("Z", "+00:00"))
+            self.assertLess(FIXTURE_NOW, expiry)
+            self.session_now = expiry - timedelta(seconds=1)
+            ledger, observed = _diagnostic_ledger(f)
+            loaded = ledger.load(IDENTITY)
+            self.assertEqual(loaded.status, "ok")
+            self.assertEqual(loaded.record, record)
+            self.assertEqual(ledger.load(IDENTITY, now=expiry).status, "expired")
+            admitted = classify_live_ledger_recovery(
+                ledger=ledger,
+                identity=IDENTITY,
+                current_base=f.requested_base,
+                current_head=ACTION_HEAD,
+            )
+            self.assertTrue(admitted.terminal)
+            self.assertEqual(
+                admitted.state_code, "terminal_action_without_review_transaction"
+            )
+
+            # Use the identical, authenticated comment. Only time advances.
+            self.session_now = expiry
+            self.assertEqual(ledger.load(IDENTITY).status, "expired")
+            refused = classify_live_ledger_recovery(
+                ledger=ledger,
+                identity=IDENTITY,
+                current_base=f.requested_base,
+                current_head=ACTION_HEAD,
+            )
+            self.assertFalse(refused.terminal)
+            self.assertEqual(refused.state_code, "unauthenticated_ledger_root")
+            self.assertEqual(refused.missing_witnesses, ("authenticated_session_root",))
+            self.assertTrue(observed)
+            self.assertTrue(all(method == "GET" for method, _ in observed), observed)
 
     def test_reexports_and_classification_guardrails(self) -> None:
         self.assertIs(ReexportedHistoricalClassification, RecoveryClassification)
