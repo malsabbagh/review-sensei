@@ -530,7 +530,9 @@ def execute_call(
 
     def stopped(diagnostic: str, *, stopped_by: str | None = None) -> CallResult[T]:
         if allow_mixed_scope_json_repair and validation_reasons:
-            cause = stopped_by or diagnostic
+            # Validation stops can refine the public diagnostic. Admission
+            # failures (including expiry) use that diagnostic as their cause.
+            cause = diagnostic if stopped_by is None else stopped_by
             _LOGGER.warning(
                 "review-sensei: targeted_repair_stopped %s",
                 json.dumps(
@@ -711,7 +713,9 @@ def execute_call(
                 }
                 == {"scope", "json"}
             )
-            stop_reason = None
+            # Only a repairable failure, an unused correction and remaining
+            # structural retries can reach the retry branch.
+            stop_reason: str | None
             if not repairable:
                 stop_reason = "validation_not_repairable"
             elif validation_reasons and not mixed_pair:
@@ -723,6 +727,9 @@ def execute_call(
                 )
             elif tracker.structural_retries >= tracker.budget.max_retry_attempts:
                 stop_reason = "structural_retry_limit"
+            else:
+                stop_reason = None
+            retry_eligible = stop_reason is None
             validation_reasons.append(reason)
             response_bytes = (
                 len(response.text.encode("utf-8", errors="replace"))
@@ -733,12 +740,14 @@ def execute_call(
                 stage=validation_stage,
                 reason=reason,
                 call=tracker.provider_calls,
-                retrying=stop_reason is None,
+                retrying=retry_eligible,
                 repairable=repairable,
                 response_bytes=response_bytes,
             )
-            if stop_reason is not None:
+            if not retry_eligible:
                 return stopped("invalid_provider_output", stopped_by=stop_reason)
+            # Eligible is not yet dispatched: the loop reapplies the original
+            # call, time, prompt and response gates before sending anything.
             tracker.structural_retries += 1
             if after_accounting is not None:
                 after_accounting()

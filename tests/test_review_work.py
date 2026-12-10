@@ -328,20 +328,34 @@ class SharedWorkTests(unittest.TestCase):
     def test_mixed_repair_hard_stops_remain_funded_and_sanitized(self):
         from unittest.mock import Mock
 
+        canary = "PRIVATE_DIAGNOSTIC_FROM_ADAPTER"
+
+        class UnmappedCallLimitTracker(ResourceBudgetTracker):
+            def admit_call(self, prompt: str) -> str | None:
+                # Preserve normal accounting and admission. Replace only an
+                # already-denied call's reason to exercise the log allowlist.
+                reason = super().admit_call(prompt)
+                return canary if reason == "provider_call_limit" else reason
+
         _, _, resource, budgets, _ = self.fixture()
-        for kind, expected_stop in (
-            ("retry", "structural_retry_limit"),
-            ("time", "deadline_exceeded"),
-            ("unknown", "unknown_stop"),
+        for kind, diagnostic, expected_stop, corrections in (
+            ("retry", "invalid_provider_output", "structural_retry_limit", 1),
+            ("time", "deadline_exceeded", "deadline_exceeded", 2),
+            ("unknown", canary, "unknown_stop", 2),
         ):
             with self.subTest(kind=kind):
                 budget = replace(
                     resource,
-                    max_provider_calls=4,
+                    max_provider_calls=2 if kind == "unknown" else 4,
                     max_retry_attempts=1 if kind == "retry" else 2,
                 )
                 now = [0.0]
-                tracker = ResourceBudgetTracker(budget, monotonic=lambda: now[0])
+                tracker_type = (
+                    UnmappedCallLimitTracker
+                    if kind == "unknown"
+                    else ResourceBudgetTracker
+                )
+                tracker = tracker_type(budget, monotonic=lambda: now[0])
                 provider = Mock(name="fixture", model="fixture")
                 provider.complete.return_value = ProviderResponse("{}", "fixture")
 
@@ -352,8 +366,6 @@ class SharedWorkTests(unittest.TestCase):
                         )
                     if kind == "time":
                         now[0] += budget.timeout_ms / 1000 + 1
-                    if kind == "unknown":
-                        tracker.admit_call = lambda _: "PRIVATE_DIAGNOSTIC_FROM_ADAPTER"
                     raise json.JSONDecodeError("synthetic", "", 0)
 
                 with self.assertLogs("review_sensei.execution") as logs:
@@ -371,7 +383,10 @@ class SharedWorkTests(unittest.TestCase):
                         allow_mixed_scope_json_repair=True,
                     )
                 self.assertIsNone(result.value)
+                self.assertEqual(result.diagnostic, diagnostic)
                 self.assertEqual(provider.complete.call_count, 2)
+                self.assertEqual(tracker.provider_calls, 2)
+                self.assertEqual(tracker.structural_retries, corrections)
                 terminal = json.loads(
                     logs.output[-1].split("targeted_repair_stopped ", 1)[1]
                 )
@@ -385,7 +400,7 @@ class SharedWorkTests(unittest.TestCase):
                         "stopped_by": expected_stop,
                     },
                 )
-                self.assertNotIn("PRIVATE_DIAGNOSTIC_FROM_ADAPTER", str(logs.output))
+                self.assertNotIn(canary, str(logs.output))
 
     def test_deadline_and_total_prompt_budget_stop_before_dispatch(self):
         bundle, requirements, resource, budgets, render = self.fixture()

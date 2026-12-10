@@ -453,7 +453,15 @@ class HistoricalRecoveryMatrixG03Tests(unittest.TestCase):
         self.session_now = FIXTURE_NOW
         fixture = self
 
-        class FixtureDateTime(datetime):
+        class FixtureDateTimeMeta(type):
+            def __instancecheck__(cls, instance: object) -> bool:
+                return isinstance(instance, datetime)
+
+        class FixtureDateTime(datetime, metaclass=FixtureDateTimeMeta):
+            # Keep the stdlib parser and accept ordinary datetimes in
+            # SessionRecord.create() even though now() uses the fixture clock.
+            fromisoformat = staticmethod(datetime.fromisoformat)
+
             @classmethod
             def now(cls, tz: tzinfo | None = None) -> datetime:
                 current = fixture.session_now.astimezone(tz)
@@ -515,6 +523,25 @@ class HistoricalRecoveryMatrixG03Tests(unittest.TestCase):
             self.assertEqual(refused.missing_witnesses, ("authenticated_session_root",))
             self.assertTrue(observed)
             self.assertTrue(all(method == "GET" for method, _ in observed), observed)
+
+    def test_frozen_clock_preserves_explicit_datetime_and_iso_expiry(self) -> None:
+        # Use an explicit, non-UTC expiry different from the fixture's default
+        # clock and TTL. Both public representations must encode identically.
+        created = FIXTURE_NOW - timedelta(minutes=4)
+        expiry = (FIXTURE_NOW + timedelta(minutes=15)).astimezone(
+            timezone(timedelta(hours=-5))
+        )
+        from_datetime = SessionRecord.create(IDENTITY, now=created, expires_at=expiry)
+        from_string = SessionRecord.create(
+            IDENTITY, now=created, expires_at=expiry.isoformat()
+        )
+        self.assertEqual(from_datetime, from_string)
+        self.assertEqual(from_datetime.created_at, "2026-11-13T11:56:00Z")
+        self.assertEqual(from_datetime.expires_at, "2026-11-13T12:15:00Z")
+        body = render_session_comment(
+            repository_id=123, pull_request=7, record=from_datetime
+        )
+        self.assertEqual(parse_session_comment(body, identity=IDENTITY), from_datetime)
 
     def test_reexports_and_classification_guardrails(self) -> None:
         self.assertIs(ReexportedHistoricalClassification, RecoveryClassification)

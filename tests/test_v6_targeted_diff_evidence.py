@@ -429,6 +429,33 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
         self.assertEqual(stops[0]["stopped_by"], stopped_by)
         self.assertNotIn("PRIVATE_MALFORMED_OUTPUT", str(stops))
         self.assertNotIn("unchanged.txt", str(stops))
+        return logs.output
+
+    def test_non_repairable_scope_shape_cannot_spend_first_correction(self):
+        self.check_failed_repairs(
+            [{"context_requests": {"not": "an array"}}],
+            ["scope_request_array_invalid"],
+            "validation_not_repairable",
+        )
+
+    def test_non_repairable_scope_shape_stops_after_format_repair(self):
+        logs = self.check_failed_repairs(
+            ["PRIVATE_MALFORMED_OUTPUT", {"context_requests": {"not": "an array"}}],
+            ["json_decode_error", "scope_request_array_invalid"],
+            "validation_not_repairable",
+        )
+        validation = [
+            json.loads(line.split("invalid_provider_output ", 1)[1])
+            for line in logs
+            if "invalid_provider_output " in line
+        ]
+        self.assertEqual(
+            [
+                (item["call"], item["repairable"], item["retrying"])
+                for item in validation
+            ],
+            [(1, True, True), (2, False, False)],
+        )
 
     def test_mixed_correction_may_not_drop_previously_approved_evidence(self):
         original = request_for("unchanged.txt")
