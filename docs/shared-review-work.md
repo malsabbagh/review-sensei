@@ -142,7 +142,13 @@ follows its separate trusted-base symbol policy. The approved index stays in
 memory for the run. Each follow-up renders the selected evidence within its
 batch limits and charges it against the original aggregate budget.
 
-A denied request permits one correction within the original batch allowance.
+Targeted discovery permits one scope correction for a denied request. If a
+response is not valid JSON, it can also request one format repair, in either
+order. These are not two retries for the same mistake. A second format error or
+second scope denial stops the batch. All attempts still share the original
+structural-retry, provider-call, byte, and time budgets. Other lanes retain
+their single correction. If a validation repair stops, the runner logs its
+reason codes and the stop cause, never the raw response or denied paths.
 The model preserves every approved path-only request as a whole diff and keeps
 the exact coordinates of each approved line range. A denied selector can use
 another eligible path that answers the same question. When keeping the same

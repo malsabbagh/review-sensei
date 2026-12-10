@@ -462,6 +462,37 @@ class OutputAccounting:
         self.inflight_response_bytes = 0
 
 
+# Never include tracker-/adapter-supplied prose in operational diagnostics.
+_TARGETED_REPAIR_STOPS = frozenset(
+    {
+        "validation_not_repairable",
+        "correction_class_used",
+        "incompatible_correction_class",
+        "structural_retry_limit",
+        "provider_call_limit",
+        "deadline_exceeded",
+        "prompt_budget",
+        "output_budget",
+        "provider_identity_changed",
+        "provider_failed",
+        "transport_retry_exhausted",
+        "invalid_provider_output",
+    }
+)
+
+
+def _correction_class(reason: str) -> str:
+    if reason in {"json_decode_error", "json_decode_fenced"}:
+        return "json"
+    if reason in {
+        "scope_request_out_of_scope",
+        "scope_request_head_range_out_of_scope",
+        "scope_request_obligations_not_preserved",
+    }:
+        return "scope"
+    return "other"
+
+
 def execute_call(
     request: ProviderRequest,
     *,
@@ -471,6 +502,7 @@ def execute_call(
     budgets: EffectiveWorkBudget,
     correction: str = "",
     repairable_validation: Callable[[Exception], bool] | None = None,
+    allow_mixed_scope_json_repair: bool = False,
     before_dispatch: Callable[[str], None] | None = None,
     after_accounting: Callable[[], None] | None = None,
     output_accounting: OutputAccounting | None = None,
@@ -492,7 +524,27 @@ def execute_call(
     tracker.response_bytes_reserved = max(
         tracker.response_bytes_reserved, output_accounting.unknown_response_bytes
     )
-    corrected = False
+    # Per logical call, not per transport attempt. Never pool classes across
+    # batches or give other schema/semantic errors a second correction.
+    validation_reasons: list[str] = []
+
+    def stopped(diagnostic: str, *, stopped_by: str | None = None) -> CallResult[T]:
+        if allow_mixed_scope_json_repair and validation_reasons:
+            cause = stopped_by or diagnostic
+            _LOGGER.warning(
+                "review-sensei: targeted_repair_stopped %s",
+                json.dumps(
+                    {
+                        "validation_reasons": validation_reasons,
+                        "stopped_by": cause
+                        if cause in _TARGETED_REPAIR_STOPS
+                        else "unknown_stop",
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+            )
+        return CallResult(diagnostic=diagnostic)
 
     def require_binding() -> None:
         if budgets.capabilities is not None:
@@ -507,7 +559,7 @@ def execute_call(
         require_binding()
         diagnostic = tracker.admit_call(request.prompt)
         if diagnostic:
-            return CallResult(diagnostic=diagnostic)
+            return stopped(diagnostic)
         prompt_bytes = utf8_size(request.prompt, label="work prompt")
         if (
             not budgets.fits_prompt(
@@ -515,7 +567,7 @@ def execute_call(
             )
             or tracker.prompt_bytes + prompt_bytes > budgets.max_total_prompt_bytes
         ):
-            return CallResult(diagnostic="prompt_budget")
+            return stopped("prompt_budget")
         output_limit = min(
             request.max_response_bytes,
             budgets.batch_output_bytes,
@@ -526,12 +578,12 @@ def execute_call(
         # Reserve the bounded response before dispatch. Do not send a request
         # whose valid response could exceed the remaining aggregate allowance.
         if output_limit <= 0:
-            return CallResult(diagnostic="output_budget")
+            return stopped("output_budget")
         timeout = tracker.remaining_seconds()
         if request.timeout_seconds is not None:
             timeout = min(timeout, request.timeout_seconds)
         if timeout <= 0:
-            return CallResult(diagnostic="deadline_exceeded")
+            return stopped("deadline_exceeded")
         bounded = replace(
             request, max_response_bytes=output_limit, timeout_seconds=timeout
         )
@@ -565,7 +617,7 @@ def execute_call(
             output_accounting.uncertain()
             if after_accounting is not None:
                 after_accounting()
-            return CallResult(diagnostic="provider_identity_changed")
+            return stopped("provider_identity_changed")
         # Saving a durable dispatch witness can itself consume the remaining
         # time. Recheck immediately before transport without resetting charge
         # or reservation; a saved dispatch remains conservative on recovery.
@@ -574,7 +626,7 @@ def execute_call(
             output_accounting.uncertain()
             if after_accounting is not None:
                 after_accounting()
-            return CallResult(diagnostic="deadline_exceeded")
+            return stopped("deadline_exceeded")
         bounded = replace(bounded, timeout_seconds=min(timeout, remaining))
         try:
             response = provider.complete(bounded)
@@ -583,12 +635,12 @@ def execute_call(
             if after_accounting is not None:
                 after_accounting()
             if tracker.remaining_seconds() <= 0:
-                return CallResult(diagnostic="deadline_exceeded")
+                return stopped("deadline_exceeded")
             if not exc.transient:
-                return CallResult(diagnostic="provider_failed")
+                return stopped("provider_failed")
             reason = tracker.admit_transport_retry(exc.retry_after_seconds)
             if reason:
-                return CallResult(diagnostic=reason)
+                return stopped(reason)
             tracker.sleep_transport_retry(exc.retry_after_seconds)
             if after_accounting is not None:
                 after_accounting()
@@ -603,10 +655,10 @@ def execute_call(
                 repairable=False,
                 response_bytes=None,
             )
-            return CallResult(diagnostic="invalid_provider_output")
+            return stopped("invalid_provider_output")
         except Exception:
             output_accounting.uncertain()
-            return CallResult(diagnostic="provider_failed")
+            return stopped("provider_failed")
         if not isinstance(response, ProviderResponse):
             output_accounting.uncertain()
             emit_invalid_provider_output_diagnostic(
@@ -617,7 +669,7 @@ def execute_call(
                 repairable=False,
                 response_bytes=None,
             )
-            return CallResult(diagnostic="invalid_provider_output")
+            return stopped("invalid_provider_output")
         tracker.record_response(response.text)
         output_accounting.inflight_response_bytes = 0
         tracker.response_bytes_reserved -= output_limit
@@ -627,9 +679,9 @@ def execute_call(
             tracker.response_bytes + tracker.response_bytes_reserved
             > budgets.max_total_output_bytes
         ):
-            return CallResult(diagnostic="output_budget")
+            return stopped("output_budget")
         if tracker.elapsed_ms() >= tracker.budget.timeout_ms:
-            return CallResult(diagnostic="deadline_exceeded")
+            return stopped("deadline_exceeded")
         validation_stage = "response_bounds"
         try:
             validate_bounded_text(
@@ -644,14 +696,34 @@ def execute_call(
             repairable = bool(correction) and (
                 repairable_validation is None or bool(repairable_validation(exc))
             )
-            retrying = (
-                repairable
-                and not corrected
-                and tracker.structural_retries < tracker.budget.max_retry_attempts
-            )
             fenced = isinstance(
                 response.text, str
             ) and response.text.lstrip().startswith("```")
+            reason = classify_invalid_provider_output(
+                exc, stage=validation_stage, fenced_response=fenced
+            )
+            mixed_pair = (
+                allow_mixed_scope_json_repair
+                and len(validation_reasons) == 1
+                and {
+                    _correction_class(validation_reasons[0]),
+                    _correction_class(reason),
+                }
+                == {"scope", "json"}
+            )
+            stop_reason = None
+            if not repairable:
+                stop_reason = "validation_not_repairable"
+            elif validation_reasons and not mixed_pair:
+                stop_reason = (
+                    "correction_class_used"
+                    if _correction_class(reason)
+                    in map(_correction_class, validation_reasons)
+                    else "incompatible_correction_class"
+                )
+            elif tracker.structural_retries >= tracker.budget.max_retry_attempts:
+                stop_reason = "structural_retry_limit"
+            validation_reasons.append(reason)
             response_bytes = (
                 len(response.text.encode("utf-8", errors="replace"))
                 if isinstance(response.text, str)
@@ -659,24 +731,21 @@ def execute_call(
             )
             emit_invalid_provider_output_diagnostic(
                 stage=validation_stage,
-                reason=classify_invalid_provider_output(
-                    exc, stage=validation_stage, fenced_response=fenced
-                ),
+                reason=reason,
                 call=tracker.provider_calls,
-                retrying=retrying,
+                retrying=stop_reason is None,
                 repairable=repairable,
                 response_bytes=response_bytes,
             )
-            if not retrying:
-                return CallResult(diagnostic="invalid_provider_output")
+            if stop_reason is not None:
+                return stopped("invalid_provider_output", stopped_by=stop_reason)
             tracker.structural_retries += 1
             if after_accounting is not None:
                 after_accounting()
-            corrected = True
             request = replace(original, prompt=original.prompt + "\n\n" + correction)
             continue
         if tracker.elapsed_ms() >= tracker.budget.timeout_ms:
-            return CallResult(diagnostic="deadline_exceeded")
+            return stopped("deadline_exceeded")
         return CallResult(value=value, response=response)
 
 
@@ -693,6 +762,7 @@ def execute_plan(
     prior: WorkExecution[T] | None = None,
     revalidate_cached: Callable[[T, WorkBatch], bool] | None = None,
     repairable_validation: Callable[[Exception], bool] | None = None,
+    allow_mixed_scope_json_repair: bool = False,
     recovery: WorkRecoveryStore | None = None,
     encode_recovery: Callable[[T], object] | None = None,
     decode_recovery: Callable[[object, WorkBatch], T] | None = None,
@@ -1042,6 +1112,7 @@ def execute_plan(
             budgets=budgets,
             correction=correction,
             repairable_validation=repairable_validation,
+            allow_mixed_scope_json_repair=allow_mixed_scope_json_repair,
             before_dispatch=before_dispatch,
             after_accounting=(
                 (
