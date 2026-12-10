@@ -1033,6 +1033,14 @@ def run_deferred_decision_pass(
                     hold_calls_unknown=True,
                 )
             entitlement, absolute_deadline_ms = computed_window
+            # Discovery/ledger settlement before this window does not spend
+            # Decision time. Persist the remaining allowance once, so replay
+            # cannot replenish it, and never extend the original review.
+            absolute_deadline_ms = min(
+                absolute_deadline_ms,
+                int(now_fn() * 1000)
+                + max(0, settings.timeout_ms - entitlement["orig_elapsed_ms"]),
+            )
             win_binding = _window_binding(
                 plan_sha256=plan_sha256,
                 context=context,
@@ -1301,8 +1309,13 @@ def run_deferred_decision_pass(
         total_call_limit = pre_calls + calls_available
 
         now_ms = int(now_fn() * 1000)
+        # These are independent ceilings, not additive charges. The persisted
+        # wall window includes ledger wait; receipt elapsed counts confirmed
+        # Decision work and still limits admission if the clock moves backward.
         remaining_wall_ms = absolute_deadline_ms - now_ms
-        expired = remaining_wall_ms <= 0
+        remaining_decision_ms = settings.timeout_ms - orig_elapsed - deferred_elapsed
+        remaining_time_ms = min(remaining_wall_ms, remaining_decision_ms)
+        expired = remaining_time_ms <= 0
 
         service_budget = getattr(context.service, "budget", None)
         max_prompt_bytes = (
@@ -1319,7 +1332,7 @@ def run_deferred_decision_pass(
             max_prompt_bytes=max_prompt_bytes,
             max_output_bytes=max_output_bytes,
             max_provider_calls=max(1, total_call_limit),
-            timeout_ms=1 if expired else min(settings.timeout_ms, remaining_wall_ms),
+            timeout_ms=1 if expired else remaining_time_ms,
         )
         # work.output_reserved tracks combined observed output_bytes + still-held unknown
         # reservations, whereas tracker.response_bytes_reserved holds only the unrecovered part.
@@ -1342,6 +1355,8 @@ def run_deferred_decision_pass(
             output_reserved=pre_reserved,
             total_input_limit=total_input_limit,
             total_output_limit=total_output_limit,
+            wall_deadline_ms=absolute_deadline_ms,
+            wall_clock_ms=lambda: int(now_fn() * 1000),
         )
         route_limit = decision_route_input_limit(
             settings, tracker, total_input_limit=total_input_limit

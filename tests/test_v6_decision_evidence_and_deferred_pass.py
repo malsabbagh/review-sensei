@@ -584,6 +584,172 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
             ["origin", "window", "intent", "outcome"],
         )
 
+    def test_deferred_verification_uses_remaining_decision_time_after_discovery(
+        self,
+    ) -> None:
+        from review_sensei.outcomes import ResourceBudgetTracker
+        from review_sensei.review_decision import run_decisions
+
+        settings = _decision_settings(timeout_ms=30_000)
+        now = [1_000.0]
+
+        class SlowDecision(_RecordingClefAdapter):
+            def evaluate(
+                self, request: ReviewDecisionRequest, execution: Any
+            ) -> ReviewDecisionResponse:
+                answer = super().evaluate(request, execution)
+                now[0] += 12
+                return answer
+
+        class ExactEvidenceVerifier(_DummyReviewProvider):
+            def complete(self, request: Any) -> ProviderResponse:
+                response = super().complete(request)
+                answers = json.loads(response.text)
+                for answer in answers.values():
+                    answer["evidence_sha256"] = answer["evidence_sha256"][:1]
+                return replace(response, text=canonical(answers))
+
+        clef = SlowDecision(settings, next_choice="verify_further")
+        verifier = ExactEvidenceVerifier()
+        service = ReviewService(
+            verifier,
+            stages=(Stage("review", "Review {diff}", ("summary", "comments")),),
+            budget=ResourceBudget.create(max_provider_calls=64),
+            decision_provider=clef,
+            decision_configuration=settings,
+        )
+        context, plan_sha = _build_two_batch_split_context(service=service)
+        first, _ = context.planned_batches
+        path = first.paths[0]
+        originating = run_decisions(
+            ReviewRequest(
+                diff=first.diff_text,
+                repository="o/r",
+                pull_request_number=699,
+                base_sha=context.merge_base_sha,
+                head_sha=context.head_sha,
+                decision_whole_diff_paths=(),
+            ),
+            ReviewResult(
+                "First batch",
+                (
+                    ReviewComment(
+                        path=path,
+                        side="FILE",
+                        line=None,
+                        body="Check full file.",
+                        blocking=False,
+                    ),
+                ),
+                "cloud-ollama",
+                review_status="complete",
+            ),
+            provider=clef,
+            review_provider=verifier,
+            settings=settings,
+            tracker=ResourceBudgetTracker(service.budget, monotonic=lambda: now[0]),
+            wall_clock_ms=lambda: int(now[0] * 1000),
+            outer_deadline_ms=1_600_000,
+        )
+        self.assertEqual(clef.requests, [])
+        self.assertEqual(verifier.calls, [])
+        assert originating.decision_pass is not None
+        self.assertEqual(originating.decision_pass["elapsed_ms"], 0)
+        now[0] = 1_042.0  # The original 30-second inline clock is already past.
+        parts: list[ReassessmentPartRecord] = []
+
+        def run(
+            operation: str, original: ReviewResult, parts: list[ReassessmentPartRecord]
+        ):
+            return run_deferred_decision_pass(
+                context=context,
+                plan_sha256=plan_sha,
+                operation_id=operation,
+                batch_results=(
+                    original,
+                    ReviewResult(
+                        "Second batch", (), "cloud-ollama", review_status="complete"
+                    ),
+                ),
+                outputs_by_id=None,
+                remaining_review_calls=2,
+                verify_deadline_ms=1_600_000,
+                now_fn=lambda: now[0],
+                existing_parts=parts,
+                persist_part=lambda record: parts.append(record) or len(parts),
+            )
+
+        outcome = run("op-deferred-verification", originating, parts)
+        self.assertEqual(outcome.new_calls, 2)
+        self.assertEqual(len(clef.requests), 1)
+        self.assertEqual(len(verifier.calls), 1)
+        window = next(p for p in parts if p.part_payload["kind"] == "window")
+        self.assertEqual(
+            window.part_payload["entitlement"]["orig_elapsed_ms"],
+            originating.decision_pass["elapsed_ms"],
+        )
+        self.assertEqual(
+            window.part_payload["absolute_deadline_ms"],
+            1_042_000 + settings.timeout_ms - originating.decision_pass["elapsed_ms"],
+        )
+        # The deferred Decision call consumed 12 seconds after the window
+        # opened, so only the remaining 18 can be given to verification.
+        self.assertAlmostEqual(
+            verifier.calls[0].timeout_seconds,
+            (window.part_payload["absolute_deadline_ms"] - int(now[0] * 1000)) / 1000,
+            places=2,
+        )
+        self.assertEqual(outcome.batch_results[0].decision_pass["status"], "complete")
+
+        # Replay consumes no extra calls even after the saved window expires.
+        now[0] = 1_080.0
+        replay = run("op-deferred-verification", originating, parts)
+        self.assertEqual((replay.new_calls, replay.replayed_calls), (0, 2))
+        self.assertEqual(replay.batch_results[0].decision_pass["status"], "complete")
+
+        # Restart after a crash before dispatch cannot renew the saved window.
+        pending = [p for p in parts if p.part_payload["kind"] in {"origin", "window"}]
+        resumed = run("op-deferred-verification", originating, pending)
+        self.assertEqual(resumed.new_calls, 0)
+        self.assertEqual(
+            resumed.batch_results[0].decision_pass["unprocessed_reasons"],
+            {"deadline_exceeded": 1},
+        )
+        self.assertEqual(window.part_payload["absolute_deadline_ms"], 1_072_000)
+
+        # No reset when the originating Decision work already spent its allowance.
+        already_spent = replace(
+            originating,
+            decision_pass={**originating.decision_pass, "elapsed_ms": 30_000},
+        )
+        spent = run("op-spent", already_spent, [])
+        self.assertEqual(spent.new_calls, 0)
+        self.assertEqual(
+            spent.batch_results[0].decision_pass["unprocessed_reasons"],
+            {"deadline_exceeded": 1},
+        )
+
+        # Reopening the workflow cannot extend the original whole-review deadline.
+        now[0] = 1_600.0
+        expired = run("op-expired", originating, [])
+        self.assertEqual(expired.new_calls, 0)
+        self.assertEqual(
+            expired.batch_results[0].decision_pass["unprocessed_reasons"],
+            {"deadline_exceeded": 1},
+        )
+        self.assertEqual((len(clef.requests), len(verifier.calls)), (1, 1))
+
+        # A fresh process that resumes while the checkpoint is still live
+        # uses the remaining five seconds, not a newly opened 18-second window.
+        now[0] = 1_055.0
+        pending = [p for p in parts if p.part_payload["kind"] in {"origin", "window"}]
+        resumed_in_time = run("op-deferred-verification", originating, pending)
+        self.assertEqual(resumed_in_time.new_calls, 2)
+        self.assertAlmostEqual(verifier.calls[-1].timeout_seconds, 5.0, places=2)
+        self.assertEqual(
+            [p for p in pending if p.part_payload["kind"] == "window"], [window]
+        )
+
     def test_pr651_batch002_pair_and_batch004_singleton_dispatch(self) -> None:
         from review_sensei.outcomes import ResourceBudgetTracker
         from review_sensei.review_decision import run_decisions

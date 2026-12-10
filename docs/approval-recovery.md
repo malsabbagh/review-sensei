@@ -123,6 +123,16 @@ withhold new approval, thread resolution and body-based prior-finding clearance
 Earlier receipts are retained; an incomplete set is not replaced by a short
 summary or by an older review. The links are for navigation, not a separate store.
 
+### When Decision needs evidence from a later batch
+
+A finding never sent because its full-file evidence spans multiple batches can
+be assessed after those batches finish and their evidence is verified. Waiting
+for discovery does not spend the remaining Decision-stage time. The deferred
+window deducts time already spent on Decision, is capped by the original
+whole-review deadline, and cannot be renewed by a restart. Both limits apply:
+the smaller of the remaining Decision time and the remaining review window
+governs each call. If either is exhausted, approval still waits for verification.
+
 ### When v6 cannot reassess a pending finding
 
 A human reply cannot clear a finding without its complete current diff. If the

@@ -1507,9 +1507,33 @@ def run_decisions(
             f" Remaining verification input budget could not fit "
             f"{verification_budget_held} candidate(s)."
         )
+    # The inline Decision clock still limits work above. A finding waiting for
+    # authenticated cross-batch evidence is not runnable until discovery ends.
+    # Bind that deferred work to the original review deadline instead. The
+    # hosted pass separately enforces the unspent Decision time at window open.
+    # Origin provenance is only used to authenticate deferred work; it is
+    # never read back into the inline DecisionExecution or public receipt.
+    deferred_origin_deadline_ms = origin_deadline_ms
+    if outer_deadline_ms is not None and any(
+        r["status"] == "unprocessed"
+        and (
+            (
+                r["dispatch_state"] == "never_sent"
+                and r["dispatch_reason"] == DecisionReason.ANALYSIS.value
+            )
+            if exception_mode
+            else (
+                not candidate_provenance.get(r["candidate_id"], {}).get("dispatched")
+                and candidate_provenance.get(r["candidate_id"], {}).get("reason")
+                == DecisionReason.ANALYSIS.value
+            )
+        )
+        for r in records
+    ):
+        deferred_origin_deadline_ms = outer_deadline_ms
     origin_provenance: dict[str, object] = {
         "schema_version": "1.0",
-        "absolute_deadline_ms": origin_deadline_ms,
+        "absolute_deadline_ms": deferred_origin_deadline_ms,
         "candidates": {
             cid: {
                 "dispatched": bool(info["dispatched"]),
@@ -1521,7 +1545,7 @@ def run_decisions(
     if exception_mode:
         origin_provenance = {
             "schema_version": "2.0",
-            "absolute_deadline_ms": origin_deadline_ms,
+            "absolute_deadline_ms": deferred_origin_deadline_ms,
             "candidates": {
                 r["candidate_id"]: {
                     "dispatch_state": r["dispatch_state"],
