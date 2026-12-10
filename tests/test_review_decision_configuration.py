@@ -365,6 +365,7 @@ class ReviewDecisionCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
             "@@ -1 +1,18 @@\n keep\n"
             + "".join(f"+setting_{index} = None\n" for index in range(17)),
             encoding="utf-8",
+            newline="\n",
         )
         self.fixture.write_text(
             json.dumps(
