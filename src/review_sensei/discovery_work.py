@@ -515,6 +515,12 @@ def discover(
         suffix = "\n" + CONTEXT_REQUEST_INSTRUCTION
         if targeted is not None:
             suffix += (
+                "Only request literal sibling paths from permitted changed PR files "
+                "(never unchanged repository files, dot-prefixed paths such as .github/ "
+                "or .agents/, or binary/unsupported files), and never include reference "
+                "itself in head_ranges. Only emit context_requests when a permitted "
+                "sibling changed diff is required to verify a concrete defect in this "
+                "batch; otherwise omit context_requests. "
                 'Optionally include "head_ranges": {"path": [first, last]} only when you '
                 f"already know exact inclusive, one-based head line numbers (at most "
                 f"{MAX_REQUESTED_HEAD_LINES}) inside a sibling PR hunk; otherwise omit "
@@ -1001,6 +1007,17 @@ def discover(
                 whole_records = (
                     targeted.by_path if targeted is not None else assigned_records
                 )
+
+                def _resolve_bridge_record(
+                    path: str, scope: ContextRequest
+                ) -> EvidenceRecord | None:
+                    if path == scope.reference and path not in scope.required_paths:
+                        return assigned_records.get(path) or whole_records.get(path)
+                    rec = whole_records.get(path)
+                    if rec is None and path == scope.reference:
+                        return assigned_records.get(path)
+                    return rec
+
                 bridge_requirements = []
                 bridge_records = {}
                 for scope in scopes:
@@ -1011,9 +1028,7 @@ def discover(
                     keys = []
                     scope_records: dict[str, EvidenceRecord] = {}
                     for path in paths:
-                        bridge_record = whole_records.get(path)
-                        if bridge_record is None and path == scope.reference:
-                            bridge_record = assigned_records.get(path)
+                        bridge_record = _resolve_bridge_record(path, scope)
                         if bridge_record is None or not bridge_record.complete:
                             keys.append(evidence_digest({"missing_bridge": path}))
                         else:
@@ -1116,9 +1131,7 @@ def discover(
                             expanded_requirements.append(req)
                             continue
                         scope = bridge_scopes[req.identity]
-                        ref_record = whole_records.get(
-                            scope.reference
-                        ) or assigned_records.get(scope.reference)
+                        ref_record = _resolve_bridge_record(scope.reference, scope)
                         ranged_paths = {selector.path for selector in scope.head_ranges}
                         ranged_records = [
                             whole_records[path]
