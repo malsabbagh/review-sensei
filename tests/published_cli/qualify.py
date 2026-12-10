@@ -30,7 +30,7 @@ NUMERIC = {
     "advanced.context.symbol_context.max_depth": (1, 1, "int"),
     "advanced.resources.timeout_seconds": (900, 3600, "float"),
     "advanced.resources.max_provider_calls": (8, 64, "int"),
-    "advanced.resources.review_deadline_seconds": (600, 900, "int"),
+    "advanced.resources.review_deadline_seconds": (600, 1800, "int"),
     "advanced.review_work.batch_diff_bytes": (131072, 1048576, "int"),
     "advanced.review_work.batch_prompt_bytes": (262144, 4194304, "int"),
     "advanced.review_work.max_total_prompt_bytes": (2097152, 2097152, "int"),
@@ -124,7 +124,7 @@ def many_hunks(count):
 def cases(
     max_provider_calls_ceiling: int = 64,
     review_deadline_default: int = 600,
-    review_deadline_ceiling: int = 900,
+    review_deadline_ceiling: int = 1800,
 ):
     out = []
 
@@ -1042,7 +1042,15 @@ def main():
     is_0623 = args.expected_version == "0.6.23"
     max_provider_calls_ceiling = 32 if is_0623 else 64
     review_deadline_default = 120 if is_0623 else 600
-    review_deadline_ceiling = 600 if is_0623 else 900
+    # Existing published wheels still enforce their original deadline ceilings.
+    legacy_deadline_versions = {"0.9.0", "0.9.1", "0.9.2", "0.9.3"}
+    review_deadline_ceiling = (
+        600
+        if is_0623
+        else 900
+        if args.expected_version in legacy_deadline_versions
+        else 1800
+    )
     all_cases = cases(
         max_provider_calls_ceiling=max_provider_calls_ceiling,
         review_deadline_default=review_deadline_default,
