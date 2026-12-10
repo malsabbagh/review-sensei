@@ -36,6 +36,7 @@ from review_sensei_github.v6_finding_history import (
 )
 from review_sensei_github.v6_fresh_analysis import (
     V6FreshAnalysisContext,
+    V6FreshAnalysisError,
     V6PlannedBatch,
     _decision_whole_diff_paths,
     _load_trusted_configuration,
@@ -3755,9 +3756,17 @@ class V6MixedFragmentDiscoveryTests(_Wave2BHarness):
                 batch, diff_text="".join(r.text for r in reversed(sections))
             )
             with self.assertRaisesRegex(
-                ReviewInputError, "evidence record paths conflict"
+                V6FreshAnalysisError, "v6_targeted_diff_batch_mismatch"
             ):
                 execute_v6_batch(context, forged, remaining_provider_calls=1)
+            with self.assertRaisesRegex(
+                ReviewInputError, "evidence record paths conflict"
+            ):
+                execute_v6_batch(
+                    replace(context, targeted_diff_evidence=None),
+                    forged,
+                    remaining_provider_calls=1,
+                )
             self.assertEqual(send.call_count, 2)
 
 

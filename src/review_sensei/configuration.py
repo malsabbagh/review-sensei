@@ -145,7 +145,7 @@ GENERATED_MIRROR_DEFAULT_TIMEOUT_SECONDS = 30
 GENERATED_MIRROR_MAX_TIMEOUT_SECONDS = 120
 ENDPOINT_FIELDS = ("base_url", "allow_custom_endpoint", "credential_env")
 ROUTING_FIELDS = ("upstream_provider",)
-CONTEXT_FIELDS = ("symbol_context", "supplemental_documents")
+CONTEXT_FIELDS = ("symbol_context", "supplemental_documents", "targeted_diff_evidence")
 SYMBOL_CONTEXT_FIELDS = (
     "enabled",
     "allowed_paths",
@@ -459,6 +459,7 @@ class ContextSection:
     supplemental_documents: SupplementalDocumentsSection = field(
         default_factory=SupplementalDocumentsSection
     )
+    targeted_diff_evidence: bool = True
 
 
 @dataclass(frozen=True)
@@ -1498,6 +1499,12 @@ def _build_context(
         )
         guidance_paths = tuple(dict.fromkeys(normalized_guidance))
     return ContextSection(
+        targeted_diff_evidence=_bool_field(
+            mapping.get("targeted_diff_evidence"),
+            "advanced.context.targeted_diff_evidence",
+            True,
+            fail=fail,
+        ),
         symbol_context=SymbolContextSection(
             enabled=_bool_field(
                 symbol_mapping.get("enabled"),
@@ -3137,6 +3144,10 @@ def _advanced_rows(configuration: ProductConfiguration) -> list[str]:
         rows.append(f"endpoint.credential_env: {advanced.endpoint.credential_env}")
     if advanced.routing.upstream_provider is not None:
         rows.append(f"routing.upstream_provider: {advanced.routing.upstream_provider}")
+    if configuration.is_declared("advanced.context.targeted_diff_evidence"):
+        rows.append(
+            f"context.targeted_diff_evidence: {_render_value(advanced.context.targeted_diff_evidence)}"
+        )
     symbol_context = advanced.context.symbol_context
     if symbol_context.enabled or configuration.is_declared(
         "advanced.context.symbol_context.enabled"
@@ -3220,6 +3231,7 @@ _DEFAULT_FIELD_VALUES: Mapping[str, Any] = {
     "advanced.endpoint.allow_custom_endpoint": False,
     "advanced.routing.upstream_provider": "not set",
     "advanced.context.symbol_context.enabled": False,
+    "advanced.context.targeted_diff_evidence": True,
     "advanced.context.symbol_context.max_files": SYMBOL_CONTEXT_MAX_FILES_CEILING,
     "advanced.context.symbol_context.max_bytes": SYMBOL_CONTEXT_MAX_BYTES_CEILING,
     "advanced.context.symbol_context.max_depth": SYMBOL_CONTEXT_MAX_DEPTH_CEILING,

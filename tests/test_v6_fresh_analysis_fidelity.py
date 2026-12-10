@@ -427,6 +427,16 @@ class V6FragmentDiscoveryTests(unittest.TestCase):
             + self.ordinary.diff_text.replace("+ordinary", "+different"),
         ):
             with self.subTest(diff_sha256=hashlib.sha256(diff.encode()).hexdigest()):
+                with self.assertRaisesRegex(
+                    V6FreshAnalysisError, "v6_targeted_diff_batch_mismatch"
+                ):
+                    execute_v6_batch(
+                        self.ctx,
+                        replace(self.paired, diff_text=diff),
+                        remaining_provider_calls=1,
+                    )
+                self.send.assert_not_called()
+                # With cross-batch context disabled the independent hunk proof still refuses.
                 with (
                     mock.patch(
                         "review_sensei.discovery_work.plan_work", wraps=plan_work
@@ -436,7 +446,7 @@ class V6FragmentDiscoveryTests(unittest.TestCase):
                     ),
                 ):
                     execute_v6_batch(
-                        self.ctx,
+                        replace(self.ctx, targeted_diff_evidence=None),
                         replace(self.paired, diff_text=diff),
                         remaining_provider_calls=1,
                     )

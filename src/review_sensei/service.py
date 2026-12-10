@@ -757,7 +757,17 @@ class ReviewService:
         """Bind reusable coverage to the complete request and public execution identity."""
         from .evidence import evidence_digest
 
-        scope_request = asdict(replace(request, metadata=dict(request.metadata)))
+        scope_request = asdict(
+            replace(
+                request, metadata=dict(request.metadata), targeted_diff_evidence=None
+            )
+        )
+        if request.targeted_diff_evidence is not None:
+            scope_request["targeted_diff_evidence"] = (
+                request.targeted_diff_evidence.digest
+            )
+        else:
+            scope_request.pop("targeted_diff_evidence")
         # Bind host-provided evidence on continuation while preserving legacy empty scopes.
         if not request.discovery_hunk_record_digests:
             scope_request.pop("discovery_hunk_record_digests")

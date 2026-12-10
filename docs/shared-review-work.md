@@ -119,6 +119,39 @@ the original tracker. Compatible completed batches retain their evidence and
 request identities. A second wave, unknown path or oversized group remains
 pending. Newly widened pending requirements are persisted in v2 authority.
 
+In hosted V6 unified discovery, `advanced.context.targeted_diff_evidence`
+defaults to `true`. A batch can request evidence from a changed sibling file.
+For example, a helper review can request its caller with
+`"required_paths": ["src/caller.py"], "head_ranges": {"src/caller.py": [17, 20]}`.
+The follow-up includes only those four head lines from the caller, together
+with their head SHA, line numbers, content hash and parent patch hash.
+Line numbers are one-based and inclusive. Each range must fit within one
+verified changed-file hunk and span at most 32 lines. A path-only request
+supplies the verified changed-file diff. Each path must
+be a literal inventory entry. The request must fit the existing evidence,
+prompt, output, chunk, call and time limits. Each batch earns coverage for its
+own hunks. The follow-up can report findings on its assigned references.
+
+The follow-up reuses already verified PR diffs from memory. Hidden and
+secret-like paths, recognized token patterns, generated mirrors, unsupported
+changes and incomplete diffs are ineligible. A configured symbol-context
+path allowlist further restricts the eligible paths, including the old name
+of a rename, even when symbol lookup is disabled. Changes to those rules
+invalidate the targeted evidence policy identity. Unchanged-source lookup
+follows its separate trusted-base symbol policy. The approved index stays in
+memory for the run. Each follow-up renders the selected evidence within its
+batch limits and charges it against the original aggregate budget.
+
+A denied request permits one correction within the original batch allowance.
+The model preserves every approved path-only request as a whole diff and keeps
+the exact coordinates of each approved line range. A denied selector can use
+another eligible path that answers the same question. When keeping the same
+path for an unavailable range, the correction can select available lines
+within the original coordinates.
+An omitted request, a second denial or an unfunded follow-up leaves the batch
+incomplete and withholds approval. Set `advanced.context.targeted_diff_evidence`
+to `false` in the trusted configuration to use the original batch-local behavior.
+
 A broader discovery request remains a separate mode. A trusted library host may
 provide `broader_service` to `reassess` and receive its full `ReviewRun` in
 `HumanAssessmentWork.discovery`; this consumes the same remaining envelope and

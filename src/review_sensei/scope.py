@@ -2,10 +2,41 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 
 from .errors import ReviewInputError
 from .validation import validate_bounded_text, validate_repository_path
+
+
+class ScopeRequestDenied(ReviewInputError):
+    """A request supplied an unapproved path or reference. Never echo its contents."""
+
+    def __init__(
+        self, message: str = "scope request exceeds host-approved evidence"
+    ) -> None:
+        super().__init__(message)
+
+
+MAX_REQUESTED_HEAD_LINES = 32
+
+
+@dataclass(frozen=True, order=True)
+class RequestedHeadRange:
+    path: str
+    start_line: int
+    end_line: int
+
+    @classmethod
+    def from_pair(cls, path: str, pair: object) -> RequestedHeadRange | None:
+        if (
+            not isinstance(pair, list)
+            or len(pair) != 2
+            or any(type(n) is not int for n in pair)
+            or not 1 <= pair[0] <= pair[1] < pair[0] + MAX_REQUESTED_HEAD_LINES
+        ):
+            return None
+        return cls(path, pair[0], pair[1])
 
 
 @dataclass(frozen=True)
@@ -14,6 +45,7 @@ class ContextRequest:
     kind: str
     required_paths: tuple[str, ...]
     reason: str
+    head_ranges: tuple[RequestedHeadRange, ...] = ()
 
     def __post_init__(self) -> None:
         validate_bounded_text(
@@ -27,10 +59,37 @@ class ContextRequest:
         ):
             raise ReviewInputError("scope request is invalid")
         for path in self.required_paths:
-            validate_repository_path(path, label="scope required path")
+            try:
+                validate_repository_path(path, label="scope required path")
+            except ReviewInputError as exc:
+                raise ScopeRequestDenied() from exc
         if len(set(self.required_paths)) != len(self.required_paths):
             raise ReviewInputError("scope request paths conflict")
-        object.__setattr__(self, "required_paths", tuple(sorted(self.required_paths)))
+        sorted_required = tuple(sorted(self.required_paths))
+        object.__setattr__(self, "required_paths", sorted_required)
+        required_set = set(sorted_required)
+        if not isinstance(self.head_ranges, tuple) or len(self.head_ranges) > len(
+            sorted_required
+        ):
+            raise ReviewInputError("scope request head ranges are invalid")
+        seen_range_paths: set[str] = set()
+        for item in self.head_ranges:
+            if (
+                not isinstance(item, RequestedHeadRange)
+                or type(item.start_line) is not int
+                or type(item.end_line) is not int
+                or not 1
+                <= item.start_line
+                <= item.end_line
+                < item.start_line + MAX_REQUESTED_HEAD_LINES
+            ):
+                raise ReviewInputError("scope request head ranges are invalid")
+            if item.path not in required_set or item.path == self.reference:
+                raise ScopeRequestDenied()
+            if item.path in seen_range_paths:
+                raise ReviewInputError("scope request head ranges conflict")
+            seen_range_paths.add(item.path)
+        object.__setattr__(self, "head_ranges", tuple(sorted(self.head_ranges)))
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -38,6 +97,15 @@ class ContextRequest:
             "kind": self.kind,
             "required_paths": list(self.required_paths),
             "reason": self.reason,
+            **(
+                {
+                    "head_ranges": {
+                        r.path: [r.start_line, r.end_line] for r in self.head_ranges
+                    }
+                }
+                if self.head_ranges
+                else {}
+            ),
         }
 
 
@@ -64,11 +132,159 @@ def parse_context_requests(
             request.reference not in references
             or not set(request.required_paths) <= allowed_paths
         ):
-            raise ReviewInputError("scope request exceeds host-approved evidence")
+            raise ScopeRequestDenied()
         requests.append(request)
     if len({item.reference for item in requests}) != len(requests):
         raise ReviewInputError("scope request identities conflict")
     return tuple(sorted(requests, key=lambda item: item.reference))
+
+
+@dataclass
+class _ScopeObligations:
+    paths: set[str] = field(default_factory=set)
+    ranges: dict[str, RequestedHeadRange | None] = field(default_factory=dict)
+
+
+class TargetedScopeValidator:
+    """A single stage's scope corrections retain each batch's original obligations."""
+
+    def __init__(
+        self,
+        allowed_paths: set[str],
+        range_available: Callable[[RequestedHeadRange], bool],
+    ) -> None:
+        self.allowed_paths = allowed_paths
+        self.range_available = range_available
+        self.denied: dict[str, tuple[int, dict[str, _ScopeObligations]]] = {}
+
+    def _ranges(
+        self, selectors: object, request: ContextRequest
+    ) -> tuple[RequestedHeadRange, ...]:
+        if (
+            not isinstance(selectors, dict)
+            or not selectors
+            or not selectors.keys() <= set(request.required_paths)
+        ):
+            raise ScopeRequestDenied()
+        ranges = []
+        for path, pair in selectors.items():
+            selector = RequestedHeadRange.from_pair(path, pair)
+            if (
+                path == request.reference
+                or selector is None
+                or not self.range_available(selector)
+            ):
+                raise ScopeRequestDenied()
+            ranges.append(selector)
+        return tuple(sorted(ranges))
+
+    def _obligations(
+        self, value: list, references: set[str]
+    ) -> dict[str, _ScopeObligations]:
+        """Remember only host-known names and bounded numeric coordinates, without fetching."""
+        retained: dict[str, _ScopeObligations] = {}
+        for item in value:
+            if not isinstance(item, dict):
+                continue
+            ref, paths = item.get("reference"), item.get("required_paths")
+            if (
+                not isinstance(ref, str)
+                or ref not in references
+                or not isinstance(paths, list)
+            ):
+                continue
+            original = retained.setdefault(ref, _ScopeObligations())
+            selectors = item.get("head_ranges", {})
+            for path in paths:
+                if not isinstance(path, str) or path not in self.allowed_paths:
+                    continue
+                if path == ref:
+                    original.paths.add(path)
+                elif not isinstance(selectors, dict):
+                    original.ranges[path] = None
+                elif path in selectors:
+                    original.ranges[path] = RequestedHeadRange.from_pair(
+                        path, selectors[path]
+                    )
+                else:
+                    original.paths.add(path)
+        return retained
+
+    def _preserves(
+        self, original: _ScopeObligations, replacement: ContextRequest
+    ) -> bool:
+        new_ranges = {r.path: r for r in replacement.head_ranges}
+        if not original.paths.issubset(replacement.required_paths):
+            return False
+        if not original.paths.isdisjoint(new_ranges):
+            return False
+        for path, prior in original.ranges.items():
+            if prior is not None and self.range_available(prior):
+                if new_ranges.get(path) != prior:
+                    return False
+            elif path in replacement.required_paths:
+                # An unavailable range may be narrowed to available lines or
+                # replaced with another permitted path, never widened or shifted.
+                current = new_ranges.get(path)
+                if (
+                    prior is None
+                    or current is None
+                    or not (
+                        prior.start_line
+                        <= current.start_line
+                        <= current.end_line
+                        <= prior.end_line
+                    )
+                ):
+                    return False
+        return True
+
+    def parse(
+        self, value: object, batch_id: str, references: set[str]
+    ) -> tuple[ContextRequest, ...]:
+        if not isinstance(value, list) or len(value) > 4:
+            raise ReviewInputError("scope request array is invalid")
+        references = references.intersection(self.allowed_paths)
+        try:
+            # Validate every path before resolving any range. The original wire
+            # contract stays closed in reassessment and when targeted lookup is off.
+            basic = [
+                {k: v for k, v in item.items() if k != "head_ranges"}
+                if isinstance(item, dict)
+                else item
+                for item in value
+            ]
+            requests = parse_context_requests(
+                basic, references=references, allowed_paths=self.allowed_paths
+            )
+            ranges = {
+                item["reference"]: item["head_ranges"]
+                for item in value
+                if "head_ranges" in item
+            }
+            requests = tuple(
+                replace(item, head_ranges=self._ranges(ranges[item.reference], item))
+                if item.reference in ranges
+                else item
+                for item in requests
+            )
+        except ScopeRequestDenied:
+            # Keep only approved identifiers. The denied selector and free-form
+            # explanation never enter the correction or diagnostics.
+            self.denied.setdefault(
+                batch_id, (len(value), self._obligations(value, references))
+            )
+            raise ScopeRequestDenied() from None
+        if batch_id in self.denied:
+            count, retained = self.denied[batch_id]
+            replacements = {item.reference: item for item in requests}
+            if len(requests) < count or any(
+                ref not in replacements
+                or not self._preserves(original, replacements[ref])
+                for ref, original in retained.items()
+            ):
+                raise ScopeRequestDenied()
+        return requests
 
 
 CONTEXT_REQUEST_INSTRUCTION = (
