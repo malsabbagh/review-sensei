@@ -480,6 +480,97 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
         self.assertNotIn("+cents = 100", self.prompts[0])
         self.assertFalse(self.decisions)
 
+    def test_assigned_dotfile_can_reference_safe_sibling(self):
+        self.reassessment_base[".github/workflows/ci.yml"] = "on: pull_request\n"
+        self.reassessment_head[".github/workflows/ci.yml"] = (
+            "on:\n  workflow_dispatch:\n"
+        )
+        self.materialize_changes()
+
+        def respond(request):
+            self.prompts.append(request.prompt)
+            output = {"summary": "Reviewed.", "comments": []}
+            if (
+                "+  workflow_dispatch:" in request.prompt
+                and "Targeted diff evidence for the final context wave."
+                not in request.prompt
+            ):
+                output.update(
+                    request_for("units.py", reference=".github/workflows/ci.yml")
+                )
+            return ProviderResponse(json.dumps(output), "ollama")
+
+        with patch.object(OllamaProvider, "complete", side_effect=respond):
+            rc, outcome = self._invoke_cli("pull_request")
+        self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
+        self.assertIsNotNone(outcome.get("approval_review_id"))
+        self.assertTrue(
+            any(
+                "Targeted diff evidence for the final context wave." in p
+                and "+cents = 100" in p
+                and ".github/workflows/ci.yml" in p
+                for p in self.prompts
+            )
+        )
+
+    def test_sibling_cannot_request_assigned_dotfile(self):
+        self.reassessment_base[".github/workflows/ci.yml"] = "on: pull_request\n"
+        self.reassessment_head[".github/workflows/ci.yml"] = (
+            "on:\n  workflow_dispatch:\n"
+        )
+        self.materialize_changes()
+
+        with self.assertLogs("review_sensei.execution") as logs:
+            _, denied_outcome = self.run_review(
+                [request_for(".github/workflows/ci.yml")] * 2
+            )
+        self.assertNotEqual(denied_outcome["status"], "completed")
+        self.assertIsNone(denied_outcome.get("approval_review_id"))
+        self.assertIn('"reason":"scope_request_out_of_scope"', str(logs.output))
+        app_prompts = [p for p in self.prompts if "+price = cents * 100" in p]
+        self.assertEqual(len(app_prompts), 2)
+        self.assertTrue(
+            all(
+                "Targeted diff evidence for the final context wave." not in p
+                and "workflow_dispatch" not in p
+                for p in app_prompts
+            )
+        )
+
+    def test_assigned_dotfile_self_correction_completes_after_denial(self):
+        self.reassessment_base[".github/workflows/ci.yml"] = "on: pull_request\n"
+        self.reassessment_head[".github/workflows/ci.yml"] = (
+            "on:\n  workflow_dispatch:\n"
+        )
+        self.materialize_changes()
+        replies = iter(
+            [
+                request_for("unchanged.txt", reference=".github/workflows/ci.yml"),
+                request_for(
+                    ".github/workflows/ci.yml", reference=".github/workflows/ci.yml"
+                ),
+            ]
+        )
+
+        def respond(request):
+            self.prompts.append(request.prompt)
+            output = {"summary": "Reviewed.", "comments": []}
+            if "+  workflow_dispatch:" in request.prompt and (
+                "Targeted diff evidence for the final context wave."
+                not in request.prompt
+            ):
+                output.update(next(replies))
+            return ProviderResponse(json.dumps(output), "ollama")
+
+        with (
+            self.assertLogs("review_sensei.execution"),
+            patch.object(OllamaProvider, "complete", side_effect=respond),
+        ):
+            rc, outcome = self._invoke_cli("pull_request")
+        self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
+        self.assertIsNotNone(outcome.get("approval_review_id"))
+        self.assertIsNone(next(replies, None))
+
 
 class TargetedInventoryTests(unittest.TestCase):
     def test_head_range_uses_exact_hunk_coordinates_and_inclusive_bounds(self):
@@ -886,3 +977,63 @@ class TargetedInventoryTests(unittest.TestCase):
                     {"missing.py": [1, 1]},
                     ContextRequest("app.py", "discovery", ("missing.py",), "Check."),
                 )
+
+    def test_targeted_output_correction_manifest_scales_above_512_bytes(self) -> None:
+        snapshot = EvidenceSnapshot("org/repo", 1, BASE_SHA, HEAD_A)
+        paths = [
+            f"packages/module_{idx:02d}/very_long_component_name_{idx:02d}.py"
+            for idx in range(18)
+        ]
+        targeted_records = {}
+        first_diff = ""
+        for idx, path in enumerate(paths):
+            diff = patch_diff(path, f"@@ -1 +1 @@\n-old_{idx}\n+new_{idx}\n")
+            if idx == 0:
+                first_diff = diff
+            targeted_records[path] = EvidenceRecord.from_diff_record(
+                analyze_diff(diff).file_records[0], snapshot
+            )
+        targeted = TargetedDiffEvidence(snapshot, targeted_records)
+        denied = json.dumps(
+            {
+                "summary": "Reviewed.",
+                "context_requests": [
+                    {
+                        "reference": paths[0],
+                        "kind": "discovery",
+                        "required_paths": ["unchanged.txt"],
+                        "reason": "Need sibling.",
+                    }
+                ],
+            }
+        )
+        prompts: list[str] = []
+
+        class _CaptureProvider(FakeProvider):
+            def __init__(self) -> None:
+                super().__init__(denied)
+
+            def complete(self, request):
+                prompts.append(request.prompt)
+                return ProviderResponse(denied, "fake")
+
+        request = ReviewRequest(
+            diff=first_diff,
+            repository="org/repo",
+            pull_request_number=1,
+            base_sha=BASE_SHA,
+            head_sha=HEAD_A,
+            targeted_diff_evidence=targeted,
+            orchestrate_large_changes=True,
+        )
+        service = ReviewService(
+            _CaptureProvider(),
+            work_budgets=ReviewWorkBudgets(
+                mode="unified", batch_prompt_bytes=32 * 1024
+            ),
+        )
+        with self.assertLogs("review_sensei.execution"):
+            service.run(request)
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("only when you already know exact inclusive", prompts[0])
+        self.assertIn(paths[-1], prompts[1])
