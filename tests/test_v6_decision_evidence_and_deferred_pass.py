@@ -655,6 +655,14 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
         self.assertEqual(verifier.calls, [])
         assert originating.decision_pass is not None
         self.assertEqual(originating.decision_pass["elapsed_ms"], 0)
+        assert originating.decision_origin_provenance is not None
+        self.assertEqual(
+            originating.decision_origin_provenance["absolute_deadline_ms"], 1_030_000
+        )
+        self.assertEqual(
+            originating.decision_origin_provenance["deferred_absolute_deadline_ms"],
+            1_600_000,
+        )
         now[0] = 1_042.0  # The original 30-second inline clock is already past.
         parts: list[ReassessmentPartRecord] = []
 
@@ -749,6 +757,60 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
         self.assertEqual(
             [p for p in pending if p.part_payload["kind"] == "window"], [window]
         )
+
+        # A widened deferred cutoff applies only to the never-sent candidate,
+        # not an attempted failure or an already assessed neighbor.
+        mixed_comments = (
+            *originating.comments,
+            replace(originating.comments[0], body="Previously attempted finding."),
+            replace(originating.comments[0], body="Already assessed finding."),
+        )
+        mixed_provenance = _make_origin_provenance(
+            mixed_comments,
+            deadline_ms=1_030_000,
+            unprocessed_reasons={
+                0: (False, "analysis_incomplete"),
+                1: (True, "invalid_response"),
+            },
+        )
+        mixed_provenance["deferred_absolute_deadline_ms"] = 1_600_000
+        mixed_receipt = _make_sample_dp(
+            mixed_comments,
+            calls=2,
+            input_bytes=1_024,
+            elapsed_ms=1_000,
+            unprocessed_indices=(0, 1),
+        )
+        mixed_receipt["unprocessed_reasons"] = {
+            "analysis_incomplete": 1,
+            "invalid_response": 1,
+        }
+        mixed = replace(
+            originating,
+            comments=mixed_comments,
+            decision_pass=mixed_receipt,
+            decision_origin_provenance=mixed_provenance,
+        )
+        now[0] = 1_042.0
+        mixed_parts: list[ReassessmentPartRecord] = []
+        mixed_outcome = run("op-mixed", mixed, mixed_parts)
+        self.assertEqual(mixed_outcome.new_calls, 2)
+        origin = next(p for p in mixed_parts if p.part_payload["kind"] == "origin")
+        self.assertEqual(origin.part_payload["absolute_deadline_ms"], 1_030_000)
+        self.assertEqual(
+            origin.part_payload["deferred_absolute_deadline_ms"], 1_600_000
+        )
+        intents = [p for p in mixed_parts if p.part_payload["kind"] == "intent"]
+        self.assertEqual(
+            [p.part_payload["candidate_ids"] for p in intents], [["c0000"], ["c0000"]]
+        )
+        receipt = mixed_outcome.batch_results[0].decision_pass
+        assert receipt is not None
+        self.assertEqual(receipt["unprocessed_reasons"], {"invalid_response": 1})
+        self.assertEqual(receipt["candidates"][1:], mixed_receipt["candidates"][1:])
+        now[0] = 1_080.0
+        mixed_replay = run("op-mixed", mixed, mixed_parts)
+        self.assertEqual((mixed_replay.new_calls, mixed_replay.replayed_calls), (0, 2))
 
     def test_pr651_batch002_pair_and_batch004_singleton_dispatch(self) -> None:
         from review_sensei.outcomes import ResourceBudgetTracker
