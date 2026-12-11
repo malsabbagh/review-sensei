@@ -20,6 +20,14 @@ owns PR verification, trusted policy/history/inventory construction,
 inventory-block finalization, single-writer fencing, ledger persistence,
 restart accounting, and approval eligibility.
 
+For exact-wire hosted discovery, sizing and execution use the same applicable
+prior findings for each batch, including verified rename aliases. Required
+fixes and human decisions retain their existing bounded instruction snippets.
+Optional historical prose is not repeated in each request. Request metadata
+keeps its bounded scoped IDs, and every original finding instance and full body
+remain available to hosted verification, output, and reconciliation. Omitting
+optional prose never closes a finding or releases a required obligation.
+
 The Python runner reads paginated evidence with the workflow credential and
 reconstructs large diffs from immutable Git objects. The Cloudflare broker
 applies its own request and response limits to its authority checks and writes.

@@ -12,6 +12,7 @@ from functools import partial
 from unittest.mock import patch
 
 from review_sensei_github import v6_fresh_analysis, v6_pilot_runner
+from review_sensei_github.v6_finding_history import PriorFinding, PriorFindingHistory
 from review_sensei_github.v6_fresh_analysis import (
     _targeted_diff_evidence,
     prepare_v6_fresh_analysis_context,
@@ -19,6 +20,7 @@ from review_sensei_github.v6_fresh_analysis import (
 from review_sensei_github.v6_recovery_ledger import (
     BatchOutputRecord,
     BatchPlanRecord,
+    UnresolvedResultRecord,
     extract_v6_record_markers,
 )
 
@@ -314,6 +316,134 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
 
     def test_final_wire_admission_holds_when_mandatory_bytes_still_do_not_fit(self):
         self._exercise_final_primary_wire_admission(mandatory=True)
+
+    def test_wire_plan_scopes_prior_instructions_without_losing_any_obligation(self):
+        self.policy.write_text(POLICY + "    batch_prompt_bytes: 16384\n")
+        prior_head = "e" * 40
+        change_required = "FIX_REQUIRED before using the new input."
+        human_required = "HUMAN_REQUIRED confirm the units used by the caller."
+        promoted = "PROMOTED_REQUIRED the inherited issue blocks approval."
+        history_rows = []
+        for idx, (path, body, blocking, needs_human) in enumerate(
+            [
+                ("old_app.py", change_required, True, False),
+                ("old_app.py", human_required, False, True),
+                ("old_app.py", promoted, False, False),
+                *[
+                    (
+                        "old_app.py" if idx < 12 else "other_prior.py",
+                        f"OPTIONAL_HISTORY_{idx:02d} " + "🧭" * 230,
+                        False,
+                        False,
+                    )
+                    for idx in range(22)
+                ],
+            ]
+        ):
+            history_rows.append(
+                PriorFinding(
+                    fingerprint=hashlib.sha256(str(idx).encode()).hexdigest(),
+                    path=path,
+                    line=None,
+                    side="FILE",
+                    body=body,
+                    blocking=blocking,
+                    effective_blocking=True if body == promoted else None,
+                    needs_human=needs_human,
+                    prior_head_sha=prior_head,
+                )
+            )
+        history = PriorFindingHistory(
+            prior_head_sha=prior_head,
+            prior_findings=tuple(history_rows),
+            incremental_renames={"old_app.py": "app.py"},
+            source="ledger",
+        )
+        prompts = []
+        requests = []
+        verification_inventories = []
+        original_run = ReviewService.run
+
+        def no_current_proof(context, **kwargs):
+            verification_inventories.append(context.prior_findings)
+            return {}, 0
+
+        def record_run(service, request, **kwargs):
+            requests.append(request)
+            return original_run(service, request, **kwargs)
+
+        def opener(request, **kwargs):
+            self.assertLessEqual(len(request.data), 16384)
+            prompts.append(json.loads(request.data)["prompt"])
+            return io.BytesIO(
+                b'{"response":"{\\"summary\\":\\"Inspected.\\",\\"comments\\":[]}"}'
+            )
+
+        with (
+            patch.object(
+                v6_fresh_analysis, "load_prior_finding_history", return_value=history
+            ),
+            patch.object(
+                v6_fresh_analysis,
+                "verify_context_carried_forward_fixes",
+                side_effect=no_current_proof,
+            ),
+            patch(
+                "review_sensei_github.v6_recovery_engine.verify_context_carried_forward_fixes",
+                side_effect=no_current_proof,
+            ),
+            patch(
+                "review_sensei.providers.registry.OllamaProvider",
+                partial(OllamaProvider, opener=opener),
+            ),
+            patch.object(ReviewService, "run", record_run),
+        ):
+            rc, outcome = self._invoke_cli("pull_request")
+            replay_rc, replay = self._invoke_cli("pull_request")
+        self.assertEqual((rc, outcome["check_conclusion"]), (0, "failure"), outcome)
+        self.assertNotIn("approval_review_id", outcome)
+        self.assertEqual((replay_rc, replay["model_calls_started"]), (0, 0), replay)
+        self.assertNotIn("approval_review_id", replay)
+        self.assertEqual(len(prompts), 3)
+        self.assertEqual(verification_inventories, [tuple(history_rows)])
+        [app_request] = [r for r in requests if "+price = cents" in r.diff]
+        self.assertEqual(
+            app_request.metadata["prior_finding_fingerprints"].split(","),
+            [row.fingerprint for row in history_rows if row.path == "old_app.py"],
+        )
+        [app_prompt] = [p for p in prompts if "+price = cents" in p]
+        self.assertIn(change_required, app_prompt)
+        self.assertIn(human_required, app_prompt)
+        self.assertIn(promoted, app_prompt)
+        self.assertTrue(all("OPTIONAL_HISTORY_" not in p for p in prompts))
+        for prompt in prompts:
+            if prompt != app_prompt:
+                self.assertNotIn(change_required, prompt)
+                self.assertNotIn(human_required, prompt)
+                self.assertNotIn(promoted, prompt)
+        [plan] = [
+            record
+            for comment in self.pr.comments
+            for record in extract_v6_record_markers(comment["body"])
+            if isinstance(record, BatchPlanRecord)
+        ]
+        self.assertEqual(len(plan.batches), 3)
+        self.assertFalse(plan.non_text_changes)
+        [envelope] = [
+            record.findings_payload[0]
+            for comment in self.pr.comments
+            for record in extract_v6_record_markers(comment["body"])
+            if isinstance(record, UnresolvedResultRecord)
+        ]
+        self.assertEqual(
+            [row["body"] for row in envelope["carried_forward_findings"]],
+            [row.body for row in history_rows],
+        )
+        self.assertEqual(
+            {row["status"] for row in envelope["prior_finding_dispositions"]},
+            {"uncertain"},
+        )
+        self.assertEqual(len(envelope["prior_finding_dispositions"]), len(history_rows))
 
     def exercise_caller_range(
         self, *, guarded, lines=(2, 3), budget=None, drop_range=False
