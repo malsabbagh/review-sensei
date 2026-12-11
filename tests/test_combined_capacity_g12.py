@@ -37,6 +37,7 @@ from test_terminal_representability_g34 import (
     _G34CommandFixture,
 )
 
+from review_sensei import combined_capacity
 from review_sensei.api_work import (
     ACCOUNTING_VERSION,
     DEFAULT_API_REQUEST_LIMIT,
@@ -159,6 +160,42 @@ def _capture_checkpoint_documents(documents):
 
 
 class CombinedCapacityG12Tests(unittest.TestCase):
+    def _pin_historical_ledger_clock(self) -> datetime:
+        """Keep real ledger reads, including the isolated child, on fixture time."""
+        fixed_now = datetime(2026, 11, 11, 0, 0, tzinfo=timezone.utc)
+        original_load = LocalSessionLedger.load
+        original_command = combined_capacity._snapshot_probe_command
+
+        def ledger_load(ledger, identity, *, now=None):
+            return original_load(
+                ledger, identity, now=fixed_now if now is None else now
+            )
+
+        def child_command():
+            command = original_command()
+            bootstrap, invoke, suffix = command[-1].rpartition("_snapshot_probe_main()")
+            if not invoke or suffix:
+                raise AssertionError("expected the isolated snapshot probe entry point")
+            command[-1] = bootstrap + (
+                "from datetime import datetime; "
+                "from review_sensei.session import LocalSessionLedger; "
+                f"fixed_now = datetime.fromisoformat({fixed_now.isoformat()!r}); "
+                "original_load = LocalSessionLedger.load; "
+                "LocalSessionLedger.load = lambda ledger, identity, *, now=None: "
+                "original_load(ledger, identity, now=fixed_now if now is None else now); "
+                "_snapshot_probe_main()"
+            )
+            return command
+
+        for target, name, replacement in (
+            (LocalSessionLedger, "load", ledger_load),
+            (combined_capacity, "_snapshot_probe_command", child_command),
+        ):
+            clock = patch.object(target, name, replacement)
+            clock.start()
+            self.addCleanup(clock.stop)
+        return fixed_now
+
     """Verify G12 limit inventory, multibyte UTF-8, combined overflows, and cross-stage replay."""
 
     def setUp(self) -> None:
@@ -1212,9 +1249,7 @@ class CombinedCapacityG12Tests(unittest.TestCase):
             preview_session_command_representability,
         )
 
-        # Cold subprocesses and lifecycle writes use the real clock. Capture
-        # enrollment once per fixture so the production TTL still applies.
-        fixed_now = datetime.now(timezone.utc).replace(microsecond=0)
+        fixed_now = self._pin_historical_ledger_clock()
         head_sha = "b" * 40
         tx_id = ReviewTransaction.derive_id(
             repository=IDENTITY.repository,
@@ -1495,7 +1530,7 @@ class CombinedCapacityG12Tests(unittest.TestCase):
                 g34_replay.envelope_evaluation.refusal_code,
                 "individual_component_limit_exceeded",
             )
-            self.assertGreater(g34_rep.carrier_bytes, 8_192)
+            self.assertEqual(g34_rep.carrier_bytes, 9_294)
             self.assertIn(
                 f"terminal_action_manifest_bytes={g34_rep.carrier_bytes} exceeds 8192",
                 g34_replay.envelope_evaluation.reason,
@@ -2035,9 +2070,7 @@ class CombinedCapacityG12Tests(unittest.TestCase):
 
         # 3. Verify 8,192B future-growth reservation matching session.py:2250-2252
         #    and part-read + byte decomposition for baseline, queue, lifecycle, trust:
-        # Cold subprocesses and lifecycle writes use the real clock. Capture
-        # enrollment once per fixture so the production TTL still applies.
-        fixed_now = datetime.now(timezone.utc).replace(microsecond=0)
+        fixed_now = self._pin_historical_ledger_clock()
         head_sha = "b" * 40
         trust_doc = {
             "schema_version": TRUST_DOC_VERSION,
@@ -2286,9 +2319,7 @@ class CombinedCapacityG12Tests(unittest.TestCase):
         # 2. Simultaneous multi-component multibyte state qualified in a cold subprocess
         #    across all 5 interruption stages (inline_group_publication, check_publication,
         #    thread_cleanup, native_approval, terminal_accounting_close).
-        # Cold subprocesses and lifecycle writes use the real clock. Capture
-        # enrollment once per fixture so the production TTL still applies.
-        fixed_now = datetime.now(timezone.utc).replace(microsecond=0)
+        fixed_now = self._pin_historical_ledger_clock()
         head_sha = "b" * 40
         tx_id = ReviewTransaction.derive_id(
             repository=IDENTITY.repository,
