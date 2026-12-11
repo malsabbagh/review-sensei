@@ -78,6 +78,7 @@ INVALID_PROVIDER_OUTPUT_REASONS: frozenset[str] = frozenset(
         "scope_request_paths_conflict",
         "scope_request_invalid",
         "scope_expansion_exhausted",
+        "targeted_finding_out_of_scope",
         "finalize_result_input_error",
         "unrecognized_validation_error",
     }

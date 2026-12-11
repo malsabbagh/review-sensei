@@ -219,6 +219,14 @@ comment ID, which must precede the HOLD's. A missing or out-of-order record,
 retains the old HOLD record and call history. Previously published open findings still
 apply on the new head.
 
+In unified discovery (unreleased), a single complete Markdown code fence with
+the `json` label or no label around a JSON object no longer consumes a retry.
+The full response still counts toward byte limits, and the same stage and
+evidence rules apply inside the fence. A malformed fence or invalid JSON can
+still report `json_decode_fenced`. A finding anchored to a borrowed sibling
+instead of its assigned diff reports `targeted_finding_out_of_scope` and
+leaves coverage incomplete. Neither diagnostic identifies the raw response.
+
 When read-only analysis fails without a more specific diagnostic, the Actions
 summary names the stage, for example `v6_read_only_analysis_failed:merge_base`
 or `v6_read_only_analysis_failed:prior_findings`. A run that stops during

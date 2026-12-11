@@ -60,6 +60,7 @@ from .planning import (
     plan_work,
 )
 from .providers.base import ReviewProvider
+from .review_decision_contract import strict_json
 from .review_decision_evidence import PinnedEvidenceExcerpt, original_head_range
 from .scope import (
     CONTEXT_REQUEST_INSTRUCTION,
@@ -100,6 +101,26 @@ evidence so the review stays incomplete. Do not omit an unresolved request or
 infer a clean result.
 Permitted literal changed paths (bounded list): {paths}
 </review-output-correction>"""
+
+
+def _decode_discovery_json(text: str) -> object:
+    """Unwrap only one complete JSON fence after charging the original response."""
+    content = text.strip(" \t\r\n")
+    if not content.startswith("```"):
+        return json.loads(text)
+    # Do not splitlines(): Unicode line separators can occur in JSON strings.
+    opening, _, remainder = content.partition("\n")
+    body, separator, closing = remainder.rpartition("\n")
+    if (
+        opening.removesuffix("\r") in {"```", "```json"}
+        and separator
+        and closing == "```"
+    ):
+        try:
+            return strict_json(body)
+        except ReviewInputError:
+            pass
+    raise ReviewFormatError("provider response was not valid JSON")
 
 
 def _targeted_work_fits(
@@ -853,10 +874,10 @@ def discover(
         def validate(
             response: ProviderResponse, batch: WorkBatch
         ) -> DiscoveryBatchOutput:
-            value = json.loads(response.text)
-            if not isinstance(value, dict) or not set(value) <= set(stage.outputs) | {
-                "context_requests"
-            }:
+            value = _decode_discovery_json(response.text)
+            if not isinstance(value, dict):
+                raise ReviewFormatError("provider response must be a JSON object")
+            if not set(value) <= set(stage.outputs) | {"context_requests"}:
                 raise ReviewFormatError("discovery output fields are invalid")
             raw = value.pop("context_requests", [])
             references = set(batch.paths)

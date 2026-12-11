@@ -21,6 +21,7 @@ from review_sensei.reassessment_work import reassess, validate_work
 from review_sensei.service import ReviewService
 from review_sensei.stages import Stage
 from review_sensei.validation import ReviewLimits
+from tests.test_service import DIFF, FakeProvider
 
 
 class ReviewWorkBudgetTests(unittest.TestCase):
@@ -1182,11 +1183,105 @@ class InvalidProviderOutputDiagnosticTests(unittest.TestCase):
                 records.append(json.loads(line[idx + len(prefix) :]))
         return records
 
+    def test_unified_discovery_accepts_only_a_complete_json_fence(self):
+        payload = json.dumps(
+            {
+                "summary": "Checked.",
+                "comments": [
+                    {
+                        "path": "src/app.py",
+                        "line": 2,
+                        "body": "Preserve Ω and \u2028 here.",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        )
+        for opener, newline in (("```json", "\n"), ("```", "\r\n")):
+            with self.subTest(opener=opener):
+                text = newline.join((opener, payload, "```"))
+                service = ReviewService(
+                    FakeProvider(text), work_budgets=ReviewWorkBudgets(mode="unified")
+                )
+                with self.assertNoLogs("review_sensei.execution", level="WARNING"):
+                    run = service.run(ReviewRequest(diff=DIFF))
+                self.assertEqual(run.outcome.status, "reviewed")
+                self.assertEqual(run.outcome.provider_calls, 1)
+                self.assertEqual(run.outcome.structural_retries, 0)
+                self.assertEqual(run.outcome.response_bytes, len(text.encode()))
+                self.assertEqual(
+                    [c.body for c in run.result.comments],
+                    ["Preserve Ω and \u2028 here."],
+                )
+
+    def test_discovery_counts_the_fence_against_response_limit(self):
+        text = '```json\n{"summary":"Checked.","comments":[]}\n```'
+        service = ReviewService(
+            FakeProvider(text), work_budgets=ReviewWorkBudgets(mode="unified")
+        )
+        with self.assertLogs("review_sensei.execution") as logs:
+            run = service.run(
+                ReviewRequest(diff=DIFF),
+                budget=ResourceBudget.create(max_output_bytes=len(text.encode()) - 1),
+            )
+        self.assertEqual(run.outcome.status, "partial")
+        self.assertEqual(run.outcome.provider_calls, 1)
+        self.assertEqual(run.outcome.response_bytes, len(text.encode()))
+        self.assertIn('"reason":"response_oversized"', str(logs.output))
+
+    def test_discovery_fences_do_not_bypass_json_or_stage_validation(self):
+        data = '{"summary":"SYNTHETIC_MARKER","comments":[]}'
+        fenced = f"```json\n{data}\n```"
+        for text, reason in (
+            (f"```json\n{data}", "json_decode_fenced"),
+            (f"```text\n{data}\n```", "json_decode_fenced"),
+            (f"```json extra\n{data}\n```", "json_decode_fenced"),
+            (f"{fenced}\ntrailer", "json_decode_fenced"),
+            (f"prose\n{fenced}", "json_decode_error"),
+            (f"{fenced}\n{fenced}", "json_decode_fenced"),
+            (f"```json\n{data}{data}\n```", "json_decode_fenced"),
+            (f"```json\n[{data}]\n```", "non_object_json"),
+            ('```json\n{"summary":"x","summary":"y"}\n```', "json_decode_fenced"),
+            ('```json\n{"summary":NaN}\n```', "json_decode_fenced"),
+            (
+                '```json\n{"summary":"SYNTHETIC_MARKER","extra":true}\n```',
+                "unexpected_top_level_fields",
+            ),
+            (
+                '```json\n{"summary":"SYNTHETIC_MARKER","comments":{}}\n```',
+                "comments_not_array",
+            ),
+            (
+                '```json\n{"summary":"SYNTHETIC_MARKER","context_requests":{}}\n```',
+                "scope_request_array_invalid",
+            ),
+        ):
+            with self.subTest(reason=reason, text=text):
+                service = ReviewService(
+                    FakeProvider(text), work_budgets=ReviewWorkBudgets(mode="unified")
+                )
+                with self.assertLogs(
+                    "review_sensei.execution", level="WARNING"
+                ) as logs:
+                    run = service.run(ReviewRequest(diff=DIFF))
+                self.assertEqual(run.outcome.status, "partial")
+                self.assertFalse(run.result.coverage.fully_reviewed)
+                self.assertNotIn("SYNTHETIC_MARKER", str(logs.output))
+                records = self._parse_diagnostic_logs(logs.output)
+                self.assertEqual(
+                    [r["reason"] for r in records],
+                    [reason] * run.outcome.provider_calls,
+                )
+                self.assertEqual(
+                    run.outcome.provider_calls,
+                    1 if reason == "scope_request_array_invalid" else 2,
+                )
+
     def test_discovery_logs_sanitized_retry_and_terminal_validation_reasons(self):
         snapshot = EvidenceSnapshot(base_sha="a" * 40, head_sha="b" * 40)
         record = EvidenceRecord("src/a.py", "@@ -1 +1 @@\n-old\n+new", snapshot)
         fenced_payload = (
-            '```json\n{"summary":"SYNTHETIC_FENCED_MARKER","comments":[]}\n```'
+            '```json\n{"summary":"SYNTHETIC_FENCED_MARKER","comments":[],}\n```'
         )
         file_line_zero_payload = json.dumps(
             {

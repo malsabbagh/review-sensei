@@ -128,7 +128,7 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
 
         self.git = v6_pilot_runner.UrllibGitHubTransport()
 
-    def run_review(self, replies):
+    def run_review(self, replies, *, fenced=False):
         responses = iter(replies)
 
         def respond(request):
@@ -137,7 +137,10 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
             output = {"summary": "Reviewed.", "comments": []}
             if "+price = cents * 100" in request.prompt:
                 output.update(next(responses))
-            return ProviderResponse(json.dumps(output), "ollama")
+            text = json.dumps(output)
+            if fenced:
+                text = f"```json\n{text}\n```"
+            return ProviderResponse(text, "ollama")
 
         with patch.object(OllamaProvider, "complete", side_effect=respond):
             rc, outcome = self._invoke_cli("pull_request")
@@ -457,12 +460,33 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
         self.assertNotEqual(outcome["status"], "completed")
         self.assertTrue(all("+cents = 100" not in p for p in self.prompts))
 
+    def test_fenced_discovery_and_evidence_wave_preserve_blocking_findings(self):
+        finding = {
+            "path": "app.py",
+            "line": 1,
+            "body": "Wrong units.",
+            "blocking": True,
+            "severity": "high",
+        }
+        rc, outcome = self.run_review(
+            [request_for("units.py"), {"comments": [finding]}], fenced=True
+        )
+        self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
+        self.assertEqual(len(self.prompts), 4)  # Three primary, one evidence wave.
+        self.assertIn("+cents = 100", self.prompts[1])
+        self.assertEqual(self.pr.check_runs[-1]["conclusion"], "failure")
+        self.assertIsNone(outcome.get("approval_review_id"))
+        self.assertTrue(any(finding["body"] in r["body"] for r in self.pr.reviews))
+
     def test_borrowed_evidence_cannot_publish_a_finding_on_the_sibling(self):
         finding = {"path": "units.py", "line": 1, "body": "A sibling-only finding."}
-        with self.assertLogs("review_sensei.execution"):
+        with self.assertLogs("review_sensei.execution") as logs:
             _, outcome = self.run_review(
                 [request_for("units.py"), {"comments": [finding]}]
             )
+        self.assertIn('"reason":"targeted_finding_out_of_scope"', str(logs.output))
+        self.assertNotIn(finding["body"], str(logs.output))
+        self.assertNotIn(finding["path"], str(logs.output))
         self.assertNotEqual(outcome["status"], "completed")
         self.assertIsNone(outcome.get("approval_review_id"))
         self.assertFalse(self.decisions)
