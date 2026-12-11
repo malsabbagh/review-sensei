@@ -10,8 +10,8 @@ status and the inventory digest when checking a maintainer's coverage decision.
 `review_sensei.primary_diff_planner` owns the pure deterministic diff-splitting
 and batch-packing logic (unitization, source/test grouping, hunk subdivision,
 patch rendering, rename alias discovery, and explicit uncovered-range mapping),
-together with no-inference sizing in the stage renderer. The planners retain
-their evidence contracts. `primary_diff_planner` partitions the PR diff,
+together with no-inference sizing in the stage renderer. The planners have
+separate evidence contracts. `primary_diff_planner` partitions the PR diff,
 `planning.plan_work` schedules intra-batch work, and `review_decision` groups
 candidates. All use the selected adapter's encoder to measure requests.
 `review_sensei.request_packing` binds the body and route before transport.

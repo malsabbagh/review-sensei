@@ -1760,7 +1760,7 @@ class ReviewService:
         response_limit = min(
             request.limits.max_provider_response_bytes,
             effective_budget.max_output_bytes,
-            max(1, self.work_budgets.max_total_output_bytes // response_slots),
+            max(1, self.work_budgets.max_total_output_bytes // max(1, response_slots)),
         )
 
         for stage in self.stages:
