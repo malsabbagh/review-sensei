@@ -1017,7 +1017,12 @@ class Runner:
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--expected-version", required=True)
-    p.add_argument("--review-deadline-ceiling-seconds", type=int, required=True)
+    p.add_argument(
+        "--review-deadline-ceiling-seconds",
+        type=int,
+        choices=(600, 900, 1800),
+        required=True,
+    )
     p.add_argument("--expected-github-version", required=True)
     p.add_argument("--report", type=Path, required=True)
     p.add_argument("--jobs", type=int, default=4)
@@ -1025,6 +1030,12 @@ def main():
     p.add_argument("--filter", default="")
     p.add_argument("--large-total-work", action="store_true")
     args = p.parse_args()
+    if (args.expected_version == "0.6.23") != (
+        args.review_deadline_ceiling_seconds == 600
+    ):
+        p.error(
+            "the 600-second ceiling is required only for the pinned 0.6.23 baseline"
+        )
     version = importlib.metadata.version("review-sensei")
     if version != args.expected_version:
         p.error("installed distribution does not match exact expected version")

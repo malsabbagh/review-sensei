@@ -9,26 +9,39 @@ import json
 import sys
 from pathlib import Path
 
-from review_sensei.budgets import ProviderCapabilities, ReviewWorkBudgets
-from review_sensei.human_assessment import HumanAssessmentDecision, HumanAssessmentReply
-from review_sensei.models import (
-    ConversationContext,
-    ConversationMessage,
-    ConversationReply,
-    ReviewDocument,
-    ReviewRequest,
-)
-from review_sensei.outcomes import ResourceBudget
-from review_sensei.validation import ReviewLimits, TotalWorkBudget
-
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--expected-version", required=True)
-    p.add_argument("--review-deadline-ceiling-seconds", type=int, required=True)
+    p.add_argument(
+        "--review-deadline-ceiling-seconds",
+        type=int,
+        choices=(600, 900, 1800),
+        required=True,
+    )
     p.add_argument("--report", type=Path, required=True)
     a = p.parse_args()
+    if (a.expected_version == "0.6.23") != (a.review_deadline_ceiling_seconds == 600):
+        p.error(
+            "the 600-second ceiling is required only for the pinned 0.6.23 baseline"
+        )
     assert importlib.metadata.version("review-sensei") == a.expected_version
+
+    from review_sensei.budgets import ProviderCapabilities, ReviewWorkBudgets
+    from review_sensei.human_assessment import (
+        HumanAssessmentDecision,
+        HumanAssessmentReply,
+    )
+    from review_sensei.models import (
+        ConversationContext,
+        ConversationMessage,
+        ConversationReply,
+        ReviewDocument,
+        ReviewRequest,
+    )
+    from review_sensei.outcomes import ResourceBudget
+    from review_sensei.validation import ReviewLimits, TotalWorkBudget
+
     # scripts/qualify_published_cli.py pins 0.6.23 as the sole historical regression baseline.
     max_calls_ceiling = 32 if a.expected_version == "0.6.23" else 64
     timeout_ms_ceiling = a.review_deadline_ceiling_seconds * 1000

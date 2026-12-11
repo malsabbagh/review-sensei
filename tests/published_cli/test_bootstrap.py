@@ -78,6 +78,42 @@ class BootstrapContracts(unittest.TestCase):
         with self.assertRaisesRegex(argparse.ArgumentTypeError, "exact X.Y.Z"):
             expected_review_deadline_ceiling("0.9", called_source=True)
 
+    def test_standalone_deadline_suites_reject_invalid_contracts_before_loading_wheels(
+        self,
+    ):
+        for suite in ("qualify", "seam_boundaries"):
+            script = Path(__file__).with_name(suite + ".py")
+            for version, ceiling, message in (
+                ("0.9.3", "0", "invalid choice"),
+                ("0.9.3", "-1", "invalid choice"),
+                ("0.9.3", "1200", "invalid choice"),
+                ("0.9.3", "600", "pinned 0.6.23 baseline"),
+                ("0.6.23", "900", "pinned 0.6.23 baseline"),
+                ("0.6.23", "1800", "pinned 0.6.23 baseline"),
+            ):
+                with self.subTest(suite=suite, version=version, ceiling=ceiling):
+                    with tempfile.TemporaryDirectory() as directory:
+                        report = Path(directory) / "report"
+                        command = [
+                            sys.executable,
+                            "-IS",
+                            str(script),
+                            "--expected-version",
+                            version,
+                            "--review-deadline-ceiling-seconds",
+                            ceiling,
+                            "--report",
+                            str(report),
+                        ]
+                        if suite == "qualify":
+                            command += ["--expected-github-version", "0.3.38"]
+                        result = subprocess.run(
+                            command, capture_output=True, text=True, timeout=20
+                        )
+                        self.assertEqual(result.returncode, 2, result.stderr)
+                        self.assertIn(message, result.stderr)
+                        self.assertFalse(report.exists())
+
     def test_missing_current_fixture_fails_before_install_with_error_receipt(self):
         import shutil
 
