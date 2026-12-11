@@ -300,8 +300,9 @@ test.run_plan(plan, resource, budgets, render, Provider(), WorkRecoveryStore(Pat
             )
             self.assertEqual(provider.calls, 1)
             self.assertEqual(tracker.provider_calls, 2)
-            self.assertEqual(len(work.completed), 1)
-            self.assertEqual(work.pending_ids, ("1",))
+            self.assertEqual([item.batch for item in work.completed], [plan.batches[1]])
+            self.assertEqual(work.pending, (("0", "dispatch-outcome-unknown"),))
+            self.assertGreater(work.response_bytes_reserved, 0)
 
     def fixture(self):
         bundle, requirements, resource, budgets, render = (

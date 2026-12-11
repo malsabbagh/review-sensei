@@ -12,6 +12,7 @@ Process: `docs/process/adr-process.md`
 | ADR | Status | Decision | Related issue | Notes |
 | --- | --- | --- | --- | --- |
 | [0146](0146-review-by-exception.md) | Proposed | Settle verified claims for an exact head and escalate exceptions | Review-by-exception v2 | Opt-in only; isolated shadow, bounded evidence, no merge or live promotion |
+| [0147](0147-serialized-review-request-admission.md) | Proposed | Bind exact serialized review requests to the original route and budget | Unified request packing | Keep joint evidence and unknown attempts pending |
 | [0145](0145-v6-one-writer-per-pr-coordinator.md) | Proposed | Authorize narrow `V6PrCoordinator` Durable Object for per-PR fencing & token escrow | v6 one-writer-per-PR architecture | Amends ADR 0020/0073/0144; PR stays sole recovery ledger; `v5` pinned & untouched |
 | [0144](0144-github-governed-recovery.md) | Proposed | Adopt GitHub-governed v6 recovery without fixed read caps | v6 recovery architecture | Dual credentials with 5-read App allowlist, exclusive writer ownership, stability-verified pagination, PR-resident results, `v5` pinned until release gate passes |
 | [0143](0143-asynchronous-npm-release.md) | Proposed | Qualify Python and signed v5 independently of asynchronous npm | User-directed release policy correction | Exact Python and installed qualification, protected OIDC npm and independent Pages |

@@ -23,6 +23,15 @@ from .errors import ProviderError, ReviewInputError
 from .models import ProviderRequest, ReviewComment, ReviewRequest, ReviewResult
 from .outcomes import ResourceBudgetTracker
 from .providers.base import ReviewProvider
+from .request_packing import (
+    PlannedRequest,
+    RequestHeld,
+    dispatch_decision,
+    encode_decision,
+    pack_decision,
+    pack_primary,
+    verify_primary,
+)
 from .review_decision_contract import (
     MAX_AUTHENTICATED_TRIAGE_STATE_BYTES,
     MAX_PACKET_BYTES,
@@ -34,6 +43,7 @@ from .review_decision_contract import (
     strict_json,
 )
 from .review_decision_receipt import MAX_RECEIPT_BYTES
+from .validation import DEFAULT_REVIEW_LIMITS
 
 if TYPE_CHECKING:
     from .context import IncrementalReviewPlan
@@ -304,10 +314,8 @@ def measure_decision_request(
         provider.model,
         max_state_bytes=max_state_bytes,
     )
-    serialize = getattr(provider, "serialize_request", None)
-    wire_bytes: int | None = None
-    if serialize is not None:
-        wire_bytes = len(serialize(request).encode("utf-8"))
+    encoded = encode_decision(provider, request)
+    wire_bytes = len(encoded.body) if encoded is not None else None
     return DecisionRequestMeasurement(
         evidence_bytes=evidence_bytes,
         state_bytes=state_bytes,
@@ -414,17 +422,18 @@ def _plan_request(
         provider.model,
         max_state_bytes=route_limit,
     )
-    # Existing extensions need not expose their encoder; their actual bytes are
-    # still checked by execute. Built-in routes all expose the encoder they send.
-    serialize = getattr(provider, "serialize_request", None)
-    payload_size = state_bytes
-    if serialize is not None:
-        try:
-            payload_size = len(serialize(request).encode("utf-8"))
-        except (ProviderError, ReviewInputError, ValueError, TypeError, AttributeError):
-            return None, DecisionReason.UNKNOWN
-        if payload_size > route_limit:
-            return None, DecisionReason.PACKET
+    wire_limit = work.tracker.request_window_bytes
+    if wire_limit is None:
+        wire_limit = route_limit
+    try:
+        planned = pack_decision(provider, request, window=wire_limit)
+    except RequestHeld as exc:
+        return None, (
+            DecisionReason.PACKET
+            if exc.diagnostic == "prompt_budget"
+            else DecisionReason.UNKNOWN
+        )
+    payload_size = planned.input_bytes
     if (
         work.remaining_seconds() <= 0
         or work.tracker.elapsed_ms() >= work.tracker.budget.timeout_ms
@@ -537,16 +546,42 @@ def build_verification_prompt_context(context: Mapping[str, Any]) -> dict[str, A
     }
 
 
+def verification_request(
+    prompt: str,
+    *,
+    model: str | None,
+    provider: ReviewProvider,
+    prompt_cap: int,
+    max_response_bytes: int,
+    request: ReviewRequest | None = None,
+    output_tokens: int = 1024,
+) -> ProviderRequest:
+    return ProviderRequest(
+        prompt=prompt,
+        model=(model or provider.model)
+        if getattr(provider, "allow_model_override", True)
+        else provider.model,
+        max_prompt_bytes=prompt_cap,
+        max_response_bytes=max_response_bytes,
+        max_output_tokens=output_tokens,
+        limits=request.limits if request is not None else DEFAULT_REVIEW_LIMITS,
+    )
+
+
 def _verification_batches(
     packets: list[dict],
     context: dict,
     prompt_cap: int,
     work: DecisionExecution,
     records: Sequence[dict] | Mapping[str, dict],
+    measure: Callable[[str], int] | None = None,
 ) -> Iterator[tuple[list[dict], str]]:
     # Only verifiable facts about this candidate belong in the follow-up.
     # Preserve every exact hunk and the full original finding. Similarity
     # matches and prior lifecycle suggestions are inputs to triage, not proof.
+    def size(prompt: str) -> int:
+        return measure(prompt) if measure is not None else len(prompt.encode("utf-8"))
+
     batch: list[dict] = []
     planned = ""
     for packet in packets:
@@ -561,7 +596,7 @@ def _verification_batches(
             )
         }
         singleton = canonical({**context, "candidates": [focused]})
-        singleton_size = len(singleton.encode("utf-8"))
+        singleton_size = size(singleton)
         if singleton_size > prompt_cap:
             _withhold_verification(packet, records)
             yield [], DecisionReason.PACKET.value
@@ -586,7 +621,7 @@ def _verification_batches(
             yield [], DecisionReason.BUDGET.value
             continue
         proposed = canonical({**context, "candidates": [*batch, focused]})
-        if len(proposed.encode("utf-8")) > limit:
+        if size(proposed) > limit:
             assert batch
             yield batch, planned
             batch = []
@@ -623,10 +658,11 @@ def plan_verification_batches(
     prompt_cap: int,
     work: DecisionExecution,
     records_by_id: Mapping[str, dict],
+    measure: Callable[[str], int] | None = None,
 ) -> Iterator[tuple[list[dict], str]]:
     """Plan follow-up verification batches for assessed candidates."""
     return _verification_batches(
-        packets, dict(context), prompt_cap, work, records_by_id
+        packets, dict(context), prompt_cap, work, records_by_id, measure
     )
 
 
@@ -676,23 +712,15 @@ def _verify_batch(
     prompt_cap: int,
 ) -> None:
     try:
-
-        def send(timeout: float, maximum: int) -> str:
-            return review_provider.complete(
-                ProviderRequest(
-                    prompt=prompt,
-                    model=(request.model or review_provider.model)
-                    if getattr(review_provider, "allow_model_override", True)
-                    else review_provider.model,
-                    max_prompt_bytes=prompt_cap,
-                    max_response_bytes=maximum,
-                    max_output_tokens=1024,
-                    timeout_seconds=timeout,
-                    limits=request.limits,
-                )
-            ).text
-
-        raw = work.execute(prompt, send)
+        verify_request = verification_request(
+            prompt,
+            model=request.model,
+            provider=review_provider,
+            prompt_cap=prompt_cap,
+            max_response_bytes=min(request.limits.max_provider_response_bytes, 8192),
+            request=request,
+        )
+        raw = verify_primary(review_provider, verify_request, work)
         parse_and_apply_verification_response(batch, raw, records)
     except (ProviderError, ReviewInputError, ValueError, TypeError):
         for packet in batch:
@@ -784,6 +812,7 @@ def dispatch_exception_batch(
     comments: Mapping[str, ReviewComment],
     *,
     new_evidence: bool = False,
+    plan: PlannedRequest | None = None,
 ) -> tuple[ReviewDecisionResponse | None, str | None]:
     """Charge the actual admitted boundary, not creation of a Python request."""
     from .review_decision_exception import record_dispatch
@@ -809,7 +838,7 @@ def dispatch_exception_batch(
             raise ReviewInputError("decision candidate is not eligible for redispatch")
     refused = None
     try:
-        response = provider.evaluate(decision_request, work)
+        response = dispatch_decision(provider, decision_request, work, plan=plan)
         response.validate(decision_request)
         if work.calls != before + 1:
             raise ReviewInputError("decision adapter did not use one admitted dispatch")
@@ -914,27 +943,18 @@ def _verify_exception_once(
         ):
             record["reason"] = "budget_exhausted"
             return False
-        raw = work.execute(
+        verify_request = verification_request(
             prompt,
-            lambda timeout, maximum: (
-                review_provider.complete(
-                    ProviderRequest(
-                        prompt=prompt,
-                        model=(request.model or review_provider.model)
-                        if getattr(review_provider, "allow_model_override", True)
-                        else review_provider.model,
-                        max_prompt_bytes=min(
-                            request.limits.max_prompt_bytes,
-                            work.tracker.budget.max_prompt_bytes,
-                        ),
-                        max_response_bytes=maximum,
-                        max_output_tokens=512,
-                        timeout_seconds=timeout,
-                        limits=request.limits,
-                    )
-                ).text
+            model=request.model,
+            provider=review_provider,
+            prompt_cap=min(
+                request.limits.max_prompt_bytes, work.tracker.budget.max_prompt_bytes
             ),
+            max_response_bytes=min(request.limits.max_provider_response_bytes, 8192),
+            request=request,
+            output_tokens=512,
         )
+        raw = verify_primary(review_provider, verify_request, work)
         answer = strict_json(raw)
         proof = verify_claim_answer(
             answer,
@@ -1331,7 +1351,7 @@ def run_decisions(
         for packet in batch:
             candidate_provenance[packet["candidate_id"]]["dispatched"] = True
         try:
-            response = provider.evaluate(decision_request, work)
+            response = dispatch_decision(provider, decision_request, work)
             response.validate(decision_request)
             if work.calls != before + 1:
                 raise ReviewInputError(
@@ -1391,7 +1411,28 @@ def run_decisions(
     verification_budget_held = 0
     prompt_context = build_verification_prompt_context(context)
     prompt_cap = min(request.limits.max_prompt_bytes, tracker.budget.max_prompt_bytes)
-    batches = _verification_batches(verify, prompt_context, prompt_cap, work, records)
+
+    def measure_verification(prompt: str) -> int:
+        try:
+            verify_request = verification_request(
+                prompt,
+                model=request.model,
+                provider=review_provider,
+                prompt_cap=prompt_cap,
+                request=request,
+                max_response_bytes=min(
+                    request.limits.max_provider_response_bytes, 8192
+                ),
+            )
+            return pack_primary(
+                review_provider, verify_request, window=tracker.request_window_bytes
+            ).input_bytes
+        except ReviewInputError:
+            return prompt_cap + 1
+
+    batches = _verification_batches(
+        verify, prompt_context, prompt_cap, work, records, measure_verification
+    )
     for selected, prompt in batches:
         if not selected:
             if prompt == DecisionReason.PACKET.value:

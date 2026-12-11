@@ -26,6 +26,14 @@ from review_sensei.models import (
     ReviewResult,
 )
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
+from review_sensei.request_packing import (
+    PlannedRequest,
+    RequestHeld,
+    dispatch_decision,
+    pack_decision,
+    pack_primary,
+    verify_primary,
+)
 from review_sensei.review_decision import (
     apply_decision_response_to_records,
     build_authenticated_packets,
@@ -35,11 +43,11 @@ from review_sensei.review_decision import (
     parse_and_apply_verification_response,
     plan_authenticated_decision_batches,
     plan_verification_batches,
+    verification_request,
     withhold_verification,
 )
 from review_sensei.review_decision_contract import (
     ReviewDecisionProvider,
-    ReviewDecisionRequest,
 )
 from review_sensei.review_decision_receipt import (
     MAX_RECEIPT_BYTES,
@@ -355,18 +363,6 @@ def _make_anchored_tracker(
     tracker.response_bytes = pre_output_bytes
     tracker.response_bytes_reserved = pre_output_reserved
     return tracker
-
-
-def _serialize_wire_bytes(
-    provider: ReviewDecisionProvider,
-    req: ReviewDecisionRequest,
-) -> tuple[str, int]:
-    serialize = getattr(provider, "serialize_request", None)
-    if serialize is not None:
-        raw = serialize(req)
-        return canonical_sha256({"wire": raw}), len(raw.encode("utf-8"))
-    raw = req.state
-    return canonical_sha256({"state": raw}), len(raw.encode("utf-8"))
 
 
 _ALLOWED_DECISION_REASONS: frozenset[str] = frozenset(
@@ -1332,6 +1328,14 @@ def run_deferred_decision_pass(
             pre_output_bytes=pre_output,
             pre_output_reserved=max(0, pre_reserved - pre_output),
         )
+        resolve_window = getattr(context.service, "request_window_bytes", None)
+        if context.request_window_bytes is not None and callable(resolve_window):
+            tracker.request_window_bytes = min(
+                context.request_window_bytes,
+                resolve_window(
+                    ReviewRequest(diff=b.diff_text, model=context.model_name), budget
+                ),
+            )
         work = DecisionExecution(
             tracker,
             settings,
@@ -1412,7 +1416,24 @@ def run_deferred_decision_pass(
             next_seq += 1
             cids = [p["candidate_id"] for p in grouped_batch]
             req_digest = dec_req.digest()
-            wire_sha, wire_bytes = _serialize_wire_bytes(decision_provider, dec_req)
+            try:
+                packed_decision = pack_decision(
+                    decision_provider,
+                    dec_req,
+                    window=work.remaining_input_bytes(),
+                    require_wire=True,
+                )
+            except RequestHeld:
+                for cid in cids:
+                    skipped_by_id[cid] = DecisionReason.UNKNOWN.value
+                new_reasons[DecisionReason.UNKNOWN.value] += len(cids)
+                next_seq -= 1
+                continue
+            assert packed_decision.wire is not None
+            wire_sha, wire_bytes = (
+                packed_decision.wire.digest,
+                packed_decision.input_bytes,
+            )
             ev_map = {cid: evidence_sha_by_id[cid] for cid in cids}
             req_bind = _request_binding(
                 plan_sha256=plan_sha256,
@@ -1511,6 +1532,7 @@ def run_deferred_decision_pass(
                     work,
                     records_by_id,
                     comments_by_id,
+                    plan=packed_decision,
                 )
                 if response is None:
                     status = "failed"
@@ -1539,7 +1561,9 @@ def run_deferred_decision_pass(
                 updates = [dict(records_by_id[cid]) for cid in cids]
             else:
                 try:
-                    response = decision_provider.evaluate(dec_req, work)
+                    response = dispatch_decision(
+                        decision_provider, dec_req, work, plan=packed_decision
+                    )
                     response.validate(dec_req)
                     if work.calls != before_calls + 1:
                         raise ReviewInputError(
@@ -1640,12 +1664,38 @@ def run_deferred_decision_pass(
                 else getattr(review_provider, "model", "")
             )
             verify_max_output_tokens = 1024
+
+            def pack_verification(
+                prompt: str,
+            ) -> tuple[ProviderRequest, PlannedRequest]:
+                request = verification_request(
+                    prompt,
+                    model=verify_model,
+                    provider=review_provider,
+                    prompt_cap=prompt_cap,
+                    max_response_bytes=8192,
+                    output_tokens=verify_max_output_tokens,
+                )
+                return request, pack_primary(
+                    review_provider,
+                    request,
+                    window=tracker.request_window_bytes,
+                    require_wire=True,
+                )
+
+            def measure_verification(prompt: str) -> int:
+                try:
+                    return pack_verification(prompt)[1].input_bytes
+                except ReviewInputError:
+                    return prompt_cap + 1
+
             for selected, prompt in plan_verification_batches(
                 verify_queue,
                 prompt_context,
                 prompt_cap,
                 work,
                 records_by_id,
+                measure_verification,
             ):
                 if not selected:
                     continue
@@ -1668,7 +1718,10 @@ def run_deferred_decision_pass(
                         "max_prompt_bytes": prompt_cap,
                     }
                 )
-                v_bytes = len(prompt.encode("utf-8"))
+                verify_request, packed_verify = pack_verification(prompt)
+                assert packed_verify.wire is not None
+                v_bytes = packed_verify.input_bytes
+                v_wire_sha = packed_verify.wire.digest
                 ev_map = {cid: evidence_sha_by_id[cid] for cid in cids}
                 v_bind = _request_binding(
                     plan_sha256=plan_sha256,
@@ -1682,7 +1735,7 @@ def run_deferred_decision_pass(
                     candidate_ids=cids,
                     evidence_digests=ev_map,
                     request_digest=v_sha,
-                    wire_sha256=v_sha,
+                    wire_sha256=v_wire_sha,
                     wire_bytes=v_bytes,
                 )
                 v_intent = ReassessmentPartRecord(
@@ -1700,7 +1753,7 @@ def run_deferred_decision_pass(
                         "candidate_ids": cids,
                         "evidence_digests": ev_map,
                         "request_digest": v_sha,
-                        "wire_sha256": v_sha,
+                        "wire_sha256": v_wire_sha,
                         "wire_bytes": v_bytes,
                         "budget_charge": {
                             "calls": 1,
@@ -1737,20 +1790,9 @@ def run_deferred_decision_pass(
                 try:
                     verification_called = True
 
-                    def _send_verify(timeout: float, maximum: int) -> str:
-                        return review_provider.complete(
-                            ProviderRequest(
-                                prompt=prompt,
-                                model=verify_model,
-                                max_prompt_bytes=prompt_cap,
-                                max_response_bytes=maximum,
-                                max_output_tokens=verify_max_output_tokens,
-                                timeout_seconds=timeout,
-                                limits=DEFAULT_REVIEW_LIMITS,
-                            )
-                        ).text
-
-                    raw = work.execute(prompt, _send_verify)
+                    raw = verify_primary(
+                        review_provider, verify_request, work, plan=packed_verify
+                    )
                     parse_and_apply_verification_response(selected, raw, records_by_id)
                 except DecisionUnavailable as exc:
                     v_status = "failed"

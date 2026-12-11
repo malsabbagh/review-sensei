@@ -10,6 +10,7 @@ from .decision_configuration import DecisionConfiguration
 from .decision_diagnostics import DecisionReason, DecisionUnavailable
 from .errors import ReviewInputError
 from .outcomes import ResourceBudgetTracker
+from .request_packing import check_decision_body
 
 
 @dataclass
@@ -54,8 +55,11 @@ class DecisionExecution:
         """Maximum UTF-8 payload at this point, without spending or resetting a budget."""
         return min(
             self.tracker.budget.max_prompt_bytes,
+            self.tracker.request_window_bytes
+            if self.tracker.request_window_bytes is not None
+            else self.tracker.budget.max_prompt_bytes,
             self.settings.max_input_bytes - self.input_bytes,
-            self.total_input_limit - self.tracker.prompt_bytes,
+            self.total_input_limit - self.tracker.charged_input_bytes,
         )
 
     def remaining_response_bytes(self) -> int:
@@ -70,6 +74,14 @@ class DecisionExecution:
         )
 
     def execute(self, payload: str, send: Callable[[float, int], str]) -> str:
+        check_decision_body(payload)
+        with self.tracker.dispatch_lock:
+            response_limit = self._reserve(payload)
+        raw = send(self.remaining_seconds(), response_limit)
+        with self.tracker.dispatch_lock:
+            return self._settle(raw, response_limit)
+
+    def _reserve(self, payload: str) -> int:
         if self._output_bound_exceeded:
             raise DecisionUnavailable(
                 DecisionReason.BUDGET, "decision work budget exhausted"
@@ -97,8 +109,10 @@ class DecisionExecution:
         self.input_bytes += size
         self.output_reserved += response_limit
         self.tracker.response_bytes_reserved += response_limit
-        self.tracker.record_call(payload)
-        raw = send(self.remaining_seconds(), response_limit)
+        self.tracker.record_packed_request(size, size)
+        return response_limit
+
+    def _settle(self, raw: str, response_limit: int) -> str:
         if not isinstance(raw, str):
             raise DecisionUnavailable(
                 DecisionReason.INVALID_RESPONSE, "decision response is invalid"

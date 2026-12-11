@@ -14,12 +14,12 @@ from contextlib import chdir, redirect_stderr, redirect_stdout
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from review_sensei.cli import main
 from review_sensei.models import ProviderResponse
-from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.schemas import validate_public_document
+from tests.provider_common_flow_contract import recording_ollama
 from tests.test_local_cli_contract import clean_host_environment
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -174,12 +174,11 @@ class GettingStartedSiteTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
+            generate = Mock(return_value=response)
             with (
                 chdir(work),
                 patch.dict(os.environ, clean_host_environment(work), clear=True),
-                patch.object(
-                    OllamaProvider, "complete", return_value=response
-                ) as generate,
+                recording_ollama(generate),
             ):
 
                 def git(*args):

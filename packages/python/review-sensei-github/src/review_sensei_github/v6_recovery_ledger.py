@@ -842,6 +842,30 @@ class BatchPlanRecord:
                 _require_non_empty_str(
                     h_id, name=f"batches[{idx}].primary_hunk_ids[{h_idx}]"
                 )
+            if "request_packing" in item:
+                packing = item["request_packing"]
+                if (
+                    not isinstance(packing, Mapping)
+                    or set(packing)
+                    != {"policy", "input_window_bytes", "sized_request_bytes"}
+                    or not isinstance(packing["policy"], str)
+                    or not re.fullmatch(r"[a-z0-9-]{1,64}", packing["policy"])
+                    or type(packing["input_window_bytes"]) is not int
+                    or not 1 <= packing["input_window_bytes"] <= 4_194_304
+                    or (
+                        packing["sized_request_bytes"] is not None
+                        and (
+                            type(packing["sized_request_bytes"]) is not int
+                            or not 1
+                            <= packing["sized_request_bytes"]
+                            <= packing["input_window_bytes"]
+                        )
+                    )
+                ):
+                    raise ReviewInputError(
+                        "batch request packing witness is invalid",
+                        diagnostic="v6_invalid_ledger_field",
+                    )
             frozen_batches.append(MappingProxyType(_to_json_compatible(dict(item))))
         object.__setattr__(self, "batches", tuple(frozen_batches))
 
@@ -2655,6 +2679,9 @@ PARTIAL_BATCH_REASONS = {
     "invalid_provider_output": "The provider response could not be validated.",
     "provider_failed": "The provider request failed.",
     "provider_identity_changed": "The configured provider changed during the request.",
+    "request_encoding_unavailable": "The selected provider could not encode an admitted request.",
+    "request_admission_mismatch": "The dispatched request differed from its admission.",
+    "request_admission_missing": "The provider transport lacked a request admission.",
     "deadline_exceeded": "The review deadline expired.",
     "planning-deadline-exceeded": "The review deadline expired during planning.",
     "mandatory-context-and-evidence-oversized": "Required context and diff exceeded the prompt limit.",

@@ -176,15 +176,23 @@ class WorkRecoveryStore:
             "saved_at": now.isoformat(),
             "expires_at": expires.isoformat(),
             "elapsed_ms": tracker.elapsed_ms(),
+            "response_bytes_reserved": execution.response_bytes_reserved,
             "counters": {
-                name: getattr(tracker, name)
-                for name in (
-                    "provider_calls",
-                    "transport_retries",
-                    "structural_retries",
-                    "prompt_bytes",
-                    "response_bytes",
-                )
+                **{
+                    name: getattr(tracker, name)
+                    for name in (
+                        "provider_calls",
+                        "transport_retries",
+                        "structural_retries",
+                        "prompt_bytes",
+                        "response_bytes",
+                    )
+                },
+                **(
+                    {"request_body_bytes": tracker.request_body_bytes}
+                    if tracker.request_body_bytes is not None
+                    else {}
+                ),
             },
             "completed": [
                 {
@@ -280,7 +288,7 @@ class WorkRecoveryStore:
                 raise ValueError("authentication")
             if (
                 not isinstance(document, dict)
-                or set(document)
+                or set(document) - {"response_bytes_reserved"}
                 != {
                     "schema_version",
                     "plan",
@@ -344,6 +352,8 @@ class WorkRecoveryStore:
                 "prompt_bytes": budgets.max_total_prompt_bytes,
                 "response_bytes": budgets.max_total_output_bytes,
             }
+            if isinstance(counters, dict) and "request_body_bytes" in counters:
+                maxima["request_body_bytes"] = budgets.max_total_prompt_bytes
             if (
                 not isinstance(counters, dict)
                 or set(counters) != set(maxima)
@@ -355,6 +365,16 @@ class WorkRecoveryStore:
                 )
             ):
                 raise ValueError("counters")
+            reserved = document.get("response_bytes_reserved")
+            if reserved is not None and (
+                type(reserved) is not int
+                or not 0 <= reserved <= budgets.max_total_output_bytes
+                or reserved + counters["response_bytes"]
+                > budgets.max_total_output_bytes
+            ):
+                raise ValueError("output reservation")
+            if "request_body_bytes" in counters and reserved is None:
+                raise ValueError("missing wire accounting")
             elapsed = document["elapsed_ms"]
             if (
                 isinstance(elapsed, bool)
@@ -403,6 +423,9 @@ class WorkRecoveryStore:
                 tuple(completed),
                 tuple(tuple(item) for item in document["pending"]),
                 identity,
+                unknown_response_bytes=reserved or 0,
+                attempt_accounting_complete=reserved is not None
+                or not counters["provider_calls"],
             )
             # Mutate admission only after authentication, binding and decoding.
             self._expires_by_execution[identity] = min(
@@ -410,7 +433,7 @@ class WorkRecoveryStore:
             )
             tracker.execution_identity = identity
             for name, count in counters.items():
-                setattr(tracker, name, max(getattr(tracker, name), count))
+                setattr(tracker, name, max(getattr(tracker, name) or 0, count))
             restored_elapsed = elapsed + int((now - saved).total_seconds() * 1000)
             # Sample one local tick so time spent between clock reads is not
             # counted twice. Rebase durations onto this process's monotonic

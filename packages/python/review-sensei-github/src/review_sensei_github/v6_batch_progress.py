@@ -8,6 +8,7 @@ from typing import Any
 
 from review_sensei.diff import analyze_diff
 from review_sensei.errors import ReviewInputError
+from review_sensei.hunk_subdivision import MAX_HUNK_SEGMENTS
 from review_sensei.models import ReviewRequest, ReviewResult
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.remaining_progress import (
@@ -35,10 +36,18 @@ class BatchCounters:
     response_bytes: int = 0
     transport_retries: int = 0
     structural_retries: int = 0
+    request_body_bytes: int | None = None
+    discovery_subdivision_remaining: int | None = None
 
     def __post_init__(self) -> None:
-        if any(type(n) is not int or n < 0 for n in asdict(self).values()):
+        if any(type(n) is not int or n < 0 for n in self.to_document().values()) or (
+            self.discovery_subdivision_remaining is not None
+            and self.discovery_subdivision_remaining >= MAX_HUNK_SEGMENTS
+        ):
             raise ReviewInputError("invalid batch resource counters")
+
+    def to_document(self) -> dict[str, int]:
+        return {key: value for key, value in asdict(self).items() if value is not None}
 
 
 @dataclass(frozen=True)
@@ -85,7 +94,7 @@ class BatchProgress:
         return {
             "result": self.result.to_dict(),
             "call_ceiling": self.call_ceiling,
-            "counters": asdict(self.counters),
+            "counters": self.counters.to_document(),
             "remaining_chunks": self.remaining_chunks,
             "expansion_used": self.expansion_used,
             "deadline_ms": self.deadline_ms,
@@ -109,7 +118,13 @@ class BatchProgress:
             }
             or not isinstance(doc["result"], Mapping)
             or not isinstance(doc["counters"], Mapping)
-            or set(doc["counters"]) != set(asdict(BatchCounters()))
+            or set(doc["counters"])
+            - {"request_body_bytes", "discovery_subdivision_remaining"}
+            != set(BatchCounters().to_document())
+            or any(
+                field in doc["counters"] and type(doc["counters"][field]) is not int
+                for field in ("request_body_bytes", "discovery_subdivision_remaining")
+            )
         ):
             raise ReviewInputError("invalid batch coverage checkpoint fields")
         return cls(
@@ -243,7 +258,10 @@ def run_batch_pass(
     counters = prior.counters if prior and not window.new_allowance else BatchCounters()
     if prior:
         tracker.discovery_expansion_used = prior.expansion_used
-    for name, count in asdict(counters).items():
+        tracker.discovery_subdivision_remaining = (
+            prior.counters.discovery_subdivision_remaining
+        )
+    for name, count in counters.to_document().items():
         setattr(tracker, name, count)
     if (
         max(counters.structural_retries, counters.transport_retries)
@@ -340,6 +358,8 @@ def run_batch_pass(
                 BatchCounters(
                     provider_calls=tracker.provider_calls,
                     prompt_bytes=tracker.prompt_bytes,
+                    request_body_bytes=tracker.request_body_bytes,
+                    discovery_subdivision_remaining=tracker.discovery_subdivision_remaining,
                     response_bytes=tracker.response_bytes,
                     transport_retries=tracker.transport_retries,
                     structural_retries=tracker.structural_retries,

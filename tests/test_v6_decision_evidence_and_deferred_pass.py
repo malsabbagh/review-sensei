@@ -72,6 +72,7 @@ from review_sensei.models import (
 from review_sensei.outcomes import ResourceBudget
 from review_sensei.providers.base import ReviewProvider
 from review_sensei.providers.decision import OllamaCloudDecisionProvider
+from review_sensei.request_packing import EncodedRequest, consume_transport
 from review_sensei.review_decision_contract import (
     MAX_PACKET_BYTES,
     ReviewDecisionAnswer,
@@ -167,6 +168,14 @@ class _DummyReviewProvider(ReviewProvider):
     def __init__(self, outcome: str = "supported") -> None:
         self.outcome = outcome
         self.calls: list[Any] = []
+
+    def encode_request(self, request):
+        return EncodedRequest(
+            self.name,
+            self.model,
+            "https://fixture.example/verify",
+            request.prompt.encode(),
+        )
 
     def complete(self, request: Any) -> ProviderResponse:
         self.calls.append(request)
@@ -2094,6 +2103,7 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
             allow_model_override = False
 
             def complete(self, request: Any) -> ProviderResponse:
+                consume_transport(self.encode_request(request), request.timeout_seconds)
                 self.calls.append(request)
                 payload = json.loads(request.prompt)
                 return ProviderResponse(

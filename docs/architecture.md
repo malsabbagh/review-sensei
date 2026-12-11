@@ -10,15 +10,14 @@ status and the inventory digest when checking a maintainer's coverage decision.
 `review_sensei.primary_diff_planner` owns the pure deterministic diff-splitting
 and batch-packing logic (unitization, source/test grouping, hunk subdivision,
 patch rendering, rename alias discovery, and explicit uncovered-range mapping),
-together with no-inference prompt byte measurement in `review_sensei.service`.
-Within core, planner roles stay separate until consolidation semantics are
-proven: `primary_diff_planner` partitions the whole PR diff, `planning.plan_work`
-schedules intra-batch work under `budgeted_discovery`, `planning.plan_change`
-serves the existing CLI path, and `review_decision` handles execution-time
-Decision API and verification wire-byte batching. `review-sensei-github` still
-owns PR verification, trusted policy/history/inventory construction,
-inventory-block finalization, single-writer fencing, ledger persistence,
-restart accounting, and approval eligibility.
+together with no-inference sizing in the stage renderer. The planners retain
+their evidence contracts. `primary_diff_planner` partitions the PR diff,
+`planning.plan_work` schedules intra-batch work, and `review_decision` groups
+candidates. All use the selected adapter's encoder to measure requests.
+`review_sensei.request_packing` binds the body and route before transport.
+`review-sensei-github` owns PR verification, trusted policy and inventory,
+final host instructions, single-writer fencing, ledger persistence, restart
+accounting and approval eligibility. [ADR 0147](adr/0147-serialized-review-request-admission.md)
 
 The Python runner reads paginated evidence with the workflow credential and
 reconstructs large diffs from immutable Git objects. The Cloudflare broker

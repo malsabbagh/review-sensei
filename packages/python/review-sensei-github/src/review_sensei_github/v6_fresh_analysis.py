@@ -52,11 +52,13 @@ from review_sensei.diff import (
     analyze_diff,
     analyze_materialized_file_diff,
 )
+from review_sensei.discovery_work import measure_discovery_request_bytes
 from review_sensei.document_context import SupplementalDocumentPolicy
 from review_sensei.errors import ReviewInputError
 from review_sensei.evidence import (
     EvidenceRecord,
     EvidenceSnapshot,
+    HunkFragment,
     TargetedDiffEvidence,
 )
 from review_sensei.generated_mirrors import (
@@ -113,6 +115,7 @@ from review_sensei.remaining_progress import (
     coverage_units,
     matches_remaining_coverage,
 )
+from review_sensei.request_packing import PACKING_POLICY
 from review_sensei.review_decision_evidence import safe_source_path
 from review_sensei.review_decision_receipt import (
     MAX_RECEIPT_BYTES,
@@ -343,6 +346,8 @@ class V6PlannedBatch:
     parent_hunk_ids: tuple[str, ...]
     alias_paths: tuple[str, ...] = ()
     hunk_checkpoints: bool = False
+    input_window_bytes: int | None = None
+    sized_request_bytes: int | None = None
 
     @classmethod
     def from_planned_batch(
@@ -374,6 +379,17 @@ class V6PlannedBatch:
             **({"alias_paths": list(self.alias_paths)} if self.alias_paths else {}),
             "diff_sha256": self.diff_sha256,
             "prompt_bytes": self.prompt_bytes,
+            **(
+                {
+                    "request_packing": {
+                        "policy": PACKING_POLICY,
+                        "input_window_bytes": self.input_window_bytes,
+                        "sized_request_bytes": self.sized_request_bytes,
+                    }
+                }
+                if self.input_window_bytes is not None
+                else {}
+            ),
         }
 
 
@@ -426,10 +442,14 @@ class V6FreshAnalysisContext:
     incremental_diff_covered_paths: tuple[str, ...] | None = None
     incremental_renames: Mapping[str, str] | None = None
     batch_inventory_max_bytes: int | None = None
+    request_window_bytes: int | None = None
     # Runtime-only originals for Decision. Inventory and recovery keep their published IDs.
     decision_file_hunk_ids: Mapping[str, tuple[str, ...]] | None = None
     # Runtime-only evidence derived from immutable Git inputs, keyed by the exact batch diff.
     discovery_hunk_records: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    discovery_hunk_fragments: Mapping[str, tuple[tuple[str, HunkFragment], ...]] = (
+        field(default_factory=dict, repr=False)
+    )
     # Runtime-only immutable inventory index for cross-batch authenticated Decision assembly.
     decision_file_evidence: Mapping[str, AuthenticatedFileDiffEvidence] = field(
         default_factory=dict
@@ -2075,6 +2095,11 @@ def _resolve_batch_inventory_budget(
         0, DEFAULT_REVIEW_LIMITS.max_instructions_bytes - prior_bytes - sep_bytes
     )
     service = context.service
+    if (
+        context.request_window_bytes is not None
+        and context.batch_inventory_max_bytes is not None
+    ):
+        return min(context.batch_inventory_max_bytes, remaining_instr)
     service_ceiling = _resolve_service_prompt_ceiling(service)
     if not (
         hasattr(service, "measure_prompt_bytes")
@@ -3454,6 +3479,10 @@ def prepare_v6_fresh_analysis_context(
         )
     )
     ceiling_bytes, _ = effective_work_budget.effective_prompt_ceiling_bytes()
+    if isinstance(service, _REAL_REVIEW_SERVICE):
+        ceiling_bytes = service.request_window_bytes(
+            ReviewRequest(diff=_PROBE_DIFF_TEXT, model=settings.model), resource_budget
+        )
     prompt_ceiling_bytes = min(
         ceiling_bytes,
         effective_work_budget.batch_prompt_bytes,
@@ -3661,6 +3690,75 @@ def prepare_v6_fresh_analysis_context(
             verified_mirrors=verified_mirrors,
         )
 
+    snapshot = EvidenceSnapshot(
+        repository=f"{owner}/{repo}",
+        pull_request=pull_request,
+        base_sha=merge_base_sha,
+        head_sha=head_sha,
+    )
+    use_serialized_sizing = (
+        isinstance(service, _REAL_REVIEW_SERVICE)
+        and service.work_budgets.mode == "unified"
+        and all(
+            callable(
+                getattr(service._provider_for_stage(stage), "encode_request", None)
+            )
+            for stage in service.stages
+        )
+    )
+    targeted_sizing = (
+        _targeted_diff_evidence(
+            snapshot,
+            file_inventory,
+            parsed_decision_records,
+            allowed_paths=symbol_cfg.allowed_paths,
+            max_diff_bytes=effective_work_budget.batch_diff_bytes,
+            verified_mirrors=verified_mirrors,
+        )
+        if use_serialized_sizing
+        and configuration.advanced.context.targeted_diff_evidence
+        else None
+    )
+    original_by_path = {
+        record.canonical_path: record for record, _ in parsed_decision_records
+    }
+
+    def measure_wire(
+        diff_text: str,
+        selected_instructions: str | None,
+        metadata: Mapping[str, str],
+        selected_targeted: TargetedDiffEvidence | None,
+    ) -> int:
+        candidate = ReviewRequest(
+            diff=diff_text,
+            repository=f"{owner}/{repo}",
+            pull_request_number=pull_request,
+            title=pr_title,
+            base_sha=merge_base_sha,
+            head_sha=head_sha,
+            model=settings.model,
+            instructions=selected_instructions,
+            metadata=dict(metadata),
+            learnings=learnings,
+            propose_learnings=propose_learnings,
+            active_category_ids=context_selection.active_category_ids,
+            lens_contexts=context_selection.lens_contexts,
+            source_context=context_selection.source_context,
+            untrusted_head_sha=untrusted_head_sha,
+            verified_mirrors=verified_mirrors,
+            targeted_diff_evidence=selected_targeted,
+        )
+        partial_paths = {
+            record.canonical_path
+            for record in analyze_diff(diff_text).file_records
+            if record.canonical_path is not None
+            and record.canonical_path in original_by_path
+            and record.text != original_by_path[record.canonical_path].text
+        }
+        return measure_discovery_request_bytes(
+            service, candidate, window=prompt_ceiling_bytes, partial_paths=partial_paths
+        )
+
     record_stage("batch_planning")
     probe_prompt_bytes = _measure_fn_with_instructions(
         _PROBE_DIFF_TEXT, prior_instructions
@@ -3702,12 +3800,11 @@ def prepare_v6_fresh_analysis_context(
     def _measure_fn(candidate_diff: str) -> int:
         return _measure_fn_with_instructions(candidate_diff, sizing_instructions)
 
-    snapshot = EvidenceSnapshot(
-        repository=f"{owner}/{repo}",
-        pull_request=pull_request,
-        base_sha=merge_base_sha,
-        head_sha=head_sha,
-    )
+    def _measure_wire_fn(candidate_diff: str) -> int:
+        return measure_wire(
+            candidate_diff, sizing_instructions, prior_metadata, targeted_sizing
+        )
+
     try:
         primary_plan = plan_primary_diff(
             text_diffs,
@@ -3717,6 +3814,7 @@ def prepare_v6_fresh_analysis_context(
             batch_max_hunks=batch_max_hunks,
             prompt_ceiling_bytes=prompt_ceiling_bytes,
             measure_prompt_fn=_measure_fn,
+            measure_input_fn=_measure_wire_fn if use_serialized_sizing else None,
         )
     except ReviewInputError as exc:
         if exc.diagnostic == "v6_batch_partition_invalid":
@@ -3784,9 +3882,36 @@ def prepare_v6_fresh_analysis_context(
             measured_bytes = _measure_fn_with_instructions(
                 batch.diff_text, batch_instructions
             )
-            if measured_bytes > prompt_ceiling_bytes:
-                max_excess = max(max_excess, measured_bytes - prompt_ceiling_bytes)
-            updated.append(replace(batch, prompt_bytes=measured_bytes))
+            measured_input = measured_bytes
+            if use_serialized_sizing:
+                batch_metadata = build_prior_findings_metadata(
+                    _batch_prior_findings(
+                        prior_history.prior_findings,
+                        batch,
+                        prior_history.incremental_renames,
+                    ),
+                    prior_head_sha=prior_history.prior_head_sha,
+                )
+                measured_input = measure_wire(
+                    batch.diff_text, batch_instructions, batch_metadata, targeted_sizing
+                )
+            if measured_input > prompt_ceiling_bytes:
+                max_excess = max(max_excess, measured_input - prompt_ceiling_bytes)
+            updated.append(
+                replace(
+                    batch,
+                    prompt_bytes=measured_bytes,
+                    input_window_bytes=prompt_ceiling_bytes
+                    if use_serialized_sizing
+                    else None,
+                    sized_request_bytes=(
+                        measured_input
+                        if use_serialized_sizing
+                        and measured_input <= prompt_ceiling_bytes
+                        else None
+                    ),
+                )
+            )
         return tuple(updated), max_excess
 
     if planned_batches:
@@ -3869,6 +3994,9 @@ def prepare_v6_fresh_analysis_context(
         max_provider_calls=max_provider_calls,
         planned_batches=planned_batches,
         discovery_hunk_records=_discovery_hunk_records(review_units, planned_batches),
+        discovery_hunk_fragments=_discovery_hunk_fragments(
+            review_units, planned_batches
+        ),
         all_expected_hunk_ids=all_expected_hunk_ids,
         sub_hunks_by_parent=sub_hunks_by_parent,
         combined_diff_sha256=combined_diff_sha256,
@@ -3899,6 +4027,7 @@ def prepare_v6_fresh_analysis_context(
         incremental_diff_covered_paths=prior_history.incremental_diff_covered_paths,
         incremental_renames=prior_history.incremental_renames,
         batch_inventory_max_bytes=inventory_budget_bytes,
+        request_window_bytes=prompt_ceiling_bytes if use_serialized_sizing else None,
     )
     if exception_eligible:
         from review_sensei.review_decision_evidence import DecisionEvidenceSession
@@ -4034,6 +4163,27 @@ def _discovery_hunk_records(
     return result
 
 
+def _discovery_hunk_fragments(
+    units: Sequence[V6DiffUnit], batches: Sequence[V6PlannedBatch]
+) -> dict[str, tuple[tuple[str, HunkFragment], ...]]:
+    proofs = {
+        unit.hunk_id: (
+            hashlib.sha256(unit.patch_text.encode("utf-8")).hexdigest(),
+            unit.fragment,
+        )
+        for unit in units
+        if unit.fragment is not None
+    }
+    return {
+        batch.diff_sha256: tuple(
+            proofs[identity]
+            for identity in batch.primary_hunk_ids
+            if identity in proofs
+        )
+        for batch in batches
+    }
+
+
 def _decision_whole_diff_paths(
     inventory: tuple[dict[str, Any], ...],
     batch: V6PlannedBatch,
@@ -4146,6 +4296,9 @@ def execute_v6_batch(
         decision_whole_diff_paths=_decision_whole_diff_paths(
             context.inventory, batch, context.decision_file_hunk_ids
         ),
+        discovery_hunk_fragments=context.discovery_hunk_fragments.get(
+            batch.diff_sha256, ()
+        ),
         discovery_hunk_record_digests=(
             context.discovery_hunk_records.get(
                 hashlib.sha256(batch.diff_text.encode("utf-8")).hexdigest(), ()
@@ -4173,6 +4326,18 @@ def execute_v6_batch(
         if isinstance(service_budget, ResourceBudget):
             budget_kwargs["max_prompt_bytes"] = service_budget.max_prompt_bytes
             budget_kwargs["max_output_bytes"] = service_budget.max_output_bytes
+        if (
+            batch.input_window_bytes is not None
+            and batch.input_window_bytes != context.request_window_bytes
+        ):
+            raise V6FreshAnalysisError(
+                "v6_batch_request_window_mismatch", provider_calls=0
+            )
+        if context.request_window_bytes is not None:
+            budget_kwargs["max_prompt_bytes"] = min(
+                budget_kwargs.get("max_prompt_bytes", context.request_window_bytes),
+                context.request_window_bytes,
+            )
         budget = ResourceBudget.create(**budget_kwargs)
         budgeted_discovery = context.budgeted_discovery
         batch_wall_clock = (
@@ -4501,6 +4666,8 @@ def verify_context_carried_forward_fixes(
     if effective_timeout is not None and effective_timeout <= 0:
         return {}, 0
 
+    if context.request_window_bytes is not None:
+        max_prompt_bytes = min(max_prompt_bytes, context.request_window_bytes)
     verified, verify_calls = verify_carried_forward_prior_findings(
         head_sha=context.head_sha,
         prior_head_sha=context.prior_head_sha,

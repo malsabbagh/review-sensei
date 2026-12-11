@@ -38,7 +38,6 @@ from review_sensei.models import (
     ReviewLensContext,
     ReviewRequest,
 )
-from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.review_decision_evidence import (
     PinnedEvidenceExcerpt,
     original_head_range,
@@ -52,6 +51,7 @@ from review_sensei.scope import (
 )
 from review_sensei.service import ReviewService
 from review_sensei.validation import DEFAULT_TOTAL_WORK_BUDGET
+from tests.provider_common_flow_contract import recording_ollama
 from tests.qualify_v6_installed_convergence import POLICY
 from tests.test_service import FakeProvider
 from tests.test_v6_wave2b_integration import BASE_SHA, HEAD_A, _Wave2BHarness
@@ -139,7 +139,7 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
                 output.update(next(responses))
             return ProviderResponse(json.dumps(output), "ollama")
 
-        with patch.object(OllamaProvider, "complete", side_effect=respond):
+        with recording_ollama(respond):
             rc, outcome = self._invoke_cli("pull_request")
         self.assertIsNone(next(responses, None), outcome)
         return rc, outcome
@@ -208,7 +208,7 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
             return ProviderResponse(json.dumps(reply), "ollama")
 
         with (
-            patch.object(OllamaProvider, "complete", side_effect=respond),
+            recording_ollama(respond),
             patch(
                 "review_sensei.discovery_work.original_head_range",
                 wraps=original_head_range,
@@ -506,7 +506,7 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
                 )
             return ProviderResponse(json.dumps(output), "ollama")
 
-        with patch.object(OllamaProvider, "complete", side_effect=respond):
+        with recording_ollama(respond):
             rc, outcome = self._invoke_cli("pull_request")
         self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
         self.assertIsNotNone(outcome.get("approval_review_id"))
@@ -570,7 +570,7 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
 
         with (
             self.assertLogs("review_sensei.execution"),
-            patch.object(OllamaProvider, "complete", side_effect=respond),
+            recording_ollama(respond),
         ):
             rc, outcome = self._invoke_cli("pull_request")
         self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
@@ -1044,7 +1044,7 @@ class TargetedInventoryTests(unittest.TestCase):
         self.assertIn('Omit "head_ranges" unless exact inclusive', prompts[0])
         self.assertIn(paths[-1], prompts[1])
 
-    def test_oversized_sibling_diff_splits_across_bridge_hunk_chunks(self) -> None:
+    def test_oversized_joint_sibling_diff_holds_before_isolated_calls(self) -> None:
         snapshot = EvidenceSnapshot("org/repo", 1, BASE_SHA, HEAD_A)
         app_diff = patch_diff("app.py", "@@ -1 +1 @@\n-old\n+new\n")
         hunk_specs = [
@@ -1083,31 +1083,14 @@ class TargetedInventoryTests(unittest.TestCase):
         prompts: list[str] = []
 
         class _BridgeProvider(FakeProvider):
-            def __init__(self) -> None:
-                super().__init__(req_reply)
-
             def complete(self, request):
                 prompts.append(request.prompt)
-                if (
-                    "Targeted diff evidence for the final context wave."
-                    in request.prompt
-                ):
-                    if (
-                        sum(
-                            1
-                            for p in prompts
-                            if "Targeted diff evidence for the final context wave." in p
-                        )
-                        == 1
-                    ):
-                        return ProviderResponse("not json", "fake")
-                    return ProviderResponse(
-                        json.dumps(
-                            {"summary": "Verified sibling hunk.", "comments": []}
-                        ),
-                        "fake",
-                    )
-                return ProviderResponse(req_reply, "fake")
+                if len(prompts) == 1:
+                    return ProviderResponse(req_reply, "fake")
+                # A clean isolated answer cannot verify the requested relationship.
+                return ProviderResponse(
+                    '{"summary":"No conflict.","comments":[]}', "fake"
+                )
 
         request = ReviewRequest(
             diff=app_diff,
@@ -1119,36 +1102,19 @@ class TargetedInventoryTests(unittest.TestCase):
             orchestrate_large_changes=True,
         )
         service = ReviewService(
-            _BridgeProvider(),
+            _BridgeProvider(req_reply),
             work_budgets=ReviewWorkBudgets(
                 mode="unified", batch_prompt_bytes=12 * 1024
             ),
         )
-        with self.assertLogs("review_sensei.execution"):
-            run = service.run(request)
+        run = service.run(request)
+        self.assertEqual(run.outcome.status, "partial")
+        self.assertEqual(run.result.review_status, "partial")
+        self.assertIn("scope-expansion-pending", run.pending_reasons)
+        self.assertEqual(run.outcome.provider_calls, 1)
+        self.assertEqual(len(prompts), 1)
 
-        self.assertEqual(run.outcome.status, "reviewed")
-        self.assertIsNotNone(run.result)
-        self.assertEqual(run.result.review_status, "complete")
-        bridge_prompts = [
-            p
-            for p in prompts
-            if "Targeted diff evidence for the final context wave." in p
-        ]
-        self.assertGreaterEqual(len(bridge_prompts), 3)
-        for _, marker in hunk_specs:
-            self.assertTrue(any(marker in p for p in bridge_prompts), marker)
-        retry_bridge_prompts = [
-            p for p in bridge_prompts if "<review-output-correction>" in p
-        ]
-        self.assertTrue(retry_bridge_prompts)
-        self.assertTrue(
-            all(
-                "Permitted literal changed paths" not in p for p in retry_bridge_prompts
-            )
-        )
-
-    def test_oversized_single_sibling_hunk_is_reviewed_in_lossless_segments(self):
+    def test_oversized_single_sibling_hunk_keeps_joint_obligation_pending(self):
         snapshot = EvidenceSnapshot("org/repo", 1, BASE_SHA, HEAD_A)
         app_diff = patch_diff("app.py", "@@ -1 +1 @@\n-old\n+new\n")
         lines = [f"SEGMENT_LINE_{idx:02d}_" + "x" * 900 for idx in range(16)]
@@ -1198,15 +1164,12 @@ class TargetedInventoryTests(unittest.TestCase):
                 ),
             )
         )
-        self.assertEqual(run.outcome.status, "reviewed")
-        self.assertEqual(run.result.review_status, "complete")
-        self.assertGreaterEqual(len(prompts), 3)
-        bridges = prompts[1:]
-        self.assertTrue(all(required in prompt for prompt in bridges))
-        self.assertTrue(all("-old\n+new\n" in prompt for prompt in bridges))
-        self.assertEqual(run.outcome.provider_calls, len(prompts))
-        for line in lines:
-            self.assertEqual(sum(prompt.count(line) for prompt in bridges), 1)
+        self.assertEqual(run.outcome.status, "partial")
+        self.assertEqual(run.result.review_status, "partial")
+        self.assertEqual(run.outcome.provider_calls, 1)
+        self.assertEqual(len(prompts), 1)
+        self.assertIn(required, prompts[0])
+        self.assertTrue(all(line not in prompts[0] for line in lines))
 
     def test_oversized_single_hunk_sibling_stays_fail_closed(self) -> None:
         snapshot = EvidenceSnapshot("org/repo", 1, BASE_SHA, HEAD_A)

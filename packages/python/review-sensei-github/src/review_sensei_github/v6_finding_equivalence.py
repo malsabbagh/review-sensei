@@ -15,6 +15,7 @@ from review_sensei.errors import ReviewSenseiError
 from review_sensei.human_assessment import finding_instance_fingerprint
 from review_sensei.models import ReviewComment, ReviewResult
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
+from review_sensei.request_packing import dispatch_decision
 from review_sensei.review_decision_contract import (
     ReviewDecisionQuestion,
     ReviewDecisionRequest,
@@ -125,6 +126,7 @@ def assess_associations(
         settings,
         min(remaining_calls, budget.max_provider_calls),
     )
+    work.tracker.request_window_bytes = context.request_window_bytes
     previous = result.decision_pass or {}
     counters = {
         key: previous.get(key, 0)
@@ -229,7 +231,7 @@ def assess_associations(
                     settings.provider or "",
                     settings.model,
                 )
-                response = provider.evaluate(request, work)
+                response = dispatch_decision(provider, request, work)
                 response.validate(request)
                 if (
                     work.calls != before + 1

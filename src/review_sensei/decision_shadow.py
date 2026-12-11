@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 from review_sensei.decision_configuration import DecisionConfiguration
 from review_sensei.models import ReviewRequest, ReviewResult
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
+from review_sensei.request_packing import route_input_ceiling
 from review_sensei.review_decision import run_decisions
 from review_sensei.review_decision_contract import ReviewDecisionProvider
 
@@ -109,7 +110,13 @@ def replay_finalized_shadow(
             limits=limits,
             max_provider_calls=config.max_calls,
             timeout_ms=config.timeout_ms,
-            max_prompt_bytes=min(config.max_input_bytes, limits.max_prompt_bytes),
+            max_prompt_bytes=route_input_ceiling(
+                review_provider,
+                route_input_ceiling(
+                    decision_provider,
+                    min(config.max_input_bytes, limits.max_prompt_bytes),
+                ),
+            ),
             max_output_bytes=min(
                 config.max_output_bytes, limits.max_provider_response_bytes
             ),
@@ -120,13 +127,15 @@ def replay_finalized_shadow(
             decision_origin_provenance=None,
             review_status="complete" if primary_complete else "partial",
         )
+        tracker = ResourceBudgetTracker(budget)
+        tracker.request_window_bytes = budget.max_prompt_bytes
         projection = run_decisions(
             request,
             real_snapshot,
             settings=config,
             provider=decision_provider,
             review_provider=review_provider,
-            tracker=ResourceBudgetTracker(budget),
+            tracker=tracker,
             analysis_complete=primary_complete,
             total_input_limit=config.max_input_bytes,
             total_output_limit=config.max_output_bytes,

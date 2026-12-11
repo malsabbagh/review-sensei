@@ -14,7 +14,14 @@ from typing import Any
 from review_sensei.diff import analyze_diff
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
 from review_sensei.models import ProviderRequest, ProviderResponse, ReviewResult
+from review_sensei.outcomes import (
+    RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING,
+    RESOURCE_BUDGET_TIMEOUT_MS_CEILING,
+    ResourceBudget,
+    ResourceBudgetTracker,
+)
 from review_sensei.providers.base import ReviewProvider
+from review_sensei.request_packing import dispatch_primary
 from review_sensei.review_decision_contract import strict_json
 from review_sensei.validation import (
     DEFAULT_REVIEW_LIMITS,
@@ -411,13 +418,29 @@ def verify_carried_forward_prior_findings(
     deadline = (
         time.monotonic() + timeout_seconds if timeout_seconds is not None else None
     )
+    tracker = ResourceBudgetTracker(
+        ResourceBudget.create(
+            max_provider_calls=min(
+                remaining_provider_calls, RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING
+            ),
+            timeout_ms=(
+                min(
+                    RESOURCE_BUDGET_TIMEOUT_MS_CEILING,
+                    max(1, int(timeout_seconds * 1000)),
+                )
+                if timeout_seconds is not None
+                else RESOURCE_BUDGET_TIMEOUT_MS_CEILING
+            ),
+        )
+    )
     assessments: dict[str, PriorFindingResolution] = {}
-    calls = 0
     for offset in range(0, len(candidates), MAX_VERIFICATION_CANDIDATES):
         timeout = deadline - time.monotonic() if deadline is not None else None
-        if calls >= remaining_provider_calls or (timeout is not None and timeout <= 0):
+        if tracker.provider_calls >= tracker.budget.max_provider_calls or (
+            timeout is not None and timeout <= 0
+        ):
             break
-        batch, started = _verify_batch(
+        batch, _ = _verify_batch(
             head_sha=head_sha,
             prior_head_sha=prior_head_sha,
             candidates=candidates[offset : offset + MAX_VERIFICATION_CANDIDATES],
@@ -428,12 +451,12 @@ def verify_carried_forward_prior_findings(
             max_prompt_bytes=max_prompt_bytes,
             max_response_bytes=max_response_bytes,
             timeout_seconds=timeout,
+            tracker=tracker,
         )
-        calls += started
         if deadline is not None and time.monotonic() >= deadline:
             break
         assessments.update(batch)
-    return assessments, calls
+    return assessments, tracker.provider_calls
 
 
 def _verify_batch(
@@ -448,6 +471,7 @@ def _verify_batch(
     max_prompt_bytes: int,
     max_response_bytes: int,
     timeout_seconds: float | None,
+    tracker: ResourceBudgetTracker,
 ) -> tuple[dict[str, PriorFindingResolution], int]:
     bounded_diff, covered = _bound_incremental_diff_with_paths(
         incremental_diff_text, max_bytes=MAX_PRIOR_VERIFICATION_DIFF_BYTES
@@ -559,14 +583,15 @@ def _verify_batch(
     except ReviewSenseiError:
         return {}, 0
 
+    calls_before = tracker.provider_calls
     try:
-        response = provider.complete(request)
+        response = dispatch_primary(provider, request, tracker)
     except (ReviewSenseiError, OSError, TimeoutError) as exc:
         _LOGGER.warning(
             "v6 carried-forward verification provider call failed (%s)",
             type(exc).__name__,
         )
-        return {}, 1
+        return {}, tracker.provider_calls - calls_before
 
     if not isinstance(response, ProviderResponse):
         return {}, 1

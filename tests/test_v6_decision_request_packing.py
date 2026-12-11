@@ -1,5 +1,6 @@
 """V6 entry point, real aggregate decision adapter, synthetic GitHub/HTTP."""
 
+import difflib
 import io
 import json
 import os
@@ -8,8 +9,12 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from review_sensei_github import v6_pilot_runner
-from review_sensei_github.v6_fresh_analysis import restore_v6_finding
+from review_sensei_github.v6_fresh_analysis import (
+    prepare_v6_fresh_analysis_context,
+    restore_v6_finding,
+)
 from review_sensei_github.v6_recovery_ledger import (
+    BatchOutputRecord,
     UnresolvedResultRecord,
     extract_v6_record_markers,
 )
@@ -17,10 +22,218 @@ from review_sensei_github.v6_recovery_ledger import (
 from review_sensei.decision_provider import canonical, digest
 from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.review_decision_contract import MAX_PACKET_BYTES
+from tests.provider_common_flow_contract import assert_transport_admission
+from tests.qualify_v6_installed_convergence import POLICY
 from tests.test_v6_wave2b_integration import HEAD_A, _Wave2BHarness
 
 
 class V6DecisionRequestPackingTests(_Wave2BHarness):
+    def _run_synthetic_geometry(self, old, new, *, late_line):
+        owner = "src/reviewed.py"
+        sibling = "src/sibling.py"
+        self.reassessment_base = {owner: old, sibling: "units = 1\n"}
+        self.reassessment_head = {owner: new, sibling: "units = -1\n"}
+        self.files = [
+            {
+                "filename": path,
+                "status": "modified",
+                "patch": "".join(
+                    list(
+                        difflib.unified_diff(
+                            before.splitlines(True), after.splitlines(True)
+                        )
+                    )[2:]
+                ),
+            }
+            for path, before in self.reassessment_base.items()
+            for after in (self.reassessment_head[path],)
+        ]
+        (self.tmp / ".reviewsensei.yml").write_text(POLICY, encoding="utf-8")
+        git = v6_pilot_runner.UrllibGitHubTransport()
+        original_read = self.pr.handle_wf
+
+        def workflow_read(call):
+            if "/compare/" in call["path"] or "/git/" in call["path"]:
+                return git.request(**call)
+            return original_read(call)
+
+        self.pr.handle_wf = workflow_read
+        contexts = []
+        bodies = []
+        bridges = []
+
+        def prepare(**kwargs):
+            context = prepare_v6_fresh_analysis_context(**kwargs, batch_max_files=1)
+            contexts.append(context)
+            return context
+
+        def respond(request, **_):
+            assert_transport_admission(request)
+            self.assertLessEqual(len(request.data), 49_152)
+            model = json.loads(request.data)["model"]
+            prompt = json.loads(request.data)["prompt"]
+            bridge = "Targeted diff evidence for the final context wave." in prompt
+            output = {"summary": "Reviewed synthetic evidence.", "comments": []}
+            if bridge:
+                bridges.append(prompt)
+                self.assertIn("+late_marker", prompt)
+                scope = next(
+                    line
+                    for line in prompt.splitlines()
+                    if line.startswith('{"base_sha":')
+                )
+                [excerpt] = json.loads(scope)["head_excerpts"]
+                self.assertIn("units = -1", excerpt["text"])
+                output["comments"] = [
+                    {
+                        "path": owner,
+                        "line": late_line,
+                        "severity": "high",
+                        "blocking": True,
+                        "body": "The late assignment uses the caller's negative unit value.",
+                    }
+                ]
+            else:
+                bodies.append(prompt)
+                if "+late_marker" in prompt:
+                    output["context_requests"] = [
+                        {
+                            "kind": "joint",
+                            "reference": owner,
+                            "required_paths": [sibling],
+                            "head_ranges": {sibling: [1, 1]},
+                            "reason": "Cross-check the exact caller units against the late assignment.",
+                        }
+                    ]
+            return io.BytesIO(
+                canonical(
+                    {
+                        "model": model,
+                        "done": True,
+                        "done_reason": "stop",
+                        "response": canonical(output),
+                    }
+                ).encode()
+            )
+
+        decisions = []
+
+        def decide(request, **_):
+            assert_transport_admission(request)
+            self.assertLessEqual(len(request.data), 49_152)
+            payload = json.loads(request.data)
+            packet = json.loads(payload["prompt"])
+            state = json.loads(packet["untrusted_state"])
+            for candidate in state["candidates"]:
+                for evidence in candidate["evidence"]:
+                    self.assertTrue(
+                        all(
+                            line[1:] in new
+                            for line in evidence["text"].splitlines()
+                            if line.startswith("+")
+                        )
+                    )
+                    self.assertEqual(evidence["sha256"], digest(evidence["text"]))
+            decisions.append(state)
+            choices = {
+                "kind": "behavioral_defect",
+                "evidence": "supported",
+                "next": "continue",
+                "duplicate": "different_concern",
+            }
+            answers = {
+                question["name"]: choices[question["name"].rsplit("_", 1)[1]]
+                for question in packet["questions"]
+            }
+            return io.BytesIO(
+                canonical(
+                    {
+                        "model": payload["model"],
+                        "done": True,
+                        "done_reason": "stop",
+                        "response": canonical(answers),
+                    }
+                ).encode()
+            )
+
+        with (
+            patch.dict(os.environ, {"OLLAMA_API_KEY": "synthetic"}),
+            patch.object(
+                v6_pilot_runner,
+                "prepare_v6_fresh_analysis_context",
+                side_effect=prepare,
+            ),
+            patch(
+                "review_sensei.providers.registry.OllamaProvider",
+                partial(OllamaProvider, opener=respond),
+            ),
+            patch(
+                "review_sensei.providers.decision.build_opener",
+                return_value=SimpleNamespace(open=decide),
+            ),
+            patch(
+                "socket.socket.connect",
+                side_effect=AssertionError("unexpected network"),
+            ),
+        ):
+            rc, outcome = self._invoke_cli("pull_request")
+        self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
+        self.assertEqual(outcome["check_conclusion"], "failure")
+        self.assertNotIn("approval_review_id", outcome)
+        self.assertEqual(len(bridges), 1)
+        [context] = contexts
+        expected = {
+            key for batch in context.planned_batches for key in batch.primary_hunk_ids
+        }
+        actual = [
+            key
+            for comment in self.pr.comments
+            for record in extract_v6_record_markers(comment["body"])
+            if isinstance(record, BatchOutputRecord)
+            and record.review_status == "complete"
+            for key in record.hunk_ids_reviewed
+        ]
+        self.assertCountEqual(actual, expected)
+        return context, bodies, bridges[0]
+
+    def test_two_intact_hunks_fit_one_primary_batch_and_one_joint_assessment(self):
+        old = [f"row_{idx:03d} = 0\n" for idx in range(68)]
+        new = old.copy()
+        for idx in (*range(22), *range(46, 68)):
+            name = "late_marker" if idx == 67 else f"row_{idx:03d}"
+            new[idx] = f"{name} = 'value_{idx:03d}_" + "a" * 730 + "'\n"
+        context, bodies, joint = self._run_synthetic_geometry(
+            "".join(old), "".join(new), late_line=68
+        )
+        [owner_batch] = [
+            b for b in context.planned_batches if "src/reviewed.py" in b.paths
+        ]
+        self.assertEqual(owner_batch.primary_hunk_ids, owner_batch.parent_hunk_ids)
+        self.assertEqual(len(owner_batch.primary_hunk_ids), 2)
+        self.assertIn("+row_000", joint)
+        self.assertEqual(sum("+late_marker" in prompt for prompt in bodies), 1)
+
+    def test_432_added_lines_use_assigned_second_segment_for_joint_assessment(self):
+        lines = [
+            f"{'late_marker' if idx == 432 else f'row_{idx:03d}'} = 'val_{idx:03d}_"
+            + "x" * 140
+            + "'\n"
+            for idx in range(1, 433)
+        ]
+        context, bodies, joint = self._run_synthetic_geometry(
+            "# anchor\n", "# anchor\n" + "".join(lines), late_line=433
+        )
+        segments = [
+            key
+            for key in context.all_expected_hunk_ids
+            if key.startswith("src/reviewed.py#")
+        ]
+        self.assertEqual([key.rsplit("#", 1)[1] for key in segments], ["s0", "s1"])
+        self.assertIn("+late_marker", joint)
+        self.assertNotIn("+row_001", joint)
+        for line in lines:
+            self.assertEqual(sum(("+" + line) in prompt for prompt in bodies), 1)
+
     def test_large_three_candidate_group_publishes_complete_review_without_approval(
         self,
     ):
@@ -62,6 +275,9 @@ class V6DecisionRequestPackingTests(_Wave2BHarness):
 
         def review_response(request, **kwargs):
             self.assertEqual(request.full_url, "https://ollama.com/api/generate")
+            assert_transport_admission(request)
+            prompt = json.loads(request.data)["prompt"]
+            scoped = [item for item in findings if f"+++ b/{item['path']}\n" in prompt]
             return io.BytesIO(
                 canonical(
                     {
@@ -71,7 +287,7 @@ class V6DecisionRequestPackingTests(_Wave2BHarness):
                         "response": canonical(
                             {
                                 "summary": "Synthetic typed expressions",
-                                "comments": findings,
+                                "comments": scoped,
                             }
                         ),
                     }
@@ -93,6 +309,7 @@ class V6DecisionRequestPackingTests(_Wave2BHarness):
 
         def respond(req, *, timeout):
             self.assertEqual(req.full_url, "https://ollama.com/v1/systemone")
+            assert_transport_admission(req)
             wire = json.loads(req.data)
             self.assertEqual(wire["model"], "clef")
             state = wire["state"]
@@ -151,8 +368,11 @@ class V6DecisionRequestPackingTests(_Wave2BHarness):
         self.assertEqual(rc, 0, outcome)
         self.assertEqual(outcome["status"], "completed")
         self.assertEqual(len(dispatched), 2)
-        ids = [[c["candidate_id"] for c in s["candidates"]] for s, _ in dispatched]
-        self.assertEqual(ids, [["c0000", "c0001"], ["c0002"]])
+        paths_by_packet = [
+            [c["original"]["path"] for c in state["candidates"]]
+            for state, _ in dispatched
+        ]
+        self.assertEqual(paths_by_packet, [paths[:2], paths[2:]])
         [result] = [
             rec
             for comment in self.pr.comments

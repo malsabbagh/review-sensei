@@ -22,6 +22,7 @@ from ..decision_diagnostics import (
 from ..decision_execution import DecisionExecution
 from ..decision_provider import canonical
 from ..errors import ProviderError, ReviewInputError
+from ..request_packing import EncodedRequest, consume_transport, decision_adapter
 from ..review_decision_contract import (
     PROBABILITY_TOLERANCE,
     ReviewDecisionAnswer,
@@ -70,11 +71,25 @@ class _DecisionHTTP:
         self._bind(request)
         return canonical(self._payload(request))
 
+    @property
+    def endpoint(self) -> str:
+        return self.settings.endpoint.rstrip("/") + self.path
+
+    def encode_request(self, request: ReviewDecisionRequest) -> EncodedRequest:
+        return EncodedRequest(
+            self.name,
+            self.model,
+            self.endpoint,
+            self.serialize_request(request).encode("utf-8"),
+        )
+
     def _payload(self, request: ReviewDecisionRequest) -> dict:
         raise NotImplementedError
 
     def _send(self, body: str, execution: DecisionExecution) -> object:
-        endpoint = self.settings.endpoint.rstrip("/") + self.path
+        encoded = EncodedRequest(
+            self.name, self.model, self.endpoint, body.encode("utf-8")
+        )
         headers = {"Content-Type": "application/json"}
         if self.key is not None:
             headers["Authorization"] = "Bearer " + self.key
@@ -105,11 +120,12 @@ class _DecisionHTTP:
                             label=f"decision {self.name}",
                         ),
                     ).open
+            data, timeout = consume_transport(encoded, timeout)
             try:
                 with opener(
                     Request(
-                        endpoint,
-                        data=body.encode("utf-8"),
+                        encoded.endpoint,
+                        data=data,
                         headers=headers,
                         method="POST",
                     ),
@@ -184,6 +200,7 @@ class OllamaDecisionProvider(_DecisionHTTP):
             "options": {"temperature": 0, "num_predict": 1024},
         }
 
+    @decision_adapter
     def evaluate(
         self, request: ReviewDecisionRequest, execution: DecisionExecution
     ) -> ReviewDecisionResponse:
@@ -305,6 +322,7 @@ class _SystemOneDecisionProvider(_RemoteDecisionHTTP):
             **self._routing(),
         }
 
+    @decision_adapter
     def evaluate(
         self, request: ReviewDecisionRequest, execution: DecisionExecution
     ) -> ReviewDecisionResponse:
@@ -410,6 +428,7 @@ class OpenAIDecisionProvider(_RemoteDecisionHTTP):
             ],
         }
 
+    @decision_adapter
     def evaluate(
         self, request: ReviewDecisionRequest, execution: DecisionExecution
     ) -> ReviewDecisionResponse:

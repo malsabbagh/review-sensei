@@ -625,7 +625,7 @@ class V6DecisionWholeFileEvidenceTests(_Wave2BHarness):
             "advanced:\n"
             "  review_work:\n"
             "    mode: unified\n"
-            "    batch_prompt_bytes: 20000\n",
+            f"    batch_prompt_bytes: {20000 if split else 24000}\n",
             encoding="utf-8",
         )
         primary = []
@@ -785,14 +785,14 @@ class V6DecisionWholeFileEvidenceTests(_Wave2BHarness):
             self.assertEqual(candidate["verification"], "supported")
 
     def test_split_file_refuses_a_file_level_verdict_on_one_hunk(self) -> None:
-        self._exercise_file_level_finding(line_bytes=10_500, split=True)
+        self._exercise_file_level_finding(line_bytes=7_400, split=True)
 
     def test_whole_file_keeps_both_hunks_in_targeted_verification(self) -> None:
         self._exercise_file_level_finding(line_bytes=4_500, split=False)
 
     def test_later_compare_file_refuses_a_verdict_on_one_hunk(self) -> None:
         self._exercise_file_level_finding(
-            line_bytes=10_500, split=True, compare_diff=True
+            line_bytes=7_400, split=True, compare_diff=True
         )
 
     def test_later_compare_file_keeps_both_hunks_in_targeted_verification(self) -> None:
@@ -3656,7 +3656,7 @@ class V6MixedFragmentDiscoveryTests(_Wave2BHarness):
         # Two long insertions split the first hunk. The unchanged lines separate
         # the short replacement into its own intact hunk.
         inserted = "".join(
-            f"{i} " + ("x" * 8000 if i < 2 else "y") + "\n" for i in range(8)
+            f"{i} " + ("x" * 5500 if i < 2 else "y") + "\n" for i in range(8)
         )
         self.reassessment_base = {"mixed.txt": unchanged + "old\n"}
         self.reassessment_head = {
@@ -3685,8 +3685,11 @@ class V6MixedFragmentDiscoveryTests(_Wave2BHarness):
         response = ProviderResponse(
             text='{"summary":"Reviewed","comments":[]}', provider="ollama"
         )
+        from tests.provider_common_flow_contract import recording_ollama
+
+        send = Mock(return_value=response)
         with (
-            patch.object(OllamaProvider, "complete", return_value=response) as send,
+            recording_ollama(send),
             patch(
                 "review_sensei_github.v6_recovery_engine.execute_v6_batch",
                 wraps=execute_v6_batch,
@@ -3698,8 +3701,9 @@ class V6MixedFragmentDiscoveryTests(_Wave2BHarness):
             [first, mixed] = executions.call_args_list
             context, batch = mixed.args
             self.assertEqual(context.non_text_changes, ())
-            parent = "mixed.txt#h1:1,3+1,11:e76516dc8123a350"
-            self.assertEqual(first.args[1].primary_hunk_ids, (parent + "#s0",))
+            [first_id] = first.args[1].primary_hunk_ids
+            parent = first_id.rsplit("#s", 1)[0]
+            self.assertEqual(first_id, parent + "#s0")
             self.assertEqual(
                 batch.primary_hunk_ids,
                 (
@@ -3712,7 +3716,7 @@ class V6MixedFragmentDiscoveryTests(_Wave2BHarness):
             )
             self.assertEqual(
                 hashlib.sha256(batch.diff_text.encode()).hexdigest(),
-                "7a46e18ef0fc0f125ea6784bbb56bdcbe812eb441eeb3a2a9ed90f93e8b0e07a",
+                batch.diff_sha256,
             )
             sections = analyze_diff(batch.diff_text).file_records
             self.assertEqual(

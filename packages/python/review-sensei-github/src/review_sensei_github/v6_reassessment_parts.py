@@ -9,6 +9,7 @@ from typing import Any
 
 from review_sensei.errors import ReviewInputError
 from review_sensei.outcomes import ResourceBudgetTracker
+from review_sensei.request_packing import PACKING_POLICY, PlannedRequest
 
 from .v6_recovery_ledger import ReassessmentPartRecord, canonical_sha256
 
@@ -66,9 +67,27 @@ class PartJournal:
         parts: Sequence[tuple[str, str, str]],
         final: str,
         tracker: ResourceBudgetTracker,
+        *,
+        pack_request: Callable[[str], PlannedRequest] | None = None,
     ) -> int:
         # Include the actual prompts (including schema/prompt version), model/policy,
         # exact Git evidence, current authority, selected comment and operation.
+        wire_bindings = []
+        input_charges = []
+        for prompt in (*[text for _, text, _ in parts], final):
+            planned = pack_request(prompt) if pack_request is not None else None
+            if planned is None or planned.wire is None:
+                input_charges.append(len(prompt.encode()))
+            else:
+                input_charges.append(planned.input_bytes)
+                wire_bindings.append(
+                    (
+                        planned.wire.digest,
+                        planned.wire.route_digest,
+                        planned.input_bytes,
+                        planned.window,
+                    )
+                )
         self.binding = canonical_sha256(
             [
                 self.policy_binding,
@@ -80,6 +99,7 @@ class PartJournal:
                     for p, prompt, _ in parts
                 ],
                 hashlib.sha256(final.encode()).hexdigest(),
+                *([PACKING_POLICY, wire_bindings] if wire_bindings else []),
             ]
         )
         if not self.restoring:
@@ -181,11 +201,13 @@ class PartJournal:
         self.uncertain = False
         tracker.provider_calls = self.prior_calls
         tracker.prompt_bytes = sum(
-            len(p.encode()) for _, p, _ in parts[: self.prior_calls]
+            len(prompt.encode()) for _, prompt, _ in parts[: self.prior_calls]
         )
+        if wire_bindings:
+            tracker.request_body_bytes = sum(input_charges[: self.prior_calls])
         tracker.response_bytes = response_bytes
         if (
-            tracker.prompt_bytes > tracker.budget.max_prompt_bytes
+            tracker.charged_input_bytes > tracker.budget.max_prompt_bytes
             or tracker.response_bytes > tracker.budget.max_output_bytes
         ):
             raise refused()

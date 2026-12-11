@@ -14,6 +14,7 @@ import certifi
 from ..decision_provider import canonical
 from ..errors import ProviderError, ReviewInputError
 from ..models import ProviderRequest, ProviderResponse, ProviderTokenUsage
+from ..request_packing import EncodedRequest, consume_transport, primary_adapter
 from ..review_decision_contract import strict_json
 from .transport import (
     DestinationBoundHTTPSHandler,
@@ -176,13 +177,10 @@ class GeminiProvider:
         )
         self._api = GeminiAPI(api_key)
 
-    def complete(self, request: ProviderRequest) -> ProviderResponse:
+    def encode_request(self, request: ProviderRequest) -> EncodedRequest:
         model = (request.model if self.allow_model_override else None) or self.model
         if not valid_gemini_model(model) or len(model) > request.limits.max_model_bytes:
             raise ProviderError("Gemini review model ID is invalid")
-        timeout = bounded_transport_timeout(
-            self.timeout_seconds, request.timeout_seconds, label="Gemini"
-        )
         output_limit = min(
             self.max_output_tokens, request.max_output_tokens or self.max_output_tokens
         )
@@ -193,9 +191,26 @@ class GeminiProvider:
             "contents": [{"role": "user", "parts": [{"text": request.prompt}]}],
             "generationConfig": config,
         }
+        return EncodedRequest(
+            self.name,
+            model,
+            f"{GEMINI_BASE_URL}/models/{model}:generateContent",
+            canonical(payload).encode("utf-8"),
+            output_limit,
+        )
+
+    @primary_adapter
+    def complete(self, request: ProviderRequest) -> ProviderResponse:
+        encoded = self.encode_request(request)
+        model, output_limit = encoded.model, encoded.output_tokens
+        assert model is not None and output_limit is not None
+        timeout = bounded_transport_timeout(
+            self.timeout_seconds, request.timeout_seconds, label="Gemini"
+        )
+        body, timeout = consume_transport(encoded, timeout)
         raw = self._api.post(
             f"models/{model}:generateContent",
-            canonical(payload),
+            body.decode("utf-8"),
             timeout,
             request.max_response_bytes,
         )

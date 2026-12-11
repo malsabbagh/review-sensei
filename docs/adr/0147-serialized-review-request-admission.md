@@ -1,0 +1,92 @@
+# ADR 0147: Admit serialized review requests before provider dispatch
+
+Status: Proposed
+Date: 2026-12-11
+Decision owner: ReviewSensei maintainers
+Related work: Unified review request packing. No separate issue was assigned.
+Extends: [ADR 0124](0124-review-engine-decision-providers.md) and [ADR 0144](0144-github-governed-recovery.md).
+
+## Context
+
+A review stage can produce a prompt within its text limit while the provider
+receives a larger request. JSON string escaping, model options, Decision
+questions and routing all use space. The same diff can fit initial analysis
+and exceed the window once the model asks to evaluate a relationship with
+additional evidence.
+
+## Decision
+
+Resolve one input ceiling for unified discovery using the actual primary
+stage bindings and the enabled Decision route. Intersect the application and
+transport limits with qualified native context headroom when available. Native
+headroom reserves output, framing and the configured safety margin. Conversion
+to bytes requires the qualified estimator. The unqualified unified discovery
+ceiling is 49,152 bytes. Decision state and question limits remain separate.
+Detached shadow replay resolves its own window from its separately authorized
+bindings and budget. Its settings leave the live window and policy digest
+identical to the corresponding legacy review.
+
+The core packer measures the complete body using each adapter's existing
+encoder. It binds immutable bytes to a route, evidence IDs and the input
+window. The transport checks that binding immediately before opening the
+request. Every retry or correction requires an admission and retains the
+original call limit, deadline, charged input and output reservation. Decision
+adapters and primary-model verification debit the Decision tracker once.
+
+An ordinary discovery reference carries its assigned evidence. An explicit
+whole-file request requires whole-file evidence. A targeted relationship
+remains pending unless its full evidence fits one assessment. Model results
+from isolated pieces cannot settle the relationship. Subdivision preserves the
+bytes and old and new coordinates of owned work. Borrowed context adds no
+coverage and cannot supply a publication anchor.
+
+## Scope
+
+The core owns packing, dispatch and response validation. Adapters own
+transport encodings, endpoints, headers and transport limits. The GitHub host
+owns authenticated evidence, batch authority, attempt accounting and
+publication eligibility. Existing in-process provider integrations can still
+use the legacy callback contract. That contract supplies no wire proof, so a
+deferred request that requires such proof holds unless its adapter supplies
+an exact encoder or a Decision serializer checked at its guarded boundary.
+
+## Consequences
+
+Reviewers can see different batch groupings when mandatory context, escaping
+or routing consumes more of the same budget. Large relationships can stay
+pending even when some of their evidence has been reviewed. New planning and
+attempt digests bind the packing policy. Existing rendered prompt counts are
+still readable. Resumable receipts retain the input charge alongside that
+count where available. A pending dispatch with ambiguous outcome retains
+its reservation and receives no second send.
+
+## Alternatives considered
+
+Fixed-size estimates miss adapter-specific serialization and encoded
+corrections. Raising limits changes the budget and still cannot guarantee
+native model capacity. Independent judgments over fragments leave the joint
+claim untested.
+
+## Validation
+
+Use installed core and GitHub entry points with synthetic Git inputs and
+recording transports. Compare actual POST data with its admission. Check the
+boundary byte, expired and reused admissions, reversibility of hunk splits,
+targeted proof with incomplete relationships and cold recovery after
+unconfirmed attempts. These tests do not establish the outcome of a live
+hosted review.
+
+## Rollout and rollback
+
+Roll out through normal exact-head source CI and a separate authorized
+activation. The plan readers accept records without the packing witness.
+A legacy plan whose original partition or spend cannot be reconstructed
+stays held. Reverting the implementation restores text-based sizing for
+fresh operations. Preserve persisted evidence and reconcile in-flight
+operations from their original receipts.
+
+## Follow-up
+
+Qualify additional extension encoders before accepting them for durable wire
+admission. Validate operation-wide accounting and recovery against each
+deployed checkpoint generation before marking a rollout ready.
