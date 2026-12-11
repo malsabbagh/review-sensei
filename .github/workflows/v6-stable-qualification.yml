@@ -111,6 +111,12 @@ jobs:
             echo "Package preflight only. Stable promotion requires both live canary PRs."
             exit 0
           fi
+          for value in "$CLEAN_PR" "$CLEAN_RUN" "$REQUIRED_PR" "$REQUIRED_RUN"; do
+            if [[ ! "$value" =~ ^[1-9][0-9]*$ ]]; then
+              echo '::error::Live canary qualification requires both PR numbers and both run IDs' >&2
+              exit 1
+            fi
+          done
           args=()
           if [[ "$PROMOTED" == "true" ]]; then args+=(--promoted); fi
           python scripts/qualify_v6_stable_canary.py \

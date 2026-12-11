@@ -122,6 +122,35 @@ class StableCanaryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "declared case"):
             self.check(bad)
 
-    def test_duplicate_runs_are_ineligible(self):
-        with self.assertRaisesRegex(ValueError, "independent"):
-            canary.qualify(RECEIPT, 10, 41, 11, 41)
+    def test_duplicate_prs_or_runs_are_ineligible(self):
+        for args in [(10, 41, 11, 41), (10, 41, 10, 42)]:
+            with (
+                self.subTest(args=args),
+                self.assertRaisesRegex(ValueError, "independent"),
+            ):
+                canary.qualify(RECEIPT, *args)
+
+    def test_promoted_proof_requires_stable_ref_and_the_same_release_source(self):
+        with (
+            patch.object(canary.publication, "assert_current") as recheck,
+            patch.object(
+                canary, "verify_case", return_value={"state": "confirmed"}
+            ) as case,
+        ):
+            result = canary.qualify(RECEIPT, 10, 41, 11, 42, promoted=True)
+        self.assertEqual(result["tag"], "v6-stable")
+        self.assertEqual(result["source"], SOURCE)
+        self.assertEqual(recheck.call_count, 2)
+        self.assertEqual(
+            [call.args[4] for call in case.call_args_list], ["v6-stable"] * 2
+        )
+
+        data = documents()
+        with self.assertRaisesRegex(ValueError, "immutable release"):
+            canary.validate_caller(data["actions/runs/41"], SOURCE, "v6-stable")
+        data["actions/runs/41"]["referenced_workflows"][0].update(
+            path=canary.CALLEE + "@v6-stable", ref="refs/tags/v6-stable"
+        )
+        canary.validate_caller(data["actions/runs/41"], SOURCE, "v6-stable")
+        with self.assertRaisesRegex(ValueError, "immutable release"):
+            canary.validate_caller(data["actions/runs/41"], HEAD, "v6-stable")

@@ -13,8 +13,9 @@ staging="$4"
 
 # Keep verifier dependencies out of the runtime environment. Binary-only also
 # precludes dependency source builds in the stable channel.
-python -I -m venv "$staging-verifier"
-verifier="$staging-verifier/bin/python"
+verifier_dir="${staging}-verifier"
+python -I -m venv "$verifier_dir"
+verifier="$verifier_dir/bin/python"
 "$verifier" -I -m pip --isolated install --disable-pip-version-check \
   --only-binary=:all: --index-url https://pypi.org/simple \
   -r "$checkout/requirements/major-tag-validation.txt"

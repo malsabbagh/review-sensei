@@ -146,10 +146,17 @@ jobs:
             exit 1
           fi
           stable_release_ref='^malsabbagh/review-sensei/\.github/workflows/review-sensei-v6\.yml@refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-          if [[ "$REVIEW_SENSEI_WORKFLOW_REF" == "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/v6-stable" ]] ||
-             [[ "$GITHUB_REPOSITORY" == "malsabbagh/review-sensei-stable-canary" &&
-                "$GITHUB_REPOSITORY_ID" == "1492927857" &&
+          canary_candidate=false
+          if [[ "$GITHUB_REPOSITORY" == "malsabbagh/review-sensei-stable-canary" &&
                 "$REVIEW_SENSEI_WORKFLOW_REF" =~ $stable_release_ref ]]; then
+            if [[ "${GITHUB_REPOSITORY_ID:-}" != "1492927857" ]]; then
+              echo '::error::stable canary repository identity does not match' >&2
+              exit 1
+            fi
+            canary_candidate=true
+          fi
+          if [[ "$REVIEW_SENSEI_WORKFLOW_REF" == "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/v6-stable" ||
+                "$canary_candidate" == "true" ]]; then
             source="$GITHUB_WORKSPACE/v6-source"
             commit="$(git -C "$source" rev-parse HEAD)"
             bash "$source/scripts/install_v6_stable_runner.sh" "$commit" "$source" \
@@ -267,10 +274,17 @@ jobs:
             exit 1
           fi
           stable_release_ref='^malsabbagh/review-sensei/\.github/workflows/review-sensei-v6\.yml@refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-          if [[ "$REVIEW_SENSEI_WORKFLOW_REF" == "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/v6-stable" ]] ||
-             [[ "$GITHUB_REPOSITORY" == "malsabbagh/review-sensei-stable-canary" &&
-                "$GITHUB_REPOSITORY_ID" == "1492927857" &&
+          canary_candidate=false
+          if [[ "$GITHUB_REPOSITORY" == "malsabbagh/review-sensei-stable-canary" &&
                 "$REVIEW_SENSEI_WORKFLOW_REF" =~ $stable_release_ref ]]; then
+            if [[ "${GITHUB_REPOSITORY_ID:-}" != "1492927857" ]]; then
+              echo '::error::stable canary repository identity does not match' >&2
+              exit 1
+            fi
+            canary_candidate=true
+          fi
+          if [[ "$REVIEW_SENSEI_WORKFLOW_REF" == "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/v6-stable" ||
+                "$canary_candidate" == "true" ]]; then
             bash "$src_checkout/scripts/install_v6_stable_runner.sh" "$workflow_commit" "$src_checkout" \
               "$RUNNER_TEMP/review-sensei-v6-venv" "$wheel_dir"
             "$RUNNER_TEMP/review-sensei-v6-venv/bin/review-sensei-github" v6-run --help >/dev/null
