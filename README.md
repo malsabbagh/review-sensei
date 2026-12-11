@@ -836,8 +836,11 @@ findings also tell readers to reply with @reviewsensei followed by their questio
 and they include the maintainer commands for approving media and overriding a
 finding by its `RS-` id. Up to 10 IDs can be named in the same comment,
 separated by spaces or commas. An override
-re-checks approval on this commit without a new AI review. Comment
-`@reviewsensei verify` to retry that check. An override applies to the current commit only. A new push needs a
+re-checks approval on this commit without a new AI review. To inspect the saved
+review without starting analysis, use `@reviewsensei review status`.
+In v6, `@reviewsensei verify` can start a fresh bounded review if the saved result
+is partial or there is no complete current review to recheck. An override
+applies to the current commit only. A new push needs a
 new override. Cumulative `review remaining` windows require core 0.8.12 / hosted
 0.3.13 or a compatible later pair, a qualified activated runner, and caller
 migration. Package publication alone does not activate an installed workflow.
@@ -936,6 +939,8 @@ requires recovery of its original result and contexts.
 
 A rescan never marks policy-excluded files reviewed. If the same exclusion or
 provider limit remains, the result can remain partial and approval stays withheld.
-`review continue` unpauses; `verify` checks approval without inference; `review
-reenroll` is only for expired or missing sessions. Complete reviews retain
+`review continue` unpauses; `verify` rechecks an authenticated complete current
+review without inference, but can start bounded fresh analysis otherwise. Use
+`review status` for inspection only. `review reenroll` is only for expired or
+missing sessions. Complete reviews retain
 ordinary duplicate suppression. See [ADR 0080](docs/adr/0080-explicit-incomplete-review-rescans.md).
