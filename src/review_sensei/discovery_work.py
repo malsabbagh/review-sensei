@@ -670,6 +670,24 @@ def discover(
     skipped_applicable_stage = False
     hunk_record_digests = frozenset(request.discovery_hunk_record_digests)
     parent_fragments = dict(request.discovery_hunk_fragments)
+    sources = [
+        (record, EvidenceRecord.from_diff_record(record, snapshot))
+        for record in records
+    ]
+    if len({whole.path for _, whole in sources}) != len(sources):
+        # A repeated file path can be subdivided only when the host
+        # authenticated every section as an original planned fragment.
+        authenticated = hunk_record_digests | parent_fragments.keys()
+        EvidenceBundle(
+            snapshot,
+            tuple(
+                replace(whole, provenance="discovery-hunk", supplied_complete=False)
+                if whole.patch_sha256 in authenticated
+                else whole
+                for _, whole in sources
+            ),
+            analysis.enumeration_complete,
+        )
     targeted = request.targeted_diff_evidence if allow_expansion else None
     allowed_paths = (
         set(targeted.by_path) if targeted is not None else set(analysis.changed_paths)
@@ -864,8 +882,7 @@ def discover(
 
         evidence = []
         requirements = []
-        for record in records:
-            whole = EvidenceRecord.from_diff_record(record, snapshot)
+        for record, whole in sources:
             requirement = WorkRequirement(
                 "file:" + whole.path,
                 (whole.evidence_id,),

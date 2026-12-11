@@ -22,6 +22,8 @@ from typing import Any, TypeAlias
 from review_sensei.errors import ReviewInputError
 from review_sensei.review_decision_receipt import canonical_decision_receipt
 
+from .v6_batch_usage import BatchAccounting
+
 
 class V6LedgerIntegrityError(ReviewInputError):
     """Raised when a v6 ledger marker, schema, field type, or digest is invalid."""
@@ -1025,6 +1027,7 @@ class BatchDispatchRecord:
     prompt_sha256: str
     generation: int
     schema: str = BATCH_DISPATCH_SCHEMA
+    accounting: BatchAccounting | None = None
 
     def __post_init__(self) -> None:
         if self.schema != BATCH_DISPATCH_SCHEMA:
@@ -1054,6 +1057,7 @@ class BatchAttemptRecord:
     provider_calls: int
     diagnostic: str
     schema: str = BATCH_ATTEMPT_SCHEMA
+    accounting: BatchAccounting | None = None
 
     @property
     def has_checkpoint(self) -> bool:
@@ -1125,6 +1129,7 @@ class BatchOutputRecord:
     provider_calls: int = 1
     decision_pass: Mapping[str, Any] | None = None
     schema: str = BATCH_OUTPUT_SCHEMA
+    accounting: BatchAccounting | None = None
 
     def __post_init__(self) -> None:
         if self.schema != BATCH_OUTPUT_SCHEMA:
@@ -1549,6 +1554,16 @@ V6LedgerRecord: TypeAlias = (
 )
 
 
+def _accounting_field(accounting: BatchAccounting | None) -> dict[str, Any]:
+    return {"accounting": accounting.to_document()} if accounting is not None else {}
+
+
+def _read_batch_accounting(payload: Mapping[str, Any]) -> BatchAccounting | None:
+    if "accounting" not in payload:
+        return None
+    return BatchAccounting.from_document(payload["accounting"])
+
+
 def record_to_dict(record: V6LedgerRecord) -> dict[str, Any]:
     """Convert a v6 ledger record dataclass into a canonical JSON-compatible dict."""
 
@@ -1731,6 +1746,7 @@ def record_to_dict(record: V6LedgerRecord) -> dict[str, Any]:
             "plan_sha256": record.plan_sha256,
             "prompt_sha256": record.prompt_sha256,
             "generation": record.generation,
+            **_accounting_field(record.accounting),
         }
     if isinstance(record, BatchAttemptRecord):
         return {
@@ -1743,6 +1759,7 @@ def record_to_dict(record: V6LedgerRecord) -> dict[str, Any]:
             "status": record.status,
             "provider_calls": record.provider_calls,
             "diagnostic": record.diagnostic,
+            **_accounting_field(record.accounting),
         }
     if isinstance(record, BatchOutputRecord):
         out_doc: dict[str, Any] = {
@@ -1759,6 +1776,7 @@ def record_to_dict(record: V6LedgerRecord) -> dict[str, Any]:
             "review_status": record.review_status,
             "attempt": record.attempt,
             "provider_calls": record.provider_calls,
+            **_accounting_field(record.accounting),
         }
         if record.decision_pass is not None:
             out_doc["decision_pass"] = _to_json_compatible(record.decision_pass)
@@ -2383,7 +2401,7 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 "prompt_sha256",
                 "generation",
             }
-            if set(payload.keys()) != expected_keys:
+            if set(payload) - {"accounting"} != expected_keys:
                 raise V6LedgerIntegrityError(
                     "BatchDispatchRecord has unexpected or missing keys",
                     diagnostic="v6_malformed_marker",
@@ -2397,6 +2415,7 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 plan_sha256=_require_mapping_str(payload, "plan_sha256"),
                 prompt_sha256=_require_mapping_str(payload, "prompt_sha256"),
                 generation=_require_mapping_int(payload, "generation"),
+                accounting=_read_batch_accounting(payload),
             )
 
         if schema == BATCH_ATTEMPT_SCHEMA:
@@ -2411,7 +2430,7 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 "provider_calls",
                 "diagnostic",
             }
-            if set(payload) != expected_keys:
+            if set(payload) - {"accounting"} != expected_keys:
                 raise V6LedgerIntegrityError(
                     "BatchAttemptRecord has unexpected or missing keys",
                     diagnostic="v6_malformed_marker",
@@ -2426,6 +2445,7 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 status=_require_mapping_str(payload, "status"),
                 provider_calls=_require_mapping_int(payload, "provider_calls"),
                 diagnostic=_require_mapping_str(payload, "diagnostic"),
+                accounting=_read_batch_accounting(payload),
             )
 
         if schema == BATCH_OUTPUT_SCHEMA:
@@ -2443,7 +2463,7 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 "review_status",
                 "attempt",
             }
-            optional_keys = {"provider_calls", "decision_pass"}
+            optional_keys = {"provider_calls", "decision_pass", "accounting"}
             if not (
                 expected_keys <= set(payload.keys()) <= expected_keys | optional_keys
             ):
@@ -2513,6 +2533,7 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 attempt=_require_mapping_int(payload, "attempt"),
                 provider_calls=provider_calls,
                 decision_pass=validated_decision_pass,
+                accounting=_read_batch_accounting(payload),
             )
 
         if schema == MAINTAINER_STATE_SCHEMA:

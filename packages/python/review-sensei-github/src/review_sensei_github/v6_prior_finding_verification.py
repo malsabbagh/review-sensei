@@ -11,6 +11,7 @@ from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from review_sensei.budgets import MAX_TOTAL_OUTPUT_BYTES, MAX_TOTAL_PROMPT_BYTES
 from review_sensei.diff import analyze_diff
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
 from review_sensei.models import ProviderRequest, ProviderResponse, ReviewResult
@@ -385,6 +386,9 @@ def verify_carried_forward_prior_findings(
     timeout_seconds: float | None = None,
     max_prompt_bytes: int = MAX_VERIFICATION_PROMPT_BYTES,
     max_response_bytes: int = MAX_VERIFICATION_RESPONSE_BYTES,
+    tracker: ResourceBudgetTracker | None = None,
+    total_input_limit: int = MAX_TOTAL_PROMPT_BYTES,
+    total_output_limit: int = MAX_TOTAL_OUTPUT_BYTES,
 ) -> tuple[dict[str, PriorFindingResolution], int]:
     """Verify complete original claims in bounded batches under one call/time window."""
     if (
@@ -418,7 +422,7 @@ def verify_carried_forward_prior_findings(
     deadline = (
         time.monotonic() + timeout_seconds if timeout_seconds is not None else None
     )
-    tracker = ResourceBudgetTracker(
+    tracker = tracker or ResourceBudgetTracker(
         ResourceBudget.create(
             max_provider_calls=min(
                 remaining_provider_calls, RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING
@@ -433,11 +437,14 @@ def verify_carried_forward_prior_findings(
             ),
         )
     )
+    calls_before = tracker.provider_calls
     assessments: dict[str, PriorFindingResolution] = {}
     for offset in range(0, len(candidates), MAX_VERIFICATION_CANDIDATES):
         timeout = deadline - time.monotonic() if deadline is not None else None
-        if tracker.provider_calls >= tracker.budget.max_provider_calls or (
-            timeout is not None and timeout <= 0
+        if (
+            tracker.provider_calls >= tracker.budget.max_provider_calls
+            or tracker.provider_calls - calls_before >= remaining_provider_calls
+            or (timeout is not None and timeout <= 0)
         ):
             break
         batch, _ = _verify_batch(
@@ -452,11 +459,13 @@ def verify_carried_forward_prior_findings(
             max_response_bytes=max_response_bytes,
             timeout_seconds=timeout,
             tracker=tracker,
+            total_input_limit=total_input_limit,
+            total_output_limit=total_output_limit,
         )
         if deadline is not None and time.monotonic() >= deadline:
             break
         assessments.update(batch)
-    return assessments, tracker.provider_calls
+    return assessments, tracker.provider_calls - calls_before
 
 
 def _verify_batch(
@@ -472,6 +481,8 @@ def _verify_batch(
     max_response_bytes: int,
     timeout_seconds: float | None,
     tracker: ResourceBudgetTracker,
+    total_input_limit: int,
+    total_output_limit: int,
 ) -> tuple[dict[str, PriorFindingResolution], int]:
     bounded_diff, covered = _bound_incremental_diff_with_paths(
         incremental_diff_text, max_bytes=MAX_PRIOR_VERIFICATION_DIFF_BYTES
@@ -499,6 +510,7 @@ def _verify_batch(
         max_response_bytes,
         MAX_VERIFICATION_RESPONSE_BYTES,
         DEFAULT_REVIEW_LIMITS.max_provider_response_bytes,
+        total_output_limit - tracker.response_bytes - tracker.response_bytes_reserved,
     )
     if effective_prompt_cap < 1 or effective_response_cap < 1:
         return {}, 0
@@ -585,7 +597,14 @@ def _verify_batch(
 
     calls_before = tracker.provider_calls
     try:
-        response = dispatch_primary(provider, request, tracker)
+        response = dispatch_primary(
+            provider,
+            request,
+            tracker,
+            max_total_input_bytes=total_input_limit,
+            max_total_output_bytes=total_output_limit,
+            require_wire=tracker.request_window_bytes is not None,
+        )
     except (ReviewSenseiError, OSError, TimeoutError) as exc:
         _LOGGER.warning(
             "v6 carried-forward verification provider call failed (%s)",

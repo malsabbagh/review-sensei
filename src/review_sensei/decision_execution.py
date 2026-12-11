@@ -121,6 +121,7 @@ class DecisionExecution:
         self.tracker.record_response(raw)
         self.tracker.response_bytes_reserved -= response_limit
         self.output_bytes += actual
+        self.output_reserved += actual - response_limit
         if actual > response_limit:
             # Preserve observed bytes and all prior unknown reservations. A
             # contract-violating adapter cannot reuse an understated allowance.
@@ -132,5 +133,4 @@ class DecisionExecution:
             raise DecisionUnavailable(
                 DecisionReason.DEADLINE, "decision response exceeded its work bound"
             )
-        self.output_reserved -= response_limit - actual
         return raw

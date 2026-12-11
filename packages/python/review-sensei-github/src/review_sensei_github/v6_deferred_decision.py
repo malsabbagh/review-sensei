@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import re
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
@@ -67,6 +68,7 @@ from .v6_recovery_ledger import (
 )
 
 if TYPE_CHECKING:
+    from .v6_batch_usage import BatchUsage
     from .v6_fresh_analysis import V6FreshAnalysisContext, V6PlannedBatch
 
 
@@ -168,6 +170,8 @@ class DeferredDecisionPassOutcome:
     hold_blocker: str | None = None
     hold_missing_evidence: tuple[str, ...] = ()
     hold_calls_unknown: bool = False
+    input_bytes: int = 0
+    output_liability: int = 0
 
 
 def _bound_counter(value: object) -> int:
@@ -594,6 +598,7 @@ def run_deferred_decision_pass(
     persist_part: Callable[[ReassessmentPartRecord], int],
     total_input_limit: int = MAX_TOTAL_PROMPT_BYTES,
     total_output_limit: int = MAX_TOTAL_OUTPUT_BYTES,
+    primary_usage: BatchUsage | None = None,
 ) -> DeferredDecisionPassOutcome:
     """Authenticate cross-batch evidence and run/replay deferred Decision triage."""
     prefix = deferred_decision_prefix(operation_id)
@@ -815,12 +820,48 @@ def run_deferred_decision_pass(
     # The individual charges are also used below to reconstruct each receipt,
     # not added to the session a second time.
     replayed_spend: dict[str, tuple[int, int]] = {}
+    deferred_input_used = 0
+    deferred_output_liability = 0
     for bid, outcomes in outcomes_by_batch.items():
         _, original = batches_by_id[bid]
-        if (original.decision_pass or {}).get("schema_version") != "2.0":
-            continue
-        for outcome in outcomes.values():
-            spend = _v2_fetch_charge(outcome.part_payload.get("actual_charge"))
+        v2 = (original.decision_pass or {}).get("schema_version") == "2.0"
+        for seq, outcome in outcomes.items():
+            charge = outcome.part_payload.get("actual_charge")
+            try:
+                if not isinstance(charge, Mapping):
+                    raise ReviewInputError("missing authenticated decision spend")
+                input_bytes = _bound_counter(charge.get("input_bytes"))
+                output_bytes = _bound_counter(charge.get("output_bytes"))
+                output_liability = _bound_counter(charge.get("output_reserved"))
+                if primary_usage is not None:
+                    proof = intents_by_batch[bid][seq].part_payload
+                    wire_bytes = proof.get("wire_bytes")
+                    wire_sha = proof.get("wire_sha256")
+                    calls = _bound_counter(charge.get("calls"))
+                    if (
+                        type(wire_bytes) is not int
+                        or wire_bytes < 1
+                        or not isinstance(wire_sha, str)
+                        or not re.fullmatch(r"[0-9a-f]{64}", wire_sha)
+                        or output_bytes > output_liability
+                        or (calls > 0 and input_bytes < wire_bytes)
+                        or (calls == 0 and (input_bytes or output_liability))
+                    ):
+                        raise ReviewInputError(
+                            "inconsistent authenticated request spend"
+                        )
+            except ReviewInputError:
+                return DeferredDecisionPassOutcome(
+                    tuple(batch_results),
+                    hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                    hold_missing_evidence=(outcome.record_id,),
+                    hold_calls_unknown=True,
+                )
+            deferred_input_used += input_bytes
+            deferred_output_liability += max(output_bytes, output_liability)
+            if not v2:
+                continue
+            spend = _v2_fetch_charge(charge)
             if spend is None or (context.evidence_session is None and any(spend)):
                 return DeferredDecisionPassOutcome(
                     tuple(batch_results),
@@ -1294,6 +1335,21 @@ def run_deferred_decision_pass(
         pre_input = orig_input + deferred_input
         pre_output = orig_output + deferred_output
         pre_reserved = orig_reserved + deferred_reserved
+        batch_input_limit = total_input_limit
+        batch_output_limit = total_output_limit
+        if primary_usage is not None:
+            # The replay scan has reserved spend from every batch. Add the
+            # remainder to this batch's receipt baseline so original Decision
+            # counters can still be reported independently of operation bytes.
+            batch_input_limit = pre_input + max(
+                0, total_input_limit - primary_usage.input_bytes - deferred_input_used
+            )
+            batch_output_limit = max(pre_reserved, pre_output) + max(
+                0,
+                total_output_limit
+                - primary_usage.output_liability
+                - deferred_output_liability,
+            )
         total_call_limit = pre_calls + calls_available
 
         now_ms = int(now_fn() * 1000)
@@ -1344,11 +1400,11 @@ def run_deferred_decision_pass(
             input_bytes=pre_input,
             output_bytes=pre_output,
             output_reserved=pre_reserved,
-            total_input_limit=total_input_limit,
-            total_output_limit=total_output_limit,
+            total_input_limit=batch_input_limit,
+            total_output_limit=batch_output_limit,
         )
         route_limit = decision_route_input_limit(
-            settings, tracker, total_input_limit=total_input_limit
+            settings, tracker, total_input_limit=batch_input_limit
         )
         prompt_cap = min(DEFAULT_REVIEW_LIMITS.max_prompt_bytes, max_prompt_bytes)
 
@@ -1853,6 +1909,9 @@ def run_deferred_decision_pass(
                         hold_calls_unknown=True,
                     )
 
+        deferred_input_used += work.input_bytes - pre_input
+        deferred_output_liability += work.output_reserved - pre_reserved
+
         if v2:
             from review_sensei.review_decision_exception import record_dispatch
 
@@ -1967,4 +2026,6 @@ def run_deferred_decision_pass(
         new_calls=new_calls_total,
         replayed_calls=replayed_calls_total,
         total_calls=replayed_calls_total + new_calls_total,
+        input_bytes=deferred_input_used,
+        output_liability=deferred_output_liability,
     )

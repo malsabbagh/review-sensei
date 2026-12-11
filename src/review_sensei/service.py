@@ -691,9 +691,7 @@ class ReviewService:
             live_decision = live_decision.legacy_configuration()
         if live_decision.enabled:
             caps.append(
-                route_input_ceiling(
-                    self.decision_provider, live_decision.max_input_bytes
-                )
+                route_input_ceiling(self.decision_provider, resource.max_prompt_bytes)
             )
         return min(caps)
 
@@ -1754,9 +1752,15 @@ class ReviewService:
         prompt_limit = min(
             request.limits.max_prompt_bytes, effective_budget.max_prompt_bytes
         )
+        # Keep room for the original retry allowance while retaining
+        # unknown response reservations after a transport failure.
+        response_slots = min(
+            effective_budget.max_provider_calls, effective_budget.max_retry_attempts + 1
+        )
         response_limit = min(
             request.limits.max_provider_response_bytes,
             effective_budget.max_output_bytes,
+            max(1, self.work_budgets.max_total_output_bytes // response_slots),
         )
 
         for stage in self.stages:
@@ -1814,12 +1818,27 @@ class ReviewService:
                             repository=request.repository,
                             pull_request_number=request.pull_request_number,
                         )
+                    available_output = min(
+                        response_limit,
+                        self.work_budgets.max_total_output_bytes
+                        - tracker.response_bytes
+                        - tracker.response_bytes_reserved,
+                    )
+                    if available_output <= 0:
+                        return self._finish_run(
+                            tracker=tracker,
+                            status="budget_exhausted",
+                            stage_summary=stage_summary,
+                            diagnostic="output_budget",
+                            repository=request.repository,
+                            pull_request_number=request.pull_request_number,
+                        )
                     try:
                         provider_request = self._provider_request(
                             current_prompt,
                             request=request,
                             max_prompt_bytes=prompt_limit,
-                            max_response_bytes=response_limit,
+                            max_response_bytes=available_output,
                         )
                     except ReviewInputError as exc:
                         size = utf8_size(current_prompt, label="review prompt")
@@ -1868,6 +1887,7 @@ class ReviewService:
                             provider_request,
                             tracker,
                             max_total_input_bytes=self.work_budgets.max_total_prompt_bytes,
+                            max_total_output_bytes=self.work_budgets.max_total_output_bytes,
                         )
                     except RequestHeld as exc:
                         return self._finish_run(

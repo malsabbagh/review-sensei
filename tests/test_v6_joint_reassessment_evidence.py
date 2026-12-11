@@ -27,6 +27,8 @@ from review_sensei_github.v6_reply_reassessment import (
 
 from review_sensei.errors import ReviewInputError
 from review_sensei.models import ProviderRequest, ProviderResponse, ReviewComment
+from review_sensei.providers.ollama import OllamaProvider
+from tests.provider_common_flow_contract import ollama_recording_opener
 from tests.test_v6_one_writer_runner import HEAD_A
 from tests.test_v6_wave2b_integration import _Wave2BHarness
 
@@ -173,10 +175,10 @@ class JointReassessmentCLI(_Wave2BHarness):
             patch("socket.socket.connect", side_effect=AssertionError("offline"))
         )
         self.reassessment_base = {
-            p: ("old " + "δ" * 92 + "\n") * 170 + "return record\n" for p in (_A, _B)
+            p: ("old " + "δ" * 92 + "\n") * 53 + "return record\n" for p in (_A, _B)
         }
         self.reassessment_head = {
-            p: ("new " + "ϐ" * 91 + "\n") * 170 + _WITNESS[p][1:] + "\n"
+            p: ("new " + "ϐ" * 91 + "\n") * 53 + _WITNESS[p][1:] + "\n"
             for p in (_A, _B)
         }
         self.files = [
@@ -194,6 +196,9 @@ class JointReassessmentCLI(_Wave2BHarness):
         self.modified = None
         self.joint = None
         self.provider.complete.side_effect = self._reply
+        self.registry.return_value.create.return_value = OllamaProvider(
+            model="fixture", opener=ollama_recording_opener(self.provider.complete)
+        )
 
     def _reply(self, request: ProviderRequest):
         self.assertLessEqual(len(request.prompt.encode()), request.max_prompt_bytes)

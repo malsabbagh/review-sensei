@@ -273,11 +273,12 @@ def assert_transport_admission(request):
     wire = attempt.plan.wire
     assert request.full_url == wire.endpoint
     assert request.data == wire.body
+    assert len(request.data) <= attempt.plan.window
     assert hashlib.sha256(request.data).hexdigest() == wire.digest
 
 
-def recording_ollama(reply):
-    """Inject a local opener while preserving the real adapter's encoding path."""
+def ollama_recording_opener(reply):
+    """Return a local opener that checks the actual HTTP request before replying."""
 
     def respond(request, **_transport):
         assert_transport_admission(request)
@@ -297,9 +298,14 @@ def recording_ollama(reply):
             ).encode()
         )
 
+    return respond
+
+
+def recording_ollama(reply):
+    """Inject a local opener while preserving the real adapter's encoding path."""
     return patch(
         "review_sensei.providers.registry.OllamaProvider",
-        partial(OllamaProvider, opener=respond),
+        partial(OllamaProvider, opener=ollama_recording_opener(reply)),
     )
 
 
@@ -1302,8 +1308,9 @@ class OllamaApprovedSettingsTests(unittest.TestCase):
                     enabled=True,
                     provider="ollama",
                     model="fixture-decision",
-                    max_input_bytes=decision,
                 )
+                decision_provider = default_decision_registry().create(settings, {})
+                decision_provider.max_wire_input_bytes = decision
                 service = ReviewService(
                     default,
                     stages=(primary_stage, stage),
@@ -1311,7 +1318,7 @@ class OllamaApprovedSettingsTests(unittest.TestCase):
                     work_budgets=ReviewWorkBudgets(mode="unified"),
                     budget=budget,
                     decision_configuration=settings,
-                    decision_provider=default_decision_registry().create(settings, {}),
+                    decision_provider=decision_provider,
                 )
                 self.assertEqual(service.request_window_bytes(request, budget), 20000)
 
@@ -1402,6 +1409,7 @@ class OllamaApprovedSettingsTests(unittest.TestCase):
         shadow_provider = OllamaDecisionProvider(
             shadow.shadow_configuration(), opener=decide
         )
+        shadow_provider.max_wire_input_bytes = smaller
         replay = replay_finalized_shadow(
             request=request,
             primary_result=run.shadow_primary,
@@ -1414,11 +1422,13 @@ class OllamaApprovedSettingsTests(unittest.TestCase):
         self.assertEqual(len(decisions), 2)
 
         transport = Transport(case, [])
+        enforced_provider = OllamaDecisionProvider(enforce, opener=decide)
+        enforced_provider.max_wire_input_bytes = shadow_provider.max_wire_input_bytes
         enforcement = ReviewService(
             case.create(transport),
             work_budgets=ReviewWorkBudgets(mode="unified"),
             decision_configuration=enforce,
-            decision_provider=OllamaDecisionProvider(enforce, opener=decide),
+            decision_provider=enforced_provider,
         )
         tracker = ResourceBudgetTracker(budget, monotonic=transport.clock)
         enforced = enforcement.run(request, tracker=tracker)

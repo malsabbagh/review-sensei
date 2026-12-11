@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import unittest
 from dataclasses import replace
 from typing import Any
 
+from review_sensei_github.v6_batch_usage import BatchUsage
 from review_sensei_github.v6_coordinator_client import build_v6_slot_key
 from review_sensei_github.v6_credential_matrix import (
     WORKFLOW_READ_ONLY_SCOPES,
@@ -72,7 +74,8 @@ from review_sensei.models import (
 from review_sensei.outcomes import ResourceBudget
 from review_sensei.providers.base import ReviewProvider
 from review_sensei.providers.decision import OllamaCloudDecisionProvider
-from review_sensei.request_packing import EncodedRequest, consume_transport
+from review_sensei.providers.ollama import OllamaProvider
+from review_sensei.request_packing import EncodedRequest
 from review_sensei.review_decision_contract import (
     MAX_PACKET_BYTES,
     ReviewDecisionAnswer,
@@ -81,6 +84,10 @@ from review_sensei.review_decision_contract import (
 )
 from review_sensei.service import ReviewService
 from review_sensei.stages import Stage
+from tests.provider_common_flow_contract import (
+    assert_transport_admission,
+    ollama_recording_opener,
+)
 from tests.test_v6_one_writer_runner import (
     APP_ID,
     BOT_LOGIN,
@@ -2092,37 +2099,70 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
         self.assertEqual(out_res.new_calls, 1)
         self.assertEqual(out_res.batch_results[1].decision_pass["status"], "complete")
 
-        # 4) Verify-further replay + verify_model binding + failed verification empty candidate_updates.
-        clef_vf = _RecordingClefAdapter(
-            settings,
-            next_choice="verify_further",
-            evidence_choice="insufficient_evidence",
+        # 4) Verify-further replay and the real HTTP bindings for both lanes.
+        decision_wires = []
+
+        def decide(request, **_transport):
+            assert_transport_admission(request)
+            decision_wires.append(request.data)
+            wire = json.loads(request.data)
+            choices = {
+                "kind": "behavioral_defect",
+                "evidence": "insufficient_evidence",
+                "next": "verify_further",
+                "duplicate": "different_concern",
+            }
+            answers = {}
+            for name, question in wire["questions"].items():
+                chosen = choices[name.rsplit("_", 1)[1]]
+                answers[name] = {
+                    "type": "choice",
+                    "choice": chosen,
+                    "probabilities": {
+                        choice: float(choice == chosen)
+                        for choice in question["criteria"]
+                    },
+                    "confidence": 1.0,
+                }
+            return io.BytesIO(
+                canonical(
+                    {
+                        "model": wire["model"],
+                        "answers": answers,
+                        "usage": {"input_tokens": 80, "output_tokens": 12},
+                    }
+                ).encode()
+            )
+
+        clef_vf = OllamaCloudDecisionProvider(
+            settings, key="offline-clef-key", opener=decide
         )
 
-        class _BoundedVerifyProvider(_DummyReviewProvider):
-            allow_model_override = False
+        verification_requests = []
 
-            def complete(self, request: Any) -> ProviderResponse:
-                consume_transport(self.encode_request(request), request.timeout_seconds)
-                self.calls.append(request)
-                payload = json.loads(request.prompt)
-                return ProviderResponse(
-                    text=canonical(
-                        {
-                            c["candidate_id"]: {
-                                "outcome": self.outcome,
-                                "evidence_sha256": [
-                                    e["sha256"] for e in c["evidence"][:8]
-                                ],
-                            }
-                            for c in payload["candidates"]
+        def verify(request):
+            verification_requests.append(request)
+            payload = json.loads(request.prompt)
+            return ProviderResponse(
+                text=canonical(
+                    {
+                        c["candidate_id"]: {
+                            "outcome": "supported",
+                            "evidence_sha256": [e["sha256"] for e in c["evidence"][:8]],
                         }
-                    ),
-                    provider=self.name,
-                    model=self.model,
-                )
+                        for c in payload["candidates"]
+                    }
+                ),
+                provider="ollama",
+                model=request.model,
+            )
 
-        rev_vf = _BoundedVerifyProvider()
+        rev_vf = OllamaProvider(
+            model="primary-verify",
+            max_output_tokens=1024,
+            allow_model_override=False,
+            opener=ollama_recording_opener(verify),
+        )
         svc_vf = ReviewService(
             rev_vf,
             stages=(Stage("review", "Review {diff}", ("summary", "comments")),),
@@ -2145,8 +2185,8 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
             persist_part=lambda r: parts_vf.append(r) or len(parts_vf),
         )
         self.assertEqual(out_vf.new_calls, 2)
-        self.assertEqual(len(rev_vf.calls), 1)
-        self.assertEqual(rev_vf.calls[0].model, rev_vf.model)
+        self.assertEqual(len(verification_requests), 1)
+        self.assertEqual(verification_requests[0].model, rev_vf.model)
         v_intents = [
             p
             for p in parts_vf
@@ -2156,6 +2196,32 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
         self.assertEqual(len(v_intents), 1)
         self.assertEqual(v_intents[0].part_payload["model"], rev_vf.model)
         self.assertEqual(v_intents[0].part_payload["max_output_tokens"], 1024)
+
+        # The live operation's primary spend is already charged before
+        # deferred Decision considers either of its routes.
+        primary_usage = BatchUsage(
+            provider_calls=2, input_bytes=10_000, output_bytes=600, output_reserved=500
+        )
+        prior_decision_requests = len(decision_wires)
+        new_parts: list[ReassessmentPartRecord] = []
+        blocked = run_deferred_decision_pass(
+            context=replace(ctx_vf, request_window_bytes=49_152),
+            plan_sha256=plan_vf,
+            operation_id="op-deferred-packed-input-exhausted",
+            batch_results=(b0_res, valid_res),
+            outputs_by_id=None,
+            remaining_review_calls=40,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_005.0,
+            existing_parts=new_parts,
+            persist_part=lambda rec: new_parts.append(rec) or len(new_parts),
+            total_input_limit=primary_usage.input_bytes,
+            primary_usage=primary_usage,
+        )
+        self.assertEqual(blocked.total_calls, 0)
+        self.assertEqual(len(decision_wires), prior_decision_requests)
+        self.assertEqual(len(verification_requests), 1)
+        self.assertFalse(any(rec.part_payload["kind"] == "intent" for rec in new_parts))
 
         # Replay decision outcome with verify_further when total_input_limit < evidence size
         # still verifies because verification packets use max(route_limit, prompt_cap).
@@ -2213,7 +2279,7 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
         # Replay decision outcome with verify_further:
         # - If total_input_limit < evidence bytes, candidate must NOT be stranded as verify_further.
         too_tight_parts = list(dec_parts_only)
-        rev_vf.calls.clear()
+        verification_requests.clear()
         out_too_tight = run_deferred_decision_pass(
             context=ctx_vf,
             plan_sha256=plan_vf,
@@ -2241,7 +2307,7 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
 
         # - With enough total_input_limit for prompt, verify_further proceeds and completes cleanly.
         tight_replay_parts = list(dec_parts_only)
-        rev_vf.calls.clear()
+        verification_requests.clear()
         out_tight = run_deferred_decision_pass(
             context=ctx_vf,
             plan_sha256=plan_vf,
@@ -2258,7 +2324,7 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
             total_input_limit=60_000,
         )
         self.assertEqual(out_tight.new_calls, 1)
-        self.assertEqual(len(rev_vf.calls), 1)
+        self.assertEqual(len(verification_requests), 1)
         self.assertEqual(out_tight.batch_results[1].decision_pass["status"], "complete")
 
 

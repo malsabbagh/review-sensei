@@ -346,6 +346,7 @@ def dispatch_decision(
     work: DecisionExecution,
     *,
     plan: PlannedRequest | None = None,
+    require_wire: bool = False,
 ) -> ReviewDecisionResponse:
     """The adapter's DecisionExecution boundary owns the debit."""
     from .decision_diagnostics import DecisionReason, DecisionUnavailable
@@ -354,7 +355,11 @@ def dispatch_decision(
     try:
         if work.remaining_seconds() <= 0:
             raise RequestHeld("deadline_exceeded")
-        plan = plan or pack_decision(provider, request, window=window)
+        plan = plan or pack_decision(
+            provider, request, window=window, require_wire=require_wire
+        )
+        if require_wire and plan.wire is None:
+            raise RequestHeld("request_encoding_unavailable")
         if plan.input_bytes > window:
             raise RequestHeld("prompt_budget")
         return dispatch(

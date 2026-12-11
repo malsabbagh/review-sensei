@@ -600,7 +600,7 @@ class ReviewDecisionEngineTests(unittest.TestCase):
                                 raise ProviderError("synthetic unknown response")
                             return "x" * (maximum + 1)
 
-                        execution.execute(request.state, send)
+                        execution.execute(self.serialize_request(request), send)
                         raise AssertionError("oversized output must not be accepted")
 
                 expected_calls = 2 if unknown_first else 1
@@ -616,7 +616,7 @@ class ReviewDecisionEngineTests(unittest.TestCase):
                 receipt = run.result.decision_pass
                 self.assertEqual(receipt["calls"], expected_calls)
                 self.assertEqual(receipt["output_bytes"], 8193)
-                self.assertEqual(receipt["output_reserved"], expected_calls * 8192)
+                self.assertEqual(receipt["output_reserved"], expected_calls * 8192 + 1)
                 self.assertEqual(run.outcome.provider_calls, 1 + expected_calls)
                 self.assertEqual(
                     run.outcome.response_bytes, decision.before_response_bytes + 8193

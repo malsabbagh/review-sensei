@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -86,6 +87,7 @@ from review_sensei.review_verdict import (
 )
 from review_sensei.service import DEFAULT_STAGES, ReviewService, Stage
 from review_sensei.validation import DEFAULT_REVIEW_LIMITS
+from tests.provider_common_flow_contract import assert_transport_admission
 
 OWNER = "octo-org"
 REPO = "widget"
@@ -359,12 +361,29 @@ class V6FragmentDiscoveryTests(unittest.TestCase):
         self.ordinary = next(
             b for b in self.ctx.planned_batches if b.paths == ("z.txt",)
         )
-        response = ProviderResponse(
-            text='{"summary":"Reviewed","comments":[]}', provider=self.ctx.provider_name
-        )
-        self.send = self.enterContext(
+
+        def respond(request, **_transport):
+            assert_transport_admission(request)
+            return io.BytesIO(
+                json.dumps(
+                    {
+                        "model": "gpt-4o-mini",
+                        "choices": [
+                            {
+                                "finish_reason": "stop",
+                                "message": {
+                                    "content": '{"summary":"Reviewed","comments":[]}'
+                                },
+                            }
+                        ],
+                    }
+                ).encode()
+            )
+
+        self.send = mock.Mock(side_effect=respond)
+        self.enterContext(
             mock.patch.object(
-                self.ctx.service.provider, "complete", return_value=response
+                self.ctx.service.provider, "_opener", SimpleNamespace(open=self.send)
             )
         )
 
@@ -450,15 +469,7 @@ class V6FragmentDiscoveryTests(unittest.TestCase):
                         replace(self.paired, diff_text=diff),
                         remaining_provider_calls=1,
                     )
-                # Observe both whole-file probes before the conflicting bundle is refused.
-                probes = [
-                    r for call in plans.call_args_list for r in call.args[1].records
-                ]
-                self.assertCountEqual(
-                    [r.diff for r in probes],
-                    [r.text for r in analyze_diff(diff).file_records],
-                )
-                self.assertTrue(all(r.provenance == "canonical-diff" for r in probes))
+                plans.assert_not_called()
                 self.send.assert_not_called()
 
 

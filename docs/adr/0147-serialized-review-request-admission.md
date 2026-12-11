@@ -21,7 +21,8 @@ stage bindings and the enabled Decision route. Intersect the application and
 transport limits with qualified native context headroom when available. Native
 headroom reserves output, framing and the configured safety margin. Conversion
 to bytes requires the qualified estimator. The unqualified unified discovery
-ceiling is 49,152 bytes. Decision state and question limits remain separate.
+ceiling is 49,152 bytes. The Decision state, question and cumulative input
+limits remain separate from the shared serialized-request ceiling.
 Detached shadow replay resolves its own window from its separately authorized
 bindings and budget. Its settings leave the live window and policy digest
 identical to the corresponding legacy review.
@@ -56,9 +57,17 @@ Reviewers can see different batch groupings when mandatory context, escaping
 or routing consumes more of the same budget. Large relationships can stay
 pending even when some of their evidence has been reviewed. New planning and
 attempt digests bind the packing policy. Existing rendered prompt counts are
-still readable. Resumable receipts retain the input charge alongside that
-count where available. A pending dispatch with ambiguous outcome retains
-its reservation and receives no second send.
+still readable. The GitHub host records the original absolute deadline
+and running usage before and after each packed batch under
+`v6-packed-batch-usage-v1`. A resumed operation verifies the ordered dispatch
+and outcome pairs against the immutable plan. Subsequent batches start with
+the existing input charges, observed output, unresolved reservations,
+retry counts and subdivision use. Hunk checkpoints retain their remaining
+chunks and expansion state. The deferred pass counts authenticated replay
+charges across its batches before considering new requests. Carried-finding
+verification and association share the remaining allowance. A durable
+intent fences that pass until its result is recorded. An unconfirmed attempt
+keeps the affected work pending.
 
 ## Alternatives considered
 
@@ -87,6 +96,6 @@ operations from their original receipts.
 
 ## Follow-up
 
-Qualify additional extension encoders before accepting them for durable wire
-admission. Validate operation-wide accounting and recovery against each
-deployed checkpoint generation before marking a rollout ready.
+Qualify additional extension encoders for durable wire admission.
+Check retained checkpoint generations and required exact-head CI before
+authorizing rollout.

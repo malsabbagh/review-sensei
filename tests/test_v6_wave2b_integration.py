@@ -62,6 +62,7 @@ from review_sensei_github.v6_recovery_engine import (
     _split_batch_plan_into_parts,
 )
 from review_sensei_github.v6_recovery_ledger import (
+    BatchDispatchRecord,
     BatchOutputRecord,
     BatchPlanRecord,
     CompletionReceiptRecord,
@@ -452,6 +453,33 @@ class _Wave2BHarness(unittest.TestCase):
         if not outcome_path.exists():
             return rc, {"stderr": stderr.getvalue()}
         return rc, json.loads(outcome_path.read_text(encoding="utf-8"))
+
+    def _interrupt_after_record(
+        self,
+        record_type: type[BatchDispatchRecord]
+        | type[BatchOutputRecord]
+        | type[UnresolvedResultRecord] = BatchOutputRecord,
+    ) -> None:
+        class InterruptedAfterOutput(BaseException):
+            pass
+
+        original = self.pr.handle_app
+
+        def interrupt_after_output(call):
+            response = original(call)
+            body = (call.get("body") or {}).get("body", "")
+            if call["method"] == "POST" and any(
+                isinstance(rec, record_type) for rec in extract_v6_record_markers(body)
+            ):
+                raise InterruptedAfterOutput()
+            return response
+
+        with (
+            patch.object(self.pr, "handle_app", side_effect=interrupt_after_output),
+            self.assertRaises(InterruptedAfterOutput),
+        ):
+            self._invoke_cli("pull_request")
+        self.assertFalse(self.pr.reviews)
 
     def _trusted_digests(self) -> tuple[str, str]:
         return compute_trusted_policy_and_config_digests(
@@ -2923,32 +2951,6 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             [r["state"] for r in self.pr.reviews], ["COMMENTED", "APPROVED"]
         )
         self.assertIn(":command:420:verify", self.pr.reviews[0]["body"])
-
-    def _interrupt_after_record(
-        self,
-        record_type: type[BatchOutputRecord]
-        | type[UnresolvedResultRecord] = BatchOutputRecord,
-    ) -> None:
-        class InterruptedAfterOutput(BaseException):
-            pass
-
-        original = self.pr.handle_app
-
-        def interrupt_after_output(call):
-            response = original(call)
-            body = (call.get("body") or {}).get("body", "")
-            if call["method"] == "POST" and any(
-                isinstance(rec, record_type) for rec in extract_v6_record_markers(body)
-            ):
-                raise InterruptedAfterOutput()
-            return response
-
-        with (
-            patch.object(self.pr, "handle_app", side_effect=interrupt_after_output),
-            self.assertRaises(InterruptedAfterOutput),
-        ):
-            self._invoke_cli("pull_request")
-        self.assertFalse(self.pr.reviews)
 
     def test_resume_requires_original_classification_on_assembled_review(self) -> None:
         self._check_resume_requires_classification(partial=False)

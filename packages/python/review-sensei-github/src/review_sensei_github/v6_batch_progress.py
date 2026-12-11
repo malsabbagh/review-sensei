@@ -18,6 +18,7 @@ from review_sensei.remaining_progress import (
 )
 from review_sensei.service import ReviewRun, ReviewService
 
+from .v6_batch_usage import BatchAccounting, unverified_accounting
 from .v6_recovery_ledger import PARTIAL_BATCH_REASONS
 
 
@@ -146,12 +147,32 @@ class BatchWindow:
     max_calls: int
     prior: BatchProgress | None = None
     new_allowance: bool = False
+    accounting: BatchAccounting | None = None
+    settle: Callable[[BatchAccounting], None] | None = None
+
+    def record_usage(self, tracker: ResourceBudgetTracker, new_calls: int) -> None:
+        if self.accounting is not None:
+            if self.settle is None:
+                raise unverified_accounting()
+            self.settle(
+                replace(
+                    self.accounting,
+                    usage=self.accounting.usage.after(tracker, new_calls=new_calls),
+                )
+            )
 
 
 class _WindowTracker(ResourceBudgetTracker):
     """Keep the original scope digest while enforcing the smaller live allowance."""
 
     call_stop: int
+    window: BatchWindow
+
+    def remaining_seconds(self) -> float:
+        return min(
+            super().remaining_seconds(),
+            max(0.0, self.window.deadline_ms / 1000 - self.window.now()),
+        )
 
     @property
     def discovery_call_limit(self) -> int:
@@ -172,6 +193,19 @@ class _WindowTracker(ResourceBudgetTracker):
         return max(
             retry_after_seconds or 0.0, min(2.0, 0.25 * 2**self.transport_retries)
         )
+
+
+def new_batch_tracker(
+    budget: ResourceBudget, window: BatchWindow
+) -> ResourceBudgetTracker:
+    tracker = _WindowTracker(budget)
+    tracker.window = window
+    tracker.call_stop = min(budget.max_provider_calls, window.max_calls)
+    if window.accounting is not None:
+        if window.deadline_ms != window.accounting.deadline_ms:
+            raise unverified_accounting()
+        window.accounting.usage.apply(tracker)
+    return tracker
 
 
 def matches_discovery_receipt(
@@ -255,6 +289,7 @@ def run_batch_pass(
         ),
         remaining_discovery_chunks=chunks,
     )
+    tracker.window = window
     counters = prior.counters if prior and not window.new_allowance else BatchCounters()
     if prior:
         tracker.discovery_expansion_used = prior.expansion_used
@@ -263,8 +298,12 @@ def run_batch_pass(
         )
     for name, count in counters.to_document().items():
         setattr(tracker, name, count)
+    if window.accounting is not None:
+        if window.deadline_ms != window.accounting.deadline_ms:
+            raise BatchProgressError(0)
+        window.accounting.usage.apply(tracker)
     if (
-        max(counters.structural_retries, counters.transport_retries)
+        max(tracker.structural_retries, tracker.transport_retries)
         > budget.max_retry_attempts
     ):
         raise BatchProgressError(0)
@@ -296,6 +335,8 @@ def run_batch_pass(
         raise BatchProgressError(
             tracker.provider_calls - counters.provider_calls
         ) from exc
+    finally:
+        window.record_usage(tracker, tracker.provider_calls - counters.provider_calls)
     calls = tracker.provider_calls - counters.provider_calls
     result = run.result
     if (
