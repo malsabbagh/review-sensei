@@ -148,14 +148,18 @@ budget leaves the relationship pending; a fragment never substitutes for
 the full requested evidence.
 
 A denied request permits one correction within the original batch allowance.
-The model preserves every approved path-only request as a whole diff and keeps
-the exact coordinates of each approved line range. A denied selector can use
-another eligible path that answers the same question. When keeping the same
-path for an unavailable range, the correction can select available lines
-within the original coordinates.
-An omitted request, a second denial or an unfunded follow-up leaves the batch
-incomplete and withholds approval. Set `advanced.context.targeted_diff_evidence`
-to `false` in the trusted configuration to use the original batch-local behavior.
+The correction receives the exact approved path and range obligations that the
+host will recheck, even if valid scope preceded a format error in another part
+of the reply. This bounded metadata contains no raw reply, denied paths,
+unavailable ranges or explanations. The model must preserve approved path-only
+requests as whole diffs and keep the exact coordinates of approved ranges. A
+denied selector can use another eligible path that answers the same question;
+keeping the same path requires available lines inside the original coordinates.
+Malformed scope fields are not repaired. If the complete correction cannot fit
+the original budget, it is not sent. An omitted obligation, a second denial or
+an unfunded follow-up leaves the batch incomplete and withholds approval. Set
+`advanced.context.targeted_diff_evidence` to `false` in the trusted configuration
+to use the original batch-local behavior.
 
 A broader discovery request remains a separate mode. A trusted library host may
 provide `broader_service` to `reassess` and receive its full `ReviewRun` in

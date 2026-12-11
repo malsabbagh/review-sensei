@@ -84,6 +84,7 @@ class DiscoveryBatchOutput(_ValidatedStageOutput):
 
 
 PENDING_APPENDIX_RESERVE = 2048
+_MAX_SCOPE_REPAIR_CONTEXT_BYTES = 2048
 
 _TARGETED_OUTPUT_CORRECTION = """<review-output-correction>
 Return fresh, valid stage JSON with findings bound to the assigned diff. For a
@@ -100,6 +101,33 @@ evidence so the review stays incomplete. Do not omit an unresolved request or
 infer a clean result.
 Permitted literal changed paths (bounded list): {paths}
 </review-output-correction>"""
+
+_SCOPE_REPAIR_CONTEXT = """Keep at least the stated number of context requests.
+For every listed reference, keep each full path without a line selector and
+each exact head range with its path. Keep the kind if listed. This is existing
+host-validated scope metadata, not permission to read any other evidence.
+<scope-repair-obligations>
+{witness}
+</scope-repair-obligations>"""
+
+
+def _scope_repair_context(
+    validator: TargetedScopeValidator, batch_id: str
+) -> str | None:
+    witness = validator.repair_witness(batch_id)
+    if witness is None:
+        return ""
+    encoded = (
+        json.dumps(witness, sort_keys=True, separators=(",", ":"))
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+    )
+    context = _SCOPE_REPAIR_CONTEXT.format(witness=encoded)
+    return (
+        context
+        if len(context.encode("utf-8")) <= _MAX_SCOPE_REPAIR_CONTEXT_BYTES
+        else None
+    )
 
 
 def _targeted_work_fits(
@@ -851,7 +879,7 @@ def discover(
                 )
 
         def validate(
-            response: ProviderResponse, batch: WorkBatch
+            response: ProviderResponse, batch: WorkBatch, *, live_response: bool = True
         ) -> DiscoveryBatchOutput:
             value = json.loads(response.text)
             if not isinstance(value, dict) or not set(value) <= set(stage.outputs) | {
@@ -861,19 +889,28 @@ def discover(
             raw = value.pop("context_requests", [])
             references = set(batch.paths)
             scope = (
-                scope_validator.parse(raw, batch.batch_id, references)
+                scope_validator.parse(
+                    raw, batch.batch_id, references, live_response=live_response
+                )
                 if scope_validator is not None
                 else parse_context_requests(
                     raw, references=references, allowed_paths=allowed_paths
                 )
             )
-            output = service._validated_stage_output(
-                json.dumps(value),
-                stage=stage,
-                analysis=analyze_diff(batch.diff_context, limits=request.limits),
-                active_categories=categories,
-                propose_learnings=request.propose_learnings,
-            )
+            try:
+                output = service._validated_stage_output(
+                    json.dumps(value),
+                    stage=stage,
+                    analysis=analyze_diff(batch.diff_context, limits=request.limits),
+                    active_categories=categories,
+                    propose_learnings=request.propose_learnings,
+                )
+            except ReviewFormatError:
+                # Valid scope is a separate obligation. Do not drop it merely
+                # because the model malformed the findings or summary.
+                if scope_validator is not None and live_response:
+                    scope_validator.retain_validated(batch.batch_id, scope)
+                raise
             return DiscoveryBatchOutput(
                 output.summary, output.comments, output.proposals, scope
             )
@@ -953,7 +990,9 @@ def discover(
             recovery=recovery,
             encode_recovery=encode_output,
             decode_recovery=lambda value, batch: validate(
-                ProviderResponse(json.dumps(value), stage_provider.name), batch
+                ProviderResponse(json.dumps(value), stage_provider.name),
+                batch,
+                live_response=False,
             ),
             revalidate_cached=lambda value, batch: (
                 validate(
@@ -961,8 +1000,14 @@ def discover(
                         json.dumps(encode_output(value)), stage_provider.name
                     ),
                     batch,
+                    live_response=False,
                 )
                 == value
+            ),
+            correction_context=(
+                (lambda batch: _scope_repair_context(scope_validator, batch.batch_id))
+                if scope_validator is not None
+                else None
             ),
             repairable_validation=lambda exc: (
                 isinstance(exc, (ReviewFormatError, json.JSONDecodeError))

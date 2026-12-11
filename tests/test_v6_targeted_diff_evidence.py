@@ -38,6 +38,7 @@ from review_sensei.models import (
     ReviewLensContext,
     ReviewRequest,
 )
+from review_sensei.outcomes import ResourceBudgetTracker
 from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.review_decision_evidence import (
     PinnedEvidenceExcerpt,
@@ -136,7 +137,8 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
             self.reads_at_dispatch.append(tuple(self.reassessment_reads))
             output = {"summary": "Reviewed.", "comments": []}
             if "+price = cents * 100" in request.prompt:
-                output.update(next(responses))
+                reply = next(responses)
+                output.update(reply(request.prompt) if callable(reply) else reply)
             return ProviderResponse(json.dumps(output), "ollama")
 
         with patch.object(OllamaProvider, "complete", side_effect=respond):
@@ -399,6 +401,159 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
         self.assertNotEqual(outcome["status"], "completed")
         self.assertEqual(len(self.prompts), 2)
         self.assertNotIn("+cents = 100", self.prompts[-1])
+
+    def test_stateless_correction_receives_only_exact_approved_scope(self):
+        first = request_for("units.py")
+        first["context_requests"][0].update(
+            required_paths=["units.py", "notes.txt", "unchanged.txt"],
+            head_ranges={"units.py": [1, 1], "unchanged.txt": [703, 703]},
+            reason="Original untrusted explanation.",
+        )
+        tag = "<scope-repair-obligations>"
+
+        def answer(prompt):
+            if tag not in prompt:
+                return {}
+            payload = json.loads(prompt.split(tag, 1)[1].split("</", 1)[0])
+            self.assertEqual(
+                payload,
+                {
+                    "minimum_requests": 1,
+                    "references": {
+                        "app.py": {
+                            "full_paths": ["notes.txt"],
+                            "head_ranges": {"units.py": [1, 1]},
+                        }
+                    },
+                },
+            )
+            self.assertNotIn("unchanged.txt", prompt)
+            self.assertNotIn("703,703", prompt)
+            self.assertNotIn("Original untrusted explanation.", prompt)
+            self.assertNotIn("+cents = 100", prompt)
+            reply = request_for("units.py")
+            reply["context_requests"][0].update(
+                required_paths=["units.py", "notes.txt"],
+                head_ranges={"units.py": [1, 1]},
+            )
+            return reply
+
+        with self.assertLogs("review_sensei.execution") as logs:
+            rc, outcome = self.run_review([first, answer, {}])
+        self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
+        self.assertEqual(len(self.prompts), 5, outcome)
+        self.assertEqual(self.reads_at_dispatch[0], self.reads_at_dispatch[1])
+        self.assertEqual(self.pr.reviews[-1]["state"], "APPROVED")
+        self.assertIn(
+            "Targeted diff evidence for the final context wave.", self.prompts[2]
+        )
+        self.assertNotIn("unchanged.txt", str(logs.output))
+        self.assertNotIn(tag, str(logs.output))
+
+    def test_stage_format_correction_cannot_omit_a_validated_scope_request(self):
+        first = request_for("units.py")
+        first["comments"] = [None]
+        with self.assertLogs("review_sensei.execution") as logs:
+            rc, outcome = self.run_review([first, {}])
+        self.assertEqual((rc, outcome["status"]), (1, "hold"), outcome)
+        self.assertEqual(len(self.prompts), 2, outcome)
+        self.assertIsNone(outcome.get("approval_review_id"))
+        self.assertFalse(self.pr.reviews)
+        self.assertFalse(self.decisions)
+        self.assertIn('"reason":"comment_not_object"', str(logs.output))
+        self.assertIn(
+            '"reason":"scope_request_obligations_not_preserved"', str(logs.output)
+        )
+        self.assertIn("<scope-repair-obligations>", self.prompts[-1])
+        self.assertNotIn("+cents = 100", self.prompts[-1])
+
+    def test_stage_format_correction_can_keep_original_validated_scope(self):
+        first = request_for("units.py")
+        first["comments"] = [None]
+        with self.assertLogs("review_sensei.execution"):
+            rc, outcome = self.run_review([first, request_for("units.py"), {}])
+        self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
+        self.assertEqual(len(self.prompts), 5, outcome)
+        self.assertIn("<scope-repair-obligations>", self.prompts[1])
+        self.assertIn("+cents = 100", self.prompts[2])
+        self.assertEqual(self.pr.reviews[-1]["state"], "APPROVED")
+
+    def test_initial_scope_field_error_never_uses_a_correction(self):
+        malformed = request_for("units.py")
+        malformed["context_requests"][0]["unexpected"] = "Unrecognized scope field."
+        with self.assertLogs("review_sensei.execution") as logs:
+            rc, outcome = self.run_review([malformed])
+        self.assertEqual((rc, outcome["status"]), (1, "hold"), outcome)
+        self.assertEqual(len(self.prompts), 1, outcome)
+        self.assertFalse(self.pr.reviews)
+        self.assertFalse(self.decisions)
+        self.assertIn('"reason":"scope_request_fields_invalid"', str(logs.output))
+        self.assertIn('"retrying":false', str(logs.output))
+        self.assertNotIn("Unrecognized scope field.", str(logs.output))
+
+    def test_scope_field_error_after_a_denied_path_is_still_nonrepairable(self):
+        first = request_for("unchanged.txt")
+        first["context_requests"].append(
+            {"reference": "app.py", "required_paths": ["units.py"]}
+        )
+        with self.assertLogs("review_sensei.execution") as logs:
+            rc, outcome = self.run_review([first])
+        self.assertEqual((rc, outcome["status"]), (1, "hold"), outcome)
+        self.assertEqual((len(self.prompts), outcome["model_calls_started"]), (1, 1))
+        self.assertFalse(self.pr.reviews)
+        self.assertIn('"reason":"scope_request_fields_invalid"', str(logs.output))
+
+    def test_oversized_scope_witness_does_not_send_a_partial_correction(self):
+        paths = [f"fixture/{'a' * 220}/{'b' * 180}{i}.py" for i in range(7)]
+        self.reassessment_base.update(dict.fromkeys(paths, "value = 1\n"))
+        self.reassessment_head.update(dict.fromkeys(paths, "value = 2\n"))
+        self.materialize_changes()
+        first = request_for("unchanged.txt")
+        first["context_requests"][0]["required_paths"].extend(paths)
+        with self.assertLogs("review_sensei.execution") as logs:
+            rc, outcome = self.run_review([first])
+        self.assertEqual((rc, outcome["status"]), (1, "hold"), outcome)
+        self.assertEqual(outcome["diagnostic"], "v6_batch_unverified:prompt_budget")
+        self.assertEqual((len(self.prompts), outcome["model_calls_started"]), (1, 1))
+        self.assertFalse(self.pr.reviews)
+        self.assertFalse(self.decisions)
+        self.assertIn('"retrying":false', str(logs.output))
+        self.assertNotIn("<scope-repair-obligations>", self.prompts[0])
+
+    def test_deadline_expiring_during_scope_correction_never_dispatches(self):
+        from review_sensei import discovery_work
+
+        first = request_for("unchanged.txt")
+        first["context_requests"][0]["required_paths"].append("units.py")
+        original_scope_context = discovery_work._scope_repair_context
+        original_elapsed_ms = ResourceBudgetTracker.elapsed_ms
+        expired = False
+
+        def prepare_witness_and_expire(validator, batch_id):
+            nonlocal expired
+            context = original_scope_context(validator, batch_id)
+            expired = True
+            return context
+
+        def elapsed_ms(tracker):
+            return (
+                tracker.budget.timeout_ms if expired else original_elapsed_ms(tracker)
+            )
+
+        with (
+            patch.object(
+                discovery_work, "_scope_repair_context", prepare_witness_and_expire
+            ),
+            patch.object(ResourceBudgetTracker, "elapsed_ms", elapsed_ms),
+            self.assertLogs("review_sensei.execution"),
+        ):
+            rc, outcome = self.run_review([first])
+        self.assertTrue(expired)
+        self.assertEqual((rc, outcome["status"]), (1, "hold"), outcome)
+        self.assertEqual(outcome["diagnostic"], "v6_batch_unverified:deadline_exceeded")
+        self.assertEqual((len(self.prompts), outcome["model_calls_started"]), (1, 1))
+        self.assertFalse(self.pr.reviews)
+        self.assertFalse(self.decisions)
 
     def test_correction_cannot_shift_an_approved_line_range(self):
         # A different field in the first request is denied. The original

@@ -470,6 +470,7 @@ def execute_call(
     tracker: ResourceBudgetTracker,
     budgets: EffectiveWorkBudget,
     correction: str = "",
+    correction_context: Callable[[], str | None] | None = None,
     repairable_validation: Callable[[Exception], bool] | None = None,
     before_dispatch: Callable[[str], None] | None = None,
     after_accounting: Callable[[], None] | None = None,
@@ -649,6 +650,26 @@ def execute_call(
                 and not corrected
                 and tracker.structural_retries < tracker.budget.max_retry_attempts
             )
+            correction_prompt = original.prompt + "\n\n" + correction
+            correction_unfit = False
+            if retrying and correction_context is not None:
+                context = correction_context()
+                if context:
+                    correction_prompt += "\n\n" + context
+                # A caller may require a complete witness to repair safely.
+                # Refuse rather than omit it or build an oversized request.
+                prompt_size = utf8_size(correction_prompt, label="work correction")
+                correction_unfit = (
+                    context is None
+                    or prompt_size > original.max_prompt_bytes
+                    or tracker.prompt_bytes + prompt_size
+                    > budgets.max_total_prompt_bytes
+                    or not budgets.fits_prompt(
+                        correction_prompt, output_tokens=original.max_output_tokens
+                    )
+                )
+                if correction_unfit:
+                    retrying = False
             fenced = isinstance(
                 response.text, str
             ) and response.text.lstrip().startswith("```")
@@ -668,12 +689,16 @@ def execute_call(
                 response_bytes=response_bytes,
             )
             if not retrying:
-                return CallResult(diagnostic="invalid_provider_output")
+                return CallResult(
+                    diagnostic="prompt_budget"
+                    if correction_unfit
+                    else "invalid_provider_output"
+                )
             tracker.structural_retries += 1
             if after_accounting is not None:
                 after_accounting()
             corrected = True
-            request = replace(original, prompt=original.prompt + "\n\n" + correction)
+            request = replace(original, prompt=correction_prompt)
             continue
         if tracker.elapsed_ms() >= tracker.budget.timeout_ms:
             return CallResult(diagnostic="deadline_exceeded")
@@ -692,6 +717,7 @@ def execute_plan(
     accept: Callable[[CompletedBatch[T]], bool] | None = None,
     prior: WorkExecution[T] | None = None,
     revalidate_cached: Callable[[T, WorkBatch], bool] | None = None,
+    correction_context: Callable[[WorkBatch], str | None] | None = None,
     repairable_validation: Callable[[Exception], bool] | None = None,
     recovery: WorkRecoveryStore | None = None,
     encode_recovery: Callable[[T], object] | None = None,
@@ -1041,6 +1067,11 @@ def execute_plan(
             tracker=tracker,
             budgets=budgets,
             correction=correction,
+            correction_context=(
+                (lambda: correction_context(batch))
+                if correction_context is not None
+                else None
+            ),
             repairable_validation=repairable_validation,
             before_dispatch=before_dispatch,
             after_accounting=(
