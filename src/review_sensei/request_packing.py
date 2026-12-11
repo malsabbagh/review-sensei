@@ -90,11 +90,16 @@ def pack(
     window: int,
     evidence_ids: tuple[str, ...] = (),
     require_wire: bool = False,
+    preserve_provider_error: bool = False,
 ) -> PlannedRequest:
     """Measure one indivisible group with the bound adapter's encoder."""
     try:
         wire = render()
-    except (ProviderError, ReviewInputError, ValueError, TypeError, AttributeError):
+    except ProviderError:
+        if preserve_provider_error:
+            raise
+        raise RequestHeld("request_encoding_unavailable") from None
+    except (ReviewInputError, ValueError, TypeError, AttributeError):
         raise RequestHeld("request_encoding_unavailable") from None
     if wire is None:
         if require_wire:
@@ -131,6 +136,7 @@ def pack_primary(
     window: int | None = None,
     evidence_ids: tuple[str, ...] = (),
     require_wire: bool = False,
+    preserve_provider_error: bool = False,
 ) -> PlannedRequest:
     return pack(
         lambda: encode_primary(provider, request),
@@ -143,6 +149,7 @@ def pack_primary(
         ),
         evidence_ids=evidence_ids,
         require_wire=require_wire,
+        preserve_provider_error=preserve_provider_error,
     )
 
 
@@ -250,7 +257,11 @@ def primary_adapter(
     def guarded(provider: ReviewAdapter, request: ProviderRequest) -> ProviderResponse:
         if _attempt.get() is not None:
             return complete(provider, request)
-        plan = pack_primary(provider, request, require_wire=True)
+        # Direct callers retain the adapter error contract; orchestration uses
+        # the shared, sanitized hold diagnosis.
+        plan = pack_primary(
+            provider, request, require_wire=True, preserve_provider_error=True
+        )
         # Direct adapter callers supply their own request timeout. The network
         # adapter still validates and intersects its configured transport cap.
         deadline = monotonic() + (request.timeout_seconds or 3600)
