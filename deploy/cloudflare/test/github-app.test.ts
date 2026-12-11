@@ -115,7 +115,10 @@ class FakeGitHub {
   liveInstallationCreatedAt = Date.parse("2026-11-28T12:00:00Z");
   readonly installationGenerationMatches = vi.fn(async (_repo: string, installationId: number, createdAt: number) =>
     installationId === this.liveInstallationId && createdAt === this.liveInstallationCreatedAt);
-  readonly publicWorkflowRuntimeShas = vi.fn(async () => ({ refSha: "e".repeat(40), commitSha: "f".repeat(40) }));
+  readonly publicWorkflowRuntimeShas = vi.fn(async (tag?: string) =>
+    tag === "v6-stable"
+      ? { refSha: "8".repeat(40), commitSha: "9".repeat(40) }
+      : { refSha: "e".repeat(40), commitSha: "f".repeat(40) });
   publicCallee: string | null = V6_SOURCE_WORKFLOW;
   publicTagVerified = true;
   repositoryId = 101;
@@ -144,6 +147,15 @@ class FakeGitHub {
 
   async request(method: string, path: string, _token: string | undefined, requestBody?: Record<string, unknown>) {
     this.requests.push({ method, path, body: requestBody });
+    if (method === "GET" && path === "/repos/malsabbagh/review-sensei/git/tags/" + "8".repeat(40)) {
+      return { status: 200, data: { sha: "8".repeat(40), tag: "v6-stable", object: { type: "commit", sha: "9".repeat(40) },
+        verification: { verified: this.publicTagVerified } } };
+    }
+    if (method === "GET" && path === "/repos/malsabbagh/review-sensei/contents/.github/workflows/review-sensei-v6.yml?ref=" + "9".repeat(40)) {
+      return this.publicCallee === null ? { status: 404, data: null } : {
+        status: 200, data: { type: "file", encoding: "base64", content: Buffer.from(this.publicCallee).toString("base64") },
+      };
+    }
     if (method === "GET" && path === "/repos/malsabbagh/review-sensei/git/tags/" + "e".repeat(40)) {
       return { status: 200, data: { sha: "e".repeat(40), tag: "v6", object: { type: "commit", sha: "f".repeat(40) },
         verification: { verified: this.publicTagVerified } } };
@@ -1695,6 +1707,36 @@ describe("v6 onboarding for post-cutover installation events", () => {
         renderer.mockRestore();
       }
     }
+  });
+
+  it("selects stable for fresh installs only after stable activation", async () => {
+    const runtime = { ...env(), V6_WORKFLOW_TAG: "v6", V6_STABLE_ENABLED: "true" };
+    const fresh = new FakeGitHub();
+    await expect(new GitHubSetupService(runtime, fresh).process(delivery()))
+      .resolves.toMatchObject([{ status: "created" }]);
+    const tree = fresh.requests.find(r => r.method === "POST" && r.path.endsWith("/git/trees"));
+    expect(tree?.body?.tree).toEqual(expect.arrayContaining([
+      expect.objectContaining({ path: SETUP_FILE_PATHS[0], content: expect.stringContaining("review-sensei-v6.yml@v6-stable") }),
+    ]));
+
+    const existing = new FakeGitHub();
+    for (const file of buildV6SetupFiles("v6")) existing.files[file.path] = file.content;
+    await expect(new GitHubSetupService(runtime, existing).process(delivery()))
+      .resolves.toMatchObject([{ status: "skipped_current" }]);
+    expect(existing.publicWorkflowRuntimeShas).not.toHaveBeenCalledWith("v6-stable");
+    expect(existing.requests.filter(r => r.method !== "GET")).toEqual([]);
+  });
+
+  it("fails closed without setup writes when stable cannot be resolved", async () => {
+    const runtime = { ...env(), V6_WORKFLOW_TAG: "v6", V6_STABLE_ENABLED: "true" };
+    const github = new FakeGitHub();
+    github.publicWorkflowRuntimeShas.mockImplementation(async tag => {
+      if (tag === "v6-stable") throw new Error("public_workflow_ref_invalid");
+      return { refSha: "e".repeat(40), commitSha: "f".repeat(40) };
+    });
+    await expect(new GitHubSetupService(runtime, github).process(delivery()))
+      .rejects.toThrow("public_workflow_ref_invalid");
+    expect(github.requests.filter(r => r.method !== "GET")).toEqual([]);
   });
 
   it("defaults fresh installs and managed v5 reinstalls to official v6 when V6_WORKFLOW_TAG='v6'", async () => {

@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""Check package and native-review evidence before proposing stable promotion."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import tempfile
+from datetime import datetime
+from pathlib import Path
+
+import pypi_channel_publication as publication
+
+REPOSITORY = "malsabbagh/review-sensei-stable-canary"
+REPOSITORY_ID = 1492927857
+WORKFLOW = ".github/workflows/review-sensei-review.yml"
+CALLEE = "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml"
+APP = "reviewsensei[bot]"
+SHA = re.compile(r"[0-9a-f]{40}\Z")
+
+
+def api(path: str):
+    result = subprocess.run(
+        ["gh", "api", f"repos/{REPOSITORY}/{path}", "--hostname", "github.com"],
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    if len(result.stdout) > 512 * 1024:
+        raise ValueError("canary API response exceeds the evidence bound")
+    return json.loads(result.stdout)
+
+
+def github_time(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def validate_native_review(reviews, sha, expected, started, completed):
+    if not isinstance(reviews, list) or len(reviews) >= 100:
+        raise ValueError("canary review evidence is incomplete")
+    candidates = [
+        review
+        for review in reviews
+        if review.get("user", {}).get("login") == APP
+        and review.get("user", {}).get("type") == "Bot"
+        and review.get("commit_id") == sha
+        and review.get("submitted_at")
+    ]
+    if not candidates:
+        raise ValueError("no exact-head App review in canary")
+    review = max(candidates, key=lambda item: (item["submitted_at"], item["id"]))
+    if review["state"] != expected or not (
+        github_time(started)
+        <= github_time(review["submitted_at"])
+        <= github_time(completed)
+    ):
+        raise ValueError("canary verdict is wrong, incomplete, or from another run")
+    return review["id"]
+
+
+def validate_caller(run, source, tag):
+    suffix = f"refs/tags/{tag}"
+    lanes = [
+        ref
+        for ref in run.get("referenced_workflows", [])
+        if ref.get("path") in {f"{CALLEE}@{tag}", f"{CALLEE}@{suffix}"}
+    ]
+    if (
+        len(lanes) != 1
+        or lanes[0].get("sha") != source
+        or lanes[0].get("ref") != suffix
+    ):
+        raise ValueError("canary run did not call the exact immutable release runtime")
+
+
+def read_run_receipt(run):
+    with tempfile.TemporaryDirectory(prefix="reviewsensei-stable-canary-") as temp:
+        artifact = f"v6-stable-canary-packages-{run['id']}-{run['run_attempt']}"
+        subprocess.run(
+            [
+                "gh",
+                "run",
+                "download",
+                str(run["id"]),
+                "--repo",
+                REPOSITORY,
+                "--name",
+                artifact,
+                "--dir",
+                temp,
+            ],
+            capture_output=True,
+            check=True,
+            timeout=30,
+        )
+        path = Path(temp) / "publication.json"
+        if not path.is_file() or path.is_symlink() or path.stat().st_size > 128 * 1024:
+            raise ValueError("missing or malformed canary package receipt")
+        return json.loads(path.read_bytes())
+
+
+def verify_case(pr_number, run_id, expected, receipt, tag, multiplier):
+    pr = api(f"pulls/{pr_number}")
+    head = pr["head"]["sha"]
+    if (
+        not SHA.fullmatch(head)
+        or pr.get("base", {}).get("repo", {}).get("id") != REPOSITORY_ID
+        or pr.get("head", {}).get("repo", {}).get("id") != REPOSITORY_ID
+        or pr.get("base", {}).get("ref") != "main"
+        or pr.get("draft") is not False
+        or pr.get("state") != "open"
+    ):
+        raise ValueError("expected a ready same-repository synthetic canary PR")
+    files = api(f"pulls/{pr_number}/files?per_page=2")
+    if len(files) != 1 or files[0].get("filename") != "duration.py":
+        raise ValueError("canary case must change only its synthetic duration fixture")
+    additions = [
+        line[1:]
+        for line in files[0].get("patch", "").splitlines()
+        if line.startswith("+") and line[1:].strip()
+    ]
+    if (
+        additions
+        != [
+            "def hours_to_seconds(hours: int) -> int:",
+            '    """Convert whole hours to seconds."""',
+            f"    return hours * {multiplier}",
+        ]
+        or files[0].get("deletions") != 0
+    ):
+        raise ValueError("canary PR contents do not match the declared case")
+
+    run = api(f"actions/runs/{run_id}")
+    if (
+        run.get("id") != run_id
+        or run.get("repository", {}).get("id") != REPOSITORY_ID
+        or run.get("head_repository", {}).get("id") != REPOSITORY_ID
+        or run.get("event") != "pull_request"
+        or run.get("path", "").split("@", 1)[0] != WORKFLOW
+        or run.get("status") != "completed"
+        or run.get("conclusion")
+        not in ({"success"} if expected == "APPROVED" else {"success", "failure"})
+        or not any(
+            item.get("number") == pr_number and item.get("head", {}).get("sha") == head
+            for item in run.get("pull_requests", [])
+        )
+    ):
+        raise ValueError("canary run is not a completed run of the current PR head")
+    validate_caller(run, receipt["source"], tag)
+    if read_run_receipt(run) != receipt:
+        raise ValueError("canary package provenance differs from qualified publication")
+    reviews = api(f"pulls/{pr_number}/reviews?per_page=100")
+    review_id = validate_native_review(
+        reviews, head, expected, run["run_started_at"], run["updated_at"]
+    )
+    current = api(f"actions/runs/{run_id}")
+    if any(
+        current.get(key) != run.get(key)
+        for key in ("run_attempt", "updated_at", "status")
+    ):
+        raise ValueError("canary run changed while qualifying")
+    if api(f"pulls/{pr_number}")["head"]["sha"] != head:
+        raise ValueError("canary PR head changed while qualifying")
+    return {
+        "pr": pr_number,
+        "head": head,
+        "state": expected,
+        "review_id": review_id,
+        "run": run_id,
+        "attempt": run["run_attempt"],
+    }
+
+
+def qualify(receipt, clean_pr, clean_run, required_pr, required_run, *, promoted=False):
+    if (
+        receipt.get("exact_python_pair") is not True
+        or clean_pr == required_pr
+        or clean_run == required_run
+    ):
+        raise ValueError(
+            "requires an exact Python pair and two independent canary cases"
+        )
+    publication.assert_current(receipt)
+    immutable_tag = receipt["projects"]["review-sensei"]["tag"]
+    tag = "v6-stable" if promoted else immutable_tag
+    cases = [
+        verify_case(clean_pr, clean_run, "APPROVED", receipt, tag, 3600),
+        verify_case(required_pr, required_run, "CHANGES_REQUESTED", receipt, tag, 60),
+    ]
+    publication.assert_current(receipt)
+    return {"status": "PASS", "source": receipt["source"], "tag": tag, "cases": cases}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--publication", type=Path, required=True)
+    parser.add_argument("--clean-pr", type=int, required=True)
+    parser.add_argument("--clean-run", type=int, required=True)
+    parser.add_argument("--required-pr", type=int, required=True)
+    parser.add_argument("--required-run", type=int, required=True)
+    parser.add_argument("--promoted", action="store_true")
+    args = parser.parse_args()
+    if min(args.clean_pr, args.clean_run, args.required_pr, args.required_run) <= 0:
+        parser.error("canary PR and run IDs must be positive")
+    try:
+        if args.publication.stat().st_size > 128 * 1024:
+            raise ValueError("publication receipt exceeds the evidence bound")
+        receipt = json.loads(args.publication.read_bytes())
+        result = qualify(
+            receipt,
+            args.clean_pr,
+            args.clean_run,
+            args.required_pr,
+            args.required_run,
+            promoted=args.promoted,
+        )
+    except ValueError as error:
+        parser.exit(1, f"Stable canary held: {error}\n")
+    except (KeyError, TypeError, OSError, subprocess.SubprocessError):
+        parser.exit(1, "Stable canary held: invalid or unavailable GitHub evidence\n")
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()

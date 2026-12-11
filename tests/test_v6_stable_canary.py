@@ -1,0 +1,127 @@
+from __future__ import annotations
+
+import copy
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    import qualify_v6_stable_canary as canary
+finally:
+    sys.path.pop(0)
+
+SOURCE = "a" * 40
+HEAD = "b" * 40
+TAG = "v1.2.3"
+REPO = {"id": canary.REPOSITORY_ID}
+RECEIPT = {
+    "source": SOURCE,
+    "exact_python_pair": True,
+    "projects": {"review-sensei": {"tag": TAG}},
+}
+
+
+def run():
+    return {
+        "id": 41,
+        "run_attempt": 2,
+        "repository": REPO,
+        "head_repository": REPO,
+        "event": "pull_request",
+        "path": canary.WORKFLOW,
+        "status": "completed",
+        "conclusion": "success",
+        "pull_requests": [{"number": 10, "head": {"sha": HEAD}}],
+        "referenced_workflows": [
+            {"path": f"{canary.CALLEE}@{TAG}", "sha": SOURCE, "ref": "refs/tags/" + TAG}
+        ],
+        "run_started_at": "2026-12-11T10:00:00Z",
+        "updated_at": "2026-12-11T10:05:00Z",
+    }
+
+
+def review():
+    return {
+        "id": 57,
+        "user": {"login": canary.APP, "type": "Bot"},
+        "commit_id": HEAD,
+        "submitted_at": "2026-12-11T10:01:00Z",
+        "state": "APPROVED",
+    }
+
+
+def documents():
+    return {
+        "pulls/10": {
+            "head": {"sha": HEAD, "repo": REPO},
+            "base": {"repo": REPO, "ref": "main"},
+            "draft": False,
+            "state": "open",
+        },
+        "pulls/10/files?per_page=2": [
+            {
+                "filename": "duration.py",
+                "deletions": 0,
+                "patch": '@@ -1 +1,4 @@\n+def hours_to_seconds(hours: int) -> int:\n+    """Convert whole hours to seconds."""\n+    return hours * 3600',
+            }
+        ],
+        "actions/runs/41": run(),
+        "pulls/10/reviews?per_page=100": [review()],
+    }
+
+
+class StableCanaryTests(unittest.TestCase):
+    def check(self, data, published=RECEIPT):
+        with (
+            patch.object(canary, "api", side_effect=data.__getitem__),
+            patch.object(canary, "read_run_receipt", return_value=published),
+        ):
+            return canary.verify_case(10, 41, "APPROVED", RECEIPT, TAG, 3600)
+
+    def test_exact_case(self):
+        self.assertEqual(self.check(documents())["review_id"], 57)
+
+    def test_release_and_head_mismatch_are_not_accepted(self):
+        for key, value in (
+            ("sha", HEAD),
+            ("ref", "refs/tags/v6"),
+            ("path", canary.CALLEE),
+        ):
+            with self.subTest(key=key):
+                bad = documents()
+                bad["actions/runs/41"]["referenced_workflows"][0][key] = value
+                with self.assertRaisesRegex(ValueError, "immutable release"):
+                    self.check(bad)
+        bad = documents()
+        bad["pulls/10"]["head"]["sha"] = SOURCE
+        with self.assertRaisesRegex(ValueError, "current PR head"):
+            self.check(bad)
+
+    def test_stale_maintainer_or_wrong_verdict_rejected(self):
+        for change, error in (
+            ({"submitted_at": "2026-12-11T09:59:00Z"}, "another run"),
+            ({"user": {"login": "maintainer", "type": "User"}}, "App review"),
+            ({"state": "COMMENTED"}, "verdict"),
+        ):
+            with self.subTest(change=change):
+                bad = documents()
+                bad["pulls/10/reviews?per_page=100"][0].update(change)
+                with self.assertRaisesRegex(ValueError, error):
+                    self.check(bad)
+
+    def test_changed_receipt_or_wrong_case_rejected(self):
+        changed = copy.deepcopy(RECEIPT)
+        changed["source"] = HEAD
+        with self.assertRaisesRegex(ValueError, "provenance differs"):
+            self.check(documents(), changed)
+        bad = documents()
+        bad["pulls/10/files?per_page=2"][0]["patch"] += "\n+unexpected = True"
+        with self.assertRaisesRegex(ValueError, "declared case"):
+            self.check(bad)
+
+    def test_duplicate_runs_are_ineligible(self):
+        with self.assertRaisesRegex(ValueError, "independent"):
+            canary.qualify(RECEIPT, 10, 41, 11, 41)

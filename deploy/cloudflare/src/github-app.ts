@@ -2,6 +2,8 @@ import v6Contract from "../../../packages/python/review-sensei-github/src/review
 import {
   V6_ONBOARDING_PAUSED_CODE,
   V6_ONBOARDING_TAG,
+  V6_STABLE_TAG,
+  stableV6Enabled,
   configuredV6WorkflowTag,
   generateOnboardingReceipt,
   onboardingRuntimeMatches,
@@ -811,6 +813,7 @@ export class GitHubSetupService {
           publicWorkflowTag,
           onboarding === null ? undefined : { policy: onboarding, delivery },
           defaultV6Tag,
+          stableV6Enabled(this.env) && delivery.event === "installation" && delivery.action === "created",
         ),
       );
     }
@@ -902,7 +905,10 @@ export class GitHubSetupService {
     }
     const response = await this.request("GET", `${repo}/contents/${v6Contract.workflow_path}?ref=${source}`, token);
     const workflow = decodeRepositoryFile(requireSuccessful(response));
-    if (await sha256Hex(workflow) !== v6Contract.workflow_sha256) {
+    const workflowHash = await sha256Hex(workflow);
+    const stable = tag === V6_STABLE_TAG;
+    if (workflowHash !== v6Contract.workflow_sha256 &&
+        (stable || workflowHash !== v6Contract.source_only_workflow_sha256)) {
       throw new GitHubSetupError("v6_setup_runner_contract_mismatch");
     }
   }
@@ -914,6 +920,7 @@ export class GitHubSetupService {
     publicWorkflowTag: string,
     onboarding?: { policy: V6Onboarding; delivery: VerifiedDelivery },
     defaultV6Tag?: string,
+    preferStable = false,
   ): Promise<SetupResult> {
     const { branch: baseBranch, id, fork } = await this.defaultRepository(repository, installationToken);
     const selection = onboarding?.delivery.onboarding;
@@ -992,7 +999,17 @@ export class GitHubSetupService {
       baseSha = await this.defaultHeadSha(repository, installationToken, baseBranch);
       const files = await this.readSetupFiles(repository, installationToken, baseSha);
       const caller = files[SETUP_WORKFLOW_PATH];
-      if (caller === v6Caller.content) return { repository, status: "skipped_current" };
+      const stableFiles = buildV6SetupFiles(V6_STABLE_TAG);
+      if (caller === v6Caller.content || caller === stableFiles[0].content) {
+        return { repository, status: "skipped_current" };
+      }
+      if (preferStable && Object.values(files).every(content => content === null)) {
+        const runtime = await this.github.publicWorkflowRuntimeShas(V6_STABLE_TAG);
+        await this.requireV6CallerContract(V6_STABLE_TAG, stableFiles[0].content, runtime);
+        publicWorkflowTag = V6_STABLE_TAG;
+        v6Caller = stableFiles[0];
+        setupFiles = stableFiles;
+      }
       // The legacy runner switch applied only to trigger resolution. Do not
       // drop it or apply it automatically to credential-bearing v6 jobs.
       if (caller !== null && needsManualV6RunnerMigration(caller)) {
@@ -1018,7 +1035,7 @@ export class GitHubSetupService {
           }
           setupFiles = v6SetupFiles;
         }
-      } else {
+      } else if (publicWorkflowTag !== V6_STABLE_TAG) {
         setupFiles = v6SetupFiles;
       }
     } else {

@@ -1157,3 +1157,37 @@ unsigned/lightweight/moved tags, unmerged source, missing/expired/duplicate
 artifacts, byte tampering/symlinks, retries and newer-release supersession.
 The first live tag/deployment remains a release-owner gate after this PR merges;
 a PR test run must not dispatch Pages or create a release as a smoke test.
+
+
+## Published-only V6 stable channel
+
+`v6` remains the signed, source-built channel. Qualify the latest eligible main
+commit with the existing v6 candidate gate independently of packages. Existing
+installations stay on that channel unless an operator explicitly migrates them.
+
+`v6-stable` must not be moved to a source that lacks **both** exact published
+wheels. A hosted-only Python release that pins an older core is valid for the
+existing package channel, but is not eligible for stable. The stable loader
+checks both immutable release tags, exact PyPI identities, digests, publisher
+attempts and signatures. No source build, registry version fallback, or
+mixed-source pair is accepted. Third-party dependencies install as wheels only.
+
+The **Qualify ReviewSensei stable release** workflow triggers after successful
+Python publisher runs. Its normal artifact is package preflight, not permission
+to move a tag. Do not promote until the immutable candidate passes both native
+review cases in [the public stable canary](https://github.com/malsabbagh/review-sensei-stable-canary).
+Use the signed core release tag in the canary caller for pre-promotion runs.
+Open the clean and required-fix synthetic fixture PRs from the same base. Supply
+both PR and Actions run IDs when dispatching the qualification workflow to get
+`stable-canary-proof.json`. The proof binds the current heads, exact reusable
+workflow commit, identical verified package receipt, and the App's two verdicts.
+After moving the signed stable ref, repeat via `@v6-stable` and validate in
+promoted mode. An earlier successful preflight alone is not a live canary result.
+
+The Worker flags are deliberately not enabled by this change.
+`V6_STABLE_QUALIFICATION_ENABLED=true` admits immutable candidates only from the
+fixed public canary repository ID. `V6_STABLE_ENABLED=true` enables stable for
+fresh App installs under the GA V6 configuration, after the signed stable ref
+passes qualification. It does not rewrite existing callers or replace any
+explicit pilot or enrollment binding. Only the protected release operator should
+enable flags or move a signed channel ref.

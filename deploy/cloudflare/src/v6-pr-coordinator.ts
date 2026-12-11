@@ -1,4 +1,4 @@
-import { V6_ONBOARDING_TAG, onboardingRuntimeMatches, requireV6Admission, v6RollbackRepositories, verifyOnboardingEventRef } from "./v6-onboarding";
+import { V6_ONBOARDING_TAG, V6_STABLE_TAG, V6_ONBOARDING_WORKFLOW, stableV6Enabled, stableV6CandidateTag, onboardingRuntimeMatches, requireV6Admission, v6RollbackRepositories, verifyOnboardingEventRef } from "./v6-onboarding";
 import { DurableObject } from "cloudflare:workers";
 import { brokerDiagnostic } from "./broker-diagnostics";
 import type { BrokerDispatchControl } from "./broker-dispatch-control";
@@ -1775,6 +1775,20 @@ export class V6PrCoordinatorEngine {
         claims.job_workflow_sha !== runtime.commitSha &&
         claims.job_workflow_sha !== runtime.refSha
       ) {
+        throw new Error("v6_lease_unauthorized_tuple");
+      }
+      return;
+    }
+
+    const stableRef = `${PUBLIC_REPOSITORY}/${V6_ONBOARDING_WORKFLOW}@refs/tags/${V6_STABLE_TAG}`;
+    const candidateTag = stableV6CandidateTag(env, claims);
+    if (claims.job_workflow_ref === stableRef || candidateTag !== null) {
+      if (candidateTag === null && !stableV6Enabled(env)) {
+        throw new Error("v6_lease_unauthorized_tuple");
+      }
+      const runtime = await this.provider.workflowRuntimeShas(candidateTag ?? V6_STABLE_TAG);
+      if (runtime.refSha === runtime.commitSha ||
+          (claims.job_workflow_sha !== runtime.commitSha && claims.job_workflow_sha !== runtime.refSha)) {
         throw new Error("v6_lease_unauthorized_tuple");
       }
       return;

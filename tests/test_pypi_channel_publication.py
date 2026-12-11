@@ -186,6 +186,70 @@ class PublicationTests(unittest.TestCase):
     def qualify(self, name="accepted"):
         return publication.qualify(SOURCE, "1.2.3", "0.3.1", self.root / name)
 
+    def qualify_stable(self):
+        return publication.qualify(
+            SOURCE, "1.2.3", "0.3.1", self.root / "stable", require_exact_pair=True
+        )
+
+    def test_stable_qualifies_only_exact_pair_without_split_source_proof(self):
+        with patch.object(
+            publication, "core_installation", side_effect=AssertionError("split proof")
+        ):
+            receipt = self.qualify_stable()
+        self.assertIs(receipt["exact_python_pair"], True)
+        self.assertTrue(
+            all(p["source"] == SOURCE for p in receipt["projects"].values())
+        )
+        self.assertNotIn("core_equivalence", receipt)
+        self.assertNotIn("core_installation", receipt)
+        self.verify.assert_called_once()
+
+    def test_stable_runtime_fetches_only_wheels_and_requires_exact_mode(self):
+        with self.assertRaisesRegex(ValueError, "requires the exact"):
+            publication.qualify(
+                SOURCE, "1.2.3", "0.3.1", self.root / "wrong", wheels_only=True
+            )
+        output = self.root / "stable-wheels"
+        publication.qualify(
+            SOURCE,
+            "1.2.3",
+            "0.3.1",
+            output,
+            require_exact_pair=True,
+            wheels_only=True,
+        )
+        plan = json.loads((output / "verification-plan.json").read_text())
+        self.assertEqual(len(plan), 2)
+        self.assertTrue(all(p["artifact"].endswith(".whl") for p in plan))
+        self.assertFalse(list(output.glob("*.tar.gz")))
+        self.assertFalse(any(".tar.gz" in url for url in self.reads))
+
+    def test_stable_rejects_older_valid_core_before_registry_or_verifier(self):
+        with patch.object(
+            publication,
+            "signed_release",
+            side_effect=[(OBJECT, "c" * 40), (OBJECT, SOURCE)],
+        ):
+            with self.assertRaisesRegex(ValueError, "exact source"):
+                self.qualify_stable()
+        self.assertEqual(self.reads, [])
+        self.verify.assert_not_called()
+
+    def test_stable_recheck_rejects_missing_mismatched_or_split_source(self):
+        receipt = self.qualify_stable()
+        for source in (None, "c" * 40):
+            changed = copy.deepcopy(receipt)
+            core = changed["projects"]["review-sensei"]
+            if source is None:
+                del core["source"]
+            else:
+                core["source"] = source
+            with self.assertRaisesRegex(ValueError, "exact source"):
+                publication.assert_current(changed)
+        receipt["core_equivalence"] = {}
+        with self.assertRaisesRegex(ValueError, "split-source proof"):
+            publication.assert_current(receipt)
+
     def test_verified_python_jobs_and_all_four_artifacts_qualify_independently_of_npm(
         self,
     ):

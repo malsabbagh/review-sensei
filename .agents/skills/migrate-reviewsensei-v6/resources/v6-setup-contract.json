@@ -1,6 +1,7 @@
 {
   "workflow_path": ".github/workflows/review-sensei-v6.yml",
-  "workflow_sha256": "dd10a555105b6e5b2b57c050818fb83f47f9546f1e93b1f719ab64f2d1f808b9",
+  "workflow_sha256": "0ec63ec48a98fbe267d51ee78e5cad63a262be03d31c3ccc0a5a56ce84a4f9b5",
+  "source_only_workflow_sha256": "dd10a555105b6e5b2b57c050818fb83f47f9546f1e93b1f719ab64f2d1f808b9",
   "caller_sha256": "5a998a6413429999db474ef2c390a26ffbe6dc888d8ab93a20a8c081c3cda499",
   "managed_predecessors": {
     "review-sensei-review.yml": "1e2384242e4e43ee78d4eab5261808648ee476a5666e0c28a5bef2c20e24bac3",

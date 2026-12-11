@@ -122,6 +122,7 @@ jobs:
       - name: Bind the event and choose the configured analysis runner
         id: entry
         env:
+          REVIEW_SENSEI_WORKFLOW_REF: ${{ job.workflow_ref }}
           GITHUB_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ inputs.repository }}
           REPOSITORY_ID: ${{ inputs.repository_id }}
@@ -139,9 +140,24 @@ jobs:
           [[ "$policy" =~ ^[0-9a-f]{40}$ ]]
           echo "policy=$policy" >> "$GITHUB_OUTPUT"
           cd "$RUNNER_TEMP"
-          python -m venv "$RUNNER_TEMP/v6-plan"
           python_bin="$RUNNER_TEMP/v6-plan/bin/python"
-          "$python_bin" -m pip install "$GITHUB_WORKSPACE/v6-source" "$GITHUB_WORKSPACE/v6-source/packages/python/review-sensei-github"
+          if [[ "$REVIEW_SENSEI_WORKFLOW_REF" != malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@?* ]]; then
+            echo '::error::unexpected v6 reusable workflow reference' >&2
+            exit 1
+          fi
+          stable_release_ref='^malsabbagh/review-sensei/\.github/workflows/review-sensei-v6\.yml@refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if [[ "$REVIEW_SENSEI_WORKFLOW_REF" == "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/v6-stable" ]] ||
+             [[ "$GITHUB_REPOSITORY" == "malsabbagh/review-sensei-stable-canary" &&
+                "$GITHUB_REPOSITORY_ID" == "1492927857" &&
+                "$REVIEW_SENSEI_WORKFLOW_REF" =~ $stable_release_ref ]]; then
+            source="$GITHUB_WORKSPACE/v6-source"
+            commit="$(git -C "$source" rev-parse HEAD)"
+            bash "$source/scripts/install_v6_stable_runner.sh" "$commit" "$source" \
+              "$RUNNER_TEMP/v6-plan" "$RUNNER_TEMP/review-sensei-stable-plan-wheels"
+          else
+            python -m venv "$RUNNER_TEMP/v6-plan"
+            "$python_bin" -m pip install "$GITHUB_WORKSPACE/v6-source" "$GITHUB_WORKSPACE/v6-source/packages/python/review-sensei-github"
+          fi
           "$python_bin" -I -m review_sensei_github.v6_workflow_event
 
   v6:
@@ -215,8 +231,11 @@ jobs:
           python-version: '3.11'
 
       - name: Install ReviewSensei v6 runner
+        id: runner-install
         env:
           REVIEW_SENSEI_WORKFLOW_SHA: ${{ job.workflow_sha }}
+          REVIEW_SENSEI_WORKFLOW_REF: ${{ job.workflow_ref }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           if [[ ! "$REVIEW_SENSEI_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
@@ -243,6 +262,21 @@ jobs:
           mkdir -p "$src_checkout"
           git --git-dir="$source_dir" archive "$workflow_commit" | tar -x -C "$src_checkout"
           wheel_dir="$RUNNER_TEMP/review-sensei-v6-wheels"
+          if [[ "$REVIEW_SENSEI_WORKFLOW_REF" != malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@?* ]]; then
+            echo '::error::unexpected v6 reusable workflow reference' >&2
+            exit 1
+          fi
+          stable_release_ref='^malsabbagh/review-sensei/\.github/workflows/review-sensei-v6\.yml@refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if [[ "$REVIEW_SENSEI_WORKFLOW_REF" == "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/v6-stable" ]] ||
+             [[ "$GITHUB_REPOSITORY" == "malsabbagh/review-sensei-stable-canary" &&
+                "$GITHUB_REPOSITORY_ID" == "1492927857" &&
+                "$REVIEW_SENSEI_WORKFLOW_REF" =~ $stable_release_ref ]]; then
+            bash "$src_checkout/scripts/install_v6_stable_runner.sh" "$workflow_commit" "$src_checkout" \
+              "$RUNNER_TEMP/review-sensei-v6-venv" "$wheel_dir"
+            "$RUNNER_TEMP/review-sensei-v6-venv/bin/review-sensei-github" v6-run --help >/dev/null
+            echo "verified_published_pair=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           rm -rf "$wheel_dir"
           mkdir -p "$wheel_dir"
           python -I -m venv "$RUNNER_TEMP/review-sensei-v6-venv"
@@ -323,9 +357,20 @@ jobs:
           fi
           "$RUNNER_TEMP/review-sensei-v6-venv/bin/review-sensei-github" "${args[@]}"
 
+      - name: Retain canary package receipt
+        if: >-
+          always() && !cancelled() && steps.runner-install.outputs.verified_published_pair == 'true' &&
+          github.repository == 'malsabbagh/review-sensei-stable-canary' && github.repository_id == '1492927857'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: v6-stable-canary-packages-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/review-sensei-v6-wheels/publication.json
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Upload diagnostics artifact
         if: always() && !cancelled() && needs.plan.outputs.artifacts == 'diagnostics'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: review-sensei-diagnostics
           path: ${{ runner.temp }}/v6-outcome.json
