@@ -141,11 +141,14 @@ invalidate the targeted evidence policy identity. Unchanged-source lookup
 follows its separate trusted-base symbol policy. The approved index stays in
 memory for the run. Each follow-up renders the selected evidence within its
 batch limits and charges it against the original aggregate budget.
-If a requested full sibling does not fit, the runner can send exact hunks
-or split a large hunk only at original line boundaries. Every fragment keeps
-the assigned reference and required context. An indivisible line or exhausted
-budget leaves the relationship pending; a fragment never substitutes for
-the full requested evidence.
+Independent scope requests can go in separate batches. When two completed
+primary batches request the same sibling for their own assigned reference
+hunks, the runner keeps the exact origin of each request instead of requiring
+both sets of reference hunks in one request. Every request keeps its full
+approved companion evidence. A single relationship that requires the whole
+sibling or an explicitly requested whole reference stays pending if it
+cannot fit. Clean answers on separate fragments cannot settle that request.
+The model's `kind` label does not certify independence.
 
 A denied request permits one correction within the original batch allowance.
 The model preserves every approved path-only request as a whole diff and keeps

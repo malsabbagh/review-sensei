@@ -6,9 +6,11 @@ import difflib
 import hashlib
 import io
 import json
+import tempfile
 import unittest
 from dataclasses import replace
 from functools import partial
+from pathlib import Path
 from unittest.mock import patch
 
 from review_sensei_github import v6_fresh_analysis, v6_pilot_runner
@@ -42,6 +44,7 @@ from review_sensei.models import (
     ReviewLensContext,
     ReviewRequest,
 )
+from review_sensei.outcomes import ResourceBudget
 from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.review_decision_evidence import (
     PinnedEvidenceExcerpt,
@@ -56,6 +59,7 @@ from review_sensei.scope import (
 )
 from review_sensei.service import ReviewService
 from review_sensei.validation import DEFAULT_TOTAL_WORK_BUDGET
+from review_sensei.work_recovery import WorkRecoveryStore
 from tests.qualify_v6_installed_convergence import POLICY
 from tests.test_service import FakeProvider
 from tests.test_v6_wave2b_integration import BASE_SHA, HEAD_A, _Wave2BHarness
@@ -1430,6 +1434,116 @@ class TargetedInventoryTests(unittest.TestCase):
         )
         self.assertNotIn("Permitted literal changed paths", bridged[1])
         self.assertNotEqual("COMPANION_0" in bridged[0], "COMPANION_0" in bridged[2])
+
+    def _exercise_independent_origin_scopes(
+        self, *, whole_reference: bool, max_calls: int = 4
+    ):
+        snapshot = EvidenceSnapshot("org/repo", 1, BASE_SHA, HEAD_A)
+        diff = patch_diff(
+            "reference.py",
+            '@@ -1 +1 @@\n-old a\n+ORIGIN_A="' + "a" * 5000 + '"\n'
+            '@@ -100 +100 @@\n-old b\n+ORIGIN_B="' + "b" * 5000 + '"\n',
+        )
+        companion = patch_diff(
+            "helper.py",
+            '@@ -10 +10 @@\n-old first\n+COMPANION_FIRST="' + "s" * 500 + '"\n'
+            '@@ -30 +30 @@\n-old second\n+COMPANION_SECOND="' + "v" * 500 + '"\n',
+        )
+        supplied = TargetedDiffEvidence(
+            snapshot,
+            {
+                item.canonical_path: EvidenceRecord.from_diff_record(item, snapshot)
+                for text in (diff, companion)
+                for item in analyze_diff(text).file_records
+                if item.canonical_path is not None
+            },
+        )
+        requests = []
+        capacity = 15_500
+
+        def opener(raw_request, **kwargs):
+            self.assertLessEqual(len(raw_request.data), capacity)
+            prompt = json.loads(raw_request.data)["prompt"]
+            self.assertNotEqual("+ORIGIN_A" in prompt, "+ORIGIN_B" in prompt)
+            bridge = "Targeted diff evidence for the final context wave." in prompt
+            requests.append((bridge, "+ORIGIN_A" in prompt))
+            result = {"summary": "Reviewed the assigned origin.", "comments": []}
+            if bridge:
+                self.assertIn("+COMPANION_FIRST", prompt)
+                self.assertIn("+COMPANION_SECOND", prompt)
+            else:
+                self.assertNotIn("+COMPANION_FIRST", prompt)
+                result["context_requests"] = [
+                    {
+                        "reference": "reference.py",
+                        "kind": "discovery",
+                        "required_paths": (
+                            ["reference.py", "helper.py"]
+                            if whole_reference
+                            else ["helper.py"]
+                        ),
+                        "reason": "Compare the assigned edit with the helper contract.",
+                    }
+                ]
+            return io.BytesIO(json.dumps({"response": json.dumps(result)}).encode())
+
+        request = ReviewRequest(
+            diff=diff,
+            repository="org/repo",
+            pull_request_number=1,
+            base_sha=BASE_SHA,
+            head_sha=HEAD_A,
+            decision_whole_diff_paths=(),
+            targeted_diff_evidence=supplied,
+            orchestrate_large_changes=True,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+
+            def run():
+                service = ReviewService(
+                    OllamaProvider(opener=opener),
+                    budget=ResourceBudget.create(max_provider_calls=max_calls),
+                    work_budgets=ReviewWorkBudgets(
+                        mode="unified", batch_prompt_bytes=capacity
+                    ),
+                )
+                return service.run(
+                    request,
+                    work_recovery=WorkRecoveryStore(
+                        Path(directory), key=b"k" * 32, artifacts="diagnostics"
+                    ),
+                )
+
+            first = run()
+            sent = list(requests)
+            replay = run()
+        self.assertEqual(requests, sent)
+        self.assertEqual(first.result, replay.result)
+        self.assertEqual(sent[:2], [(False, True), (False, False)])
+        if whole_reference:
+            self.assertEqual((first.outcome.status, len(sent)), ("partial", 2))
+            self.assertIn(
+                "mandatory-context-and-evidence-oversized", first.pending_reasons
+            )
+            self.assertIn("scope-expansion-pending", first.pending_reasons)
+        elif max_calls == 3:
+            self.assertEqual((first.outcome.status, len(sent)), ("partial", 3))
+            self.assertIn("provider_call_limit", first.pending_reasons)
+            self.assertIn("scope-expansion-pending", first.pending_reasons)
+            self.assertFalse(first.result.coverage.fully_reviewed)
+        else:
+            self.assertEqual((first.outcome.status, len(sent)), ("reviewed", 4))
+            self.assertEqual(set(sent[2:]), {(True, True), (True, False)})
+            self.assertTrue(first.result.coverage.fully_reviewed)
+
+    def test_targeted_scopes_from_separate_owned_batches_stay_independent(self):
+        self._exercise_independent_origin_scopes(whole_reference=False)
+
+    def test_identical_whole_reference_scopes_never_shrink_to_assigned_hunks(self):
+        self._exercise_independent_origin_scopes(whole_reference=True)
+
+    def test_incomplete_independent_origin_never_earns_complete_coverage(self):
+        self._exercise_independent_origin_scopes(whole_reference=False, max_calls=3)
 
     def test_oversized_joint_sibling_diff_holds_before_isolated_calls(self) -> None:
         snapshot = EvidenceSnapshot("org/repo", 1, BASE_SHA, HEAD_A)

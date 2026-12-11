@@ -733,6 +733,7 @@ def discover(
             )
         admissions: dict[str, PromptContextAdmission] = {}
         bridge_scopes: dict[str, ContextRequest] = {}
+        bridge_anchors: dict[str, tuple[EvidenceRecord, ...]] = {}
         excerpts: dict[RequestedHeadRange, PinnedEvidenceExcerpt] = {}
 
         def range_available(selector: RequestedHeadRange) -> bool:
@@ -1127,13 +1128,20 @@ def discover(
             execution.attempt_accounting_complete
             and execution.response_bytes_reserved == 0
         )
-        scope_origins: dict[ContextRequest, list[EvidenceRecord]] = {}
+        scope_origins: dict[
+            ContextRequest, list[tuple[str, tuple[EvidenceRecord, ...]]]
+        ] = {}
         for completed in execution.completed:
             for scope in completed.value.context_requests:
-                scope_origins.setdefault(scope, []).extend(
-                    record
-                    for record in completed.batch.records
-                    if record.path == scope.reference
+                scope_origins.setdefault(scope, []).append(
+                    (
+                        completed.batch.batch_id,
+                        tuple(
+                            record
+                            for record in completed.batch.records
+                            if record.path == scope.reference
+                        ),
+                    )
                 )
         scopes = tuple(scope_origins)
         bridge_pending = []
@@ -1173,7 +1181,34 @@ def discover(
 
                 bridge_requirements = []
                 bridge_records = {}
-                for scope in scopes:
+                scoped_origins: list[
+                    tuple[str, ContextRequest, tuple[EvidenceRecord, ...]]
+                ] = []
+                for scope, origins in scope_origins.items():
+                    identity = "bridge:" + evidence_digest(scope.to_dict())
+                    if (
+                        targeted is not None
+                        and len(origins) > 1
+                        and scope.reference not in scope.required_paths
+                    ):
+                        # Each originating batch owns its assigned reference bytes.
+                        # Equal model requests do not impose unrelated anchors on
+                        # one another. Keep every requested companion together.
+                        scoped_origins.extend(
+                            (f"{identity}:origin:{origin}", scope, anchor)
+                            for origin, anchor in origins
+                        )
+                    else:
+                        scoped_origins.append(
+                            (
+                                identity,
+                                scope,
+                                tuple(
+                                    record for _, group in origins for record in group
+                                ),
+                            )
+                        )
+                for identity, scope, anchors in scoped_origins:
                     paths = tuple(sorted({scope.reference, *scope.required_paths}))
                     if len(paths) > 8:
                         bridge_pending.append(scope)
@@ -1187,7 +1222,7 @@ def discover(
                             and path not in scope.required_paths
                         )
                         if assigned_reference:
-                            related = scope_origins[scope]
+                            related = anchors
                         else:
                             companion = whole_records.get(path)
                             if (
@@ -1199,7 +1234,7 @@ def discover(
                                 )
                             ):
                                 companion = assigned_records.get(path)
-                            related = [companion] if companion is not None else []
+                            related = (companion,) if companion is not None else ()
                         if not related or (
                             not assigned_reference
                             and any(not record.complete for record in related)
@@ -1230,15 +1265,16 @@ def discover(
                                 break
                             excerpts[selector] = excerpt
                     bridge_records.update(scope_records)
-                    identity = "bridge:" + evidence_digest(scope.to_dict())
                     bridge_scopes[identity] = scope
+                    bridge_anchors[identity] = anchors
                     bridge_requirements.append(
                         WorkRequirement(identity, tuple(dict.fromkeys(keys)))
                     )
                 owned_ids = {
                     record.evidence_id
                     for origins in scope_origins.values()
-                    for record in origins
+                    for _, anchors in origins
+                    for record in anchors
                 }
                 if targeted is not None and not _targeted_work_fits(
                     analysis,
@@ -1298,7 +1334,7 @@ def discover(
                         anchors = [
                             record
                             for key in batch.requirement_ids
-                            for record in scope_origins[bridge_scopes[key]]
+                            for record in bridge_anchors[key]
                         ]
                         expanded_ref_paths = {
                             bridge_scopes[key].reference
