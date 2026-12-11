@@ -139,7 +139,7 @@ def validate_decision_receipt(value: object) -> None:
     )
     if legacy_bound:
         fields.update((*LEGACY_COMPLETENESS_FIELDS, "unprocessed_reasons"))
-        if LEGACY_CLAIMS in value:
+        if isinstance(value, Mapping) and LEGACY_CLAIMS in value:
             fields.add(LEGACY_CLAIMS)
     if v2:
         fields.update(

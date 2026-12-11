@@ -2494,7 +2494,7 @@ def _merge_decision_passes(
                 break
             source_rows.update(zip(claims, rows, strict=True))
         merged_claims = [finding_instance_fingerprint(c) for c in merged_comments]
-        claims = (
+        rebound_claims = (
             merged_claims
             if len(merged_claims) == len(candidates) == len(source_rows)
             and len(set(merged_claims)) == len(merged_claims)
@@ -2508,7 +2508,7 @@ def _merge_decision_passes(
         return with_legacy_completeness(
             merged_dp,
             head_sha=head_sha,
-            claims=claims,
+            claims=rebound_claims,
             primary_complete=all(
                 dp["primary_complete"] is True for dp in decision_passes
             ),
