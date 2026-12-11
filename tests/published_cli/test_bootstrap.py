@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -77,6 +78,33 @@ class BootstrapContracts(unittest.TestCase):
                 )
         with self.assertRaisesRegex(argparse.ArgumentTypeError, "exact X.Y.Z"):
             expected_review_deadline_ceiling("0.9", called_source=True)
+
+    def test_called_source_deadline_reaches_wheel_check_in_both_suites(self):
+        # Exercise each real parser, stopping at the first package lookup so
+        # this bootstrap test never needs to install or execute a wheel.
+        for suite in ("qualify", "seam_boundaries"):
+            with self.subTest(suite=suite), tempfile.TemporaryDirectory() as directory:
+                script = Path(__file__).with_name(suite + ".py")
+                argv = [
+                    str(script),
+                    "--expected-version",
+                    "0.9.3",
+                    "--review-deadline-ceiling-seconds",
+                    "1800",
+                    "--report",
+                    directory,
+                ]
+                if suite == "qualify":
+                    argv += ["--expected-github-version", "0.3.38"]
+                with (
+                    patch.object(sys, "argv", argv),
+                    patch(
+                        "importlib.metadata.version", side_effect=LookupError
+                    ) as lookup,
+                    self.assertRaises(LookupError),
+                ):
+                    runpy.run_path(str(script), run_name="__main__")
+                lookup.assert_called_once_with("review-sensei")
 
     def test_standalone_deadline_suites_reject_invalid_contracts_before_loading_wheels(
         self,

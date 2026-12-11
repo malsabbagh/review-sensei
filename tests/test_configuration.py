@@ -1065,7 +1065,13 @@ class RaisedResourceCeilingTests(unittest.TestCase):
         self.assertEqual((work.max_chunks, work.max_provider_calls), (8, 8))
 
     def test_calls_chunks_and_deadline_may_rise_to_their_ceilings_only(self):
-        ResourceBudget.create(max_provider_calls=64, timeout_ms=1_800_000)
+        for timeout_ms in (600_000, 900_000, 900_001, 1_800_000):
+            with self.subTest(timeout_ms=timeout_ms):
+                budget = ResourceBudget.create(
+                    max_provider_calls=64, timeout_ms=timeout_ms
+                )
+                self.assertEqual(budget.timeout_ms, timeout_ms)
+                budget.validate_against_limits()
         TotalWorkBudget(max_chunks=64, max_provider_calls=64)
         for overrides in ({"max_provider_calls": 65}, {"timeout_ms": 1_800_001}):
             with self.subTest(overrides=overrides), self.assertRaises(ReviewInputError):
