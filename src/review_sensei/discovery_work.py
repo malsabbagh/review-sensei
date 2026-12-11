@@ -1179,45 +1179,63 @@ def discover(
                                 sibling_chunks.append(sib)
                                 continue
                             file_rec = sib.analysis.file_records[0]
-                            if len(file_rec.hunks) <= 1:
+                            if not file_rec.hunks:
                                 splittable = False
                                 break
+
+                            def as_chunk(hunks: tuple[DiffHunk, ...]) -> EvidenceRecord:
+                                return replace(
+                                    EvidenceRecord.from_diff_record(
+                                        _slice_record(file_rec, hunks), snapshot
+                                    ),
+                                    provenance="discovery-hunk",
+                                    supplied_complete=False,
+                                )
+
                             cur_hunks: list[DiffHunk] = []
                             cur_rec: EvidenceRecord | None = None
                             for hunk in file_rec.hunks:
                                 trial_hunks = (*cur_hunks, hunk)
-                                sliced = _slice_record(file_rec, trial_hunks)
-                                trial_rec = replace(
-                                    EvidenceRecord.from_diff_record(sliced, snapshot),
-                                    provenance="discovery-hunk",
-                                    supplied_complete=False,
-                                )
+                                trial_rec = as_chunk(trial_hunks)
                                 if _bridge_part_fits(
                                     req.identity, (*base_records, trial_rec)
                                 ):
                                     cur_hunks = list(trial_hunks)
                                     cur_rec = trial_rec
-                                elif cur_rec is not None:
+                                    continue
+                                if cur_rec is not None:
                                     sibling_chunks.append(cur_rec)
-                                    single_sliced = _slice_record(file_rec, (hunk,))
-                                    single_rec = replace(
-                                        EvidenceRecord.from_diff_record(
-                                            single_sliced, snapshot
-                                        ),
-                                        provenance="discovery-hunk",
-                                        supplied_complete=False,
-                                    )
-                                    if not _bridge_part_fits(
+                                    # That complete chunk is already retained; any
+                                    # subsequent segment starts a fresh chunk.
+                                    cur_hunks = []
+                                    cur_rec = None
+                                    single_rec = as_chunk((hunk,))
+                                    if _bridge_part_fits(
                                         req.identity, (*base_records, single_rec)
                                     ):
-                                        splittable = False
-                                        cur_rec = None
-                                        break
-                                    cur_hunks = [hunk]
-                                    cur_rec = single_rec
-                                else:
+                                        cur_hunks = [hunk]
+                                        cur_rec = single_rec
+                                        continue
+
+                                # The requested full sibling remains an atomic
+                                # obligation. Try lossless line-boundary segments,
+                                # but replace it only if every segment is admitted.
+                                unadmitted: dict[str, str] = {}
+                                segments = subdivide_hunk(
+                                    file_rec,
+                                    hunk,
+                                    snapshot,
+                                    admit=lambda part: _bridge_part_fits(
+                                        req.identity, (*base_records, part)
+                                    ),
+                                    before_probe=check_deadline,
+                                    allowance=subdivision_allowance,
+                                    unadmitted_reasons=unadmitted,
+                                )
+                                if not segments or unadmitted:
                                     splittable = False
                                     break
+                                sibling_chunks.extend(segments)
                             if not splittable:
                                 break
                             if cur_rec is not None:
