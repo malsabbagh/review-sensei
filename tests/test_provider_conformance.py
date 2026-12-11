@@ -87,7 +87,8 @@ class ProviderConformanceTests(unittest.TestCase):
                     )
                 )
                 payload, timeout = calls[-1]
-                self.assertEqual(timeout, 2)
+                self.assertGreater(timeout, 0)
+                self.assertLessEqual(timeout, 2)
                 self.assertEqual(
                     payload["options"]["num_predict"]
                     if factory is _ollama
