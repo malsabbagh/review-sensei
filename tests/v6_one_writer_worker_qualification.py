@@ -704,6 +704,14 @@ def _build_offline_venv_and_install(
             "RUNNER_TEMP": str(runner_temp),
             "GITHUB_STEP_SUMMARY": str(install_step_summary),
             "REVIEW_SENSEI_WORKFLOW_SHA": commit_sha,
+            # Simulate the GitHub-provided reusable workflow identity. This
+            # fixture qualifies ordinary source-built v6, not the stable lane.
+            "REVIEW_SENSEI_WORKFLOW_REF": (
+                "malsabbagh/review-sensei/.github/workflows/"
+                "review-sensei-v6.yml@refs/tags/v6"
+            ),
+            "GITHUB_REPOSITORY": REPO_FULL,
+            "GITHUB_REPOSITORY_ID": str(REPO_ID),
             "GIT_CONFIG_COUNT": "1",
             "GIT_CONFIG_KEY_0": f"url.{git_origin.resolve().as_uri()}.insteadOf",
             "GIT_CONFIG_VALUE_0": "https://github.com/malsabbagh/review-sensei.git",
