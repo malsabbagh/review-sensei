@@ -35,8 +35,18 @@ README = ROOT / "README.md"
 INSTALLATION = ROOT / "docs" / "installation.md"
 PUBLIC_CONTRACTS = ROOT / "docs" / "public-contracts.md"
 GETTING_STARTED = ROOT / "docs" / "site" / "getting-started" / "index.html"
+AGENT_SKILLS = ROOT / ".agents" / "skills"
+LOCAL_SKILL = AGENT_SKILLS / "local-reviewsensei" / "SKILL.md"
+GITHUB_SETUP = AGENT_SKILLS / "github-reviewsensei" / "references" / "setup.md"
+GITHUB_COMMANDS = AGENT_SKILLS / "github-reviewsensei" / "references" / "commands.md"
+CANONICAL_V6_CALLER = (
+    AGENT_SKILLS
+    / "migrate-reviewsensei-v6"
+    / "resources"
+    / "review-sensei-review-v6.yml"
+)
 
-FENCE = re.compile(r"^```([A-Za-z0-9_-]*)\s*$")
+FENCE = re.compile(r"^ {0,3}```([A-Za-z0-9_-]*)\s*$")
 COMMAND_BLOCK = re.compile(r'<pre class="command"[^>]*>(.*?)</pre>', re.DOTALL)
 REVIEW_SENSEI_LINE = "review-sensei "
 
@@ -123,7 +133,7 @@ def _documented_commands(path: Path, blocks):
 def _documented_command_lines():
     """Every documented ``review-sensei`` invocation, by source document."""
 
-    for path in (README, INSTALLATION, PUBLIC_CONTRACTS):
+    for path in (README, INSTALLATION, PUBLIC_CONTRACTS, LOCAL_SKILL, GITHUB_SETUP):
         for command in _documented_commands(path, _fenced_blocks(path, "bash")):
             yield path, command
     for command in _documented_commands(
@@ -135,7 +145,7 @@ def _documented_command_lines():
 def _configuration_snippets():
     """Yield (document path, snippet text) for every configuration snippet."""
 
-    for path in (README, INSTALLATION):
+    for path in (README, INSTALLATION, GITHUB_SETUP):
         for body in _fenced_blocks(path, "yaml"):
             yield path, body
     for body in _command_blocks(GETTING_STARTED):
@@ -368,6 +378,106 @@ class DocumentedCommandExecutionTests(unittest.TestCase):
             patch = (directory / "pr.patch").read_text(encoding="utf-8")
             self.assertIn("diff --git", patch)
             self.assertIn("+head", patch)
+
+
+class DocumentedV6SkillTests(unittest.TestCase):
+    def test_setup_examples_inspect_the_canonical_caller_without_mutating_it(self):
+        from review_sensei_github.cli import main as hosted_cli
+
+        examples = [
+            shlex.split(line.strip())[1:]
+            for block in _fenced_blocks(GITHUB_SETUP, "bash")
+            for line in block.splitlines()
+            if line.strip().startswith("review-sensei-github setup ")
+        ]
+        self.assertTrue(any("--check" in arguments for arguments in examples))
+        self.assertTrue(any("--diff" in arguments for arguments in examples))
+        original = CANONICAL_V6_CALLER.read_bytes()
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "review-sensei-review.yml"
+            path.write_bytes(original)
+            for arguments in examples:
+                with self.subTest(arguments=arguments):
+                    self.assertNotIn("--write", arguments)
+                    self.assertNotIn("--migrate", arguments)
+                    with (
+                        redirect_stdout(io.StringIO()) as out,
+                        redirect_stderr(io.StringIO()) as err,
+                    ):
+                        result = hosted_cli([*arguments, "--workflow-file", str(path)])
+                    self.assertEqual(result, 0, err.getvalue())
+                    if "--check" in arguments:
+                        report = json.loads(out.getvalue())
+                        self.assertTrue(report["is_current"])
+                        self.assertEqual(report["contract_version"], "v6")
+                    self.assertEqual(path.read_bytes(), original)
+
+    def test_comment_examples_route_to_current_v6_operations(self):
+        from review_sensei_github.trigger import (
+            issue_comment_requests_remaining,
+            issue_comment_requests_rescan,
+            resolve_issue_comment,
+        )
+        from review_sensei_github.v6_reassessment_target import V6ReassessmentTarget
+
+        from review_sensei.disposition import parse_maintainer_command
+
+        actor = "example-maintainer"
+        head = "0123456789abcdef0123456789abcdef01234567"
+        pull = {
+            "number": 42,
+            "head": {"sha": head, "ref": "feature"},
+            "base": {"sha": "a" * 40, "ref": "main"},
+        }
+        examples = re.findall(
+            r"`(@reviewsensei [^`\n]+)`", GITHUB_COMMANDS.read_text(encoding="utf-8")
+        )
+        operations = set()
+        for comment in examples:
+            with self.subTest(comment=comment):
+                route = resolve_issue_comment(comment, pull)
+                self.assertEqual(route.head_sha, head)
+                if issue_comment_requests_rescan(comment):
+                    expected = "rescan"
+                elif issue_comment_requests_remaining(comment):
+                    expected = "remaining"
+                else:
+                    parsed = parse_maintainer_command(
+                        comment, actor=actor, head_sha=head
+                    )
+                    self.assertIsNotNone(parsed)
+                    assert parsed is not None
+                    self.assertEqual(parsed.head_sha, head)
+                    expected = parsed.action
+                required_route = (
+                    "review" if expected in {"rescan", "remaining"} else "command"
+                )
+                self.assertEqual(route.operation, required_route)
+                operations.add(expected)
+        self.assertEqual(
+            operations,
+            {
+                "status",
+                "verify",
+                "rescan",
+                "remaining",
+                "pause",
+                "continue",
+                "accept-risk",
+            },
+        )
+        cases = [
+            block
+            for block in _fenced_blocks(GITHUB_COMMANDS, "text")
+            if block.startswith("@reviewsensei reassess finding ")
+        ]
+        self.assertEqual(len(cases), 1)
+        parsed_target = V6ReassessmentTarget.parse(cases[0])
+        self.assertIsNotNone(parsed_target)
+        assert parsed_target is not None
+        target, evidence = parsed_target
+        self.assertEqual(target.head_sha, head)
+        self.assertTrue(evidence.strip())
 
 
 if __name__ == "__main__":

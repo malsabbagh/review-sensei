@@ -52,6 +52,19 @@ the receipt and the repository to `V6_NEW_INSTALL_ONBOARDING.activations` and
 verify the fence and drain. Compare the Actions run’s head SHA with the current
 PR head on GitHub, not with the installation activation.
 
+## Manual setup for a complex V6 caller
+
+If an approved App installation does not produce a setup PR that fits your
+repository, prepare a caller from the [official V6 example](../.agents/skills/migrate-reviewsensei-v6/resources/review-sensei-review-v6.yml)
+in a normal setup PR. Keep the reusable call, trusted policy, same-repository
+non-draft guard, named secrets, and OIDC permissions. A manual caller does
+not install the App or bypass coordinator admission. Use only declared
+inputs; `with.hosted_runner` takes one trusted Linux runner label for the
+planner and hosted review, not a provider or a replacement for the local
+Ollama runner labels. See the
+[GitHub setup skill](../.agents/skills/github-reviewsensei/references/setup.md)
+for the exact checks, owner actions, and first-review smoke procedure.
+
 ## From npm (launcher)
 
 Node.js 22+ is required. The launcher introduced by this change is a thin, shell-free
