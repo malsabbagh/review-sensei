@@ -175,6 +175,8 @@ def verify_legacy_settlement_binding(
     if not final_rows:
         return False
     planned = {b["batch_id"]: tuple(b["primary_hunk_ids"]) for b in plan.batches}
+    if len(planned) != len(plan.batches) or not all(planned.values()):
+        return False
     all_hunks = [h for hunks in planned.values() for h in hunks]
     if len(set(all_hunks)) != len(all_hunks) or proof.get(
         "coverage_sha256"

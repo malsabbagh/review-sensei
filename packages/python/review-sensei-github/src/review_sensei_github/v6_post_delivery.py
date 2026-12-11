@@ -3672,7 +3672,9 @@ def run_v6_post_delivery(
                 diagnostics.append(approval_evidence_diagnostic)
             cleared = replace(cleared, review_status="incomplete")
         if (
-            legacy_settlement_authenticated
+            outcome_status == "completed"
+            and allow_check_and_approval
+            and legacy_settlement_authenticated
             and current_binding is not None
             and current_binding.base_sha
             and approval_evidence_diagnostic is None
