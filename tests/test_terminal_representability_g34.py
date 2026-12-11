@@ -9,7 +9,7 @@ import sys
 import tempfile
 import unittest
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -1763,7 +1763,19 @@ class TerminalRepresentabilityG34Tests(unittest.TestCase):
                     enable_disposition_snapshot_writes=True,
                     evidence_budget=replay_budget,
                 )
-                self.assertEqual(replay_ledger.load(IDENTITY).record, rec)
+                self.assertEqual(
+                    replay_ledger.load(IDENTITY, now=fixed_now).record, rec
+                )
+                expiry = datetime.fromisoformat(rec.expires_at.replace("Z", "+00:00"))
+                self.assertEqual(
+                    replay_ledger.load(
+                        IDENTITY, now=expiry - timedelta(seconds=1)
+                    ).record,
+                    rec,
+                )
+                self.assertEqual(
+                    replay_ledger.load(IDENTITY, now=expiry).status, "expired"
+                )
                 real_rec, real_res = apply_session_command(
                     replay_ledger,
                     IDENTITY,
