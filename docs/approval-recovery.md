@@ -349,6 +349,8 @@ reviewed hunk and exact candidate instance. Each remaining human question must
 have an explicit, durably recorded exact-head disposition on its own instance.
 A shared lifecycle fingerprint and a deferred finding do not stand in for that
 proof. Missing, unavailable, stale, changed, or unassessed results still hold.
+If exact candidate digests do not fit, the runner retains the diagnostic
+reasons when possible. Reasons alone cannot settle a human-only hold.
 The approval projection does not rewrite the saved partial review or its
 Decision evidence and does not bypass normal required findings or thread gates.
 Legacy results created by older runners do not contain this proof. After a

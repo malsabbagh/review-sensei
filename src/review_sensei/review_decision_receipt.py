@@ -94,7 +94,7 @@ def with_legacy_completeness(
     # The optional proof must not evict either the base receipt or diagnostic.
     if claims and len(claims) == len(candidates) and len(set(claims)) == len(claims):
         bound = {**diagnostic, LEGACY_CLAIMS: list(claims)}
-        if len(canonical(bound).encode("utf-8")) <= byte_limit:
+        if utf8_size(canonical(bound)) <= byte_limit:
             return bound
     return diagnostic
 
