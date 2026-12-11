@@ -1185,10 +1185,12 @@ After moving the signed stable ref, repeat via `@v6-stable` and validate in
 promoted mode. An earlier successful preflight alone is not a live canary result.
 
 The Worker flags are deliberately not enabled by this change.
-`V6_STABLE_QUALIFICATION_ENABLED=true` admits immutable candidates only from the
-fixed public canary repository ID. `V6_STABLE_ENABLED=true` enables stable for
-fresh App installs under the GA V6 configuration, after the signed stable ref
-passes qualification. It does not rewrite existing callers or replace any
+`V6_STABLE_QUALIFICATION_ENABLED=true` admits immutable release candidates in
+the fixed public canary. It also allows the same canary's PR workflow to test
+`@v6-stable` after promotion. For the first rollout, keep `V6_STABLE_ENABLED`
+off until both post-promotion cases pass. Only then set `V6_STABLE_ENABLED=true`
+to default fresh App installs to stable under the GA V6 configuration.
+This does not rewrite existing callers or replace any
 explicit pilot or enrollment binding. Only the protected release operator should
 enable flags or move a signed channel ref.
 The App validates stable workflow bytes against the published-only setup

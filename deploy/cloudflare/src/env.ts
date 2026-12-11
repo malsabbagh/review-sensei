@@ -30,7 +30,7 @@ export interface WorkerEnv {
   V6_WORKFLOW_TAG?: string;
   /** Enable the qualified v6-stable channel and default it for fresh installs. */
   V6_STABLE_ENABLED?: string;
-  /** Admit release-tag candidates only in the fixed public synthetic canary. */
+  /** Qualify release tags and post-promotion stable PRs only in the fixed public canary. */
   V6_STABLE_QUALIFICATION_ENABLED?: string;
   /** Comma-separated owner/repo slugs blocked from new v6 lease acquisitions during rollback. */
   V6_ROLLBACK_REPOSITORIES?: string;

@@ -1719,6 +1719,18 @@ describe("v6 onboarding for post-cutover installation events", () => {
     }
   });
 
+  it("keeps fresh installs on v6 while the canary qualifies the promoted tag", async () => {
+    const runtime = { ...env(), V6_WORKFLOW_TAG: "v6", V6_STABLE_QUALIFICATION_ENABLED: "true" };
+    const fresh = new FakeGitHub();
+    await expect(new GitHubSetupService(runtime, fresh).process(delivery()))
+      .resolves.toMatchObject([{ status: "created" }]);
+    const tree = fresh.requests.find(r => r.method === "POST" && r.path.endsWith("/git/trees"));
+    expect(tree?.body?.tree).toEqual(expect.arrayContaining([
+      expect.objectContaining({ path: SETUP_FILE_PATHS[0], content: buildV6SetupFiles("v6")[0].content }),
+    ]));
+    expect(fresh.publicWorkflowRuntimeShas).not.toHaveBeenCalledWith("v6-stable");
+  });
+
   it("selects stable for fresh installs only after stable activation", async () => {
     const runtime = { ...env(), V6_WORKFLOW_TAG: "v6", V6_STABLE_ENABLED: "true" };
     const fresh = new FakeGitHub();

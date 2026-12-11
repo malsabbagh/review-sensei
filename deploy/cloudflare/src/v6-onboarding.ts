@@ -18,8 +18,8 @@ export const V6_STABLE_CANARY_REPOSITORY = "malsabbagh/review-sensei-stable-cana
 export const V6_STABLE_CANARY_ID = 1492927857;
 const STABLE_RELEASE_TAG = /^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
 
-/** Fixed App admission boundary for independently qualified release artifacts. */
-export function stableV6CandidateTag(env: WorkerEnv, claims: OidcClaims): string | null {
+/** Canary-only qualification, independent of enabling stable for new installs. */
+export function stableV6CandidateTag(env: WorkerEnv, claims: OidcClaims, pullRequest?: number): string | null {
   if (env.V6_STABLE_QUALIFICATION_ENABLED !== "true" ||
       env.V6_WORKFLOW_TAG?.trim() !== "v6" ||
       env.V6_WORKFLOW_REF?.trim() || env.V6_PILOT_WORKFLOW_REF?.trim() ||
@@ -29,6 +29,14 @@ export function stableV6CandidateTag(env: WorkerEnv, claims: OidcClaims): string
   const prefix = `${PUBLIC_REPOSITORY}/${V6_ONBOARDING_WORKFLOW}@refs/tags/`;
   if (!claims.job_workflow_ref.startsWith(prefix)) return null;
   const tag = claims.job_workflow_ref.slice(prefix.length);
+  // After promotion both synthetic PRs must run via the public alias before GA.
+  if (tag === V6_STABLE_TAG) {
+    if (env.V6_PILOT_REPOSITORIES?.trim() || claims.event_name !== "pull_request" ||
+        pullRequest === undefined || !Number.isSafeInteger(pullRequest) || pullRequest < 1 ||
+        claims.ref !== `refs/pull/${pullRequest}/merge` ||
+        claims.workflow_ref !== `${V6_STABLE_CANARY_REPOSITORY}/${SETUP_WORKFLOW_PATH}@${claims.ref}`) return null;
+    return tag;
+  }
   return STABLE_RELEASE_TAG.test(tag) ? tag : null;
 }
 

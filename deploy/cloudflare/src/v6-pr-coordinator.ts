@@ -1700,7 +1700,10 @@ export class V6PrCoordinatorEngine {
     const enrollment = await requireV6Admission(
       env, claims, this.clock.isTrusted() ? this.clock.nowMs() : NaN,
     );
-    if (enrollment === null) await this.verifyPinnedWorkflow(env, claims);
+    const pr = body.pull_request ?? parseCanonicalSlotKey(body.slot_key)?.pullRequest;
+    if (enrollment === null) {
+      await this.verifyPinnedWorkflow(env, claims, isPositiveSafeInt(pr) ? pr : undefined);
+    }
 
     const installationId = await this.provider.installationFor(claims.repository);
     if (installationId === null || (enrollment !== null && installationId !== enrollment.installationId)) {
@@ -1721,7 +1724,6 @@ export class V6PrCoordinatorEngine {
     }
 
     if (enrollment !== null) {
-      const pr = body.pull_request ?? parseCanonicalSlotKey(body.slot_key)?.pullRequest;
       if (!isPositiveSafeInt(pr)) throw new Error("v6_lease_unauthorized_tuple");
       verifyOnboardingEventRef(claims, repoInfo.default_branch, pr);
     }
@@ -1740,7 +1742,7 @@ export class V6PrCoordinatorEngine {
     };
   }
 
-  private async verifyPinnedWorkflow(env: WorkerEnv, claims: OidcClaims): Promise<void> {
+  private async verifyPinnedWorkflow(env: WorkerEnv, claims: OidcClaims, pullRequest: number | undefined): Promise<void> {
     const pinnedRef = env.V6_WORKFLOW_REF?.trim() || env.V6_PILOT_WORKFLOW_REF?.trim();
     const pinnedTag = env.V6_WORKFLOW_TAG?.trim() || env.V6_PILOT_WORKFLOW_TAG?.trim();
 
@@ -1781,7 +1783,7 @@ export class V6PrCoordinatorEngine {
     }
 
     const stableRef = `${PUBLIC_REPOSITORY}/${V6_ONBOARDING_WORKFLOW}@refs/tags/${V6_STABLE_TAG}`;
-    const candidateTag = stableV6CandidateTag(env, claims);
+    const candidateTag = stableV6CandidateTag(env, claims, pullRequest);
     if (claims.job_workflow_ref === stableRef || candidateTag !== null) {
       if (candidateTag === null && !stableV6Enabled(env)) {
         throw new Error("v6_lease_unauthorized_tuple");
