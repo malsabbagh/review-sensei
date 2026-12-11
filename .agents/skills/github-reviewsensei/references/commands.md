@@ -51,7 +51,7 @@ The current validator checks the length before parsing. The focused regression c
 
 Replace the example ID, hash and evidence. Do not pretend a note or local test
 is already a recorded disposition. For additional changed files, use
-[exact joint evidence syntax](../../../../docs/v6-joint-reassessment-evidence.md)
+[exact joint evidence syntax](https://github.com/malsabbagh/review-sensei/blob/fbfb7e628b76a972d50f289207fb1f43bdce1010/docs/v6-joint-reassessment-evidence.md)
 where supported rather than asking for unrestricted context.
 
 ## Clear real blockers without hiding incomplete work
@@ -87,6 +87,8 @@ check can represent missing evidence or a human decision. Read the
 conclusion and stage diagnostic together. An advisory or read-only policy
 does not promise approval. External CI and merge gates remain separate.
 
-See [approval and recovery](../../../../docs/approval-recovery.md) and
-[human assessment](../../../../docs/human-assessment.md) at the installed or
-deployed version for the full command and authority contracts.
+See [approval and recovery](https://github.com/malsabbagh/review-sensei/blob/fbfb7e628b76a972d50f289207fb1f43bdce1010/docs/approval-recovery.md) and
+[human assessment](https://github.com/malsabbagh/review-sensei/blob/fbfb7e628b76a972d50f289207fb1f43bdce1010/docs/human-assessment.md)
+for the reviewed revision's command and authority contracts. Before using an
+operation, check the corresponding docs for the target's exact version if
+it differs.

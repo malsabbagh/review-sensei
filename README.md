@@ -48,7 +48,8 @@ For merge-conflict behavior and the automatic-run boundary, see
 For coding agents: use the [local CLI skill](.agents/skills/local-reviewsensei/SKILL.md)
 for a pre-PR review, or the
 [GitHub skill](.agents/skills/github-reviewsensei/SKILL.md) for App setup,
-a custom caller, PR commands, and approval recovery.
+a custom caller, PR commands, and approval recovery. To use either skill in
+another repository, [copy just that skill folder](docs/installation.md#copy-agent-skills-into-another-repository).
 
 ### Review a local branch
 

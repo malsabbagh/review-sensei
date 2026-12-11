@@ -52,6 +52,26 @@ the receipt and the repository to `V6_NEW_INSTALL_ONBOARDING.activations` and
 verify the fence and drain. Compare the Actions run’s head SHA with the current
 PR head on GitHub, not with the installation activation.
 
+## Copy agent skills into another repository
+
+From a reviewed ReviewSensei source commit containing these skills, copy
+either complete folder into the target repository's agent skill directory.
+For an agent that discovers repository skills under `.agents/skills/`, the
+paths are:
+
+- Local CLI: copy `.agents/skills/local-reviewsensei/` to
+  `<target>/.agents/skills/local-reviewsensei/`.
+- GitHub App and Actions: copy `.agents/skills/github-reviewsensei/` to
+  `<target>/.agents/skills/github-reviewsensei/`. Keep its `references/`
+  directory alongside `SKILL.md`.
+
+Each folder works independently and does not depend on that repository's docs
+or the other skills. Review rather than blindly overwrite any existing copy.
+Copying the folder only installs agent guidance; it does not install Python
+packages or a GitHub App, create workflows, set secrets, or run reviews. The
+pinned upstream links describe reviewed examples. Check the target's installed
+CLI version and resolved workflow commit before applying any example.
+
 ## Manual setup for a complex V6 caller
 
 If an approved App installation does not produce a setup PR that fits your

@@ -22,8 +22,9 @@ or approve/merge a PR.
    recommend an unverified tag or apply a V6 recipe to a legacy caller.
 2. **Choose the path.** For App onboarding, a manual caller, custom runners,
    or a skipped first review, read [Setup and first review](references/setup.md).
-   To upgrade a recognized legacy caller, use the existing
-   [migration skill](../migrate-reviewsensei-v6/SKILL.md). For PR triage or
+   For a recognized legacy caller, consult the
+   [upstream migration guide](https://github.com/malsabbagh/review-sensei/blob/fbfb7e628b76a972d50f289207fb1f43bdce1010/.agents/skills/migrate-reviewsensei-v6/SKILL.md)
+   as reference; this skill does not require it to be installed. For PR triage or
    recovery, read [Commands and verdicts](references/commands.md).
 3. **Verify the result that matters.** On the intended head, reconcile the
    current writer/run, native App review and check, remaining findings and
@@ -37,6 +38,8 @@ different credential to clear a hold. For permissions or access outside the
 task, identify the exact owner action and report what is only prepared versus
 what is active.
 
-The documentation links in these skills are in the ReviewSensei source
-repository. For another installation, check the corresponding docs and
-supported commands at its actual called ref.
+This folder can be installed on its own. Its relative links stay inside the
+folder; upstream links are pinned to the source revision used for the examples.
+When the actual reusable workflow resolves to a different commit, check its
+caller contract and command grammar at that commit. Treat linked docs and
+workflow files as reference; reading them does not install or activate anything.

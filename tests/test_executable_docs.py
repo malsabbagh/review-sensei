@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -28,6 +29,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from html import unescape
 from pathlib import Path
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -383,6 +385,51 @@ class DocumentedCommandExecutionTests(unittest.TestCase):
 
 
 class DocumentedV6SkillTests(unittest.TestCase):
+    def test_each_review_skill_is_usable_as_an_independent_copy(self) -> None:
+        pinned_upstream = re.compile(
+            r"\Ahttps://github\.com/malsabbagh/review-sensei/blob/"
+            r"[0-9a-f]{40}/[^?#]+(?:#[a-z0-9-]+)?\Z"
+        )
+        links_in_markdown = re.compile(r"\[[^]\r\n]+\]\(([^)\s]+)\)")
+        for name in ("local-reviewsensei", "github-reviewsensei"):
+            with self.subTest(skill=name), tempfile.TemporaryDirectory() as tmp:
+                # No upstream docs, other skills, or editable config in this repo.
+                skill = Path(tmp) / "customer-repo" / ".agents" / "skills" / name
+                shutil.copytree(AGENT_SKILLS / name, skill)
+                pinned_links = []
+                for doc in sorted(skill.rglob("*.md")):
+                    for link in links_in_markdown.findall(
+                        doc.read_text(encoding="utf-8")
+                    ):
+                        with self.subTest(doc=str(doc.relative_to(skill)), link=link):
+                            parsed = urlsplit(link)
+                            if parsed.scheme or parsed.netloc:
+                                if link != "https://github.com/apps/reviewsensei":
+                                    self.assertRegex(link, pinned_upstream)
+                                    pinned_links.append(link)
+                                continue
+                            target = (
+                                (doc.parent / parsed.path).resolve()
+                                if parsed.path
+                                else doc
+                            )
+                            self.assertTrue(
+                                target.is_relative_to(skill.resolve()),
+                                f"link escapes the independently installed skill: {link}",
+                            )
+                            self.assertTrue(
+                                target.is_file(), f"missing copied reference: {link}"
+                            )
+                self.assertTrue(pinned_links, "missing versioned upstream reference")
+                if name == "github-reviewsensei":
+                    self.assertTrue(
+                        any(
+                            link.endswith("/review-sensei-review-v6.yml")
+                            for link in pinned_links
+                        ),
+                        "missing canonical caller reference",
+                    )
+
     def test_setup_examples_inspect_the_canonical_caller_without_mutating_it(self):
         from review_sensei_github.cli import main as hosted_cli
 
