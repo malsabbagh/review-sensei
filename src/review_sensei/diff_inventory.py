@@ -4,16 +4,17 @@ from __future__ import annotations
 
 from hashlib import sha256
 
-from .diff import DiffAnalysis
+from .diff import analyze_diff
 from .errors import ReviewInputError
 
 _SCHEMA_VERSION = "1.0"
 _REGULAR_MODES = {"100644", "100755"}
 
 
-def _project_diff_inventory(diff: str, analysis: DiffAnalysis) -> dict[str, object]:
-    """Project the plan's already validated, original (not chunked) records."""
+def build_diff_inventory(diff: str) -> dict[str, object]:
+    """Return the bounded original text inventory, never a review result."""
 
+    analysis = analyze_diff(diff)
     if not analysis.enumeration_complete or not analysis.file_records:
         raise ReviewInputError("diff inventory requires complete text file records")
     if analysis.binary_paths or any(record.binary for record in analysis.file_records):

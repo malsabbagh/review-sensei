@@ -56,49 +56,51 @@ class PlanDiffInventoryTests(unittest.TestCase):
         return rc, stdout.getvalue(), stderr.getvalue()
 
     def plan(self, *, inventory: bool = True) -> tuple[int, str, str]:
-        args = [
-            "plan",
-            "--diff",
-            str(self.diff),
-            "--config",
-            str(self.config),
-            "--json",
-        ]
+        args = ["plan", "--diff", str(self.diff), "--json"]
         if inventory:
-            args.append("--include-diff-inventory")
+            args.append("--diff-inventory-only")
         return self.run_cli(*args)
 
-    def test_opt_in_returns_original_hunks_and_preserves_legacy_report(self) -> None:
-        rc, out, err = self.plan()
+    def test_opt_in_returns_only_original_hunks_without_provider_or_ledger_settings(
+        self,
+    ) -> None:
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "REVIEWSENSEI_PROVIDER_MODE": "invalid",
+                    "REVIEWSENSEI_SESSION_LEDGER": "/fixture-unavailable",
+                },
+            ),
+            patch("review_sensei.diagnostics.build_plan", side_effect=AssertionError),
+        ):
+            rc, out, err = self.plan()
         self.assertEqual((rc, err), (0, ""))
-        report = json.loads(out)
-        inventory = report["diff"].pop("inventory")
+        inventory = json.loads(out)
         validate_public_document(inventory, "diff-inventory")
         self.assertEqual(inventory, json.loads(GOLDEN.read_text(encoding="utf-8")))
         self.assertEqual(
             inventory["diff_sha256"], hashlib.sha256(self.diff.read_bytes()).hexdigest()
         )
-        self.assertEqual(
-            report["operations"],
-            dict(provider_calls=0, github_writes=0, publication=False, approval=False),
-        )
         self.assertNotIn("kept line", out)
+        rc, plain, err = self.plan(inventory=False)
+        self.assertEqual((rc, err), (0, ""))
         self.assertEqual(
-            self.plan(inventory=False),
-            (0, json.dumps(report, indent=2, sort_keys=True) + "\n", ""),
+            json.loads(plain)["diff"],
+            {"supplied": True, "status": "ready", "files": 5, "changed_lines": 5},
         )
 
     def test_inventory_hashes_raw_bytes_not_newline_or_line_separator_normalization(
         self,
     ) -> None:
-        before = json.loads(self.plan()[1])["diff"]["inventory"]
+        before = json.loads(self.plan()[1])
         raw = self.diff.read_bytes()
         changed = raw.replace(b"separator\r\n", b"separator\n")
         self.assertNotEqual(raw, changed)
         self.diff.write_bytes(changed)
         rc, out, err = self.plan()
         self.assertEqual((rc, err), (0, ""))
-        after = json.loads(out)["diff"]["inventory"]
+        after = json.loads(out)
         self.assertEqual(before["hunks"], after["hunks"])
         self.assertNotEqual(before["diff_sha256"], after["diff_sha256"])
         self.assertEqual(after["diff_sha256"], hashlib.sha256(changed).hexdigest())
@@ -106,7 +108,7 @@ class PlanDiffInventoryTests(unittest.TestCase):
     def test_inventory_matches_native_fixture_review_path_and_hunk_identity(
         self,
     ) -> None:
-        planned = json.loads(self.plan()[1])["diff"]["inventory"]
+        planned = json.loads(self.plan()[1])
         fixture = self.root / "response.json"
         fixture.write_bytes(b'{"summary":"Synthetic review","comments":[]}\n')
         # Restore the registry for the fixture backend only; network stays disabled.
@@ -189,9 +191,27 @@ class PlanDiffInventoryTests(unittest.TestCase):
     def test_opt_in_requires_diff_and_json_and_is_bounded_before_writing(self) -> None:
         for args in (["--json"], ["--diff", str(self.diff)]):
             with self.subTest(args=args):
-                rc, out, err = self.run_cli("plan", "--include-diff-inventory", *args)
+                rc, out, err = self.run_cli("plan", "--diff-inventory-only", *args)
                 self.assertEqual((rc, out), (2, ""))
                 self.assertIn("requires --diff and --json", err)
+
+        for extra in (
+            ["--config", str(self.config)],
+            ["--provider", "fixture"],
+            ["--session-ledger", str(self.root / "ledger")],
+            ["--head-sha", "a" * 40],
+        ):
+            with self.subTest(extra=extra):
+                rc, out, err = self.run_cli(
+                    "plan",
+                    "--diff-inventory-only",
+                    "--diff",
+                    str(self.diff),
+                    "--json",
+                    *extra,
+                )
+                self.assertEqual((rc, out), (2, ""))
+                self.assertIn("accepts only --diff and --json", err)
 
         published = self.plan(inventory=False)
         small = replace(DEFAULT_REVIEW_LIMITS, max_result_bytes=1)
@@ -200,3 +220,10 @@ class PlanDiffInventoryTests(unittest.TestCase):
             self.assertEqual((rc, out), (2, ""))
             self.assertIn("exceeds the result size limit", err)
             self.assertEqual(self.plan(inventory=False), published)
+
+    def test_inventory_refuses_invalid_utf8_or_more_than_one_mebibyte(self) -> None:
+        for raw in (self.diff.read_bytes() + b"\xff", b"x" * (1048576 + 1)):
+            self.diff.write_bytes(raw)
+            rc, out, err = self.plan()
+            self.assertEqual((rc, out), (2, ""))
+            self.assertIn("diff", err)

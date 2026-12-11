@@ -34,7 +34,6 @@ from .convergence import (
     resolve_shadow_review_mode,
 )
 from .diff import analyze_diff
-from .diff_inventory import _project_diff_inventory
 from .errors import ReviewInputError, ReviewSenseiError
 from .provider_config import (
     LOCAL_LOOPBACK_HOSTS,
@@ -1027,7 +1026,6 @@ def build_plan(
     head_sha: str | None = None,
     categories_dir: Path | None = None,
     session_ledger: Path | str | None = None,
-    include_diff_inventory: bool = False,
 ) -> dict[str, Any]:
     """Build a read-only execution preview without provider or GitHub calls."""
 
@@ -1052,11 +1050,6 @@ def build_plan(
     identity_base = _snapshot_sha(base_sha, label="base_sha") if base_sha else None
     identity_head = _snapshot_sha(head_sha, label="head_sha") if head_sha else None
 
-    if not isinstance(include_diff_inventory, bool):
-        raise ReviewInputError("include_diff_inventory must be a boolean")
-    if include_diff_inventory and diff is None:
-        raise ReviewInputError("diff inventory requires a supplied diff")
-
     if diff is None:
         diff_summary: dict[str, Any] = {"supplied": False, "status": "unknown"}
         changed_paths: tuple[str, ...] = ()
@@ -1074,8 +1067,6 @@ def build_plan(
                 len(lines) for lines in analysis.changed_lines.values()
             ),
         }
-        if include_diff_inventory:
-            diff_summary["inventory"] = _project_diff_inventory(diff, analysis)
     selected_stages = _bounded_stage_names(stages) or tuple(
         stage.name for stage in DEFAULT_STAGES
     )
