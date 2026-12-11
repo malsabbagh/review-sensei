@@ -19,6 +19,7 @@ LEGACY_COMPLETENESS_FIELDS = (
     "candidate_inventory_changed",
     "partial_reasons",
 )
+LEGACY_CLAIMS = "candidate_claims"
 
 
 def _legacy_partial_reasons(
@@ -53,6 +54,7 @@ def with_legacy_completeness(
     head_sha: str,
     primary_complete: bool,
     inventory_changed: bool = False,
+    claims: Sequence[str] = (),
     byte_limit: int = MAX_RECEIPT_BYTES,
 ) -> dict[str, object]:
     """Add diagnostic provenance without changing a legacy verdict or status."""
@@ -89,6 +91,11 @@ def with_legacy_completeness(
         return original
     if len(canonical(diagnostic).encode("utf-8")) > byte_limit:
         return original
+    # The optional proof must not evict either the base receipt or diagnostic.
+    if claims and len(claims) == len(candidates) and len(set(claims)) == len(claims):
+        bound = {**diagnostic, LEGACY_CLAIMS: list(claims)}
+        if len(canonical(bound).encode("utf-8")) <= byte_limit:
+            return bound
     return diagnostic
 
 
@@ -98,6 +105,7 @@ def strip_legacy_completeness(receipt: Mapping[str, object]) -> dict[str, object
     if copied.get("schema_version") == LEGACY_COMPLETENESS_SCHEMA:
         for key in LEGACY_COMPLETENESS_FIELDS:
             copied.pop(key)
+        copied.pop(LEGACY_CLAIMS, None)
         if copied.get("unprocessed_reasons"):
             copied["schema_version"] = "1.1"
         else:
@@ -131,6 +139,8 @@ def validate_decision_receipt(value: object) -> None:
     )
     if legacy_bound:
         fields.update((*LEGACY_COMPLETENESS_FIELDS, "unprocessed_reasons"))
+        if LEGACY_CLAIMS in value:
+            fields.add(LEGACY_CLAIMS)
     if v2:
         fields.update(
             (
@@ -263,10 +273,20 @@ def validate_decision_receipt(value: object) -> None:
     if legacy_bound:
         from .review_decision_exception import is_head
 
+        claims = value.get(LEGACY_CLAIMS)
         if (
             not is_head(value["head_sha"])
             or type(value["primary_complete"]) is not bool
             or type(value["candidate_inventory_changed"]) is not bool
+            or (
+                LEGACY_CLAIMS in value
+                and (
+                    not isinstance(claims, list)
+                    or len(claims) != len(candidates)
+                    or not all(sha256(claim) for claim in claims)
+                    or len(set(claims)) != len(claims)
+                )
+            )
             or value["partial_reasons"]
             != _legacy_partial_reasons(
                 candidates,

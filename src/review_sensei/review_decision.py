@@ -1494,10 +1494,13 @@ def run_decisions(
         if len(canonical(diagnostic_receipt).encode("utf-8")) <= MAX_RECEIPT_BYTES:
             receipt = diagnostic_receipt
     if not exception_mode and isinstance(request.head_sha, str):
+        from .human_assessment import finding_instance_fingerprint
+
         receipt = with_legacy_completeness(
             receipt,
             head_sha=request.head_sha,
             primary_complete=primary_complete,
+            claims=tuple(finding_instance_fingerprint(c) for c in result.comments),
             byte_limit=MAX_RECEIPT_BYTES,
         )
     if receipt.get("schema_version") == LEGACY_COMPLETENESS_SCHEMA:

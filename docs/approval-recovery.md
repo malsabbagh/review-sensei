@@ -336,13 +336,16 @@ diagnostic is not approval authority. Older receipts, rerouted or unmatched
 batches, and unavailable diagnostics must not receive an inferred completion.
 Use a runner that understands the new receipt before relying on its diagnostics.
 
-A future approval projection needs separate authenticated proof that the exact
-published result belongs to the current head, base, policy, and original
-normalized primary hunk plan; that all candidates were assessed without a lost
-or unavailable obligation; and that each remaining human question has a durable
-disposition on its exact instance. A lifecycle fingerprint can be shared by
-multiple findings, so it cannot stand in for that last proof. Recording reasons
-does not authorize replay as a complete review.
+A newly evaluated same-repository legacy review can settle a human-only hold
+after the authenticated publication and original primary plan establish every
+reviewed hunk and exact candidate instance. Each remaining human question must
+have an explicit, durably recorded exact-head disposition on its own instance.
+A shared lifecycle fingerprint and a deferred finding do not stand in for that
+proof. Missing, unavailable, stale, changed, or unassessed results still hold.
+The approval projection does not rewrite the saved partial review or its
+Decision evidence and does not bypass normal required findings or thread gates.
+Legacy results created by older runners do not contain this proof. After a
+compatible runner is active, a fresh review is needed to produce it.
 
 ## Record legitimate maintainer decisions in batches
 

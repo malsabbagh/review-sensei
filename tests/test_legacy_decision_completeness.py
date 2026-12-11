@@ -143,6 +143,7 @@ class LegacyDecisionCompletenessTests(unittest.TestCase):
                         legacy,
                         head_sha=HEAD,
                         primary_complete=True,
+                        claims=receipt["candidate_claims"],
                     ),
                     receipt,
                 )

@@ -71,7 +71,7 @@
          "else": {"properties": {"evidence_fetch_calls": false, "evidence_fetch_bytes": false}}},
         {"if": {"properties": {"schema_version": {"const": "1.2"}}},
          "then": {"required": ["head_sha", "primary_complete", "candidate_inventory_changed", "partial_reasons"]},
-         "else": {"properties": {"candidate_inventory_changed": false, "partial_reasons": false}}},
+         "else": {"properties": {"candidate_inventory_changed": false, "partial_reasons": false, "candidate_claims": false}}},
         {"if": {"properties": {"schema_version": {"enum": ["1.0", "1.1"]}}},
          "then": {"properties": {"head_sha": false, "primary_complete": false,
               "unprocessed_reasons": {"minProperties": 1}}}}
@@ -81,6 +81,7 @@
         "head_sha": {"type":"string","pattern":"^[0-9a-f]{40}$"},
         "primary_complete": {"type":"boolean"},
         "candidate_inventory_changed": {"type": "boolean"},
+        "candidate_claims": {"type": "array", "uniqueItems": true, "maxItems": 250, "items": {"type": "string", "pattern": "^[a-f0-9]{64}$"}},
         "partial_reasons": {
           "type": "array", "uniqueItems": true,
           "items": {"enum": ["primary_analysis_not_proven", "candidate_inventory_changed", "unassessed_candidate", "verification_unavailable", "human_review_required", "verification_not_settled", "unclassified_partial"]}
