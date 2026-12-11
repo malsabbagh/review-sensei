@@ -2481,10 +2481,12 @@ def _merge_decision_passes(
         for batch, dp in zip(batch_results, decision_passes, strict=True):
             claims = [finding_instance_fingerprint(c) for c in batch.comments]
             rows = dp.get("candidates")
+            # Core omits the optional binding on a reviewed, finding-free
+            # batch. A nonempty inventory still requires every exact claim.
             if (
-                dp.get(LEGACY_CLAIMS) != claims
-                or not isinstance(rows, list)
+                not isinstance(rows, list)
                 or len(rows) != len(claims)
+                or dp.get(LEGACY_CLAIMS, [] if not rows else None) != claims
                 or any(claim in source_rows for claim in claims)
                 or any(
                     row.get("candidate_id") != f"c{i:04d}" for i, row in enumerate(rows)

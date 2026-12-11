@@ -8,6 +8,7 @@ from dataclasses import replace
 import test_review_decision_engine as fixtures
 import test_v6_post_delivery as hosted
 from review_sensei_github.v6_fresh_analysis import (
+    _merge_batch_results,
     _review_result_to_unresolved_payload,
     serialize_v6_finding,
 )
@@ -30,6 +31,7 @@ from review_sensei_github.v6_recovery_ledger import (
     WriteIntentRecord,
     canonical_sha256,
     format_v6_record_marker,
+    parse_v6_record_marker,
     record_to_dict,
 )
 
@@ -41,24 +43,16 @@ from review_sensei.review_decision_receipt import strip_legacy_completeness
 HEAD = "b" * 40
 BASE = "a" * 40
 HUNK = "src/a.py#h1:1,1+1,1:0a0b0c0d0e0f0001"
+CLEAN_HUNK = "src/a.py#h2:8,1+8,1:0a0b0c0d0e0f0002"
 DIFF = "f" * 64
 
 
 class LegacySettlementProofTests(unittest.TestCase):
-    def setUp(self) -> None:
+    def _review(self, comments):
         local = fixtures.ReviewDecisionEngineTests()
-        self.result = (
+        return (
             local.service(
-                fixtures.ReviewFixture(
-                    comments=[
-                        fixtures.comment(
-                            "src/a.py", body="Proof for first human question."
-                        ),
-                        fixtures.comment(
-                            "src/a.py", body="Proof for separate human question."
-                        ),
-                    ]
-                ),
+                fixtures.ReviewFixture(comments=comments),
                 fixtures.DecisionFixture(answers={"next": "human_review"}),
             )
             .run(
@@ -72,16 +66,31 @@ class LegacySettlementProofTests(unittest.TestCase):
             )
             .result
         )
+
+    def setUp(self) -> None:
+        self.result = self._review(
+            [
+                fixtures.comment("src/a.py", body="Proof for first human question."),
+                fixtures.comment("src/a.py", body="Proof for separate human question."),
+            ]
+        )
         self.claims = tuple(
             finding_instance_fingerprint(c) for c in self.result.comments
         )
         self.assertEqual(len(set(self.claims)), 2)
+        self._publish(self.result)
+
+    def _publish(self, merged, *, include_clean=False):
+        batches = [{"batch_id": "batch-one", "primary_hunk_ids": [HUNK]}]
+        if include_clean:
+            batches.append({"batch_id": "batch-two", "primary_hunk_ids": [CLEAN_HUNK]})
+        hunks = [h for batch in batches for h in batch["primary_hunk_ids"]]
         inv = [
             {
                 "path": "src/a.py",
                 "disposition": "text",
                 "status": "modified",
-                "hunk_ids": [HUNK],
+                "hunk_ids": hunks,
             }
         ]
         self.plan = BatchPlanRecord(
@@ -94,20 +103,20 @@ class LegacySettlementProofTests(unittest.TestCase):
             policy_digest="c" * 64,
             configuration_digest="d" * 64,
             max_provider_calls=8,
-            batches=({"batch_id": "batch-one", "primary_hunk_ids": [HUNK]},),
+            batches=tuple(batches),
         )
         plan_sha = canonical_sha256(record_to_dict(self.plan))
         proof = build_legacy_settlement_binding(
-            result=self.result,
+            result=merged,
             repository_id=1,
             head_sha=HEAD,
             plan_sha256=plan_sha,
             diff_sha256=DIFF,
-            covered_hunks=(HUNK,),
+            covered_hunks=hunks,
         )
         self.assertIsNotNone(proof)
         payload, tags = _review_result_to_unresolved_payload(
-            self.result,
+            merged,
             diff_sha256=DIFF,
             file_inventory=inv,
             binding_metadata={
@@ -171,6 +180,63 @@ class LegacySettlementProofTests(unittest.TestCase):
         for claims in ((), self.claims[:1], (alias,)):
             with self.subTest(claims=claims):
                 self.assertIs(self._project(claims=claims), self.result)
+
+    def test_reviewed_clean_batch_preserves_exact_claims_but_never_replaces_proof(self):
+        clean = self._review([])
+        self.assertNotIn("candidate_claims", clean.decision_pass)
+        self.assertEqual(clean.decision_pass["candidates"], [])
+
+        def merge(held, clean_first):
+            return _merge_batch_results(
+                (clean, held) if clean_first else (held, clean),
+                provider_name=self.result.provider,
+                model_name=self.result.model,
+                has_unsupported=False,
+            )
+
+        unbound = dict(self.result.decision_pass)
+        del unbound["candidate_claims"]
+        for first in (True, False):
+            with self.subTest(clean_first=first):
+                missing = merge(replace(self.result, decision_pass=unbound), first)
+                self.assertNotIn("candidate_claims", missing.decision_pass)
+                self.assertIs(self._project(result=missing), missing)
+                merged = merge(self.result, first)
+                self.assertEqual(merged.review_status, "partial")
+                self.assertEqual(
+                    merged.decision_pass["candidate_claims"], list(self.claims)
+                )
+                self._publish(merged, include_clean=True)
+                other = replace(
+                    self.output,
+                    record_id="clean-output",
+                    batch_id="batch-two",
+                    hunk_ids_reviewed=(CLEAN_HUNK,),
+                    summary=clean.summary,
+                    findings=(),
+                    review_status=clean.review_status,
+                    decision_pass=clean.decision_pass,
+                )
+                outputs = (other, self.output) if first else (self.output, other)
+                publication, plan, *replayed = (
+                    parse_v6_record_marker(format_v6_record_marker(r))
+                    for r in (self.publication, self.plan, *outputs)
+                )
+                authenticated = self._proof(publication, plan, replayed)
+                self.assertTrue(authenticated)
+                self.assertEqual(
+                    self._project(
+                        result=merged, authenticated=authenticated
+                    ).review_status,
+                    "complete",
+                )
+                for invalid in (
+                    [self.output],
+                    [self.output, replace(other, review_status="partial")],
+                    [self.output, replace(other, hunk_ids_reviewed=(HUNK,))],
+                    [other, replace(self.output, decision_pass=unbound)],
+                ):
+                    self.assertFalse(self._proof(publication, plan, invalid))
 
     def test_missing_stale_or_conflicting_plans_are_not_proof(self):
         for plan in (
