@@ -21,7 +21,6 @@ from review_sensei.reassessment_work import reassess, validate_work
 from review_sensei.service import ReviewService
 from review_sensei.stages import Stage
 from review_sensei.validation import ReviewLimits
-from tests.test_service import DIFF, FakeProvider
 
 
 class ReviewWorkBudgetTests(unittest.TestCase):
@@ -1183,6 +1182,24 @@ class InvalidProviderOutputDiagnosticTests(unittest.TestCase):
                 records.append(json.loads(line[idx + len(prefix) :]))
         return records
 
+    @staticmethod
+    def _run_discovery(text: str, *, budget: ResourceBudget | None = None):
+        class Provider:
+            name = "fixture"
+            model = "fixture"
+
+            def complete(self, request: ProviderRequest) -> ProviderResponse:
+                return ProviderResponse(text, self.name, self.model)
+
+        snapshot = EvidenceSnapshot(base_sha="a" * 40, head_sha="b" * 40)
+        record = EvidenceRecord(
+            "src/app.py", "@@ -1 +1,2 @@\n keep\n+return value", snapshot
+        )
+        service = ReviewService(
+            Provider(), work_budgets=ReviewWorkBudgets(mode="unified")
+        )
+        return service.run(ReviewRequest(diff=record.diff), budget=budget)
+
     def test_unified_discovery_accepts_only_a_complete_json_fence(self):
         payload = json.dumps(
             {
@@ -1200,11 +1217,8 @@ class InvalidProviderOutputDiagnosticTests(unittest.TestCase):
         for opener, newline in (("```json", "\n"), ("```", "\r\n")):
             with self.subTest(opener=opener):
                 text = newline.join((opener, payload, "```"))
-                service = ReviewService(
-                    FakeProvider(text), work_budgets=ReviewWorkBudgets(mode="unified")
-                )
                 with self.assertNoLogs("review_sensei.execution", level="WARNING"):
-                    run = service.run(ReviewRequest(diff=DIFF))
+                    run = self._run_discovery(text)
                 self.assertEqual(run.outcome.status, "reviewed")
                 self.assertEqual(run.outcome.provider_calls, 1)
                 self.assertEqual(run.outcome.structural_retries, 0)
@@ -1216,12 +1230,9 @@ class InvalidProviderOutputDiagnosticTests(unittest.TestCase):
 
     def test_discovery_counts_the_fence_against_response_limit(self):
         text = '```json\n{"summary":"Checked.","comments":[]}\n```'
-        service = ReviewService(
-            FakeProvider(text), work_budgets=ReviewWorkBudgets(mode="unified")
-        )
         with self.assertLogs("review_sensei.execution") as logs:
-            run = service.run(
-                ReviewRequest(diff=DIFF),
+            run = self._run_discovery(
+                text,
                 budget=ResourceBudget.create(max_output_bytes=len(text.encode()) - 1),
             )
         self.assertEqual(run.outcome.status, "partial")
@@ -1257,13 +1268,10 @@ class InvalidProviderOutputDiagnosticTests(unittest.TestCase):
             ),
         ):
             with self.subTest(reason=reason, text=text):
-                service = ReviewService(
-                    FakeProvider(text), work_budgets=ReviewWorkBudgets(mode="unified")
-                )
                 with self.assertLogs(
                     "review_sensei.execution", level="WARNING"
                 ) as logs:
-                    run = service.run(ReviewRequest(diff=DIFF))
+                    run = self._run_discovery(text)
                 self.assertEqual(run.outcome.status, "partial")
                 self.assertFalse(run.result.coverage.fully_reviewed)
                 self.assertNotIn("SYNTHETIC_MARKER", str(logs.output))
