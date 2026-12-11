@@ -158,7 +158,19 @@ def verify_case(pr_number, run_id, expected, receipt, tag, multiplier):
     current = api(f"actions/runs/{run_id}")
     if any(
         current.get(key) != run.get(key)
-        for key in ("run_attempt", "updated_at", "status")
+        for key in (
+            "run_attempt",
+            "run_started_at",
+            "updated_at",
+            "status",
+            "conclusion",
+            "repository",
+            "head_repository",
+            "event",
+            "path",
+            "pull_requests",
+            "referenced_workflows",
+        )
     ):
         raise ValueError("canary run changed while qualifying")
     if api(f"pulls/{pr_number}")["head"]["sha"] != head:

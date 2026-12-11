@@ -122,6 +122,21 @@ class StableCanaryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "declared case"):
             self.check(bad)
 
+    def test_run_conclusion_changed_during_qualification_is_rejected(self):
+        data = documents()
+        original = data["actions/runs/41"]
+        snapshots = iter((original, {**original, "conclusion": "failure"}))
+
+        def api(endpoint):
+            return next(snapshots) if endpoint == "actions/runs/41" else data[endpoint]
+
+        with (
+            patch.object(canary, "api", side_effect=api),
+            patch.object(canary, "read_run_receipt", return_value=RECEIPT),
+            self.assertRaisesRegex(ValueError, "run changed"),
+        ):
+            canary.verify_case(10, 41, "APPROVED", RECEIPT, TAG, 3600)
+
     def test_duplicate_prs_or_runs_are_ineligible(self):
         for args in [(10, 41, 11, 41), (10, 41, 10, 42)]:
             with (

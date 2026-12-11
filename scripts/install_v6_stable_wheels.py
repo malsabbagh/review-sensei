@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -36,19 +37,42 @@ def stage(source: str, checkout: Path, output: Path) -> None:
         require_exact_pair=True,
         wheels_only=True,
     )
-    wheels = {
-        f"{name.replace('-', '_')}-{versions[name]}-py3-none-any.whl"
-        for name in PACKAGES
-    }
-    if {path.name for path in output.glob("*.whl")} != wheels:
+    if set(receipt["projects"]) != set(PACKAGES):
+        raise ValueError("verified stable package pair is missing or unexpected")
+    wheels = {}
+    for name in PACKAGES:
+        record = receipt["projects"][name]
+        if record["version"] != versions[name]:
+            raise ValueError("verified stable package version differs from checkout")
+        filenames = [
+            filename for filename in record["artifacts"] if filename.endswith(".whl")
+        ]
+        if len(filenames) != 1:
+            raise ValueError("expected exactly one verified wheel per package")
+        filename = filenames[0]
+        path = output / filename
+        if Path(filename).name != filename or filename in wheels or path.is_symlink():
+            raise ValueError("unexpected stable wheel filename")
+        digest = record["artifacts"][filename]["sha256"]
+        with path.open("rb") as wheel:
+            if hashlib.file_digest(wheel, "sha256").hexdigest() != digest:
+                raise ValueError("staged stable wheel differs from its verified digest")
+        wheels[filename] = digest
+    if {path.name for path in output.glob("*.whl")} != set(wheels):
         raise ValueError("verified stable wheel pair is missing or unexpected")
     (output / "publication.json").write_text(
         json.dumps(receipt, indent=2, sort_keys=True), encoding="utf-8"
     )
+    # Bind pip to the exact staged paths and the digests from publication proof.
+    (output / "verified-wheel-urls.txt").write_text(
+        "".join(
+            f"{(output / filename).resolve().as_uri()}#sha256={digest}\n"
+            for filename, digest in wheels.items()
+        ),
+        encoding="utf-8",
+    )
     print(f"review_sensei_channel=v6-stable workflow_commit={source}")
-    for name, record in receipt["projects"].items():
-        filename = f"{name.replace('-', '_')}-{versions[name]}-py3-none-any.whl"
-        digest = record["artifacts"][filename]["sha256"]
+    for filename, digest in wheels.items():
         print(f"review_sensei_v6_wheel_sha256 {filename} {digest}")
 
 

@@ -22,8 +22,13 @@ verifier="$verifier_dir/bin/python"
 "$verifier" -E -s "$checkout/scripts/install_v6_stable_wheels.py" \
   --source "$source_commit" --checkout "$checkout" --output "$staging"
 
+mapfile -t verified_wheels < "$staging/verified-wheel-urls.txt"
+if [[ "${#verified_wheels[@]}" != 2 ]]; then
+  echo "Stable runner requires exactly two verified wheel URLs" >&2
+  exit 1
+fi
 python -I -m venv "$runtime"
 "$runtime/bin/python" -I -m pip --isolated install --disable-pip-version-check \
   --only-binary=:all: --index-url https://pypi.org/simple \
-  "$staging"/review_sensei-*.whl "$staging"/review_sensei_github-*.whl
+  "${verified_wheels[@]}"
 "$runtime/bin/python" -I -m pip check
