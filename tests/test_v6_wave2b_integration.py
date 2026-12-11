@@ -2989,6 +2989,31 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertNotIn("published_review_verdict", out)
         self.assertEqual([r["state"] for r in self.pr.reviews], ["COMMENTED"])
 
+    def test_missing_pr_author_cannot_authorize_a_change_request(self) -> None:
+        self.pull.pop("user")
+        context = self._fresh_context()
+        context.service.review.return_value = replace(
+            context.service.review.return_value,
+            comments=(
+                ReviewComment(
+                    path="src/a.py",
+                    line=1,
+                    side="RIGHT",
+                    severity="high",
+                    category="correctness",
+                    body="Check the input before computing the value.",
+                    blocking=True,
+                    effective_blocking=True,
+                ),
+            ),
+        )
+        rc, out = self._run_workflow_verdict(context)
+        self.assertNotEqual(rc, 0, out)
+        self.assertEqual(out["status"], "hold")
+        self.assertEqual(out["check_conclusion"], "failure")
+        self.assertNotIn("published_review_verdict", out)
+        self.assertEqual([r["state"] for r in self.pr.reviews], ["COMMENTED"])
+
     def test_workflow_does_not_reuse_a_superseded_approval(self) -> None:
         context = self._fresh_context()
         rc, clean = self._run_workflow_verdict(context)
@@ -2996,10 +3021,14 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         newer = self.pr.add_review(
             "Newer changes requested", commit_id=HEAD_A, state="CHANGES_REQUESTED"
         )
-        for reviewed_commit in (HEAD_A, BASE_SHA):
+        for reviewed_commit, state in (
+            (HEAD_A, "CHANGES_REQUESTED"),
+            (BASE_SHA, "CHANGES_REQUESTED"),
+            (HEAD_A, "DISMISSED"),
+        ):
             with (
-                self.subTest(commit=reviewed_commit),
-                patch.dict(newer, commit_id=reviewed_commit),
+                self.subTest(commit=reviewed_commit, state=state),
+                patch.dict(newer, commit_id=reviewed_commit, state=state),
             ):
                 rc, out = self._run_workflow_verdict(context)
                 self.assertNotEqual(rc, 0, out)
