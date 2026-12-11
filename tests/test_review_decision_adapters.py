@@ -160,14 +160,33 @@ class ReviewDecisionAdapterTests(unittest.TestCase):
                     request_for(config),
                     state=json.dumps({"text": "é\\quoted\n"}, ensure_ascii=False),
                 )
-                payload = provider.serialize_request(request).encode("utf-8")
+                encoded = provider.encode_request(request)
+                payload = encoded.body
+                self.assertEqual(
+                    payload, provider.serialize_request(request).encode("utf-8")
+                )
+                self.assertEqual((encoded.provider, encoded.model), (name, model))
                 self.assertFalse(wire.requests)
                 self.assertNotIn(b"synthetic-secret", payload)
+                self.assertNotIn(encoded.endpoint, repr(encoded))
                 self.assertGreater(len(payload), len(request.state.encode("utf-8")))
+                envelope = json.loads(payload)
+                if name == "ollama":
+                    self.assertEqual(
+                        json.loads(envelope["prompt"])["untrusted_state"], request.state
+                    )
+                elif name == "openai":
+                    self.assertEqual(
+                        envelope["input"][0]["content"][0]["data"],
+                        json.loads(request.state),
+                    )
+                else:
+                    self.assertEqual(envelope["state"], json.loads(request.state))
                 work = self.execution(config)
                 with self.assertRaises((ProviderError, ReviewInputError)):
                     provider.evaluate(request, work)
                 [(sent, _timeout)] = wire.requests
+                self.assertEqual(sent.full_url, encoded.endpoint)
                 self.assertEqual(sent.data, payload)
                 self.assertEqual(work.input_bytes, len(payload))
 

@@ -88,7 +88,7 @@ class GeminiAdapterTests(unittest.TestCase):
                     work = self.work()
                     result = self.adapter.evaluate(self.request, work)
                 path, body, _, _ = post.call_args.args
-                self.assertEqual(body, prepared)
+                self.assertEqual(body, prepared.encode("utf-8"))
                 self.assertEqual(work.input_bytes, len(prepared.encode("utf-8")))
                 wire = json.loads(body)
                 self.assertEqual(path, "decisions")
@@ -104,6 +104,53 @@ class GeminiAdapterTests(unittest.TestCase):
                 self.assertEqual(result.answers[0].choice, choice)
                 self.assertIsNone(result.input_tokens)
                 self.assertIsNone(result.output_tokens)
+
+    def test_pure_gemini_encoding_matches_real_post_bytes_for_both_routes(self):
+        prompt = 'review café 🐇\n+text = "a\\b"'
+        provider = GeminiProvider(api_key="synthetic-key", max_output_tokens=100)
+        primary_request = ProviderRequest(
+            prompt, timeout_seconds=2, max_output_tokens=19
+        )
+        decision_request = replace(
+            self.request,
+            state=json.dumps({"diff": prompt}, ensure_ascii=False),
+        )
+        outputs = (
+            {
+                "candidates": [
+                    {"finishReason": "STOP", "content": {"parts": [{"text": "ok"}]}}
+                ]
+            },
+            {"answers": {"prior_1": self.choice}},
+        )
+        with patch("urllib.request.OpenerDirector.open") as transport:
+            primary = provider.encode_request(primary_request)
+            decision = self.adapter.encode_request(decision_request)
+            transport.assert_not_called()
+            fixtures = [io.BytesIO(json.dumps(output).encode()) for output in outputs]
+            for fixture in fixtures:
+                fixture.status = 200
+            transport.side_effect = fixtures
+            self.assertEqual(provider.complete(primary_request).text, "ok")
+            work = self.work()
+            self.assertEqual(
+                self.adapter.evaluate(decision_request, work).answers[0].choice,
+                "uncertain",
+            )
+        for encoded, call in zip(
+            (primary, decision), transport.call_args_list, strict=True
+        ):
+            sent = call.args[0]
+            self.assertEqual(sent.full_url, encoded.endpoint)
+            self.assertEqual(sent.data, encoded.body)
+            self.assertNotIn(b"synthetic-key", encoded.body)
+            self.assertNotIn(encoded.endpoint, repr(encoded))
+        self.assertEqual(primary.output_tokens, 19)
+        self.assertEqual(
+            json.loads(primary.body)["contents"][0]["parts"][0]["text"], prompt
+        )
+        self.assertEqual(json.loads(decision.body)["input"], decision_request.state)
+        self.assertEqual(work.input_bytes, len(decision.body))
 
     def test_malformed_calibrated_choices_do_not_resolve_a_finding(self):
         for update in (

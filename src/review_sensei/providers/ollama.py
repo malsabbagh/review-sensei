@@ -19,6 +19,7 @@ import certifi
 
 from ..errors import ProviderError, ReviewInputError
 from ..models import ProviderRequest, ProviderResponse
+from ..request_packing import EncodedRequest
 from ..validation import validate_bounded_text
 from .transport import (
     MAX_TRANSPORT_TIMEOUT_SECONDS,
@@ -197,16 +198,19 @@ class OllamaProvider:
             return self.base_url
         return f"{self.base_url}/generate"
 
-    def complete(self, request: ProviderRequest) -> ProviderResponse:
+    def _require_completion_binding(self) -> None:
         if self.require_completion_metadata and (
             self.endpoint != self._completion_endpoint
             or self.model != self._completion_model
             or self.allow_model_override
         ):
             raise ProviderError("Ollama qualified transport binding changed")
-        timeout = bounded_transport_timeout(
-            self.timeout_seconds, request.timeout_seconds, label="Ollama"
-        )
+
+    def encode_request(self, request: ProviderRequest) -> EncodedRequest:
+        self._require_completion_binding()
+        return self._encode_request(request)
+
+    def _encode_request(self, request: ProviderRequest) -> EncodedRequest:
         model = (request.model if self.allow_model_override else None) or self.model
         try:
             validate_bounded_text(
@@ -251,13 +255,29 @@ class OllamaProvider:
         elif self.require_completion_metadata:
             raise ProviderError("strict Ollama completion requires an output limit")
 
+        return EncodedRequest(
+            self.name,
+            model,
+            self.endpoint,
+            json.dumps(payload).encode("utf-8"),
+            output_tokens,
+        )
+
+    def complete(self, request: ProviderRequest) -> ProviderResponse:
+        self._require_completion_binding()
+        timeout = bounded_transport_timeout(
+            self.timeout_seconds, request.timeout_seconds, label="Ollama"
+        )
+        encoded = self._encode_request(request)
+        model = encoded.model
+        assert isinstance(model, str)
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
         http_request = Request(
-            self.endpoint,
-            data=json.dumps(payload).encode("utf-8"),
+            encoded.endpoint,
+            data=encoded.body,
             headers=headers,
             method="POST",
         )
@@ -319,7 +339,7 @@ class OllamaProvider:
         _validate_completion(
             data,
             model=model,
-            output_tokens=output_tokens,
+            output_tokens=encoded.output_tokens,
             required=self.require_completion_metadata,
         )
 
