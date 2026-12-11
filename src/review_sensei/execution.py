@@ -39,6 +39,14 @@ INVALID_PROVIDER_OUTPUT_STAGES: frozenset[str] = frozenset(
     }
 )
 
+# Only these denials preserve a scope obligation that a corrected request
+# can satisfy. A schema error or exhausted wave is not a scope correction.
+_CORRECTABLE_SCOPE_REASONS = {
+    "scope request exceeds host-approved evidence": "scope_request_out_of_scope",
+    "scope request head range exceeds host-approved evidence": "scope_request_head_range_out_of_scope",
+    "scope request retry did not preserve obligations": "scope_request_obligations_not_preserved",
+}
+
 INVALID_PROVIDER_OUTPUT_REASONS: frozenset[str] = frozenset(
     {
         "provider_complete_format_error",
@@ -71,9 +79,7 @@ INVALID_PROVIDER_OUTPUT_REASONS: frozenset[str] = frozenset(
         "learning_proposal_invalid_shape",
         "scope_request_array_invalid",
         "scope_request_fields_invalid",
-        "scope_request_out_of_scope",
-        "scope_request_head_range_out_of_scope",
-        "scope_request_obligations_not_preserved",
+        *_CORRECTABLE_SCOPE_REASONS.values(),
         "scope_request_conflict",
         "scope_request_paths_conflict",
         "scope_request_invalid",
@@ -107,14 +113,20 @@ _EXACT_OUTPUT_VALIDATION_REASONS = {
     "provider response learning_proposals must be an array": "learning_proposals_not_array",
     "scope request array is invalid": "scope_request_array_invalid",
     "scope request fields are invalid": "scope_request_fields_invalid",
-    "scope request exceeds host-approved evidence": "scope_request_out_of_scope",
-    "scope request head range exceeds host-approved evidence": "scope_request_head_range_out_of_scope",
-    "scope request retry did not preserve obligations": "scope_request_obligations_not_preserved",
+    **_CORRECTABLE_SCOPE_REASONS,
     "scope request identities conflict": "scope_request_conflict",
     "scope request paths conflict": "scope_request_paths_conflict",
     "scope expansion wave exhausted": "scope_expansion_exhausted",
     "targeted finding exceeds its assigned paths": "targeted_finding_out_of_scope",
 }
+
+
+def _correction_class(reason: str) -> str:
+    if reason in {"json_decode_error", "json_decode_fenced"}:
+        return "json"
+    if reason in _CORRECTABLE_SCOPE_REASONS.values():
+        return "scope"
+    return "other"
 
 
 def _strip_stage_prefix(message: str) -> str:
@@ -479,18 +491,6 @@ _TARGETED_REPAIR_STOPS = frozenset(
         "invalid_provider_output",
     }
 )
-
-
-def _correction_class(reason: str) -> str:
-    if reason in {"json_decode_error", "json_decode_fenced"}:
-        return "json"
-    if reason in {
-        "scope_request_out_of_scope",
-        "scope_request_head_range_out_of_scope",
-        "scope_request_obligations_not_preserved",
-    }:
-        return "scope"
-    return "other"
 
 
 def execute_call(

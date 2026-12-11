@@ -339,6 +339,7 @@ class SharedWorkTests(unittest.TestCase):
 
         _, _, resource, budgets, _ = self.fixture()
         for kind, diagnostic, expected_stop, corrections in (
+            ("untargeted", "invalid_provider_output", None, 1),
             ("retry", "invalid_provider_output", "structural_retry_limit", 1),
             ("time", "deadline_exceeded", "deadline_exceeded", 2),
             ("unknown", canary, "unknown_stop", 2),
@@ -380,13 +381,16 @@ class SharedWorkTests(unittest.TestCase):
                         tracker=tracker,
                         budgets=replace(budgets, resource_budget=budget),
                         correction="Return JSON.",
-                        allow_mixed_scope_json_repair=True,
+                        allow_mixed_scope_json_repair=kind != "untargeted",
                     )
                 self.assertIsNone(result.value)
                 self.assertEqual(result.diagnostic, diagnostic)
                 self.assertEqual(provider.complete.call_count, 2)
                 self.assertEqual(tracker.provider_calls, 2)
                 self.assertEqual(tracker.structural_retries, corrections)
+                if kind == "untargeted":
+                    self.assertNotIn("targeted_repair_stopped", str(logs.output))
+                    continue
                 terminal = json.loads(
                     logs.output[-1].split("targeted_repair_stopped ", 1)[1]
                 )

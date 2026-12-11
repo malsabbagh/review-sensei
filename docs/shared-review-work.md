@@ -150,10 +150,12 @@ the full requested evidence.
 Targeted discovery permits one scope correction for a denied request. If a
 response is not valid JSON, it can also request one format repair, in either
 order. These are not two retries for the same mistake. A second format error or
-second scope denial stops the batch. All attempts still share the original
+second scope denial stops the batch. Schema or semantic failures do not
+qualify for the extra correction. All attempts still share the original
 structural-retry, provider-call, byte, and time budgets. Other lanes retain
-their single correction. If a validation repair stops, the runner logs its
-reason codes and the stop cause, never the raw response or denied paths.
+their single correction. If a targeted repair stops, the runner logs its
+validation reasons and the stop cause (including transport or budget stops),
+never the raw response or denied paths.
 The model preserves every approved path-only request as a whole diff and keeps
 the exact coordinates of each approved line range. A denied selector can use
 another eligible path that answers the same question. When keeping the same

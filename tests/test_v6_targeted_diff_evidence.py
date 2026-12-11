@@ -380,6 +380,7 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
         self.assertEqual(self.pr.reviews[-1]["state"], "APPROVED")
         self.assertEqual(self.pr.reviews[-1]["commit_id"], HEAD_A)
         self.assertEqual(self.prompts[1], self.prompts[2])  # Never stack retry text.
+        self.assertIn("without Markdown fences or prose", self.prompts[1])
         self.assertEqual(len(set(self.reads_at_dispatch[:3])), 1)
         self.assertIn("+cents = 100", self.prompts[3])
         for secret in ["PRIVATE_MALFORMED_OUTPUT", "UNREQUESTED_UNCHANGED_BYTES"]:
@@ -393,6 +394,11 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
     def test_invalid_json_then_scope_can_recover_on_one_scope_correction(self):
         self.check_mixed_repair(
             ["PRIVATE_MALFORMED_OUTPUT", request_for("unchanged.txt")]
+        )
+
+    def test_fenced_invalid_json_then_scope_reuses_the_format_guidance(self):
+        self.check_mixed_repair(
+            ["```json\n{PRIVATE_MALFORMED_OUTPUT\n```", request_for("unchanged.txt")]
         )
 
     def test_validated_finding_still_blocks_after_mixed_repairs(self):
@@ -419,8 +425,16 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
 
     def check_failed_repairs(self, replies, validation_reasons, stopped_by):
         with self.assertLogs("review_sensei.execution") as logs:
-            _, outcome = self.run_review(replies)
-        self.assertNotEqual(outcome["status"], "completed")
+            rc, outcome = self.run_review(replies)
+        self.assertEqual((rc, outcome["status"]), (1, "hold"))
+        blocker = (
+            "v6_batch_unverified:provider_call_limit"
+            if stopped_by == "provider_call_limit"
+            else "v6_batch_unverified:invalid_provider_output"
+        )
+        self.assertEqual(outcome["blocker"], blocker)
+        self.assertEqual(outcome["diagnostic"], blocker)
+        self.assertEqual(outcome["model_calls_started"], len(replies))
         self.assertFalse(self.decisions)
         self.assertFalse(self.pr.reviews)
         self.assertEqual(len(self.prompts), len(replies))
@@ -432,8 +446,13 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
         self.assertEqual(len(stops), 1, logs.output)
         self.assertEqual(stops[0]["validation_reasons"], validation_reasons)
         self.assertEqual(stops[0]["stopped_by"], stopped_by)
-        self.assertNotIn("PRIVATE_MALFORMED_OUTPUT", str(stops))
-        self.assertNotIn("unchanged.txt", str(stops))
+        for marker in (
+            "PRIVATE_MALFORMED_OUTPUT",
+            "unchanged.txt",
+            "UNREQUESTED_UNCHANGED_BYTES",
+        ):
+            self.assertNotIn(marker, str(self.prompts))
+            self.assertNotIn(marker, str(logs.output))
         return logs.output
 
     def test_non_repairable_scope_shape_cannot_spend_first_correction(self):
