@@ -318,6 +318,32 @@ and publication receipts remain intact. The reservation never issues a writer
 token, clears a hold, resolves a thread, or approves a PR. Repeated attempts
 cannot reserve the same head again while publication is blocked.
 
+### Legacy Decision receipts and partial reviews
+
+A legacy Decision receipt can remain partial after every published finding is
+disposed. Dispositions clear only the identified findings and compatible
+threads; they do not prove why the original review was partial. In particular,
+the old 1.0 and 1.1 Decision receipts do not distinguish complete primary analysis
+from other hold causes. Seeing every planned hunk in progress receipts does
+not on its own prove that the latest authenticated result has no other unknowns.
+
+New pinned reviews may record Decision receipt 1.2 with the exact head, the
+original primary-completeness observation, and bounded reason codes. Assessed
+human questions are distinct from unassessed candidates, unavailable or
+unsettled verification, changed candidate inventories, and unexplained partial
+status. The original review and disposition receipts remain unchanged; this
+diagnostic is not approval authority. Older receipts, rerouted or unmatched
+batches, and unavailable diagnostics must not receive an inferred completion.
+Use a runner that understands the new receipt before relying on its diagnostics.
+
+A future approval projection needs separate authenticated proof that the exact
+published result belongs to the current head, base, policy, and original
+normalized primary hunk plan; that all candidates were assessed without a lost
+or unavailable obligation; and that each remaining human question has a durable
+disposition on its exact instance. A lifecycle fingerprint can be shared by
+multiple findings, so it cannot stand in for that last proof. Recording reasons
+does not authorize replay as a complete review.
+
 ## Record legitimate maintainer decisions in batches
 
 Assess every finding against its source and evidence before accepting its risk.

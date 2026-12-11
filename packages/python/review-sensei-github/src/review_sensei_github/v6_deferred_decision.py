@@ -42,8 +42,11 @@ from review_sensei.review_decision_contract import (
     ReviewDecisionRequest,
 )
 from review_sensei.review_decision_receipt import (
+    LEGACY_COMPLETENESS_SCHEMA,
     MAX_RECEIPT_BYTES,
     canonical_decision_receipt,
+    strip_legacy_completeness,
+    with_legacy_completeness,
 )
 from review_sensei.validation import DEFAULT_REVIEW_LIMITS
 
@@ -1839,7 +1842,7 @@ def run_deferred_decision_pass(
             for c in updated_candidates
         )
         new_dp: dict[str, object] = {
-            **dict(orig_dp),
+            **strip_legacy_completeness(orig_dp),
             "schema_version": "1.0",
             "status": "complete" if decisions_complete else "incomplete",
             "models": orig_models[:8],
@@ -1906,6 +1909,16 @@ def run_deferred_decision_pass(
                 evidence_fetch_bytes=_bound_counter(orig_dp["evidence_fetch_bytes"])
                 + replayed_fetch_bytes
                 + ((session.total_bytes_used - fetch_bytes_at_start) if session else 0),
+            )
+        if (
+            orig_dp.get("schema_version") == LEGACY_COMPLETENESS_SCHEMA
+            and orig_dp.get("head_sha") == context.head_sha
+        ):
+            new_dp = with_legacy_completeness(
+                new_dp,
+                head_sha=context.head_sha,
+                primary_complete=orig_dp["primary_complete"] is True,
+                inventory_changed=orig_dp["candidate_inventory_changed"] is True,
             )
         validated_dp = canonical_decision_receipt(new_dp)
         if validated_dp["status"] == "complete":

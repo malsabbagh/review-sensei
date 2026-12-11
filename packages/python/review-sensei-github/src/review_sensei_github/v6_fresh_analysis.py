@@ -115,8 +115,11 @@ from review_sensei.remaining_progress import (
 )
 from review_sensei.review_decision_evidence import safe_source_path
 from review_sensei.review_decision_receipt import (
+    LEGACY_COMPLETENESS_SCHEMA,
     MAX_RECEIPT_BYTES,
     canonical_decision_receipt,
+    strip_legacy_completeness,
+    with_legacy_completeness,
 )
 from review_sensei.review_verdict import (
     ReviewVerdict,
@@ -2461,6 +2464,32 @@ def _merge_decision_passes(
         # candidate inventory or all-abstained optional candidates can still
         # have fully reviewed primary hunks.
         return _verify_merged_exception_receipt(merged_dp, merged_comments)
+    if (
+        len(decision_passes) == len(batch_results)
+        and isinstance(head_sha := first.get("head_sha"), str)
+        and all(
+            dp.get("schema_version") == LEGACY_COMPLETENESS_SCHEMA
+            and dp.get("head_sha") == head_sha
+            and dp.get("policy_digest") == first["policy_digest"]
+            for dp in decision_passes
+        )
+    ):
+        return with_legacy_completeness(
+            merged_dp,
+            head_sha=head_sha,
+            primary_complete=all(
+                dp["primary_complete"] is True for dp in decision_passes
+            ),
+            # Compare the selected inventory with its preselection rows and
+            # retain any earlier scope filtering even if this merge drops none.
+            inventory_changed=(
+                len(kept_candidates) != len(merged_comments)
+                or len(candidates) != len(full_candidates)
+                or any(
+                    dp["candidate_inventory_changed"] is True for dp in decision_passes
+                )
+            ),
+        )
     return merged_dp
 
 
@@ -2537,7 +2566,7 @@ def scope_v6_batch_result_to_paths(
                 copied["candidate_id"] = f"c{new_idx:04d}"
                 kept_dp_candidates.append(copied)
             if candidates_valid:
-                dp_copy = dict(result.decision_pass)
+                dp_copy = strip_legacy_completeness(result.decision_pass)
                 dp_copy["candidates"] = kept_dp_candidates
                 dp_copy["input_sha256"] = decision_digest(
                     {
@@ -2616,6 +2645,22 @@ def scope_v6_batch_result_to_paths(
                         else:
                             dp_copy.pop("unprocessed_reasons", None)
                             dp_copy["schema_version"] = "1.0"
+                if result.decision_pass.get(
+                    "schema_version"
+                ) == LEGACY_COMPLETENESS_SCHEMA and isinstance(
+                    legacy_head := result.decision_pass.get("head_sha"), str
+                ):
+                    dp_copy = with_legacy_completeness(
+                        dp_copy,
+                        head_sha=legacy_head,
+                        primary_complete=result.decision_pass["primary_complete"]
+                        is True,
+                        inventory_changed=(
+                            len(kept_dp_candidates) != len(raw_candidates)
+                            or result.decision_pass["candidate_inventory_changed"]
+                            is True
+                        ),
+                    )
                 filtered_decision_pass = dp_copy
             else:
                 _LOGGER.warning(

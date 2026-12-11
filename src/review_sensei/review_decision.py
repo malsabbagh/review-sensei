@@ -33,7 +33,13 @@ from .review_decision_contract import (
     ReviewDecisionResponse,
     strict_json,
 )
-from .review_decision_receipt import MAX_RECEIPT_BYTES
+from .review_decision_receipt import (
+    LEGACY_COMPLETENESS_SCHEMA,
+    MAX_RECEIPT_BYTES,
+    canonical_decision_receipt,
+    strip_legacy_completeness,
+    with_legacy_completeness,
+)
 
 if TYPE_CHECKING:
     from .context import IncrementalReviewPlan
@@ -1487,6 +1493,17 @@ def run_decisions(
         # A diagnostic cannot evict an otherwise valid existing receipt.
         if len(canonical(diagnostic_receipt).encode("utf-8")) <= MAX_RECEIPT_BYTES:
             receipt = diagnostic_receipt
+    if not exception_mode and isinstance(request.head_sha, str):
+        receipt = with_legacy_completeness(
+            receipt,
+            head_sha=request.head_sha,
+            primary_complete=primary_complete,
+            byte_limit=MAX_RECEIPT_BYTES,
+        )
+    if receipt.get("schema_version") == LEGACY_COMPLETENESS_SCHEMA:
+        # Validate before the result-document capacity fallback below; malformed
+        # diagnostics must not be silently downgraded as if they were too large.
+        canonical_decision_receipt(receipt)
     counts = {
         action: sum(r["action"] == action for r in records)
         for action in ("continue", "optional_suggestion", "human_review")
@@ -1554,6 +1571,19 @@ def run_decisions(
                 coverage_only_partial=preserve_coverage_only_partial,
             )
         except ReviewInputError:
+            if receipt.get("schema_version") == LEGACY_COMPLETENESS_SCHEMA:
+                # A diagnostic extension may not evict the bounded v1 receipt.
+                try:
+                    return replace(
+                        result,
+                        decision_pass=strip_legacy_completeness(receipt),
+                        decision_origin_provenance=origin_provenance,
+                        review_status=result.review_status if complete else "partial",
+                        bounded_work_receipt=None,
+                        coverage_only_partial=preserve_coverage_only_partial,
+                    )
+                except ReviewInputError:
+                    pass
             return replace(
                 result,
                 decision_origin_provenance=origin_provenance,

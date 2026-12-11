@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 from .decision_diagnostics import DecisionReason
 from .decision_provider import canonical, sha256
@@ -12,6 +12,98 @@ from .review_decision_contract import bounded_identity, bounded_name
 from .validation import DEFAULT_REVIEW_LIMITS
 
 MAX_RECEIPT_BYTES = 65_536
+LEGACY_COMPLETENESS_SCHEMA = "1.2"
+LEGACY_COMPLETENESS_FIELDS = (
+    "head_sha",
+    "primary_complete",
+    "candidate_inventory_changed",
+    "partial_reasons",
+)
+
+
+def _legacy_partial_reasons(
+    candidates: Sequence[Mapping[str, object]],
+    *,
+    primary_complete: bool,
+    inventory_changed: bool,
+    status: object,
+) -> list[str]:
+    reasons: set[str] = set()
+    if not primary_complete:
+        reasons.add("primary_analysis_not_proven")
+    if inventory_changed:
+        reasons.add("candidate_inventory_changed")
+    for row in candidates:
+        if row.get("status") != "assessed" or not row.get("assessments"):
+            reasons.add("unassessed_candidate")
+        elif row.get("verification") == "unavailable":
+            reasons.add("verification_unavailable")
+        elif row.get("action") == "human_review":
+            reasons.add("human_review_required")
+        elif row.get("action") == "verify_further":
+            reasons.add("verification_not_settled")
+    if status == "incomplete" and not reasons:
+        reasons.add("unclassified_partial")
+    return sorted(reasons)
+
+
+def with_legacy_completeness(
+    receipt: Mapping[str, object],
+    *,
+    head_sha: str,
+    primary_complete: bool,
+    inventory_changed: bool = False,
+    byte_limit: int = MAX_RECEIPT_BYTES,
+) -> dict[str, object]:
+    """Add diagnostic provenance without changing a legacy verdict or status."""
+    from .review_decision_exception import is_head
+
+    original = dict(receipt)
+    if original.get("schema_version") not in {"1.0", "1.1"} or not is_head(head_sha):
+        return original
+    candidates = original.get("candidates")
+    if not isinstance(candidates, list) or not all(
+        isinstance(row, Mapping) for row in candidates
+    ):
+        return original
+    diagnostic = {
+        **original,
+        "schema_version": LEGACY_COMPLETENESS_SCHEMA,
+        "head_sha": head_sha,
+        "primary_complete": primary_complete,
+        "candidate_inventory_changed": inventory_changed,
+        "partial_reasons": _legacy_partial_reasons(
+            candidates,
+            primary_complete=primary_complete,
+            inventory_changed=inventory_changed,
+            status=original.get("status"),
+        ),
+        "unprocessed_reasons": original.get("unprocessed_reasons", {}),
+    }
+    # Unknown historical reasons are not inferred from the count or a nearby
+    # candidate. Keep the old receipt if explicit classified counts are absent.
+    if (
+        any(row.get("status") == "unprocessed" for row in candidates)
+        and not diagnostic["unprocessed_reasons"]
+    ):
+        return original
+    if len(canonical(diagnostic).encode("utf-8")) > byte_limit:
+        return original
+    return diagnostic
+
+
+def strip_legacy_completeness(receipt: Mapping[str, object]) -> dict[str, object]:
+    """Extract the old bounded receipt before recomputing candidate provenance."""
+    copied = dict(receipt)
+    if copied.get("schema_version") == LEGACY_COMPLETENESS_SCHEMA:
+        for key in LEGACY_COMPLETENESS_FIELDS:
+            copied.pop(key)
+        if copied.get("unprocessed_reasons"):
+            copied["schema_version"] = "1.1"
+        else:
+            copied.pop("unprocessed_reasons", None)
+            copied["schema_version"] = "1.0"
+    return copied
 
 
 def validate_decision_receipt(value: object) -> None:
@@ -33,6 +125,12 @@ def validate_decision_receipt(value: object) -> None:
         "verification_called",
     }
     v2 = isinstance(value, Mapping) and value.get("schema_version") == "2.0"
+    legacy_bound = (
+        isinstance(value, Mapping)
+        and value.get("schema_version") == LEGACY_COMPLETENESS_SCHEMA
+    )
+    if legacy_bound:
+        fields.update((*LEGACY_COMPLETENESS_FIELDS, "unprocessed_reasons"))
     if v2:
         fields.update(
             (
@@ -48,7 +146,8 @@ def validate_decision_receipt(value: object) -> None:
     if (
         not isinstance(value, Mapping)
         or set(value) != fields
-        or value["schema_version"] not in ("1.0", "1.1", "2.0")
+        or value["schema_version"]
+        not in ("1.0", "1.1", LEGACY_COMPLETENESS_SCHEMA, "2.0")
         or value["status"] not in {"complete", "incomplete"}
         or any(
             not sha256(value[k])
@@ -161,12 +260,28 @@ def validate_decision_receipt(value: object) -> None:
             or item["action"] not in {"continue", "optional_suggestion"}
         ):
             raise ReviewInputError("decision receipt completion is invalid")
+    if legacy_bound:
+        from .review_decision_exception import is_head
+
+        if (
+            not is_head(value["head_sha"])
+            or type(value["primary_complete"]) is not bool
+            or type(value["candidate_inventory_changed"]) is not bool
+            or value["partial_reasons"]
+            != _legacy_partial_reasons(
+                candidates,
+                primary_complete=value["primary_complete"],
+                inventory_changed=value["candidate_inventory_changed"],
+                status=value["status"],
+            )
+        ):
+            raise ReviewInputError("legacy Decision completeness provenance is invalid")
     if "unprocessed_reasons" in value:
         reasons = value["unprocessed_reasons"]
         allowed_reasons = {reason.value for reason in DecisionReason}
         if (
             not isinstance(reasons, dict)
-            or (not reasons and not v2)
+            or (not reasons and not (v2 or legacy_bound))
             or not reasons.keys() <= allowed_reasons
             or any(
                 type(count) is not int or not 1 <= count <= 250
