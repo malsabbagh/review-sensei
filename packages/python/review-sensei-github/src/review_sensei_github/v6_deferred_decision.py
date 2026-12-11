@@ -1213,8 +1213,10 @@ def run_deferred_decision_pass(
             if req_kind == "decision":
                 attempted_decision_cids.update(cids)
             else:
+                # A settled attempt cannot be repeated, even if the deadline
+                # prevented admission after its intent was written.
                 attempted_verify_cids.update(cids)
-                verification_called = True
+                verification_called |= c_calls > 0
             meta = op.get("model_metadata")
             if isinstance(meta, Mapping) and len(orig_models) < 8:
                 orig_models.append(dict(meta))
@@ -1761,7 +1763,6 @@ def run_deferred_decision_pass(
                 v_status = "verified"
                 v_reason: str | None = None
                 try:
-                    verification_called = True
 
                     def _send_verify(timeout: float, maximum: int) -> str:
                         return review_provider.complete(
@@ -1791,6 +1792,7 @@ def run_deferred_decision_pass(
 
                 calls_delta = work.calls - before_calls
                 if calls_delta > 0:
+                    verification_called = True
                     new_calls_total += calls_delta
                     calls_remaining = max(0, calls_remaining - calls_delta)
                 v_updates = (

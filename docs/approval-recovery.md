@@ -131,11 +131,14 @@ summary or by an older review. The links are for navigation, not a separate stor
 A finding never sent because its full-file evidence spans multiple batches can
 be assessed after those batches finish and their evidence is verified. Waiting
 for discovery does not spend the remaining Decision-stage time. The origin
-record keeps the original inline cutoff separately from the deferred deadline
-for never-sent work. The deferred window deducts time already spent on Decision, is capped by the original
-whole-review deadline, and cannot be renewed by a restart. Both limits apply:
-the smaller of the remaining Decision time and the remaining review window
-governs each call. If either is exhausted, approval still waits for verification.
+record keeps the inline cutoff in `absolute_deadline_ms` and the outer cutoff
+for never-sent work in `deferred_absolute_deadline_ms`. Older records without
+the latter field keep their shorter inline cutoff. The window checkpoint fixes
+its own `absolute_deadline_ms` once, using the smaller of the remaining
+Decision allowance and the original whole-review window. A restart cannot
+renew it. If that deadline passes while saving a verification intent, the
+zero-call outcome does not set `verification_called` or authorize a retry.
+The finding stays unresolved and approval waits for verification.
 
 ### When v6 cannot reassess a pending finding
 
