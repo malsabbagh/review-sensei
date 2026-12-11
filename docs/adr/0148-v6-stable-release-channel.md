@@ -10,7 +10,7 @@ Stable has one admissible wheel pair: the published core and GitHub distribution
 
 ## Promotion
 
-Qualification in the public `malsabbagh/review-sensei-stable-canary` repository uses synthetic files only. Before promotion, bind the installed runner, clean and required-fix PR verdicts, exact PR heads, and negative artifact cases to the immutable candidate. Qualify the same released artifact pair intended for production. Repeat a clean smoke test through the public stable tag after promotion. Do not generate stable default callers before the first stable promotion succeeds.
+Qualification in the public `malsabbagh/review-sensei-stable-canary` repository uses synthetic files only. Before promotion, bind the installed runner, clean and required-fix PR verdicts, exact PR heads, and negative artifact cases to the immutable candidate. Qualify the same released artifact pair intended for production. After promotion, run **both** cases again in fresh pull-request workflow runs through `@v6-stable`: clean `APPROVED` and required-fix `CHANGES_REQUESTED`. Verify the resolved reusable workflow SHA, the exact heads, and the same published wheel pair. Pre-promotion runs through the immutable release tag do not count as post-promotion evidence. Do not generate stable default callers before the first stable promotion and both post-promotion checks succeed.
 
 Record the prior stable reference, exact release candidate, immutable publication evidence, qualification result, and post-promotion check. Restore the prior qualified reference if the new stable channel is unusable. Production App activation and moving signed tags are release operations, not implicit effects of this source change.
 
