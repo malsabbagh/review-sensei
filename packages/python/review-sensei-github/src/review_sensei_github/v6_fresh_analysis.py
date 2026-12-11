@@ -3907,7 +3907,13 @@ def prepare_v6_fresh_analysis_context(
             )
         if max_excess > 0 and inventory_budget_bytes > 0:
             inventory_budget_bytes = 0
-            finalized_batches, _ = _finalize_batch_prompt_bytes(0)
+            finalized_batches, max_excess = _finalize_batch_prompt_bytes(0)
+        if use_serialized_sizing and max_excess > 0:
+            raise V6FreshAnalysisError(
+                "v6_primary_wire_plan_unfit",
+                "The final required primary request does not fit the wire window.",
+                provider_calls=0,
+            )
         planned_batches = finalized_batches
 
     inventory_tuple = tuple(dict(entry) for entry in file_inventory)
@@ -4219,13 +4225,16 @@ def execute_v6_batch(
         prior_instructions=prior_instructions,
         batch_index=batch_index,
     )
-    batch_instructions = format_batch_inventory_instructions(
+    batch_instructions = build_v6_batch_instructions(
+        context_instructions=context.instructions,
+        prior_findings=context.prior_findings,
+        prior_head_sha=context.prior_head_sha,
+        incremental_renames=context.incremental_renames,
         inventory=context.inventory,
         planned_batches=context.planned_batches,
         batch=batch,
         batch_index=batch_index,
-        base_instructions=prior_instructions,
-        max_block_bytes=max_inventory_bytes,
+        max_inventory_bytes=max_inventory_bytes,
     )
     batch_metadata = build_prior_findings_metadata(
         batch_prior,

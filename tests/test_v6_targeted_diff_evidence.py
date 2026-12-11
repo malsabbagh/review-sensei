@@ -11,7 +11,7 @@ from dataclasses import replace
 from functools import partial
 from unittest.mock import patch
 
-from review_sensei_github import v6_pilot_runner
+from review_sensei_github import v6_fresh_analysis, v6_pilot_runner
 from review_sensei_github.v6_fresh_analysis import (
     _targeted_diff_evidence,
     prepare_v6_fresh_analysis_context,
@@ -252,6 +252,68 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
             tuple(item["batch_id"] for item in plan.batches),
             tuple(value[0] for value in prepared[0][1]),
         )
+
+    def _exercise_final_primary_wire_admission(self, *, mandatory: bool):
+        self.policy.write_text(POLICY + "    batch_prompt_bytes: 16384\n")
+        dispatched = []
+        inventory_sizes = []
+        original_builder = v6_fresh_analysis.build_v6_batch_instructions
+        late_instructions = "Required guidance: " + "🧭" * 1600
+
+        def late_builder(**kwargs):
+            size = kwargs["max_inventory_bytes"]
+            inventory_sizes.append(size)
+            instructions = original_builder(**kwargs)
+            if mandatory or size:
+                return "\n\n".join(filter(None, (instructions, late_instructions)))
+            return instructions
+
+        def opener(request, **kwargs):
+            prompt = json.loads(request.data)["prompt"]
+            self.assertNotIn(late_instructions, prompt)
+            dispatched.append(len(request.data))
+            response = json.dumps({"summary": "Inspected.", "comments": []})
+            return io.BytesIO(json.dumps({"response": response}).encode())
+
+        with (
+            patch.object(
+                v6_fresh_analysis,
+                "build_v6_batch_instructions",
+                side_effect=late_builder,
+            ),
+            patch(
+                "review_sensei.providers.registry.OllamaProvider",
+                partial(OllamaProvider, opener=opener),
+            ),
+        ):
+            rc, outcome = self._invoke_cli("pull_request")
+        self.assertIn(0, inventory_sizes)
+        plans = [
+            record
+            for comment in self.pr.comments
+            for record in extract_v6_record_markers(comment["body"])
+            if isinstance(record, BatchPlanRecord)
+        ]
+        if mandatory:
+            self.assertEqual((rc, outcome["status"]), (1, "hold"), outcome)
+            self.assertEqual(outcome["blocker"], "v6_primary_wire_plan_unfit")
+            self.assertEqual(outcome["model_calls_started"], 0)
+            self.assertEqual(dispatched, [])
+            self.assertEqual(plans, [])
+            self.assertEqual(self.pr.reviews, [])
+        else:
+            self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
+            self.assertEqual(len(dispatched), 3)
+            self.assertTrue(all(size <= 16384 for size in dispatched))
+            [plan] = plans
+            self.assertEqual(len(plan.batches), 3)
+            self.assertFalse(plan.non_text_changes)
+
+    def test_final_wire_admission_drops_only_the_oversized_optional_display(self):
+        self._exercise_final_primary_wire_admission(mandatory=False)
+
+    def test_final_wire_admission_holds_when_mandatory_bytes_still_do_not_fit(self):
+        self._exercise_final_primary_wire_admission(mandatory=True)
 
     def exercise_caller_range(
         self, *, guarded, lines=(2, 3), budget=None, drop_range=False
