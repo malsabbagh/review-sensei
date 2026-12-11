@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr
+from itertools import product
 from pathlib import Path
 from unittest.mock import patch
 
@@ -26,6 +27,7 @@ from published_cli_release_gate import (
 )
 from qualify_published_cli import (
     HISTORICAL_DIGESTS,
+    HISTORICAL_PAIR,
     HISTORICAL_SUITES,
     HOSTED_MANIFEST,
     clean_environment,
@@ -79,23 +81,35 @@ class BootstrapContracts(unittest.TestCase):
         with self.assertRaisesRegex(argparse.ArgumentTypeError, "exact X.Y.Z"):
             expected_review_deadline_ceiling("0.9", called_source=True)
 
-    def test_called_source_deadline_reaches_wheel_check_in_both_suites(self):
+    def test_valid_deadline_contracts_reach_wheel_check_in_both_suites(self):
         # Exercise each real parser, stopping at the first package lookup so
-        # this bootstrap test never needs to install or execute a wheel.
-        for suite in ("qualify", "seam_boundaries"):
-            with self.subTest(suite=suite), tempfile.TemporaryDirectory() as directory:
+        # this bootstrap test never needs to install or execute a wheel. Use
+        # the driver's pin so a drifted standalone baseline fails this test.
+        contracts = (
+            (*HISTORICAL_PAIR, 600),
+            ("0.8.14", "0.3.20", 900),
+            ("0.9.3", "0.3.38", 900),
+            ("0.9.3", "0.3.38", 1800),
+        )
+        for suite, (version, github, ceiling) in product(
+            ("qualify", "seam_boundaries"), contracts
+        ):
+            with (
+                self.subTest(suite=suite, version=version, ceiling=ceiling),
+                tempfile.TemporaryDirectory() as directory,
+            ):
                 script = Path(__file__).with_name(suite + ".py")
                 argv = [
                     str(script),
                     "--expected-version",
-                    "0.9.3",
+                    version,
                     "--review-deadline-ceiling-seconds",
-                    "1800",
+                    str(ceiling),
                     "--report",
                     directory,
                 ]
                 if suite == "qualify":
-                    argv += ["--expected-github-version", "0.3.38"]
+                    argv += ["--expected-github-version", github]
                 with (
                     patch.object(sys, "argv", argv),
                     patch(
