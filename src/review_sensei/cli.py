@@ -1653,6 +1653,11 @@ def _plan_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--diff", type=Path)
     parser.add_argument(
+        "--include-diff-inventory",
+        action="store_true",
+        help="Include the exact original text diff inventory. Requires --diff and --json.",
+    )
+    parser.add_argument(
         "--repository",
         help="PR repository identity used when displaying --session-ledger",
     )
@@ -2046,6 +2051,10 @@ def _run_plan_command(arguments: list[str]) -> int:
     try:
         from .diagnostics import build_plan, render_diagnostic
 
+        if args.include_diff_inventory and (args.diff is None or not args.as_json):
+            raise ReviewInputError(
+                "--include-diff-inventory requires --diff and --json"
+            )
         diff = (
             read_bounded_utf8(
                 args.diff,
@@ -2074,8 +2083,17 @@ def _run_plan_command(arguments: list[str]) -> int:
             head_sha=args.head_sha,
             categories_dir=args.categories_dir,
             session_ledger=args.session_ledger,
+            include_diff_inventory=args.include_diff_inventory,
         )
-        sys.stdout.write(render_diagnostic(report, as_json=args.as_json))
+        output = render_diagnostic(report, as_json=args.as_json)
+        if (
+            args.include_diff_inventory
+            and len(output.encode("utf-8")) > DEFAULT_REVIEW_LIMITS.max_result_bytes
+        ):
+            raise ReviewInputError(
+                "plan with diff inventory exceeds the result size limit"
+            )
+        sys.stdout.write(output)
         return 0 if report["status"] == "ready" else 3
     except (OSError, ValueError, TypeError, ReviewSenseiError) as exc:
         _print_offline_error(exc)

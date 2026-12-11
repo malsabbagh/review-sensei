@@ -930,6 +930,30 @@ review-sensei plan --diff pr.patch --repository owner/repo --json
 `plan` analyzes a supplied diff with the same bounded `analyze_diff` path as
 review. Without `--diff`, the plan is incomplete rather than ready. Optional
 `--base-sha` and `--head-sha` record snapshot identity when supplied.
+
+Consumers checking a frozen local candidate may request the original text
+inventory without inference:
+
+```bash
+review-sensei plan --diff candidate.patch --json --include-diff-inventory
+```
+
+This adds only the versioned `diff.inventory` record to the existing JSON
+report. The wheel's `diff-inventory.schema.json` defines its shape.
+`diff_sha256` hashes the exact supplied UTF-8 bytes, including line endings.
+`paths` and the original 1-based `hunks` (`index`, `path`) are in patch
+order, before any review batching. A textual deletion uses its old path.
+Consumers must compare the digest with the frozen diff, then compare these
+paths with `CoverageManifest.enumerated_paths` and the hunk keys with the
+complete native coverage. This record
+does not prove the base/head assertions, coverage, or approval.
+
+The option requires `--diff` and `--json`. It refuses malformed or incomplete
+inventories, binary, rename/copy, non-regular and mode changes, records without
+text hunks, and reports beyond the existing result-size ceiling. A refusal
+exits 2 without emitting a partial inventory. No patch text, inference, or GitHub
+writes are added. The default plan output and all review behavior are unchanged.
+
 Doctor and plan also report the resolved review-convergence policy
 (`merge-focused` by default via `REVIEWSENSEI_REVIEW_MODE` / `--review-mode`).
 When `--session-ledger` or `REVIEWSENSEI_SESSION_LEDGER` is set with a
