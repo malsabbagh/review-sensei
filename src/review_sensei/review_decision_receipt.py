@@ -9,7 +9,7 @@ from .decision_diagnostics import DecisionReason
 from .decision_provider import canonical, sha256
 from .errors import ReviewInputError
 from .review_decision_contract import bounded_identity, bounded_name
-from .validation import DEFAULT_REVIEW_LIMITS
+from .validation import DEFAULT_REVIEW_LIMITS, utf8_size
 
 MAX_RECEIPT_BYTES = 65_536
 LEGACY_COMPLETENESS_SCHEMA = "1.2"
@@ -89,7 +89,7 @@ def with_legacy_completeness(
         and not diagnostic["unprocessed_reasons"]
     ):
         return original
-    if len(canonical(diagnostic).encode("utf-8")) > byte_limit:
+    if utf8_size(canonical(diagnostic)) > byte_limit:
         return original
     # The optional proof must not evict either the base receipt or diagnostic.
     if claims and len(claims) == len(candidates) and len(set(claims)) == len(claims):
@@ -348,7 +348,7 @@ def validate_decision_receipt(value: object) -> None:
     # evidence in v2 is still subject to the existing result-document limit;
     # do not lose all 250 dispatch receipts just because v1 was smaller.
     byte_limit = DEFAULT_REVIEW_LIMITS.max_result_bytes if v2 else MAX_RECEIPT_BYTES
-    if len(canonical(dict(value)).encode("utf-8")) > byte_limit:
+    if utf8_size(canonical(dict(value))) > byte_limit:
         raise ReviewInputError("decision receipt exceeds its byte bound")
 
 
