@@ -21,6 +21,7 @@ from test_review_decision_engine import (
     configuration,
 )
 
+from review_sensei.decision_provider import canonical
 from review_sensei.errors import ReviewInputError
 from review_sensei.models import ReviewResult
 from review_sensei.review_decision_receipt import (
@@ -215,6 +216,9 @@ class LegacyDecisionCompletenessTests(unittest.TestCase):
                 legacy = strip_legacy_completeness(diagnostic)
                 self.assertTrue(validator.is_valid(legacy))
                 self.assertTrue(validator.is_valid(diagnostic))
+                self.assertFalse(
+                    validator.is_valid({**legacy, "schema_version": "1.3"})
+                )
                 for key in ("head_sha", "primary_complete"):
                     self.assertFalse(
                         validator.is_valid({**legacy, key: diagnostic[key]})
@@ -332,6 +336,26 @@ class LegacyDecisionCompletenessTests(unittest.TestCase):
         self.assertEqual(limited.review_status, "complete")
         self.assertEqual(limited.decision_pass["schema_version"], "1.0")
         self.assertEqual(limited.comments, baseline.comments)
+
+    def test_receipt_capacity_uses_exact_utf8_bytes_not_characters(self):
+        original = dict(
+            strip_legacy_completeness(self._run().decision_pass), model="model-v1™"
+        )
+        bound = with_legacy_completeness(original, head_sha=HEAD, primary_complete=True)
+        self.assertEqual(bound["schema_version"], "1.2")
+        size = len(canonical(bound).encode("utf-8"))
+        for limit, expected in ((size - 1, original), (size, bound)):
+            with self.subTest(limit=limit):
+                actual = with_legacy_completeness(
+                    original, head_sha=HEAD, primary_complete=True, byte_limit=limit
+                )
+                self.assertEqual(canonical_decision_receipt(actual), expected)
+
+    def test_candidate_shape_is_checked_before_recomputing_partial_reasons(self):
+        receipt = self._run().decision_pass
+        malformed = {**receipt["candidates"][0], "status": 42}
+        with self.assertRaisesRegex(ReviewInputError, "candidate is invalid"):
+            canonical_decision_receipt({**receipt, "candidates": [malformed]})
 
     def test_diagnostics_cannot_evict_near_limit_receipt_or_guess_head(self):
         original = strip_legacy_completeness(self._run().decision_pass)

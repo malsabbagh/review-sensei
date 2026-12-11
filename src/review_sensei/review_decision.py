@@ -36,10 +36,11 @@ from .review_decision_contract import (
 from .review_decision_receipt import (
     LEGACY_COMPLETENESS_SCHEMA,
     MAX_RECEIPT_BYTES,
-    canonical_decision_receipt,
     strip_legacy_completeness,
+    validate_decision_receipt,
     with_legacy_completeness,
 )
+from .validation import utf8_size
 
 if TYPE_CHECKING:
     from .context import IncrementalReviewPlan
@@ -1491,7 +1492,7 @@ def run_decisions(
             "unprocessed_reasons": dict(reasons),
         }
         # A diagnostic cannot evict an otherwise valid existing receipt.
-        if len(canonical(diagnostic_receipt).encode("utf-8")) <= MAX_RECEIPT_BYTES:
+        if utf8_size(canonical(diagnostic_receipt)) <= MAX_RECEIPT_BYTES:
             receipt = diagnostic_receipt
     if not exception_mode and isinstance(request.head_sha, str):
         receipt = with_legacy_completeness(
@@ -1503,7 +1504,7 @@ def run_decisions(
     if receipt.get("schema_version") == LEGACY_COMPLETENESS_SCHEMA:
         # Validate before the result-document capacity fallback below; malformed
         # diagnostics must not be silently downgraded as if they were too large.
-        canonical_decision_receipt(receipt)
+        validate_decision_receipt(receipt)
     counts = {
         action: sum(r["action"] == action for r in records)
         for action in ("continue", "optional_suggestion", "human_review")
@@ -1572,7 +1573,9 @@ def run_decisions(
             )
         except ReviewInputError:
             if receipt.get("schema_version") == LEGACY_COMPLETENESS_SCHEMA:
-                # A diagnostic extension may not evict the bounded v1 receipt.
+                # Keep the bounded v1 Decision receipt. A primary-only work
+                # receipt cannot witness the execution after Decision calls;
+                # the service also clears bounded_stop_execution for this run.
                 try:
                     return replace(
                         result,
