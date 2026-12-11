@@ -52,6 +52,7 @@ from review_sensei.diff import (
     analyze_diff,
     analyze_materialized_file_diff,
 )
+from review_sensei.discovery_work import measure_discovery_request_bytes
 from review_sensei.document_context import SupplementalDocumentPolicy
 from review_sensei.errors import ReviewInputError
 from review_sensei.evidence import (
@@ -93,6 +94,7 @@ from review_sensei.primary_diff_planner import (
     DEFAULT_PRIMARY_BATCH_MAX_FILES,
     DEFAULT_PRIMARY_BATCH_MAX_HUNKS,
     PlannedDiffBatch,
+    PrimaryDiffPlan,
     PrimaryDiffUnit,
     build_group_keys,
     compute_hunk_id,
@@ -113,6 +115,7 @@ from review_sensei.remaining_progress import (
     coverage_units,
     matches_remaining_coverage,
 )
+from review_sensei.request_packing import has_primary_wire_encoder
 from review_sensei.review_decision_evidence import safe_source_path
 from review_sensei.review_decision_receipt import (
     MAX_RECEIPT_BYTES,
@@ -426,6 +429,7 @@ class V6FreshAnalysisContext:
     incremental_diff_covered_paths: tuple[str, ...] | None = None
     incremental_renames: Mapping[str, str] | None = None
     batch_inventory_max_bytes: int | None = None
+    primary_input_window_bytes: int | None = None
     # Runtime-only originals for Decision. Inventory and recovery keep their published IDs.
     decision_file_hunk_ids: Mapping[str, tuple[str, ...]] | None = None
     # Runtime-only evidence derived from immutable Git inputs, keyed by the exact batch diff.
@@ -2075,6 +2079,10 @@ def _resolve_batch_inventory_budget(
         0, DEFAULT_REVIEW_LIMITS.max_instructions_bytes - prior_bytes - sep_bytes
     )
     service = context.service
+    if context.primary_input_window_bytes is not None:
+        # The hosted planner already remeasured this inventory cap with the
+        # exact primary renderer. Do not recompute it with a text-only estimate.
+        return min(context.batch_inventory_max_bytes or 0, remaining_instr)
     service_ceiling = _resolve_service_prompt_ceiling(service)
     if not (
         hasattr(service, "measure_prompt_bytes")
@@ -3661,6 +3669,77 @@ def prepare_v6_fresh_analysis_context(
             verified_mirrors=verified_mirrors,
         )
 
+    snapshot = EvidenceSnapshot(
+        repository=f"{owner}/{repo}",
+        pull_request=pull_request,
+        base_sha=merge_base_sha,
+        head_sha=head_sha,
+    )
+    use_serialized_sizing = (
+        isinstance(service, _REAL_REVIEW_SERVICE)
+        and service.work_budgets.mode == "unified"
+        and any(
+            has_primary_wire_encoder(service._provider_for_stage(stage))
+            for stage in service.stages
+        )
+    )
+    targeted_sizing = (
+        _targeted_diff_evidence(
+            snapshot,
+            file_inventory,
+            parsed_decision_records,
+            allowed_paths=symbol_cfg.allowed_paths,
+            max_diff_bytes=effective_work_budget.batch_diff_bytes,
+            verified_mirrors=verified_mirrors,
+        )
+        if use_serialized_sizing
+        and configuration.advanced.context.targeted_diff_evidence
+        else None
+    )
+    original_by_path = {
+        record.canonical_path: record for record, _ in parsed_decision_records
+    }
+
+    def measure_wire(
+        diff_text: str,
+        selected_instructions: str | None,
+        metadata: Mapping[str, str],
+        selected_targeted: TargetedDiffEvidence | None,
+    ) -> int:
+        candidate = ReviewRequest(
+            diff=diff_text,
+            repository=f"{owner}/{repo}",
+            pull_request_number=pull_request,
+            title=pr_title,
+            base_sha=merge_base_sha,
+            head_sha=head_sha,
+            model=settings.model,
+            instructions=selected_instructions,
+            metadata=dict(metadata),
+            learnings=learnings,
+            propose_learnings=propose_learnings,
+            active_category_ids=context_selection.active_category_ids,
+            lens_contexts=context_selection.lens_contexts,
+            source_context=context_selection.source_context,
+            untrusted_head_sha=untrusted_head_sha,
+            verified_mirrors=verified_mirrors,
+            targeted_diff_evidence=selected_targeted,
+        )
+        partial_paths = {
+            record.canonical_path
+            for record in analyze_diff(diff_text).file_records
+            if record.canonical_path is not None
+            and record.canonical_path in original_by_path
+            and record.text != original_by_path[record.canonical_path].text
+        }
+        return measure_discovery_request_bytes(
+            service,
+            candidate,
+            window=prompt_ceiling_bytes,
+            partial_paths=partial_paths,
+            compact_summary=not real_decision.enabled,
+        )
+
     record_stage("batch_planning")
     probe_prompt_bytes = _measure_fn_with_instructions(
         _PROBE_DIFF_TEXT, prior_instructions
@@ -3702,14 +3781,13 @@ def prepare_v6_fresh_analysis_context(
     def _measure_fn(candidate_diff: str) -> int:
         return _measure_fn_with_instructions(candidate_diff, sizing_instructions)
 
-    snapshot = EvidenceSnapshot(
-        repository=f"{owner}/{repo}",
-        pull_request=pull_request,
-        base_sha=merge_base_sha,
-        head_sha=head_sha,
-    )
-    try:
-        primary_plan = plan_primary_diff(
+    def _measure_wire_fn(candidate_diff: str) -> int:
+        return measure_wire(
+            candidate_diff, sizing_instructions, prior_metadata, targeted_sizing
+        )
+
+    def plan_with_inventory() -> PrimaryDiffPlan:
+        return plan_primary_diff(
             text_diffs,
             snapshot=snapshot,
             batch_max_bytes=batch_max_bytes,
@@ -3717,7 +3795,24 @@ def prepare_v6_fresh_analysis_context(
             batch_max_hunks=batch_max_hunks,
             prompt_ceiling_bytes=prompt_ceiling_bytes,
             measure_prompt_fn=_measure_fn,
+            measure_input_fn=_measure_wire_fn if use_serialized_sizing else None,
         )
+
+    try:
+        primary_plan = plan_with_inventory()
+        if (
+            use_serialized_sizing
+            and primary_plan.unsupported_by_path
+            and inventory_budget_bytes
+        ):
+            # The inventory display is optional. Never lose a primary hunk
+            # merely because it would not fit alongside the reserved display.
+            # Prior finding authority is still reserved and carried.
+            inventory_budget_bytes = 0
+            sizing_instructions = _pad_sizing_instructions(
+                prior_instructions, target_additional_bytes=prior_slack
+            )
+            primary_plan = plan_with_inventory()
     except ReviewInputError as exc:
         if exc.diagnostic == "v6_batch_partition_invalid":
             raise V6FreshAnalysisError("v6_batch_partition_invalid", str(exc)) from exc
@@ -3784,8 +3879,21 @@ def prepare_v6_fresh_analysis_context(
             measured_bytes = _measure_fn_with_instructions(
                 batch.diff_text, batch_instructions
             )
-            if measured_bytes > prompt_ceiling_bytes:
-                max_excess = max(max_excess, measured_bytes - prompt_ceiling_bytes)
+            measured_input = measured_bytes
+            if use_serialized_sizing:
+                batch_metadata = build_prior_findings_metadata(
+                    _batch_prior_findings(
+                        prior_history.prior_findings,
+                        batch,
+                        prior_history.incremental_renames,
+                    ),
+                    prior_head_sha=prior_history.prior_head_sha,
+                )
+                measured_input = measure_wire(
+                    batch.diff_text, batch_instructions, batch_metadata, targeted_sizing
+                )
+            if measured_input > prompt_ceiling_bytes:
+                max_excess = max(max_excess, measured_input - prompt_ceiling_bytes)
             updated.append(replace(batch, prompt_bytes=measured_bytes))
         return tuple(updated), max_excess
 
@@ -3899,6 +4007,9 @@ def prepare_v6_fresh_analysis_context(
         incremental_diff_covered_paths=prior_history.incremental_diff_covered_paths,
         incremental_renames=prior_history.incremental_renames,
         batch_inventory_max_bytes=inventory_budget_bytes,
+        primary_input_window_bytes=prompt_ceiling_bytes
+        if use_serialized_sizing
+        else None,
     )
     if exception_eligible:
         from review_sensei.review_decision_evidence import DecisionEvidenceSession
@@ -4173,6 +4284,13 @@ def execute_v6_batch(
         if isinstance(service_budget, ResourceBudget):
             budget_kwargs["max_prompt_bytes"] = service_budget.max_prompt_bytes
             budget_kwargs["max_output_bytes"] = service_budget.max_output_bytes
+        if context.primary_input_window_bytes is not None:
+            budget_kwargs["max_prompt_bytes"] = min(
+                budget_kwargs.get(
+                    "max_prompt_bytes", context.primary_input_window_bytes
+                ),
+                context.primary_input_window_bytes,
+            )
         budget = ResourceBudget.create(**budget_kwargs)
         budgeted_discovery = context.budgeted_discovery
         batch_wall_clock = (

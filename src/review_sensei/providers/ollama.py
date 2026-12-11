@@ -19,7 +19,11 @@ import certifi
 
 from ..errors import ProviderError, ReviewInputError
 from ..models import ProviderRequest, ProviderResponse
-from ..request_packing import EncodedRequest
+from ..request_packing import (
+    EncodedRequest,
+    primary_transport_body,
+    primary_wire_adapter,
+)
 from ..validation import validate_bounded_text
 from .transport import (
     MAX_TRANSPORT_TIMEOUT_SECONDS,
@@ -263,6 +267,7 @@ class OllamaProvider:
             output_tokens,
         )
 
+    @primary_wire_adapter
     def complete(self, request: ProviderRequest) -> ProviderResponse:
         self._require_completion_binding()
         timeout = bounded_transport_timeout(
@@ -277,7 +282,7 @@ class OllamaProvider:
 
         http_request = Request(
             encoded.endpoint,
-            data=encoded.body,
+            data=primary_transport_body(encoded),
             headers=headers,
             method="POST",
         )

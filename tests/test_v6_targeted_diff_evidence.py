@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import io
 import json
 import unittest
 from dataclasses import replace
@@ -17,6 +18,7 @@ from review_sensei_github.v6_fresh_analysis import (
 )
 from review_sensei_github.v6_recovery_ledger import (
     BatchOutputRecord,
+    BatchPlanRecord,
     extract_v6_record_markers,
 )
 
@@ -143,6 +145,94 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
             rc, outcome = self._invoke_cli("pull_request")
         self.assertIsNone(next(responses, None), outcome)
         return rc, outcome
+
+    def test_wire_packed_hosted_plan_and_inventory_survive_cold_recovery(self):
+        prepared = []
+        dispatched = []
+
+        def prepare(**kwargs):
+            context = prepare_v6_fresh_analysis_context(batch_max_files=1, **kwargs)
+            self.assertIsNotNone(context.primary_input_window_bytes)
+            prepared.append(
+                (
+                    context.inventory_sha256,
+                    tuple(
+                        (item.batch_id, item.primary_hunk_ids, item.prompt_bytes)
+                        for item in context.planned_batches
+                    ),
+                )
+            )
+            return context
+
+        def opener(request, **kwargs):
+            prompt = json.loads(request.data)["prompt"]
+            bridge = "Targeted diff evidence for the final context wave." in prompt
+            is_app = "+price = cents * 100" in prompt
+            self.assertNotIn("UNREQUESTED_UNCHANGED_BYTES", prompt)
+            self.assertLessEqual(len(request.data), 48 * 1024)
+            dispatched.append((is_app, bridge))
+            response = {"summary": "Inspected.", "comments": []}
+            if is_app and not bridge:
+                response.update(request_for("units.py"))
+            elif is_app:
+                self.assertIn("+cents = 100", prompt)
+                self.assertNotIn("UNRELATED_DIFF_BYTES", prompt)
+            return io.BytesIO(json.dumps({"response": json.dumps(response)}).encode())
+
+        class InterruptedAfterOutput(BaseException):
+            pass
+
+        original = self.pr.handle_app
+
+        def interrupt_after_output(call):
+            response = original(call)
+            body = (call.get("body") or {}).get("body", "")
+            if call["method"] == "POST" and any(
+                isinstance(record, BatchOutputRecord)
+                for record in extract_v6_record_markers(body)
+            ):
+                raise InterruptedAfterOutput()
+            return response
+
+        with (
+            patch.object(
+                v6_pilot_runner,
+                "prepare_v6_fresh_analysis_context",
+                side_effect=prepare,
+            ),
+            patch(
+                "review_sensei.providers.registry.OllamaProvider",
+                partial(OllamaProvider, opener=opener),
+            ),
+        ):
+            with (
+                patch.object(self.pr, "handle_app", side_effect=interrupt_after_output),
+                self.assertRaises(InterruptedAfterOutput),
+            ):
+                self._invoke_cli("pull_request")
+            self.assertEqual(dispatched, [(True, False), (True, True)])
+            self.assertFalse(self.pr.reviews)
+            rc, resumed = self._invoke_cli("pull_request")
+
+        self.assertEqual((rc, resumed["status"]), (0, "completed"), resumed)
+        self.assertEqual(resumed["model_calls_started"], 2)
+        self.assertEqual(resumed["operation_model_calls_total"], 4)
+        self.assertEqual(
+            dispatched, [(True, False), (True, True), (False, False), (False, False)]
+        )
+        self.assertGreaterEqual(len(prepared), 2)
+        self.assertTrue(all(value == prepared[0] for value in prepared[1:]))
+        [plan] = [
+            record
+            for comment in self.pr.comments
+            for record in extract_v6_record_markers(comment["body"])
+            if isinstance(record, BatchPlanRecord)
+        ]
+        self.assertEqual(plan.inventory_sha256, prepared[0][0])
+        self.assertEqual(
+            tuple(item["batch_id"] for item in plan.batches),
+            tuple(value[0] for value in prepared[0][1]),
+        )
 
     def exercise_caller_range(
         self, *, guarded, lines=(2, 3), budget=None, drop_range=False
@@ -1044,7 +1134,93 @@ class TargetedInventoryTests(unittest.TestCase):
         self.assertIn('Omit "head_ranges" unless exact inclusive', prompts[0])
         self.assertIn(paths[-1], prompts[1])
 
-    def test_oversized_sibling_diff_splits_across_bridge_hunk_chunks(self) -> None:
+    def test_independent_relationships_pack_separately_and_retry_with_only_their_evidence(
+        self,
+    ):
+        snapshot = EvidenceSnapshot("org/repo", 1, BASE_SHA, HEAD_A)
+        refs = ("reference_a.py", "reference_b.py")
+        siblings = ("evidence_a.py", "evidence_b.py")
+        primary = {
+            path: patch_diff(path, f"@@ -1 +1 @@\n-old\n+REFERENCE_{idx}\n")
+            for idx, path in enumerate(refs)
+        }
+        companions = {
+            path: patch_diff(
+                path, f"@@ -1 +1 @@\n-old\n+COMPANION_{idx} " + "é" * 1800 + "\n"
+            )
+            for idx, path in enumerate(siblings)
+        }
+        supplied = TargetedDiffEvidence(
+            snapshot,
+            {
+                path: EvidenceRecord.from_diff_record(
+                    analyze_diff(diff).file_records[0], snapshot
+                )
+                for path, diff in {**primary, **companions}.items()
+            },
+        )
+        # A complete UTF-8 body costs more than the rendered prompt because
+        # Ollama serializes this input as a JSON string.
+        requests = []
+        byte_limit = 26 * 1024
+
+        def opener(request, timeout, context):
+            prompt = json.loads(request.data)["prompt"]
+            requests.append((prompt, len(request.data)))
+            answer = {"summary": "Inspected.", "comments": []}
+            if len(requests) == 1:
+                answer["context_requests"] = [
+                    {
+                        "reference": ref,
+                        "kind": "discovery",
+                        "required_paths": [sibling],
+                        "reason": "Inspect the corresponding sibling.",
+                    }
+                    for ref, sibling in zip(refs, siblings, strict=True)
+                ]
+            raw = "malformed" if len(requests) == 2 else json.dumps(answer)
+            return io.BytesIO(json.dumps({"response": raw}).encode())
+
+        run = ReviewService(
+            OllamaProvider(opener=opener),
+            work_budgets=ReviewWorkBudgets(
+                mode="unified", batch_prompt_bytes=byte_limit
+            ),
+        ).run(
+            ReviewRequest(
+                diff="".join(primary.values()),
+                repository="org/repo",
+                pull_request_number=1,
+                base_sha=BASE_SHA,
+                head_sha=HEAD_A,
+                targeted_diff_evidence=supplied,
+                orchestrate_large_changes=True,
+            )
+        )
+        self.assertEqual(run.outcome.status, "reviewed", run.pending_reasons)
+        self.assertEqual(run.outcome.provider_calls, 4)
+        self.assertTrue(all(size <= byte_limit for _, size in requests))
+        bridged = [prompt for prompt, _ in requests[1:]]
+        self.assertTrue(
+            all(
+                "Targeted diff evidence for the final context wave." in prompt
+                for prompt in bridged
+            )
+        )
+        self.assertTrue(
+            all(
+                sum(f"COMPANION_{n}" in prompt for n in range(2)) == 1
+                for prompt in bridged
+            )
+        )
+        self.assertEqual(
+            bridged[1].split("<review-output-correction>")[0].rstrip(),
+            bridged[0].rstrip(),
+        )
+        self.assertNotIn("Permitted literal changed paths", bridged[1])
+        self.assertNotEqual("COMPANION_0" in bridged[0], "COMPANION_0" in bridged[2])
+
+    def test_oversized_joint_sibling_diff_holds_before_isolated_calls(self) -> None:
         snapshot = EvidenceSnapshot("org/repo", 1, BASE_SHA, HEAD_A)
         app_diff = patch_diff("app.py", "@@ -1 +1 @@\n-old\n+new\n")
         hunk_specs = [
@@ -1073,7 +1249,7 @@ class TargetedInventoryTests(unittest.TestCase):
                 "context_requests": [
                     {
                         "reference": "app.py",
-                        "kind": "discovery",
+                        "kind": "joint",
                         "required_paths": ["big_sibling.py"],
                         "reason": "Inspect big sibling hunks.",
                     }
@@ -1083,31 +1259,14 @@ class TargetedInventoryTests(unittest.TestCase):
         prompts: list[str] = []
 
         class _BridgeProvider(FakeProvider):
-            def __init__(self) -> None:
-                super().__init__(req_reply)
-
             def complete(self, request):
                 prompts.append(request.prompt)
-                if (
-                    "Targeted diff evidence for the final context wave."
-                    in request.prompt
-                ):
-                    if (
-                        sum(
-                            1
-                            for p in prompts
-                            if "Targeted diff evidence for the final context wave." in p
-                        )
-                        == 1
-                    ):
-                        return ProviderResponse("not json", "fake")
-                    return ProviderResponse(
-                        json.dumps(
-                            {"summary": "Verified sibling hunk.", "comments": []}
-                        ),
-                        "fake",
-                    )
-                return ProviderResponse(req_reply, "fake")
+                if len(prompts) == 1:
+                    return ProviderResponse(req_reply, "fake")
+                # A clean isolated answer cannot verify the requested relationship.
+                return ProviderResponse(
+                    '{"summary":"No conflict.","comments":[]}', "fake"
+                )
 
         request = ReviewRequest(
             diff=app_diff,
@@ -1119,36 +1278,19 @@ class TargetedInventoryTests(unittest.TestCase):
             orchestrate_large_changes=True,
         )
         service = ReviewService(
-            _BridgeProvider(),
+            _BridgeProvider(req_reply),
             work_budgets=ReviewWorkBudgets(
                 mode="unified", batch_prompt_bytes=12 * 1024
             ),
         )
-        with self.assertLogs("review_sensei.execution"):
-            run = service.run(request)
+        run = service.run(request)
+        self.assertEqual(run.outcome.status, "partial")
+        self.assertEqual(run.result.review_status, "partial")
+        self.assertIn("scope-expansion-pending", run.pending_reasons)
+        self.assertEqual(run.outcome.provider_calls, 1)
+        self.assertEqual(len(prompts), 1)
 
-        self.assertEqual(run.outcome.status, "reviewed")
-        self.assertIsNotNone(run.result)
-        self.assertEqual(run.result.review_status, "complete")
-        bridge_prompts = [
-            p
-            for p in prompts
-            if "Targeted diff evidence for the final context wave." in p
-        ]
-        self.assertGreaterEqual(len(bridge_prompts), 3)
-        for _, marker in hunk_specs:
-            self.assertTrue(any(marker in p for p in bridge_prompts), marker)
-        retry_bridge_prompts = [
-            p for p in bridge_prompts if "<review-output-correction>" in p
-        ]
-        self.assertTrue(retry_bridge_prompts)
-        self.assertTrue(
-            all(
-                "Permitted literal changed paths" not in p for p in retry_bridge_prompts
-            )
-        )
-
-    def test_oversized_single_sibling_hunk_is_reviewed_in_lossless_segments(self):
+    def test_oversized_single_sibling_hunk_keeps_joint_obligation_pending(self):
         snapshot = EvidenceSnapshot("org/repo", 1, BASE_SHA, HEAD_A)
         app_diff = patch_diff("app.py", "@@ -1 +1 @@\n-old\n+new\n")
         lines = [f"SEGMENT_LINE_{idx:02d}_" + "x" * 900 for idx in range(16)]
@@ -1198,15 +1340,12 @@ class TargetedInventoryTests(unittest.TestCase):
                 ),
             )
         )
-        self.assertEqual(run.outcome.status, "reviewed")
-        self.assertEqual(run.result.review_status, "complete")
-        self.assertGreaterEqual(len(prompts), 3)
-        bridges = prompts[1:]
-        self.assertTrue(all(required in prompt for prompt in bridges))
-        self.assertTrue(all("-old\n+new\n" in prompt for prompt in bridges))
-        self.assertEqual(run.outcome.provider_calls, len(prompts))
-        for line in lines:
-            self.assertEqual(sum(prompt.count(line) for prompt in bridges), 1)
+        self.assertEqual(run.outcome.status, "partial")
+        self.assertEqual(run.result.review_status, "partial")
+        self.assertEqual(run.outcome.provider_calls, 1)
+        self.assertEqual(len(prompts), 1)
+        self.assertIn(required, prompts[0])
+        self.assertTrue(all(line not in prompts[0] for line in lines))
 
     def test_oversized_single_hunk_sibling_stays_fail_closed(self) -> None:
         snapshot = EvidenceSnapshot("org/repo", 1, BASE_SHA, HEAD_A)

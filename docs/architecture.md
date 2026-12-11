@@ -142,7 +142,14 @@ Built-in LLM and Decision adapters expose a pure encoded request with the
 effective route, model and exact UTF-8 POST body. The transport uses those bytes;
 headers and credentials remain at the I/O boundary. This can be used to measure
 a fully encoded body without making a provider call. It does not itself change
-packing, evidence, budgets, retries or approval.
+adapter budgets, retries or approval.
+
+Unified primary discovery sizes complete encoded requests, including the
+possible correction, and primes the same wire gate for primary diff and
+follow-up context. Follow-up accepts separate approved relationships in
+separate requests when needed; individual relationships keep their complete
+evidence together. This does not yet unify the Decision or hosted ledger
+packing and accounting paths.
 
 ## Provider response completeness and capability identity
 
