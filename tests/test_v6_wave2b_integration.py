@@ -2989,8 +2989,7 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertNotIn("published_review_verdict", out)
         self.assertEqual([r["state"] for r in self.pr.reviews], ["COMMENTED"])
 
-    def test_missing_pr_author_cannot_authorize_a_change_request(self) -> None:
-        self.pull.pop("user")
+    def _run_blocking_verdict(self) -> tuple[int, dict[str, Any]]:
         context = self._fresh_context()
         context.service.review.return_value = replace(
             context.service.review.return_value,
@@ -3007,12 +3006,34 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
                 ),
             ),
         )
-        rc, out = self._run_workflow_verdict(context)
+        return self._run_workflow_verdict(context)
+
+    def _assert_no_change_request(self) -> None:
+        rc, out = self._run_blocking_verdict()
         self.assertNotEqual(rc, 0, out)
         self.assertEqual(out["status"], "hold")
         self.assertEqual(out["check_conclusion"], "failure")
         self.assertNotIn("published_review_verdict", out)
         self.assertEqual([r["state"] for r in self.pr.reviews], ["COMMENTED"])
+
+    def test_missing_pr_author_cannot_authorize_a_change_request(self) -> None:
+        self.pull.pop("user")
+        self._assert_no_change_request()
+
+    def test_nonpositive_pr_author_id_cannot_authorize_a_change_request(self) -> None:
+        self.pull["user"]["id"] = 0
+        self._assert_no_change_request()
+
+    def test_blank_pr_author_login_cannot_authorize_a_change_request(self) -> None:
+        self.pull["user"]["login"] = " "
+        self._assert_no_change_request()
+
+    def test_valid_pr_author_allows_a_verified_change_request(self) -> None:
+        rc, out = self._run_blocking_verdict()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out["published_review_verdict"], 1)
+        self.assertEqual(out["check_conclusion"], "failure")
+        self.assertEqual([r["state"] for r in self.pr.reviews], ["CHANGES_REQUESTED"])
 
     def test_workflow_does_not_reuse_a_superseded_approval(self) -> None:
         context = self._fresh_context()

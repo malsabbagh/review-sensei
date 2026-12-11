@@ -1314,6 +1314,18 @@ def _publish_check_run(
     return native.reconcile(payload)
 
 
+def _valid_pr_author(user: object) -> bool:
+    """Apply the same author shape check before either native verdict."""
+    return (
+        isinstance(user, Mapping)
+        and user.get("type") in ("User", "Bot")
+        and isinstance(user.get("login"), str)
+        and bool(user["login"].strip())
+        and type(user.get("id")) is int
+        and user["id"] > 0
+    )
+
+
 def _is_app_user(
     user: Any,
     *,
@@ -2424,14 +2436,7 @@ def _maybe_publish_approval(
         ):
             return None, ("v6_review_binding_unverified",)
     pr_user = pr_resp.body.get("user")
-    if (
-        not isinstance(pr_user, Mapping)
-        or pr_user.get("type") not in ("User", "Bot")
-        or not isinstance(pr_user.get("login"), str)
-        or not pr_user["login"].strip()
-        or type(pr_user.get("id")) is not int
-        or pr_user["id"] <= 0
-    ):
+    if not _valid_pr_author(pr_user):
         return None, ("approval_pr_author_unverified",)
     try:
         reviews = evidence.reviews
@@ -3651,10 +3656,7 @@ def finding_review_requests_changes(
     if (
         not _auto_approve_enabled(configuration)
         or maintainer_state.paused
-        or author is None
-        or type(author.get("id")) is not int
-        or not isinstance(author.get("login"), str)
-        or author.get("type") not in {"User", "Bot"}
+        or not _valid_pr_author(author)
         or _is_app_user(
             author,
             expected_bot_login=expected_bot_login,
