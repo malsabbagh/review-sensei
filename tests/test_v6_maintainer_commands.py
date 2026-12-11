@@ -1128,6 +1128,42 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         )
         self.assertFalse(snap_fallback.has_complete_review)
 
+    def test_verify_only_reuses_authenticated_complete_current_result(self) -> None:
+        partial = _unresolved_record(head_sha=HEAD_A, review_status="partial")
+        complete = _unresolved_record(head_sha=HEAD_A, review_status="complete")
+        stale = _unresolved_record(head_sha=HEAD_B, review_status="complete")
+        cases = {
+            "missing": ([], True),
+            "partial": ([_app_comment(format_v6_record_marker(partial))], True),
+            "complete": ([_app_comment(format_v6_record_marker(complete))], False),
+            "stale_head": ([_app_comment(format_v6_record_marker(stale))], True),
+            "foreign_app": (
+                [_app_comment(format_v6_record_marker(complete), app_id=APP_ID + 1)],
+                True,
+            ),
+        }
+        for name, (comments, trigger) in cases.items():
+            with self.subTest(record=name):
+                result = execute_v6_maintainer_command(
+                    body="@reviewsensei verify",
+                    actor="alice",
+                    actor_association="OWNER",
+                    actor_user_type="User",
+                    head_sha=HEAD_A,
+                    comments=comments,
+                    expected_app_id=APP_ID,
+                    expected_bot_login=BOT_LOGIN,
+                    expected_bot_user_id=BOT_USER_ID,
+                )
+                self.assertTrue(result.applied)
+                self.assertEqual(result.should_trigger_review, trigger)
+                self.assertIn(
+                    "fresh verification review"
+                    if trigger
+                    else "Rechecking the recorded review",
+                    result.reply_body or "",
+                )
+
     def test_pause_continue_and_verify_commands(self) -> None:
         # Pause sets paused=True and returns persisted marker comment.
         pause_res = execute_v6_maintainer_command(
