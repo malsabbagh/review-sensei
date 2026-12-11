@@ -164,7 +164,7 @@ class V6DecisionRequestPackingTests(_Wave2BHarness):
         self.assertEqual(decision["status"], "complete")
         self.assertEqual(decision["calls"], 2)
         self.assertEqual(decision["input_bytes"], sum(size for _, size in dispatched))
-        self.assertNotIn("unprocessed_reasons", decision)
+        self.assertEqual(decision["unprocessed_reasons"], {})
         self.assertTrue(
             all(restore_v6_finding(c).blocks_approval for c in envelope["findings"])
         )
