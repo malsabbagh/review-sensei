@@ -4370,13 +4370,13 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         seen = []
         refuse_middle = True
         stop_after_six = False
-        middle_scope = set(range(29, 37))
+        middle_scope = set(range(29, 36))
         reviewed_prefix = set()
 
         def review(prompt):
             scope = set(map(int, re.findall(r"\+unit_(\d+) ", prompt)))
             seen.append(scope)
-            should_refuse = 36 in scope
+            should_refuse = 35 in scope
             if stop_after_six and scope <= middle_scope:
                 should_refuse = len(reviewed_prefix) == 6
                 if not should_refuse:
@@ -4462,8 +4462,9 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self.assertEqual(first["diagnostic"], "v6_batch_partial:output_budget", first)
         self.assertEqual(first["status"], "hold")
         (plan,) = records(BatchPlanRecord)
-        self.assertEqual([len(b["primary_hunk_ids"]) for b in plan.batches], [28, 8, 1])
-        first_scope, last_scope = set(range(1, 29)), {37}
+        # The shared packer counts the serialized wire, not just prompt text.
+        self.assertEqual([len(b["primary_hunk_ids"]) for b in plan.batches], [28, 7, 2])
+        first_scope, last_scope = set(range(1, 29)), {36, 37}
         self.assertEqual(seen, [first_scope, middle_scope, last_scope, middle_scope])
         self.assertEqual(first["operation_model_calls_total"], 4)
         first_id, middle_id, third_id = [b["batch_id"] for b in plan.batches]
@@ -4527,7 +4528,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self.assertEqual(held["status"], "hold", held)
         self.assertIn(last_scope, seen)
         pending = middle_scope - reviewed_prefix
-        self.assertEqual(len(pending), 2)
+        self.assertEqual(len(pending), 1)
         self.assertIn(pending, seen)
         self.assertFalse(pr["reviews"])
         count = len(seen)
