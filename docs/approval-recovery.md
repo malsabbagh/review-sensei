@@ -59,8 +59,11 @@ the exact App approval and records its receipt, or holds the unresolved intent.
 
 - A normal review performs analysis. Resolving a GitHub thread by hand does not
   itself trigger a new workflow or prove the finding was independently fixed.
-- With retained complete review evidence, `verify` reloads current decisions
-  and reconciles approval and thread cleanup without model calls.
+- `review status` inspects the saved review without starting analysis.
+- With authenticated complete current review evidence, `verify` reloads decisions
+  and reconciles approval and thread cleanup without model calls. A partial
+  result or missing complete current review can trigger fresh bounded analysis;
+  unauthenticated evidence is not accepted.
 - `review continue` unpauses a review or admits the separately authorized bounded
   failed-attempt window. It does not currently mean “review every remaining file
   of a published partial result.”
@@ -390,14 +393,16 @@ rotate actors, or change the head just to evade it.
 
 ## Finish thread cleanup and approval
 
-After recording decisions, run `verify`. If it reports unconfirmed thread
+After recording decisions, use `review status` to inspect the saved state.
+Use `verify` to recheck approval if fresh analysis is acceptable when no complete
+current review can be reused. If it reports unconfirmed thread
 resolution or a retained decision with failed gate re-evaluation, first check
 whether the operation committed. On the unchanged source/head, a fresh supported
 `verify` request resumes unresolved work under a new request's own allowance.
 Already resolved matching threads are observations; reopened threads must be
 reconciled again. Every actual mutation and final approval retains current
-identity, finding, permission and eligibility checks. No new inference is needed
-for this cleanup.
+identity, finding, permission and eligibility checks. Cleanup of an authenticated complete review needs no new
+inference.
 
 ### Replaying a v6 native check (unreleased source change)
 

@@ -149,7 +149,10 @@ commands are `review status`, `review pause`, `review continue`, `review reenrol
 finding IDs can be named in the same comment, separated by spaces or commas.
 Each command is preceded by the standalone mention. The media sentence and the `RS-` override
 require a maintainer or admin. The published review repeats those commands.
-An override re-checks approval on this commit without a new AI review. Comment `@reviewsensei verify` to retry that check. An override
+An override re-checks approval on this commit without a new AI review. Use
+`@reviewsensei review status` to inspect the saved state, or `@reviewsensei verify`
+to recheck approval. In v6, `verify` can start fresh bounded analysis if there
+is no complete current review to reuse. An override
 applies to the current commit only. A new push needs a new override.
 Disposition reasons have a 512-byte limit.
 `review continue` unpauses the session; it does not replenish an assessment

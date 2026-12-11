@@ -141,6 +141,11 @@ invalidate the targeted evidence policy identity. Unchanged-source lookup
 follows its separate trusted-base symbol policy. The approved index stays in
 memory for the run. Each follow-up renders the selected evidence within its
 batch limits and charges it against the original aggregate budget.
+If a requested full sibling does not fit, the runner can send exact hunks
+or split a large hunk only at original line boundaries. Every fragment keeps
+the assigned reference and required context. An indivisible line or exhausted
+budget leaves the relationship pending; a fragment never substitutes for
+the full requested evidence.
 
 A denied request permits one correction within the original batch allowance.
 The model preserves every approved path-only request as a whole diff and keeps

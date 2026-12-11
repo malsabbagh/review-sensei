@@ -32,7 +32,12 @@ from review_sensei.evidence import (
     patch_diff,
 )
 from review_sensei.execution import classify_invalid_provider_output
-from review_sensei.models import ProviderResponse, ReviewRequest
+from review_sensei.models import (
+    ProviderResponse,
+    ReviewDocument,
+    ReviewLensContext,
+    ReviewRequest,
+)
 from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.review_decision_evidence import (
     PinnedEvidenceExcerpt,
@@ -1143,6 +1148,66 @@ class TargetedInventoryTests(unittest.TestCase):
             )
         )
 
+    def test_oversized_single_sibling_hunk_is_reviewed_in_lossless_segments(self):
+        snapshot = EvidenceSnapshot("org/repo", 1, BASE_SHA, HEAD_A)
+        app_diff = patch_diff("app.py", "@@ -1 +1 @@\n-old\n+new\n")
+        lines = [f"SEGMENT_LINE_{idx:02d}_" + "x" * 900 for idx in range(16)]
+        body = "".join(f"+{line}\n" for line in lines)
+        sibling_diff = patch_diff("new_sibling.py", f"@@ -0,0 +1,16 @@\n{body}")
+        paths = {"app.py": app_diff, "new_sibling.py": sibling_diff}
+        targeted = TargetedDiffEvidence(
+            snapshot,
+            {
+                path: EvidenceRecord.from_diff_record(
+                    analyze_diff(diff).file_records[0], snapshot
+                )
+                for path, diff in paths.items()
+            },
+        )
+        required = "MANDATORY_ARCHITECTURE_CONTEXT " + "q" * 800
+        document = ReviewDocument(
+            "docs/required.md", required, hashlib.sha256(required.encode()).hexdigest()
+        )
+        prompts: list[str] = []
+
+        class SegmentedProvider(FakeProvider):
+            def complete(self, request):
+                prompts.append(request.prompt)
+                reply = {"summary": "Verified concrete relationship.", "comments": []}
+                if len(prompts) == 1:
+                    reply.update(request_for("new_sibling.py"))
+                return ProviderResponse(json.dumps(reply), "fake")
+
+        service = ReviewService(
+            SegmentedProvider("unused"),
+            work_budgets=ReviewWorkBudgets(
+                mode="unified", batch_prompt_bytes=12 * 1024
+            ),
+        )
+        run = service.run(
+            ReviewRequest(
+                diff=app_diff,
+                repository="org/repo",
+                pull_request_number=1,
+                base_sha=BASE_SHA,
+                head_sha=HEAD_A,
+                targeted_diff_evidence=targeted,
+                orchestrate_large_changes=True,
+                lens_contexts=(
+                    ReviewLensContext("architecture", documents=(document,)),
+                ),
+            )
+        )
+        self.assertEqual(run.outcome.status, "reviewed")
+        self.assertEqual(run.result.review_status, "complete")
+        self.assertGreaterEqual(len(prompts), 3)
+        bridges = prompts[1:]
+        self.assertTrue(all(required in prompt for prompt in bridges))
+        self.assertTrue(all("-old\n+new\n" in prompt for prompt in bridges))
+        self.assertEqual(run.outcome.provider_calls, len(prompts))
+        for line in lines:
+            self.assertEqual(sum(prompt.count(line) for prompt in bridges), 1)
+
     def test_oversized_single_hunk_sibling_stays_fail_closed(self) -> None:
         snapshot = EvidenceSnapshot("org/repo", 1, BASE_SHA, HEAD_A)
         app_diff = patch_diff("app.py", "@@ -1 +1 @@\n-old\n+new\n")
@@ -1204,6 +1269,9 @@ class TargetedInventoryTests(unittest.TestCase):
         self.assertIsNotNone(run.result)
         self.assertEqual(run.result.review_status, "partial")
         self.assertIn("mandatory-context-and-evidence-oversized", run.pending_reasons)
+        # Even a fitting prefix is not sent as a substitute for the requested
+        # sibling when one source line cannot be admitted.
+        self.assertEqual(len(prompts), 1)
         self.assertTrue(all(oversized_marker not in p for p in prompts))
 
     def test_split_reference_bridge_uses_assigned_hunks_instead_of_oversized_whole_file(
