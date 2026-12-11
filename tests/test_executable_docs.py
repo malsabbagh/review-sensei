@@ -250,6 +250,8 @@ class DocumentedConfigurationSnippetTests(unittest.TestCase):
             with self.subTest(document=path.name, snippet=snippet.splitlines()[0]):
                 configuration = _load_snippet(snippet)
                 self.assertEqual(configuration.schema, 1)
+                if path == GITHUB_SETUP:
+                    self.assertFalse(configuration.github.writes)
                 for line in snippet.splitlines():
                     stripped = line.strip()
                     if stripped.startswith("backend:"):
@@ -400,6 +402,9 @@ class DocumentedV6SkillTests(unittest.TestCase):
                 with self.subTest(arguments=arguments):
                     self.assertNotIn("--write", arguments)
                     self.assertNotIn("--migrate", arguments)
+                    self.assertEqual(arguments.count("--public-workflow-tag"), 1)
+                    tag = arguments.index("--public-workflow-tag") + 1
+                    self.assertEqual(arguments[tag], "v6")
                     with (
                         redirect_stdout(io.StringIO()) as out,
                         redirect_stderr(io.StringIO()) as err,
@@ -453,6 +458,10 @@ class DocumentedV6SkillTests(unittest.TestCase):
                     "review" if expected in {"rescan", "remaining"} else "command"
                 )
                 self.assertEqual(route.operation, required_route)
+                if required_route == "review":
+                    moved = {**pull, "head": {**pull["head"], "sha": "b" * 40}}
+                    with self.assertRaisesRegex(ValueError, "does not match"):
+                        resolve_issue_comment(comment, moved)
                 operations.add(expected)
         self.assertEqual(
             operations,
