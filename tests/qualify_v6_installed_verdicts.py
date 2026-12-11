@@ -51,9 +51,9 @@ class InstalledWorkflowVerdicts(InstalledPRCase):
         )
         return output
 
-    def assert_replayed_verdict(self, verdict, states, gate):
-        result = self.review(6101, blocker=bool(verdict))
-        replay = self.review(6102, blocker=bool(verdict))
+    def assert_replayed_verdict(self, *, blocker, verdict, states, gate):
+        result = self.review(6101, blocker=blocker)
+        replay = self.review(6102, blocker=blocker)
         for output in (result, replay):
             outcome = output["outcome"]
             self.assertEqual(
@@ -74,7 +74,9 @@ class InstalledWorkflowVerdicts(InstalledPRCase):
         return result
 
     def test_clean_approval_and_replay(self):
-        self.assert_replayed_verdict(0, ["COMMENTED", "APPROVED"], "success")
+        self.assert_replayed_verdict(
+            blocker=False, verdict=0, states=["COMMENTED", "APPROVED"], gate="success"
+        )
 
     def test_verified_fix_resolves_original_change_request_thread_and_approves(self):
         first = self.review(6201, blocker=True)
@@ -107,7 +109,9 @@ class InstalledWorkflowVerdicts(InstalledPRCase):
         self.assert_replay(fixed, self.review(6203, scenario=scenario))
 
     def test_required_fixes_and_replay(self):
-        result = self.assert_replayed_verdict(1, ["CHANGES_REQUESTED"], "failure")
+        result = self.assert_replayed_verdict(
+            blocker=True, verdict=1, states=["CHANGES_REQUESTED"], gate="failure"
+        )
         (review,) = result["pr"]["reviews"]
         (thread,) = result["pr"]["review_threads"]
         (root,) = thread["comments"]["nodes"]

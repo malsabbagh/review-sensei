@@ -3010,6 +3010,20 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertEqual(len(self.pr.reviews), 3)
         self.assertEqual(context.service.review.call_count, 1)
 
+    def test_workflow_does_not_treat_approval_as_the_finding_receipt(self) -> None:
+        context = self._fresh_context()
+        rc, clean = self._run_workflow_verdict(context)
+        self.assertEqual((rc, clean["published_review_verdict"]), (0, 0))
+        finding_review, _ = self.pr.reviews
+        self.assertEqual(finding_review["state"], "COMMENTED")
+        # A matching body/id/head is not proof of the recorded finding event.
+        with patch.dict(finding_review, state="APPROVED"):
+            rc, out = self._run_workflow_verdict(context)
+        self.assertNotEqual(rc, 0, out)
+        self.assertNotIn("published_review_verdict", out)
+        self.assertEqual(len(self.pr.reviews), 2)
+        self.assertEqual(context.service.review.call_count, 1)
+
     def test_final_review_read_failure_preserves_the_verified_check(self) -> None:
         from review_sensei_github import v6_post_delivery
 

@@ -1607,7 +1607,11 @@ def _complete_visible_review_details(
     bot_login: str | None,
     bot_user_id: int | None,
 ) -> bool:
-    """Only the original, ordered and receipted continuation set completes a review."""
+    """Verify continuation content after the caller matches the intent's native state.
+
+    Findings can be delivered as COMMENT or REQUEST_CHANGES, never APPROVE.
+    The body and continuation proof is identical for both authorized states.
+    """
     body = review.get("body")
     if review.get("commit_id") != record.pr_head_sha or not isinstance(body, str):
         return False
@@ -3863,6 +3867,8 @@ def run_v6_post_delivery(
                 expected_bot_login=expected_bot_login,
                 expected_bot_user_id=expected_bot_user_id,
                 now_epoch=now_epoch,
+                # Hosted verdicts bind both the returned payload and the exact
+                # publishing receipt to the live App-authored review.
                 replayed_receipt=(
                     effective_review_outcome.receipt
                     if effective_review_outcome is not None
@@ -4210,6 +4216,8 @@ def run_v6_post_delivery(
             and not set(diagnostics).difference({"approval_already_submitted"})
         ):
             if verdict == 0 and not evaluate_native_approval:
+                # Policies that do not issue APPROVE still require the verified
+                # finding-bearing COMMENT and the policy-appropriate App check.
                 published_verdict = verdict
             else:
                 native_id = (

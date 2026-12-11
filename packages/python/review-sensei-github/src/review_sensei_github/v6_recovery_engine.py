@@ -3338,6 +3338,9 @@ class _PlannedDetailComment:
     effect_path: str
 
 
+_FindingReviewEvent = Literal["COMMENT", "REQUEST_CHANGES"]
+
+
 @dataclass(frozen=True)
 class _PlannedDelivery:
     """Preflighted delivery plan: K>=0 detail comments + 1 bounded native review."""
@@ -3346,7 +3349,7 @@ class _PlannedDelivery:
     native_lead_body: str
     native_inline_comments: tuple[Mapping[str, Any], ...]
     payload_sha256: str
-    review_event: str = "COMMENT"
+    review_event: _FindingReviewEvent
 
 
 def _utf8_prefix(text: str, max_bytes: int) -> str:
@@ -3605,7 +3608,7 @@ def _render_native_review_with_detail_links(
         return {"body": joined}
     if len(joined.encode("utf-8")) > _native_review_body_limit(request):
         raise ReviewInputError(
-            "bounded native COMMENT review body exceeded max_native_review_body_bytes",
+            "bounded native review body exceeded max_native_review_body_bytes",
             diagnostic="v6_native_review_too_large",
         )
     return {
@@ -3677,7 +3680,7 @@ def _plan_review_and_detail_comments(
                     else "v6_reassessment_target_result_unverified",
                 )
             request.verify_targeted_reassessment(item)
-        return _PlannedDelivery((), body, (), payload_sha256)
+        return _PlannedDelivery((), body, (), payload_sha256, review_event="COMMENT")
     max_review_bytes = _native_review_body_limit(request)
     max_inline = max(0, request.max_native_review_inline_comments)
     raw_review_body, raw_comments, envelope = _extract_review_components(pr_result)
@@ -3789,7 +3792,7 @@ def _plan_review_and_detail_comments(
         )
 
     # Verify worst-case native review payload strictly respects bounds upfront.
-    review_event = (
+    review_event: _FindingReviewEvent = (
         "REQUEST_CHANGES"
         if request.effect_kind == "pr_review_publish"
         and request.effect_endpoint_id == "pr_review_publish"
@@ -3834,7 +3837,7 @@ def _build_review_effect_payload(
     payload_sha256: str,
     detail_links: Sequence[tuple[int, str]] = (),
 ) -> dict[str, Any]:
-    """Validate result payload strictly (comment-only) and build bounded GitHub review body."""
+    """Validate the result and build a bounded GitHub finding review or reply."""
 
     planned = _plan_review_and_detail_comments(
         request,

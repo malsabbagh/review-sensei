@@ -200,6 +200,14 @@ check records the verdict for the reviewed head. When required fixes remain,
 `blocking` pairs a `COMMENT` review with a `failure` check. `advisory` pairs a
 `COMMENT` review with a `neutral` check.
 
+The finding review's exact native state is bound to its write intent:
+legacy intents without an event remain `COMMENTED`, and the explicit
+`REQUEST_CHANGES` event expects `CHANGES_REQUESTED`. Approval has its own
+write operation and cannot substitute for the finding review or its continuation
+receipt. In-flight legacy writes retain their old state and digest; if replay
+now proposes a different native payload, the runner holds rather than treating
+it as the already-authorized write.
+
 The earlier policy paired `REQUEST_CHANGES` with a passing check. The current
 Decision supersedes that policy. [PR #197](https://github.com/malsabbagh/review-sensei/pull/197)
 
