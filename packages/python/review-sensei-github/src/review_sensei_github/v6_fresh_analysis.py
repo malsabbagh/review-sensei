@@ -94,7 +94,6 @@ from review_sensei.primary_diff_planner import (
     DEFAULT_PRIMARY_BATCH_MAX_FILES,
     DEFAULT_PRIMARY_BATCH_MAX_HUNKS,
     PlannedDiffBatch,
-    PrimaryDiffPlan,
     PrimaryDiffUnit,
     build_group_keys,
     compute_hunk_id,
@@ -3775,7 +3774,11 @@ def prepare_v6_fresh_analysis_context(
     )
     sizing_instructions = _pad_sizing_instructions(
         prior_instructions,
-        target_additional_bytes=prior_slack + inventory_budget_bytes,
+        # Preserve prior-finding authority. The inventory display is a
+        # redundant, optional view of the already verified plan, not evidence
+        # or a capability. Admit it only after complete required work is packed.
+        target_additional_bytes=prior_slack
+        + (0 if use_serialized_sizing else inventory_budget_bytes),
     )
 
     def _measure_fn(candidate_diff: str) -> int:
@@ -3786,8 +3789,8 @@ def prepare_v6_fresh_analysis_context(
             candidate_diff, sizing_instructions, prior_metadata, targeted_sizing
         )
 
-    def plan_with_inventory() -> PrimaryDiffPlan:
-        return plan_primary_diff(
+    try:
+        primary_plan = plan_primary_diff(
             text_diffs,
             snapshot=snapshot,
             batch_max_bytes=batch_max_bytes,
@@ -3797,22 +3800,6 @@ def prepare_v6_fresh_analysis_context(
             measure_prompt_fn=_measure_fn,
             measure_input_fn=_measure_wire_fn if use_serialized_sizing else None,
         )
-
-    try:
-        primary_plan = plan_with_inventory()
-        if (
-            use_serialized_sizing
-            and primary_plan.unsupported_by_path
-            and inventory_budget_bytes
-        ):
-            # The inventory display is optional. Never lose a primary hunk
-            # merely because it would not fit alongside the reserved display.
-            # Prior finding authority is still reserved and carried.
-            inventory_budget_bytes = 0
-            sizing_instructions = _pad_sizing_instructions(
-                prior_instructions, target_additional_bytes=prior_slack
-            )
-            primary_plan = plan_with_inventory()
     except ReviewInputError as exc:
         if exc.diagnostic == "v6_batch_partition_invalid":
             raise V6FreshAnalysisError("v6_batch_partition_invalid", str(exc)) from exc
@@ -3904,9 +3891,17 @@ def prepare_v6_fresh_analysis_context(
         for _ in range(4):
             if max_excess <= 0 or inventory_budget_bytes <= 0:
                 break
-            inventory_budget_bytes = _shrink_inventory_budget(
-                inventory_budget_bytes, max_excess
-            )
+            if use_serialized_sizing:
+                # The pure sizing probe reports a bound on rejected frames,
+                # not their exact excess. Test a shorter display instead of
+                # subtracting the synthetic one-byte overflow marker.
+                inventory_budget_bytes //= 2
+                if inventory_budget_bytes < _MIN_BATCH_INVENTORY_BYTES:
+                    inventory_budget_bytes = 0
+            else:
+                inventory_budget_bytes = _shrink_inventory_budget(
+                    inventory_budget_bytes, max_excess
+                )
             finalized_batches, max_excess = _finalize_batch_prompt_bytes(
                 inventory_budget_bytes
             )

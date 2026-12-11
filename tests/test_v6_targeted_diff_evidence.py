@@ -149,6 +149,7 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
     def test_wire_packed_hosted_plan_and_inventory_survive_cold_recovery(self):
         prepared = []
         dispatched = []
+        primary_prompts = []
 
         def prepare(**kwargs):
             context = prepare_v6_fresh_analysis_context(batch_max_files=1, **kwargs)
@@ -173,7 +174,11 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
             dispatched.append((is_app, bridge))
             response = {"summary": "Inspected.", "comments": []}
             if is_app and not bridge:
-                response.update(request_for("units.py"))
+                primary_prompts.append(prompt)
+                correction = "<review-output-correction>" in prompt
+                response.update(
+                    request_for("units.py" if correction else "unchanged.txt")
+                )
             elif is_app:
                 self.assertIn("+cents = 100", prompt)
                 self.assertNotIn("UNRELATED_DIFF_BYTES", prompt)
@@ -210,15 +215,29 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
                 self.assertRaises(InterruptedAfterOutput),
             ):
                 self._invoke_cli("pull_request")
-            self.assertEqual(dispatched, [(True, False), (True, True)])
+            self.assertEqual(dispatched, [(True, False), (True, False), (True, True)])
+            self.assertEqual(len(primary_prompts), 2)
+            self.assertEqual(
+                primary_prompts[1].split("<review-output-correction>")[0].rstrip(),
+                primary_prompts[0].rstrip(),
+            )
+            self.assertIn("<pr-batch-inventory ", primary_prompts[0])
+            self.assertNotIn("UNREQUESTED_UNCHANGED_BYTES", primary_prompts[1])
             self.assertFalse(self.pr.reviews)
             rc, resumed = self._invoke_cli("pull_request")
 
         self.assertEqual((rc, resumed["status"]), (0, "completed"), resumed)
         self.assertEqual(resumed["model_calls_started"], 2)
-        self.assertEqual(resumed["operation_model_calls_total"], 4)
+        self.assertEqual(resumed["operation_model_calls_total"], 5)
         self.assertEqual(
-            dispatched, [(True, False), (True, True), (False, False), (False, False)]
+            dispatched,
+            [
+                (True, False),
+                (True, False),
+                (True, True),
+                (False, False),
+                (False, False),
+            ],
         )
         self.assertGreaterEqual(len(prepared), 2)
         self.assertTrue(all(value == prepared[0] for value in prepared[1:]))

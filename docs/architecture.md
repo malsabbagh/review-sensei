@@ -148,8 +148,10 @@ Unified primary discovery sizes complete encoded requests, including the
 possible correction, and primes the same wire gate for primary diff and
 follow-up context. Follow-up accepts separate approved relationships in
 separate requests when needed; individual relationships keep their complete
-evidence together. This does not yet unify the Decision or hosted ledger
-packing and accounting paths.
+evidence together. The hosted planner sizes required work first. It then
+fits the optional PR inventory display into the measured room; that display
+does not grant evidence access or count as reviewed coverage. This does not
+yet unify the Decision or hosted ledger packing and accounting paths.
 
 ## Provider response completeness and capability identity
 
