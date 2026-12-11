@@ -15,12 +15,14 @@ finally:
 
 SOURCE = "a" * 40
 HEAD = "b" * 40
+TAG_OBJECT = "c" * 40
+STABLE_OBJECT = "d" * 40
 TAG = "v1.2.3"
 REPO = {"id": canary.REPOSITORY_ID}
 RECEIPT = {
     "source": SOURCE,
     "exact_python_pair": True,
-    "projects": {"review-sensei": {"tag": TAG}},
+    "projects": {"review-sensei": {"tag": TAG, "tag_object": TAG_OBJECT}},
 }
 
 
@@ -73,16 +75,38 @@ def documents():
     }
 
 
+def stable_tag(tag_object=STABLE_OBJECT, source=SOURCE, *, verified=True):
+    return {
+        "git/ref/tags/v6-stable": {
+            "ref": "refs/tags/v6-stable",
+            "object": {"sha": tag_object, "type": "tag"},
+        },
+        f"git/tags/{tag_object}": {
+            "tag": "v6-stable",
+            "sha": tag_object,
+            "object": {"type": "commit", "sha": source},
+            "verification": {"verified": verified},
+        },
+    }
+
+
 class StableCanaryTests(unittest.TestCase):
     def check(self, data, published=RECEIPT):
         with (
             patch.object(canary, "api", side_effect=data.__getitem__),
             patch.object(canary, "read_run_receipt", return_value=published),
         ):
-            return canary.verify_case(10, 41, "APPROVED", RECEIPT, TAG, 3600)
+            return canary.verify_case(
+                10, 41, "APPROVED", RECEIPT, TAG, TAG_OBJECT, 3600
+            )
 
     def test_exact_case(self):
         self.assertEqual(self.check(documents())["review_id"], 57)
+
+    def test_annotated_workflow_tag_is_not_the_peeled_commit(self):
+        data = documents()
+        data["actions/runs/41"]["referenced_workflows"][0]["sha"] = TAG_OBJECT
+        self.assertEqual(self.check(data)["workflow_sha"], TAG_OBJECT)
 
     def test_release_and_head_mismatch_are_not_accepted(self):
         for key, value in (
@@ -135,7 +159,7 @@ class StableCanaryTests(unittest.TestCase):
             patch.object(canary, "read_run_receipt", return_value=RECEIPT),
             self.assertRaisesRegex(ValueError, "run changed"),
         ):
-            canary.verify_case(10, 41, "APPROVED", RECEIPT, TAG, 3600)
+            canary.verify_case(10, 41, "APPROVED", RECEIPT, TAG, TAG_OBJECT, 3600)
 
     def test_duplicate_prs_or_runs_are_ineligible(self):
         for args in [(10, 41, 11, 41), (10, 41, 10, 42)]:
@@ -145,27 +169,78 @@ class StableCanaryTests(unittest.TestCase):
             ):
                 canary.qualify(RECEIPT, *args)
 
-    def test_promoted_proof_requires_stable_ref_and_the_same_release_source(self):
-        with (
-            patch.object(canary.publication, "assert_current") as recheck,
-            patch.object(
-                canary, "verify_case", return_value={"state": "confirmed"}
-            ) as case,
+    def test_qualification_binds_both_runs_to_the_selected_signed_object(self):
+        for promoted, tag, obj in (
+            (False, TAG, TAG_OBJECT),
+            (True, "v6-stable", STABLE_OBJECT),
         ):
-            result = canary.qualify(RECEIPT, 10, 41, 11, 42, promoted=True)
-        self.assertEqual(result["tag"], "v6-stable")
-        self.assertEqual(result["source"], SOURCE)
-        self.assertEqual(recheck.call_count, 2)
-        self.assertEqual(
-            [call.args[4] for call in case.call_args_list], ["v6-stable"] * 2
-        )
+            with (
+                self.subTest(tag=tag),
+                patch.object(canary.publication, "assert_current") as recheck,
+                patch.object(
+                    canary.release_docs, "api", side_effect=stable_tag().__getitem__
+                ) as lookup,
+                patch.object(
+                    canary, "verify_case", return_value={"state": "confirmed"}
+                ) as case,
+            ):
+                result = canary.qualify(RECEIPT, 10, 41, 11, 42, promoted=promoted)
+                self.assertEqual(result["tag"], tag)
+                self.assertEqual(result["tag_object"], obj)
+                self.assertEqual(result["source"], SOURCE)
+                self.assertEqual(recheck.call_count, 2)
+                self.assertEqual(lookup.call_count, 4 if promoted else 0)
+                self.assertEqual(
+                    [call.args[4:6] for call in case.call_args_list], [(tag, obj)] * 2
+                )
 
-        data = documents()
+    def test_promoted_proof_rejects_wrong_source_unsigned_or_lightweight_tag(self):
+        lightweight = stable_tag()
+        lightweight["git/ref/tags/v6-stable"]["object"] = {
+            "type": "commit",
+            "sha": SOURCE,
+        }
+        for data, error in (
+            (stable_tag(source=HEAD), "qualified release"),
+            (stable_tag(verified=False), "signature"),
+            (lightweight, "annotated"),
+        ):
+            with (
+                self.subTest(error=error),
+                patch.object(canary.publication, "assert_current"),
+                patch.object(canary.release_docs, "api", side_effect=data.__getitem__),
+                patch.object(canary, "verify_case") as case,
+            ):
+                with self.assertRaisesRegex(ValueError, error):
+                    canary.qualify(RECEIPT, 10, 41, 11, 42, promoted=True)
+                case.assert_not_called()
+
+    def test_stable_object_replaced_even_at_same_commit_is_rejected(self):
+        with (
+            patch.object(canary.publication, "assert_current"),
+            patch.object(canary, "verify_case", return_value={}),
+            patch.object(
+                canary,
+                "signed_identity",
+                side_effect=[(STABLE_OBJECT, SOURCE), ("e" * 40, SOURCE)],
+            ),
+            self.assertRaisesRegex(ValueError, "stable tag changed"),
+        ):
+            canary.qualify(RECEIPT, 10, 41, 11, 42, promoted=True)
+
+    def test_promoted_caller_rejects_immutable_tag_and_stale_stable_object(self):
+        workflow = run()
         with self.assertRaisesRegex(ValueError, "immutable release"):
-            canary.validate_caller(data["actions/runs/41"], SOURCE, "v6-stable")
-        data["actions/runs/41"]["referenced_workflows"][0].update(
-            path=canary.CALLEE + "@v6-stable", ref="refs/tags/v6-stable"
-        )
-        canary.validate_caller(data["actions/runs/41"], SOURCE, "v6-stable")
-        with self.assertRaisesRegex(ValueError, "immutable release"):
-            canary.validate_caller(data["actions/runs/41"], HEAD, "v6-stable")
+            canary.validate_caller(workflow, SOURCE, "v6-stable", STABLE_OBJECT)
+        lane = workflow["referenced_workflows"][0]
+        lane.update(path=canary.CALLEE + "@v6-stable", ref="refs/tags/v6-stable")
+        for sha in (SOURCE, STABLE_OBJECT):
+            lane["sha"] = sha
+            self.assertEqual(
+                canary.validate_caller(workflow, SOURCE, "v6-stable", STABLE_OBJECT),
+                sha,
+            )
+        for sha in (HEAD, TAG_OBJECT, "e" * 40):
+            lane["sha"] = sha
+            with self.assertRaisesRegex(ValueError, "immutable release"):
+                canary.validate_caller(workflow, SOURCE, "v6-stable", STABLE_OBJECT)

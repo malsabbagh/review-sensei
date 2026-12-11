@@ -12,12 +12,15 @@ from datetime import datetime
 from pathlib import Path
 
 import pypi_channel_publication as publication
+import release_docs
+from published_cli_release_gate import signed_identity
 
 REPOSITORY = "malsabbagh/review-sensei-stable-canary"
 REPOSITORY_ID = 1492927857
 WORKFLOW = ".github/workflows/review-sensei-review.yml"
 CALLEE = "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml"
 APP = "reviewsensei[bot]"
+STABLE_TAG = "v6-stable"
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 
 
@@ -60,19 +63,22 @@ def validate_native_review(reviews, sha, expected, started, completed):
     return review["id"]
 
 
-def validate_caller(run, source, tag):
+def validate_caller(run, source, tag, tag_object):
     suffix = f"refs/tags/{tag}"
     lanes = [
         ref
         for ref in run.get("referenced_workflows", [])
         if ref.get("path") in {f"{CALLEE}@{tag}", f"{CALLEE}@{suffix}"}
     ]
+    # GitHub can report the signed tag object rather than its peeled commit.
+    # Both identities must come from the same verified ref, never the run.
     if (
         len(lanes) != 1
-        or lanes[0].get("sha") != source
+        or lanes[0].get("sha") not in (source, tag_object)
         or lanes[0].get("ref") != suffix
     ):
         raise ValueError("canary run did not call the exact immutable release runtime")
+    return lanes[0]["sha"]
 
 
 def read_run_receipt(run):
@@ -101,7 +107,7 @@ def read_run_receipt(run):
         return json.loads(path.read_bytes())
 
 
-def verify_case(pr_number, run_id, expected, receipt, tag, multiplier):
+def verify_case(pr_number, run_id, expected, receipt, tag, tag_object, multiplier):
     pr = api(f"pulls/{pr_number}")
     head = pr["head"]["sha"]
     if (
@@ -148,7 +154,7 @@ def verify_case(pr_number, run_id, expected, receipt, tag, multiplier):
         )
     ):
         raise ValueError("canary run is not a completed run of the current PR head")
-    validate_caller(run, receipt["source"], tag)
+    workflow_sha = validate_caller(run, receipt["source"], tag, tag_object)
     if read_run_receipt(run) != receipt:
         raise ValueError("canary package provenance differs from qualified publication")
     reviews = api(f"pulls/{pr_number}/reviews?per_page=100")
@@ -182,6 +188,7 @@ def verify_case(pr_number, run_id, expected, receipt, tag, multiplier):
         "review_id": review_id,
         "run": run_id,
         "attempt": run["run_attempt"],
+        "workflow_sha": workflow_sha,
     }
 
 
@@ -195,14 +202,31 @@ def qualify(receipt, clean_pr, clean_run, required_pr, required_run, *, promoted
             "requires an exact Python pair and two independent canary cases"
         )
     publication.assert_current(receipt)
-    immutable_tag = receipt["projects"]["review-sensei"]["tag"]
-    tag = "v6-stable" if promoted else immutable_tag
+    source = receipt["source"]
+    if promoted:
+        tag = STABLE_TAG
+        tag_object, target = signed_identity(release_docs.api, tag)
+        if target != source:
+            raise ValueError("stable tag does not point to the qualified release")
+    else:
+        core = receipt["projects"]["review-sensei"]
+        tag, tag_object = core["tag"], core["tag_object"]
     cases = [
-        verify_case(clean_pr, clean_run, "APPROVED", receipt, tag, 3600),
-        verify_case(required_pr, required_run, "CHANGES_REQUESTED", receipt, tag, 60),
+        verify_case(clean_pr, clean_run, "APPROVED", receipt, tag, tag_object, 3600),
+        verify_case(
+            required_pr, required_run, "CHANGES_REQUESTED", receipt, tag, tag_object, 60
+        ),
     ]
     publication.assert_current(receipt)
-    return {"status": "PASS", "source": receipt["source"], "tag": tag, "cases": cases}
+    if promoted and signed_identity(release_docs.api, tag) != (tag_object, source):
+        raise ValueError("stable tag changed while qualifying")
+    return {
+        "status": "PASS",
+        "source": source,
+        "tag": tag,
+        "tag_object": tag_object,
+        "cases": cases,
+    }
 
 
 def main():
