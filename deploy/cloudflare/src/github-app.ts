@@ -909,6 +909,7 @@ export class GitHubSetupService {
     if (tag === V6_STABLE_TAG) {
       // Stable moves with its independently signed package source, not with the
       // Worker checkout or the current source-only v6 channel.
+      // Other contract fields describe legacy migration, not stable execution.
       const path = "packages/python/review-sensei-github/src/review_sensei_github/fixtures/v6-setup-contract.json";
       const published = await this.request("GET", `${repo}/contents/${path}?ref=${source}`, token);
       let contract: unknown;

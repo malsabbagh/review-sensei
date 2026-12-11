@@ -224,6 +224,30 @@ class PublicationTests(unittest.TestCase):
         self.assertFalse(list(output.glob("*.tar.gz")))
         self.assertFalse(any(".tar.gz" in url for url in self.reads))
 
+    def test_cli_stable_wheel_mode_writes_an_exact_two_wheel_receipt(self):
+        output = self.root / "stable-cli"
+        argv = [
+            "pypi_channel_publication.py",
+            "--source",
+            SOURCE,
+            "--version",
+            "1.2.3",
+            "--github-version",
+            "0.3.1",
+            "--output",
+            str(output),
+            "--require-exact-pair",
+            "--wheels-only",
+        ]
+        with patch.object(sys, "argv", argv):
+            self.assertEqual(publication.main(), 0)
+        self.assertIs(
+            json.loads((output / "publication.json").read_text())["exact_python_pair"],
+            True,
+        )
+        self.assertEqual(len(list(output.glob("*.whl"))), 2)
+        self.assertFalse(list(output.glob("*.tar.gz")))
+
     def test_stable_rejects_older_valid_core_before_registry_or_verifier(self):
         with patch.object(
             publication,

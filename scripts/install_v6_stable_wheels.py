@@ -60,7 +60,7 @@ def main() -> int:
     args = parser.parse_args()
     try:
         stage(args.source, args.checkout, args.output)
-    except Exception:
+    except (KeyError, OSError, TypeError, ValueError):
         print(
             "Stable wheel admission failed. No source build or review will run.",
             file=sys.stderr,

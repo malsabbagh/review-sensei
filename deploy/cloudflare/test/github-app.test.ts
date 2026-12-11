@@ -122,6 +122,7 @@ class FakeGitHub {
   publicCallee: string | null = V6_SOURCE_WORKFLOW;
   stableCallee = V6_SOURCE_WORKFLOW + "\n# distinct signed stable version\n";
   stableInstallMode = "exact-published-python-pair/v1";
+  stableContractAvailable = true;
   publicTagVerified = true;
   repositoryId = 101;
   repositoryIds = new Map<string, number>();
@@ -157,6 +158,7 @@ class FakeGitHub {
       return { status: 200, data: { type: "file", encoding: "base64", content: Buffer.from(this.stableCallee).toString("base64") } };
     }
     if (method === "GET" && path.endsWith("/fixtures/v6-setup-contract.json?ref=" + "9".repeat(40))) {
+      if (!this.stableContractAvailable) return { status: 404, data: null };
       return { status: 200, data: { type: "file", encoding: "base64", content: Buffer.from(JSON.stringify({
         workflow_path: ".github/workflows/review-sensei-v6.yml",
         workflow_sha256: createHash("sha256").update(this.stableCallee).digest("hex"),
@@ -1737,11 +1739,14 @@ describe("v6 onboarding for post-cutover installation events", () => {
 
   it("does not install a signed stable ref without its published-only contract", async () => {
     const runtime = { ...env(), V6_WORKFLOW_TAG: "v6", V6_STABLE_ENABLED: "true" };
-    const github = new FakeGitHub();
-    github.stableInstallMode = "source-build";
-    await expect(new GitHubSetupService(runtime, github).process(delivery()))
-      .rejects.toThrow("v6_setup_runner_contract_mismatch");
-    expect(github.requests.filter(r => r.method !== "GET")).toEqual([]);
+    for (const unavailable of [false, true]) {
+      const github = new FakeGitHub();
+      github.stableInstallMode = "source-build";
+      github.stableContractAvailable = !unavailable;
+      await expect(new GitHubSetupService(runtime, github).process(delivery()))
+        .rejects.toThrow("v6_setup_runner_contract_mismatch");
+      expect(github.requests.filter(r => r.method !== "GET")).toEqual([]);
+    }
   });
 
   it("fails closed without setup writes when stable cannot be resolved", async () => {
