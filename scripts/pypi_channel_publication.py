@@ -620,6 +620,7 @@ def main():
     parser.add_argument("--github-version")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--require-exact-pair", action="store_true")
+    parser.add_argument("--wheels-only", action="store_true")
     args = parser.parse_args()
     try:
         if args.verify_plan:
@@ -633,6 +634,7 @@ def main():
                 args.github_version,
                 args.output,
                 require_exact_pair=args.require_exact_pair,
+                wheels_only=args.wheels_only,
             )
             (args.output / "publication.json").write_text(
                 json.dumps(result, indent=2) + "\n"

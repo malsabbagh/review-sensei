@@ -906,9 +906,27 @@ export class GitHubSetupService {
     const response = await this.request("GET", `${repo}/contents/${v6Contract.workflow_path}?ref=${source}`, token);
     const workflow = decodeRepositoryFile(requireSuccessful(response));
     const workflowHash = await sha256Hex(workflow);
-    const stable = tag === V6_STABLE_TAG;
-    if (workflowHash !== v6Contract.workflow_sha256 &&
-        (stable || workflowHash !== v6Contract.source_only_workflow_sha256)) {
+    if (tag === V6_STABLE_TAG) {
+      // Stable moves with its independently signed package source, not with the
+      // Worker checkout or the current source-only v6 channel.
+      const path = "packages/python/review-sensei-github/src/review_sensei_github/fixtures/v6-setup-contract.json";
+      const published = await this.request("GET", `${repo}/contents/${path}?ref=${source}`, token);
+      let contract: unknown;
+      try {
+        const bytes = decodeRepositoryFile(requireSuccessful(published));
+        if (bytes.length > 16_384) throw new Error("oversized stable contract");
+        contract = JSON.parse(bytes);
+      } catch {
+        throw new GitHubSetupError("v6_setup_runner_contract_mismatch");
+      }
+      if (!isObject(contract) || contract.workflow_path !== v6Contract.workflow_path ||
+          contract.caller_sha256 !== v6Contract.caller_sha256 ||
+          contract.stable_installation !== "exact-published-python-pair/v1" ||
+          contract.workflow_sha256 !== workflowHash) {
+        throw new GitHubSetupError("v6_setup_runner_contract_mismatch");
+      }
+    } else if (workflowHash !== v6Contract.workflow_sha256 &&
+               workflowHash !== v6Contract.source_only_workflow_sha256) {
       throw new GitHubSetupError("v6_setup_runner_contract_mismatch");
     }
   }

@@ -120,6 +120,8 @@ class FakeGitHub {
       ? { refSha: "8".repeat(40), commitSha: "9".repeat(40) }
       : { refSha: "e".repeat(40), commitSha: "f".repeat(40) });
   publicCallee: string | null = V6_SOURCE_WORKFLOW;
+  stableCallee = V6_SOURCE_WORKFLOW + "\n# distinct signed stable version\n";
+  stableInstallMode = "exact-published-python-pair/v1";
   publicTagVerified = true;
   repositoryId = 101;
   repositoryIds = new Map<string, number>();
@@ -152,9 +154,15 @@ class FakeGitHub {
         verification: { verified: this.publicTagVerified } } };
     }
     if (method === "GET" && path === "/repos/malsabbagh/review-sensei/contents/.github/workflows/review-sensei-v6.yml?ref=" + "9".repeat(40)) {
-      return this.publicCallee === null ? { status: 404, data: null } : {
-        status: 200, data: { type: "file", encoding: "base64", content: Buffer.from(this.publicCallee).toString("base64") },
-      };
+      return { status: 200, data: { type: "file", encoding: "base64", content: Buffer.from(this.stableCallee).toString("base64") } };
+    }
+    if (method === "GET" && path.endsWith("/fixtures/v6-setup-contract.json?ref=" + "9".repeat(40))) {
+      return { status: 200, data: { type: "file", encoding: "base64", content: Buffer.from(JSON.stringify({
+        workflow_path: ".github/workflows/review-sensei-v6.yml",
+        workflow_sha256: createHash("sha256").update(this.stableCallee).digest("hex"),
+        caller_sha256: createHash("sha256").update(buildV6SetupFiles("v6")[0].content).digest("hex"),
+        stable_installation: this.stableInstallMode,
+      })).toString("base64") } };
     }
     if (method === "GET" && path === "/repos/malsabbagh/review-sensei/git/tags/" + "e".repeat(40)) {
       return { status: 200, data: { sha: "e".repeat(40), tag: "v6", object: { type: "commit", sha: "f".repeat(40) },
@@ -1725,6 +1733,15 @@ describe("v6 onboarding for post-cutover installation events", () => {
       .resolves.toMatchObject([{ status: "skipped_current" }]);
     expect(existing.publicWorkflowRuntimeShas).not.toHaveBeenCalledWith("v6-stable");
     expect(existing.requests.filter(r => r.method !== "GET")).toEqual([]);
+  });
+
+  it("does not install a signed stable ref without its published-only contract", async () => {
+    const runtime = { ...env(), V6_WORKFLOW_TAG: "v6", V6_STABLE_ENABLED: "true" };
+    const github = new FakeGitHub();
+    github.stableInstallMode = "source-build";
+    await expect(new GitHubSetupService(runtime, github).process(delivery()))
+      .rejects.toThrow("v6_setup_runner_contract_mismatch");
+    expect(github.requests.filter(r => r.method !== "GET")).toEqual([]);
   });
 
   it("fails closed without setup writes when stable cannot be resolved", async () => {

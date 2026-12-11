@@ -1191,3 +1191,5 @@ fresh App installs under the GA V6 configuration, after the signed stable ref
 passes qualification. It does not rewrite existing callers or replace any
 explicit pilot or enrollment binding. Only the protected release operator should
 enable flags or move a signed channel ref.
+The App validates stable workflow bytes against the published-only setup
+contract from the signed stable source, not the Worker build's current V6 hash.
