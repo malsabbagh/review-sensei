@@ -160,6 +160,16 @@ An omitted request, a second denial or an unfunded follow-up leaves the batch
 incomplete and withholds approval. Set `advanced.context.targeted_diff_evidence`
 to `false` in the trusted configuration to use the original batch-local behavior.
 
+### Hosted discovery prior findings
+
+For exact-wire hosted discovery, sizing and execution use the same applicable
+prior findings for each batch, including verified rename aliases. Required
+fixes and human decisions retain their existing bounded instruction snippets.
+Optional historical prose is not repeated in each request. Request metadata
+keeps its bounded scoped IDs, and every original finding instance and full body
+remain available to hosted verification, output, and reconciliation. Omitting
+optional prose never closes a finding or releases a required obligation.
+
 A broader discovery request remains a separate mode. A trusted library host may
 provide `broader_service` to `reassess` and receive its full `ReviewRun` in
 `HumanAssessmentWork.discovery`; this consumes the same remaining envelope and
