@@ -53,9 +53,12 @@ review-sensei doctor --json
 
 ## Review the intended changes
 
-Confirm the exact local base and head. This example uses an already-fetched
-`origin/main` and committed `HEAD`; substitute the appropriate reviewed
-base. `prepare-diff` does not include uncommitted changes. If asked to review
+Use a trusted checkout and confirm the exact local base and head. The example
+uses the fetched default branch `origin/main` and your own reviewed branch's
+committed `HEAD`. Do not check out or execute an untrusted PR head to follow
+this recipe, or load its config, stages or categories. For an untrusted proposal,
+inspect its diff as data from the trusted base under the applicable data
+permissions. `prepare-diff` does not include uncommitted changes. If asked to review
 staged or working-tree changes instead, supply an explicit unified diff for
 that scope (for example `git diff --cached --no-ext-diff --no-textconv` for
 staged changes). Check that it contains what was requested before inference.

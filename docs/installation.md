@@ -65,8 +65,9 @@ paths are:
   `<target>/.agents/skills/github-reviewsensei/`. Keep its `references/`
   directory alongside `SKILL.md`.
 
-Each folder works independently and does not depend on that repository's docs
-or the other skills. Review rather than blindly overwrite any existing copy.
+Each folder works independently. Copying the GitHub skill does not copy the
+official V6 caller template or require installing the migration skill. Review
+rather than blindly overwrite any existing copy.
 Copying the folder only installs agent guidance; it does not install Python
 packages or a GitHub App, create workflows, set secrets, or run reviews. The
 pinned upstream links describe reviewed examples. Check the target's installed
@@ -75,8 +76,12 @@ CLI version and resolved workflow commit before applying any example.
 ## Manual setup for a complex V6 caller
 
 If an approved App installation does not produce a setup PR that fits your
-repository, prepare a caller from the [official V6 example](../.agents/skills/migrate-reviewsensei-v6/resources/review-sensei-review-v6.yml)
-in a normal setup PR. Keep the reusable call, trusted policy, same-repository
+repository, obtain the [official V6 example](https://github.com/malsabbagh/review-sensei/blob/fbfb7e628b76a972d50f289207fb1f43bdce1010/.agents/skills/migrate-reviewsensei-v6/resources/review-sensei-review-v6.yml)
+directly from reviewed upstream ReviewSensei source, not from the copied skill
+folder. The pinned link is a reviewed example; compare it with the contract at
+the target's exact qualified workflow commit and use the matching upstream
+template. Prepare the caller in a normal setup PR. Keep the reusable call,
+trusted policy, same-repository
 non-draft guard, named secrets, and OIDC permissions. A manual caller does
 not install the App or bypass coordinator admission. Use only declared
 inputs; `with.hosted_runner` takes one trusted Linux runner label for the

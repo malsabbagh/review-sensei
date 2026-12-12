@@ -52,8 +52,10 @@ read-only review.
    Python environment owning its entry point.
 2. Start from the official
    [small V6 caller](https://github.com/malsabbagh/review-sensei/blob/fbfb7e628b76a972d50f289207fb1f43bdce1010/.agents/skills/migrate-reviewsensei-v6/resources/review-sensei-review-v6.yml)
-   as a reference at the reviewed source commit, not an arbitrary third-party
-   workflow or the legacy V5 example. Its editable `uses:` line is not a
+   directly from reviewed upstream source, not from the target checkout or
+   copied skill folder; the migration skill need not be installed. The template
+   is a reference, not an arbitrary third-party workflow or the legacy V5
+   example. Its editable `uses:` line is not a
    recommendation to change an existing deployment. Resolve the customer's
    selected reusable workflow ref and compare its inputs with the
    [reviewed V6 callable](https://github.com/malsabbagh/review-sensei/blob/fbfb7e628b76a972d50f289207fb1f43bdce1010/.github/workflows/review-sensei-v6.yml).
@@ -81,7 +83,7 @@ read-only review.
    provisioning, Actions secret setup, setup PR merge, or publication
    enablement. Do not claim those are done from a successful local check.
 
-## Example first-review policies
+## Example read-only first-review policies
 
 For a public repository whose owner has approved Ollama Cloud inference and
 supplied `OLLAMA_API_KEY`, the canonical hosted runner and backend defaults

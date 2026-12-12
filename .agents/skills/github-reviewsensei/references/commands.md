@@ -16,6 +16,30 @@ thread, or green CI does not by itself provide native ReviewSensei approval.
 
 ## Supported V6 PR operations
 
+Match the command to the installed caller and the exact workflow run attempt.
+Open the attempt metadata in GitHub or, with existing read access, inspect it:
+
+```bash
+gh api "repos/$OWNER/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT" --jq '.referenced_workflows[] | {path, sha}'
+```
+
+Use the `sha` from the entry for the ReviewSensei reusable workflow named by
+the caller. If the recorded SHA identifies an annotated tag object, look up
+that exact object in upstream ReviewSensei to determine the commit:
+
+```bash
+gh api "repos/malsabbagh/review-sensei/git/tags/$OBJECT_SHA" --jq '.object | {type, sha}'
+```
+
+Use the resolved commit only if it is unambiguous. The PR head, the caller
+run's own `head_sha`, and where `@v6` points now are not proof of what
+executed. Read `docs/approval-recovery.md` and
+`docs/v6-joint-reassessment-evidence.md` in upstream ReviewSensei at the
+verified workflow commit. Also check the caller on the trusted default branch supports that
+operation; a callable can support more commands than the installed caller.
+If the recorded revision or the operation's support cannot be established,
+inspect only. Do not try a live command to learn its meaning.
+
 Use the installed caller's supported grammar. Post a new, unedited top-level
 PR comment for commands below unless indicated; use an authorized human actor.
 The command starts at the first character, with a literal `@reviewsensei`
@@ -29,7 +53,7 @@ without the mention will trigger the current V6 caller.
 | Inspect saved review state | `@reviewsensei review status` | No inference or review finalization; the bot can post a status reply when enabled. If no comment is authorized, inspect existing PR/Actions evidence only. |
 | Reconcile native approval and cleanup | `@reviewsensei verify` | Reuses an authenticated, complete current review without inference. Partial or missing reusable results can start fresh bounded analysis, so do not use for a status-only question. |
 | Start a deliberate fresh review | `@reviewsensei rescan commit 0123456789abcdef0123456789abcdef01234567` | Reviews the full current snapshot without the old incremental baseline. Uses a new bounded review; it does not waive coverage, decisions or required fixes. |
-| Review only authenticated pending text coverage | `@reviewsensei review remaining commit 0123456789abcdef0123456789abcdef01234567` | Use only on a compatible caller/runtime with a verified current plan and remaining work. Retains prior completed coverage and findings. Not a repair for missing Decision verification or unverified ledger data. |
+| Review only authenticated pending text coverage | `@reviewsensei review remaining commit 0123456789abcdef0123456789abcdef01234567` | Confirm both the installed caller and resolved workflow support this exact operation, and that a verified current plan has pending text coverage. Retains prior completed coverage and findings. Not a repair for missing Decision verification or unverified ledger data. |
 | Pause / resume a paused review | `@reviewsensei review pause` / `@reviewsensei review continue` | Applies existing operator admission controls; `continue` does not mean review remaining or reset a budget. |
 | Discuss an individual finding | New inline reply with the explicit mention and factual evidence | A reply is not a disposition or approval. If there is an exact pending human finding, use targeted reassessment below. |
 
@@ -59,12 +83,13 @@ where supported rather than asking for unrestricted context.
 - For a real defect, fix and test the code, then inspect the new head's
   review. Keep optional notes distinct from required fixes and decisions.
 - For an independently disproved finding, document the exact code/test
-  contradiction. Only if authorized to record an exact-head risk decision
-  and using the eligible maintainer/admin actor, use the documented
-  `@reviewsensei override RS-ABC123 acceptable risk` form. Use the
-  **current review's** finding IDs (at most ten per comment). It is a
-  disposition, not an independently verified fix, and does not clear other
-  findings, coverage holds, or later heads. Read back the recorded result.
+  contradiction. Do not infer a maintainer's risk decision. Use the documented
+  `@reviewsensei override RS-ABC123 acceptable risk` form only through an eligible
+  maintainer/admin actor after the human explicitly accepts the risk for those
+  finding IDs and the full current head SHA. Use at most ten IDs per comment
+  and recheck the head before posting. A push requires a new decision; this
+  disposition is not an independently verified fix and does not clear other
+  findings or coverage holds. Read back the recorded result.
 - When an authenticated complete result is saved and only delivery was
   throttled, follow the original run's instructions for **Re-run job** at
   the stated time. It retains the original workflow and recovery identity.
