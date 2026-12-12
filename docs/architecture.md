@@ -136,6 +136,14 @@ approval bounds, see [Review pipelines and customization](review-pipelines.md).
 That guide is a fixed snapshot of `a598d4a` (0.6.18), not a live mirror of this
 architecture page. Refresh ownership and validation steps live in the guide itself.
 
+## Provider wire encoding
+
+Built-in LLM and Decision adapters expose a pure encoded request with the
+effective route, model and exact UTF-8 POST body. The transport uses those bytes;
+headers and credentials remain at the I/O boundary. This can be used to measure
+a fully encoded body without making a provider call. It does not itself change
+packing, evidence, budgets, retries or approval.
+
 ## Provider response completeness and capability identity
 
 Qualified library capabilities bind the exact credential-free endpoint, model,

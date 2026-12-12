@@ -30,6 +30,7 @@ import certifi
 
 from ..errors import ProviderError, ReviewInputError
 from ..models import ProviderRequest, ProviderResponse
+from ..request_packing import EncodedRequest
 from ..validation import validate_bounded_text
 from .transport import (
     MAX_TRANSPORT_TIMEOUT_SECONDS,
@@ -310,10 +311,7 @@ class OpenAICompatibleProvider:
                 "OpenAI-compatible opener must accept timeout and context kwargs"
             ) from exc
 
-    def complete(self, request: ProviderRequest) -> ProviderResponse:
-        timeout = bounded_transport_timeout(
-            self.timeout_seconds, request.timeout_seconds, label="OpenAI-compatible"
-        )
+    def encode_request(self, request: ProviderRequest) -> EncodedRequest:
         model = (request.model if self.allow_model_override else None) or self.model
         try:
             validate_bounded_text(
@@ -327,20 +325,38 @@ class OpenAICompatibleProvider:
                 "OpenAI-compatible model exceeds the configured size limit"
             ) from exc
 
+        output_tokens = (
+            min(self.max_output_tokens, request.max_output_tokens)
+            if request.max_output_tokens is not None
+            else self.max_output_tokens
+        )
         payload: dict[str, object] = {
             "model": model,
             "messages": [{"role": "user", "content": request.prompt}],
             "stream": False,
-            "max_tokens": min(self.max_output_tokens, request.max_output_tokens)
-            if request.max_output_tokens is not None
-            else self.max_output_tokens,
+            "max_tokens": output_tokens,
         }
         if request.json_mode:
             # The adapter returns message.content as text; ReviewService validates JSON.
             payload["response_format"] = {"type": "json_object"}
-        http_request = Request(
+        return EncodedRequest(
+            self.name,
+            model,
             self.endpoint,
-            data=json.dumps(payload).encode("utf-8"),
+            json.dumps(payload).encode("utf-8"),
+            output_tokens,
+        )
+
+    def complete(self, request: ProviderRequest) -> ProviderResponse:
+        timeout = bounded_transport_timeout(
+            self.timeout_seconds, request.timeout_seconds, label="OpenAI-compatible"
+        )
+        encoded = self.encode_request(request)
+        model = encoded.model
+        assert isinstance(model, str)
+        http_request = Request(
+            encoded.endpoint,
+            data=encoded.body,
             headers={
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {self.api_key}",

@@ -106,6 +106,63 @@ class ProviderConformanceTests(unittest.TestCase):
                         calls[-1][0]["max_tokens"], provider.max_output_tokens
                     )
 
+    def test_pure_encoding_matches_post_body_for_primary_routes(self):
+        for name, factory, flags in (
+            ("local Ollama", _ollama, {}),
+            ("Ollama Cloud", _ollama, {"base_url": "https://ollama.com/api"}),
+            ("OpenAI-compatible", _openai, {}),
+            ("OpenRouter", _openrouter, {}),
+        ):
+            with self.subTest(provider=name):
+                calls = []
+                prompt = 'review café 🐇\n+text = "a\\b"'
+
+                def opener(request, timeout, context):
+                    calls.append((request, timeout))
+                    return _Response(
+                        b'{"response":"ok"}'
+                        if factory is _ollama
+                        else b'{"choices":[{"message":{"content":"ok"}}]}'
+                    )
+
+                provider = factory(opener, api_key="synthetic-secret", **flags)
+                request = ProviderRequest(
+                    prompt,
+                    max_output_tokens=19,
+                    timeout_seconds=2,
+                    json_mode=True,
+                )
+                encoded = provider.encode_request(request)
+                self.assertEqual(calls, [])
+                self.assertEqual(encoded.provider, provider.name)
+                self.assertEqual(encoded.model, provider.model)
+                self.assertEqual(encoded.output_tokens, 19)
+                self.assertNotIn(b"synthetic-secret", encoded.body)
+                self.assertNotIn(encoded.endpoint, repr(encoded))
+                self.assertNotIn("caf", repr(encoded))
+                self.assertEqual(provider.complete(request).text, "ok")
+                [(sent, timeout)] = calls
+                self.assertEqual(sent.full_url, encoded.endpoint)
+                self.assertEqual(sent.data, encoded.body)
+                self.assertEqual(timeout, 2)
+                payload = json.loads(encoded.body)
+                if factory is _ollama:
+                    self.assertEqual(payload["prompt"], prompt)
+                    self.assertEqual(payload["format"], "json")
+                    self.assertEqual(payload["options"]["num_predict"], 19)
+                else:
+                    self.assertEqual(payload["messages"][0]["content"], prompt)
+                    self.assertEqual(
+                        payload["response_format"], {"type": "json_object"}
+                    )
+                    self.assertEqual(payload["max_tokens"], 19)
+                if factory is _openrouter:
+                    self.assertEqual(
+                        payload["provider"],
+                        provider.routing_policy.to_request_provider(),
+                    )
+                self.assertFalse(payload["stream"])
+
     def test_successful_complete_returns_provider_and_model(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / "ok.json"
