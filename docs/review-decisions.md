@@ -79,8 +79,9 @@ Requested and returned model revisions are recorded separately.
 
 ### Shared review budget
 
-In unified review, set `advanced.resources.max_provider_calls` to size the
-whole review and its default Decision allowance together.
+Use `advanced.resources.max_provider_calls` to set the LLM call limit in
+new v6 hosted reviews with exact serialized request accounting. The direct
+CLI and existing shared-accounting operations retain their combined limit.
 
 ```yaml
 advanced:
@@ -94,17 +95,20 @@ Decision defaults to half the review call limit rounded down, with a minimum
 of one and a maximum of eight. The default Decision deadline is 7.5 seconds
 per allotted Decision call, bounded by the whole-review deadline.
 
-| Whole-review call limit | Default Decision call limit | Default Decision time limit |
+| Configured call limit | Default calls per Decision pass | Default Decision time limit |
 | --- | --- | --- |
 | 8 (packaged default) | 4 | 30 seconds |
 | 16 | 8 | 60 seconds |
 | 64 (ceiling) | 8 | 60 seconds |
 
-Analysis, Decision, and its follow-up verification draw from the same
-provider call budget and original deadline. Each stage can use up to the
-remaining allowance. Set `decision.max_calls` or `decision.timeout_ms` to
-override the corresponding derived limit. The whole-review deadline and the
-per-request transport timeout remain available as separate bounds.
+Discovery, targeted follow-ups, retries, and any verification that calls the
+LLM all draw from the same LLM quota. Actual Decision API requests do not
+consume that quota and have no separate review-wide call cap. This applies
+even if the Decision API and LLM are served by the same vendor.
+`decision.max_calls` and `decision.timeout_ms` still bound each Decision pass.
+Both routes use the same original review deadline and cumulative byte budgets;
+the per-request transport timeout is unchanged. An unverified finding remains
+pending when its evidence or LLM verifier cannot be funded.
 
 ### Review-by-exception policy
 

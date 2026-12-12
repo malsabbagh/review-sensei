@@ -36,6 +36,9 @@ def restore_batch_accounting(
     outcomes: Sequence[BatchAttemptRecord | BatchOutputRecord],
     positions: Mapping[str, int],
     batch_prompts: Mapping[str, str],
+    *,
+    primary_call_budget: bool = False,
+    max_provider_calls: int = 64,
 ) -> BatchAccounting | None:
     """Reconstruct the original allowance from ordered, authenticated terminal pairs."""
 
@@ -53,6 +56,7 @@ def restore_batch_accounting(
         raise unverified_accounting()
 
     current: BatchAccounting | None = None
+    initial_usage = BatchUsage(decision_api_calls=0 if primary_call_budget else None)
     previous_end = 0
     for dispatch in sorted(
         dispatches, key=lambda item: positions.get(item.record_id, 0)
@@ -66,7 +70,8 @@ def restore_batch_accounting(
             or after is None
             or not previous_end < start < end
             or dispatch.prompt_sha256 != batch_prompts.get(dispatch.batch_id)
-            or (current is None and before.usage != BatchUsage())
+            or (current is None and before.usage != initial_usage)
+            or after.usage.metered_calls > max_provider_calls
             or (current is not None and before != current)
             or before.deadline_ms != after.deadline_ms
         ):

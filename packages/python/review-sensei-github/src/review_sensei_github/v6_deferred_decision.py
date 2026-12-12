@@ -173,6 +173,7 @@ class DeferredDecisionPassOutcome:
     hold_calls_unknown: bool = False
     input_bytes: int = 0
     output_liability: int = 0
+    primary_calls: int = 0
 
 
 def _bound_counter(value: object) -> int:
@@ -830,6 +831,12 @@ def run_deferred_decision_pass(
     # The individual charges are also used below to reconstruct each receipt,
     # not added to the session a second time.
     replayed_spend: dict[str, tuple[int, int]] = {}
+    replayed_primary_charges: dict[str, int] = {}
+    # The originating plan SHA binds the call policy. Old entitlements retain
+    # combined charges; do not infer routes from either provider or result text.
+    primary_only = (
+        primary_usage is not None and primary_usage.decision_api_calls is not None
+    )
     deferred_input_used = 0
     deferred_output_liability = 0
     for bid, outcomes in outcomes_by_batch.items():
@@ -845,6 +852,37 @@ def run_deferred_decision_pass(
                 output_liability = _bound_counter(charge.get("output_reserved"))
                 if primary_usage is not None:
                     proof = intents_by_batch[bid][seq].part_payload
+                    if primary_only:
+                        reserved = proof.get("budget_charge")
+                        if not isinstance(reserved, Mapping):
+                            raise ReviewInputError(
+                                "missing authenticated primary allowance"
+                            )
+                        primary_charge = _bound_counter(charge.get("primary_calls"))
+                        request_kind = proof.get("request_kind")
+                        if (
+                            primary_charge > _bound_counter(charge.get("calls"))
+                            or primary_charge
+                            > _bound_counter(reserved.get("primary_calls"))
+                            or request_kind not in ("decision", "verification")
+                            or (
+                                request_kind == "verification"
+                                and primary_charge != charge["calls"]
+                            )
+                            or (
+                                request_kind == "decision"
+                                and not v2
+                                and primary_charge != 0
+                            )
+                        ):
+                            raise ReviewInputError(
+                                "inconsistent authenticated primary spend"
+                            )
+                        replayed_primary_charges[outcome.record_id] = primary_charge
+                    elif "primary_calls" in charge:
+                        raise ReviewInputError(
+                            "primary spend is not bound to the legacy plan"
+                        )
                     wire_bytes = proof.get("wire_bytes")
                     wire_sha = proof.get("wire_sha256")
                     calls = _bound_counter(charge.get("calls"))
@@ -926,7 +964,17 @@ def run_deferred_decision_pass(
     updated_results: list[ReviewResult] = []
     replayed_calls_total = 0
     new_calls_total = 0
+    deferred_primary_total = sum(replayed_primary_charges.values())
     calls_remaining = max(0, remaining_review_calls)
+    if primary_only:
+        if deferred_primary_total > calls_remaining:
+            return DeferredDecisionPassOutcome(
+                tuple(batch_results),
+                hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                hold_missing_evidence=tuple(replayed_primary_charges),
+                hold_calls_unknown=True,
+            )
+        calls_remaining -= deferred_primary_total
 
     for b, res in zip(context.planned_batches, batch_results, strict=True):
         orig_dp = res.decision_pass
@@ -1153,6 +1201,7 @@ def run_deferred_decision_pass(
 
         # Replay confirmed intent/outcome checkpoints before planning any remaining work.
         deferred_calls = 0
+        deferred_primary_in_batch = 0
         deferred_input = 0
         deferred_output = 0
         deferred_reserved = 0
@@ -1243,6 +1292,9 @@ def run_deferred_decision_pass(
             c_res = int(charge["output_reserved"])
             c_ms = int(charge["elapsed_ms"])
             deferred_calls += c_calls
+            deferred_primary_in_batch += replayed_primary_charges.get(
+                outcome.record_id, 0
+            )
             deferred_input += c_in
             deferred_output += c_out
             deferred_reserved += c_res
@@ -1318,7 +1370,7 @@ def run_deferred_decision_pass(
         orig_elapsed = int(entitlement["orig_elapsed_ms"])
 
         calls_available = calls_remaining
-        if v2:
+        if v2 or primary_only:
             # A cold restart can shrink this entitlement (e.g. the global
             # window was exhausted by another batch), but cannot grow it.
             expected = _compute_initial_window(
@@ -1334,10 +1386,13 @@ def run_deferred_decision_pass(
                 int(entitlement["review_remaining_calls_at_open"]),
                 int(entitlement["remaining_calls"]),
             )
+            metered_replay = (
+                deferred_primary_in_batch if primary_only else deferred_calls
+            )
             if (
                 expected is None
                 or expected[0] != entitlement
-                or deferred_calls > batch_call_allowance
+                or metered_replay > batch_call_allowance
                 or deferred_input > int(entitlement["remaining_input_bytes"])
                 or deferred_reserved > int(entitlement["remaining_output_bytes"])
             ):
@@ -1348,7 +1403,7 @@ def run_deferred_decision_pass(
                     hold_calls_unknown=True,
                 )
             calls_available = min(
-                calls_available, batch_call_allowance - deferred_calls
+                calls_available, batch_call_allowance - metered_replay
             )
 
         pre_calls = orig_calls + deferred_calls
@@ -1370,7 +1425,11 @@ def run_deferred_decision_pass(
                 - primary_usage.output_liability
                 - deferred_output_liability,
             )
-        total_call_limit = pre_calls + calls_available
+        # No need to reclassify orig_calls: the coordinator already metered
+        # them exactly, while work.calls still binds the per-batch Decision cap.
+        total_call_limit = (
+            calls_available if primary_only else pre_calls + calls_available
+        )
 
         now_ms = int(now_fn() * 1000)
         # These are independent ceilings, not additive charges. The persisted
@@ -1406,11 +1465,12 @@ def run_deferred_decision_pass(
             now_fn=now_fn,
             budget=budget,
             expired=expired,
-            pre_calls=pre_calls,
+            pre_calls=0 if primary_only else pre_calls,
             pre_input_bytes=pre_input,
             pre_output_bytes=pre_output,
             pre_output_reserved=max(0, pre_reserved - pre_output),
         )
+        tracker.count_decision_api_against_call_limit = not primary_only
         resolve_window = getattr(context.service, "request_window_bytes", None)
         if context.request_window_bytes is not None and callable(resolve_window):
             tracker.request_window_bytes = min(
@@ -1555,12 +1615,31 @@ def run_deferred_decision_pass(
                         else {}
                     ),
                     "budget_charge": {
-                        "calls": min(
-                            settings.max_calls - work.calls,
-                            total_call_limit - tracker.provider_calls,
+                        "calls": (
+                            settings.max_calls - work.calls
+                            if primary_only
+                            else min(
+                                settings.max_calls - work.calls,
+                                total_call_limit - tracker.metered_provider_calls,
+                            )
                         )
                         if v2
                         else 1,
+                        **(
+                            {
+                                "primary_calls": (
+                                    min(
+                                        settings.max_calls - work.calls,
+                                        total_call_limit
+                                        - tracker.metered_provider_calls,
+                                    )
+                                    if v2
+                                    else 0
+                                )
+                            }
+                            if primary_only
+                            else {}
+                        ),
                         "input_bytes": wire_bytes,
                         "output_reserved": work.remaining_response_bytes(),
                     },
@@ -1584,6 +1663,7 @@ def run_deferred_decision_pass(
             attempted_decision_cids.update(cids)
 
             before_calls = work.calls
+            before_primary = tracker.metered_provider_calls
             before_in = work.input_bytes
             before_out = work.output_bytes
             before_res = work.output_reserved
@@ -1665,9 +1745,12 @@ def run_deferred_decision_pass(
                     updates = [dict(records_by_id[cid]) for cid in cids]
 
             calls_delta = work.calls - before_calls
+            metered_delta = tracker.metered_provider_calls - before_primary
             if calls_delta > 0:
                 new_calls_total += calls_delta
-                calls_remaining = max(0, calls_remaining - calls_delta)
+                calls_remaining = max(0, calls_remaining - metered_delta)
+                if primary_only:
+                    deferred_primary_total += metered_delta
             outcome_rec = ReassessmentPartRecord(
                 record_id=f"{prefix}outcome:{b.batch_id}:{seq:03d}:{req_digest[:12]}",
                 operation_id=operation_id,
@@ -1700,6 +1783,7 @@ def run_deferred_decision_pass(
                             else {}
                         ),
                         "calls": calls_delta,
+                        **({"primary_calls": metered_delta} if primary_only else {}),
                         "input_bytes": work.input_bytes - before_in,
                         "output_bytes": work.output_bytes - before_out,
                         "output_reserved": work.output_reserved - before_res,
@@ -1803,6 +1887,7 @@ def run_deferred_decision_pass(
                         "wire_bytes": v_bytes,
                         "budget_charge": {
                             "calls": 1,
+                            **({"primary_calls": 1} if primary_only else {}),
                             "input_bytes": v_bytes,
                             "output_reserved": work.remaining_response_bytes(),
                         },
@@ -1842,6 +1927,8 @@ def run_deferred_decision_pass(
                     verification_called = True
                     new_calls_total += calls_delta
                     calls_remaining = max(0, calls_remaining - calls_delta)
+                    if primary_only:
+                        deferred_primary_total += calls_delta
                 v_updates = (
                     []
                     if v_status == "failed"
@@ -1864,6 +1951,7 @@ def run_deferred_decision_pass(
                         "reason": v_reason,
                         "actual_charge": {
                             "calls": calls_delta,
+                            **({"primary_calls": calls_delta} if primary_only else {}),
                             "input_bytes": work.input_bytes - before_in,
                             "output_bytes": work.output_bytes - before_out,
                             "output_reserved": work.output_reserved - before_res,
@@ -2020,4 +2108,5 @@ def run_deferred_decision_pass(
         total_calls=replayed_calls_total + new_calls_total,
         input_bytes=deferred_input_used,
         output_liability=deferred_output_liability,
+        primary_calls=deferred_primary_total,
     )

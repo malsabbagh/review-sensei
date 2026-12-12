@@ -926,6 +926,25 @@ class _CollectedLedger:
                 for bid, attempt_no in dispatched
             )
         if hold.reason_code == "review_provider_call_budget_exhausted":
+            if plan.primary_call_budget:
+                outcomes: tuple[BatchOutputRecord | BatchAttemptRecord, ...] = (
+                    *self.batch_outputs,
+                    *self.batch_attempts,
+                )
+                paid = [r for r in outcomes if r.operation_id == plan.operation_id]
+                if not paid:
+                    return False
+                latest = max(
+                    paid,
+                    key=lambda r: self.comment_ids_by_record_id.get(r.record_id, 0),
+                )
+                return (
+                    _attempt_plan(self, latest) == plan
+                    and latest.accounting is not None
+                    and latest.accounting.usage.metered_calls == plan.max_provider_calls
+                    and evidence
+                    == f"primary_call_budget:{plan.max_provider_calls}/{plan.max_provider_calls}"
+                )
             _, _, used = _summarize_operation_provider_calls(
                 self, operation_id=hold.operation_id, plan_sha256=plan_sha
             )
@@ -1030,7 +1049,10 @@ def _attempt_plan(
         len(keys) != len(dispatches)
         or len(keys) != len(charges)
         or keys != {(r.batch_id, r.attempt) for r in charges}
-        or sum(r.provider_calls for r in charges) > plan.max_provider_calls
+        or (
+            not plan.primary_call_budget
+            and sum(r.provider_calls for r in charges) > plan.max_provider_calls
+        )
         or any(r.plan_sha256 != attempt.plan_sha256 for r in charges)
         or any(
             d.plan_sha256 != attempt.plan_sha256
@@ -1043,6 +1065,32 @@ def _attempt_plan(
     # A retry can carry a paid prefix. Each prior attempt must still have its
     # paired charge before the next authenticated dispatch in GitHub order.
     by_key = {(r.batch_id, r.attempt): r for r in charges}
+    if plan.primary_call_budget:
+        ids = ledger.comment_ids_by_record_id
+        previous_accounting: BatchAccounting | None = None
+        previous_end = 0
+        for dispatch in sorted(dispatches, key=lambda r: ids.get(r.record_id, 0)):
+            terminal = by_key[dispatch.batch_id, dispatch.attempt]
+            before, after = dispatch.accounting, terminal.accounting
+            start = ids.get(dispatch.record_id, 0)
+            end = ids.get(terminal.record_id, 0)
+            if (
+                before is None
+                or after is None
+                or before.usage.decision_api_calls is None
+                or before.deadline_ms != after.deadline_ms
+                or after.usage.metered_calls > plan.max_provider_calls
+                or not previous_end < start < end
+                or (previous_accounting is not None and previous_accounting != before)
+            ):
+                return None
+            try:
+                before.usage.require_successor(
+                    after.usage, new_calls=terminal.provider_calls
+                )
+            except ReviewInputError:
+                return None
+            previous_accounting, previous_end = after, end
     for dispatch in dispatches:
         if dispatch.attempt > 1:
             previous = by_key.get((dispatch.batch_id, dispatch.attempt - 1))
@@ -1064,6 +1112,7 @@ class _PriorBatchWindow:
 
     call_limit: int
     calls: int = 0
+    primary_call_budget: bool | None = None
     started_at: float | None = None
     remaining_operations: frozenset[str] | None = None
     latest: dict[str, BatchAttemptRecord | BatchOutputRecord] = field(
@@ -1284,6 +1333,9 @@ def _retain_prior_window(
             return invalid
         settled_operations.add(op)
         if not review_remaining:
+            if window.primary_call_budget not in (None, plan.primary_call_budget):
+                return plan.record_id
+            window.primary_call_budget = plan.primary_call_budget
             for owner in ledger.owners:
                 if owner.operation_id == op:
                     acquired = datetime.fromisoformat(owner.acquired_at).timestamp()
@@ -1457,6 +1509,7 @@ def _held_mention_calls(
 # *after* all batch outputs were sealed. It is not an input-evidence requirement
 # and confers no authority to submit, clear a finding, retry or approve.
 _POST_BATCH_CALLS = "v6:post_batch_provider_calls:"
+_POST_BATCH_PRIMARY_CALLS = "v6:post_batch_primary_calls:"
 _POST_BATCH_COST_WITNESSES = {
     f"{_POST_BATCH_CALLS}{n}": n
     for n in range(RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING + 1)
@@ -1481,6 +1534,19 @@ def _retained_post_batch_cost(
     collected: _CollectedLedger, operation_id: str
 ) -> tuple[int, bool]:
     charges: dict[tuple[str, str], int] = {}
+    primary_charges: dict[tuple[str, str], int] = {}
+    plans: tuple[BatchPlanRecord | BatchPlanManifestRecord, ...] = (
+        *collected.batch_plans,
+        *collected.batch_plan_manifests,
+    )
+    primary_limit = min(
+        (
+            plan.max_provider_calls
+            for plan in plans
+            if plan.operation_id == operation_id and plan.primary_call_budget
+        ),
+        default=None,
+    )
     unknown = False
     results: tuple[UnresolvedResultRecord | ResultManifestRecord, ...] = (
         *collected.unresolved_results,
@@ -1506,6 +1572,9 @@ def _retained_post_batch_cost(
             ) or any(
                 r.operation_id == operation_id for r in collected.batch_plan_manifests
             )
+            if primary_limit is not None:
+                unknown = True
+                continue
             if isinstance(record, UnresolvedResultRecord):
                 has_v6_rows = bool(record.findings_payload) and all(
                     isinstance(row, Mapping)
@@ -1528,13 +1597,40 @@ def _retained_post_batch_cost(
                 # A legacy partition root alone cannot prove there were no prior findings.
                 unknown |= has_batch_plan
             continue
-        if len(tags) != 1 or tags[0] not in _POST_BATCH_COST_WITNESSES:
-            unknown = True
-            continue
         # Inline records and partition roots represent the same logical result.
         # Their IDs differ only by the storage prefix. Identical copies are not spend.
         key = (record.pr_head_sha, record.record_id.partition(":")[2])
-        count = _POST_BATCH_COST_WITNESSES[tags[0]]
+        if primary_limit is not None:
+            primary_tags = [
+                tag.removeprefix(_POST_BATCH_PRIMARY_CALLS)
+                for tag in record.required_evidence_digests
+                if tag.startswith(_POST_BATCH_PRIMARY_CALLS)
+            ]
+            raw_total = tags[0].removeprefix(_POST_BATCH_CALLS)
+            if (
+                len(tags) != 1
+                or len(primary_tags) != 1
+                # Every admitted request has at least one wire byte. Use a
+                # storage bound, not a second call cap for the Decision API.
+                or len(raw_total) > len(str(MAX_TOTAL_PROMPT_BYTES))
+                or not re.fullmatch(r"0|[1-9][0-9]*", raw_total)
+                or not re.fullmatch(r"0|[1-9][0-9]?", primary_tags[0])
+            ):
+                unknown = True
+                continue
+            count = int(raw_total)
+            primary = int(primary_tags[0])
+            if not primary <= min(
+                RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING, count
+            ) or (key in primary_charges and primary_charges[key] != primary):
+                unknown = True
+                continue
+            primary_charges[key] = primary
+        else:
+            if len(tags) != 1 or tags[0] not in _POST_BATCH_COST_WITNESSES:
+                unknown = True
+                continue
+            count = _POST_BATCH_COST_WITNESSES[tags[0]]
         if key in charges and charges[key] != count:
             unknown = True
         charges[key] = max(charges.get(key, 0), count)
@@ -3210,6 +3306,7 @@ def _split_batch_plan_into_parts(
         policy_digest=plan_rec.policy_digest,
         configuration_digest=plan_rec.configuration_digest,
         max_provider_calls=plan_rec.max_provider_calls,
+        primary_call_budget=plan_rec.primary_call_budget,
         plan_sha256=plan_sha256,
         total_parts=total_parts,
         part_record_ids=tuple(part.record_id for part in parts),
@@ -7277,6 +7374,7 @@ class V6RecoveryEngine:
         model_calls_started: int = 0,
         operation_model_calls_total: int | None = None,
         operation_model_calls_unknown: bool = False,
+        primary_call_budget: bool = False,
     ) -> tuple[BatchPlanRecord | None, RecoveryHold | None]:
         """Load, reconstruct, or persist the PR-resident batch plan (inline or split)."""
 
@@ -7393,6 +7491,7 @@ class V6RecoveryEngine:
             policy_digest=context.policy_digest,
             configuration_digest=context.configuration_digest,
             max_provider_calls=context.max_provider_calls,
+            primary_call_budget=primary_call_budget,
             batches=tuple(b.to_plan_dict() for b in context.planned_batches),
             non_text_changes=context.non_text_changes,
         )
@@ -8018,6 +8117,10 @@ class V6RecoveryEngine:
                     None if op_calls_unknown else known_op_calls
                 ),
                 operation_model_calls_unknown=op_calls_unknown,
+                primary_call_budget=(
+                    context.request_window_bytes is not None
+                    and prior_window.primary_call_budget is not False
+                ),
             )
             if plan_hold is not None:
                 return (
@@ -8067,6 +8170,13 @@ class V6RecoveryEngine:
             prior_window.call_limit = min(
                 prior_window.call_limit, plan_rec.max_provider_calls
             )
+            accounting_unverified = (
+                plan_rec.primary_call_budget and context.request_window_bytes is None
+            ) or prior_window.primary_call_budget not in (
+                None,
+                plan_rec.primary_call_budget,
+            )
+            prior_window.primary_call_budget = plan_rec.primary_call_budget
             plan_sha256 = canonical_sha256(record_to_dict(plan_rec))
             plan_sha256_for_deferred = plan_sha256
             planned_by_id = {b.batch_id: b for b in context.planned_batches}
@@ -8428,9 +8538,16 @@ class V6RecoveryEngine:
                             item.batch_id: canonical_sha256(item.to_plan_dict())
                             for item in context.planned_batches
                         },
+                        primary_call_budget=plan_rec.primary_call_budget,
+                        max_provider_calls=prior_window.call_limit,
                     )
                     batch_accounting = restored_accounting or BatchAccounting(
-                        deadline_ms, BatchUsage()
+                        deadline_ms,
+                        BatchUsage(
+                            decision_api_calls=0
+                            if plan_rec.primary_call_budget
+                            else None
+                        ),
                     )
                     if restored_accounting is not None:
                         deadline_ms = restored_accounting.deadline_ms
@@ -8649,13 +8766,18 @@ class V6RecoveryEngine:
                         ),
                     )
 
+                metered_calls = (
+                    batch_accounting.usage.metered_calls
+                    if batch_accounting is not None and plan_rec.primary_call_budget
+                    else used_provider_calls
+                )
                 if (
-                    used_provider_calls >= prior_window.call_limit
+                    metered_calls >= prior_window.call_limit
                     or self.now_fn() * 1000 >= deadline_ms
                 ):
                     exhaustion = (
                         "review_provider_call_budget_exhausted"
-                        if used_provider_calls >= prior_window.call_limit
+                        if metered_calls >= prior_window.call_limit
                         else "deadline_exceeded"
                     )
                     if incomplete_batches:
@@ -8720,7 +8842,9 @@ class V6RecoveryEngine:
                                 else None
                             ),
                             missing_evidence=(
-                                f"batch_budget:{used_provider_calls}/{prior_window.call_limit}",
+                                f"primary_call_budget:{metered_calls}/{prior_window.call_limit}"
+                                if plan_rec.primary_call_budget
+                                else f"batch_budget:{used_provider_calls}/{prior_window.call_limit}",
                             ),
                             model_calls_started=calls_started_this_run,
                             operation_model_calls_total=known_op_calls,
@@ -9056,7 +9180,7 @@ class V6RecoveryEngine:
                         context,
                         b,
                         remaining_provider_calls=(
-                            prior_window.call_limit - used_provider_calls
+                            prior_window.call_limit - metered_calls
                         ),
                         window=BatchWindow(
                             deadline_ms,
@@ -9074,6 +9198,8 @@ class V6RecoveryEngine:
                         if batch_accounting_after is None or (
                             batch_accounting_after.usage.provider_calls
                             != batch_accounting.usage.provider_calls + batch_calls
+                            or batch_accounting_after.usage.metered_calls
+                            > prior_window.call_limit
                         ):
                             raise V6FreshAnalysisError(
                                 "v6_batch_accounting_unverified",
@@ -9097,6 +9223,8 @@ class V6RecoveryEngine:
                                 batch_accounting_after.usage.provider_calls
                                 != batch_accounting.usage.provider_calls
                                 + batch_exc.provider_calls
+                                or batch_accounting_after.usage.metered_calls
+                                > prior_window.call_limit
                             ):
                                 batch_accounting_after = None
                                 attempt_diag = "v6_batch_accounting_unverified"
@@ -9612,7 +9740,14 @@ class V6RecoveryEngine:
                     operation_model_calls_unknown=op_calls_unknown,
                 ),
             )
+        primary_only = (
+            not accounting_unverified
+            and not op_calls_unknown
+            and batch_accounting is not None
+            and batch_accounting.usage.decision_api_calls is not None
+        )
         deferred_total_calls = 0
+        deferred_primary_calls = 0
         deferred_input_bytes = 0
         deferred_output_liability = 0
         work_budgets = getattr(context.service, "work_budgets", None)
@@ -9675,6 +9810,11 @@ class V6RecoveryEngine:
                     in_window_deferred = max(
                         in_window_deferred, batch_window_calls_used
                     )
+                if primary_only:
+                    assert batch_accounting is not None
+                    # Deferred replay validates and subtracts its own already
+                    # confirmed primary charges before any further dispatch.
+                    in_window_deferred = batch_accounting.usage.metered_calls
                 remaining_deferred_calls = max(
                     0, prior_window.call_limit - in_window_deferred
                 )
@@ -9723,7 +9863,13 @@ class V6RecoveryEngine:
                 persist_part=_persist_deferred_part,
                 total_input_limit=total_input_limit,
                 total_output_limit=total_output_limit,
-                primary_usage=batch_accounting.usage if batch_accounting else None,
+                primary_usage=(
+                    batch_accounting.usage
+                    if batch_accounting
+                    and not accounting_unverified
+                    and not op_calls_unknown
+                    else None
+                ),
             )
             if deferred_outcome.new_calls > 0:
                 calls_started_this_run += deferred_outcome.new_calls
@@ -9761,12 +9907,19 @@ class V6RecoveryEngine:
                 )
             ordered_batch_results = list(deferred_outcome.batch_results)
             deferred_total_calls = deferred_outcome.total_calls
+            deferred_primary_calls = deferred_outcome.primary_calls
             deferred_input_bytes = deferred_outcome.input_bytes
             deferred_output_liability = deferred_outcome.output_liability
 
         merged_result = merge_and_admit_v6_batch_results(context, ordered_batch_results)
         assessments: dict[str, PriorFindingResolution] = {}
         verify_calls = 0
+        verify_primary_calls = 0
+        can_associate_at_primary_limit = (
+            primary_only
+            and bool(merged_result.comments)
+            and getattr(context.service, "decision_provider", None) is not None
+        )
         if (
             not accounting_unverified
             and not op_calls_unknown
@@ -9777,11 +9930,16 @@ class V6RecoveryEngine:
                 in_window_calls_used = max(
                     in_window_calls_used, batch_window_calls_used
                 )
+            if primary_only:
+                assert batch_accounting is not None
+                in_window_calls_used = (
+                    batch_accounting.usage.metered_calls + deferred_primary_calls
+                )
             remaining_verify_calls = max(
                 0, prior_window.call_limit - in_window_calls_used
             )
             verify_timeout_seconds: float | None = None
-            if remaining_verify_calls > 0:
+            if remaining_verify_calls > 0 or can_associate_at_primary_limit:
                 remaining_ms = verify_deadline_ms - int(self.now_fn() * 1000)
                 if remaining_ms <= 0:
                     remaining_verify_calls = 0
@@ -9801,10 +9959,11 @@ class V6RecoveryEngine:
                 )
                 if total_input_limit == 0 or total_output_limit == 0:
                     remaining_verify_calls = 0
+                    verify_timeout_seconds = None
                 service_budget = getattr(context.service, "budget", None)
                 if (
                     context.prior_findings
-                    and remaining_verify_calls > 0
+                    and (remaining_verify_calls > 0 or can_associate_at_primary_limit)
                     and verify_timeout_seconds is not None
                     and isinstance(service_budget, ResourceBudget)
                 ):
@@ -9819,12 +9978,16 @@ class V6RecoveryEngine:
                     verification_tracker.request_window_bytes = (
                         context.request_window_bytes
                     )
+                    verification_tracker.count_decision_api_against_call_limit = (
+                        not primary_only
+                    )
                     claim = {
                         "kind": "packed-carried-finding-intent-v1",
                         "input_digest": input_digest,
                         "plan_sha256": plan_sha256_for_deferred,
                         "deadline_ms": verify_deadline_ms,
                         "remaining_calls": remaining_verify_calls,
+                        **({"primary_call_budget": True} if primary_only else {}),
                         "remaining_input_bytes": total_input_limit,
                         "remaining_output_bytes": total_output_limit,
                     }
@@ -9889,6 +10052,8 @@ class V6RecoveryEngine:
                 total_input_limit=total_input_limit,
                 total_output_limit=total_output_limit,
             )
+            if verification_tracker is not None and primary_only:
+                verify_primary_calls = verification_tracker.metered_provider_calls
             if verify_calls > 0:
                 calls_started_this_run += verify_calls
                 known_op_calls += verify_calls
@@ -9914,6 +10079,11 @@ class V6RecoveryEngine:
             *raw_digests,
             f"{_POST_BATCH_CALLS}{deferred_total_calls + verify_calls}",
         )
+        if prior_window.primary_call_budget:
+            raw_digests = (
+                *raw_digests,
+                f"{_POST_BATCH_PRIMARY_CALLS}{deferred_primary_calls + verify_primary_calls}",
+            )
         findings_tuple = tuple(dict(entry) for entry in raw_findings)
         persisted_collected = replace(
             collected,

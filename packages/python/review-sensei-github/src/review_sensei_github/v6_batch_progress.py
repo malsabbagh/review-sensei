@@ -179,7 +179,7 @@ class _WindowTracker(ResourceBudgetTracker):
         return self.call_stop
 
     def admit_call(self, prompt: str) -> str | None:
-        if self.provider_calls >= self.call_stop:
+        if self.metered_provider_calls >= self.call_stop:
             return "provider_call_limit"
         return super().admit_call(prompt)
 

@@ -144,7 +144,7 @@ def _association_batches(
     for _, admitted, _ in plan_atomic_batches(context.prior_findings, admit):
         if (
             work.calls >= work.settings.max_calls
-            or work.tracker.provider_calls >= work.total_call_limit
+            or work.call_limit_reached(decision_api=True)
             or work.remaining_seconds() <= 0
         ):
             break
@@ -200,7 +200,10 @@ def assess_associations(
         or not settings.model
         or (provider.name, provider.model) != (settings.provider, settings.model)
         or settings.model == context.model_name
-        or remaining_calls <= 0
+        or (
+            remaining_calls <= 0
+            and (tracker is None or tracker.count_decision_api_against_call_limit)
+        )
         or timeout_seconds <= 0
     ):
         return retained, 0
@@ -216,7 +219,8 @@ def assess_associations(
         tracker,
         settings,
         min(
-            tracker.provider_calls + remaining_calls, tracker.budget.max_provider_calls
+            tracker.metered_provider_calls + remaining_calls,
+            tracker.budget.max_provider_calls,
         ),
         total_input_limit=total_input_limit,
         total_output_limit=total_output_limit,
@@ -257,9 +261,8 @@ def assess_associations(
     links: dict[str, list[PriorFindingResolution]] = defaultdict(list)
     claimed = Counter[str]()
     for comment in result.comments:
-        if (
-            work.calls >= settings.max_calls
-            or work.tracker.provider_calls >= work.total_call_limit
+        if work.calls >= settings.max_calls or work.call_limit_reached(
+            decision_api=True
         ):
             break
         new_id = finding_instance_fingerprint(comment)

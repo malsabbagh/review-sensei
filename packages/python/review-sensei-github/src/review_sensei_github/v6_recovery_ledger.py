@@ -20,6 +20,7 @@ from types import MappingProxyType
 from typing import Any, TypeAlias
 
 from review_sensei.errors import ReviewInputError
+from review_sensei.outcomes import RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING
 from review_sensei.review_decision_receipt import canonical_decision_receipt
 
 from .v6_batch_usage import BatchAccounting
@@ -787,6 +788,7 @@ class BatchPlanRecord:
     batches: tuple[Mapping[str, Any], ...]
     non_text_changes: tuple[Mapping[str, Any], ...] = ()
     schema: str = BATCH_PLAN_SCHEMA
+    primary_call_budget: bool = False
 
     def __post_init__(self) -> None:
         if self.schema != BATCH_PLAN_SCHEMA:
@@ -805,6 +807,13 @@ class BatchPlanRecord:
         _require_strict_int(
             self.max_provider_calls, name="max_provider_calls", minimum=1
         )
+        if type(self.primary_call_budget) is not bool or (
+            self.primary_call_budget
+            and self.max_provider_calls > RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING
+        ):
+            raise ReviewInputError(
+                "invalid primary call budget", diagnostic="v6_invalid_ledger_field"
+            )
 
         if not isinstance(self.batches, Sequence) or isinstance(
             self.batches, (str, bytes, bytearray)
@@ -960,6 +969,7 @@ class BatchPlanManifestRecord:
     part_sha256s: tuple[str, ...]
     batch_count: int
     schema: str = BATCH_PLAN_MANIFEST_SCHEMA
+    primary_call_budget: bool = False
 
     def __post_init__(self) -> None:
         if self.schema != BATCH_PLAN_MANIFEST_SCHEMA:
@@ -978,6 +988,13 @@ class BatchPlanManifestRecord:
         _require_strict_int(
             self.max_provider_calls, name="max_provider_calls", minimum=1
         )
+        if type(self.primary_call_budget) is not bool or (
+            self.primary_call_budget
+            and self.max_provider_calls > RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING
+        ):
+            raise ReviewInputError(
+                "invalid primary call budget", diagnostic="v6_invalid_ledger_field"
+            )
         _require_sha256_64(self.plan_sha256, name="plan_sha256")
         total = _require_strict_int(self.total_parts, name="total_parts", minimum=1)
         if (
@@ -1703,6 +1720,7 @@ def record_to_dict(record: V6LedgerRecord) -> dict[str, Any]:
             "policy_digest": record.policy_digest,
             "configuration_digest": record.configuration_digest,
             "max_provider_calls": record.max_provider_calls,
+            **({"primary_call_budget": True} if record.primary_call_budget else {}),
             "batches": _to_json_compatible(record.batches),
             "non_text_changes": _to_json_compatible(record.non_text_changes),
         }
@@ -1730,6 +1748,7 @@ def record_to_dict(record: V6LedgerRecord) -> dict[str, Any]:
             "policy_digest": record.policy_digest,
             "configuration_digest": record.configuration_digest,
             "max_provider_calls": record.max_provider_calls,
+            **({"primary_call_budget": True} if record.primary_call_budget else {}),
             "plan_sha256": record.plan_sha256,
             "total_parts": record.total_parts,
             "part_record_ids": list(record.part_record_ids),
@@ -2258,7 +2277,10 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 "batches",
                 "non_text_changes",
             }
-            if set(payload.keys()) != expected_keys:
+            if set(payload) - {"primary_call_budget"} != expected_keys or (
+                "primary_call_budget" in payload
+                and payload["primary_call_budget"] is not True
+            ):
                 raise V6LedgerIntegrityError(
                     "BatchPlanRecord has unexpected or missing keys",
                     diagnostic="v6_malformed_marker",
@@ -2292,6 +2314,7 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                     payload, "configuration_digest"
                 ),
                 max_provider_calls=_require_mapping_int(payload, "max_provider_calls"),
+                primary_call_budget=payload.get("primary_call_budget") is True,
                 batches=tuple(raw_batches),
                 non_text_changes=tuple(raw_non_text),
             )
@@ -2349,7 +2372,10 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 "part_sha256s",
                 "batch_count",
             }
-            if set(payload.keys()) != expected_keys:
+            if set(payload) - {"primary_call_budget"} != expected_keys or (
+                "primary_call_budget" in payload
+                and payload["primary_call_budget"] is not True
+            ):
                 raise V6LedgerIntegrityError(
                     "BatchPlanManifestRecord has unexpected or missing keys",
                     diagnostic="v6_malformed_marker",
@@ -2383,6 +2409,7 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                     payload, "configuration_digest"
                 ),
                 max_provider_calls=_require_mapping_int(payload, "max_provider_calls"),
+                primary_call_budget=payload.get("primary_call_budget") is True,
                 plan_sha256=_require_mapping_str(payload, "plan_sha256"),
                 total_parts=_require_mapping_int(payload, "total_parts"),
                 part_record_ids=tuple(raw_part_ids),

@@ -174,7 +174,7 @@ def _budget_stop(work: DecisionExecution) -> DecisionReason | None:
         return DecisionReason.DEADLINE
     if (
         work.calls >= work.settings.max_calls
-        or work.tracker.provider_calls >= work.total_call_limit
+        or work.call_limit_reached(decision_api=False)
         or work.remaining_input_bytes() <= 0
         or work.remaining_response_bytes() <= 0
         or work._output_bound_exceeded

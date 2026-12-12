@@ -927,6 +927,16 @@ class ResourceBudgetTracker:
     discovery_subdivision_remaining: int | None = field(default=None, init=False)
     # Unresolved response allowances share the same lifetime as observed bytes.
     response_bytes_reserved: int = field(default=0, init=False)
+    # Hosts opt in only after binding this mode into the original operation.
+    # Actual Decision API transport is counted but is not an LLM-cap debit.
+    count_decision_api_against_call_limit: bool = field(default=True, init=False)
+    decision_api_calls: int = field(default=0, init=False)
+
+    @property
+    def metered_provider_calls(self) -> int:
+        return self.provider_calls - (
+            0 if self.count_decision_api_against_call_limit else self.decision_api_calls
+        )
 
     def __post_init__(self) -> None:
         self.started = self.monotonic()
@@ -955,9 +965,21 @@ class ResourceBudgetTracker:
     def admit_call(self, prompt: str) -> str | None:
         """Return a diagnostic token when a provider call cannot start."""
 
+        return self._admit_call(
+            prompt,
+            call_limit_reached=self.metered_provider_calls
+            >= self.budget.max_provider_calls,
+        )
+
+    def admit_decision_api_call(self, prompt: str) -> str | None:
+        if self.count_decision_api_against_call_limit:
+            return self.admit_call(prompt)
+        return self._admit_call(prompt, call_limit_reached=False)
+
+    def _admit_call(self, prompt: str, *, call_limit_reached: bool) -> str | None:
         if self.elapsed_ms() >= self.budget.timeout_ms:
             return "deadline_exceeded"
-        if self.provider_calls >= self.budget.max_provider_calls:
+        if call_limit_reached:
             return "provider_call_limit"
         size = utf8_size(prompt, label="review prompt")
         if size > self.budget.max_prompt_bytes:
