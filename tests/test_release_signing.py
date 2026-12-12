@@ -298,6 +298,10 @@ class SigningOperationTests(unittest.TestCase):
                 raise SIGN.SigningCommandError(
                     f"{operation.value} failed with exit code 9; private diagnostics withheld"
                 )
+            if operation is SIGN.Operation.READ_TAG:
+                self.assertIn("--verify", args)
+                self.assertTrue(args[-1].endswith("^{tag}"))
+                return TAG_OBJECT + "\n"
             if "--list-secret-keys" in args:
                 fingerprint = "D" * 40 if bad_key else FINGERPRINT
                 return f"fpr:::::::::{fingerprint}:\nuid:::::::::ReviewSensei Release Marshal <{EMAIL}>:\n"

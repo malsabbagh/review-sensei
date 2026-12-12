@@ -260,6 +260,51 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(self.main.call_count, 2)
         self.assertEqual(self.tag.call_count, 2)
 
+    def test_writer_entry_keeps_key_and_passphrase_out_of_ambient_processes(self):
+        payload = self.directory / "event.json"
+        payload.write_text(json.dumps(event_payload()), encoding="utf-8")
+        secrets = dict(
+            zip(
+                source.signer.SIGNING_SECRET_NAMES,
+                ("synthetic-key", "synthetic-password"),
+                strict=True,
+            )
+        )
+
+        def writer(root, selected, old, previous, environ, *, signing_secrets):
+            self.assertEqual((selected, old, previous), (RUN, OLD_TAG, BEFORE))
+            self.assertEqual(signing_secrets, secrets)
+            self.assertTrue(secrets.keys().isdisjoint(os.environ))
+            self.assertTrue(secrets.keys().isdisjoint(environ))
+            return {"status": "already-current"}
+
+        with (
+            patch.dict(
+                os.environ,
+                {**env(), **secrets, "GITHUB_EVENT_PATH": str(payload)},
+                clear=True,
+            ),
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "source",
+                    "promote",
+                    "--root",
+                    str(self.directory),
+                    "--old-object",
+                    OLD_TAG,
+                    "--old-source",
+                    BEFORE,
+                ],
+            ),
+            patch.object(source, "promote", side_effect=writer) as called,
+            patch.object(sys.stdout, "write") as output,
+        ):
+            self.assertEqual(source.main(), 0)
+        called.assert_called_once()
+        self.assertNotIn("synthetic", "".join(c.args[0] for c in output.call_args_list))
+
     def test_installed_step_receipt_from_another_attempt_is_refused(self):
         self.candidate.return_value["installed_ci"]["attempt"] = RUN.run_attempt - 1
         with self.assertRaisesRegex(source.Refused, "does not bind"):
@@ -338,7 +383,8 @@ class PromotionTests(unittest.TestCase):
         self.generated = [("v6", NEW_TAG)]
 
         @contextmanager
-        def signing(root, revision, tags, fingerprint, email):
+        def signing(root, revision, tags, fingerprint, email, *, signing_secrets):
+            self.assertEqual(signing_secrets, {})
             self.assertEqual(
                 (root, revision, fingerprint), (self.directory, CANDIDATE, FINGERPRINT)
             )

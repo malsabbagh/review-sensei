@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -234,7 +235,13 @@ def leased_push(root: Path, tag_object: str, old: str, env: dict[str, str]) -> N
 
 
 def promote(
-    root: Path, selected: SourceRun, old: str, previous: str, environ: dict[str, str]
+    root: Path,
+    selected: SourceRun,
+    old: str,
+    previous: str,
+    environ: dict[str, str],
+    *,
+    signing_secrets: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     if environ.get(ACTIVATE) != "true":
         raise Refused("automatic bare v6 promotion is disabled")
@@ -272,6 +279,7 @@ def promote(
         [(TAG, f"ReviewSensei v6 source {selected.source}")],
         fingerprint,
         email,
+        signing_secrets={} if signing_secrets is None else signing_secrets,
     ) as (child_env, tags):
         if len(tags) != 1 or tags[0][0] != TAG:
             raise Refused("the local signer returned an unexpected tag")
@@ -301,6 +309,11 @@ def main() -> int:
     publish.add_argument("--old-object", required=True)
     publish.add_argument("--old-source", required=True)
     args = parser.parse_args()
+    # GitHub provides these to the signing step. Keep them out of every
+    # incidental Git/gh subprocess, including authority checks before signing.
+    signing_secrets = {
+        key: os.environ.pop(key, "") for key in signer.SIGNING_SECRET_NAMES
+    }
     env = dict(os.environ)
     try:
         selected = load_event(env)
@@ -314,7 +327,12 @@ def main() -> int:
                     handle.write(f"old_source={result['old_source']}\n")
         else:
             result = promote(
-                args.root.resolve(), selected, args.old_object, args.old_source, env
+                args.root.resolve(),
+                selected,
+                args.old_object,
+                args.old_source,
+                env,
+                signing_secrets=signing_secrets,
             )
     except (
         ValueError,

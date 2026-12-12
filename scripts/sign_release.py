@@ -10,7 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
@@ -22,12 +22,14 @@ import release_docs_bot as bot
 from sync_release_docs import git
 
 OWNER_ID = 13791232
+SIGNING_SECRET_NAMES = ("RELEASE_SIGNING_PRIVATE_KEY", "RELEASE_SIGNING_PASSPHRASE")
 
 
 class Operation(Enum):
     IMPORT_KEY = "gpg import dedicated key"
     LIST_KEYS = "gpg list dedicated keys"
     SIGN_TAG = "git sign release tag"
+    READ_TAG = "git read local signed tag object"
     STOP_AGENT = "gpgconf stop signing agent"
     DELETE_TAG = "git delete local release tag"
 
@@ -165,17 +167,17 @@ def local_signed_tags(
     selected: list[tuple[str, str]],
     fingerprint: str,
     email: str,
+    *,
+    signing_secrets: Mapping[str, str] | None = None,
 ) -> Iterator[tuple[dict[str, str], list[tuple[str, str]]]]:
     """Create and verify local annotations; callers retain all remote authority."""
     with signing_home() as home:
         home.chmod(0o700)
         key = home / "key.asc"
         password = home / "passphrase"
-        for path, variable in (
-            (key, "RELEASE_SIGNING_PRIVATE_KEY"),
-            (password, "RELEASE_SIGNING_PASSPHRASE"),
-        ):
-            value = os.environ.get(variable, "")
+        secrets = os.environ if signing_secrets is None else signing_secrets
+        for path, variable in zip((key, password), SIGNING_SECRET_NAMES, strict=True):
+            value = secrets.get(variable, "")
             if not value:
                 raise ValueError("dedicated signing secret is missing")
             with open(
@@ -185,8 +187,7 @@ def local_signed_tags(
         env = {
             key: value
             for key, value in os.environ.items()
-            if key not in {"RELEASE_SIGNING_PRIVATE_KEY", "RELEASE_SIGNING_PASSPHRASE"}
-            and not key.startswith("GIT_CONFIG_")
+            if key not in SIGNING_SECRET_NAMES and not key.startswith("GIT_CONFIG_")
         }
         env.update(
             GNUPGHOME=str(home), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull
@@ -247,9 +248,15 @@ def local_signed_tags(
                     env=env,
                 )
                 created.append(tag)
-                tag_object = git(root, "rev-parse", f"refs/tags/{tag}")
+                tag_object = run(
+                    [*command, "rev-parse", "--verify", f"refs/tags/{tag}^{{tag}}"],
+                    operation=Operation.READ_TAG,
+                    env=env,
+                ).strip()
+                if not docs.SHA.fullmatch(tag_object):
+                    raise ValueError("invalid local signed tag object identity")
                 verified = subprocess.run(
-                    [*command, "verify-tag", "--raw", tag],
+                    [*command, "verify-tag", "--raw", tag_object],
                     env=env,
                     capture_output=True,
                     text=True,
