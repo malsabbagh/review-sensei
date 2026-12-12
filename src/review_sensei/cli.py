@@ -4299,7 +4299,21 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
             if run.error is not None:
                 cleanup_analysis_error(run.error, charge_failed_attempt=True)
             else:
-                cleanup_analysis_reservation(charge_failed_attempt=True)
+                try:
+                    cleanup_analysis_reservation(charge_failed_attempt=True)
+                except (OSError, ValueError, ReviewSenseiError) as cleanup_error:
+                    if run.outcome.status != "budget_exhausted":
+                        raise
+                    # A bounded stop has no run.error. Retain the review()
+                    # budget classification and the separate cleanup refusal,
+                    # then emit the original non-success outcome below.
+                    _notify_cli_failure(
+                        ReviewInputError("resource budget exhausted"), cleanup_error
+                    )
+                    _print_cli_error(
+                        "review-sensei: analysis reservation cleanup failed: kind="
+                        + _exception_kind(cleanup_error)
+                    )
         outcome = replace(
             run.outcome,
             base_sha=resolved_base_sha,

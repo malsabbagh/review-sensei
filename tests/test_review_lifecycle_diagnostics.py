@@ -204,6 +204,32 @@ assert 'review_sensei.cli' not in sys.modules
             # independent cleanup refusal instead of treating it as settled.
             self.assertEqual(value["cleanup_exception_kind"], "input_or_protocol")
 
+    def test_cleanup_refusal_does_not_displace_exhausted_output_budget(self):
+        from review_sensei.budgets import MAX_TOTAL_OUTPUT_BYTES
+
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = EntryFixture(directory)
+            path = fixture.root / "outcome.json"
+            fixture.extra_core_args = ("--outcome", str(path))
+            # A real response, not an adapter exception. The invalid summary
+            # uses the whole allowance, so a correction must never dispatch.
+            overhead = len(json.dumps({"summary": [""], "comments": []}))
+            fixture.provider_summary = ["x" * (MAX_TOTAL_OUTPUT_BYTES - overhead)]
+            self.assertEqual(fixture.invoke(), 1, fixture.error)
+            self.assertEqual(fixture.provider_calls, 1)
+            self.assertIn("budget_exhausted: output_budget", fixture.error)
+            self.assertIn("cleanup failed: kind=input_or_protocol", fixture.error)
+            report = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "budget_exhausted")
+            self.assertEqual(report["diagnostic"], "output_budget")
+            self.assertEqual(report["response_bytes"], MAX_TOTAL_OUTPUT_BYTES)
+            self.assertEqual(report["provider_calls"], 1)
+            value = outcome(self, fixture.error)
+            self.assertEqual(value["primary_exception_kind"], "input_or_protocol")
+            self.assertEqual(value["cleanup_exception_kind"], "input_or_protocol")
+            self.assertIsNone(value["publication"])
+            self.assertIsNone(fixture.accounted.accounting.terminal_transaction)
+
     def test_classification_observer_failure_and_fallback_preserve_original(self):
         from review_sensei_github import review_lifecycle_diagnostics as diagnostic
 
