@@ -66,6 +66,8 @@ class ReviewWorkBudgetTests(unittest.TestCase):
         effective = budgets.effective(
             limits=ReviewLimits(), resource=ResourceBudget.create(), mode="reassessment"
         )
+        self.assertEqual(budgets.batch_diff_bytes, MIN_PROMPT_BYTES)
+        self.assertEqual(effective.batch_diff_bytes, MIN_PROMPT_BYTES)
         self.assertEqual(effective.batch_prompt_bytes, MIN_PROMPT_BYTES)
         self.assertEqual(effective.batch_output_bytes, 16 * 1024)
         self.assertFalse(effective.provider_qualified)

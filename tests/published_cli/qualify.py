@@ -30,7 +30,7 @@ NUMERIC = {
     "advanced.context.symbol_context.max_bytes": (131072, 131072, "int"),
     "advanced.context.symbol_context.max_depth": (1, 1, "int"),
     "advanced.resources.timeout_seconds": (900, 3600, "float"),
-    "advanced.review_work.batch_diff_bytes": (131072, 1048576, "int"),
+    "advanced.review_work.batch_diff_bytes": (262144, 1048576, "int"),
     "advanced.review_work.batch_prompt_bytes": (262144, 4194304, "int"),
     "advanced.review_work.max_total_prompt_bytes": (2097152, 2097152, "int"),
     "advanced.review_work.max_total_output_bytes": (1048576, 1048576, "int"),

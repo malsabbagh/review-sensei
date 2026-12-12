@@ -261,7 +261,7 @@ sequenceDiagram
     Note over Host,GitHub: 512 KiB response<br/> 1,000 items<br/> at most 64 reads / 60 s
     Host->>Planner: Pending finding requirements and shared run budget
     Planner->>Planner: Pack complete path groups and serialize actual prompts
-    Note over Planner: Preferred diff 128 KiB<br/> prompt 256 KiB default
+    Note over Planner: Preferred diff 256 KiB<br/> prompt 256 KiB default
     loop Admitted batches within 8 total dispatches and 600 s
         Planner->>Model: Dedicated assessment prompt<br/> normally at most 4 findings
         Model-->>Planner: Decisions and citations<br/> response at most 16 KiB
@@ -363,7 +363,7 @@ library-tightenable, not repository YAML knobs.
 | Orchestrated total change | 8 MiB, 400,000 lines, 4,000 files, 40,000 hunks; 8 chunks/calls | `TotalWorkBudget`, downward only; direct CLI `--orchestrate-large-changes` or unified mode enables routing, without raising ceilings |
 | Core prompt / raw provider response | Public 4 MiB / 1 MiB | Library downward only; default `ResourceBudget` admits 1 MiB prompt and 1 MiB output per call |
 | Run resources | 8 dispatches; 2 transport retries; 2 structural retries; 600,000 ms | Shared tracked allowance; ordinary stage allows at most 2 output attempts; provider errors/budget exhaustion do not imply clean review |
-| Unified preferred batch / totals | 128 KiB diff, 256 KiB prompt; 2 MiB total prompt, 1 MiB total output | `advanced.review_work.*` targets, bounded by public/resource/provider admission |
+| Unified preferred batch / totals | 256 KiB diff, 256 KiB prompt; 2 MiB total prompt, 1 MiB total output | `advanced.review_work.*` targets, bounded by public/resource/provider admission |
 | Unified unqualified prompt | 256 KiB for discovery/reassessment | `batch_prompt_bytes` may change it; YAML cannot qualify a model |
 | Unified reassessment response / packing | 16 KiB; normally 4 findings per batch | Fixed response ceiling; output token reservation can reduce packing below 4 |
 | Result | 250 deduplicated comments, 16 KiB each; summary 32 KiB; serialized result 2 MiB | `ReviewLimits`, downward only; aggregate failure stops further stages |
@@ -465,7 +465,7 @@ content or environment interpolation.
 | `advanced.egress` | `allow_data_egress` | Parsed default false; **normal inference does not consume this YAML field**. Explicit endpoint/profile gates still apply |
 | `advanced.large_changes` | `orchestrate` | Parsed default false; **normal CLI requires `--orchestrate-large-changes` or unified mode**, not this YAML value |
 | `advanced.resources` | `timeout_seconds`, `max_provider_calls`, `review_deadline_seconds` | Backend timeout. The call limit defaults to 8 in both the direct CLI and hosted v6, with a ceiling of 64. New packed v6 plans limit LLM calls, including fallback verification. Decision API calls still share bytes and deadline. The direct normal/reply CLI applies the combined YAML call cap only in unified routes and raises the chunk cap to match. Whole-review deadline defaults to 600 seconds, ceiling 1,800, planning included |
-| `advanced.review_work` | `mode`, `batch_diff_bytes`, `batch_prompt_bytes`, `max_total_prompt_bytes`, `max_total_output_bytes` | `legacy`, 131072, 262144, 2097152, 1048576 |
+| `advanced.review_work` | `mode`, `batch_diff_bytes`, `batch_prompt_bytes`, `max_total_prompt_bytes`, `max_total_output_bytes` | `legacy`, 262144, 262144, 2097152, 1048576 |
 
 Packaged backend defaults (not this repository's explicit YAML selection):
 
