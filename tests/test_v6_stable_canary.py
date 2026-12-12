@@ -103,6 +103,22 @@ class StableCanaryTests(unittest.TestCase):
     def test_exact_case(self):
         self.assertEqual(self.check(documents())["review_id"], 57)
 
+    def test_exact_required_fix_case_keeps_the_same_app_verdict(self):
+        data = documents()
+        file = data["pulls/10/files?per_page=2"][0]
+        file["patch"] = file["patch"].replace("3600", "60")
+        data["pulls/10/reviews?per_page=100"][0]["state"] = "CHANGES_REQUESTED"
+        with (
+            patch.object(canary, "api", side_effect=data.__getitem__),
+            patch.object(canary, "read_run_receipt", return_value=RECEIPT),
+        ):
+            result = canary.verify_case(
+                10, 41, "CHANGES_REQUESTED", RECEIPT, TAG, TAG_OBJECT, 60
+            )
+        self.assertEqual(
+            (result["state"], result["review_id"]), ("CHANGES_REQUESTED", 57)
+        )
+
     def test_annotated_workflow_tag_is_not_the_peeled_commit(self):
         data = documents()
         data["actions/runs/41"]["referenced_workflows"][0]["sha"] = TAG_OBJECT
@@ -160,6 +176,48 @@ class StableCanaryTests(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "run changed"),
         ):
             canary.verify_case(10, 41, "APPROVED", RECEIPT, TAG, TAG_OBJECT, 3600)
+
+    def test_native_verdict_changed_with_same_head_and_run_is_rejected(self):
+        endpoint = "pulls/10/reviews?per_page=100"
+        for updated, error in (
+            ({"state": "DISMISSED"}, "verdict"),
+            ({"id": 58}, "App review changed"),
+            ({"submitted_at": "2026-12-11T10:02:00Z"}, "App review changed"),
+        ):
+            with self.subTest(updated=updated):
+                data = documents()
+                snapshots = iter(([review()], [{**review(), **updated}]))
+
+                def api(path):
+                    return next(snapshots) if path == endpoint else data[path]
+
+                with (
+                    patch.object(canary, "api", side_effect=api),
+                    patch.object(canary, "read_run_receipt", return_value=RECEIPT),
+                    self.assertRaisesRegex(ValueError, error),
+                ):
+                    canary.verify_case(
+                        10, 41, "APPROVED", RECEIPT, TAG, TAG_OBJECT, 3600
+                    )
+
+    def test_pr_becoming_unready_with_same_head_and_run_is_rejected(self):
+        for updated in ({"draft": True}, {"state": "closed"}):
+            with self.subTest(updated=updated):
+                data = documents()
+                original = data["pulls/10"]
+                snapshots = iter((original, {**original, **updated}))
+
+                def api(path):
+                    return next(snapshots) if path == "pulls/10" else data[path]
+
+                with (
+                    patch.object(canary, "api", side_effect=api),
+                    patch.object(canary, "read_run_receipt", return_value=RECEIPT),
+                    self.assertRaisesRegex(ValueError, "ready same-repository"),
+                ):
+                    canary.verify_case(
+                        10, 41, "APPROVED", RECEIPT, TAG, TAG_OBJECT, 3600
+                    )
 
     def test_duplicate_prs_or_runs_are_ineligible(self):
         for args in [(10, 41, 11, 41), (10, 41, 10, 42)]:

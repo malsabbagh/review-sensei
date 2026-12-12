@@ -60,7 +60,7 @@ def validate_native_review(reviews, sha, expected, started, completed):
         <= github_time(completed)
     ):
         raise ValueError("canary verdict is wrong, incomplete, or from another run")
-    return review["id"]
+    return review["id"], review["submitted_at"]
 
 
 def validate_caller(run, source, tag, tag_object):
@@ -107,8 +107,7 @@ def read_run_receipt(run):
         return json.loads(path.read_bytes())
 
 
-def verify_case(pr_number, run_id, expected, receipt, tag, tag_object, multiplier):
-    pr = api(f"pulls/{pr_number}")
+def ready_pr_head(pr):
     head = pr["head"]["sha"]
     if (
         not SHA.fullmatch(head)
@@ -119,6 +118,12 @@ def verify_case(pr_number, run_id, expected, receipt, tag, tag_object, multiplie
         or pr.get("state") != "open"
     ):
         raise ValueError("expected a ready same-repository synthetic canary PR")
+    return head
+
+
+def verify_case(pr_number, run_id, expected, receipt, tag, tag_object, multiplier):
+    pr_path = f"pulls/{pr_number}"
+    head = ready_pr_head(api(pr_path))
     files = api(f"pulls/{pr_number}/files?per_page=2")
     if len(files) != 1 or files[0].get("filename") != "duration.py":
         raise ValueError("canary case must change only its synthetic duration fixture")
@@ -157,9 +162,9 @@ def verify_case(pr_number, run_id, expected, receipt, tag, tag_object, multiplie
     workflow_sha = validate_caller(run, receipt["source"], tag, tag_object)
     if read_run_receipt(run) != receipt:
         raise ValueError("canary package provenance differs from qualified publication")
-    reviews = api(f"pulls/{pr_number}/reviews?per_page=100")
-    review_id = validate_native_review(
-        reviews, head, expected, run["run_started_at"], run["updated_at"]
+    reviews_path = f"{pr_path}/reviews?per_page=100"
+    original_review = validate_native_review(
+        api(reviews_path), head, expected, run["run_started_at"], run["updated_at"]
     )
     current = api(f"actions/runs/{run_id}")
     if any(
@@ -179,13 +184,20 @@ def verify_case(pr_number, run_id, expected, receipt, tag, tag_object, multiplie
         )
     ):
         raise ValueError("canary run changed while qualifying")
-    if api(f"pulls/{pr_number}")["head"]["sha"] != head:
+    if ready_pr_head(api(pr_path)) != head:
         raise ValueError("canary PR head changed while qualifying")
+    # PR readiness and a native App review can change independently of the
+    # completed Actions run, even when the PR commit remains the same.
+    current_review = validate_native_review(
+        api(reviews_path), head, expected, run["run_started_at"], run["updated_at"]
+    )
+    if current_review != original_review:
+        raise ValueError("canary App review changed while qualifying")
     return {
         "pr": pr_number,
         "head": head,
         "state": expected,
-        "review_id": review_id,
+        "review_id": current_review[0],
         "run": run_id,
         "attempt": run["run_attempt"],
         "workflow_sha": workflow_sha,
