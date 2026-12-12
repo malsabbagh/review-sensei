@@ -1,0 +1,38 @@
+{
+  "schema_version": "1.0",
+  "diff_sha256": "be23179030b3076d359f64ac5e77d6fa21439597e3610a728251e80cfff19727",
+  "paths": [
+    "item.txt",
+    "new-test.txt",
+    "old-note.txt",
+    "release notes.txt",
+    "caf\u00e9.txt"
+  ],
+  "hunks": [
+    {
+      "index": 1,
+      "path": "item.txt"
+    },
+    {
+      "index": 2,
+      "path": "item.txt"
+    },
+    {
+      "index": 3,
+      "path": "new-test.txt"
+    },
+    {
+      "index": 4,
+      "path": "old-note.txt"
+    },
+    {
+      "index": 5,
+      "path": "release notes.txt"
+    },
+    {
+      "index": 6,
+      "path": "caf\u00e9.txt"
+    }
+  ],
+  "raw_diff": "must-not-be-present"
+}

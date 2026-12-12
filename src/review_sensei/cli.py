@@ -1653,6 +1653,11 @@ def _plan_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--diff", type=Path)
     parser.add_argument(
+        "--diff-inventory-only",
+        action="store_true",
+        help="Emit only the exact original text diff inventory. Requires --diff and --json.",
+    )
+    parser.add_argument(
         "--repository",
         help="PR repository identity used when displaying --session-ledger",
     )
@@ -2042,8 +2047,45 @@ def _run_doctor_command(arguments: list[str]) -> int:
 
 
 def _run_plan_command(arguments: list[str]) -> int:
-    args = _plan_parser().parse_args(arguments)
+    parser = _plan_parser()
+    args = parser.parse_args(arguments)
     try:
+        if args.diff_inventory_only:
+            from .diff_inventory import build_diff_inventory
+
+            if args.diff is None or not args.as_json:
+                raise ReviewInputError(
+                    "--diff-inventory-only requires --diff and --json"
+                )
+            if any(
+                value != parser.get_default(name)
+                for name, value in vars(args).items()
+                if name not in {"diff_inventory_only", "diff", "as_json"}
+            ):
+                raise ReviewInputError(
+                    "--diff-inventory-only accepts only --diff and --json"
+                )
+            inventory_diff = read_bounded_utf8(
+                args.diff,
+                maximum=DEFAULT_REVIEW_LIMITS.max_diff_bytes,
+                label="diff",
+            )
+            output = (
+                json.dumps(
+                    build_diff_inventory(inventory_diff),
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                + "\n"
+            )
+            if len(output.encode("utf-8")) > min(
+                DEFAULT_REVIEW_LIMITS.max_diff_bytes,
+                DEFAULT_REVIEW_LIMITS.max_result_bytes,
+            ):
+                raise ReviewInputError("diff inventory exceeds the result size limit")
+            sys.stdout.write(output)
+            return 0
+
         from .diagnostics import build_plan, render_diagnostic
 
         diff = (
