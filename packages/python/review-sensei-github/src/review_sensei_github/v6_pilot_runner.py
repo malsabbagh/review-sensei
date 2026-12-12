@@ -19,7 +19,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
-from review_sensei.configuration import default_configuration
+from review_sensei.configuration import ProductConfiguration, default_configuration
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
 from review_sensei.hosted import plan_hosted_execution
 
@@ -1031,6 +1031,7 @@ class V6PilotRunner:
         request: RecoveryRequest,
         expected_app_id: int | None,
         current_binding: V6ReviewBinding,
+        configuration: ProductConfiguration,
         owner_comment_id: int | None = None,
         verify_post_write: Callable[[str, str, str], None] | None = None,
     ) -> tuple[
@@ -1139,7 +1140,48 @@ class V6PilotRunner:
                     current_binding=current_binding,
                 )
                 if cmd_result.action == "verify" and review_payloads:
-                    complete = review_payloads[0].get("review_status") == "complete"
+                    saved = review_payloads[0]
+                    complete = saved.get("review_status") == "complete"
+                    decision = saved.get("decision_pass")
+                    state = cmd_result.updated_state
+                    if (
+                        saved.get("review_status") == "partial"
+                        and isinstance(decision, Mapping)
+                        and decision.get("status") == "incomplete"
+                        and cmd_result.should_recheck_approval
+                        and state is not None
+                        and (
+                            state.disposed_fingerprints_for_head(config.head_sha)
+                            or state.reassessed_fingerprints_for_head(config.head_sha)
+                        )
+                    ):
+                        # No provider calls or native writes in the probe. Pass
+                        # the unmodified envelope to the ordinary finalizer.
+                        complete = run_v6_post_delivery(
+                            dual_client=dual_client,
+                            owner=config.owner,
+                            repo=config.repo,
+                            repository_id=config.repository_id,
+                            pull_request=config.pull_request,
+                            head_sha=config.head_sha,
+                            event=config.event,
+                            visibility=config.visibility,
+                            granted_scopes=config.granted_scopes,
+                            capabilities=(),
+                            outcome_status="completed",
+                            recovery_outcome=None,
+                            configuration=configuration,
+                            effect_kind=config.effect_kind,
+                            effect_endpoint_id=config.effect_endpoint_id,
+                            expected_app_id=expected_app_id,
+                            expected_bot_login=config.expected_bot_login,
+                            expected_bot_user_id=config.expected_bot_user_id,
+                            now_epoch=self.clock(),
+                            maintainer_state=state,
+                            review_published_payloads=review_payloads,
+                            current_binding=current_binding,
+                            probe_settled_decision=True,
+                        ).settled_decision_reusable
                     if cmd_result.should_trigger_review == complete:
                         cmd_result = replace(
                             cmd_result,
@@ -3151,6 +3193,7 @@ class V6PilotRunner:
                 ) = self._execute_maintainer_command(
                     owner_comment_id=current_gen_owner_cid,
                     current_binding=current_binding,
+                    configuration=effective_configuration,
                     config=config,
                     grant=grant,
                     dual_client=dual_client,
