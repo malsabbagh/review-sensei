@@ -54,15 +54,21 @@ class FinalEvidenceAdmissionTests(unittest.TestCase):
         self.exercise(1)
         self.boundary = 1 + WINDOW - len(self.probes[0])
 
-    def exercise(self, size, *, recovery=None, malformed=False):
+    def exercise(
+        self, size, *, recovery=None, malformed=False, units_size=0, independent=False
+    ):
         self.sent.clear()
         self.probes.clear()
         snapshot = EvidenceSnapshot("org/repo", 1, "a" * 40, "b" * 40)
         anchor = patch_diff("app.py", "@@ -1 +1 @@\n-old\n+caller()\n")
+        if units_size:
+            anchor += patch_diff("reader.py", "@@ -1 +1 @@\n-old\n+units()\n")
         sibling = patch_diff(
             "caller.py", '@@ -1 +1 @@\n-old\n+v = "é  {diff} ' + "x" * size + '"\n'
         )
-        other = patch_diff("units.py", "@@ -1 +1 @@\n-old\n+100\n")
+        other = patch_diff(
+            "units.py", "@@ -1 +1 @@\n-old\n+100" + "y" * units_size + "\n"
+        )
         targeted = TargetedDiffEvidence(
             snapshot,
             {
@@ -93,10 +99,19 @@ class FinalEvidenceAdmissionTests(unittest.TestCase):
                 payload["context_requests"] = [
                     {
                         "kind": "joint",
-                        "reference": "app.py",
-                        "required_paths": ["caller.py", "units.py"],
-                        "reason": "Check the caller and units together.",
+                        "reference": "reader.py" if paths == ["units.py"] else "app.py",
+                        "required_paths": paths,
+                        "reason": (
+                            "Check this relationship."
+                            if independent
+                            else "Check the caller and units together."
+                        ),
                     }
+                    for paths in (
+                        [["caller.py"], ["units.py"]]
+                        if independent
+                        else [["caller.py", "units.py"]]
+                    )
                 ]
             response = (
                 "malformed"
@@ -123,6 +138,48 @@ class FinalEvidenceAdmissionTests(unittest.TestCase):
         )
         with patch.object(provider, "encode_request", side_effect=capture):
             return service.run(req, work_recovery=recovery)
+
+    def test_independent_relationships_split_but_same_bytes_joint_remain_pending(self):
+        # Reconstruct the measured prompt pressure, not any live selector.
+        target = 78_342
+        size = 35_000
+        with self.assertLogs("review_sensei.discovery_work"):
+            initial = self.exercise(size, units_size=size)
+        units = (
+            size
+            + target
+            - initial.context_admission["overflow_diagnostics"][0][
+                "rendered_prompt_bytes"
+            ]
+        )
+        with self.assertLogs("review_sensei.discovery_work") as logs:
+            joint = self.exercise(size, units_size=units)
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(joint.result.review_status, "partial")
+        self.assertIn("scope-expansion-pending", joint.pending_reasons)
+        [message] = logs.output
+        self.assertEqual(
+            json.loads(message.split("evidence_overflow ")[1]),
+            {
+                "limit_bytes": WINDOW,
+                "over_budget_bytes": target - WINDOW,
+                "prompt_bytes": target,
+                "wire_bytes": None,
+            },
+        )
+        split = self.exercise(size, units_size=units, independent=True)
+        self.assertEqual(split.result.review_status, "complete")
+        self.assertEqual(len(self.sent), 3)
+        followups = [json.loads(body)["prompt"] for body in self.sent[1:]]
+        for prompt in followups:
+            self.assertIn(MARKER, prompt)
+        for evidence, anchor in (
+            ("x" * size, "+caller()\n"),
+            ("y" * units, "+units()\n"),
+        ):
+            [owner] = [prompt for prompt in followups if evidence in prompt]
+            self.assertIn(anchor, owner)
+        self.assertEqual(split.outcome.provider_calls, 3)
 
     def test_exact_normal_and_wire_only_overages_keep_the_same_joint_evidence(self):
         for extra in (0, 27, 165):

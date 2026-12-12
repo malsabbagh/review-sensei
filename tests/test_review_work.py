@@ -22,6 +22,7 @@ from review_sensei.reassessment_work import reassess, validate_work
 from review_sensei.request_packing import (
     EncodedRequest,
     consume_transport,
+    plan_atomic_batches,
     primary_wire_adapter,
 )
 from review_sensei.service import ReviewService
@@ -30,6 +31,23 @@ from review_sensei.validation import ReviewLimits
 
 
 class ReviewWorkBudgetTests(unittest.TestCase):
+    def test_shared_planner_preserves_neighbours_and_rechecks_after_real_debit(self):
+        remaining = 5
+
+        def probe(group):
+            cost = sum(group)
+            return (cost, None) if cost <= remaining else (None, "held")
+
+        # An unavailable middle item cannot cost the adjacent work a call.
+        self.assertEqual(
+            list(plan_atomic_batches([3, 6, 2], probe)),
+            [((6,), None, "held"), ((3, 2), 5, None)],
+        )
+        batches = plan_atomic_batches([4, 3, 1], probe)
+        self.assertEqual(next(batches), ((4,), 4, None))
+        remaining -= 4
+        self.assertEqual(list(batches), [((3,), None, "held"), ((1,), 1, None)])
+
     def test_configuration_preserves_legacy_default_and_exposes_opt_in_targets(self):
         default = parse_configuration_text("schema: 1\n")
         self.assertEqual(default.advanced.review_work.mode, "legacy")
@@ -551,6 +569,35 @@ class SharedWorkTests(unittest.TestCase):
             )
         self.assertEqual(result.diagnostic, "prompt_budget")
         self.assertEqual(provider.bodies, [provider.encode_request(request).body])
+        self.assertEqual(tracker.provider_calls, 1)
+        self.assertEqual(tracker.structural_retries, 0)
+        self.assertIn('"retrying":false', str(logs.output))
+
+    def test_correction_respects_shared_route_even_without_extra_context(self):
+        _, _, resource, budgets, _ = self.fixture()
+
+        class Provider:
+            name = "fixture"
+            model = "fixture"
+
+            def complete(self, request):
+                return ProviderResponse("{}", self.name, self.model)
+
+        def invalid(_response):
+            raise ReviewFormatError("synthetic stage format failure")
+
+        tracker = ResourceBudgetTracker(resource)
+        tracker.request_window_bytes = 20
+        with self.assertLogs("review_sensei.execution") as logs:
+            result = execute_call(
+                ProviderRequest(prompt="Review this.", max_prompt_bytes=100),
+                provider=Provider(),
+                validate=invalid,
+                tracker=tracker,
+                budgets=budgets,
+                correction="Return JSON.",
+            )
+        self.assertEqual(result.diagnostic, "prompt_budget")
         self.assertEqual(tracker.provider_calls, 1)
         self.assertEqual(tracker.structural_retries, 0)
         self.assertIn('"retrying":false', str(logs.output))

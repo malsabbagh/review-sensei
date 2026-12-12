@@ -238,7 +238,7 @@ def _render_stage_request(
                 can_compact = len(corrected.encode("utf-8")) > prompt_ceiling
             return False
         if not budgets.primary_wire_admission:
-            return True
+            return len(corrected.encode("utf-8")) <= wire_limit
         allowed, encoded = probe_primary_wire(
             provider, prepare(corrected), window=wire_limit
         )
@@ -956,10 +956,7 @@ def discover(
                 categories=categories,
                 provider=stage_provider,
                 budgets=budgets,
-                window=min(
-                    budgets.batch_prompt_bytes,
-                    tracker.request_window_bytes or budgets.batch_prompt_bytes,
-                ),
+                window=tracker.input_window(budgets.batch_prompt_bytes),
                 analysis=batch_analysis,
                 review_paths=review_paths,
                 coverage_mode=coverage_decision.mode,

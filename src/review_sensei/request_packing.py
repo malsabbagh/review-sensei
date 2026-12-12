@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from _thread import LockType
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import wraps
@@ -33,6 +33,64 @@ ReviewAdapter = TypeVar("ReviewAdapter", bound="ReviewProvider")
 DecisionAdapter = TypeVar("DecisionAdapter", bound="ReviewDecisionProvider")
 
 
+Unit = TypeVar("Unit")
+Admission = TypeVar("Admission")
+Hold = TypeVar("Hold")
+
+
+def plan_atomic_batches(
+    units: Iterable[Unit],
+    admit: Callable[[tuple[Unit, ...]], tuple[Admission | None, Hold | None]],
+    *,
+    standalone_required: bool = False,
+    live_budget: bool = True,
+) -> Iterator[tuple[tuple[Unit, ...], Admission | None, Hold | None]]:
+    """Greedily pack independent units, never splitting a unit's required proof.
+
+    The stage probes a complete group, including its own authority checks and
+    rendering. Keep the successful admission (including the exact POST for live
+    executions). An unfit singleton is held without splitting its neighbors.
+    Live consumers may debit shared budgets at a successful yield: re-admit the
+    next singleton after that debit, never reuse its speculative reservation.
+    """
+    pending: tuple[Unit, ...] = ()
+    accepted: Admission | None = None
+    for unit in units:
+        single: Admission | None = None
+        if standalone_required:
+            single, reason = admit((unit,))
+            if single is None:
+                assert reason is not None
+                yield (unit,), None, reason
+                continue
+        if pending:
+            proposed, _ = admit((*pending, unit))
+            if proposed is not None:
+                pending = (*pending, unit)
+                accepted = proposed
+                continue
+        if single is None:
+            single, reason = admit((unit,))
+            if single is None:
+                assert reason is not None
+                yield (unit,), None, reason
+                continue
+        if pending:
+            assert accepted is not None
+            yield pending, accepted, None
+            pending, accepted = (), None
+            if live_budget:
+                single, reason = admit((unit,))
+                if single is None:
+                    assert reason is not None
+                    yield (unit,), None, reason
+                    continue
+        pending, accepted = (unit,), single
+    if pending:
+        assert accepted is not None
+        yield pending, accepted, None
+
+
 _Completion = TypeVar("_Completion", bound=Callable[..., object])
 
 
@@ -55,13 +113,23 @@ def probe_primary_wire(
     """Size the complete provider POST, not a prompt-length approximation."""
     if not has_primary_wire_encoder(provider):
         return False, None
+    encoded: EncodedRequest | None = None
+
+    def render() -> EncodedRequest | None:
+        nonlocal encoded
+        encoded = encode_primary(provider, request)
+        return encoded
+
     try:
-        encoded = getattr(provider, "encode_request")(request)
-    except (ProviderError, ReviewInputError, ValueError, TypeError):
-        return False, None
-    if not isinstance(encoded, EncodedRequest) or type(encoded.body) is not bytes:
-        return False, None
-    return len(encoded.body) <= min(window, request.max_prompt_bytes), encoded
+        pack(
+            render,
+            source_bytes=utf8_size(request.prompt, label="review prompt"),
+            window=route_input_ceiling(provider, min(window, request.max_prompt_bytes)),
+            require_wire=True,
+        )
+    except RequestHeld as exc:
+        return False, encoded if exc.diagnostic == "prompt_budget" else None
+    return True, encoded
 
 
 class RequestHeld(ReviewInputError):
@@ -312,14 +380,22 @@ def dispatch_primary(
     max_total_input_bytes: int | None = None,
     max_total_output_bytes: int | None = None,
     require_wire: bool = False,
+    plan: PlannedRequest | None = None,
 ) -> ProviderResponse:
     """Pack and debit a primary-model attempt on the original tracker."""
-    plan = pack_primary(
+    window = tracker.input_window(request.max_prompt_bytes)
+    plan = plan or pack_primary(
         provider,
         request,
-        window=tracker.request_window_bytes,
+        window=window,
         require_wire=require_wire,
     )
+    if require_wire and plan.wire is None:
+        raise RequestHeld("request_encoding_unavailable")
+    if plan.input_bytes > route_input_ceiling(provider, window):
+        raise RequestHeld("prompt_budget")
+    if plan.source_bytes != utf8_size(request.prompt, label="review prompt"):
+        raise RequestHeld("request_admission_mismatch")
     with tracker.dispatch_lock:
         reason = tracker.admit_call(request.prompt)
         if reason is not None:
@@ -374,11 +450,13 @@ def pack_decision(
     *,
     window: int,
     require_wire: bool = False,
+    evidence_ids: tuple[str, ...] = (),
 ) -> PlannedRequest:
     return pack(
         lambda: encode_decision(provider, request),
         source_bytes=utf8_size(request.state, label="decision state"),
         window=route_input_ceiling(provider, window),
+        evidence_ids=evidence_ids,
         require_wire=require_wire,
     )
 
@@ -403,7 +481,7 @@ def dispatch_decision(
         )
         if require_wire and plan.wire is None:
             raise RequestHeld("request_encoding_unavailable")
-        if plan.input_bytes > window:
+        if plan.input_bytes > route_input_ceiling(provider, min(window, plan.window)):
             raise RequestHeld("prompt_budget")
         return dispatch(
             plan, work.remaining_seconds, lambda _: provider.evaluate(request, work)
@@ -450,9 +528,7 @@ def verify_primary(
     plan: PlannedRequest | None = None,
 ) -> str:
     """Run primary verification using the Decision allowance without a second debit."""
-    plan = plan or pack_primary(
-        provider, request, window=work.tracker.request_window_bytes
-    )
+    plan = plan or pack_primary(provider, request, window=work.tracker.input_window())
     payload = (
         plan.wire.body.decode("utf-8") if plan.wire is not None else request.prompt
     )

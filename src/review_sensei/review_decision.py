@@ -29,6 +29,7 @@ from .request_packing import (
     dispatch_decision,
     encode_decision,
     pack_decision,
+    plan_atomic_batches,
     verify_primary,
 )
 from .review_decision_contract import (
@@ -405,7 +406,8 @@ def _plan_request(
     work: DecisionExecution,
     *,
     route_limit: int = MAX_PACKET_BYTES,
-) -> tuple[ReviewDecisionRequest | None, DecisionReason | None]:
+    require_wire: bool = False,
+) -> tuple[tuple[ReviewDecisionRequest, PlannedRequest] | None, DecisionReason | None]:
     if route_limit < 1 or len(batch) * len(_QUESTIONS) > MAX_QUESTIONS:
         return None, DecisionReason.PACKET
     state = _decision_state(batch, context)
@@ -439,7 +441,13 @@ def _plan_request(
     if wire_limit is None:
         wire_limit = route_limit
     try:
-        planned = pack_decision(provider, request, window=wire_limit)
+        planned = pack_decision(
+            provider,
+            request,
+            window=wire_limit,
+            require_wire=require_wire,
+            evidence_ids=tuple(p["candidate_id"] for p in batch),
+        )
     except RequestHeld as exc:
         return None, (
             DecisionReason.PACKET
@@ -461,7 +469,7 @@ def _plan_request(
         or payload_size > work.remaining_input_bytes()
     ):
         return None, DecisionReason.BUDGET
-    return request, None
+    return (request, planned), None
 
 
 def _decision_batches(
@@ -474,51 +482,41 @@ def _decision_batches(
     *,
     route_limit: int = MAX_PACKET_BYTES,
     skipped_by_id: dict[str, str] | None = None,
-) -> Iterator[tuple[list[dict], ReviewDecisionRequest]]:
-    batch: list[dict] = []
-    planned = None
-    for packet in packets:
-        cid = packet["candidate_id"]
-        reason = withheld.get(cid)
-        if reason is not None:
-            reasons[reason.value] += 1
-            if skipped_by_id is not None:
-                skipped_by_id[cid] = reason.value
-            continue
-        proposed, reason = _plan_request(
-            [*batch, packet], context, provider, work, route_limit=route_limit
+    require_wire: bool = False,
+) -> Iterator[tuple[list[dict], ReviewDecisionRequest, PlannedRequest]]:
+    def hold(cid: str, reason: DecisionReason) -> None:
+        reasons[reason.value] += 1
+        if skipped_by_id is not None:
+            skipped_by_id[cid] = reason.value
+
+    def eligible() -> Iterator[dict]:
+        for packet in packets:
+            cid = packet["candidate_id"]
+            if cid in withheld:
+                hold(cid, withheld[cid])
+            else:
+                yield packet
+
+    def admit(
+        group: tuple[dict, ...],
+    ) -> tuple[
+        tuple[ReviewDecisionRequest, PlannedRequest] | None, DecisionReason | None
+    ]:
+        return _plan_request(
+            list(group),
+            context,
+            provider,
+            work,
+            route_limit=route_limit,
+            require_wire=require_wire,
         )
-        if proposed is None and batch:
-            # A candidate that cannot fit by itself must not force a split of
-            # its neighbors, which could needlessly use up a call.
-            singleton, singleton_reason = _plan_request(
-                [packet], context, provider, work, route_limit=route_limit
-            )
-            if singleton is None:
-                assert singleton_reason is not None
-                reasons[singleton_reason.value] += 1
-                if skipped_by_id is not None:
-                    skipped_by_id[cid] = singleton_reason.value
-                continue
-            assert planned is not None
-            yield batch, planned
-            # Dispatch consumed real bytes from the same tracker; measure again.
-            batch = []
-            planned = None
-            proposed, reason = _plan_request(
-                [packet], context, provider, work, route_limit=route_limit
-            )
-        if proposed is None:
+
+    for group, admitted, reason in plan_atomic_batches(eligible(), admit):
+        if admitted is None:
             assert reason is not None
-            reasons[reason.value] += 1
-            if skipped_by_id is not None:
-                skipped_by_id[cid] = reason.value
-            continue
-        batch.append(packet)
-        planned = proposed
-    if batch:
-        assert planned is not None
-        yield batch, planned
+            hold(group[0]["candidate_id"], reason)
+        else:
+            yield list(group), *admitted
 
 
 def verification_request(
@@ -583,7 +581,7 @@ def _apply_decision_response(
     return verify
 
 
-def plan_authenticated_decision_batches(
+def plan_authenticated_decision_requests(
     packets: list[dict],
     withheld: dict[str, DecisionReason],
     context: dict,
@@ -592,7 +590,8 @@ def plan_authenticated_decision_batches(
     reasons: Counter[str],
     *,
     skipped_by_id: dict[str, str] | None = None,
-) -> Iterator[tuple[list[dict], ReviewDecisionRequest]]:
+    require_wire: bool = True,
+) -> Iterator[tuple[list[dict], ReviewDecisionRequest, PlannedRequest]]:
     """Plan grouped requests for pre-authenticated packets using route wire limits."""
     route_limit = decision_route_input_limit(
         work.settings, work.tracker, total_input_limit=work.total_input_limit
@@ -606,7 +605,32 @@ def plan_authenticated_decision_batches(
         reasons,
         route_limit=route_limit,
         skipped_by_id=skipped_by_id,
+        require_wire=require_wire,
     )
+
+
+def plan_authenticated_decision_batches(
+    packets: list[dict],
+    withheld: dict[str, DecisionReason],
+    context: dict,
+    provider: ReviewDecisionProvider,
+    work: DecisionExecution,
+    reasons: Counter[str],
+    *,
+    skipped_by_id: dict[str, str] | None = None,
+) -> Iterator[tuple[list[dict], ReviewDecisionRequest]]:
+    """Compatibility view for callers that only need the request, not its POST."""
+    for batch, request, _ in plan_authenticated_decision_requests(
+        packets,
+        withheld,
+        context,
+        provider,
+        work,
+        reasons,
+        skipped_by_id=skipped_by_id,
+        require_wire=False,
+    ):
+        yield batch, request
 
 
 def apply_decision_response_to_records(
@@ -912,12 +936,13 @@ def run_exception_followups(
                 try:
                     response, failure = dispatch_exception_batch(
                         [packet],
-                        planned,
+                        planned[0],
                         provider,
                         work,
                         records_by_id,
                         comments_by_id,
                         new_evidence=True,
+                        plan=planned[1],
                     )
                 except (
                     ReviewInputError,
@@ -1144,7 +1169,7 @@ def run_decisions(
                 "dispatched": False,
                 "reason": DecisionReason.ANALYSIS.value,
             }
-    for batch, decision_request in _decision_batches(
+    for batch, decision_request, packed in _decision_batches(
         candidates,
         withheld,
         context,
@@ -1156,7 +1181,13 @@ def run_decisions(
     ):
         if exception_mode:
             response, why = dispatch_exception_batch(
-                batch, decision_request, provider, work, records_by_id, comments_by_id
+                batch,
+                decision_request,
+                provider,
+                work,
+                records_by_id,
+                comments_by_id,
+                plan=packed,
             )
             if response is not None:
                 native.append(response.metadata())
@@ -1167,7 +1198,7 @@ def run_decisions(
         for packet in batch:
             candidate_provenance[packet["candidate_id"]]["dispatched"] = True
         try:
-            response = dispatch_decision(provider, decision_request, work)
+            response = dispatch_decision(provider, decision_request, work, plan=packed)
             response.validate(decision_request)
             if work.calls != before + 1:
                 raise ReviewInputError(

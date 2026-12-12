@@ -705,8 +705,17 @@ class ReviewService:
         if live_decision.verdict_mode == "shadow":
             live_decision = live_decision.legacy_configuration()
         if live_decision.enabled:
-            caps.append(
-                route_input_ceiling(self.decision_provider, resource.max_prompt_bytes)
+            # Verification uses the default reviewer, even when every discovery
+            # stage has an explicit override. Include that route as well.
+            caps.extend(
+                (
+                    route_input_ceiling(
+                        self.decision_provider, resource.max_prompt_bytes
+                    ),
+                    route_input_ceiling(
+                        provider_override or self.provider, resource.max_prompt_bytes
+                    ),
+                )
             )
         return min(caps)
 
@@ -1559,11 +1568,11 @@ class ReviewService:
                 sleeper=sleeper or time.sleep,
             )
         effective_budget = tracker.budget
-        if tracker.request_window_bytes is None and (
-            self.work_budgets.mode == "unified" or self.decision_configuration.enabled
-        ):
-            tracker.request_window_bytes = self.request_window_bytes(
-                request, effective_budget, provider_override=active_provider
+        if self.work_budgets.mode == "unified" or self.decision_configuration.enabled:
+            tracker.request_window_bytes = tracker.input_window(
+                self.request_window_bytes(
+                    request, effective_budget, provider_override=active_provider
+                )
             )
         continuation_scope_digest = self._continuation_scope_digest(
             key_request,

@@ -17,6 +17,7 @@ from .request_packing import (
     PlannedRequest,
     RequestHeld,
     pack_primary,
+    plan_atomic_batches,
     verify_primary,
 )
 from .review_decision_contract import strict_json
@@ -193,7 +194,7 @@ def _measure(
 ) -> tuple[VerificationRequest | None, DecisionReason | None]:
     if stop := _budget_stop(work):
         return None, stop
-    cap = request.max_prompt_bytes
+    cap = work.tracker.input_window(request.max_prompt_bytes)
     limit = min(cap, work.remaining_input_bytes())
     best: VerificationRequest | None = None
     smallest: int | None = None
@@ -257,30 +258,18 @@ def plan_verification_batches(
         max_output_tokens=_OUTPUT_TOKENS,
         limits=limits,
     )
-    current: VerificationRequest | None = None
-    for packet in packets:
-        selected = (*current.candidates, packet) if current else (packet,)
-        proposed, reason = _measure(
-            selected, context, template, provider, work, require_wire
-        )
-        if proposed is not None:
-            current = proposed
-            continue
-        if current is not None:
-            singleton, reason = _measure(
-                (packet,), context, template, provider, work, require_wire
-            )
-            if singleton is not None:
-                yield current
-                current, reason = _measure(
-                    (packet,), context, template, provider, work, require_wire
-                )
-                if current is not None:
-                    continue
-        assert reason is not None
-        yield VerificationHold(packet, reason)
-    if current is not None:
-        yield current
+
+    def admit(
+        group: tuple[dict, ...],
+    ) -> tuple[VerificationRequest | None, DecisionReason | None]:
+        return _measure(group, context, template, provider, work, require_wire)
+
+    for group, admitted, reason in plan_atomic_batches(packets, admit):
+        if admitted is None:
+            assert reason is not None
+            yield VerificationHold(group[0], reason)
+        else:
+            yield admitted
 
 
 def _record(packet: Mapping[str, Any], records: _RECORDS) -> dict:
