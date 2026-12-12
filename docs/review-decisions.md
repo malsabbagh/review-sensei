@@ -240,6 +240,10 @@ OpenAI (400). Responses are matched by the echoed question name, not array
 position. A refused or missing sibling makes that whole batch unresolved.
 
 The pass runs once after complete aggregate analysis, including chunked analysis.
+Decision and verification requests share `decision.max_input_bytes`, which
+defaults to 65,536 bytes (64 KiB) across the pass. You can configure this
+allowance independently of the 256 KiB primary diff and prompt targets.
+
 Zero candidates cause zero decision calls. The host packs whole candidates in the
 original order under the 16-question bound. The default request contract is
 16 KiB of UTF-8 state; authenticated exact triage can use a larger, bounded

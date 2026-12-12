@@ -9,6 +9,7 @@ from dataclasses import replace
 from unittest.mock import patch
 
 from review_sensei.budgets import ReviewWorkBudgets
+from review_sensei.configuration import parse_configuration_text
 from review_sensei.context import ReviewContextCache
 from review_sensei.decision_configuration import DecisionConfiguration
 from review_sensei.decision_provider import canonical
@@ -239,6 +240,48 @@ class ReviewDecisionEngineTests(unittest.TestCase):
                 self.assertEqual(
                     run.outcome.provider_calls, len(review.review_requests) + 1
                 )
+
+    def test_primary_diff_target_does_not_expand_decision_admission(self):
+        # Each exact hunk fits alone, but two consume more than the entire
+        # default Decision pass. All four fit in one default primary batch.
+        diff = diff_for("src/a.py", "src/b.py", "src/c.py", "src/d.py").replace(
+            "+new\n", "+" + "é" * 17_000 + "\n"
+        )
+        self.assertGreater(len(diff.encode()), 128 * 1024)
+        self.assertLess(len(diff.encode()), 256 * 1024)
+        policy = (
+            "schema: 1\ndecision:\n  enabled: true\n  provider: ollama\n  model: decision-v1\n"
+            "advanced:\n  review_work:\n    mode: unified\n"
+        )
+        payloads = set()
+        for override, primary_calls in (
+            ("    batch_diff_bytes: 65536\n", 4),
+            ("    batch_diff_bytes: 262144\n", 1),
+            ("", 1),
+        ):
+            with self.subTest(override=override):
+                config = parse_configuration_text(policy + override)
+                self.assertEqual(config.decision.max_input_bytes, 65_536)
+                review, decision = ReviewFixture(), DecisionFixture()
+                run = self.service(
+                    review,
+                    decision,
+                    settings=config.decision,
+                    work_budgets=config.advanced.review_work,
+                ).run(replace(self.request(), diff=diff))
+                self.assertEqual(len(review.review_requests), primary_calls)
+                [exact] = decision.requests
+                self.assertGreater(len(exact.state.encode()), 16_384)
+                self.assertEqual(exact.max_state_bytes, 65_536)
+                [(payload, _, _)] = decision.dispatches
+                payloads.add(payload)
+                receipt = run.result.decision_pass
+                self.assertEqual(receipt["input_bytes"], len(payload.encode()))
+                self.assertEqual(
+                    receipt["unprocessed_reasons"], {"budget_exhausted": 3}
+                )
+                self.assertEqual(run.result.review_status, "partial")
+        self.assertEqual(len(payloads), 1)
 
     def test_zero_candidates_do_not_dispatch_decision_or_verification(self):
         review = ReviewFixture(comments=[])

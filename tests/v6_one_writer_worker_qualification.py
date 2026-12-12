@@ -1967,6 +1967,7 @@ class _MockOpenAIProviderState:
     saw_expected_diff: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
     calls: int = 0
+    request_sizes: list[int] = field(default_factory=list)
     expected_api_key: str = PROVIDER_API_KEY
     model: str = "gpt-4o-mini"
     comment_path: str = "src/app.py"
@@ -2031,6 +2032,7 @@ def _make_openai_provider_handler(
                 return
             with provider_state.lock:
                 provider_state.calls += 1
+                provider_state.request_sizes.append(len(raw_body))
                 call_num = provider_state.calls
                 if provider_state.expected_diff_line is not None:
                     provider_state.saw_expected_diff |= any(
@@ -4477,12 +4479,15 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self.assertEqual([len(b["primary_hunk_ids"]) for b in plan.batches], [28, 8, 1])
         for batch in plan.batches:
             packing = batch["request_packing"]
+            self.assertEqual(packing["input_window_bytes"], 256 * 1024)
             self.assertLess(batch["prompt_bytes"], packing["sized_request_bytes"])
             self.assertLessEqual(
                 packing["sized_request_bytes"], packing["input_window_bytes"]
             )
         first_scope, last_scope = set(range(1, 29)), {37}
         self.assertEqual(seen, [first_scope, middle_scope, last_scope, middle_scope])
+        self.assertEqual(len(provider.request_sizes), len(seen))
+        self.assertGreater(min(provider.request_sizes[:2]), 128 * 1024)
         self.assertEqual(first["operation_model_calls_total"], 4)
         first_id, middle_id, third_id = [b["batch_id"] for b in plan.batches]
         self.assertEqual(
@@ -4561,6 +4566,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self.assertEqual((rc, final["status"]), (0, "completed"), final)
         self.assertEqual(seen[count:], [pending])
         self.assertEqual([r["commit_id"] for r in pr["reviews"]], [HEAD_SHA])
+        self.assertLessEqual(max(provider.request_sizes), 256 * 1024)
 
     def _push_review_command(
         self, number: int, head: str, run: int, policy: Path, job: Path
