@@ -40,6 +40,13 @@ from .review_decision_receipt import (
     validate_decision_receipt,
     with_legacy_completeness,
 )
+from .review_verification import (
+    VerificationHold,
+    apply_verification_hold,
+    build_verification_prompt_context,
+    execute_verification,
+    plan_verification_batches,
+)
 from .validation import utf8_size
 
 if TYPE_CHECKING:
@@ -504,206 +511,6 @@ def _decision_batches(
     if batch:
         assert planned is not None
         yield batch, planned
-
-
-def _record_for_packet(
-    packet: Mapping[str, Any], records: Sequence[dict] | Mapping[str, dict]
-) -> dict:
-    cid = packet["candidate_id"]
-    if isinstance(records, Mapping):
-        return records[cid]
-    return records[int(cid[1:])]
-
-
-def _withhold_verification(
-    packet: Mapping[str, Any], records: Sequence[dict] | Mapping[str, dict]
-) -> None:
-    record = _record_for_packet(packet, records)
-    record["action"] = "human_review"
-    record["verification"] = "unavailable"
-
-
-def withhold_verification(
-    packet: Mapping[str, Any], records_by_id: Mapping[str, dict]
-) -> None:
-    """Withhold verification without clearing candidate findings or blockers."""
-    _withhold_verification(packet, records_by_id)
-
-
-def build_verification_prompt_context(context: Mapping[str, Any]) -> dict[str, Any]:
-    """Return the verification stage prompt header context."""
-    return {
-        "instructions": (
-            "Verify only these candidate IDs against supplied evidence. Return exactly "
-            "an object keyed by candidate ID, each with outcome (supported, contradicted, "
-            "insufficient_evidence) and evidence_sha256 (array of supplied hunk hashes). "
-            "No new findings, commands, dispositions or prose. Model agreement is not "
-            "independent proof."
-        ),
-        **context,
-    }
-
-
-def _verification_batches(
-    packets: list[dict],
-    context: dict,
-    prompt_cap: int,
-    work: DecisionExecution,
-    records: Sequence[dict] | Mapping[str, dict],
-) -> Iterator[tuple[list[dict], str]]:
-    # Only verifiable facts about this candidate belong in the follow-up.
-    # Preserve every exact hunk and the full original finding. Similarity
-    # matches and prior lifecycle suggestions are inputs to triage, not proof.
-    batch: list[dict] = []
-    planned = ""
-    for packet in packets:
-        focused = {
-            key: packet[key]
-            for key in (
-                "candidate_id",
-                "fingerprint",
-                "original",
-                "evidence",
-                "missing",
-            )
-        }
-        singleton = canonical({**context, "candidates": [focused]})
-        singleton_size = len(singleton.encode("utf-8"))
-        if singleton_size > prompt_cap:
-            _withhold_verification(packet, records)
-            yield [], DecisionReason.PACKET.value
-            continue
-        if (
-            work.remaining_seconds() <= 0
-            or work.tracker.elapsed_ms() >= work.tracker.budget.timeout_ms
-        ):
-            _withhold_verification(packet, records)
-            yield [], DecisionReason.DEADLINE.value
-            continue
-        limit = min(prompt_cap, work.remaining_input_bytes())
-        if (
-            singleton_size > limit
-            or work.calls >= work.settings.max_calls
-            or work.tracker.provider_calls >= work.total_call_limit
-            or work.remaining_response_bytes() <= 0
-            or work._output_bound_exceeded
-            or work.tracker.transport_retries > 0
-        ):
-            _withhold_verification(packet, records)
-            yield [], DecisionReason.BUDGET.value
-            continue
-        proposed = canonical({**context, "candidates": [*batch, focused]})
-        if len(proposed.encode("utf-8")) > limit:
-            assert batch
-            yield batch, planned
-            batch = []
-            # The original tracker now includes the just-dispatched work; above
-            # already verified singleton_size <= prompt_cap.
-            if (
-                work.remaining_seconds() <= 0
-                or work.tracker.elapsed_ms() >= work.tracker.budget.timeout_ms
-            ):
-                _withhold_verification(packet, records)
-                yield [], DecisionReason.DEADLINE.value
-                continue
-            if (
-                singleton_size > work.remaining_input_bytes()
-                or work.calls >= work.settings.max_calls
-                or work.tracker.provider_calls >= work.total_call_limit
-                or work.remaining_response_bytes() <= 0
-                or work._output_bound_exceeded
-                or work.tracker.transport_retries > 0
-            ):
-                _withhold_verification(packet, records)
-                yield [], DecisionReason.BUDGET.value
-                continue
-            proposed = singleton
-        batch.append(focused)
-        planned = proposed
-    if batch:
-        yield batch, planned
-
-
-def plan_verification_batches(
-    packets: list[dict],
-    context: Mapping[str, Any],
-    prompt_cap: int,
-    work: DecisionExecution,
-    records_by_id: Mapping[str, dict],
-) -> Iterator[tuple[list[dict], str]]:
-    """Plan follow-up verification batches for assessed candidates."""
-    return _verification_batches(
-        packets, dict(context), prompt_cap, work, records_by_id
-    )
-
-
-def parse_and_apply_verification_response(
-    batch: Sequence[Mapping[str, Any]],
-    raw: str,
-    records: Sequence[dict] | Mapping[str, dict],
-) -> None:
-    """Validate and apply one follow-up verification response JSON string."""
-    value = strict_json(raw)
-    if not isinstance(value, dict) or set(value) != {p["candidate_id"] for p in batch}:
-        raise ReviewInputError("verification candidate inventory conflicts")
-    for packet in batch:
-        answer = value[packet["candidate_id"]]
-        if (
-            not isinstance(answer, dict)
-            or set(answer) != {"outcome", "evidence_sha256"}
-            or answer["outcome"]
-            not in {"supported", "contradicted", "insufficient_evidence"}
-            or not isinstance(answer["evidence_sha256"], list)
-            or len(answer["evidence_sha256"]) > 8
-            or any(
-                not isinstance(h, str)
-                or h not in {e["sha256"] for e in packet["evidence"]}
-                for h in answer["evidence_sha256"]
-            )
-        ):
-            raise ReviewInputError("verification evidence is invalid")
-    for packet in batch:
-        answer = value[packet["candidate_id"]]
-        record = _record_for_packet(packet, records)
-        record["verification"] = answer["outcome"]
-        record["action"] = (
-            "continue"
-            if answer["outcome"] == "supported" and answer["evidence_sha256"]
-            else "human_review"
-        )
-
-
-def _verify_batch(
-    batch: list[dict],
-    prompt: str,
-    request: ReviewRequest,
-    review_provider: ReviewProvider,
-    work: DecisionExecution,
-    records: Sequence[dict] | Mapping[str, dict],
-    prompt_cap: int,
-) -> None:
-    try:
-
-        def send(timeout: float, maximum: int) -> str:
-            return review_provider.complete(
-                ProviderRequest(
-                    prompt=prompt,
-                    model=(request.model or review_provider.model)
-                    if getattr(review_provider, "allow_model_override", True)
-                    else review_provider.model,
-                    max_prompt_bytes=prompt_cap,
-                    max_response_bytes=maximum,
-                    max_output_tokens=1024,
-                    timeout_seconds=timeout,
-                    limits=request.limits,
-                )
-            ).text
-
-        raw = work.execute(prompt, send)
-        parse_and_apply_verification_response(batch, raw, records)
-    except (ProviderError, ReviewInputError, ValueError, TypeError):
-        for packet in batch:
-            _withhold_verification(packet, records)
 
 
 def _apply_decision_response(
@@ -1398,17 +1205,23 @@ def run_decisions(
     verification_budget_held = 0
     prompt_context = build_verification_prompt_context(context)
     prompt_cap = min(request.limits.max_prompt_bytes, tracker.budget.max_prompt_bytes)
-    batches = _verification_batches(verify, prompt_context, prompt_cap, work, records)
-    for selected, prompt in batches:
-        if not selected:
-            if prompt == DecisionReason.PACKET.value:
+    for item in plan_verification_batches(
+        verify,
+        prompt_context,
+        prompt_cap,
+        work,
+        provider=review_provider,
+        model=request.model,
+        limits=request.limits,
+    ):
+        if isinstance(item, VerificationHold):
+            apply_verification_hold(item, records)
+            if item.reason is DecisionReason.PACKET:
                 verification_did_not_fit += 1
             else:
                 verification_budget_held += 1
-            continue
-        _verify_batch(
-            selected, prompt, request, review_provider, work, records, prompt_cap
-        )
+        else:
+            execute_verification(item, review_provider, work, records)
     verification_called = verified_exception or work.calls > verification_start
     decisions_complete = all(
         r["action"] in {"continue", "optional_suggestion"} for r in records

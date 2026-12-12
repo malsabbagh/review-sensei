@@ -20,7 +20,6 @@ from review_sensei.decision_execution import DecisionExecution
 from review_sensei.decision_provider import canonical, digest
 from review_sensei.errors import ProviderError, ReviewInputError
 from review_sensei.models import (
-    ProviderRequest,
     ReviewComment,
     ReviewRequest,
     ReviewResult,
@@ -30,12 +29,8 @@ from review_sensei.review_decision import (
     apply_decision_response_to_records,
     build_authenticated_packets,
     build_decision_context,
-    build_verification_prompt_context,
     decision_route_input_limit,
-    parse_and_apply_verification_response,
     plan_authenticated_decision_batches,
-    plan_verification_batches,
-    withhold_verification,
 )
 from review_sensei.review_decision_contract import (
     ReviewDecisionProvider,
@@ -48,6 +43,13 @@ from review_sensei.review_decision_receipt import (
     canonical_decision_receipt,
     strip_legacy_completeness,
     with_legacy_completeness,
+)
+from review_sensei.review_verification import (
+    VerificationHold,
+    apply_verification_hold,
+    build_verification_prompt_context,
+    execute_verification,
+    plan_verification_batches,
 )
 from review_sensei.validation import DEFAULT_REVIEW_LIMITS
 
@@ -1661,46 +1663,41 @@ def run_deferred_decision_pass(
                 if pkt["candidate_id"] in evidence_sha_by_id:
                     filtered_verify_queue.append(pkt)
                 else:
-                    withhold_verification(pkt, records_by_id)
+                    apply_verification_hold(
+                        VerificationHold(pkt, DecisionReason.ANALYSIS), records_by_id
+                    )
             verify_queue = filtered_verify_queue
         if verify_queue:
             prompt_context = build_verification_prompt_context(context_doc)
             verify_provider_name = str(getattr(review_provider, "name", res.provider))
-            verify_model = (
-                (context.model_name or getattr(review_provider, "model", ""))
-                if getattr(review_provider, "allow_model_override", True)
-                else getattr(review_provider, "model", "")
-            )
-            verify_max_output_tokens = 1024
-            for selected, prompt in plan_verification_batches(
+            for item in plan_verification_batches(
                 verify_queue,
                 prompt_context,
                 prompt_cap,
                 work,
-                records_by_id,
+                provider=review_provider,
+                model=context.model_name,
+                limits=DEFAULT_REVIEW_LIMITS,
             ):
-                if not selected:
+                if isinstance(item, VerificationHold):
+                    apply_verification_hold(item, records_by_id)
                     continue
-                missing_ev = [
-                    p for p in selected if p["candidate_id"] not in evidence_sha_by_id
-                ]
-                if missing_ev:
-                    for pkt in selected:
-                        withhold_verification(pkt, records_by_id)
-                    continue
+                selected = item.candidates
+                verify_model = item.request.model
                 seq = next_seq
                 next_seq += 1
                 cids = [p["candidate_id"] for p in selected]
                 v_sha = canonical_sha256(
                     {
-                        "verification_prompt": prompt,
+                        "verification_prompt": item.request.prompt,
                         "provider": verify_provider_name,
                         "model": verify_model,
-                        "max_output_tokens": verify_max_output_tokens,
+                        "max_output_tokens": item.request.max_output_tokens,
                         "max_prompt_bytes": prompt_cap,
                     }
                 )
-                v_bytes = len(prompt.encode("utf-8"))
+                v_bytes = item.wire_bytes
+                v_wire_sha = item.wire_sha256
                 ev_map = {cid: evidence_sha_by_id[cid] for cid in cids}
                 v_bind = _request_binding(
                     plan_sha256=plan_sha256,
@@ -1714,7 +1711,7 @@ def run_deferred_decision_pass(
                     candidate_ids=cids,
                     evidence_digests=ev_map,
                     request_digest=v_sha,
-                    wire_sha256=v_sha,
+                    wire_sha256=v_wire_sha,
                     wire_bytes=v_bytes,
                 )
                 v_intent = ReassessmentPartRecord(
@@ -1732,7 +1729,10 @@ def run_deferred_decision_pass(
                         "candidate_ids": cids,
                         "evidence_digests": ev_map,
                         "request_digest": v_sha,
-                        "wire_sha256": v_sha,
+                        "wire_sha256": v_wire_sha,
+                        "charge_basis": "encoded_request"
+                        if item.wire is not None
+                        else "prompt",
                         "wire_bytes": v_bytes,
                         "budget_charge": {
                             "calls": 1,
@@ -1741,7 +1741,7 @@ def run_deferred_decision_pass(
                         },
                         "provider": verify_provider_name,
                         "model": verify_model,
-                        "max_output_tokens": verify_max_output_tokens,
+                        "max_output_tokens": item.request.max_output_tokens,
                         "absolute_deadline_ms": absolute_deadline_ms,
                     },
                 )
@@ -1764,35 +1764,11 @@ def run_deferred_decision_pass(
                 before_out = work.output_bytes
                 before_res = work.output_reserved
                 before_ms = tracker.elapsed_ms()
-                v_status = "verified"
-                v_reason: str | None = None
-                try:
-
-                    def _send_verify(timeout: float, maximum: int) -> str:
-                        return review_provider.complete(
-                            ProviderRequest(
-                                prompt=prompt,
-                                model=verify_model,
-                                max_prompt_bytes=prompt_cap,
-                                max_response_bytes=maximum,
-                                max_output_tokens=verify_max_output_tokens,
-                                timeout_seconds=timeout,
-                                limits=DEFAULT_REVIEW_LIMITS,
-                            )
-                        ).text
-
-                    raw = work.execute(prompt, _send_verify)
-                    parse_and_apply_verification_response(selected, raw, records_by_id)
-                except DecisionUnavailable as exc:
-                    v_status = "failed"
-                    v_reason = exc.reason.value
-                    for pkt in selected:
-                        withhold_verification(pkt, records_by_id)
-                except (ProviderError, ReviewInputError, ValueError, TypeError):
-                    v_status = "failed"
-                    v_reason = DecisionReason.UNKNOWN.value
-                    for pkt in selected:
-                        withhold_verification(pkt, records_by_id)
+                failed = execute_verification(
+                    item, review_provider, work, records_by_id
+                )
+                v_status = "verified" if failed is None else "failed"
+                v_reason = None if failed is None else failed.value
 
                 calls_delta = work.calls - before_calls
                 if calls_delta > 0:
