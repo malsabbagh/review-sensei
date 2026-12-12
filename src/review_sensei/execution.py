@@ -809,9 +809,12 @@ def execute_call(
                 context = correction_context()
                 if context:
                     correction_prompt += "\n\n" + context
-                if context is None or not probe_dispatch(
-                    original, correction_prompt=correction_prompt
-                )[0]:
+                if (
+                    context is None
+                    or not probe_dispatch(
+                        original, correction_prompt=correction_prompt
+                    )[0]
+                ):
                     stop_reason = "prompt_budget"
                     correction_unfit = True
             retry_eligible = stop_reason is None

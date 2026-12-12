@@ -21,7 +21,7 @@ from review_sensei.planning import WorkRequirement, plan_work
 from review_sensei.reassessment_work import reassess, validate_work
 from review_sensei.request_packing import (
     EncodedRequest,
-    primary_transport_body,
+    consume_transport,
     primary_wire_adapter,
 )
 from review_sensei.service import ReviewService
@@ -362,7 +362,8 @@ class SharedWorkTests(unittest.TestCase):
                     else ResourceBudgetTracker
                 )
                 tracker = tracker_type(budget, monotonic=lambda: now[0])
-                provider = Mock(name="fixture", model="fixture")
+                provider = Mock(spec=["name", "model", "complete"], model="fixture")
+                provider.name = "fixture"
                 provider.complete.return_value = ProviderResponse("{}", "fixture")
 
                 def validate(response):
@@ -518,7 +519,9 @@ class SharedWorkTests(unittest.TestCase):
 
             @primary_wire_adapter
             def complete(self, request):
-                self.bodies.append(primary_transport_body(self.encode_request(request)))
+                self.bodies.append(
+                    consume_transport(self.encode_request(request), 60)[0]
+                )
                 return ProviderResponse("{}", self.name, self.model)
 
         def invalid(_response):

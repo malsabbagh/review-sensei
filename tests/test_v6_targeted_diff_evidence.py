@@ -709,7 +709,14 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
         self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
         self.assertEqual(self.pr.reviews[-1]["state"], "APPROVED")
         self.assertEqual(self.pr.reviews[-1]["commit_id"], HEAD_A)
-        self.assertEqual(self.prompts[1], self.prompts[2])  # Never stack retry text.
+        # The second repair may retain validated scope, but must not stack
+        # the generic correction or replace the original evidence.
+        for prompt in self.prompts[1:3]:
+            self.assertEqual(prompt.count("<review-output-correction>"), 1)
+        marker = "\n\nKeep at least the stated number"
+        self.assertEqual(
+            self.prompts[1].split(marker)[0], self.prompts[2].split(marker)[0]
+        )
         self.assertIn("without Markdown fences or prose", self.prompts[1])
         self.assertEqual(len(set(self.reads_at_dispatch[:3])), 1)
         self.assertIn("+cents = 100", self.prompts[3])

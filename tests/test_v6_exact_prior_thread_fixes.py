@@ -246,7 +246,7 @@ def _evaluate(context, result, *, scenario="fixed", batches=None, remaining=1):
             text=json.dumps(body), provider="test", model="reviewer"
         )
 
-    provider = mock.Mock(complete=mock.Mock(side_effect=complete))
+    provider = mock.Mock(spec=["complete"], complete=mock.Mock(side_effect=complete))
     context.service.provider = provider
     assessments, calls = verify_context_carried_forward_fixes(
         context,
