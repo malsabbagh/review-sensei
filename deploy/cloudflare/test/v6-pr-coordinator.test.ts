@@ -1,4 +1,6 @@
-import { generateOnboardingReceipt, readV6Onboarding } from "../src/v6-onboarding";
+import {
+  generateOnboardingReceipt, readV6Onboarding, V6_STABLE_CANARY_ID, V6_STABLE_CANARY_REPOSITORY,
+} from "../src/v6-onboarding";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import contract from "../../../src/review_sensei/schemas/v6-coordinator-contract.json";
@@ -3266,6 +3268,68 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
       expect((await store.getSlot(slotKey42))?.state).toBe("HOLD");
       expect(provider.calls.commentListReads).toBe(1);
     }
+  });
+
+  it("admits the promoted stable smoke test only for the exact canary PR before general activation", async () => {
+    const repository = V6_STABLE_CANARY_REPOSITORY;
+    const refSha = "e".repeat(40);
+    const caller = `${repository}/.github/workflows/review-sensei-review.yml@refs/pull/42/merge`;
+    const stable = "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/v6-stable";
+    const acquire = async (
+      changes: Partial<OidcClaims> = {}, settings: Partial<WorkerEnv> = {}, tagObject = refSha,
+    ) => {
+      const { engine, env, provider } = createHarness({
+        V6_PILOT_REPOSITORIES: undefined, V6_PILOT_WORKFLOW_REF: undefined,
+        V6_WORKFLOW_TAG: "v6", V6_STABLE_QUALIFICATION_ENABLED: "true", ...settings,
+      });
+      const claims = makeClaims({
+        repository, repository_id: V6_STABLE_CANARY_ID, repository_owner: "malsabbagh",
+        workflow_ref: caller, job_workflow_ref: stable, job_workflow_sha: refSha, ...changes,
+      });
+      provider.repoInfo = { id: claims.repository_id, fork: false, default_branch: "main" };
+      provider.prBindings.set(42, {
+        head_sha: HEAD_SHA_1, base_repo_id: claims.repository_id, state: "open",
+        head_repo_id: claims.repository_id, is_fork_pr: false,
+      });
+      provider.runtimeShas = { commitSha: WORKFLOW_SHA, refSha: tagObject };
+      const result = await engine.handleAcquire(env, {
+        oidc_token: provider.registerOidc("canary", claims),
+        pull_request: 42, head_sha: HEAD_SHA_1, capabilities: ["review_publish"],
+      });
+      if (result.status === 200) {
+        // Later lease operations identify the PR by its slot, not pull_request.
+        const release = await engine.handleRelease(env, {
+          oidc_token: "canary", slot_key: result.body.slot_key, generation: result.body.generation,
+          lease_epoch: result.body.lease_epoch, reservation_id: result.body.reservation_id,
+        });
+        expect(release.status).toBe(200);
+      } else {
+        expect(provider.calls.mints).toBe(0);
+      }
+      return result.status;
+    };
+    expect(await acquire()).toBe(200);
+    expect(await acquire({ job_workflow_sha: WORKFLOW_SHA })).toBe(200);
+    expect(await acquire({ job_workflow_sha: WORKFLOW_SHA }, {}, WORKFLOW_SHA)).toBe(403);
+    for (const flag of [undefined, "false", "TRUE", "1"]) {
+      expect(await acquire({}, { V6_STABLE_QUALIFICATION_ENABLED: flag })).toBe(403);
+    }
+    const ordinary = {
+      repository: "malsabbagh/ordinary", repository_id: 1234,
+      workflow_ref: caller.replace(repository, "malsabbagh/ordinary"),
+    };
+    expect(await acquire(ordinary, { V6_STABLE_ENABLED: "true" })).toBe(200);
+    expect(await acquire({}, { V6_PILOT_REPOSITORIES: repository })).toBe(403);
+    for (const changes of [
+      ordinary,
+      { ...ordinary, repository_id: V6_STABLE_CANARY_ID },
+      { repository_id: V6_STABLE_CANARY_ID + 1 },
+      { event_name: "issue_comment" },
+      { workflow_ref: caller.replace("review-sensei-review", "other") },
+      { ref: "refs/pull/43/merge", workflow_ref: caller.replace("/42/", "/43/") },
+      { job_workflow_ref: stable.replace("refs/tags/", "refs/heads/") },
+      { job_workflow_sha: "f".repeat(40) },
+    ]) expect(await acquire(changes)).toBe(403);
   });
 
   it("accepts review-sensei-v6-pilot.yml@refs/tags/<tag> under V6_PILOT_WORKFLOW_TAG when runtime SHA matches", async () => {

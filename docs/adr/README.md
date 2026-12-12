@@ -11,6 +11,7 @@ Process: `docs/process/adr-process.md`
 
 | ADR | Status | Decision | Related issue | Notes |
 | --- | --- | --- | --- | --- |
+| [0148](0148-v6-stable-release-channel.md) | Proposed | Separate published-only stable releases from source-built V6 | V6 stable channel | Qualified wheel pair and public canary; no existing caller migration |
 | [0146](0146-review-by-exception.md) | Proposed | Settle verified claims for an exact head and escalate exceptions | Review-by-exception v2 | Opt-in only; isolated shadow, bounded evidence, no merge or live promotion |
 | [0145](0145-v6-one-writer-per-pr-coordinator.md) | Proposed | Authorize narrow `V6PrCoordinator` Durable Object for per-PR fencing & token escrow | v6 one-writer-per-PR architecture | Amends ADR 0020/0073/0144; PR stays sole recovery ledger; `v5` pinned & untouched |
 | [0144](0144-github-governed-recovery.md) | Proposed | Adopt GitHub-governed v6 recovery without fixed read caps | v6 recovery architecture | Dual credentials with 5-read App allowlist, exclusive writer ownership, stability-verified pagination, PR-resident results, `v5` pinned until release gate passes |

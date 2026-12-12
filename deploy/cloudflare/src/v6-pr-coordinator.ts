@@ -1,4 +1,4 @@
-import { V6_ONBOARDING_TAG, onboardingRuntimeMatches, requireV6Admission, v6RollbackRepositories, verifyOnboardingEventRef } from "./v6-onboarding";
+import { V6_ONBOARDING_TAG, V6_STABLE_TAG, V6_ONBOARDING_WORKFLOW, stableV6Enabled, stableV6CandidateTag, onboardingRuntimeMatches, requireV6Admission, v6RollbackRepositories, verifyOnboardingEventRef } from "./v6-onboarding";
 import { DurableObject } from "cloudflare:workers";
 import { brokerDiagnostic } from "./broker-diagnostics";
 import type { BrokerDispatchControl } from "./broker-dispatch-control";
@@ -1700,7 +1700,10 @@ export class V6PrCoordinatorEngine {
     const enrollment = await requireV6Admission(
       env, claims, this.clock.isTrusted() ? this.clock.nowMs() : NaN,
     );
-    if (enrollment === null) await this.verifyPinnedWorkflow(env, claims);
+    const pr = body.pull_request ?? parseCanonicalSlotKey(body.slot_key)?.pullRequest;
+    if (enrollment === null) {
+      await this.verifyPinnedWorkflow(env, claims, isPositiveSafeInt(pr) ? pr : undefined);
+    }
 
     const installationId = await this.provider.installationFor(claims.repository);
     if (installationId === null || (enrollment !== null && installationId !== enrollment.installationId)) {
@@ -1721,7 +1724,6 @@ export class V6PrCoordinatorEngine {
     }
 
     if (enrollment !== null) {
-      const pr = body.pull_request ?? parseCanonicalSlotKey(body.slot_key)?.pullRequest;
       if (!isPositiveSafeInt(pr)) throw new Error("v6_lease_unauthorized_tuple");
       verifyOnboardingEventRef(claims, repoInfo.default_branch, pr);
     }
@@ -1740,7 +1742,7 @@ export class V6PrCoordinatorEngine {
     };
   }
 
-  private async verifyPinnedWorkflow(env: WorkerEnv, claims: OidcClaims): Promise<void> {
+  private async verifyPinnedWorkflow(env: WorkerEnv, claims: OidcClaims, pullRequest: number | undefined): Promise<void> {
     const pinnedRef = env.V6_WORKFLOW_REF?.trim() || env.V6_PILOT_WORKFLOW_REF?.trim();
     const pinnedTag = env.V6_WORKFLOW_TAG?.trim() || env.V6_PILOT_WORKFLOW_TAG?.trim();
 
@@ -1775,6 +1777,20 @@ export class V6PrCoordinatorEngine {
         claims.job_workflow_sha !== runtime.commitSha &&
         claims.job_workflow_sha !== runtime.refSha
       ) {
+        throw new Error("v6_lease_unauthorized_tuple");
+      }
+      return;
+    }
+
+    const stableRef = `${PUBLIC_REPOSITORY}/${V6_ONBOARDING_WORKFLOW}@refs/tags/${V6_STABLE_TAG}`;
+    const candidateTag = stableV6CandidateTag(env, claims, pullRequest);
+    if (claims.job_workflow_ref === stableRef || candidateTag !== null) {
+      if (candidateTag === null && !stableV6Enabled(env)) {
+        throw new Error("v6_lease_unauthorized_tuple");
+      }
+      const runtime = await this.provider.workflowRuntimeShas(candidateTag ?? V6_STABLE_TAG);
+      if (runtime.refSha === runtime.commitSha ||
+          (claims.job_workflow_sha !== runtime.commitSha && claims.job_workflow_sha !== runtime.refSha)) {
         throw new Error("v6_lease_unauthorized_tuple");
       }
       return;
