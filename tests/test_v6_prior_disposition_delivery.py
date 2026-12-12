@@ -27,6 +27,11 @@ from review_sensei_github.v6_fresh_analysis import (
     _review_result_to_unresolved_payload,
     v6_provider_settings,
 )
+from review_sensei_github.v6_maintainer_commands import (
+    execute_v6_maintainer_command,
+    format_maintainer_state_comment,
+    load_v6_maintainer_state,
+)
 from review_sensei_github.v6_recovery_engine import (
     _effect_tag,
     _format_overflow_finding_section,
@@ -40,7 +45,10 @@ from review_sensei_github.v6_recovery_ledger import (
     extract_v6_record_markers,
     format_v6_record_comment,
 )
-from review_sensei_github.v6_review_presentation import github_markdown_finding
+from review_sensei_github.v6_review_presentation import (
+    github_markdown_finding,
+    github_review_body,
+)
 
 from review_sensei.configuration import parse_configuration_text
 from review_sensei.context import finding_lifecycle_for_comment
@@ -347,6 +355,104 @@ decision:
         self.assertEqual(len(results), 1)
         return out, results[0].findings_payload[0]
 
+    def _next_push_findings(self):
+        self.pr.head_sha = HEAD_B
+        history = load_prior_finding_history(
+            owner=self.slug.split("/")[0],
+            repo=self.slug.split("/")[1],
+            pull_request=PR_NUMBER,
+            current_head_sha=HEAD_B,
+            repository_id=self.repo_info["id"],
+            expected_app_id=APP_ID,
+            workflow_token_transport=_ScriptedTransport(self.pr.handle_wf),
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+        )
+        return history.prior_findings
+
+
+class BodyFindingOverrideTests(_PriorDispositionHarness):
+    finding = replace(ORIGINAL, path="src/store.py", side="FILE", line=None)
+
+    def _overridden_body(self, *, standalone=True):
+        (instance,) = self._seed_review_envelope_and_thread(
+            comments=(self.finding,), review_head=FIRST
+        )
+        self.assertFalse(self.pr.review_threads)
+        # Publish the same decorated body as the hosted writer, not the
+        # undecorated staging text used by the inline-thread fixture.
+        (record,) = extract_v6_record_markers(self.pr.comments[0]["body"])
+        (env,) = record.findings_payload
+        body = github_review_body(env, env["review_body"])
+        tag = _effect_tag(record.operation_id, record.payload_sha256)
+        self.pr.reviews[0]["body"] = f"{body.rstrip()}\n\n{tag}"
+        override = f"@reviewsensei override RS-{instance[:6].upper()} acceptable risk"
+        command = execute_v6_maintainer_command(
+            body=override,
+            actor="maintainer",
+            actor_association="OWNER",
+            head_sha=FIRST,
+            comments=self.pr.comments,
+            reviews=self.pr.reviews,
+            expected_app_id=APP_ID,
+            now_epoch=self.now,
+        )
+        self.assertTrue(command.applied, command.diagnostic)
+        self.assertEqual(command.resolved_fingerprints, (instance,))
+        state_body = (
+            format_maintainer_state_comment(command.state_record)
+            if standalone
+            else f"{command.state_comment_body}\n\n<!-- reviewsensei:command-reply op={command.state_record.operation_id} -->"
+        )
+        self.pr.add_comment(state_body, is_app=True)
+        state = load_v6_maintainer_state(self.pr.comments, expected_app_id=APP_ID)
+        self.assertEqual(state.disposed_fingerprints_for_head(FIRST), {instance})
+        self.assertFalse(state.disposed_fingerprints_for_head(HEAD_A))
+        return override
+
+    def _assert_still_open(self):
+        self.current = CURRENT.replace("    delete_item", "    return delete_item")
+        self.fixed = []
+        out, env = self._run()
+        self.assertEqual(len(self.verify_inputs), 1)
+        (row,) = env["prior_finding_dispositions"]
+        self.assertEqual((row["status"], row["head_sha"]), ("uncertain", HEAD_A))
+        (carried,) = env["carried_forward_findings"]
+        self.assertEqual(carried["fingerprint"], _fp(self.finding))
+        self.assertEqual(out["check_conclusion"], "failure")
+        self.assertNotIn("approval_review_id", out)
+        self.assertFalse(
+            any(review["state"] == "APPROVED" for review in self.pr.reviews)
+        )
+
+    def test_standalone_state_requires_new_head_override_before_approval(self):
+        override = self._overridden_body()
+        self._assert_still_open()
+        self.source_comment.update(id=820, body=override)
+        rc, recheck = self._invoke_cli("issue_comment")
+        self.assertEqual((rc, recheck["check_conclusion"]), (0, "success"), recheck)
+        self.assertEqual(recheck["model_calls_started"], 0)
+        self.assertEqual(recheck["approval_review_id"], self.pr.reviews[-1]["id"])
+        self.assertEqual(self.pr.reviews[-1]["commit_id"], HEAD_A)
+        self.assertEqual(self.pr.reviews[-1]["state"], "APPROVED")
+        (still_open,) = self._next_push_findings()
+        self.assertEqual(still_open.fingerprint, _fp(self.finding))
+
+    def test_command_reply_also_preserves_the_prior_body_finding(self):
+        self._overridden_body(standalone=False)
+        self._assert_still_open()
+
+    def test_verified_fix_retires_the_prior_body_finding(self):
+        self._overridden_body()
+        self.fixed = [self.finding]
+        out, env = self._run()
+        self.assertEqual(len(self.verify_inputs), 1)
+        (row,) = env["prior_finding_dispositions"]
+        self.assertEqual((row["status"], row["evidence_excerpt"]), ("fixed", FIX_LINE))
+        self.assertFalse(env.get("carried_forward_findings"))
+        self.assertEqual(out["check_conclusion"], "success")
+        self.assertIn("approval_review_id", out)
+        self.assertEqual(self._next_push_findings(), ())
+
 
 class PriorDispositionDeliveryTests(_PriorDispositionHarness):
     def test_only_explicit_fix_resolves_across_two_published_heads_and_retry_is_inert(
@@ -386,18 +492,7 @@ class PriorDispositionDeliveryTests(_PriorDispositionHarness):
         self.same = {(_fp(ORIGINAL), finding_instance_fingerprint(MOVED))}
         self._run()
         self.pr.review_threads[0]["isResolved"] = True
-        self.pr.head_sha = HEAD_B
-        history = load_prior_finding_history(
-            owner=self.slug.split("/")[0],
-            repo=self.slug.split("/")[1],
-            pull_request=PR_NUMBER,
-            current_head_sha=HEAD_B,
-            repository_id=self.repo_info["id"],
-            expected_app_id=APP_ID,
-            workflow_token_transport=_ScriptedTransport(self.pr.handle_wf),
-            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
-        )
-        self.assertEqual(history.prior_findings, ())
+        self.assertEqual(self._next_push_findings(), ())
 
     def test_new_head_after_thread_scan_prevents_automatic_resolution(self):
         self._seed_review_envelope_and_thread(comments=(ORIGINAL,), review_head=FIRST)

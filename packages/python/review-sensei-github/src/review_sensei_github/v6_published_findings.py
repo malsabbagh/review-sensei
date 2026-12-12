@@ -20,16 +20,13 @@ from .v6_credential_matrix import GitHubEventKind, RepositoryVisibility
 from .v6_finding_history import (
     PriorFinding,
     _reconstruct_partitioned_unresolved_record,
-    carried_forward_target,
     fixed_prior_rows,
 )
-from .v6_finding_targets import FindingTargets
 from .v6_fresh_analysis import (
     require_classified_review_findings,
     serialize_v6_finding,
     v6_inline_comment_body,
 )
-from .v6_maintainer_commands import load_v6_maintainer_state
 from .v6_post_delivery import (
     _complete_visible_review_details,
     _completed_effect_id,
@@ -217,7 +214,6 @@ def published_prior_findings(
     physical_parts: dict[tuple[str, str, str], list[int]] = defaultdict(list)
     records: list[V6LedgerRecord] = []
     detail_bodies: dict[int, str] = {}
-    record_comments: list[Mapping[str, Any]] = []
     for item in comments:
         body = item.get("body")
         if not isinstance(body, str) or not verify_app_authored_record(
@@ -233,7 +229,6 @@ def published_prior_findings(
                 body == format_v6_record_marker(markers[0])
                 or body == format_v6_record_comment(markers[0])
             ):
-                record_comments.append(item)
                 record = markers[0]
                 records.append(record)
                 cid = item.get("id")
@@ -538,27 +533,10 @@ def published_prior_findings(
                 effective_blocking=target.blocks_approval or current.blocks_approval,
                 needs_human=target.needs_human or current.needs_human,
             )
-    state = load_v6_maintainer_state(
-        record_comments,
-        expected_app_id=app_id,
-        expected_bot_login=bot_login,
-        expected_bot_user_id=bot_user_id,
-    )
-    for origin in {p.prior_head_sha for p in active.values() if p.thread_id is None}:
-        targets = FindingTargets(
-            [
-                *state.finding_targets_by_head.get(origin, ()),
-                *(
-                    carried_forward_target(p)
-                    for p in active.values()
-                    if p.prior_head_sha == origin
-                ),
-            ]
-        )
-        for instance in targets.cleared_instances(
-            state.disposed_fingerprints_for_head(origin)
-        ):
-            active.pop((origin, instance, None), None)
+
+    # All active rows come from earlier heads. Accepting risk on one of
+    # those heads is not proof of a fix on this one. Leave current-head
+    # dispositions to delivery and retire body rows only on verified fixes.
     for fixed_head, fixed_instance, fingerprint in body_fixes:
         finding = active.get((fixed_head, fixed_instance, None))
         if finding and not finding.needs_human and finding.fingerprint == fingerprint:

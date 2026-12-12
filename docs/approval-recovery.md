@@ -345,6 +345,10 @@ when its mapping is unique. If several instances share it, the command reports
 their IDs and records no decisions from that request. Saved ambiguous decisions
 remain in the ledger and leave the findings open.
 
+An override accepts risk on the reviewed commit only. After a push, a required
+finding published in the review body without an inline thread still needs a
+verified fix or a new decision on the current commit.
+
 For an older inline thread on the current head with only a lifecycle marker,
 ReviewSensei matches the original path, line, side and full explanation to the
 saved finding. A thread that requires human clearance stays open when that
