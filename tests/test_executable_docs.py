@@ -473,33 +473,41 @@ class DocumentedV6SkillTests(unittest.TestCase):
         ]
         self.assertTrue(any("--check" in arguments for arguments in examples))
         self.assertTrue(any("--diff" in arguments for arguments in examples))
-        original = CANONICAL_V6_CALLER.read_bytes()
+        # The production examples select stable, but inspection must not
+        # migrate a source-channel caller or change the V6 contract version.
+        bare = CANONICAL_V6_CALLER.read_bytes()
+        ref = b"review-sensei-v6.yml@v6\n"
+        self.assertEqual(bare.count(ref), 1)
+        stable = bare.replace(ref, b"review-sensei-v6.yml@v6-stable\n")
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             path = directory / ".github" / "workflows" / "review-sensei-review.yml"
             path.parent.mkdir(parents=True)
-            path.write_bytes(original)
-            for arguments in examples:
-                with self.subTest(arguments=arguments):
-                    self.assertNotIn("--write", arguments)
-                    self.assertNotIn("--migrate", arguments)
-                    self.assertEqual(arguments.count("--public-workflow-tag"), 1)
-                    tag = arguments.index("--public-workflow-tag") + 1
-                    self.assertEqual(arguments[tag], "v6")
-                    result = subprocess.run(
-                        [sys.executable, "-m", "review_sensei_github", *arguments],
-                        cwd=directory,
-                        env=_documented_command_environment(),
-                        capture_output=True,
-                        text=True,
-                        timeout=120,
-                    )
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    if "--check" in arguments:
-                        report = json.loads(result.stdout)
-                        self.assertTrue(report["is_current"])
-                        self.assertEqual(report["contract_version"], "v6")
-                    self.assertEqual(path.read_bytes(), original)
+            for channel, original in (("v6", bare), ("v6-stable", stable)):
+                path.write_bytes(original)
+                for arguments in examples:
+                    with self.subTest(channel=channel, arguments=arguments):
+                        self.assertNotIn("--write", arguments)
+                        self.assertNotIn("--migrate", arguments)
+                        self.assertEqual(arguments.count("--public-workflow-tag"), 1)
+                        tag = arguments.index("--public-workflow-tag") + 1
+                        self.assertEqual(arguments[tag], "v6-stable")
+                        result = subprocess.run(
+                            [sys.executable, "-m", "review_sensei_github", *arguments],
+                            cwd=directory,
+                            env=_documented_command_environment(),
+                            capture_output=True,
+                            text=True,
+                            timeout=120,
+                        )
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        if "--check" in arguments:
+                            report = json.loads(result.stdout)
+                            self.assertTrue(report["is_current"])
+                            self.assertEqual(report["contract_version"], "v6")
+                        if "--diff" in arguments:
+                            self.assertEqual(result.stdout, "")
+                        self.assertEqual(path.read_bytes(), original)
 
     def test_comment_examples_route_to_current_v6_operations(self):
         from review_sensei_github.trigger import (
