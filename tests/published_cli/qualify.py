@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from runpy import run_path
 
 PATCH = (
     "diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-x = 0\n+x = 1\n"
@@ -29,8 +30,6 @@ NUMERIC = {
     "advanced.context.symbol_context.max_bytes": (131072, 131072, "int"),
     "advanced.context.symbol_context.max_depth": (1, 1, "int"),
     "advanced.resources.timeout_seconds": (900, 3600, "float"),
-    "advanced.resources.max_provider_calls": (8, 64, "int"),
-    "advanced.resources.review_deadline_seconds": (600, 1800, "int"),
     "advanced.review_work.batch_diff_bytes": (131072, 1048576, "int"),
     "advanced.review_work.batch_prompt_bytes": (262144, 4194304, "int"),
     "advanced.review_work.max_total_prompt_bytes": (2097152, 2097152, "int"),
@@ -122,9 +121,10 @@ def many_hunks(count):
 
 
 def cases(
-    max_provider_calls_ceiling: int = 64,
-    review_deadline_default: int = 600,
-    review_deadline_ceiling: int = 1800,
+    *,
+    max_provider_calls_ceiling: int,
+    review_deadline_default: int,
+    review_deadline_ceiling: int,
 ):
     out = []
 
@@ -1016,13 +1016,10 @@ class Runner:
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--expected-version", required=True)
-    p.add_argument(
-        "--review-deadline-ceiling-seconds",
-        type=int,
-        choices=(600, 900, 1800),
-        required=True,
+    contracts = run_path(
+        str(Path(__file__).resolve().parents[2] / "scripts/qualify_published_cli.py")
     )
+    contracts["add_resource_contract_arguments"](p)
     p.add_argument("--expected-github-version", required=True)
     p.add_argument("--report", type=Path, required=True)
     p.add_argument("--jobs", type=int, default=4)
@@ -1030,15 +1027,8 @@ def main():
     p.add_argument("--filter", default="")
     p.add_argument("--large-total-work", action="store_true")
     args = p.parse_args()
-    if (args.expected_version == "0.6.23") != (
-        args.review_deadline_ceiling_seconds == 600
-    ):
-        p.error(
-            "the 600-second ceiling is required only for the pinned 0.6.23 baseline"
-        )
-    version = importlib.metadata.version("review-sensei")
-    if version != args.expected_version:
-        p.error("installed distribution does not match exact expected version")
+    resources = contracts["require_installed_review_resources"](p, args)
+    version = args.expected_version
     if (
         importlib.metadata.version("review-sensei-github")
         != args.expected_github_version
@@ -1050,14 +1040,10 @@ def main():
     if "site-packages" not in origin and "dist-packages" not in origin:
         p.error("qualification requires an installed package, not a source import")
     runner = Runner(args)
-    # scripts/qualify_published_cli.py pins 0.6.23 as the sole historical regression baseline.
-    is_0623 = args.expected_version == "0.6.23"
-    max_provider_calls_ceiling = 32 if is_0623 else 64
-    review_deadline_default = 120 if is_0623 else 600
     all_cases = cases(
-        max_provider_calls_ceiling=max_provider_calls_ceiling,
-        review_deadline_default=review_deadline_default,
-        review_deadline_ceiling=args.review_deadline_ceiling_seconds,
+        max_provider_calls_ceiling=resources.provider_calls_ceiling,
+        review_deadline_default=resources.deadline_default_seconds,
+        review_deadline_ceiling=resources.deadline_ceiling_seconds,
     )
     selected = [
         c

@@ -11,9 +11,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from itertools import product
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
@@ -30,11 +31,12 @@ from qualify_published_cli import (
     HISTORICAL_PAIR,
     HISTORICAL_SUITES,
     HOSTED_MANIFEST,
+    ReviewResourceContract,
     clean_environment,
     deadline_suite_options,
     download_command,
     exact_version,
-    expected_review_deadline_ceiling,
+    expected_review_resources,
     propagation_download,
     qualification_mode,
     require_hosted_pin,
@@ -51,51 +53,58 @@ from qualify_published_cli import (
 
 
 class BootstrapContracts(unittest.TestCase):
-    def test_review_deadline_ceiling_distinguishes_same_version_wheels(self):
-        for version, called_source, expected in (
-            ("0.6.23", False, 600),
-            ("0.6.23", True, 600),
-            ("0.8.14", False, 900),
-            ("0.8.14", True, 900),
-            ("0.9.3", False, 900),
-            ("0.9.3", True, 1800),
-            ("0.9.4", False, 1800),
+    def test_review_resources_distinguish_same_version_wheels(self):
+        for version, source, calls, default, ceiling in (
+            (HISTORICAL_PAIR[0], "published", 32, 120, 600),
+            ("0.8.14", "published", 32, 120, 600),
+            ("0.9.0", "published", 32, 120, 600),
+            ("0.9.3", "published", 64, 120, 600),
+            ("0.9.3", "called-source", 64, 600, 1800),
         ):
-            with self.subTest(version=version, called_source=called_source):
+            with self.subTest(version=version, source=source):
                 self.assertEqual(
-                    expected_review_deadline_ceiling(
-                        version, called_source=called_source
-                    ),
-                    expected,
+                    expected_review_resources(version, wheel_source=source),
+                    ReviewResourceContract(calls, default, ceiling),
                 )
+        for version, source in (
+            ("0.9.4", "published"),
+            ("0.9.4", "called-source"),
+            ("0.6.23", "called-source"),
+            ("0.9.3", "other"),
+        ):
+            with (
+                self.subTest(version=version, source=source),
+                self.assertRaisesRegex(ValueError, "No review resource contract"),
+            ):
+                expected_review_resources(version, wheel_source=source)
 
     def test_only_deadline_suites_get_the_expected_ceiling(self):
         for suite in ("qualify", "seam_boundaries", "operations"):
             with self.subTest(suite=suite):
                 self.assertEqual(
-                    deadline_suite_options(suite, deadline_ceiling=1800),
-                    ["--review-deadline-ceiling-seconds", "1800"]
+                    deadline_suite_options(suite, wheel_source="called-source"),
+                    ["--wheel-source", "called-source"]
                     if suite != "operations"
                     else [],
                 )
         with self.assertRaisesRegex(argparse.ArgumentTypeError, "exact X.Y.Z"):
-            expected_review_deadline_ceiling("0.9", called_source=True)
+            expected_review_resources("0.9", wheel_source="called-source")
 
     def test_valid_deadline_contracts_reach_wheel_check_in_both_suites(self):
         # Exercise each real parser, stopping at the first package lookup so
         # this bootstrap test never needs to install or execute a wheel. Use
         # the driver's pin so a drifted standalone baseline fails this test.
         contracts = (
-            (*HISTORICAL_PAIR, 600),
-            ("0.8.14", "0.3.20", 900),
-            ("0.9.3", "0.3.38", 900),
-            ("0.9.3", "0.3.38", 1800),
+            (*HISTORICAL_PAIR, "published", 600),
+            ("0.8.14", "0.3.20", "published", 600),
+            ("0.9.3", "0.3.38", "published", 600),
+            ("0.9.3", "0.3.38", "called-source", 1800),
         )
-        for suite, (version, github, ceiling) in product(
+        for suite, (version, github, source, ceiling) in product(
             ("qualify", "seam_boundaries"), contracts
         ):
             with (
-                self.subTest(suite=suite, version=version, ceiling=ceiling),
+                self.subTest(suite=suite, version=version, source=source),
                 tempfile.TemporaryDirectory() as directory,
             ):
                 script = Path(__file__).with_name(suite + ".py")
@@ -103,6 +112,8 @@ class BootstrapContracts(unittest.TestCase):
                     str(script),
                     "--expected-version",
                     version,
+                    "--wheel-source",
+                    source,
                     "--review-deadline-ceiling-seconds",
                     str(ceiling),
                     "--report",
@@ -125,15 +136,19 @@ class BootstrapContracts(unittest.TestCase):
     ):
         for suite in ("qualify", "seam_boundaries"):
             script = Path(__file__).with_name(suite + ".py")
-            for version, ceiling, message in (
-                ("0.9.3", "0", "invalid choice"),
-                ("0.9.3", "-1", "invalid choice"),
-                ("0.9.3", "1200", "invalid choice"),
-                ("0.9.3", "600", "pinned 0.6.23 baseline"),
-                ("0.6.23", "900", "pinned 0.6.23 baseline"),
-                ("0.6.23", "1800", "pinned 0.6.23 baseline"),
+            for version, source, ceiling, message in (
+                ("0.9.3", "published", "0", "requires a 600-second"),
+                ("0.9.3", "published", "-1", "requires a 600-second"),
+                ("0.9.3", "called-source", "1200", "requires a 1800-second"),
+                ("0.9.3", "called-source", "600", "requires a 1800-second"),
+                ("0.9.3", "published", "1800", "requires a 600-second"),
+                ("0.6.23", "published", "900", "requires a 600-second"),
+                ("0.6.23", "called-source", "600", "No review resource contract"),
+                ("0.9.4", "published", "1800", "No review resource contract"),
             ):
-                with self.subTest(suite=suite, version=version, ceiling=ceiling):
+                with self.subTest(
+                    suite=suite, version=version, source=source, ceiling=ceiling
+                ):
                     with tempfile.TemporaryDirectory() as directory:
                         report = Path(directory) / "report"
                         command = [
@@ -142,6 +157,8 @@ class BootstrapContracts(unittest.TestCase):
                             str(script),
                             "--expected-version",
                             version,
+                            "--wheel-source",
+                            source,
                             "--review-deadline-ceiling-seconds",
                             ceiling,
                             "--report",
@@ -155,6 +172,88 @@ class BootstrapContracts(unittest.TestCase):
                         self.assertEqual(result.returncode, 2, result.stderr)
                         self.assertIn(message, result.stderr)
                         self.assertFalse(report.exists())
+
+    def test_standalone_resource_check_refuses_same_version_wheel_swaps(self):
+        # Version lookup alone succeeds on a swapped 0.9.3 wheel. Simulate
+        # the installed seam independently of the expectation catalog.
+        for suite, (source, installed_default, installed_ceiling) in product(
+            ("qualify", "seam_boundaries"),
+            (("published", 600_000, 1_800_000), ("called-source", 120_000, 600_000)),
+        ):
+            with (
+                self.subTest(suite=suite, source=source),
+                tempfile.TemporaryDirectory() as temp,
+            ):
+                report = Path(temp) / "report"
+                module = Path(temp) / "site-packages" / "review_sensei" / "outcomes.py"
+                package = ModuleType("review_sensei")
+                package.outcomes = SimpleNamespace(
+                    __file__=str(module),
+                    RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING=64,
+                    RESOURCE_BUDGET_TIMEOUT_MS_CEILING=installed_ceiling,
+                    ResourceBudget=lambda: SimpleNamespace(
+                        timeout_ms=installed_default
+                    ),
+                )
+                script = Path(__file__).with_name(suite + ".py")
+                argv = [
+                    str(script),
+                    "--expected-version",
+                    "0.9.3",
+                    "--wheel-source",
+                    source,
+                    "--report",
+                    str(report),
+                ]
+                if suite == "qualify":
+                    argv += ["--expected-github-version", "0.3.38"]
+                stderr = io.StringIO()
+                with (
+                    patch.object(sys, "argv", argv),
+                    patch.dict(sys.modules, {"review_sensei": package}),
+                    patch("importlib.metadata.version", return_value="0.9.3"),
+                    patch(
+                        "importlib.metadata.distribution",
+                        return_value=SimpleNamespace(locate_file=lambda _: module),
+                    ),
+                    redirect_stderr(stderr),
+                    self.assertRaises(SystemExit) as refused,
+                ):
+                    runpy.run_path(str(script), run_name="__main__")
+                self.assertEqual(refused.exception.code, 2)
+                self.assertIn(
+                    f"installed ResourceBudget differs from the {source}",
+                    stderr.getvalue(),
+                )
+                self.assertFalse(report.exists())
+
+    def test_uncatalogued_release_refuses_before_installing_any_wheels(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "qualification"
+            with (
+                patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "qualify_published_cli.py",
+                        "--version",
+                        "0.9.4",
+                        "--github-version",
+                        "0.3.39",
+                        "--output",
+                        str(output),
+                    ],
+                ),
+                patch("qualify_published_cli.venv.EnvBuilder") as install,
+                redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(qualify_main(), 1)
+            install.assert_not_called()
+            report = json.loads((output / "summary.json").read_text())
+            self.assertIn(
+                "No review resource contract for published 0.9.4", report["error"]
+            )
+            self.assertFalse((output / "environment").exists())
 
     def test_missing_current_fixture_fails_before_install_with_error_receipt(self):
         import shutil

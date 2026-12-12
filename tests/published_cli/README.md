@@ -56,12 +56,20 @@ effects, not successful publication or a universal 100-comment capacity claim.
 See the [complete old-to-current oracle mapping](../../docs/validation/published-consumer-run-paths.md).
 `seam_boundaries.py` supplements console tests with installed
 model/budget constructor boundaries; those are not evidence of live inference.
-The launcher supplies `--review-deadline-ceiling-seconds` to both `qualify.py`
-and `seam_boundaries.py`. When running either directly, supply the expected
-ceiling for the installed artifact (1,800 for the updated called source, 900 for
-the original 0.9.3 release, or 600 for the pinned 0.6.23 baseline). Both scripts
-reject unsupported ceilings and refuse a value other than 600 on the historical
-baseline before running any cases.
+The launcher supplies the wheel's provenance (`--wheel-source published` or
+`--wheel-source called-source`) to both `qualify.py` and `seam_boundaries.py`.
+Both use the same explicit resource-contract catalog in the launcher and
+independently validate the installed engine. The published 0.9.3 wheel uses a
+120-second default and 600-second ceiling; the updated 0.9.3 called source uses
+a 600-second default and 1,800-second ceiling. The immutable 0.6.23 baseline
+remains at 120/600 seconds and at most 32 provider calls.
+
+When running either suite directly, select the artifact's actual source lane.
+`--review-deadline-ceiling-seconds` is an optional assertion, not an override.
+An unknown version/source pair or a disagreement with the installed boundary
+fails before cases run. A new version needs an explicit, independently reviewed
+catalog entry; neither a version number nor the wheel's reported limits alone
+establishes qualification.
 Cases test numeric/type limits, canonical config precedence, diff admission,
 chunking and cumulative calls, normalized output, retry/correction, persistence
 replay, CLI help/version, and coverage safety. Nine very large packing cases are

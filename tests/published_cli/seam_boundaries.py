@@ -4,28 +4,21 @@
 import argparse
 import dataclasses
 import hashlib
-import importlib.metadata
 import json
 import sys
 from pathlib import Path
+from runpy import run_path
 
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--expected-version", required=True)
-    p.add_argument(
-        "--review-deadline-ceiling-seconds",
-        type=int,
-        choices=(600, 900, 1800),
-        required=True,
+    contracts = run_path(
+        str(Path(__file__).resolve().parents[2] / "scripts/qualify_published_cli.py")
     )
+    contracts["add_resource_contract_arguments"](p)
     p.add_argument("--report", type=Path, required=True)
     a = p.parse_args()
-    if (a.expected_version == "0.6.23") != (a.review_deadline_ceiling_seconds == 600):
-        p.error(
-            "the 600-second ceiling is required only for the pinned 0.6.23 baseline"
-        )
-    assert importlib.metadata.version("review-sensei") == a.expected_version
+    resources = contracts["require_installed_review_resources"](p, a)
 
     from review_sensei.budgets import ProviderCapabilities, ReviewWorkBudgets
     from review_sensei.human_assessment import (
@@ -42,9 +35,6 @@ def main():
     from review_sensei.outcomes import ResourceBudget
     from review_sensei.validation import ReviewLimits, TotalWorkBudget
 
-    # scripts/qualify_published_cli.py pins 0.6.23 as the sole historical regression baseline.
-    max_calls_ceiling = 32 if a.expected_version == "0.6.23" else 64
-    timeout_ms_ceiling = a.review_deadline_ceiling_seconds * 1000
     a.report.mkdir(parents=True, exist_ok=True)
     rows = []
     inventory = []
@@ -74,13 +64,13 @@ def main():
         ceilings = {**defaults}
         if cls is TotalWorkBudget:
             ceilings.update(
-                max_chunks=max_calls_ceiling,
-                max_provider_calls=max_calls_ceiling,
+                max_chunks=resources.provider_calls_ceiling,
+                max_provider_calls=resources.provider_calls_ceiling,
             )
         if cls is ResourceBudget:
             ceilings.update(
-                max_provider_calls=max_calls_ceiling,
-                timeout_ms=timeout_ms_ceiling,
+                max_provider_calls=resources.provider_calls_ceiling,
+                timeout_ms=resources.deadline_ceiling_seconds * 1000,
                 max_prompt_bytes=4194304,
             )
         for field, default in defaults.items():
