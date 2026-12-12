@@ -1767,15 +1767,12 @@ class ReviewService:
         prompt_limit = min(
             request.limits.max_prompt_bytes, effective_budget.max_prompt_bytes
         )
-        # Keep room for the original retry allowance while retaining
-        # unknown response reservations after a transport failure.
-        response_slots = min(
-            effective_budget.max_provider_calls, effective_budget.max_retry_attempts + 1
-        )
+        # A known response replaces its reservation with actual bytes, so
+        # later stages and retries can use the remaining output allowance.
+        # Do not shrink a legal first response to reserve hypothetical retries.
         response_limit = min(
             request.limits.max_provider_response_bytes,
             effective_budget.max_output_bytes,
-            max(1, self.work_budgets.max_total_output_bytes // max(1, response_slots)),
         )
 
         for stage in self.stages:
