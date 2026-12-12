@@ -3836,8 +3836,6 @@ def run_v6_post_delivery(
             or (
                 claimed_exact_prior and current_binding is not None and not reply_effect
             )
-            (require_published_verdict and effective_review_outcome is not None)
-            or (claimed_exception and current_binding is not None)
             or (
                 review_published_payloads is None
                 and effective_review_outcome is not None
@@ -4021,21 +4019,25 @@ def run_v6_post_delivery(
                 and bool(current_binding.base_sha)
                 and not head_mismatch
             ),
-            live_legacy_scope=lambda envelope: bool(current_binding)
-            and _live_settlement_scope(
-                dual_client,
-                owner=owner,
-                repo=repo,
-                repository_id=repository_id,
-                pull_request=pull_request,
-                head_sha=head_sha,
-                base_sha=current_binding.base_sha if current_binding else "",
-                envelope=envelope,
-                event=event,
-                visibility=visibility,
-                granted_scopes=granted_scopes,
-                now_epoch=now_epoch,
-                legacy_settlement=True,
+            live_legacy_scope=lambda envelope: (
+                bool(current_binding)
+                and _live_settlement_scope(
+                    dual_client,
+                    owner=owner,
+                    repo=repo,
+                    repository_id=repository_id,
+                    pull_request=pull_request,
+                    head_sha=head_sha,
+                    base_sha=(current_binding.base_sha or "")
+                    if current_binding
+                    else "",
+                    envelope=envelope,
+                    event=event,
+                    visibility=visibility,
+                    granted_scopes=granted_scopes,
+                    now_epoch=now_epoch,
+                    legacy_settlement=True,
+                )
             ),
             claimed_exception=claimed_exception,
             approval_evidence_diagnostic=approval_evidence_diagnostic,

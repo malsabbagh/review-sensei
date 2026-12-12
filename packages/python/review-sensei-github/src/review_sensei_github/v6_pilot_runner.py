@@ -67,7 +67,7 @@ from .v6_pagination import NoProgressGuard
 from .v6_post_delivery import (
     V6ApprovalWriter,
     V6ReviewBinding,
-    _live_exception_review_scope,
+    _live_settlement_scope,
     finding_review_requests_changes,
     load_latest_v6_review_envelope,
     run_v6_post_delivery,
@@ -2971,21 +2971,19 @@ class V6PilotRunner:
                     else None,
                     expected_bot_login=config.expected_bot_login,
                     expected_bot_user_id=config.expected_bot_user_id,
-                    live_exception_scope=lambda envelope, base: (
-                        _live_exception_review_scope(
-                            dual_client,
-                            owner=config.owner,
-                            repo=config.repo,
-                            repository_id=config.repository_id,
-                            pull_request=config.pull_request,
-                            head_sha=config.head_sha,
-                            base_sha=base,
-                            envelope=envelope,
-                            event=config.event,
-                            visibility=config.visibility,
-                            granted_scopes=config.granted_scopes,
-                            now_epoch=self.clock(),
-                        )
+                    live_exception_scope=lambda envelope, base: _live_settlement_scope(
+                        dual_client,
+                        owner=config.owner,
+                        repo=config.repo,
+                        repository_id=config.repository_id,
+                        pull_request=config.pull_request,
+                        head_sha=config.head_sha,
+                        base_sha=base,
+                        envelope=envelope,
+                        event=config.event,
+                        visibility=config.visibility,
+                        granted_scopes=config.granted_scopes,
+                        now_epoch=self.clock(),
                     ),
                 )
                 if config.require_published_verdict
