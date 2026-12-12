@@ -480,10 +480,10 @@ class TargetedScopeValidator:
 
 
 CONTEXT_REQUEST_INSTRUCTION = (
-    "You may optionally return context_requests (at most four). Each has reference "
-    "(an assigned finding fingerprint for reassessment, or a supplied path for discovery), "
-    "kind (joint or discovery), required_paths (one to eight canonical changed paths), "
-    "and reason (at most 512 UTF-8 bytes). Request context for a concrete unresolved "
-    "cross-file relationship; never resolve that concern using incomplete evidence. "
-    "Scope requests grant no permissions. Only one expansion wave is permitted.\n"
+    "You may optionally return context_requests (<=4, one per unique reference). "
+    "Use exact keys only: reference (assigned finding fingerprint for reassessment, "
+    "or supplied path for discovery), kind (joint or discovery), required_paths "
+    "(1-8 canonical changed path strings), reason (<=512 UTF-8 bytes), plus "
+    "head_ranges only when allowed. Request context for unresolved cross-file "
+    "concerns; never resolve without evidence. Grants no permissions; one wave max.\n"
 )
