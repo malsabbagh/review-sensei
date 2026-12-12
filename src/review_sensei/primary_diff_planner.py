@@ -29,7 +29,7 @@ from typing import Any
 
 from .diff import DiffFileRecord, DiffHunk, analyze_diff, analyze_materialized_file_diff
 from .errors import ReviewInputError, ReviewSenseiError
-from .evidence import EvidenceSnapshot
+from .evidence import EvidenceSnapshot, HunkFragment
 from .hunk_subdivision import subdivide_hunk
 from .validation import DEFAULT_REVIEW_LIMITS
 
@@ -52,6 +52,7 @@ class PrimaryDiffUnit:
     patch_text: str
     is_fragment: bool
     group_key: tuple[str, str, int, str, int, int]
+    fragment: HunkFragment | None = None
 
 
 @dataclass(frozen=True)
@@ -315,6 +316,7 @@ def split_and_group_diff_units(
                         hunk_body=part.patch,
                         patch_text=part.patch,
                         is_fragment=True,
+                        fragment=part.fragment,
                         group_key=(
                             cluster_dir,
                             stem,
@@ -373,6 +375,7 @@ def pack_units_into_batches(
     batch_max_hunks: int = DEFAULT_PRIMARY_BATCH_MAX_HUNKS,
     prompt_ceiling_bytes: int,
     measure_prompt_fn: Callable[[str], int],
+    measure_input_fn: Callable[[str], int] | None = None,
 ) -> tuple[PlannedDiffBatch, ...]:
     """Pack grouped units into prompt-budgeted batches with strict 1x hunk coverage."""
 
@@ -382,6 +385,7 @@ def pack_units_into_batches(
     planned: list[PlannedDiffBatch] = []
     cur_units: list[PrimaryDiffUnit] = []
     cur_files: set[str] = set()
+    measure_input = measure_input_fn or measure_prompt_fn
 
     def _flush(batch_idx: int) -> None:
         diff_text = render_batch_diff_text(cur_units)
@@ -436,7 +440,7 @@ def pack_units_into_batches(
                 candidate_diff = render_batch_diff_text(candidate_units)
                 if (
                     len(candidate_diff.encode("utf-8")) > batch_max_bytes
-                    or measure_prompt_fn(candidate_diff) > prompt_ceiling_bytes
+                    or measure_input(candidate_diff) > prompt_ceiling_bytes
                 ):
                     _flush(len(planned))
                     cur_units = []
@@ -469,6 +473,7 @@ def plan_primary_diff(
     batch_max_hunks: int = DEFAULT_PRIMARY_BATCH_MAX_HUNKS,
     prompt_ceiling_bytes: int,
     measure_prompt_fn: Callable[[str], int],
+    measure_input_fn: Callable[[str], int] | None = None,
 ) -> PrimaryDiffPlan:
     """Split, group, subdivide, and pack verified per-file diffs into batches."""
 
@@ -478,7 +483,7 @@ def plan_primary_diff(
         batch_max_bytes=batch_max_bytes,
         batch_max_hunks=batch_max_hunks,
         prompt_ceiling_bytes=prompt_ceiling_bytes,
-        measure_prompt_fn=measure_prompt_fn,
+        measure_prompt_fn=measure_input_fn or measure_prompt_fn,
     )
     batches = pack_units_into_batches(
         units,
@@ -487,6 +492,7 @@ def plan_primary_diff(
         batch_max_hunks=batch_max_hunks,
         prompt_ceiling_bytes=prompt_ceiling_bytes,
         measure_prompt_fn=measure_prompt_fn,
+        measure_input_fn=measure_input_fn,
     )
     return PrimaryDiffPlan(
         units=tuple(units),

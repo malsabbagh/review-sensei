@@ -22,6 +22,7 @@ from ..decision_diagnostics import (
 from ..decision_execution import DecisionExecution
 from ..decision_provider import canonical
 from ..errors import ProviderError, ReviewInputError
+from ..request_packing import EncodedRequest
 from ..review_decision_contract import (
     PROBABILITY_TOLERANCE,
     ReviewDecisionAnswer,
@@ -70,11 +71,22 @@ class _DecisionHTTP:
         self._bind(request)
         return canonical(self._payload(request))
 
+    @property
+    def endpoint(self) -> str:
+        return self.settings.endpoint.rstrip("/") + self.path
+
+    def encode_request(self, request: ReviewDecisionRequest) -> EncodedRequest:
+        return EncodedRequest(
+            self.name,
+            self.model,
+            self.endpoint,
+            self.serialize_request(request).encode("utf-8"),
+        )
+
     def _payload(self, request: ReviewDecisionRequest) -> dict:
         raise NotImplementedError
 
-    def _send(self, body: str, execution: DecisionExecution) -> object:
-        endpoint = self.settings.endpoint.rstrip("/") + self.path
+    def _send(self, encoded: EncodedRequest, execution: DecisionExecution) -> object:
         headers = {"Content-Type": "application/json"}
         if self.key is not None:
             headers["Authorization"] = "Bearer " + self.key
@@ -108,8 +120,8 @@ class _DecisionHTTP:
             try:
                 with opener(
                     Request(
-                        endpoint,
-                        data=body.encode("utf-8"),
+                        encoded.endpoint,
+                        data=encoded.body,
                         headers=headers,
                         method="POST",
                     ),
@@ -145,7 +157,7 @@ class _DecisionHTTP:
                     reason, "decision transport unavailable"
                 ) from exc
 
-        raw = execution.execute(body, send)
+        raw = execution.execute(encoded.body.decode("utf-8"), send)
         try:
             return strict_json(raw)
         except ReviewInputError as exc:
@@ -187,7 +199,7 @@ class OllamaDecisionProvider(_DecisionHTTP):
     def evaluate(
         self, request: ReviewDecisionRequest, execution: DecisionExecution
     ) -> ReviewDecisionResponse:
-        value = self._send(self.serialize_request(request), execution)
+        value = self._send(self.encode_request(request), execution)
         if (
             not isinstance(value, dict)
             or value.get("done") is not True
@@ -308,7 +320,7 @@ class _SystemOneDecisionProvider(_RemoteDecisionHTTP):
     def evaluate(
         self, request: ReviewDecisionRequest, execution: DecisionExecution
     ) -> ReviewDecisionResponse:
-        value = self._send(self.serialize_request(request), execution)
+        value = self._send(self.encode_request(request), execution)
         try:
             return self._decode(request, value)
         except DecisionAnswerError:
@@ -413,7 +425,7 @@ class OpenAIDecisionProvider(_RemoteDecisionHTTP):
     def evaluate(
         self, request: ReviewDecisionRequest, execution: DecisionExecution
     ) -> ReviewDecisionResponse:
-        value = self._send(self.serialize_request(request), execution)
+        value = self._send(self.encode_request(request), execution)
         if (
             not isinstance(value, dict)
             or value.get("model") != self.model

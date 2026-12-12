@@ -377,7 +377,7 @@ _ALLOWED_DECISION_REASONS: frozenset[str] = frozenset(
 def _validate_origin_provenance(
     orig_dp: Mapping[str, Any] | None,
     provenance: Any,
-) -> tuple[int, dict[str, tuple[str, str | None]]] | None:
+) -> tuple[int, int, dict[str, tuple[str, str | None]]] | None:
     """Validate immutable origin deadline and per-candidate dispatch/reason provenance."""
     if not isinstance(orig_dp, Mapping) or not isinstance(provenance, Mapping):
         return None
@@ -388,6 +388,10 @@ def _validate_origin_provenance(
         return None
     deadline_ms = provenance.get("absolute_deadline_ms")
     if type(deadline_ms) is not int or deadline_ms <= 0:
+        return None
+    # Old origin checkpoints retain their original (shorter) cutoff.
+    deferred_deadline_ms = provenance.get("deferred_absolute_deadline_ms", deadline_ms)
+    if type(deferred_deadline_ms) is not int or deferred_deadline_ms < deadline_ms:
         return None
     raw_dp_cands = orig_dp.get("candidates")
     raw_prov_cands = provenance.get("candidates")
@@ -429,7 +433,7 @@ def _validate_origin_provenance(
         parsed[cid] = (state, reason)
     if set(parsed) != set(raw_prov_cands):
         return None
-    return deadline_ms, parsed
+    return deadline_ms, deferred_deadline_ms, parsed
 
 
 def has_defer_eligible_candidates(
@@ -440,7 +444,7 @@ def has_defer_eligible_candidates(
     validated = _validate_origin_provenance(decision_pass, origin_provenance)
     if validated is None or not isinstance(decision_pass, Mapping):
         return False
-    _, cand_map = validated
+    _, _, cand_map = validated
     raw_candidates = decision_pass.get("candidates")
     if not isinstance(raw_candidates, list):
         return False
@@ -469,7 +473,7 @@ def build_deferred_origin_record(
     validated = _validate_origin_provenance(orig_dp, orig_prov)
     if validated is None or not isinstance(orig_prov, Mapping):
         return None
-    deadline_ms, cand_map = validated
+    deadline_ms, deferred_deadline_ms, cand_map = validated
     orig_out_id, orig_out_sha = _originating_output_proof(
         batch_id,
         batch_result,
@@ -494,6 +498,11 @@ def build_deferred_origin_record(
             "originating_output_record_id": orig_out_id,
             "originating_output_sha256": orig_out_sha,
             "absolute_deadline_ms": deadline_ms,
+            **(
+                {"deferred_absolute_deadline_ms": deferred_deadline_ms}
+                if "deferred_absolute_deadline_ms" in orig_prov
+                else {}
+            ),
             "candidates": {
                 cid: (
                     {"dispatch_state": state, "reason": reason}
@@ -942,7 +951,7 @@ def run_deferred_decision_pass(
             updated_results.append(res)
             continue
 
-        origin_deadline_ms, origin_cand_map = validated_origin
+        _, deferred_origin_deadline_ms, origin_cand_map = validated_origin
         eligible_cids = [
             cid
             for cid in unprocessed_cids
@@ -1020,7 +1029,7 @@ def run_deferred_decision_pass(
                 settings=settings,
                 remaining_review_calls=calls_remaining,
                 verify_deadline_ms=verify_deadline_ms,
-                origin_deadline_ms=origin_deadline_ms,
+                origin_deadline_ms=deferred_origin_deadline_ms,
             )
             if computed_window is None:
                 return DeferredDecisionPassOutcome(
@@ -1033,6 +1042,14 @@ def run_deferred_decision_pass(
                     hold_calls_unknown=True,
                 )
             entitlement, absolute_deadline_ms = computed_window
+            # Discovery/ledger settlement before this window does not spend
+            # Decision time. Persist the remaining allowance once, so replay
+            # cannot replenish it, and never extend the original review.
+            absolute_deadline_ms = min(
+                absolute_deadline_ms,
+                int(now_fn() * 1000)
+                + max(0, settings.timeout_ms - entitlement["orig_elapsed_ms"]),
+            )
             win_binding = _window_binding(
                 plan_sha256=plan_sha256,
                 context=context,
@@ -1071,7 +1088,7 @@ def run_deferred_decision_pass(
             entitlement = dict(win_rec.part_payload["entitlement"])
             absolute_deadline_ms = min(
                 int(win_rec.part_payload["absolute_deadline_ms"]),
-                origin_deadline_ms,
+                deferred_origin_deadline_ms,
                 verify_deadline_ms,
             )
 
@@ -1196,8 +1213,10 @@ def run_deferred_decision_pass(
             if req_kind == "decision":
                 attempted_decision_cids.update(cids)
             else:
+                # A settled attempt cannot be repeated, even if the deadline
+                # prevented admission after its intent was written.
                 attempted_verify_cids.update(cids)
-                verification_called = True
+                verification_called |= c_calls > 0
             meta = op.get("model_metadata")
             if isinstance(meta, Mapping) and len(orig_models) < 8:
                 orig_models.append(dict(meta))
@@ -1271,7 +1290,7 @@ def run_deferred_decision_pass(
                     entitlement["review_remaining_calls_at_open"]
                 ),
                 verify_deadline_ms=verify_deadline_ms,
-                origin_deadline_ms=origin_deadline_ms,
+                origin_deadline_ms=deferred_origin_deadline_ms,
             )
             batch_call_allowance = min(
                 int(entitlement["review_remaining_calls_at_open"]),
@@ -1301,8 +1320,15 @@ def run_deferred_decision_pass(
         total_call_limit = pre_calls + calls_available
 
         now_ms = int(now_fn() * 1000)
+        # These are independent ceilings, not additive charges. The persisted
+        # wall window includes ledger wait; receipt elapsed counts confirmed
+        # Decision work and still limits admission if the clock moves backward.
         remaining_wall_ms = absolute_deadline_ms - now_ms
-        expired = remaining_wall_ms <= 0
+        remaining_decision_ms = max(
+            0, settings.timeout_ms - orig_elapsed - deferred_elapsed
+        )
+        remaining_time_ms = min(remaining_wall_ms, remaining_decision_ms)
+        expired = remaining_time_ms <= 0
 
         service_budget = getattr(context.service, "budget", None)
         max_prompt_bytes = (
@@ -1319,7 +1345,7 @@ def run_deferred_decision_pass(
             max_prompt_bytes=max_prompt_bytes,
             max_output_bytes=max_output_bytes,
             max_provider_calls=max(1, total_call_limit),
-            timeout_ms=1 if expired else min(settings.timeout_ms, remaining_wall_ms),
+            timeout_ms=1 if expired else remaining_time_ms,
         )
         # work.output_reserved tracks combined observed output_bytes + still-held unknown
         # reservations, whereas tracker.response_bytes_reserved holds only the unrecovered part.
@@ -1342,6 +1368,8 @@ def run_deferred_decision_pass(
             output_reserved=pre_reserved,
             total_input_limit=total_input_limit,
             total_output_limit=total_output_limit,
+            wall_deadline_ms=absolute_deadline_ms,
+            wall_clock_ms=lambda: int(now_fn() * 1000),
         )
         route_limit = decision_route_input_limit(
             settings, tracker, total_input_limit=total_input_limit
@@ -1735,7 +1763,6 @@ def run_deferred_decision_pass(
                 v_status = "verified"
                 v_reason: str | None = None
                 try:
-                    verification_called = True
 
                     def _send_verify(timeout: float, maximum: int) -> str:
                         return review_provider.complete(
@@ -1765,6 +1792,7 @@ def run_deferred_decision_pass(
 
                 calls_delta = work.calls - before_calls
                 if calls_delta > 0:
+                    verification_called = True
                     new_calls_total += calls_delta
                     calls_remaining = max(0, calls_remaining - calls_delta)
                 v_updates = (
