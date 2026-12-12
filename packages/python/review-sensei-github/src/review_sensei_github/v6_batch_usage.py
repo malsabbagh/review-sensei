@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
+from review_sensei.decision_provider import sha256
 from review_sensei.errors import ReviewInputError
 from review_sensei.hunk_subdivision import MAX_HUNK_SEGMENTS
 from review_sensei.outcomes import RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING
@@ -22,6 +23,56 @@ def unverified_accounting() -> ReviewInputError:
         "Cannot verify the original packed batch allowance.",
         diagnostic="v6_batch_accounting_unverified",
     )
+
+
+def require_exception_charge(
+    candidates: object,
+    *,
+    decision_calls: int,
+    verifier_calls: int,
+    request_digest: str | None = None,
+) -> None:
+    """Count each shared Decision packet once, including distinct evidence hops."""
+    if not isinstance(candidates, list):
+        raise unverified_accounting()
+    attempts: set[str] = set()
+    possible_verifiers = confirmed_verifiers = 0
+    for row in candidates:
+        if not isinstance(row, Mapping):
+            raise unverified_accounting()
+        ids = row.get("attempt_ids")
+        if (
+            not isinstance(ids, list)
+            or len(ids) > 4
+            or any(not sha256(item) for item in ids)
+            or len(set(ids)) != len(ids)
+            or (
+                request_digest is not None
+                and (decision_calls or verifier_calls)
+                and (not ids or ids[0] != request_digest)
+            )
+        ):
+            raise unverified_accounting()
+        attempts.update(ids)
+        # Each enforce-mode candidate can have a single verifier. A failed
+        # admission and a failed response can both leave it unavailable.
+        verification = row.get("verification")
+        if verification == "not_requested":
+            continue
+        if verification not in (
+            "unavailable",
+            "supported",
+            "contradicted",
+            "insufficient_evidence",
+        ):
+            raise unverified_accounting()
+        possible_verifiers += 1
+        if verification != "unavailable":
+            confirmed_verifiers += 1
+    if len(attempts) != decision_calls or not (
+        confirmed_verifiers <= verifier_calls <= possible_verifiers
+    ):
+        raise unverified_accounting()
 
 
 @dataclass(frozen=True)

@@ -325,8 +325,10 @@ thread. The new finding stays in the review summary and the original thread
 continues to carry its policy.
 
 A separate batched pass asks the review provider for evidence of fixes. Both
-passes share the remaining call allowance and deadline. Missing decisions,
-budget exhaustion and ambiguous groups keep the original obligations open.
+passes share the remaining byte budgets and deadline. In new packed v6 plans,
+only the LLM verification calls draw from the remaining LLM quota. Older plans
+keep their combined call limit. Missing decisions, budget exhaustion and
+ambiguous groups keep the original obligations open.
 The persisted fields and publication checks are described in
 [ADR 0144](adr/0144-github-governed-recovery.md#verifying-open-findings-across-pushes).
 

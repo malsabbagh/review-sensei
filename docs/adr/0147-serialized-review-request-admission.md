@@ -112,10 +112,12 @@ LLM verification call to the same provider are charged differently.
 Decision API calls still debit the same input/output window, elapsed time
 and configured per-pass work. No fresh resource window is granted. Deferred
 checkpoints bind the LLM debit alongside the total attempt charge, including
-when an enforce-mode Decision intent contains an LLM verifier. The coordinator
-validates already committed debits before issuing another request. Missing or
-inconsistent route charges hold. Old plans retain their original combined
-cap; continuation cannot move already-spent calls to a new category. An
+when an enforce-mode Decision intent contains an LLM verifier. Before resuming
+or publishing, the coordinator checks each batch's Decision API delta against
+its receipt, including receipts stored in parts. Enforce-mode replay counts
+each distinct Decision request once across its candidates and checks the
+remaining calls against verifier evidence. Missing or inconsistent route
+charges hold. Old plans retain their original combined cap. An
 older runtime that cannot read the new plan or accounting marker must hold
 rather than resume it as a fresh review.
 

@@ -15,9 +15,15 @@ from review_sensei.bounded_evidence import (
 )
 from review_sensei.errors import ReviewInputError
 from review_sensei.hunk_subdivision import MAX_HUNK_SEGMENTS
+from review_sensei.review_decision_receipt import canonical_decision_receipt
 
 from .v6_batch_progress import BatchProgress
-from .v6_batch_usage import BatchAccounting, BatchUsage, unverified_accounting
+from .v6_batch_usage import (
+    BatchAccounting,
+    BatchUsage,
+    require_exception_charge,
+    unverified_accounting,
+)
 from .v6_recovery_ledger import (
     BATCH_CHECKPOINT_ID_PREFIX,
     BatchAttemptRecord,
@@ -31,6 +37,53 @@ from .v6_recovery_ledger import (
 )
 
 
+def _require_batch_charge(
+    terminal: BatchAttemptRecord | BatchOutputRecord,
+    decision_calls: int,
+    partitioned_outputs: Mapping[str, Mapping[str, Any]] | None,
+) -> None:
+    """Only the originating Decision pass can justify exempting calls."""
+    receipt = None
+    if isinstance(terminal, BatchOutputRecord):
+        receipt = terminal.decision_pass
+        if not terminal.findings and terminal.summary.startswith("__partitioned__:"):
+            if not partitioned_outputs or terminal.record_id not in partitioned_outputs:
+                raise unverified_accounting()
+            raw = partitioned_outputs[terminal.record_id].get("decision_pass")
+            receipt = canonical_decision_receipt(raw) if raw is not None else None
+    if receipt is None:
+        if decision_calls:
+            raise unverified_accounting()
+        return
+
+    # The pass follows primary discovery and can itself include LLM calls.
+    # Legacy verification may group several candidates in one request.
+    verifier_calls = receipt["calls"] - decision_calls
+    candidates = receipt["candidates"]
+    successful_packets = len(receipt["models"])
+    if (
+        receipt["calls"] >= terminal.provider_calls
+        or verifier_calls < 0
+        or receipt["verification_called"] != (verifier_calls > 0)
+        or decision_calls < successful_packets
+    ):
+        raise unverified_accounting()
+    if receipt["schema_version"] == "2.0":
+        require_exception_charge(
+            candidates, decision_calls=decision_calls, verifier_calls=verifier_calls
+        )
+    else:
+        # A successful packet records one model. Each additional failed
+        # packet must account for at least one unprocessed candidate.
+        unprocessed = sum(c["status"] == "unprocessed" for c in candidates)
+        requested = sum(c["verification"] != "not_requested" for c in candidates)
+        if (
+            decision_calls > successful_packets + unprocessed
+            or verifier_calls > requested
+        ):
+            raise unverified_accounting()
+
+
 def restore_batch_accounting(
     dispatches: Sequence[BatchDispatchRecord],
     outcomes: Sequence[BatchAttemptRecord | BatchOutputRecord],
@@ -39,6 +92,7 @@ def restore_batch_accounting(
     *,
     primary_call_budget: bool = False,
     max_provider_calls: int = 64,
+    partitioned_outputs: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> BatchAccounting | None:
     """Reconstruct the original allowance from ordered, authenticated terminal pairs."""
 
@@ -77,6 +131,14 @@ def restore_batch_accounting(
         ):
             raise unverified_accounting()
         before.usage.require_successor(after.usage, new_calls=terminal.provider_calls)
+        if primary_call_budget:
+            start_calls = before.usage.decision_api_calls
+            end_calls = after.usage.decision_api_calls
+            if start_calls is None or end_calls is None:
+                raise unverified_accounting()
+            _require_batch_charge(
+                terminal, end_calls - start_calls, partitioned_outputs
+            )
         previous_end = end
         current = after
     return current

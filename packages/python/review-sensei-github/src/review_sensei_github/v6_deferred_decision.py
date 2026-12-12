@@ -57,6 +57,7 @@ from review_sensei.review_verification import (
 )
 from review_sensei.validation import DEFAULT_REVIEW_LIMITS
 
+from .v6_batch_usage import require_exception_charge
 from .v6_decision_evidence import (
     AuthenticatedBatchCoverage,
     verify_and_assemble_candidate_evidence,
@@ -841,8 +842,11 @@ def run_deferred_decision_pass(
     deferred_output_liability = 0
     for bid, outcomes in outcomes_by_batch.items():
         _, original = batches_by_id[bid]
-        v2 = (original.decision_pass or {}).get("schema_version") == "2.0"
-        for seq, outcome in outcomes.items():
+        receipt = original.decision_pass or {}
+        v2 = receipt.get("schema_version") == "2.0"
+        verification_called = receipt.get("verification_called") is True
+        replayed_in_pass = 0
+        for seq, outcome in sorted(outcomes.items()):
             charge = outcome.part_payload.get("actual_charge")
             try:
                 if not isinstance(charge, Mapping):
@@ -852,6 +856,7 @@ def run_deferred_decision_pass(
                 output_liability = _bound_counter(charge.get("output_reserved"))
                 if primary_usage is not None:
                     proof = intents_by_batch[bid][seq].part_payload
+                    calls = _bound_counter(charge.get("calls"))
                     if primary_only:
                         reserved = proof.get("budget_charge")
                         if not isinstance(reserved, Mapping):
@@ -860,14 +865,18 @@ def run_deferred_decision_pass(
                             )
                         primary_charge = _bound_counter(charge.get("primary_calls"))
                         request_kind = proof.get("request_kind")
+                        replayed_in_pass += calls
                         if (
-                            primary_charge > _bound_counter(charge.get("calls"))
+                            replayed_in_pass + _bound_counter(receipt.get("calls"))
+                            > settings.max_calls
+                            or calls > _bound_counter(reserved.get("calls"))
+                            or primary_charge > calls
                             or primary_charge
                             > _bound_counter(reserved.get("primary_calls"))
                             or request_kind not in ("decision", "verification")
                             or (
                                 request_kind == "verification"
-                                and primary_charge != charge["calls"]
+                                and (v2 or primary_charge != calls)
                             )
                             or (
                                 request_kind == "decision"
@@ -878,6 +887,22 @@ def run_deferred_decision_pass(
                             raise ReviewInputError(
                                 "inconsistent authenticated primary spend"
                             )
+                        if v2:
+                            # Verification is cumulative within this batch, but
+                            # the attempt IDs and charge belong to this group.
+                            verification_called |= primary_charge > 0
+                            request_digest = proof.get("request_digest")
+                            recorded = outcome.part_payload.get("verification_called")
+                            if recorded is not verification_called or not isinstance(
+                                request_digest, str
+                            ):
+                                raise ReviewInputError("inconsistent verifier evidence")
+                            require_exception_charge(
+                                outcome.part_payload.get("candidate_updates"),
+                                decision_calls=calls - primary_charge,
+                                verifier_calls=primary_charge,
+                                request_digest=request_digest,
+                            )
                         replayed_primary_charges[outcome.record_id] = primary_charge
                     elif "primary_calls" in charge:
                         raise ReviewInputError(
@@ -885,7 +910,6 @@ def run_deferred_decision_pass(
                         )
                     wire_bytes = proof.get("wire_bytes")
                     wire_sha = proof.get("wire_sha256")
-                    calls = _bound_counter(charge.get("calls"))
                     if (
                         type(wire_bytes) is not int
                         or wire_bytes < 1

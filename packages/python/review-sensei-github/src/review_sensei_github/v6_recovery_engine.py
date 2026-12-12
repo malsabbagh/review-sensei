@@ -2927,7 +2927,7 @@ def _split_v6_binding_tags(
     binding_map: dict[str, str] = {}
     plain: list[str] = []
     for item in digests:
-        if item.startswith(_POST_BATCH_CALLS):
+        if item.startswith((_POST_BATCH_CALLS, _POST_BATCH_PRIMARY_CALLS)):
             continue
         if item.startswith("v6:"):
             parts = item.split(":", 2)
@@ -8524,15 +8524,34 @@ class V6RecoveryEngine:
                     deadline_ms + throttle_wait_ms,
                     int(now * 1000) + timeout_ms,
                 )
+            partitioned_outputs: dict[str, Mapping[str, Any]] = {}
             if context.request_window_bytes is not None:
                 try:
+                    paid_outcomes = (
+                        *prior_window.paid_outcomes,
+                        *matching_attempts,
+                        *matching_outputs,
+                    )
+                    if plan_rec.primary_call_budget:
+                        # A later paid batch can affect admission of an earlier
+                        # pending batch. Authenticate all its receipts up front.
+                        for output in paid_outcomes:
+                            if (
+                                isinstance(output, BatchOutputRecord)
+                                and not output.findings
+                                and output.summary.startswith("__partitioned__:")
+                            ):
+                                partitioned_outputs[output.record_id] = (
+                                    _read_partitioned_batch_output(
+                                        output,
+                                        result_parts,
+                                        scoped_request,
+                                        input_digest,
+                                    )
+                                )
                     restored_accounting = restore_batch_accounting(
                         (*prior_window.paid_dispatches, *matching_dispatches),
-                        (
-                            *prior_window.paid_outcomes,
-                            *matching_attempts,
-                            *matching_outputs,
-                        ),
+                        paid_outcomes,
                         collected.comment_ids_by_record_id,
                         {
                             item.batch_id: canonical_sha256(item.to_plan_dict())
@@ -8540,6 +8559,7 @@ class V6RecoveryEngine:
                         },
                         primary_call_budget=plan_rec.primary_call_budget,
                         max_provider_calls=prior_window.call_limit,
+                        partitioned_outputs=partitioned_outputs,
                     )
                     batch_accounting = restored_accounting or BatchAccounting(
                         deadline_ms,
@@ -8551,7 +8571,7 @@ class V6RecoveryEngine:
                     )
                     if restored_accounting is not None:
                         deadline_ms = restored_accounting.deadline_ms
-                except ReviewInputError:
+                except (ReviewInputError, ValueError, TypeError, KeyError, IndexError):
                     accounting_unverified = True
             verify_deadline_ms = deadline_ms
             pending_batches = deque(
@@ -8619,7 +8639,11 @@ class V6RecoveryEngine:
             while pending_batches:
                 b = pending_batches.popleft()
                 existing_out = outputs_by_id.get(b.batch_id)
-                if existing_out is not None:
+                # Primary-only plans require verified charges even when every
+                # output is present and the only remaining step is publication.
+                if existing_out is not None and not (
+                    plan_rec.primary_call_budget and accounting_unverified
+                ):
                     loaded_findings: Sequence[Mapping[str, Any]] = existing_out.findings
                     loaded_summary = existing_out.summary
                     loaded_decision_pass: Mapping[str, Any] | None = (
@@ -8629,9 +8653,16 @@ class V6RecoveryEngine:
                         "__partitioned__:"
                     ):
                         try:
-                            restored = _read_partitioned_batch_output(
-                                existing_out, result_parts, scoped_request, input_digest
+                            restored = partitioned_outputs.pop(
+                                existing_out.record_id, None
                             )
+                            if restored is None:
+                                restored = _read_partitioned_batch_output(
+                                    existing_out,
+                                    result_parts,
+                                    scoped_request,
+                                    input_digest,
+                                )
                             loaded_summary = str(restored.get("summary") or "")
                             raw_restored_findings = restored.get("findings")
                             if not isinstance(raw_restored_findings, list) or not all(

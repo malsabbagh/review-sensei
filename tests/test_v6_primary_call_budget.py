@@ -54,6 +54,10 @@ class _PrimaryProvider(decision_fixture._DummyReviewProvider):
         body, _ = consume_transport(encoded, request.timeout_seconds)
         assert body == request.prompt.encode()
         if request.prompt.startswith("{"):
+            if "claim_digest" in json.loads(request.prompt):
+                # An inconclusive enforce-mode verifier still consumes a call.
+                self.calls.append(request)
+                return ProviderResponse("{}", self.name, self.model)
             return super().complete(request)
         path = re.findall(r"(?m)^\+\+\+ b/(src/f\d+\.py)$", request.prompt)[0]
         self.primary_paths.append(path)
@@ -82,11 +86,9 @@ class _PrimaryProvider(decision_fixture._DummyReviewProvider):
 
 
 class PrimaryCallBudgetTests(unittest.TestCase):
-    def setUp(self):
+    def _prepare(self, counts, *, cap=64, next_choice="continue", retry_first=False):
         self.fixture = pilot_fixture.PartialBatchProgressTests()
         self.fixture.setUp()
-
-    def _prepare(self, counts, *, cap=64, next_choice="continue", retry_first=False):
         base = self.fixture.context(pilot_fixture.HEAD_A)
         settings = decision_fixture._decision_settings()
         provider = _PrimaryProvider(counts, retry_first=retry_first)
@@ -247,21 +249,25 @@ class PrimaryCallBudgetTests(unittest.TestCase):
         self.assertEqual(provider.primary_paths, ["src/f00.py"])
         self.assertEqual(len(clef.requests), 1)
 
-    def test_missing_stage_disagrees_with_authenticated_plan_and_stops(self):
-        config, provider, clef = self._prepare([1, 0], cap=2)
-        self.fixture.stop_after_next_output(config)
+    def _change_decision_counter(self, calls):
         ((original, _),) = self.fixture.checkpoints(BatchOutputRecord)
-        # Drop the authenticated route counter, leaving the same total spend.
-        downgraded = replace(
+        altered = replace(
             original,
             accounting=replace(
                 original.accounting,
-                usage=replace(original.accounting.usage, decision_api_calls=None),
+                usage=replace(original.accounting.usage, decision_api_calls=calls),
             ),
         )
         for row in self.fixture.pr.comments:
             if original in pilot_fixture.extract_v6_record_markers(row["body"]):
-                row["body"] = format_v6_record_marker(downgraded)
+                row["body"] = format_v6_record_marker(altered)
+                return
+        self.fail("missing output marker")
+
+    def test_missing_stage_disagrees_with_authenticated_plan_and_stops(self):
+        config, provider, clef = self._prepare([1, 0], cap=2)
+        self.fixture.stop_after_next_output(config)
+        self._change_decision_counter(None)
         res = self.fixture.run_pilot(
             replace(config, operation_id="new-writer", run_id=102)
         )
@@ -269,12 +275,78 @@ class PrimaryCallBudgetTests(unittest.TestCase):
         self.assertEqual(len(provider.primary_paths), 1)
         self.assertEqual(len(clef.requests), 1)
 
+    def test_replay_cannot_reclassify_discovery_or_verification_as_decision(self):
+        for cap, choice in ((1, "continue"), (2, "verify_further")):
+            with self.subTest(choice=choice):
+                config, provider, clef = self._prepare(
+                    [1, 0], cap=cap, next_choice=choice
+                )
+                self.fixture.stop_after_next_output(config)
+                ((out, _),) = self.fixture.checkpoints(BatchOutputRecord)
+                self.assertEqual(out.accounting.usage.metered_calls, cap)
+                self.assertEqual(out.decision_pass["calls"], cap)
+                self._change_decision_counter(2)
+                res = self.fixture.run_pilot(
+                    replace(config, operation_id="new-writer", run_id=102)
+                )
+                self.assertEqual(res.status, "hold", res.diagnostic)
+                self.assertEqual(provider.primary_paths, ["src/f00.py"])
+                self.assertEqual(len(clef.requests), 1)
+                self.assertFalse(self.fixture.pr.reviews)
+
+    def test_partitioned_decision_receipt_checks_the_batch_charge(self):
+        for corrupt in (False, True):
+            with self.subTest(corrupt=corrupt):
+                config, provider, clef = self._prepare([150, 0], cap=3)
+                self.fixture.stop_after_next_output(config)
+                ((out, _),) = self.fixture.checkpoints(BatchOutputRecord)
+                self.assertTrue(out.summary.startswith("__partitioned__:"))
+                self.assertIsNone(out.decision_pass)
+                if corrupt:
+                    self._change_decision_counter(len(clef.requests) - 1)
+                res = self.fixture.run_pilot(replace(config, run_attempt=2))
+                self.assertEqual(
+                    res.status, "hold" if corrupt else "completed", res.diagnostic
+                )
+                self.assertEqual(len(provider.primary_paths), 1 if corrupt else 2)
+
+    def test_missing_final_counter_holds_before_publication(self):
+        config, _, _ = self._prepare([1], cap=1)
+        self.fixture.stop_after_next_output(config)
+        self._change_decision_counter(None)
+        res = self.fixture.run_pilot(replace(config, run_attempt=2))
+        self.assertEqual(res.diagnostic, "v6_batch_accounting_unverified")
+        self.assertEqual(res.model_calls_started, 0)
+        self.assertFalse(self.fixture.pr.reviews)
+
+    def test_observed_evidence_does_not_require_internal_cost_tags(self):
+        config, _, _ = self._prepare([0], cap=1)
+        context = config.fresh_analysis_context_loader()
+        observed = ("diff:sha256:" + context.combined_diff_sha256,) + tuple(
+            f"v6:{key}:{getattr(context, key)}"
+            for key in (
+                "base_sha",
+                "merge_base_sha",
+                "inventory_sha256",
+                "policy_digest",
+                "configuration_digest",
+            )
+        )
+        res = self.fixture.run_pilot(
+            replace(config, observed_evidence_digests=observed)
+        )
+        self.assertEqual(res.status, "completed", res.diagnostic)
+
 
 class DeferredPrimaryCallBudgetTests(unittest.TestCase):
-    def test_durable_route_charges_allow_decision_but_not_a_second_verifier(self):
-        settings = decision_fixture._decision_settings()
+    def _deferred_pass(self, *, enforce=False, candidates=1):
+        settings = decision_fixture._decision_settings(
+            verdict_mode="enforce" if enforce else None
+        )
         clef = decision_fixture._RecordingClefAdapter(
-            settings, next_choice="verify_further"
+            settings,
+            next_choice="continue" if enforce else "verify_further",
+            evidence_choice="contradicted" if enforce else "supported",
         )
         provider = _PrimaryProvider()
         budget = ResourceBudget.create(max_provider_calls=64)
@@ -288,7 +360,9 @@ class DeferredPrimaryCallBudgetTests(unittest.TestCase):
         context, plan_sha = decision_fixture._build_two_batch_split_context(
             service=service
         )
-        context = replace(context, request_window_bytes=49152)
+        context = replace(
+            context, request_window_bytes=49152, exception_eligible=enforce
+        )
         now = 1000.0
         deadline = 1_600_000
         original = tuple(
@@ -302,13 +376,16 @@ class DeferredPrimaryCallBudgetTests(unittest.TestCase):
                 ),
                 ReviewResult(
                     "Original batch",
-                    (
+                    tuple(
                         ReviewComment(
                             path=batch.paths[0],
                             side="FILE",
                             line=None,
-                            body=f"Check full file symptom {i}.",
-                        ),
+                            body=f"Check full file symptom {i} {j}.",
+                            blocking=enforce,
+                            effective_blocking=enforce,
+                        )
+                        for j in range(candidates)
                     ),
                     provider.name,
                     review_status="complete",
@@ -341,6 +418,45 @@ class DeferredPrimaryCallBudgetTests(unittest.TestCase):
                 primary_usage=BatchUsage(provider_calls=63, decision_api_calls=0),
             )
 
+        return run, parts, provider, clef
+
+    def test_mixed_decision_replay_cannot_erase_a_verifier(self):
+        run, parts, provider, clef = self._deferred_pass(enforce=True, candidates=2)
+        self.assertIsNone(run().hold_blocker)
+        self.assertEqual((len(clef.requests), len(provider.calls)), (2, 1))
+        index = next(
+            i for i, p in enumerate(parts) if p.part_payload["kind"] == "outcome"
+        )
+        first = parts[index]
+        payload = first.part_payload
+        charge = payload["actual_charge"]
+        self.assertEqual((charge["calls"], charge["primary_calls"]), (2, 1))
+        self.assertTrue(payload["verification_called"])
+        left, right = payload["candidate_updates"]
+        self.assertEqual(left["attempt_ids"], right["attempt_ids"])
+        # Restart after only the first group. Its verifier spent the 64th LLM call.
+        del parts[index + 1 :]
+        replay = run()
+        self.assertIsNone(replay.hold_blocker)
+        self.assertEqual((replay.new_calls, len(provider.calls)), (1, 1))
+        del parts[index + 1 :]
+        for change in (
+            {"actual_charge": {**charge, "primary_calls": 0}},
+            {"actual_charge": {**charge, "calls": 3}},
+            {"verification_called": False},
+            {"candidate_updates": [left, {**right, "attempt_ids": [[]]}]},
+        ):
+            with self.subTest(field=next(iter(change))):
+                parts[index] = replace(first, part_payload={**payload, **change})
+                invalid = run()
+                self.assertEqual(
+                    invalid.hold_blocker, "v6_deferred_decision_checkpoint_unverified"
+                )
+                self.assertEqual(invalid.new_calls, 0)
+                self.assertEqual((len(clef.requests), len(provider.calls)), (3, 1))
+
+    def test_durable_route_charges_allow_decision_but_not_a_second_verifier(self):
+        run, parts, provider, clef = self._deferred_pass()
         outcome = run()
         self.assertIsNone(outcome.hold_blocker)
         self.assertEqual((outcome.new_calls, outcome.primary_calls), (3, 1))
