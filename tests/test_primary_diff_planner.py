@@ -363,6 +363,16 @@ class CorePrimaryDiffPlannerTests(unittest.TestCase):
             measure_prompt_fn=lambda text: len(text.encode()),
         )
         self.assertEqual([len(batch.primary_hunk_ids) for batch in plan.batches], [20])
+        tighter = plan_primary_diff(
+            [diff],
+            batch_max_bytes=64 * 1024,
+            prompt_ceiling_bytes=MIN_PROMPT_BYTES,
+            measure_prompt_fn=lambda text: len(text.encode()),
+        )
+        self.assertGreater(len(tighter.batches), 1)
+        self.assertTrue(
+            all(len(b.diff_text.encode()) <= 64 * 1024 for b in tighter.batches)
+        )
 
         oversized = []
         line = 1
