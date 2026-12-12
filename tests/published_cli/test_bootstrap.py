@@ -60,6 +60,7 @@ class BootstrapContracts(unittest.TestCase):
             ("0.9.0", "published", 32, 120, 600),
             ("0.9.3", "published", 64, 120, 600),
             ("0.9.3", "called-source", 64, 600, 1800),
+            ("0.9.3", "signed-v6-baseline", 64, 600, 900),
         ):
             with self.subTest(version=version, source=source):
                 self.assertEqual(
@@ -69,6 +70,7 @@ class BootstrapContracts(unittest.TestCase):
         for version, source in (
             ("0.9.4", "published"),
             ("0.9.4", "called-source"),
+            ("0.9.4", "signed-v6-baseline"),
             ("0.6.23", "called-source"),
             ("0.9.3", "other"),
         ):
@@ -99,6 +101,7 @@ class BootstrapContracts(unittest.TestCase):
             ("0.8.14", "0.3.20", "published", 600),
             ("0.9.3", "0.3.38", "published", 600),
             ("0.9.3", "0.3.38", "called-source", 1800),
+            ("0.9.3", "0.3.38", "signed-v6-baseline", 900),
         )
         for suite, (version, github, source, ceiling) in product(
             ("qualify", "seam_boundaries"), contracts
@@ -141,6 +144,7 @@ class BootstrapContracts(unittest.TestCase):
                 ("0.9.3", "published", "-1", "requires a 600-second"),
                 ("0.9.3", "called-source", "1200", "requires a 1800-second"),
                 ("0.9.3", "called-source", "600", "requires a 1800-second"),
+                ("0.9.3", "signed-v6-baseline", "1800", "requires a 900-second"),
                 ("0.9.3", "published", "1800", "requires a 600-second"),
                 ("0.6.23", "published", "900", "requires a 600-second"),
                 ("0.6.23", "called-source", "600", "No review resource contract"),
@@ -178,7 +182,12 @@ class BootstrapContracts(unittest.TestCase):
         # the installed seam independently of the expectation catalog.
         for suite, (source, installed_default, installed_ceiling) in product(
             ("qualify", "seam_boundaries"),
-            (("published", 600_000, 1_800_000), ("called-source", 120_000, 600_000)),
+            (
+                ("published", 600_000, 1_800_000),
+                ("called-source", 120_000, 600_000),
+                ("called-source", 600_000, 900_000),
+                ("signed-v6-baseline", 600_000, 1_800_000),
+            ),
         ):
             with (
                 self.subTest(suite=suite, source=source),

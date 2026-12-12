@@ -19,7 +19,12 @@ try:
     import major_tag_gate as gate
     import major_tag_surface as surface
     import qualify_v6_candidate as candidate
-    from qualify_v6_source import WorkflowSource
+    from qualify_published_cli import CALLED_SOURCE, SIGNED_V6_BASELINE
+    from qualify_v6_source import (
+        REVIEW_RESOURCE_PROFILE,
+        SIGNED_V6_BASELINE_SOURCE_SHA,
+        WorkflowSource,
+    )
 finally:
     sys.path.pop(0)
 
@@ -369,7 +374,12 @@ class SourceWheelTests(unittest.TestCase):
             source = git("rev-parse", "HEAD")
             git("update-ref", "refs/remotes/origin/main", source)
             git("switch", "--quiet", "-c", "unreviewed")
-            git("commit", "--quiet", "--allow-empty", "-m", "outside reviewed main")
+            # Copying a recognized marker cannot admit an off-main source.
+            marker = checkout / REVIEW_RESOURCE_PROFILE
+            marker.parent.mkdir(parents=True)
+            marker.write_bytes((ROOT / REVIEW_RESOURCE_PROFILE).read_bytes())
+            git("add", REVIEW_RESOURCE_PROFILE)
+            git("commit", "--quiet", "-m", "outside reviewed main")
             off_main = git("rev-parse", "HEAD")
 
             for invalid in (
@@ -391,6 +401,67 @@ class SourceWheelTests(unittest.TestCase):
             self.assertEqual(select(source, worktree).returncode, 0)
             self.assertEqual(git("rev-parse", "HEAD"), validator)
             self.assertEqual(git("rev-parse", "HEAD", cwd=worktree), source)
+
+    def test_review_resource_profile_resolves_only_the_selected_commit(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+        def git(*args):
+            return subprocess.check_output(
+                [
+                    "git",
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    *args,
+                ],
+                cwd=root,
+                text=True,
+            ).strip()
+
+        git("init", "-q")
+        git("commit", "-qm", "no profile", "--allow-empty")
+        missing = git("rev-parse", "HEAD")
+        marker = root / REVIEW_RESOURCE_PROFILE
+        marker.parent.mkdir(parents=True)
+        approved = (ROOT / REVIEW_RESOURCE_PROFILE).read_bytes()
+        marker.write_bytes(approved)
+        with self.assertRaisesRegex(ValueError, "lacks a review resource profile"):
+            WorkflowSource(root, missing).review_resource_wheel_source(os.environ)
+
+        marker.write_text("unrecognized profile\n")
+        git("add", REVIEW_RESOURCE_PROFILE)
+        git("commit", "-qm", "unrecognized profile")
+        unknown = git("rev-parse", "HEAD")
+        marker.write_bytes(approved)
+        with self.assertRaisesRegex(ValueError, "unknown review resource profile"):
+            WorkflowSource(root, unknown).review_resource_wheel_source(os.environ)
+
+        git("add", REVIEW_RESOURCE_PROFILE)
+        git("commit", "-qm", "recognized profile")
+        recognized = git("rev-parse", "HEAD")
+        marker.unlink()
+        self.assertEqual(
+            WorkflowSource(root, recognized).review_resource_wheel_source(os.environ),
+            CALLED_SOURCE,
+        )
+        with self.assertRaisesRegex(ValueError, "checkout differs"):
+            WorkflowSource(root, unknown).review_resource_wheel_source(os.environ)
+
+    def test_signed_legacy_source_uses_its_exact_immutable_identity(self):
+        legacy = WorkflowSource(Path("fixture"), SIGNED_V6_BASELINE_SOURCE_SHA)
+        with (
+            patch.object(
+                subprocess, "check_output", return_value=SIGNED_V6_BASELINE_SOURCE_SHA
+            ),
+            patch.object(subprocess, "run") as marker,
+        ):
+            self.assertEqual(
+                legacy.review_resource_wheel_source({}), SIGNED_V6_BASELINE
+            )
+            marker.assert_not_called()
 
     def test_smoke_rejects_a_failed_process_or_another_commits_receipt(self):
         work = Path("fixture")

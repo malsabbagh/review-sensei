@@ -19,6 +19,8 @@ VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:rc[0-9]+)?\Z")
 ENGINE = "review-sensei"
 HOSTED = "review-sensei-github"
 HOSTED_MANIFEST = "packages/python/review-sensei-github/pyproject.toml"
+CALLED_SOURCE = "called-source"
+SIGNED_V6_BASELINE = "signed-v6-baseline"
 # Suites that exercise the hosted runtime also verify its exact version.
 HOSTED_SUITES = frozenset({"qualify", "operations", "operation_state", "lifecycle"})
 
@@ -55,7 +57,8 @@ REVIEW_RESOURCE_CONTRACTS = {
         "0.9.0": _ORIGINAL_RELEASE,
         "0.9.3": ReviewResourceContract(64, 120, 600),
     },
-    "called-source": {"0.9.3": ReviewResourceContract(64, 600, 1800)},
+    CALLED_SOURCE: {"0.9.3": ReviewResourceContract(64, 600, 1800)},
+    SIGNED_V6_BASELINE: {"0.9.3": ReviewResourceContract(64, 600, 900)},
 }
 
 
@@ -460,13 +463,15 @@ def qualify_installed(
         )
     exit_code = 1
     try:
+        wheel_source = "published"
         if workflow_source is not None:
+            wheel_source = workflow_source.review_resource_wheel_source(env)
             version, github_version = workflow_source.versions(env)
             report.update(
                 requested_version=version, requested_github_version=github_version
             )
-        wheel_source = "called-source" if workflow_source is not None else "published"
         resources = expected_review_resources(version, wheel_source=wheel_source)
+        report["review_resource_wheel_source"] = wheel_source
         report["expected_review_deadline_ceiling_seconds"] = (
             resources.deadline_ceiling_seconds
         )

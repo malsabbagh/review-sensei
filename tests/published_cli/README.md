@@ -56,13 +56,21 @@ effects, not successful publication or a universal 100-comment capacity claim.
 See the [complete old-to-current oracle mapping](../../docs/validation/published-consumer-run-paths.md).
 `seam_boundaries.py` supplements console tests with installed
 model/budget constructor boundaries; those are not evidence of live inference.
-The launcher supplies the wheel's provenance (`--wheel-source published` or
-`--wheel-source called-source`) to both `qualify.py` and `seam_boundaries.py`.
+The launcher supplies the wheel's provenance (`published`, `called-source`, or
+`signed-v6-baseline`) to both `qualify.py` and `seam_boundaries.py`.
 Both use the same explicit resource-contract catalog in the launcher and
 independently validate the installed engine. The published 0.9.3 wheel uses a
-120-second default and 600-second ceiling; the updated 0.9.3 called source uses
-a 600-second default and 1,800-second ceiling. The immutable 0.6.23 baseline
-remains at 120/600 seconds and at most 32 provider calls.
+120-second default and 600-second ceiling. The exact signed v6 source
+`fbfb7e628b76a972d50f289207fb1f43bdce1010` uses 600/900 seconds; the updated
+called source uses 600/1,800 seconds. The immutable 0.6.23 PyPI baseline remains
+at 120/600 seconds and at most 32 provider calls.
+
+Source qualification selects that legacy contract only by its exact commit.
+Otherwise it reads `source-resource-profile.txt` from the selected commit and
+requires a recognized Git blob ID. A missing or unknown profile fails; there
+is no version-only or working-tree fallback. This profile selects expectations,
+not release eligibility. The signed-channel gate, source checkout, installed
+wheel version/digest checks, and real CLI boundary assertions still apply.
 
 When running either suite directly, select the artifact's actual source lane.
 `--review-deadline-ceiling-seconds` is an optional assertion, not an override.
