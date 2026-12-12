@@ -56,6 +56,7 @@ from review_sensei.scope import (
     RequestedHeadRange,
     ScopeRequestDenied,
     TargetedScopeValidator,
+    parse_context_requests,
 )
 from review_sensei.service import ReviewService
 from review_sensei.validation import DEFAULT_TOTAL_WORK_BUDGET
@@ -963,6 +964,23 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
         self.assertNotEqual(outcome["status"], "completed")
         self.assertIsNone(outcome.get("approval_review_id"))
         self.assertFalse(self.decisions)
+
+    def test_final_scope_wave_exhaustion_cannot_spend_a_format_retry(self):
+        initial = request_for("units.py")
+        final = request_for("units.py")
+        final["comments"] = [None]
+        with self.assertLogs("review_sensei.execution") as logs:
+            rc, outcome = self.run_review([initial, final])
+        self.assertEqual((rc, outcome["status"]), (1, "hold"), outcome)
+        self.assertEqual((len(self.prompts), outcome["model_calls_started"]), (2, 2))
+        self.assertIn(
+            "Targeted diff evidence for the final context wave.", self.prompts[-1]
+        )
+        self.assertIsNone(outcome.get("approval_review_id"))
+        self.assertFalse(self.pr.reviews)
+        self.assertFalse(self.decisions)
+        self.assertIn('"reason":"scope_expansion_exhausted"', str(logs.output))
+        self.assertIn('"retrying":false', str(logs.output))
 
     def test_unfunded_correction_withholds_approval(self):
         self.policy.write_text(POLICY + "  resources:\n    max_provider_calls: 1\n")
@@ -2256,6 +2274,78 @@ class TargetedInventoryTests(unittest.TestCase):
         self.assertEqual(accepted.required_paths, ("notes.txt", "units.py"))
         self.assertEqual(accepted.head_ranges, (RequestedHeadRange("units.py", 1, 1),))
 
+    def test_basic_scope_keeps_invalid_values_distinct_from_denied_paths(self):
+        def parse(*values):
+            return parse_context_requests(
+                list(values),
+                references={"app.py", "notes.txt"},
+                allowed_paths={"units.py"},
+            )
+
+        legal = request_for("units.py")["context_requests"][0]
+        malformed_reference = {**legal, "reference": ""}
+        with self.assertRaises(ReviewInputError) as raised:
+            parse(malformed_reference)
+        self.assertNotIsInstance(raised.exception, ScopeRequestDenied)
+
+        invalid_path = {**legal, "required_paths": [""]}
+        with self.assertRaises(ScopeRequestDenied):
+            parse(invalid_path)
+        separate_legal = {**legal, "reference": "notes.txt"}
+        with self.assertRaises(ScopeRequestDenied):
+            parse(invalid_path, separate_legal)
+        with self.assertRaisesRegex(ReviewInputError, "identities conflict"):
+            parse(invalid_path, legal)
+        self.assertEqual(len(parse(legal, separate_legal)), 2)
+
+    def test_scope_correction_preserves_denied_and_validated_obligations(self):
+        validator = TargetedScopeValidator(
+            {"notes.txt", "units.py"},
+            lambda item: item == RequestedHeadRange("units.py", 1, 1),
+        )
+        batch, references = "batch-1", {"app.py"}
+        denied = request_for("notes.txt")["context_requests"]
+        denied[0]["required_paths"].append("outside.txt")
+        with self.assertRaises(ScopeRequestDenied):
+            validator.parse(denied, batch, references)
+        accepted = request_for("units.py")["context_requests"]
+        accepted[0].update(
+            required_paths=["notes.txt", "units.py"],
+            head_ranges={"units.py": [1, 1]},
+        )
+
+        def invalid_output(_scope):
+            raise ReviewFormatError("Unrelated invalid finding fields")
+
+        with self.assertRaises(ReviewFormatError):
+            validator.parse_with_output_validation(
+                accepted, batch, references, invalid_output
+            )
+        self.assertEqual(
+            validator.repair_witness(batch),
+            {
+                "minimum_requests": 1,
+                "references": {
+                    "app.py": {
+                        "full_paths": ["notes.txt"],
+                        "head_ranges": {"units.py": [1, 1]},
+                        "kind": "joint",
+                    }
+                },
+            },
+        )
+        intersection = request_for("notes.txt")["context_requests"]
+        changed_kind = [{**accepted[0], "kind": "discovery"}]
+        for replacement in (intersection, changed_kind):
+            with (
+                self.subTest(replacement=replacement),
+                self.assertRaisesRegex(
+                    ScopeRequestDenied, "did not preserve obligations"
+                ),
+            ):
+                validator.parse(replacement, batch, references)
+        self.assertEqual(len(validator.parse(accepted, batch, references)), 1)
+
     def test_only_authenticated_live_scope_can_survive_format_rejection(self):
         allowed_range = RequestedHeadRange("units.py", 1, 1)
         current_ranges = {allowed_range}
@@ -2271,7 +2361,7 @@ class TargetedInventoryTests(unittest.TestCase):
         )
         validation_calls = 0
 
-        def invalid_fields():
+        def invalid_fields(_scope):
             nonlocal validation_calls
             validation_calls += 1
             raise ReviewFormatError("Unrelated invalid finding fields")

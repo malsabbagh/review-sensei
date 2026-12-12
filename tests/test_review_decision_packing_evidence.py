@@ -462,7 +462,7 @@ class ReviewDecisionPackingEvidenceTests(unittest.TestCase):
             tracker=ResourceBudgetTracker(ResourceBudget.create(max_provider_calls=8)),
         )
         self.assertEqual(out_ver.decision_pass["calls"], 2)
-        self.assertNotIn("unprocessed_reasons", out_ver.decision_pass)
+        self.assertEqual(out_ver.decision_pass["unprocessed_reasons"], {})
         self.assertTrue(
             all(
                 c["status"] == "assessed"

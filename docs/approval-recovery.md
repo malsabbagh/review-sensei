@@ -335,6 +335,41 @@ and publication receipts remain intact. The reservation never issues a writer
 token, clears a hold, resolves a thread, or approves a PR. Repeated attempts
 cannot reserve the same head again while publication is blocked.
 
+### Legacy Decision receipts and partial reviews
+
+A legacy Decision receipt can remain partial after every published finding is
+disposed. Dispositions clear only the identified findings and compatible
+threads; they do not prove why the original review was partial. In particular,
+the old 1.0 and 1.1 Decision receipts do not distinguish complete primary analysis
+from other hold causes. Seeing every planned hunk in progress receipts does
+not on its own prove that the latest authenticated result has no other unknowns.
+
+New pinned reviews may record Decision receipt 1.2 with the exact head, the
+original primary-completeness observation, and `partial_reasons`. Assessed
+human questions are distinct from unassessed candidates, unavailable or
+unsettled verification, changed candidate inventories, and unexplained partial
+status. A maintainer's disposition does not change the saved receipt or its
+reasons. When a deferred provider call changes the candidate assessments, the
+new receipt derives reasons from those updated rows and preserves the original
+same-head observations. A mix of older and newer batch receipts cannot prove
+1.2 diagnostics for the whole review. These diagnostics are not approval
+authority, and missing or incompatible evidence cannot prove completion.
+Use a runner that understands the new receipt before relying on its diagnostics.
+If the optional fields would exceed the receipt or result byte limit, the
+runner keeps the exact 1.0 or 1.1 assessment when possible, including after
+applying or merging deferred decisions. Dropping optional fields does not change
+the verdict or the saved call charges. An older receipt and one saved without
+room for diagnostics have the same shape. Neither can establish why a partial
+review stopped.
+
+A future approval projection needs separate authenticated proof that the exact
+published result belongs to the current head, base, policy, and original
+normalized primary hunk plan; that all candidates were assessed without a lost
+or unavailable obligation; and that each remaining human question has a durable
+disposition on its exact instance. A lifecycle fingerprint can be shared by
+multiple findings, so it cannot stand in for that last proof. Recording reasons
+does not authorize replay as a complete review.
+
 ## Record legitimate maintainer decisions in batches
 
 Assess every finding against its source and evidence before accepting its risk.

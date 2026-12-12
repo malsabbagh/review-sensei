@@ -1034,7 +1034,11 @@ def discover(
                 )
 
         def validate(
-            response: ProviderResponse, batch: WorkBatch, *, live_response: bool = True
+            response: ProviderResponse,
+            batch: WorkBatch,
+            *,
+            live_response: bool = True,
+            final_scope_wave: bool = False,
         ) -> DiscoveryBatchOutput:
             value = json.loads(response.text)
             if not isinstance(value, dict):
@@ -1045,7 +1049,13 @@ def discover(
             raw = value.pop("context_requests", [])
             references = set(batch.paths)
 
-            def validate_output() -> _ValidatedStageOutput:
+            def validate_output(
+                scope: tuple[ContextRequest, ...],
+            ) -> _ValidatedStageOutput:
+                # The final wave has no further scope to fund. Refuse before
+                # malformed findings can misclassify this as a format retry.
+                if final_scope_wave and scope:
+                    raise ReviewInputError("scope expansion wave exhausted")
                 if not fields_valid:
                     raise ReviewFormatError("discovery output fields are invalid")
                 return service._validated_stage_output(
@@ -1060,7 +1070,7 @@ def discover(
                 scope = parse_context_requests(
                     raw, references=references, allowed_paths=allowed_paths
                 )
-                output = validate_output()
+                output = validate_output(scope)
             else:
                 scope, output = scope_validator.parse_with_output_validation(
                     raw,
@@ -1378,9 +1388,12 @@ def discover(
                     *,
                     live_response: bool = True,
                 ) -> DiscoveryBatchOutput:
-                    output = validate(response, batch, live_response=live_response)
-                    if output.context_requests:
-                        raise ReviewInputError("scope expansion wave exhausted")
+                    output = validate(
+                        response,
+                        batch,
+                        live_response=live_response,
+                        final_scope_wave=True,
+                    )
                     if targeted is not None:
                         anchors = [
                             record

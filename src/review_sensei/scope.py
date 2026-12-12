@@ -187,14 +187,14 @@ class TargetedScopeValidator:
         value: object,
         batch_id: str,
         references: set[str],
-        validate_output: Callable[[], T],
+        validate_output: Callable[[tuple[ContextRequest, ...]], T],
         *,
         live_response: bool = True,
     ) -> tuple[tuple[ContextRequest, ...], T]:
         """Keep parsed live scope if a different response field fails validation."""
         requests = self.parse(value, batch_id, references, live_response=live_response)
         try:
-            return requests, validate_output()
+            return requests, validate_output(requests)
         except ReviewFormatError:
             # Only this authenticated parse may supply a validated witness.
             # Readback revalidates obligations but cannot create live state.
