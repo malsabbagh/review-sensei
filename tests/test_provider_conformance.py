@@ -10,7 +10,7 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 
 from review_sensei.budgets import ReviewWorkBudgets
-from review_sensei.errors import ProviderError, ReviewFormatError
+from review_sensei.errors import ProviderError, ProviderHTTPRejected, ReviewFormatError
 from review_sensei.execution import execute_call
 from review_sensei.models import ProviderRequest, ProviderResponse
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
@@ -21,7 +21,11 @@ from review_sensei.providers.openrouter import (
     OpenRouterProvider,
     OpenRouterRoutingPolicy,
 )
-from review_sensei.request_packing import primary_wire_adapter
+from review_sensei.request_packing import (
+    RequestHeld,
+    dispatch_primary,
+    primary_wire_adapter,
+)
 from review_sensei.validation import ReviewLimits
 
 
@@ -417,6 +421,118 @@ class ProviderConformanceTests(unittest.TestCase):
                         provider.complete(ProviderRequest(prompt="private"))
                     self.assertTrue(raised.exception.transient)
                     self.assertIn(str(code), str(raised.exception))
+
+    def test_direct_http_rejection_has_no_output_charge_but_retries_meter_input(self):
+        maximum = 256
+        for factory in (_ollama, _openai, _openrouter):
+            with self.subTest(adapter=factory.__name__):
+                calls = 0
+                response = (
+                    b'{"response":"ok"}'
+                    if factory is _ollama
+                    else b'{"choices":[{"message":{"content":"ok"}}]}'
+                )
+
+                class UnreadErrorBody(_Response):
+                    def read(self, size):
+                        raise AssertionError("HTTP rejection body must not be read")
+
+                    def close(self):
+                        pass
+
+                def opener(request, timeout, context):
+                    nonlocal calls
+                    calls += 1
+                    if calls < 3:
+                        code = 429 if calls == 1 else 503
+                        raise HTTPError(
+                            request.full_url,
+                            code,
+                            "fixture",
+                            {},
+                            UnreadErrorBody(b"ignored"),
+                        )
+                    # Padding the transport envelope to the exact limit is legal.
+                    return _Response(response + b" " * (maximum - len(response)))
+
+                provider = factory(opener)
+                request = ProviderRequest("review", max_response_bytes=maximum)
+                tracker = ResourceBudgetTracker(
+                    ResourceBudget.create(max_provider_calls=4)
+                )
+
+                def dispatch():
+                    return dispatch_primary(
+                        provider, request, tracker, max_total_output_bytes=maximum
+                    )
+
+                for code in (429, 503):
+                    with self.assertRaisesRegex(ProviderHTTPRejected, f"HTTP {code}"):
+                        dispatch()
+                    self.assertEqual(
+                        (tracker.response_bytes, tracker.response_bytes_reserved),
+                        (0, 0),
+                    )
+                self.assertEqual(dispatch().text, "ok")
+                self.assertEqual((calls, tracker.provider_calls), (3, 3))
+                self.assertEqual(
+                    tracker.charged_input_bytes,
+                    3 * len(provider.encode_request(request).body),
+                )
+                self.assertEqual(
+                    (tracker.response_bytes, tracker.response_bytes_reserved), (2, 0)
+                )
+                with self.assertRaisesRegex(RequestHeld, "output_budget"):
+                    dispatch()
+                self.assertEqual((calls, tracker.provider_calls), (3, 3))
+
+    def test_unknown_transport_or_partially_read_response_keeps_reservation(self):
+        maximum = 256
+
+        class PartialHTTPResponse(_Response):
+            def read(self, size):
+                if self._offset:
+                    raise HTTPError(
+                        "http://127.0.0.1:11434/api/generate", 503, "fixture", {}, None
+                    )
+                return super().read(size)
+
+        for response_opened in (True, False):
+            with self.subTest(partial=response_opened):
+                calls = 0
+
+                def opener(request, timeout, context):
+                    nonlocal calls
+                    calls += 1
+                    if response_opened:
+                        return PartialHTTPResponse(b"some response bytes")
+                    raise TimeoutError("fixture")
+
+                provider = _ollama(opener)
+                request = ProviderRequest("review", max_response_bytes=maximum)
+                tracker = ResourceBudgetTracker(
+                    ResourceBudget.create(max_provider_calls=3)
+                )
+
+                def dispatch():
+                    return dispatch_primary(
+                        provider,
+                        request,
+                        tracker,
+                        max_total_output_bytes=maximum,
+                        legacy_callback=True,
+                    )
+
+                with self.assertRaises(ProviderError) as exc:
+                    dispatch()
+                self.assertNotIsInstance(exc.exception, ProviderHTTPRejected)
+                self.assertEqual(
+                    (tracker.response_bytes, tracker.response_bytes_reserved),
+                    (0, maximum),
+                )
+                with self.assertRaisesRegex(RequestHeld, "output_budget"):
+                    dispatch()
+                self.assertEqual((calls, tracker.provider_calls), (1, 1))
 
     def test_openai_http_error_subclass_is_classified_via_urlerror_path(self) -> None:
         error = HTTPError("https://example.test", 503, "err", {}, None)

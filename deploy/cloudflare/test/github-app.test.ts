@@ -1749,6 +1749,25 @@ describe("v6 onboarding for post-cutover installation events", () => {
     expect(existing.requests.filter(r => r.method !== "GET")).toEqual([]);
   });
 
+  it("uses stable for managed legacy upgrades and names the actual tag in the setup PR", async () => {
+    const runtime = { ...env(), V6_WORKFLOW_TAG: "v6", V6_STABLE_ENABLED: "true" };
+    const github = new FakeGitHub();
+    github.files[SETUP_FILE_PATHS[0]] = buildSetupFiles("v5")[0].content;
+    github.files[SETUP_FILE_PATHS[1]] = "# operator cleanup\n";
+    github.files[CONFIG_PATH] = "schema: 1\ngithub:\n  writes: false\n";
+    await expect(new GitHubSetupService(runtime, github).process(delivery()))
+      .resolves.toMatchObject([{ status: "created" }]);
+    const tree = github.requests.find(r => r.method === "POST" && r.path.endsWith("/git/trees"));
+    expect(tree?.body?.tree).toEqual([
+      expect.objectContaining({
+        path: SETUP_FILE_PATHS[0],
+        content: buildV6SetupFiles("v6-stable")[0].content,
+      }),
+    ]);
+    const pull = github.requests.find(r => r.method === "POST" && r.path.endsWith("/pulls"));
+    expect(pull?.body?.body).toContain("review-sensei-v6.yml@v6-stable");
+  });
+
   it("does not install a signed stable ref without its published-only contract", async () => {
     const runtime = { ...env(), V6_WORKFLOW_TAG: "v6", V6_STABLE_ENABLED: "true" };
     for (const unavailable of [false, true]) {

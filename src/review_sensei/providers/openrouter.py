@@ -30,7 +30,7 @@ from urllib.request import (
 
 import certifi
 
-from ..errors import ProviderError, ReviewInputError
+from ..errors import ProviderError, ProviderHTTPRejected, ReviewInputError
 from ..models import (
     MAX_PROVIDER_TOKEN_COUNT,
     ProviderRequest,
@@ -466,11 +466,13 @@ class OpenRouterProvider:
             method="POST",
         )
 
+        opened = False
         try:
             if self._test_opener is None:
                 response_ctx = self._safe_opener.open(http_request, timeout=timeout)
             else:
                 response_ctx = self._call_test_opener(http_request, timeout=timeout)
+            opened = True
             with response_ctx as response:
                 body = read_bounded_body(
                     response,
@@ -480,7 +482,8 @@ class OpenRouterProvider:
         except ProviderError:
             raise
         except HTTPError as exc:
-            raise ProviderError(
+            failure = ProviderError if opened else ProviderHTTPRejected
+            raise failure(
                 f"OpenRouter request failed with HTTP {exc.code}",
                 transient=_http_failure_is_transient(exc.code),
                 retry_after_seconds=parse_retry_after_seconds(exc),

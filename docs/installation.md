@@ -5,7 +5,7 @@
 1. Select the repository when installing the [ReviewSensei GitHub App](https://github.com/apps/reviewsensei).
    In its setup PR, inspect `.github/workflows/review-sensei-review.yml`, the
    uninstall workflow, and the root `.reviewsensei.yml`. The caller's
-   `uses:` line identifies the workflow channel.
+   `uses:` line identifies the [workflow channel](review-channel-references.md).
 2. Provision inference. The generated local configuration uses
    `qwen3.5:4b`. Start Ollama and run `ollama pull qwen3.5:4b` on an online
    runner labelled `self-hosted`, `linux`, `x64`, and `ollama`. For a
@@ -15,8 +15,10 @@
    (`OLLAMA_API_KEY`, `OPENROUTER_API_KEY`, or `OPENAI_API_KEY`).
    The repository owner supplies runner capacity and pays for inference.
 3. Inspect the **App-generated caller** before merging the setup PR:
-   - **Standard v6:** `review-sensei-v6.yml@v6` without an enrollment receipt
-     is expected for the standard installer. No per-repository receipt or
+   - **Production V6:** `review-sensei-v6.yml@v6-stable` is the published-only
+     channel after the operator activates it. An existing bare `@v6`
+     caller is the source-built channel and stays unchanged. Neither standard
+     caller needs an enrollment receipt. No per-repository receipt or
      one-hour wait is required on that route. Keep writes off for a read-only
      first review. Do not add a receipt or edit a caller to switch routes.
    - **Receipt-gated v6:** If the generated caller contains a
@@ -31,7 +33,7 @@
 
 | Reusable workflow in the caller | Settings for a first review | Where to look |
 | --- | --- | --- |
-| `review-sensei-v6.yml@v6` | Keep the generated `github.automatic_reviews: true` and `github.writes: false` (v6-specific read-only analysis; v5 requires `github.writes: true`). The coordinator admits read-only analysis for the PR head. | Open the **ReviewSensei review** Actions run. Its job summary shows **ReviewSensei read-only review** with the head SHA and review text. The PR receives no review or check in this mode. |
+| `review-sensei-v6.yml@v6-stable` (or existing `@v6`) | Keep the generated `github.automatic_reviews: true` and `github.writes: false` (v6-specific read-only analysis; v5 requires `github.writes: true`). The coordinator admits read-only analysis for the PR head. | Open the **ReviewSensei review** Actions run. Its job summary shows **ReviewSensei read-only review** with the head SHA and review text. The PR receives no review or check in this mode. |
 | `review-sensei-run.yml@v5` | The public v5 workflow gates its review jobs on `github.writes: true`. Choose `github.reviews: advisory` for a first App-authored review without automatic approval. Keep automatic reviews on. | Look for the review on the PR. The caller handles OIDC and the broker-attested PR session ledger. With writes off, bootstrap can finish while the review jobs are skipped. |
 
 For manual Actions setup on v5, take the **complete caller** from

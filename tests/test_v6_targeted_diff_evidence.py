@@ -738,6 +738,63 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
             ["```json\n{PRIVATE_MALFORMED_OUTPUT\n```", request_for("unchanged.txt")]
         )
 
+    @staticmethod
+    def invalid_file_comment():
+        return {
+            "comments": [
+                {
+                    "path": "app.py",
+                    "line": 1,
+                    "side": "FILE",
+                    "body": "Check the caller's units.",
+                    "blocking": False,
+                }
+            ]
+        }
+
+    def test_file_comment_format_then_denied_scope_can_recover(self):
+        self.check_mixed_repair(
+            [self.invalid_file_comment(), request_for("unchanged.txt")]
+        )
+
+    def test_denied_scope_then_file_comment_format_can_recover(self):
+        self.check_mixed_repair(
+            [
+                request_for("unchanged.txt"),
+                {**self.invalid_file_comment(), **request_for("units.py")},
+            ]
+        )
+
+    def test_file_comment_format_and_json_share_the_format_slot(self):
+        self.check_failed_repairs(
+            [self.invalid_file_comment(), "PRIVATE_MALFORMED_OUTPUT"],
+            ["comment_file_has_line", "json_decode_error"],
+            "correction_class_used",
+        )
+
+    def test_file_comment_then_scope_cannot_drop_a_validated_path(self):
+        bad_format = {**self.invalid_file_comment(), **request_for("units.py")}
+        denied = request_for("unchanged.txt")
+        denied["context_requests"][0]["required_paths"].append("units.py")
+        self.check_failed_repairs(
+            [bad_format, denied, request_for("notes.txt")],
+            [
+                "comment_file_has_line",
+                "scope_request_out_of_scope",
+                "scope_request_obligations_not_preserved",
+            ],
+            "correction_class_used",
+        )
+        self.assertTrue(all("+cents = 100" not in p for p in self.prompts))
+
+    def test_file_comment_then_scope_cannot_spend_unfunded_third_call(self):
+        self.policy.write_text(POLICY + "  resources:\n    max_provider_calls: 2\n")
+        self.check_failed_repairs(
+            [self.invalid_file_comment(), request_for("unchanged.txt")],
+            ["comment_file_has_line", "scope_request_out_of_scope"],
+            "provider_call_limit",
+        )
+
     def test_validated_finding_still_blocks_after_mixed_repairs(self):
         finding = {
             "path": "app.py",

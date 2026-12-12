@@ -1,0 +1,92 @@
+name: Promote qualified bare v6 source
+
+on:
+  workflow_run:
+    workflows: [CI]
+    branches: [main]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: read
+cache-mode: none
+
+jobs:
+  admit:
+    name: Qualify the exact protected-main CI source
+    if: >-
+      github.repository == 'malsabbagh/review-sensei' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_sha == github.sha
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      eligible: ${{ steps.admit.outputs.eligible }}
+      old_object: ${{ steps.admit.outputs.old_object }}
+      old_source: ${{ steps.admit.outputs.old_source }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Install the pinned workflow-data parser in the read-only job
+        run: python -m pip install --disable-pip-version-check -r requirements/major-tag-validation.txt
+      - name: Verify full CI, installed entry points and unchanged public surface
+        id: admit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/promote_v6_source.py admit --output "$RUNNER_TEMP/v6-source-candidate"
+
+  promote:
+    name: Sign and advance exactly refs/tags/v6
+    needs: admit
+    if: needs.admit.outputs.eligible == 'true' && vars.V6_SOURCE_AUTO_PROMOTION == 'true'
+    environment: release-docs-main
+    concurrency:
+      group: bare-v6-source-promotion
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          fetch-tags: false
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Mint the existing repository-only release token
+        id: release-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_DOCS_APP_CLIENT_ID || vars.RELEASE_DOCS_APP_ID }}
+          private-key: ${{ secrets.RELEASE_DOCS_APP_PRIVATE_KEY }}
+          owner: malsabbagh
+          repositories: review-sensei
+          permission-contents: write
+          permission-actions: read
+          permission-metadata: read
+          skip-token-revoke: false
+      - name: Recheck the exact run and lease, sign, push once and verify readback
+        env:
+          GH_TOKEN: ${{ steps.release-token.outputs.token }}
+          RELEASE_DOCS_APP_ID: ${{ vars.RELEASE_DOCS_APP_ID }}
+          RELEASE_DOCS_APP_SLUG: ${{ steps.release-token.outputs.app-slug }}
+          RELEASE_SIGNING_PRIVATE_KEY: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY }}
+          RELEASE_SIGNING_PASSPHRASE: ${{ secrets.RELEASE_SIGNING_PASSPHRASE }}
+          RELEASE_SIGNING_FINGERPRINT: ${{ vars.RELEASE_SIGNING_FINGERPRINT }}
+          RELEASE_SIGNING_EMAIL: ${{ vars.RELEASE_SIGNING_EMAIL }}
+          V6_SOURCE_AUTO_PROMOTION: ${{ vars.V6_SOURCE_AUTO_PROMOTION }}
+          OLD_V6_OBJECT: ${{ needs.admit.outputs.old_object }}
+          OLD_V6_SOURCE: ${{ needs.admit.outputs.old_source }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: >-
+          python scripts/promote_v6_source.py promote --root .
+          --old-object "$OLD_V6_OBJECT" --old-source "$OLD_V6_SOURCE"

@@ -10,7 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
@@ -22,12 +22,14 @@ import release_docs_bot as bot
 from sync_release_docs import git
 
 OWNER_ID = 13791232
+SIGNING_SECRET_NAMES = ("RELEASE_SIGNING_PRIVATE_KEY", "RELEASE_SIGNING_PASSPHRASE")
 
 
 class Operation(Enum):
     IMPORT_KEY = "gpg import dedicated key"
     LIST_KEYS = "gpg list dedicated keys"
     SIGN_TAG = "git sign release tag"
+    READ_TAG = "git read local signed tag object"
     STOP_AGENT = "gpgconf stop signing agent"
     DELETE_TAG = "git delete local release tag"
 
@@ -132,11 +134,21 @@ def run(
     operation: Operation,
     env: dict[str, str],
     cwd: Path | None = None,
+    stdin_text: str | None = None,
+    pass_fds: tuple[int, ...] = (),
 ) -> str:
     # Never print command output on failure: GPG and credential tools can
     # return private input in diagnostics. Only public tag metadata is emitted.
     try:
-        result = subprocess.run(args, env=env, cwd=cwd, capture_output=True, text=True)
+        result = subprocess.run(
+            args,
+            env=env,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            input=stdin_text,
+            pass_fds=pass_fds,
+        )
     except OSError as exc:
         raise SigningCommandError(
             f"{operation.value} failed ({type(exc).__name__}); private diagnostics withheld"
@@ -156,6 +168,178 @@ def valid_signature(status: str, fingerprint: str) -> None:
         re.MULTILINE,
     ):
         raise ValueError("tag is not validly signed by the dedicated release key")
+
+
+@contextmanager
+def local_signed_tags(
+    root: Path,
+    sha: str,
+    selected: list[tuple[str, str]],
+    fingerprint: str,
+    email: str,
+    *,
+    signing_secrets: Mapping[str, str] | None = None,
+) -> Iterator[tuple[dict[str, str], list[tuple[str, str]]]]:
+    """Create and verify local annotations; callers retain all remote authority."""
+    with signing_home() as home:
+        home.chmod(0o700)
+        secrets = os.environ if signing_secrets is None else signing_secrets
+        private_key, passphrase = (
+            secrets.get(name, "") for name in SIGNING_SECRET_NAMES
+        )
+        if not private_key or not passphrase:
+            raise ValueError("dedicated signing secret is missing")
+        # GPG consumes a single line. A small bound ensures one atomic pipe
+        # write on the POSIX signing runner, without a background writer.
+        passphrase_line = passphrase.encode("utf-8") + b"\n"
+        if (
+            len(passphrase_line) > 512
+            or b"\r" in passphrase_line
+            or b"\n" in passphrase_line[:-1]
+        ):
+            raise ValueError(
+                "dedicated signing passphrase must be a single bounded line"
+            )
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in (*SIGNING_SECRET_NAMES, "RS_GPG_SIGN_PIPE_FD")
+            and not key.startswith("GIT_CONFIG_")
+        }
+        env.update(
+            GNUPGHOME=str(home), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull
+        )
+        gpg = ["gpg", "--batch", "--no-tty", "--homedir", str(home)]
+        created: list[str] = []
+        try:
+            run(
+                [*gpg, "--import"],
+                operation=Operation.IMPORT_KEY,
+                env=env,
+                stdin_text=private_key,
+            )
+            keys = run(
+                [*gpg, "--with-colons", "--list-secret-keys"],
+                operation=Operation.LIST_KEYS,
+                env=env,
+            )
+            fingerprints = re.findall(r"^fpr:::::::::([A-F0-9]+):", keys, re.MULTILINE)
+            if fingerprints != [fingerprint]:
+                raise ValueError(
+                    "imported key differs from the pinned single signing key"
+                )
+            uids = [
+                line.split(":")[9]
+                for line in keys.splitlines()
+                if line.startswith("uid:")
+            ]
+            if uids != [f"ReviewSensei Release Marshal <{email}>"]:
+                raise ValueError(
+                    "imported dedicated key identity differs from the tagger"
+                )
+            # Signing receives only a fresh read descriptor; verification receives none.
+            wrapper = home / "gpg-sign"
+            wrapper.write_text(
+                "#!/bin/sh\n"
+                'if [ -n "${RS_GPG_SIGN_PIPE_FD:-}" ]; then\n'
+                "  exec gpg --batch --no-tty --pinentry-mode loopback "
+                '--passphrase-fd "$RS_GPG_SIGN_PIPE_FD" "$@"\n'
+                "fi\n"
+                'exec gpg --batch --no-tty "$@"\n',
+                encoding="utf-8",
+            )
+            wrapper.chmod(0o700)
+            command = [
+                "git",
+                "-C",
+                str(root),
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "gpg.format=openpgp",
+                "-c",
+                f"gpg.program={wrapper}",
+                "-c",
+                f"user.signingkey={fingerprint}!",
+                "-c",
+                "user.name=ReviewSensei Release Marshal",
+                "-c",
+                f"user.email={email}",
+            ]
+            signed: list[tuple[str, str]] = []
+            for tag, message in selected:
+                read_fd, write_fd = os.pipe()
+                try:
+                    try:
+                        if os.write(write_fd, passphrase_line) != len(passphrase_line):
+                            raise ValueError("could not supply signing passphrase")
+                    finally:
+                        os.close(write_fd)
+                    run(
+                        [*command, "tag", "--sign", tag, sha, "-m", message],
+                        operation=Operation.SIGN_TAG,
+                        env={**env, "RS_GPG_SIGN_PIPE_FD": str(read_fd)},
+                        pass_fds=(read_fd,),
+                    )
+                finally:
+                    os.close(read_fd)
+                created.append(tag)
+                tag_object = run(
+                    [*command, "rev-parse", "--verify", f"refs/tags/{tag}^{{tag}}"],
+                    operation=Operation.READ_TAG,
+                    env=env,
+                ).strip()
+                if not docs.SHA.fullmatch(tag_object):
+                    raise ValueError("invalid local signed tag object identity")
+                verified = subprocess.run(
+                    [*command, "verify-tag", "--raw", tag_object],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                if verified.returncode:
+                    raise SigningCommandError(
+                        "git verify release tag failed with exit code "
+                        f"{verified.returncode}; private diagnostics withheld"
+                    )
+                valid_signature(verified.stderr, fingerprint)
+                print(
+                    json.dumps(
+                        {
+                            "prepared_tag": tag,
+                            "tag_object_sha": tag_object,
+                            "source_sha": sha,
+                            "fingerprint": fingerprint,
+                        }
+                    )
+                )
+                signed.append((tag, tag_object))
+            yield env, signed
+        finally:
+            # Ephemeral runner keyring; no private artifact/cache is uploaded.
+            actions: list[tuple[str, Callable[[], Any]]] = [
+                (
+                    Operation.STOP_AGENT.value,
+                    lambda: run(
+                        ["gpgconf", "--homedir", str(home), "--kill", "all"],
+                        operation=Operation.STOP_AGENT,
+                        env=env,
+                    ),
+                )
+            ]
+            if created:
+                actions.extend(
+                    (
+                        Operation.DELETE_TAG.value,
+                        lambda tag=tag: run(
+                            ["git", "-C", str(root), "tag", "--delete", tag],
+                            operation=Operation.DELETE_TAG,
+                            env=env,
+                        ),
+                    )
+                    for tag in created
+                )
+            cleanup(actions)
 
 
 def sign(
@@ -203,191 +387,63 @@ def sign(
             prep.unused_github(tag.removeprefix("github-v"))
         else:
             prep.unused(tag.removeprefix("v"))
-    with signing_home() as home:
-        home.chmod(0o700)
-        key = home / "key.asc"
-        password = home / "passphrase"
-        for path, variable in (
-            (key, "RELEASE_SIGNING_PRIVATE_KEY"),
-            (password, "RELEASE_SIGNING_PASSPHRASE"),
-        ):
-            value = os.environ.get(variable, "")
-            if not value:
-                raise ValueError("dedicated signing secret is missing")
-            with open(
-                path, "x", encoding="utf-8", opener=lambda p, f: os.open(p, f, 0o600)
-            ) as handle:
-                handle.write(value)
-        env = {
-            key: value
-            for key, value in os.environ.items()
-            if key not in {"RELEASE_SIGNING_PRIVATE_KEY", "RELEASE_SIGNING_PASSPHRASE"}
-            and not key.startswith("GIT_CONFIG_")
-        }
-        env.update(
-            GNUPGHOME=str(home), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull
+    with local_signed_tags(root, sha, selected, fingerprint, email) as (env, signed):
+        # Refresh every authority after importing/signing, just before write.
+        qualify(root, sha, version, date)
+        for tag, _message in selected:
+            if tag.startswith("github-v"):
+                prep.unused_github(tag.removeprefix("github-v"))
+            else:
+                prep.unused(tag.removeprefix("v"))
+        if any(tag.startswith("github-v") for tag, _message in selected):
+            publication_gates("pypi-github")
+        bot.check(
+            os.environ["RELEASE_DOCS_APP_ID"], os.environ["RELEASE_DOCS_APP_SLUG"]
         )
-        gpg = ["gpg", "--batch", "--no-tty", "--homedir", str(home)]
-        created: list[str] = []
-        try:
-            run([*gpg, "--import", str(key)], operation=Operation.IMPORT_KEY, env=env)
-            keys = run(
-                [*gpg, "--with-colons", "--list-secret-keys"],
-                operation=Operation.LIST_KEYS,
+        registered_identity(fingerprint, email)
+        if prep.remote_main() != sha or prep.ci_once(sha) is None:
+            raise ValueError("main/CI advanced before immutable tag push")
+        for tag, tag_object in signed:
+            pushed = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(root),
+                    "-c",
+                    "credential.helper=",
+                    "-c",
+                    "credential.helper=!gh auth git-credential",
+                    "push",
+                    "origin",
+                    f"{tag_object}:refs/tags/{tag}",
+                ],
                 env=env,
+                capture_output=True,
+                text=True,
             )
-            fingerprints = re.findall(r"^fpr:::::::::([A-F0-9]+):", keys, re.MULTILINE)
-            if fingerprints != [fingerprint]:
+            # Reconcile a dropped push response only against this exact
+            # verified object. Never delete, update or force a remote tag.
+            remote_object, remote_source = docs.signed_python_tag_identity(tag)
+            if (remote_object, remote_source) != (tag_object, sha):
                 raise ValueError(
-                    "imported key differs from the pinned single signing key"
+                    "remote signed tag does not match the exact created object"
                 )
-            uids = [
-                line.split(":")[9]
-                for line in keys.splitlines()
-                if line.startswith("uid:")
-            ]
-            if uids != [f"ReviewSensei Release Marshal <{email}>"]:
-                raise ValueError(
-                    "imported dedicated key identity differs from the tagger"
-                )
-            # This wrapper contains a path, never the passphrase or key bytes.
-            wrapper = home / "gpg-sign"
-            wrapper.write_text(
-                "#!/bin/sh\nexec gpg --batch --no-tty --pinentry-mode loopback "
-                '--passphrase-file "$GNUPGHOME/passphrase" "$@"\n',
-                encoding="utf-8",
-            )
-            wrapper.chmod(0o700)
-            command = [
-                "git",
-                "-C",
-                str(root),
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                "gpg.format=openpgp",
-                "-c",
-                f"gpg.program={wrapper}",
-                "-c",
-                f"user.signingkey={fingerprint}!",
-                "-c",
-                "user.name=ReviewSensei Release Marshal",
-                "-c",
-                f"user.email={email}",
-            ]
-            signed: list[tuple[str, str]] = []
-            for tag, message in selected:
-                run(
-                    [*command, "tag", "--sign", tag, sha, "-m", message],
-                    operation=Operation.SIGN_TAG,
-                    env=env,
-                )
-                created.append(tag)
-                tag_object = git(root, "rev-parse", f"refs/tags/{tag}")
-                verified = subprocess.run(
-                    [*command, "verify-tag", "--raw", tag],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                )
-                if verified.returncode:
-                    raise SigningCommandError(
-                        "git verify release tag failed with exit code "
-                        f"{verified.returncode}; private diagnostics withheld"
-                    )
-                valid_signature(verified.stderr, fingerprint)
+            if pushed.returncode:
                 print(
-                    json.dumps(
-                        {
-                            "prepared_tag": tag,
-                            "tag_object_sha": tag_object,
-                            "source_sha": sha,
-                            "fingerprint": fingerprint,
-                        }
-                    )
+                    "git push release tag returned exit code "
+                    f"{pushed.returncode}; exact GitHub-verified object reconciled"
                 )
-                signed.append((tag, tag_object))
-            # Refresh every authority after importing/signing, just before write.
-            qualify(root, sha, version, date)
-            for tag, _message in selected:
-                if tag.startswith("github-v"):
-                    prep.unused_github(tag.removeprefix("github-v"))
-                else:
-                    prep.unused(tag.removeprefix("v"))
-            if any(tag.startswith("github-v") for tag, _message in selected):
-                publication_gates("pypi-github")
-            bot.check(
-                os.environ["RELEASE_DOCS_APP_ID"], os.environ["RELEASE_DOCS_APP_SLUG"]
-            )
-            registered_identity(fingerprint, email)
-            if prep.remote_main() != sha or prep.ci_once(sha) is None:
-                raise ValueError("main/CI advanced before immutable tag push")
-            for tag, tag_object in signed:
-                pushed = subprocess.run(
-                    [
-                        "git",
-                        "-C",
-                        str(root),
-                        "-c",
-                        "credential.helper=",
-                        "-c",
-                        "credential.helper=!gh auth git-credential",
-                        "push",
-                        "origin",
-                        f"{tag_object}:refs/tags/{tag}",
-                    ],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                )
-                # Reconcile a dropped push response only against this exact
-                # verified object. Never delete, update or force a remote tag.
-                remote_object, remote_source = docs.signed_python_tag_identity(tag)
-                if (remote_object, remote_source) != (tag_object, sha):
-                    raise ValueError(
-                        "remote signed tag does not match the exact created object"
-                    )
-                if pushed.returncode:
-                    print(
-                        "git push release tag returned exit code "
-                        f"{pushed.returncode}; exact GitHub-verified object reconciled"
-                    )
-            first_tag, first_object = signed[0]
-            result = {
-                "tag": first_tag,
-                "source_sha": sha,
-                "tag_object_sha": first_object,
-                "fingerprint": fingerprint,
-            }
-            if len(signed) > 1:
-                result["github_tag"] = signed[1][0]
-                result["github_tag_object_sha"] = signed[1][1]
-            return result
-        finally:
-            # Ephemeral runner keyring; no private artifact/cache is uploaded.
-            actions: list[tuple[str, Callable[[], Any]]] = [
-                (
-                    Operation.STOP_AGENT.value,
-                    lambda: run(
-                        ["gpgconf", "--homedir", str(home), "--kill", "all"],
-                        operation=Operation.STOP_AGENT,
-                        env=env,
-                    ),
-                )
-            ]
-            if created:
-                actions.extend(
-                    (
-                        Operation.DELETE_TAG.value,
-                        lambda tag=tag: run(
-                            ["git", "-C", str(root), "tag", "--delete", tag],
-                            operation=Operation.DELETE_TAG,
-                            env=env,
-                        ),
-                    )
-                    for tag in created
-                )
-            cleanup(actions)
+        first_tag, first_object = signed[0]
+        result = {
+            "tag": first_tag,
+            "source_sha": sha,
+            "tag_object_sha": first_object,
+            "fingerprint": fingerprint,
+        }
+        if len(signed) > 1:
+            result["github_tag"] = signed[1][0]
+            result["github_tag_object_sha"] = signed[1][1]
+        return result
 
 
 def main() -> int:

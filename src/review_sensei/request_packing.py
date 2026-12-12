@@ -12,7 +12,12 @@ from threading import Lock
 from time import monotonic
 from typing import TYPE_CHECKING, TypeVar
 
-from .errors import ProviderError, ReviewInputError
+from .errors import (
+    ProviderError,
+    ProviderHTTPRejected,
+    ReviewFormatError,
+    ReviewInputError,
+)
 from .validation import utf8_size
 
 if TYPE_CHECKING:
@@ -381,8 +386,9 @@ def dispatch_primary(
     max_total_output_bytes: int | None = None,
     require_wire: bool = False,
     plan: PlannedRequest | None = None,
+    legacy_callback: bool = False,
 ) -> ProviderResponse:
-    """Pack and debit a primary-model attempt on the original tracker."""
+    """Meter a completed inline response or conservatively retain unknown usage."""
     window = tracker.input_window(request.max_prompt_bytes)
     plan = plan or pack_primary(
         provider,
@@ -418,11 +424,37 @@ def dispatch_primary(
             plan.source_bytes, plan.input_bytes if plan.wire is not None else None
         )
         tracker.response_bytes_reserved += request.max_response_bytes
-    response = complete_primary(provider, request, plan, tracker.remaining_seconds)
-    if isinstance(getattr(response, "text", None), str):
-        with tracker.dispatch_lock:
-            tracker.record_response(response.text)
-            tracker.response_bytes_reserved -= request.max_response_bytes
+    try:
+        response = complete_primary(provider, request, plan, tracker.remaining_seconds)
+    except RequestHeld:
+        raise
+    except (ProviderError, ReviewFormatError, ReviewInputError) as exc:
+        # The built-in HTTP adapters turn rejected HTTP status responses into
+        # ProviderError without reading or decoding their error body. A network
+        # failure, timeout, truncated body or unclassified wire failure does
+        # not supply this evidence, so its whole reservation remains held.
+        rejected_http = plan.wire is not None and isinstance(exc, ProviderHTTPRejected)
+        # Legacy embedded callbacks supply response text or a terminal typed
+        # exception, not a durable wire receipt. Preserve that original local
+        # correction/retry contract, never refund a chained transport error.
+        callback_no_text = (
+            legacy_callback and plan.wire is None and exc.__cause__ is None
+        )
+        if rejected_http or callback_no_text:
+            with tracker.dispatch_lock:
+                tracker.response_bytes_reserved -= request.max_response_bytes
+        raise
+    text = getattr(response, "text", None)
+    with tracker.dispatch_lock:
+        tracker.response_bytes_reserved -= request.max_response_bytes
+        if isinstance(text, str):
+            try:
+                tracker.record_response(text)
+            except ReviewInputError:
+                # Preserve direct structural correction for invalid text, but
+                # do not turn a returned malformed string into a zero charge.
+                tracker.response_bytes += len(text.encode("utf-8", "surrogatepass"))
+                raise
     return response
 
 

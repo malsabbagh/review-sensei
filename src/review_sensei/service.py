@@ -1909,6 +1909,7 @@ class ReviewService:
                             tracker,
                             max_total_input_bytes=self.work_budgets.max_total_prompt_bytes,
                             max_total_output_bytes=self.work_budgets.max_total_output_bytes,
+                            legacy_callback=True,
                         )
                     except RequestHeld as exc:
                         return self._finish_run(

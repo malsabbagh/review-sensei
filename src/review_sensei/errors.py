@@ -100,6 +100,10 @@ class ProviderError(ReviewSenseiError):
         self.retry_after_seconds = _bounded_retry_after(retry_after_seconds)
 
 
+class ProviderHTTPRejected(ProviderError):
+    """Opening a primary HTTP request returned a status before reading its body."""
+
+
 class UnknownProviderProfileError(ProviderError):
     """Raised when a named provider profile does not exist.
 

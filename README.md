@@ -6,7 +6,7 @@ workstation. Local Ollama is the default. You can also select Ollama Cloud,
 OpenRouter or an OpenAI-compatible endpoint.
 
 For GitHub reviews, install the [ReviewSensei App](https://github.com/apps/reviewsensei)
-on the repository and inspect the caller in its setup PR. The `@v5` and `@v6`
+on the repository and inspect the caller in its setup PR. The `@v5` and V6
 callers have different first-review steps. A standard v6 install has no enrollment
 receipt. If the setup PR includes one, follow the operator-gated rollout instead.
 See [First review on GitHub](docs/installation.md#first-review-on-github).
@@ -233,9 +233,11 @@ is not a hosted review service, webhook receiver, or durable delivery store.
 
 ### GitHub App v6 integration (standard)
 
-Standard GitHub App installations route pull-request reviews through the signed
-`v6` reusable workflow:
-`malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6`.
+The production V6 caller is
+`malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6-stable`.
+Use it once the App operator has activated the qualified stable channel. Existing
+bare `@v6` callers keep running source-built wheels from the latest qualified
+`main` commit. The two refs are promoted independently.
 Under `v6`, the pull request holds the durable review and recovery ledger
 (findings, intents, receipts, and holds; Actions artifacts remain optional)
 ([ADR 0144](docs/adr/0144-github-governed-recovery.md)), bulk reads run on the
@@ -702,9 +704,11 @@ network egress path for Ollama deployments.
 
 ## GitHub integration
 
-Standard GitHub App installs use the signed `v6` runner
-(`.github/workflows/review-sensei-v6.yml@v6`), which installs or builds the
-verified packages from its executing workflow commit. The legacy `setup-v5`
+Production uses the signed `v6-stable` runner
+(`.github/workflows/review-sensei-v6.yml@v6-stable`), which installs only the
+verified packages published from its executing workflow commit. Bare `v6`
+builds from source and remains supported for existing callers and integration
+testing. The legacy `setup-v5`
 caller follows the operator-managed `v5` public git tag (`@v5`), requires the
 exact core package from PyPI, and falls back to its own source only on
 package-not-found. See the

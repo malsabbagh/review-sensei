@@ -131,6 +131,30 @@ class V6SetupContractTests(unittest.TestCase):
             with self.subTest(event_kind=event_kind):
                 self.run_generated_invocation(event_kind)
 
+    def test_stable_migration_uses_published_channel_without_rewriting_existing_v6(
+        self,
+    ):
+        from review_sensei_github.setup import (
+            inspect_installed_caller_drift,
+            migrate_caller_preserving_customizations,
+        )
+
+        bare = (ROOT / CALLER).read_text()
+        old = PREDECESSOR.read_text()
+        stable, diff = migrate_caller_preserving_customizations(
+            old, public_workflow_tag="v6-stable"
+        )
+        self.assertEqual(stable, bare.replace("@v6\n", "@v6-stable\n", 1))
+        self.assertTrue(diff)
+        for caller in (stable, bare):
+            self.assertTrue(inspect_installed_caller_drift(caller).is_current)
+            self.assertEqual(
+                migrate_caller_preserving_customizations(
+                    caller, public_workflow_tag="v6-stable"
+                ),
+                (caller, ""),
+            )
+
     def run_generated_invocation(self, event_kind):
         # Bind the generated call for a same-repo PR or a trusted maintainer mention.
         # Unexpected bindings do not acquire a synthetic value.

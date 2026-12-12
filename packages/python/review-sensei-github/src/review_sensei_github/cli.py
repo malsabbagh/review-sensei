@@ -210,7 +210,7 @@ def _setup(arguments: list[str]) -> int:
     parser.add_argument(
         "--public-workflow-tag",
         default=DEFAULT_PUBLIC_WORKFLOW_TAG,
-        help="Use v6 to upgrade an exact managed caller to the v6 workflow (default for older callers: v5).",
+        help="Use v6-stable for the production V6 caller, or v6 for source-built V6 (default for older callers: v5).",
     )
     parser.add_argument("--json", action="store_true", dest="as_json")
     parsed = parser.parse_args(arguments)
@@ -224,7 +224,7 @@ def _setup(arguments: list[str]) -> int:
         )
         content = (
             workflow_path.read_bytes().decode("utf-8")
-            if parsed.public_workflow_tag == "v6"
+            if parsed.public_workflow_tag in ("v6", "v6-stable")
             else workflow_path.read_text(encoding="utf-8")
         )
         drift = inspect_installed_caller_drift(

@@ -2149,11 +2149,13 @@ export function setupPullRequestBody(
 export function setupV6PullRequestBody(
   importedSettings: readonly string[] = [],
   replaceCaller = false,
+  workflowTag = "v6",
 ): string {
+  const workflow = `review-sensei-v6.yml@${validatePublicWorkflowTag(workflowTag)}`;
   if (replaceCaller) {
     return (
       "This pull request updates `.github/workflows/review-sensei-review.yml` " +
-      "to use the official ReviewSensei v6 workflow (`review-sensei-v6.yml@v6`). " +
+      `to use the official ReviewSensei v6 workflow (\`${workflow}\`). ` +
       "Your existing `.reviewsensei.yml` configuration and uninstall workflow are " +
       "preserved unchanged. Reviews run with ReviewSensei's single-writer v6 " +
       "coordinator while cloud credentials continue to be read by name only " +
@@ -2163,7 +2165,7 @@ export function setupV6PullRequestBody(
   }
   let body =
     "This pull request adds or updates the ReviewSensei review workflow to " +
-    "use the official v6 workflow (`review-sensei-v6.yml@v6`), the canonical " +
+    `use the official v6 workflow (\`${workflow}\`), the canonical ` +
     "`.reviewsensei.yml` configuration at the repository root, and a manual " +
     "uninstall-cleanup workflow. ";
   if (importedSettings.length > 0) {

@@ -1,0 +1,558 @@
+"""Exercise the bare source promotion entry point without secrets or GitHub writes."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    import promote_v6_source as source
+    from major_tag_surface import workflow_data
+finally:
+    sys.path.pop(0)
+
+BEFORE = "a" * 40
+CANDIDATE = "b" * 40
+OLD_TAG = "c" * 40
+NEW_TAG = "d" * 40
+OTHER = "e" * 40
+FINGERPRINT = "A" * 40
+RUN = source.SourceRun(CANDIDATE, 12345, 2)
+APP = {"RELEASE_DOCS_APP_ID": "19", "RELEASE_DOCS_APP_SLUG": "synthetic-app"}
+OWNER = {"id": source.REPO_ID, "full_name": source.docs.REPOSITORY}
+DIGESTS = {name: "8" * 64 for name in source.SURFACE}
+
+
+def run_payload() -> dict:
+    return {
+        "id": RUN.run_id,
+        "run_attempt": RUN.run_attempt,
+        "workflow_id": source.CI_ID,
+        "path": source.CI_PATH,
+        "head_sha": CANDIDATE,
+        "head_branch": "main",
+        "repository": dict(OWNER),
+        "head_repository": dict(OWNER),
+        "pull_requests": [],
+        "event": "push",
+        "status": "completed",
+        "conclusion": "success",
+    }
+
+
+def event_payload() -> dict:
+    return {
+        "action": "completed",
+        "repository": {**OWNER, "default_branch": "main"},
+        "workflow": {"id": source.CI_ID, "path": source.CI_PATH},
+        "workflow_run": run_payload(),
+    }
+
+
+def env() -> dict:
+    return {
+        "GITHUB_EVENT_NAME": "workflow_run",
+        "GITHUB_REPOSITORY": source.docs.REPOSITORY,
+        "GITHUB_REPOSITORY_ID": str(source.REPO_ID),
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_WORKFLOW_REF": source.WORKFLOW_REF,
+        "GITHUB_WORKFLOW_SHA": CANDIDATE,
+        "GITHUB_SHA": CANDIDATE,
+        "GITHUB_RUN_ATTEMPT": "1",
+    }
+
+
+def candidate_receipt() -> dict:
+    return {
+        "channel": "v6",
+        "mode": "v6-candidate",
+        "status": "PASS",
+        "source_sha": CANDIDATE,
+        "tag_object": OLD_TAG,
+        "previous_source_sha": BEFORE,
+        "installed_ci": {"run_id": RUN.run_id, "attempt": RUN.run_attempt},
+        "source_data_sha256": dict(DIGESTS),
+    }
+
+
+class TriggerTests(unittest.TestCase):
+    def test_same_repository_main_push_of_the_canonical_workflow(self):
+        self.assertEqual(source.event_identity(event_payload(), env()), RUN)
+
+    def test_refuses_noncanonical_events_before_credential_operations(self):
+        cases = (
+            (("action",), "requested"),
+            (("repository", "default_branch"), "next"),
+            (("repository", "id"), 999),
+            (("workflow", "id"), 999),
+            (("workflow", "path"), ".github/workflows/same-name.yml"),
+            (("workflow_run", "event"), "pull_request"),
+            (("workflow_run", "event"), "workflow_dispatch"),
+            (("workflow_run", "head_branch"), "review"),
+            (("workflow_run", "head_sha"), OTHER),
+            (("workflow_run", "head_repository", "id"), 999),
+            (("workflow_run", "head_repository", "full_name"), "fork/review-sensei"),
+            (("workflow_run", "repository", "full_name"), "other/review-sensei"),
+            (("workflow_run", "pull_requests"), [{"number": 7}]),
+            (("workflow_run", "workflow_id"), 999),
+            (("workflow_run", "path"), ".github/workflows/ci-other.yml"),
+            (("workflow_run", "id"), True),
+            (("workflow_run", "run_attempt"), 0),
+            (("workflow_run", "status"), "in_progress"),
+            (("workflow_run", "conclusion"), "failure"),
+            (("workflow_run", "conclusion"), "skipped"),
+            (("workflow_run", "conclusion"), "cancelled"),
+        )
+        for keys, value in cases:
+            with self.subTest(keys=keys, value=value):
+                data = event_payload()
+                stage = data
+                for key in keys[:-1]:
+                    stage = stage[key]
+                stage[keys[-1]] = value
+                with self.assertRaises(source.Refused):
+                    source.event_identity(data, env())
+        for key, value in (
+            ("GITHUB_EVENT_NAME", "workflow_dispatch"),
+            ("GITHUB_REPOSITORY_ID", "123"),
+            ("GITHUB_REF", "refs/heads/topic"),
+            ("GITHUB_WORKFLOW_REF", source.WORKFLOW_REF.replace("main", "other")),
+            ("GITHUB_WORKFLOW_SHA", OTHER),
+            ("GITHUB_SHA", OTHER),
+            ("GITHUB_RUN_ATTEMPT", "2"),
+        ):
+            with self.subTest(key=key), self.assertRaises(source.Refused):
+                source.event_identity(event_payload(), {**env(), key: value})
+
+    def test_authoritative_ci_must_match_this_exact_completed_attempt(self):
+        for payload in (
+            None,
+            {**run_payload(), "id": RUN.run_id + 1},
+            {**run_payload(), "run_attempt": RUN.run_attempt + 1},
+            {**run_payload(), "conclusion": "failure"},
+        ):
+            with (
+                self.subTest(payload=payload),
+                patch.object(source.prep, "ci_once", return_value=payload) as ci,
+                self.assertRaises(source.Refused),
+            ):
+                source.require_exact_ci(RUN)
+            ci.assert_called_once_with(CANDIDATE, npm=True)
+
+    def test_required_aggregate_cannot_be_skipped_in_successful_run(self):
+        run = run_payload()
+        jobs = [
+            {
+                "name": name,
+                "run_attempt": RUN.run_attempt,
+                "status": "completed",
+                "conclusion": "skipped" if name == "Required checks" else "success",
+            }
+            for name in source.prep.CI_JOBS
+            | source.prep.NPM_CI_JOBS
+            | {"Required checks"}
+        ]
+
+        def pages(path, key):
+            if key == "workflow_runs":
+                return [run]
+            self.assertEqual(path, f"actions/runs/{RUN.run_id}/jobs?filter=all")
+            return jobs
+
+        with (
+            patch.object(source.docs, "api_pages", side_effect=pages),
+            self.assertRaisesRegex(ValueError, "Required checks"),
+        ):
+            source.require_exact_ci(RUN)
+
+    def test_branch_and_forward_relation_are_both_exact(self):
+        branch = {"name": "main", "protected": True, "commit": {"sha": CANDIDATE}}
+        compare = {
+            "status": "ahead",
+            "behind_by": 0,
+            "ahead_by": 2,
+            "base_commit": {"sha": BEFORE},
+            "merge_base_commit": {"sha": BEFORE},
+        }
+        with patch.object(source.docs, "api", side_effect=[branch, compare]):
+            source.protected_main(CANDIDATE)
+            source.verify_forward(BEFORE, CANDIDATE)
+        with (
+            patch.object(
+                source.docs, "api", return_value={**branch, "protected": False}
+            ),
+            self.assertRaises(source.Refused),
+        ):
+            source.protected_main(CANDIDATE)
+        with (
+            patch.object(
+                source.docs,
+                "api",
+                return_value={**compare, "merge_base_commit": {"sha": OTHER}},
+            ),
+            self.assertRaises(source.Refused),
+        ):
+            source.verify_forward(BEFORE, CANDIDATE)
+
+
+class AdmissionTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.main = self.enterContext(patch.object(source, "protected_main"))
+        self.ci = self.enterContext(patch.object(source, "require_exact_ci"))
+        self.tag = self.enterContext(
+            patch.object(source.gate, "signed_major", return_value=(OLD_TAG, BEFORE))
+        )
+        self.forward = self.enterContext(patch.object(source, "verify_forward"))
+        self.candidate = self.enterContext(
+            patch.object(
+                source.qualify_v6_candidate, "qualify", return_value=candidate_receipt()
+            )
+        )
+        self.old_hashes = dict(DIGESTS)
+
+        def prior_surface(previous):
+            self.assertEqual(previous, BEFORE)
+            return self.old_hashes
+
+        self.enterContext(
+            patch.object(source, "surface_hashes", side_effect=prior_surface)
+        )
+
+    def test_actual_cli_admits_only_the_known_source_and_exact_old_object(self):
+        payload = self.directory / "event.json"
+        payload.write_text(json.dumps(event_payload()), encoding="utf-8")
+        output = self.directory / "output"
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    **env(),
+                    "GITHUB_EVENT_PATH": str(payload),
+                    "GITHUB_OUTPUT": str(output),
+                },
+                clear=True,
+            ),
+            patch.object(
+                sys,
+                "argv",
+                ["promote", "admit", "--output", str(self.directory / "candidate")],
+            ),
+            patch.object(sys.stdout, "write"),
+        ):
+            self.assertEqual(source.main(), 0)
+        self.assertEqual(
+            output.read_text(),
+            f"eligible=true\nold_object={OLD_TAG}\nold_source={BEFORE}\n",
+        )
+        self.candidate.assert_called_once_with(
+            CANDIDATE, OLD_TAG, self.directory / "candidate"
+        )
+        self.assertEqual(self.main.call_count, 2)
+        self.assertEqual(self.tag.call_count, 2)
+
+    def test_writer_entry_keeps_key_and_passphrase_out_of_ambient_processes(self):
+        payload = self.directory / "event.json"
+        payload.write_text(json.dumps(event_payload()), encoding="utf-8")
+        secrets = dict(
+            zip(
+                source.signer.SIGNING_SECRET_NAMES,
+                ("synthetic-key", "synthetic-password"),
+                strict=True,
+            )
+        )
+
+        def writer(root, selected, old, previous, environ, *, signing_secrets):
+            self.assertEqual((selected, old, previous), (RUN, OLD_TAG, BEFORE))
+            self.assertEqual(signing_secrets, secrets)
+            self.assertTrue(secrets.keys().isdisjoint(os.environ))
+            self.assertTrue(secrets.keys().isdisjoint(environ))
+            return {"status": "already-current"}
+
+        with (
+            patch.dict(
+                os.environ,
+                {**env(), **secrets, "GITHUB_EVENT_PATH": str(payload)},
+                clear=True,
+            ),
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "source",
+                    "promote",
+                    "--root",
+                    str(self.directory),
+                    "--old-object",
+                    OLD_TAG,
+                    "--old-source",
+                    BEFORE,
+                ],
+            ),
+            patch.object(source, "promote", side_effect=writer) as called,
+            patch.object(sys.stdout, "write") as output,
+        ):
+            self.assertEqual(source.main(), 0)
+        called.assert_called_once()
+        self.assertNotIn("synthetic", "".join(c.args[0] for c in output.call_args_list))
+
+    def test_installed_step_receipt_from_another_attempt_is_refused(self):
+        self.candidate.return_value["installed_ci"]["attempt"] = RUN.run_attempt - 1
+        with self.assertRaisesRegex(source.Refused, "does not bind"):
+            source.admit(RUN, self.directory)
+
+    def test_changed_surface_and_absent_or_replaced_lease_cannot_auto_promote(self):
+        for name in source.SURFACE:
+            with self.subTest(name=name):
+                self.old_hashes = {**DIGESTS, name: "9" * 64}
+                with self.assertRaisesRegex(source.Refused, "manual cutover"):
+                    source.admit(RUN, self.directory)
+        self.old_hashes = dict(DIGESTS)
+        self.tag.side_effect = [(OLD_TAG, BEFORE), (OTHER, BEFORE)]
+        with self.assertRaisesRegex(source.Refused, "lease changed"):
+            source.admit(RUN, self.directory)
+
+    def test_replaying_current_source_does_not_requalify_or_expose_a_lease(self):
+        self.tag.return_value = (NEW_TAG, CANDIDATE)
+        result = source.admit(RUN, self.directory)
+        self.assertIs(result["eligible"], False)
+        self.assertEqual(result["status"], "already-current")
+        self.assertNotIn("old_object", result)
+        self.candidate.assert_not_called()
+
+
+class PromotionTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.env = {source.ACTIVATE: "true", **APP}
+        self.events: list[str] = []
+        self.git = self.enterContext(
+            patch.object(
+                source.signer, "git", side_effect=[CANDIDATE, source.REPOSITORY_URL]
+            )
+        )
+        self.main = self.enterContext(
+            patch.object(
+                source,
+                "protected_main",
+                side_effect=lambda *_: self.events.append("main"),
+            )
+        )
+        self.ci = self.enterContext(
+            patch.object(
+                source,
+                "require_exact_ci",
+                side_effect=lambda *_: self.events.append("CI"),
+            )
+        )
+        self.tags = iter([(OLD_TAG, BEFORE), (OLD_TAG, BEFORE), (NEW_TAG, CANDIDATE)])
+
+        def tag(name):
+            self.assertEqual(name, "v6")
+            self.events.append("tag")
+            return next(self.tags)
+
+        self.enterContext(patch.object(source.gate, "signed_major", side_effect=tag))
+        self.enterContext(patch.object(source, "verify_forward"))
+        self.smoke = self.enterContext(
+            patch.object(source.qualify_v6_candidate, "installed_entry_smoke")
+        )
+        self.surface = self.enterContext(
+            patch.object(source, "surface_hashes", return_value=DIGESTS)
+        )
+        self.identity = self.enterContext(
+            patch.object(
+                source.signer,
+                "signing_identity",
+                return_value=(FINGERPRINT, "fixture@invalid"),
+            )
+        )
+        self.app = self.enterContext(patch.object(source.bot, "check"))
+        self.registered = self.enterContext(
+            patch.object(source.signer, "registered_identity")
+        )
+        self.generated = [("v6", NEW_TAG)]
+
+        @contextmanager
+        def signing(root, revision, tags, fingerprint, email, *, signing_secrets):
+            self.assertEqual(signing_secrets, {})
+            self.assertEqual(
+                (root, revision, fingerprint), (self.directory, CANDIDATE, FINGERPRINT)
+            )
+            self.assertEqual(tags, [("v6", f"ReviewSensei v6 source {CANDIDATE}")])
+            self.events.append("sign")
+            yield {"GH_TOKEN": "fixture-token"}, self.generated
+
+        self.sign = self.enterContext(
+            patch.object(source.signer, "local_signed_tags", side_effect=signing)
+        )
+        self.push = self.enterContext(
+            patch.object(
+                source, "leased_push", side_effect=lambda *_: self.events.append("push")
+            )
+        )
+
+    def invoke(self):
+        return source.promote(self.directory, RUN, OLD_TAG, BEFORE, self.env)
+
+    def test_bound_signed_update_has_a_single_leased_write_and_exact_readback(self):
+        result = self.invoke()
+        self.assertEqual(result["tag_object"], NEW_TAG)
+        self.assertEqual(result["status"], "promoted")
+        self.assertEqual(
+            self.events,
+            ["CI", "tag", "main", "sign", "CI", "tag", "main", "push", "tag"],
+        )
+        self.assertEqual(self.app.call_count, 2)
+        self.assertEqual(self.registered.call_count, 2)
+        self.push.assert_called_once_with(
+            self.directory, NEW_TAG, OLD_TAG, {"GH_TOKEN": "fixture-token"}
+        )
+
+    def test_default_off_even_with_an_exact_successful_event(self):
+        self.env.pop(source.ACTIVATE)
+        with self.assertRaisesRegex(source.Refused, "disabled"):
+            self.invoke()
+        self.git.assert_not_called()
+        self.identity.assert_not_called()
+        self.sign.assert_not_called()
+        self.push.assert_not_called()
+
+    def test_write_job_independently_refuses_mismatched_surface_or_smoke(self):
+        self.surface.side_effect = [DIGESTS, {**DIGESTS, "pyproject.toml": "9" * 64}]
+        with self.assertRaisesRegex(source.Refused, "manual cutover"):
+            self.invoke()
+        self.identity.assert_not_called()
+        self.push.assert_not_called()
+        self.git.side_effect = [CANDIDATE, source.REPOSITORY_URL]
+        self.tags = iter([(OLD_TAG, BEFORE)])
+        self.smoke.side_effect = ValueError("installed v6 candidate smoke skipped")
+        with self.assertRaisesRegex(ValueError, "smoke skipped"):
+            self.invoke()
+        self.sign.assert_not_called()
+        self.push.assert_not_called()
+
+    def test_source_advance_while_signing_prevents_push(self):
+        self.main.side_effect = [None, source.Refused("protected main advanced")]
+        with self.assertRaisesRegex(source.Refused, "advanced"):
+            self.invoke()
+        self.sign.assert_called_once()
+        self.push.assert_not_called()
+
+    def test_ci_rerun_and_tag_race_after_signing_are_not_retried(self):
+        self.tags = iter([(OLD_TAG, BEFORE), (OTHER, BEFORE)])
+        with self.assertRaisesRegex(source.Refused, "lease changed"):
+            self.invoke()
+        self.push.assert_not_called()
+        self.git.side_effect = [CANDIDATE, source.REPOSITORY_URL]
+        self.tags = iter([(OLD_TAG, BEFORE)])
+        self.ci.side_effect = [None, source.Refused("CI rerun started")]
+        with self.assertRaisesRegex(source.Refused, "CI rerun"):
+            self.invoke()
+        self.push.assert_not_called()
+
+    def test_no_re_sign_when_same_source_is_already_live(self):
+        self.tags = iter([(NEW_TAG, CANDIDATE)])
+        result = self.invoke()
+        self.assertEqual(result["status"], "already-current")
+        self.sign.assert_not_called()
+        self.push.assert_not_called()
+
+    def test_even_same_source_wrong_signed_object_is_not_claimed_as_promoted(self):
+        self.tags = iter([(OLD_TAG, BEFORE), (OLD_TAG, BEFORE), (OTHER, CANDIDATE)])
+        with self.assertRaisesRegex(source.Refused, "exact signed promoted object"):
+            self.invoke()
+        self.push.assert_called_once()
+
+    def test_wrong_signer_result_does_not_write_any_other_tag(self):
+        self.generated = [("v6-stable", NEW_TAG)]
+        with self.assertRaisesRegex(source.Refused, "unexpected tag"):
+            self.invoke()
+        self.push.assert_not_called()
+
+
+class TransportAndWorkflowTests(unittest.TestCase):
+    def test_command_is_exactly_one_lease_and_one_bare_ref_on_fixed_origin(self):
+        with patch.object(source.subprocess, "run") as run:
+            source.leased_push(
+                Path("fixture"), NEW_TAG, OLD_TAG, {"GH_TOKEN": "fixture"}
+            )
+        args = run.call_args.args[0]
+        self.assertEqual(
+            args[-5:],
+            [
+                "push",
+                "--no-follow-tags",
+                f"--force-with-lease=refs/tags/v6:{OLD_TAG}",
+                source.REPOSITORY_URL,
+                f"{NEW_TAG}:refs/tags/v6",
+            ],
+        )
+        self.assertNotIn("fixture-token", args)
+        self.assertIs(run.call_args.kwargs["capture_output"], True)
+        self.assertEqual(run.call_args.kwargs["timeout"], 60)
+
+    def test_uninitialized_reused_or_deleted_lease_never_writes(self):
+        for old, new in (("0" * 40, NEW_TAG), (OLD_TAG, OLD_TAG), (OLD_TAG, "0" * 40)):
+            with (
+                self.subTest(old=old, new=new),
+                patch.object(source.subprocess, "run") as run,
+                self.assertRaises(source.Refused),
+            ):
+                source.leased_push(Path("fixture"), new, old, {})
+            run.assert_not_called()
+
+    def test_uncertain_push_returns_to_caller_for_one_signed_readback(self):
+        for error in (subprocess.TimeoutExpired("git", 60), OSError()):
+            with (
+                self.subTest(error=error),
+                patch.object(source.subprocess, "run", side_effect=error) as run,
+            ):
+                source.leased_push(Path("fixture"), NEW_TAG, OLD_TAG, {})
+            run.assert_called_once()
+
+    def test_workflow_keeps_read_and_signing_jobs_separate(self):
+        path = ROOT / ".github/workflows/promote-v6-source.yml"
+        raw = path.read_text(encoding="utf-8")
+        workflow = workflow_data(raw)
+        self.assertEqual(
+            workflow["on"],
+            {
+                "workflow_run": {
+                    "workflows": ["CI"],
+                    "branches": ["main"],
+                    "types": ["completed"],
+                }
+            },
+        )
+        self.assertEqual(
+            workflow["permissions"], {"actions": "read", "contents": "read"}
+        )
+        self.assertEqual(workflow["cache-mode"], "none")
+        self.assertNotIn("download-artifact", raw)
+        self.assertNotIn("actions/cache", raw)
+        read, write = (workflow["jobs"][name] for name in ("admit", "promote"))
+        self.assertIn("head_sha == github.sha", read["if"])
+        self.assertNotIn("secrets.", json.dumps(read))
+        self.assertEqual(write["environment"], "release-docs-main")
+        self.assertEqual(write["needs"], "admit")
+        self.assertIn("vars.V6_SOURCE_AUTO_PROMOTION == 'true'", write["if"])
+        for job in (read, write):
+            checkout = job["steps"][0]["with"]
+            self.assertEqual(checkout["ref"], "${{ github.sha }}")
+            self.assertIs(checkout["persist-credentials"], False)
+        tokens = [s["with"] for s in write["steps"] if s.get("id") == "release-token"]
+        self.assertEqual(len(tokens), 1)
+        self.assertEqual(tokens[0]["repositories"], "review-sensei")
+        self.assertEqual(tokens[0]["permission-actions"], "read")
+        self.assertEqual(tokens[0]["permission-contents"], "write")
+        self.assertNotIn("permission-workflows", tokens[0])

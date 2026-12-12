@@ -5,8 +5,9 @@
 1. Use the official [ReviewSensei GitHub App](https://github.com/apps/reviewsensei).
    Confirm the exact repository is selected and check for its existing setup
    PR. Inspect the proposed caller, uninstall workflow and `.reviewsensei.yml`.
-   The caller's `uses:` line is authoritative for its channel. An ordinary
-   `review-sensei-v6.yml@v6` install does not need an enrollment receipt. If a
+   The caller's `uses:` line is authoritative for its channel. Production uses
+   `review-sensei-v6.yml@v6-stable` once activated. Existing bare `@v6`
+   installations stay source-built. Neither standard channel needs a receipt. If a
    receipt header **is** present, follow the
    [operator runbook](https://github.com/malsabbagh/review-sensei/blob/fbfb7e628b76a972d50f289207fb1f43bdce1010/docs/v6-new-install-onboarding.md#rollout-sequence);
    the operator must verify activation, writer fencing and drain before merge.
@@ -37,13 +38,13 @@ read-only review.
    changing it:
 
    ```bash
-   review-sensei-github setup --check --public-workflow-tag v6 --json
-   review-sensei-github setup --diff --public-workflow-tag v6
+   review-sensei-github setup --check --public-workflow-tag v6-stable --json
+   review-sensei-github setup --diff --public-workflow-tag v6-stable
    review-sensei config show --explain
    ```
 
-   The examples use `v6`; inspect the actual caller and qualify its selected
-   ref before using another tag. Use `--workflow-file` for a non-default path.
+   The examples select production `v6-stable`; inspect the existing caller
+   and qualify its selected ref before changing it. Use `--workflow-file` for a non-default path.
    These commands test an installed package's caller contract and print a
    proposed diff, not a live install status. A missing file needs a caller proposal; an unrecognized
    custom caller can need manual review even if its supported runner input is
@@ -55,8 +56,9 @@ read-only review.
    directly from reviewed upstream source, not from the target checkout or
    copied skill folder; the migration skill need not be installed. The template
    is a reference, not an arbitrary third-party workflow or the legacy V5
-   example. Its editable `uses:` line is not a
-   recommendation to change an existing deployment. Resolve the customer's
+   example. The checked-in example is the upstream source-channel fixture. For a new
+   production caller, select the verified `@v6-stable` ref; do not change an
+   existing deployment merely because the example differs. Resolve the customer's
    selected reusable workflow ref and compare its inputs with the
    [reviewed V6 callable](https://github.com/malsabbagh/review-sensei/blob/fbfb7e628b76a972d50f289207fb1f43bdce1010/.github/workflows/review-sensei-v6.yml).
    If they differ, use the upstream caller and docs for the actual qualified

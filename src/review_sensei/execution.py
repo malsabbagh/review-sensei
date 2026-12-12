@@ -130,8 +130,14 @@ _EXACT_OUTPUT_VALIDATION_REASONS = {
 
 
 def _correction_class(reason: str) -> str:
-    if reason in {"json_decode_error", "json_decode_fenced"}:
-        return "json"
+    if reason in {
+        "json_decode_error",
+        "json_decode_fenced",
+        "comment_file_has_line",
+    }:
+        # These failures share one format repair. Dropping a FILE locator
+        # does not change its path, finding, or any authenticated scope.
+        return "format"
     if reason in _CORRECTABLE_SCOPE_REASONS.values():
         return "scope"
     return "other"
@@ -753,7 +759,7 @@ def execute_call(
                     _correction_class(validation_reasons[0]),
                     _correction_class(reason),
                 }
-                == {"scope", "json"}
+                == {"scope", "format"}
             )
             # Only a repairable failure, an unused correction and remaining
             # structural retries can reach the retry branch.

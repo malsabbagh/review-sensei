@@ -1,0 +1,178 @@
+name: Release Marshal / promote published v6-stable
+
+# Publication is not a tag-write authorization. Keep this separate from both
+# workflow_run preflight and the independent, source-built numeric channel.
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Immutable signed core tag (vX.Y.Z)
+        type: string
+        required: true
+      source_sha:
+        description: Exact Marshal preparation commit shared by both releases
+        type: string
+        required: true
+      old_stable_object:
+        description: Signed v6-stable tag object SHA, or absent for first publication only
+        type: string
+        required: true
+      clean_pr:
+        description: Clean canary PR number
+        type: string
+        required: true
+      clean_run:
+        description: Its pre-promotion pull request run ID
+        type: string
+        required: true
+      required_pr:
+        description: Required-fix canary PR number
+        type: string
+        required: true
+      required_run:
+        description: Its pre-promotion pull request run ID
+        type: string
+        required: true
+      promote:
+        description: Sign and move only v6-stable after the live gates, then require fresh smoke
+        type: boolean
+        default: false
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+cache-mode: none
+
+concurrency:
+  group: marshal-v6-stable
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ inputs.release_tag }}
+  RELEASE_SOURCE: ${{ inputs.source_sha }}
+  OLD_STABLE_OBJECT: ${{ inputs.old_stable_object }}
+  CLEAN_PR: ${{ inputs.clean_pr }}
+  CLEAN_RUN: ${{ inputs.clean_run }}
+  REQUIRED_PR: ${{ inputs.required_pr }}
+  REQUIRED_RUN: ${{ inputs.required_run }}
+  GIT_TERMINAL_PROMPT: "0"
+
+jobs:
+  preflight:
+    if: >-
+      github.repository == 'malsabbagh/review-sensei' && github.repository_id == '1336322077' &&
+      github.ref == 'refs/heads/main' && github.run_attempt == '1' &&
+      github.actor == 'malsabbagh' && github.triggering_actor == 'malsabbagh'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      admission: ${{ steps.gate.outputs.admission }}
+      pair: ${{ steps.gate.outputs.pair }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Install the protected-main gate dependency without caching
+        run: >-
+          python -m pip --isolated install --disable-pip-version-check --no-cache-dir
+          --only-binary=:all: jsonschema==4.26.0
+      - name: Verify exact published pair, installed behavior and both native verdicts
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python "${{ github.workspace }}/scripts/promote_v6_stable.py" preflight
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stable-admission-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/stable-marshal/preflight.json
+            ${{ runner.temp }}/stable-marshal/installed/summary.json
+          if-no-files-found: error
+          retention-days: 30
+
+  sign:
+    needs: preflight
+    if: >-
+      inputs.promote && needs.preflight.result == 'success' && needs.preflight.outputs.admission != '' &&
+      needs.preflight.outputs.pair != '' && github.repository == 'malsabbagh/review-sensei' &&
+      github.repository_id == '1336322077' && github.ref == 'refs/heads/main' &&
+      github.run_attempt == '1' && github.actor == 'malsabbagh' && github.triggering_actor == 'malsabbagh'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release-docs-main
+    concurrency:
+      group: release-docs-main
+      cancel-in-progress: false
+    outputs:
+      object: ${{ steps.move.outputs.object }}
+      confirmed: ${{ steps.move.outputs.confirmed }}
+    steps:
+      # Only protected main code executes here. No candidate dependencies,
+      # uploaded files, PR data as code or canary receipt archives are loaded.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Mint the existing repository-only release token
+        id: release-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_DOCS_APP_CLIENT_ID || vars.RELEASE_DOCS_APP_ID }}
+          private-key: ${{ secrets.RELEASE_DOCS_APP_PRIVATE_KEY }}
+          owner: malsabbagh
+          repositories: review-sensei
+          permission-contents: write
+          permission-actions: read
+          permission-metadata: read
+          skip-token-revoke: false
+      - name: Recheck evidence, sign, move once by object lease and verify remote identity
+        id: move
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MARSHAL_WRITE_TOKEN: ${{ steps.release-token.outputs.token }}
+          RELEASE_DOCS_APP_ID: ${{ vars.RELEASE_DOCS_APP_ID }}
+          RELEASE_DOCS_APP_SLUG: ${{ steps.release-token.outputs.app-slug }}
+          RELEASE_SIGNING_PRIVATE_KEY: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY }}
+          RELEASE_SIGNING_PASSPHRASE: ${{ secrets.RELEASE_SIGNING_PASSPHRASE }}
+          RELEASE_SIGNING_FINGERPRINT: ${{ vars.RELEASE_SIGNING_FINGERPRINT }}
+          RELEASE_SIGNING_EMAIL: ${{ vars.RELEASE_SIGNING_EMAIL }}
+          ADMISSION: ${{ needs.preflight.outputs.admission }}
+          PROMOTE: ${{ inputs.promote }}
+        run: python scripts/promote_v6_stable.py promote
+
+  smoke:
+    needs: [preflight, sign]
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Require fresh PR runs on both canary fixtures through the promoted object
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STABLE_OBJECT: ${{ needs.sign.outputs.object }}
+          CONFIRMED: ${{ needs.sign.outputs.confirmed }}
+          PAIR: ${{ needs.preflight.outputs.pair }}
+        run: python scripts/promote_v6_stable.py smoke
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stable-smoke-${{ github.run_id }}
+          path: ${{ runner.temp }}/stable-marshal/smoke.json
+          if-no-files-found: error
+          retention-days: 30
