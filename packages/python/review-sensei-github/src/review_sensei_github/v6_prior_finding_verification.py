@@ -13,7 +13,13 @@ from typing import Any
 
 from review_sensei.diff import analyze_diff
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
-from review_sensei.models import ProviderRequest, ProviderResponse, ReviewResult
+from review_sensei.human_assessment import finding_instance_fingerprint
+from review_sensei.models import (
+    ProviderRequest,
+    ProviderResponse,
+    ReviewComment,
+    ReviewResult,
+)
 from review_sensei.providers.base import ReviewProvider
 from review_sensei.review_decision_contract import strict_json
 from review_sensei.validation import (
@@ -32,6 +38,7 @@ from .v6_finding_history import (
     _bound_incremental_diff_text,
     _bound_incremental_diff_with_paths,
     _is_40_hex,
+    exact_prior_thread_key,
     read_prior_evidence,
 )
 
@@ -40,6 +47,8 @@ MAX_VERIFICATION_RESPONSE_BYTES = 16 * 1024
 MAX_VERIFICATION_CANDIDATES = 10
 
 _MAX_CANDIDATE_BODY_CHARS = 600
+_MAX_EXACT_CLAIM_BYTES = 2048
+_MAX_EXACT_CURRENT_CLAIMS = 4
 _TOKEN_RE = re.compile(r"[a-z0-9_]{3,}")
 _LOGGER = logging.getLogger(__name__)
 _ANCHOR_STOPWORDS = _STOPWORDS | frozenset(
@@ -114,9 +123,11 @@ def _candidate_specific_anchor_tokens(pf: PriorFinding) -> frozenset[str]:
     return frozenset(tokens)
 
 
-def _safe_candidate_payload(pf: PriorFinding) -> dict[str, Any]:
+def _safe_candidate_payload(
+    pf: PriorFinding, current_claims: Sequence[ReviewComment] | None = None
+) -> dict[str, Any]:
     body = " ".join(pf.body.split())
-    if len(body) > _MAX_CANDIDATE_BODY_CHARS:
+    if current_claims is None and len(body) > _MAX_CANDIDATE_BODY_CHARS:
         body = body[: _MAX_CANDIDATE_BODY_CHARS - 3].rstrip() + "..."
     payload: dict[str, Any] = {
         "fingerprint": pf.fingerprint,
@@ -125,6 +136,13 @@ def _safe_candidate_payload(pf: PriorFinding) -> dict[str, Any]:
         "side": pf.side,
         "body": body,
     }
+    if current_claims is not None:
+        payload["fingerprint"] = pf.instance
+        payload["body"] = pf.body
+        payload["current_claims"] = {
+            finding_instance_fingerprint(comment): comment.body
+            for comment in current_claims
+        }
     if pf.line is not None:
         payload["line"] = pf.line
     if pf.symbol is not None:
@@ -144,6 +162,7 @@ def _parse_normalized_file_diffs(
     diff_text: str,
     *,
     changed_paths: set[str],
+    added_rows: dict[str, set[str]] | None = None,
 ) -> dict[str, tuple[str, ...]]:
     """Parse ``diff_text`` into per-hunk normalized diff bodies keyed by changed path."""
 
@@ -177,6 +196,16 @@ def _parse_normalized_file_diffs(
             if not (hunk.added_lines or hunk.deleted_lines):
                 continue
             hunk_lines = hunk.text.splitlines()
+            if (
+                added_rows is not None
+                and rec.new_path is not None
+                and rec.new_path in changed_paths
+            ):
+                added_rows.setdefault(rec.new_path, set()).update(
+                    _normalize_whitespace(line)
+                    for line in hunk_lines[1:]
+                    if line.startswith("+")
+                )
             # Only quote current-side code. A removed block breaks contiguity.
             current: list[str] = []
             for line in [*hunk_lines[1:], "-"]:
@@ -198,6 +227,7 @@ def _render_verification_prompt(
     incremental_changed_paths: Collection[str],
     incremental_diff_text: str,
     max_prompt_bytes: int,
+    exact_current: Mapping[str, Sequence[ReviewComment]] | None = None,
 ) -> tuple[str, str] | None:
     """Build a bounded verification prompt and return ``(prompt, rendered_diff_text)``."""
 
@@ -217,12 +247,30 @@ def _render_verification_prompt(
         "(preserving line breaks and never skipping lines or spanning multiple hunks; horizontal whitespace "
         "runs per line are normalized; >=10 non-whitespace chars, <=512 bytes), and rationale must be >=20 chars (<=1024 bytes).\n"
     )
+    if exact_current is not None:
+        instructions += (
+            "The fingerprint is this original finding's exact instance ID. Only allow a positive "
+            "fix from a quote on the original path with at least one added line (keep the + marker). "
+            "For status='fixed', also return current_claims, a JSON object keyed by every supplied "
+            "current claim's full instance ID with value 'distinct_failure' or 'disproved_by_excerpt'. "
+            "For a repeating claim, choose 'disproved_by_excerpt' only if the same added lines "
+            "explicitly disprove that recurrence, and explain why in rationale. A change in wording "
+            "or severity alone is not a distinct failure. If a current claim "
+            "might still establish the original failure, do not report a fix. Do not resolve, "
+            "suppress, or classify any current finding in the review.\n"
+        )
     candidates_json = json.dumps(
         {
             "head_sha": head_sha,
             "prior_head_sha": prior_head_sha,
             "incremental_changed_paths": sorted(set(incremental_changed_paths)),
-            "candidates": [_safe_candidate_payload(pf) for pf in candidates],
+            "candidates": [
+                _safe_candidate_payload(
+                    pf,
+                    exact_current[pf.instance] if exact_current is not None else None,
+                )
+                for pf in candidates
+            ],
         },
         ensure_ascii=False,
     )
@@ -267,6 +315,8 @@ def _validate_assessments(
     changed_paths: set[str],
     normalized_file_diffs: Mapping[str, tuple[str, ...]],
     max_response_bytes: int,
+    exact_current: Mapping[str, Sequence[ReviewComment]] | None = None,
+    added_rows: Mapping[str, set[str]] | None = None,
 ) -> dict[str, PriorFindingResolution]:
     """Validate provider JSON response fail-closed against per-hunk diff evidence.
 
@@ -295,7 +345,10 @@ def _validate_assessments(
     if len(raw_assessments) > max(MAX_VERIFICATION_CANDIDATES * 2, len(candidates) * 2):
         return {}
 
-    candidate_by_fp = {pf.fingerprint: pf for pf in candidates}
+    candidate_by_fp = {
+        (pf.instance if exact_current is not None else pf.fingerprint): pf
+        for pf in candidates
+    }
     counts: dict[str, int] = {}
     for entry in raw_assessments:
         if not isinstance(entry, Mapping):
@@ -339,6 +392,41 @@ def _validate_assessments(
         candidate = candidate_by_fp[fp]
         anchors = _candidate_anchor_tokens(candidate)
         hunk_tokens = _extract_anchor_tokens(matching_hunk)
+        key = fp
+        if exact_current is not None:
+            current_rows = exact_current.get(fp, ())
+            current = {finding_instance_fingerprint(c): c for c in current_rows}
+            other = entry.get("current_claims")
+            path_additions = (added_rows or {}).get(validated_path, set())
+            added_tokens = _extract_anchor_tokens(
+                "\n".join(
+                    line for line in norm_excerpt.splitlines() if line in path_additions
+                )
+            )
+            exact_key = exact_prior_thread_key(candidate, head_sha)
+            if (
+                status != "fixed"
+                or exact_key is None
+                or validated_path != candidate.path
+                or fp not in exact_current
+                or len(current) != len(current_rows)
+                or not added_tokens.intersection(anchors)
+                or not added_tokens.intersection(_extract_anchor_tokens(rationale))
+                or not isinstance(other, Mapping)
+                or set(other) != set(current)
+                or any(
+                    disposition not in ("distinct_failure", "disproved_by_excerpt")
+                    or (
+                        disposition == "disproved_by_excerpt"
+                        and not added_tokens.intersection(
+                            _extract_anchor_tokens(current[instance].body)
+                        )
+                    )
+                    for instance, disposition in other.items()
+                )
+            ):
+                continue
+            key = exact_key
         if anchors:
             if validated_path == candidate.path:
                 if not (anchors & hunk_tokens):
@@ -355,8 +443,13 @@ def _validate_assessments(
         if not (_extract_anchor_tokens(rationale) & hunk_tokens):
             continue
 
-        verified[fp] = PriorFindingResolution(
-            fp, head_sha, status, rationale.strip(), validated_path, evidence_excerpt
+        verified[key] = PriorFindingResolution(
+            candidate.fingerprint,
+            head_sha,
+            status,
+            rationale.strip(),
+            validated_path,
+            norm_excerpt if exact_current is not None else evidence_excerpt,
         )
 
     return verified
@@ -378,11 +471,17 @@ def verify_carried_forward_prior_findings(
     timeout_seconds: float | None = None,
     max_prompt_bytes: int = MAX_VERIFICATION_PROMPT_BYTES,
     max_response_bytes: int = MAX_VERIFICATION_RESPONSE_BYTES,
+    exact_partial_thread_fixes: bool = False,
 ) -> tuple[dict[str, PriorFindingResolution], int]:
     """Verify complete original claims in bounded batches under one call/time window."""
     if (
         not _is_40_hex(head_sha)
-        or merged_result.review_status != "complete"
+        or (
+            merged_result.review_status != "complete"
+            and not (
+                exact_partial_thread_fixes and merged_result.review_status == "partial"
+            )
+        )
         or provider is None
         or not callable(getattr(provider, "complete", None))
         or not incremental_diff_text
@@ -397,17 +496,52 @@ def verify_carried_forward_prior_findings(
     changed_paths_set = set(incremental_changed_paths) - set(unsupported_paths)
     if incremental_diff_covered_paths is not None:
         changed_paths_set.intersection_update(incremental_diff_covered_paths)
-    counts = Counter(pf.fingerprint for pf in prior_findings)
-    candidates = [
-        pf
-        for pf in prior_findings
-        if counts[pf.fingerprint] == 1
-        and not pf.needs_human
-        and pf.path not in unsupported_paths
-        and len(pf.body) <= _MAX_CANDIDATE_BODY_CHARS
-        and pf.prior_head_sha != head_sha
-        and (pf.path not in incremental_changed_paths or pf.path in changed_paths_set)
-    ]
+    exact_current: dict[str, Sequence[ReviewComment]] | None = None
+    if exact_partial_thread_fixes and merged_result.review_status == "partial":
+        if incremental_diff_covered_paths is None or not _is_40_hex(prior_head_sha):
+            return {}, 0
+        exact_current = {}
+        candidates: list[PriorFinding] = []
+        native_threads = Counter(pf.thread_id for pf in prior_findings)
+        instances = Counter(pf.instance for pf in prior_findings)
+        for pf in prior_findings:
+            if (
+                exact_prior_thread_key(pf, head_sha) is None
+                or native_threads[pf.thread_id] != 1
+                or instances[pf.instance] != 1
+                or pf.prior_head_sha != prior_head_sha
+                or pf.path not in changed_paths_set
+                or len(pf.body.encode()) > _MAX_EXACT_CLAIM_BYTES
+            ):
+                continue
+            related = tuple(c for c in merged_result.comments if c.path == pf.path)
+            competing = {finding_instance_fingerprint(c): c for c in related}
+            if (
+                pf.instance in competing
+                or len(competing) != len(related)
+                or len(competing) > _MAX_EXACT_CURRENT_CLAIMS
+                or any(
+                    len(c.body.encode()) > _MAX_EXACT_CLAIM_BYTES
+                    for c in competing.values()
+                )
+            ):
+                continue
+            exact_current[pf.instance] = tuple(competing.values())
+            candidates.append(pf)
+    else:
+        counts = Counter(pf.fingerprint for pf in prior_findings)
+        candidates = [
+            pf
+            for pf in prior_findings
+            if counts[pf.fingerprint] == 1
+            and not pf.needs_human
+            and pf.path not in unsupported_paths
+            and len(pf.body) <= _MAX_CANDIDATE_BODY_CHARS
+            and pf.prior_head_sha != head_sha
+            and (
+                pf.path not in incremental_changed_paths or pf.path in changed_paths_set
+            )
+        ]
     deadline = (
         time.monotonic() + timeout_seconds if timeout_seconds is not None else None
     )
@@ -428,6 +562,7 @@ def verify_carried_forward_prior_findings(
             max_prompt_bytes=max_prompt_bytes,
             max_response_bytes=max_response_bytes,
             timeout_seconds=timeout,
+            exact_current=exact_current,
         )
         calls += started
         if deadline is not None and time.monotonic() >= deadline:
@@ -448,14 +583,18 @@ def _verify_batch(
     max_prompt_bytes: int,
     max_response_bytes: int,
     timeout_seconds: float | None,
+    exact_current: Mapping[str, Sequence[ReviewComment]] | None = None,
 ) -> tuple[dict[str, PriorFindingResolution], int]:
     bounded_diff, covered = _bound_incremental_diff_with_paths(
         incremental_diff_text, max_bytes=MAX_PRIOR_VERIFICATION_DIFF_BYTES
     )
     if not bounded_diff.strip():
         return {}, 0
+    added_rows: dict[str, set[str]] | None = {} if exact_current is not None else None
     normalized_file_diffs = _parse_normalized_file_diffs(
-        bounded_diff, changed_paths=changed_paths_set.intersection(covered)
+        bounded_diff,
+        changed_paths=changed_paths_set.intersection(covered),
+        added_rows=added_rows,
     )
     prompt_paths = changed_paths_set & set(normalized_file_diffs.keys())
     if not prompt_paths:
@@ -486,6 +625,7 @@ def _verify_batch(
         incremental_changed_paths=prompt_paths,
         incremental_diff_text=bounded_diff,
         max_prompt_bytes=effective_prompt_cap,
+        exact_current=exact_current,
     )
     if rendered is None:
         _LOGGER.info(
@@ -496,8 +636,10 @@ def _verify_batch(
         return {}, 0
     prompt, rendered_diff = rendered
     if rendered_diff != bounded_diff:
+        if added_rows is not None:
+            added_rows.clear()
         normalized_file_diffs = _parse_normalized_file_diffs(
-            rendered_diff, changed_paths=prompt_paths
+            rendered_diff, changed_paths=prompt_paths, added_rows=added_rows
         )
         _, covered = _bound_incremental_diff_with_paths(
             bounded_diff, max_bytes=len(rendered_diff.encode())
@@ -517,6 +659,7 @@ def _verify_batch(
                 incremental_changed_paths=prompt_paths,
                 incremental_diff_text=rendered_diff,
                 max_prompt_bytes=effective_prompt_cap,
+                exact_current=exact_current,
             )
             if re_rendered is None:
                 _LOGGER.info(
@@ -527,8 +670,12 @@ def _verify_batch(
                 return {}, 0
             prompt, final_rendered_diff = re_rendered
             if final_rendered_diff != rendered_diff:
+                if added_rows is not None:
+                    added_rows.clear()
                 normalized_file_diffs = _parse_normalized_file_diffs(
-                    final_rendered_diff, changed_paths=prompt_paths
+                    final_rendered_diff,
+                    changed_paths=prompt_paths,
+                    added_rows=added_rows,
                 )
                 final_paths = prompt_paths & set(normalized_file_diffs.keys())
                 if not final_paths or final_paths != prompt_paths:
@@ -582,6 +729,8 @@ def _verify_batch(
         changed_paths=prompt_paths,
         normalized_file_diffs=normalized_file_diffs,
         max_response_bytes=effective_response_cap,
+        exact_current=exact_current,
+        added_rows=added_rows,
     )
     return verified, 1
 
