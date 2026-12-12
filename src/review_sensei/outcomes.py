@@ -1023,8 +1023,11 @@ class ResourceBudgetTracker:
         if self.elapsed_ms() >= self.budget.timeout_ms:
             return "deadline_exceeded"
         wait = 0.0 if retry_after_seconds is None else float(retry_after_seconds)
-        if wait > self.remaining_seconds():
+        # A retry still needs positive time after the backoff.
+        if wait >= self.remaining_seconds():
             return "deadline_exceeded"
+        if self.metered_provider_calls >= self.discovery_call_limit:
+            return "provider_call_limit"
         return None
 
     def sleep_transport_retry(self, retry_after_seconds: float | None) -> None:

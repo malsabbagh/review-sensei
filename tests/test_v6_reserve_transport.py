@@ -11,6 +11,10 @@ from review_sensei_github.v6_recovery_ledger import (
     BatchOutputRecord,
 )
 
+from review_sensei.budgets import ReviewWorkBudgets
+from review_sensei.execution import execute_call
+from review_sensei.models import ProviderRequest
+from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.providers.openai_compatible import OpenAICompatibleProvider
 from tests import test_v6_primary_call_budget as pilot
 from tests.provider_common_flow_contract import assert_transport_admission
@@ -112,7 +116,52 @@ class ReserveTransportTests(unittest.TestCase):
                 self.assertEqual(result.diagnostic, f"v6_batch_unverified:{reason}")
                 self.assertEqual(usage.transport_retries, retries)
 
+    def test_retry_must_fit_remaining_serialized_input_before_backoff(self):
+        request = ProviderRequest(prompt="Synthetic review", max_response_bytes=256)
+        resource = ResourceBudget.create(max_provider_calls=2)
+
+        def reject(req, **_):
+            assert_transport_admission(req)
+            bodies.append(req.data)
+            raise HTTPError(req.full_url, 429, "busy", {"Retry-After": "5"}, None)
+
+        provider = OpenAICompatibleProvider(api_key="fixture", opener=reject)
+        body = provider.encode_request(request).body
+        for shortfall in (1, 0):
+            with self.subTest(shortfall=shortfall):
+                bodies, waits = [], []
+                tracker = ResourceBudgetTracker(
+                    resource, monotonic=lambda: 0.0, sleeper=waits.append
+                )
+                budgets = ReviewWorkBudgets(
+                    mode="unified",
+                    max_total_prompt_bytes=2 * len(body) - shortfall,
+                ).effective(limits=request.limits, resource=resource, mode="discovery")
+                result = execute_call(
+                    request,
+                    provider=provider,
+                    validate=lambda response: response.text,
+                    tracker=tracker,
+                    budgets=budgets,
+                )
+                self.assertEqual(
+                    result.diagnostic,
+                    "prompt_budget" if shortfall else "provider_call_limit",
+                )
+                self.assertEqual(bodies, [body] * (2 - shortfall))
+                self.assertEqual(tracker.charged_input_bytes, sum(map(len, bodies)))
+                self.assertEqual(waits, [] if shortfall else [5.0])
+                self.assertEqual(tracker.transport_retries, 1 - shortfall)
+
+    def test_backoff_cannot_consume_the_entire_remaining_deadline(self):
+        tracker = ResourceBudgetTracker(
+            ResourceBudget.create(timeout_ms=5000), monotonic=lambda: 0.0
+        )
+        self.assertIsNone(tracker.admit_transport_retry(4.999))
+        self.assertEqual(tracker.admit_transport_retry(5.0), "deadline_exceeded")
+
     def test_lost_response_retains_unknown_output_even_with_full_reserve(self):
         result, usage = self._run([None], reserve=32)
         self.assertEqual(result.diagnostic, "v6_batch_unverified:output_budget")
         self.assertGreater(usage.output_reserved, 0)
+        self.assertEqual(usage.transport_retries, 0)

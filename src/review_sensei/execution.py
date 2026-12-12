@@ -579,6 +579,30 @@ def execute_call(
             ) or provider.model
             budgets.capabilities.require_provider(provider, model=selected_model)
 
+    def admit_attempt(plan: PlannedRequest, window: int) -> tuple[str | None, int]:
+        """Probe under the dispatch lock, before backoff and again before charging."""
+        if reason := tracker.admit_call(request.prompt):
+            return reason, 0
+        if (
+            plan.input_bytes > window
+            or not budgets.fits_prompt(
+                request.prompt, output_tokens=request.max_output_tokens
+            )
+            or tracker.charged_input_bytes + plan.input_bytes
+            > budgets.max_total_prompt_bytes
+        ):
+            return "prompt_budget", 0
+        output_limit = min(
+            request.max_response_bytes,
+            budgets.batch_output_bytes,
+            budgets.max_total_output_bytes
+            - tracker.response_bytes
+            - tracker.response_bytes_reserved,
+        )
+        if output_limit <= 0:
+            return "output_budget", 0
+        return None, output_limit
+
     while True:
         require_binding()
         native_ceiling = budgets.effective_prompt_ceiling_bytes(
@@ -593,27 +617,9 @@ def execute_call(
             return stopped(exc.diagnostic or "request_encoding_unavailable")
         planned_request = None
         with tracker.dispatch_lock:
-            diagnostic = tracker.admit_call(request.prompt)
+            diagnostic, output_limit = admit_attempt(plan, window)
             if diagnostic:
                 return stopped(diagnostic)
-            if (
-                plan.input_bytes > window
-                or not budgets.fits_prompt(
-                    request.prompt, output_tokens=request.max_output_tokens
-                )
-                or tracker.charged_input_bytes + plan.input_bytes
-                > budgets.max_total_prompt_bytes
-            ):
-                return stopped("prompt_budget")
-            output_limit = min(
-                request.max_response_bytes,
-                budgets.batch_output_bytes,
-                budgets.max_total_output_bytes
-                - tracker.response_bytes
-                - tracker.response_bytes_reserved,
-            )
-            if output_limit <= 0:
-                return stopped("output_budget")
             timeout = tracker.remaining_seconds()
             if request.timeout_seconds is not None:
                 timeout = min(timeout, request.timeout_seconds)
@@ -703,9 +709,10 @@ def execute_call(
             reason = tracker.admit_transport_retry(exc.retry_after_seconds)
             if reason:
                 return stopped(reason)
-            # Do not sleep or charge a retry when the failed dispatch spent
-            # the final call in the current window.
-            if reason := tracker.admit_call(request.prompt):
+            # A failed attempt may have spent the last call or byte allowance.
+            with tracker.dispatch_lock:
+                reason, _ = admit_attempt(plan, window)
+            if reason:
                 return stopped(reason)
             tracker.sleep_transport_retry(exc.retry_after_seconds)
             if after_accounting is not None:
