@@ -140,7 +140,7 @@ def _correction_class(reason: str) -> str:
         "json_decode_fenced",
         "comment_file_has_line",
     }:
-        # These failures share one format repair. Dropping a FILE locator
+        # These failures share the format class. Dropping a FILE locator
         # does not change its path, finding, or any authenticated scope.
         return "format"
     if reason in _CORRECTABLE_SCOPE_REASONS.values():
@@ -794,8 +794,8 @@ def execute_call(
                 }
                 == {"scope", "format"}
             )
-            # Only a repairable failure, an unused correction and remaining
-            # structural retries can reach the retry branch.
+            # Primary reviews may repeat a correction class. All work
+            # shares the structural retry limit of its tracker.
             stop_reason: str | None
             if not repairable:
                 stop_reason = "validation_not_repairable"

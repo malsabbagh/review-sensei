@@ -15,7 +15,7 @@ reassessment check that identity before planning and dispatch. Ollama advertises
 implementation. packages/npm/cli/bin/review-sensei.js is the only package that exposes the review-sensei command; it selects one exact platform package, validates its fixed in-package payload, and forwards argv/process behavior. `review_sensei.cli:main` remains the only review engine. Native one-folder
 independent lane. A partial or compromised release is handled version-forward, never by moving a tag or replacing a tarball (ADR 0031).
 (fixture adapter: test-only seam, omitted from production map)
-ReviewService.run emits versioned RunOutcome. Hard budgets cap provider calls, transport retries, prompt/output bytes and elapsed time. One structural-correction retry differs from transport retry. Opt-in RecoveryArtifact republishes validated results without models or trusted learnings/configuration changes (ADR 0043).
+ReviewService.run emits versioned RunOutcome. Hard budgets cap provider calls, transport retries, prompt/output bytes and elapsed time. Primary review allows up to three structural corrections. Transport retries have a separate limit. Opt-in RecoveryArtifact republishes validated results without models or trusted learnings/configuration changes (ADR 0043).
 ledger baseline/digests cannot reconstruct them. Reusable runners publish new or independently validated retained results. Opt-in publication-failure diagnostics retain reviewed diff and trusted configuration/admission contexts up to 7 days, disabled by `artifacts: none`. Local analysis-only duplicates remain unchanged. PR223 amendment to
 Optional original-context handoff requires POSIX ownership/mode enforcement; non-POSIX opt-in refuses before key access/storage, while unconfigured operation remains available. Require bounded reads, exact HMAC encoding and preservation of unauthenticated/malformed cache evidence during expiry pruning. No ACL qualification, writer authority, schema migration, budget expansion or historical settlement follows (ADR 0131; ADR 0135 stabilization addendum).
 
@@ -73,7 +73,7 @@ write, egress, or approval defaults. Bounded relationship expansion reports dire
 Custom stage/category directories are operator-selected configuration. They must come from a trusted checkout or deployment bundle, not pull-request head. Loaders reject empty directories, symlinked or non-regular JSON files,
 Context loader rejects traversal, symlinks, secret-like names, unsupported text formats, unreadable or empty files, excessive file counts, and per-file or aggregate size violations; selection and serialization are deterministic.
 - Provider transport or envelope failures raise ProviderError.
-- Invalid JSON, stage output, categories, or learning proposals receive one sanitized provider correction attempt. The rejected attempt is discarded transactionally; a second invalid response raises ReviewFormatError.
+- Repairable primary output can receive up to three sanitized corrections. Each attempt is independently validated. Rejected output is discarded and an invalid fourth response leaves that work incomplete.
 - Provider transport failures, oversized responses, invalid provider protocol objects, prompt-limit failures, and aggregate result-limit failures are not retried by the structured-output recovery policy.
 - Empty or malformed stage pipelines raise ReviewInputError before a provider is called.
 - A model-supplied comment category outside a stage's declared ids raises ReviewFormatError.

@@ -74,7 +74,7 @@ def main():
         specs = [
             ("clean", [{}], 0, 1, {}),
             ("structural-correction", [{"text": "{"}, {}], 0, 2, {}),
-            ("structural-exhaustion", [{"text": "{"}], 2, 2, {}),
+            ("structural-exhaustion", [{"text": "{"}], 2, 4, {}),
             ("transient-then-clean", [{"http": 429}, {}], 0, 2, {}),
             ("transient-exhaustion", [{"http": 503}], 2, 3, {}),
             ("nontransient", [{"http": 400}], 2, 1, {}),
@@ -95,7 +95,7 @@ def main():
                 "unified-call-cap-two",
                 [{"http": 503}],
                 2,
-                1,
+                2,
                 {
                     "advanced.review_work.mode": "unified",
                     "advanced.resources.max_provider_calls": 2,

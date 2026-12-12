@@ -494,7 +494,7 @@ class GeminiCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                 self.assertEqual(code, 2, err)
                 self.assertEqual([c[0] for c in self.calls], [REVIEW_URL])
 
-    def test_malformed_generated_review_uses_only_the_existing_same_model_repair(self):
+    def test_malformed_review_stops_after_three_same_model_corrections(self):
         self.review = lambda _: {
             "candidates": [
                 {
@@ -505,7 +505,9 @@ class GeminiCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
         }
         code, _, err = self.run_cli()
         self.assertEqual(code, 2, err)
-        self.assertEqual([c[0] for c in self.calls], [REVIEW_URL, REVIEW_URL])
+        self.assertEqual([c[0] for c in self.calls], [REVIEW_URL] * 4)
+        for _, payload, _ in self.calls[1:]:
+            self.assertNotIn("incomplete review JSON", json.dumps(payload))
 
     def test_verification_uses_original_review_identity_and_requires_a_supplied_witness(
         self,

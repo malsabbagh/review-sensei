@@ -413,7 +413,7 @@ def cases(
             "retries",
             response_raw=raw,
             expected=2,
-            expect_max_calls=3,
+            expect_max_calls=4,
         )
     for option in [
         "timeout-seconds",
