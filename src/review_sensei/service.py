@@ -957,11 +957,11 @@ class ReviewService:
         def tracker_exhausted() -> bool:
             return (
                 tracker.elapsed_ms() >= tracker.budget.timeout_ms
-                or tracker.provider_calls >= tracker.budget.max_provider_calls
+                or tracker.metered_provider_calls >= tracker.budget.max_provider_calls
             )
 
         def call_limit_reached() -> bool:
-            return tracker.provider_calls >= tracker.budget.max_provider_calls
+            return tracker.metered_provider_calls >= tracker.budget.max_provider_calls
 
         for chunk in plan.reviewable_chunks:
             if tracker_exhausted():

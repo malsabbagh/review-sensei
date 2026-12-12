@@ -269,10 +269,26 @@ class V6DecisionRequestPackingTests(_Wave2BHarness):
         }
         # The engine's hunk-checkpoint layout, when active, is preserved in
         # the durable plan and is included in its dispatch witness.
-        accounting = restore_batch_accounting(dispatches, outputs, positions, digests)
+        [plan] = [
+            record
+            for comment in self.pr.comments
+            for record in extract_v6_record_markers(comment["body"])
+            if isinstance(record, BatchPlanRecord)
+        ]
+        self.assertTrue(plan.primary_call_budget)
+        policy = {
+            "primary_call_budget": plan.primary_call_budget,
+            "max_provider_calls": plan.max_provider_calls,
+        }
+        accounting = restore_batch_accounting(
+            dispatches, outputs, positions, digests, **policy
+        )
         self.assertEqual(accounting.usage.input_bytes, sum(wire_sizes))
         self.assertEqual(accounting.usage.provider_calls, len(wire_sizes))
-        self.assertEqual(dispatches[0].accounting.usage, BatchUsage())
+        self.assertEqual(accounting.usage.decision_api_calls, len(decisions))
+        self.assertEqual(
+            dispatches[0].accounting.usage, BatchUsage(decision_api_calls=0)
+        )
         self.assertEqual(dispatches[1].accounting, outputs[0].accounting)
         self.assertEqual(
             {d.accounting.deadline_ms for d in dispatches}, {accounting.deadline_ms}
@@ -283,7 +299,9 @@ class V6DecisionRequestPackingTests(_Wave2BHarness):
                 len(wire_sizes) - outputs[0].provider_calls,
             )
             with self.assertRaises(ReviewInputError) as caught:
-                restore_batch_accounting(dispatches, outputs[1:], positions, digests)
+                restore_batch_accounting(
+                    dispatches, outputs[1:], positions, digests, **policy
+                )
             self.assertEqual(
                 caught.exception.diagnostic, "v6_batch_accounting_unverified"
             )

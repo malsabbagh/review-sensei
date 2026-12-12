@@ -4864,7 +4864,9 @@ def verify_context_carried_forward_fixes(
         and not (partial_link_only or exact_partial)
     ):
         return {}, 0
-    if remaining_provider_calls <= 0:
+    if remaining_provider_calls <= 0 and (
+        tracker is None or tracker.count_decision_api_against_call_limit
+    ):
         _LOGGER.info(
             "v6 carried-forward verification skipped (reason=provider_budget_exhausted)"
         )

@@ -464,7 +464,7 @@ content or environment interpolation.
 | `advanced.context.targeted_diff_evidence` | Boolean | Hosted V6 unified discovery only. Defaults to `true` and allows one bounded follow-up with exact head-line ranges or verified changed-file diffs from sibling batches. |
 | `advanced.egress` | `allow_data_egress` | Parsed default false; **normal inference does not consume this YAML field**. Explicit endpoint/profile gates still apply |
 | `advanced.large_changes` | `orchestrate` | Parsed default false; **normal CLI requires `--orchestrate-large-changes` or unified mode**, not this YAML value |
-| `advanced.resources` | `timeout_seconds`, `max_provider_calls`, `review_deadline_seconds` | Backend timeout; calls default 8, ceiling 64; whole-review deadline default 600, ceiling 1,800 seconds, planning included. Direct normal/reply CLI applies the YAML call cap only in unified routes, where it also raises the chunk cap to match; the deadline applies in every route |
+| `advanced.resources` | `timeout_seconds`, `max_provider_calls`, `review_deadline_seconds` | Backend timeout. The call limit defaults to 8 in both the direct CLI and hosted v6, with a ceiling of 64. New packed v6 plans limit LLM calls, including fallback verification. Decision API calls still share bytes and deadline. The direct normal/reply CLI applies the combined YAML call cap only in unified routes and raises the chunk cap to match. Whole-review deadline defaults to 600 seconds, ceiling 1,800, planning included |
 | `advanced.review_work` | `mode`, `batch_diff_bytes`, `batch_prompt_bytes`, `max_total_prompt_bytes`, `max_total_output_bytes` | `legacy`, 131072, 262144, 2097152, 1048576 |
 
 Packaged backend defaults (not this repository's explicit YAML selection):

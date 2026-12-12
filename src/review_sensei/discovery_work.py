@@ -1308,7 +1308,8 @@ def discover(
                         or (
                             recovery is None
                             and (
-                                tracker.provider_calls >= tracker.discovery_call_limit
+                                tracker.metered_provider_calls
+                                >= tracker.discovery_call_limit
                                 or tracker.remaining_seconds() <= 0
                             )
                         )

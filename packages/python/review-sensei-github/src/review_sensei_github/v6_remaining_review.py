@@ -182,6 +182,7 @@ def reconstruct_split_batch_plan(
         or reconstructed.policy_digest != manifest_rec.policy_digest
         or reconstructed.configuration_digest != manifest_rec.configuration_digest
         or reconstructed.max_provider_calls != manifest_rec.max_provider_calls
+        or reconstructed.primary_call_budget != manifest_rec.primary_call_budget
         or len(reconstructed.batches) != manifest_rec.batch_count
     ):
         raise ReviewInputError(

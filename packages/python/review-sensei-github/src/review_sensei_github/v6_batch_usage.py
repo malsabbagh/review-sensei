@@ -6,13 +6,16 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
+from review_sensei.decision_provider import sha256
 from review_sensei.errors import ReviewInputError
 from review_sensei.hunk_subdivision import MAX_HUNK_SEGMENTS
+from review_sensei.outcomes import RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING
 
 if TYPE_CHECKING:
     from review_sensei.outcomes import ResourceBudgetTracker
 
 ACCOUNTING_POLICY = "v6-packed-batch-usage-v1"
+PRIMARY_CALL_ACCOUNTING_POLICY = "v6-packed-primary-call-usage-v2"
 
 
 def unverified_accounting() -> ReviewInputError:
@@ -20,6 +23,56 @@ def unverified_accounting() -> ReviewInputError:
         "Cannot verify the original packed batch allowance.",
         diagnostic="v6_batch_accounting_unverified",
     )
+
+
+def require_exception_charge(
+    candidates: object,
+    *,
+    decision_calls: int,
+    verifier_calls: int,
+    request_digest: str | None = None,
+) -> None:
+    """Count each shared Decision packet once, including distinct evidence hops."""
+    if not isinstance(candidates, list):
+        raise unverified_accounting()
+    attempts: set[str] = set()
+    possible_verifiers = confirmed_verifiers = 0
+    for row in candidates:
+        if not isinstance(row, Mapping):
+            raise unverified_accounting()
+        ids = row.get("attempt_ids")
+        if (
+            not isinstance(ids, list)
+            or len(ids) > 4
+            or any(not sha256(item) for item in ids)
+            or len(set(ids)) != len(ids)
+            or (
+                request_digest is not None
+                and (decision_calls or verifier_calls)
+                and (not ids or ids[0] != request_digest)
+            )
+        ):
+            raise unverified_accounting()
+        attempts.update(ids)
+        # Each enforce-mode candidate can have a single verifier. A failed
+        # admission and a failed response can both leave it unavailable.
+        verification = row.get("verification")
+        if verification == "not_requested":
+            continue
+        if verification not in (
+            "unavailable",
+            "supported",
+            "contradicted",
+            "insufficient_evidence",
+        ):
+            raise unverified_accounting()
+        possible_verifiers += 1
+        if verification != "unavailable":
+            confirmed_verifiers += 1
+    if len(attempts) != decision_calls or not (
+        confirmed_verifiers <= verifier_calls <= possible_verifiers
+    ):
+        raise unverified_accounting()
 
 
 @dataclass(frozen=True)
@@ -32,16 +85,32 @@ class BatchUsage:
     transport_retries: int = 0
     structural_retries: int = 0
     subdivisions: int = 0
+    # None pins historical combined admission; zero means a witnessed initial
+    # primary-only allowance. A missing field cannot invent unmetered calls.
+    decision_api_calls: int | None = None
 
     def __post_init__(self) -> None:
         if (
-            any(type(n) is not int or not 0 <= n < 2**32 for n in asdict(self).values())
-            or self.provider_calls > 64
+            any(
+                type(n) is not int or not 0 <= n < 2**32
+                for n in self.to_document().values()
+            )
+            or not 0 <= self.metered_calls <= RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING
             or self.subdivisions >= MAX_HUNK_SEGMENTS
-            or self.structural_retries > self.provider_calls
-            or self.transport_retries > self.provider_calls
+            or self.structural_retries > self.metered_calls
+            or self.transport_retries > self.metered_calls
         ):
             raise unverified_accounting()
+
+    def to_document(self) -> dict[str, int]:
+        fields = asdict(self)
+        if self.decision_api_calls is None:
+            del fields["decision_api_calls"]
+        return fields
+
+    @property
+    def metered_calls(self) -> int:
+        return self.provider_calls - (self.decision_api_calls or 0)
 
     @property
     def output_liability(self) -> int:
@@ -49,6 +118,7 @@ class BatchUsage:
 
     def apply(self, tracker: ResourceBudgetTracker) -> None:
         """Install operation spend while the tracker keeps its batch-local calls."""
+        tracker.count_decision_api_against_call_limit = self.decision_api_calls is None
         tracker.prompt_bytes = self.prompt_bytes
         tracker.request_body_bytes = self.input_bytes
         tracker.response_bytes = self.output_bytes
@@ -61,8 +131,17 @@ class BatchUsage:
 
     def after(self, tracker: ResourceBudgetTracker, *, new_calls: int) -> BatchUsage:
         remaining = tracker.discovery_subdivision_remaining
+        if tracker.count_decision_api_against_call_limit != (
+            self.decision_api_calls is None
+        ):
+            raise unverified_accounting()
         successor = BatchUsage(
             provider_calls=self.provider_calls + new_calls,
+            decision_api_calls=(
+                self.decision_api_calls + tracker.decision_api_calls
+                if self.decision_api_calls is not None
+                else None
+            ),
             prompt_bytes=tracker.prompt_bytes,
             input_bytes=tracker.charged_input_bytes,
             output_bytes=tracker.response_bytes,
@@ -79,10 +158,13 @@ class BatchUsage:
         return successor
 
     def require_successor(self, after: BatchUsage, *, new_calls: int) -> None:
-        previous = asdict(self)
+        previous = self.to_document()
+        successor = after.to_document()
         if (
-            after.provider_calls != self.provider_calls + new_calls
-            or any(count < previous[name] for name, count in asdict(after).items())
+            set(previous) != set(successor)
+            or after.provider_calls != self.provider_calls + new_calls
+            or after.metered_calls < self.metered_calls
+            or any(count < previous[name] for name, count in successor.items())
             or (
                 new_calls == 0
                 and any(
@@ -115,9 +197,13 @@ class BatchAccounting:
 
     def to_document(self) -> dict[str, Any]:
         return {
-            "policy": ACCOUNTING_POLICY,
+            "policy": (
+                ACCOUNTING_POLICY
+                if self.usage.decision_api_calls is None
+                else PRIMARY_CALL_ACCOUNTING_POLICY
+            ),
             "deadline_ms": self.deadline_ms,
-            "usage": asdict(self.usage),
+            "usage": self.usage.to_document(),
         }
 
     @classmethod
@@ -125,9 +211,18 @@ class BatchAccounting:
         if (
             not isinstance(document, Mapping)
             or set(document) != {"policy", "deadline_ms", "usage"}
-            or document["policy"] != ACCOUNTING_POLICY
+            or document["policy"]
+            not in (ACCOUNTING_POLICY, PRIMARY_CALL_ACCOUNTING_POLICY)
             or not isinstance(document["usage"], Mapping)
-            or set(document["usage"]) != set(asdict(BatchUsage()))
         ):
             raise unverified_accounting()
-        return cls(document["deadline_ms"], BatchUsage(**document["usage"]))
+        usage = document["usage"]
+        primary_only = document["policy"] == PRIMARY_CALL_ACCOUNTING_POLICY
+        keys = set(BatchUsage().to_document())
+        if primary_only:
+            keys.add("decision_api_calls")
+        if set(usage) != keys or (
+            primary_only and type(usage["decision_api_calls"]) is not int
+        ):
+            raise unverified_accounting()
+        return cls(document["deadline_ms"], BatchUsage(**usage))

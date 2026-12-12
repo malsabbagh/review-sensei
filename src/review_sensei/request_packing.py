@@ -559,12 +559,12 @@ def verify_primary(
     *,
     plan: PlannedRequest | None = None,
 ) -> str:
-    """Run primary verification using the Decision allowance without a second debit."""
+    """Run verification with one LLM debit and the original Decision work limits."""
     plan = plan or pack_primary(provider, request, window=work.tracker.input_window())
     payload = (
         plan.wire.body.decode("utf-8") if plan.wire is not None else request.prompt
     )
-    return work.execute(
+    return work.execute_primary(
         payload,
         lambda timeout, maximum: (
             complete_primary(

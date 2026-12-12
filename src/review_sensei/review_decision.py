@@ -463,7 +463,7 @@ def _plan_request(
     if (
         work._output_bound_exceeded
         or work.calls >= work.settings.max_calls
-        or work.tracker.provider_calls >= work.total_call_limit
+        or work.call_limit_reached(decision_api=True)
         or work.remaining_response_bytes() <= 0
         or work.tracker.transport_retries > 0
         or payload_size > work.remaining_input_bytes()
@@ -725,12 +725,12 @@ def dispatch_exception_batch(
     return None, reason
 
 
-def _exception_remaining(work: DecisionExecution) -> str | None:
+def _exception_remaining(work: DecisionExecution, *, decision_api: bool) -> str | None:
     if work.remaining_seconds() <= 0:
         return "deadline_exceeded"
     if (
         work.calls >= work.settings.max_calls
-        or work.tracker.provider_calls >= work.total_call_limit
+        or work.call_limit_reached(decision_api=decision_api)
         or work.remaining_input_bytes() <= 0
         or work.remaining_response_bytes() <= 0
         or work._output_bound_exceeded
@@ -888,7 +888,7 @@ def run_exception_followups(
                     and choices["next"] != "verify_further"
                 ):
                     break
-                stop = _exception_remaining(work)
+                stop = _exception_remaining(work, decision_api=True)
                 if (
                     stop
                     or evidence_session is None
@@ -1029,8 +1029,8 @@ def run_exception_followups(
             ):
                 row["reason"] = stop
                 continue
-            if _exception_remaining(work):
-                row["reason"] = _exception_remaining(work)
+            if verifier_stop := _exception_remaining(work, decision_api=False):
+                row["reason"] = verifier_stop
                 continue
             refs = (
                 *original_head_excerpts(comment.path, request.head_sha or "", original),

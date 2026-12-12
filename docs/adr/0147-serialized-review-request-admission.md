@@ -99,6 +99,28 @@ verification and association share the remaining allowance. A durable
 intent fences that pass until its result is recorded. An unconfirmed attempt
 keeps the affected work pending.
 
+### Versioned LLM-only call quota
+
+New packed v6 hosted plans bind `primary_call_budget: true` into the immutable
+plan and split-plan manifest. Accounting policy `v6-packed-primary-call-usage-v2`
+retains total calls and the exact Decision API subset. Only the other calls
+use `advanced.resources.max_provider_calls` (including LLM fallback,
+reassessment and carried verification). Deriving the route from the wire
+dispatcher rather than its vendor or workflow stage means a Clef call and an
+LLM verification call to the same provider are charged differently.
+
+Decision API calls still debit the same input/output window, elapsed time
+and configured per-pass work. No fresh resource window is granted. Deferred
+checkpoints bind the LLM debit alongside the total attempt charge, including
+when an enforce-mode Decision intent contains an LLM verifier. Before resuming
+or publishing, the coordinator checks each batch's Decision API delta against
+its receipt, including receipts stored in parts. Enforce-mode replay counts
+each distinct Decision request once across its candidates and checks the
+remaining calls against verifier evidence. Missing or inconsistent route
+charges hold. Old plans retain their original combined cap. An
+older runtime that cannot read the new plan or accounting marker must hold
+rather than resume it as a fresh review.
+
 ## Alternatives considered
 
 Fixed-size estimates miss adapter-specific serialization and encoded

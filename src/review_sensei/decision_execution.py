@@ -70,22 +70,41 @@ class DecisionExecution:
             - self.tracker.response_bytes_reserved,
         )
 
+    def call_limit_reached(self, *, decision_api: bool) -> bool:
+        return (
+            not decision_api or self.tracker.count_decision_api_against_call_limit
+        ) and self.tracker.metered_provider_calls >= self.total_call_limit
+
     def execute(self, payload: str, send: Callable[[float, int], str]) -> str:
+        """Charge an actual Decision API request at the adapter boundary."""
+        return self._execute(payload, send, decision_api=True)
+
+    def execute_primary(self, payload: str, send: Callable[[float, int], str]) -> str:
+        """Charge LLM verification to the LLM cap, even during Decision work."""
+        return self._execute(payload, send, decision_api=False)
+
+    def _execute(
+        self, payload: str, send: Callable[[float, int], str], *, decision_api: bool
+    ) -> str:
         check_decision_body(payload)
         with self.tracker.dispatch_lock:
-            response_limit = self._reserve(payload)
+            response_limit = self._reserve(payload, decision_api=decision_api)
         raw = send(self.remaining_seconds(), response_limit)
         with self.tracker.dispatch_lock:
             return self._settle(raw, response_limit)
 
-    def _reserve(self, payload: str) -> int:
+    def _reserve(self, payload: str, *, decision_api: bool) -> int:
         if self._output_bound_exceeded:
             raise DecisionUnavailable(
                 DecisionReason.BUDGET, "decision work budget exhausted"
             )
         size = len(payload.encode("utf-8"))
         response_limit = self.remaining_response_bytes()
-        admission = self.tracker.admit_call(payload)
+        admission = (
+            self.tracker.admit_decision_api_call(payload)
+            if decision_api
+            else self.tracker.admit_call(payload)
+        )
         if admission == "deadline_exceeded" or self.remaining_seconds() <= 0:
             raise DecisionUnavailable(
                 DecisionReason.DEADLINE, "decision work budget exhausted"
@@ -93,7 +112,7 @@ class DecisionExecution:
         if (
             admission is not None
             or self.calls >= self.settings.max_calls
-            or self.tracker.provider_calls >= self.total_call_limit
+            or self.call_limit_reached(decision_api=decision_api)
             or size > self.remaining_input_bytes()
             or response_limit <= 0
             or self.tracker.transport_retries > 0
@@ -107,6 +126,8 @@ class DecisionExecution:
         self.output_reserved += response_limit
         self.tracker.response_bytes_reserved += response_limit
         self.tracker.record_packed_request(size, size)
+        if decision_api:
+            self.tracker.decision_api_calls += 1
         return response_limit
 
     def _settle(self, raw: str, response_limit: int) -> str:
