@@ -541,8 +541,10 @@ def review_work_policy_digest(
         return None
     from .evidence import evidence_digest
     from .hunk_subdivision import HUNK_SUBDIVISION_POLICY
+    from .request_packing import PRIMARY_WIRE_ADMISSION_POLICY
 
     payload: dict[str, object] = {
+        "primary_wire_admission": PRIMARY_WIRE_ADMISSION_POLICY,
         "mechanism": "unified:v1",
         "hunk_subdivision_policy": HUNK_SUBDIVISION_POLICY,
         "shared_document_prompt_format": SHARED_DOCUMENT_PROMPT_FORMAT,

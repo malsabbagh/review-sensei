@@ -19,6 +19,7 @@ from review_sensei_github.v6_fresh_analysis import (
 from review_sensei_github.v6_recovery_ledger import (
     BatchDispatchRecord,
     BatchOutputRecord,
+    BatchPlanRecord,
     UnresolvedResultRecord,
     canonical_sha256,
     extract_v6_record_markers,
@@ -379,7 +380,10 @@ class V6DecisionRequestPackingTests(_Wave2BHarness):
         findings = []
         for i, path in enumerate(paths):
             old = f"field = {i}\n"
-            new = f"field = {i} + '" + "é" * 2_900 + "'\n"
+            # Preserve 5,800 UTF-8 evidence bytes per path and some escaping,
+            # but keep the full primary wire request below its separate ceiling.
+            evidence = "é" * 512 + "x" * 4_776
+            new = f"field = {i} + '{evidence}'\n"
             self.reassessment_base[path] = old
             self.reassessment_head[path] = new
             self.files.append(
@@ -398,6 +402,10 @@ class V6DecisionRequestPackingTests(_Wave2BHarness):
                     "blocking": True,
                 }
             )
+        self.assertGreater(
+            sum(len(text.encode("utf-8")) for text in self.reassessment_head.values()),
+            MAX_PACKET_BYTES,
+        )
         (self.tmp / ".reviewsensei.yml").write_text(
             "schema: 1\n"
             "inference:\n  backend: cloud-ollama\n  model: fixture-review\n"
@@ -412,6 +420,10 @@ class V6DecisionRequestPackingTests(_Wave2BHarness):
             self.assertEqual(request.full_url, "https://ollama.com/api/generate")
             assert_transport_admission(request)
             prompt = json.loads(request.data)["prompt"]
+            diff = prompt.split("<pull-request-diff>", 1)[1]
+            self.assertTrue(
+                all(f"diff --git a/{path} b/{path}" in diff for path in paths)
+            )
             scoped = [item for item in findings if f"+++ b/{item['path']}\n" in prompt]
             return io.BytesIO(
                 canonical(
@@ -502,6 +514,13 @@ class V6DecisionRequestPackingTests(_Wave2BHarness):
             rc, outcome = self._invoke_cli("pull_request")
         self.assertEqual(rc, 0, outcome)
         self.assertEqual(outcome["status"], "completed")
+        [plan] = [
+            record
+            for comment in self.pr.comments
+            for record in extract_v6_record_markers(comment["body"])
+            if isinstance(record, BatchPlanRecord)
+        ]
+        self.assertEqual(len(plan.batches), 1)
         self.assertEqual(len(dispatched), 2)
         paths_by_packet = [
             [c["original"]["path"] for c in state["candidates"]]

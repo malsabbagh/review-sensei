@@ -198,13 +198,19 @@ class OllamaProvider:
             return self.base_url
         return f"{self.base_url}/generate"
 
-    def encode_request(self, request: ProviderRequest) -> EncodedRequest:
+    def _require_completion_binding(self) -> None:
         if self.require_completion_metadata and (
             self.endpoint != self._completion_endpoint
             or self.model != self._completion_model
             or self.allow_model_override
         ):
             raise ProviderError("Ollama qualified transport binding changed")
+
+    def encode_request(self, request: ProviderRequest) -> EncodedRequest:
+        self._require_completion_binding()
+        return self._encode_request(request)
+
+    def _encode_request(self, request: ProviderRequest) -> EncodedRequest:
         model = (request.model if self.allow_model_override else None) or self.model
         try:
             validate_bounded_text(
@@ -259,10 +265,11 @@ class OllamaProvider:
 
     @primary_adapter
     def complete(self, request: ProviderRequest) -> ProviderResponse:
+        self._require_completion_binding()
         timeout = bounded_transport_timeout(
             self.timeout_seconds, request.timeout_seconds, label="Ollama"
         )
-        encoded = self.encode_request(request)
+        encoded = self._encode_request(request)
         model = encoded.model
         assert isinstance(model, str)
         request_body, timeout = consume_transport(encoded, timeout)

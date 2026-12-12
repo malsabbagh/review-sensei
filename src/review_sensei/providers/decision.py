@@ -86,10 +86,7 @@ class _DecisionHTTP:
     def _payload(self, request: ReviewDecisionRequest) -> dict:
         raise NotImplementedError
 
-    def _send(self, body: str, execution: DecisionExecution) -> object:
-        encoded = EncodedRequest(
-            self.name, self.model, self.endpoint, body.encode("utf-8")
-        )
+    def _send(self, encoded: EncodedRequest, execution: DecisionExecution) -> object:
         headers = {"Content-Type": "application/json"}
         if self.key is not None:
             headers["Authorization"] = "Bearer " + self.key
@@ -161,7 +158,7 @@ class _DecisionHTTP:
                     reason, "decision transport unavailable"
                 ) from exc
 
-        raw = execution.execute(body, send)
+        raw = execution.execute(encoded.body.decode("utf-8"), send)
         try:
             return strict_json(raw)
         except ReviewInputError as exc:
@@ -204,7 +201,7 @@ class OllamaDecisionProvider(_DecisionHTTP):
     def evaluate(
         self, request: ReviewDecisionRequest, execution: DecisionExecution
     ) -> ReviewDecisionResponse:
-        value = self._send(self.serialize_request(request), execution)
+        value = self._send(self.encode_request(request), execution)
         if (
             not isinstance(value, dict)
             or value.get("done") is not True
@@ -326,7 +323,7 @@ class _SystemOneDecisionProvider(_RemoteDecisionHTTP):
     def evaluate(
         self, request: ReviewDecisionRequest, execution: DecisionExecution
     ) -> ReviewDecisionResponse:
-        value = self._send(self.serialize_request(request), execution)
+        value = self._send(self.encode_request(request), execution)
         try:
             return self._decode(request, value)
         except DecisionAnswerError:
@@ -432,7 +429,7 @@ class OpenAIDecisionProvider(_RemoteDecisionHTTP):
     def evaluate(
         self, request: ReviewDecisionRequest, execution: DecisionExecution
     ) -> ReviewDecisionResponse:
-        value = self._send(self.serialize_request(request), execution)
+        value = self._send(self.encode_request(request), execution)
         if (
             not isinstance(value, dict)
             or value.get("model") != self.model

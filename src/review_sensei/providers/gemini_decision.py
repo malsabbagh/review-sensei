@@ -69,7 +69,12 @@ class GeminiDecisionProvider:
 
         def send(timeout: float, maximum: int) -> str:
             data, timeout = consume_transport(encoded, timeout)
-            return self._api.post("decisions", data.decode("utf-8"), timeout, maximum)
+            return self._api.post(
+                encoded.endpoint.removeprefix(GEMINI_BASE_URL + "/"),
+                data,
+                timeout,
+                maximum,
+            )
 
         raw = execution.execute(encoded.body.decode("utf-8"), send)
         value = strict_json(raw)

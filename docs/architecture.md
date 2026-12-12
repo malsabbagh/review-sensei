@@ -19,6 +19,9 @@ candidates. All use the selected adapter's encoder to measure requests.
 final host instructions, single-writer fencing, ledger persistence, restart
 accounting and approval eligibility. [ADR 0147](adr/0147-serialized-review-request-admission.md)
 
+See [hosted discovery prior findings](shared-review-work.md#hosted-discovery-prior-findings)
+for the scope used by sizing and dispatch.
+
 The Python runner reads paginated evidence with the workflow credential and
 reconstructs large diffs from immutable Git objects. The Cloudflare broker
 applies its own request and response limits to its authority checks and writes.
@@ -134,6 +137,23 @@ For the operational flows and separate analysis, persistence, reassessment and
 approval bounds, see [Review pipelines and customization](review-pipelines.md).
 That guide is a fixed snapshot of `a598d4a` (0.6.18), not a live mirror of this
 architecture page. Refresh ownership and validation steps live in the guide itself.
+
+## Provider wire encoding
+
+Built-in LLM and Decision adapters expose a pure encoded request with the
+effective route, model and exact UTF-8 POST body. The transport uses those bytes;
+headers and credentials remain at the I/O boundary. This can be used to measure
+a fully encoded body without making a provider call. It does not itself change
+adapter budgets, retries or approval.
+
+Unified primary discovery sizes complete encoded requests, including the
+possible correction, and primes the same wire gate for primary diff and
+follow-up context. Follow-up accepts separate approved relationships in
+separate requests when needed; individual relationships keep their complete
+evidence together. The hosted planner sizes required work first. It then
+fits the optional PR inventory display into the measured room; that display
+does not grant evidence access or count as reviewed coverage. This does not
+yet unify the Decision or hosted ledger packing and accounting paths.
 
 ## Provider response completeness and capability identity
 

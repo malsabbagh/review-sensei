@@ -12,7 +12,10 @@ A review stage can produce a prompt within its text limit while the provider
 receives a larger request. JSON string escaping, model options, Decision
 questions and routing all use space. The same diff can fit initial analysis
 and exceed the window once the model asks to evaluate a relationship with
-additional evidence.
+additional evidence. The existing exact-wire primary and follow-up planner
+already preserves path-scoped required history, independent evidence requests
+and compact advisory display. This change extends its admission to the other
+provider-facing paths and restores the original allowance across hosted batches.
 
 ## Decision
 
@@ -90,9 +93,10 @@ hosted review.
 Roll out through normal exact-head source CI and a separate authorized
 activation. The plan readers accept records without the packing witness.
 A legacy plan whose original partition or spend cannot be reconstructed
-stays held. Reverting the implementation restores text-based sizing for
-fresh operations. Preserve persisted evidence and reconcile in-flight
-operations from their original receipts.
+stays held. Reverting this extension returns fresh operations to the previous
+primary/follow-up exact-wire path, without this shared Decision, verification
+and durable accounting layer. Preserve persisted evidence and reconcile
+in-flight operations from their original receipts.
 
 ## Follow-up
 

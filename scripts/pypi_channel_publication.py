@@ -427,7 +427,17 @@ def verify_plan(path):
             raise ValueError("PyPI publication attestation predicate differs")
 
 
-def qualify(source, version, github_version, output):
+def qualify(
+    source,
+    version,
+    github_version,
+    output,
+    *,
+    require_exact_pair=False,
+    wheels_only=False,
+):
+    if wheels_only and not require_exact_pair:
+        raise ValueError("wheel-only verification requires the exact Python pair")
     if not docs.SHA.fullmatch(source):
         raise ValueError("exact Python release source required")
     output.mkdir(parents=True, exist_ok=False)
@@ -455,12 +465,19 @@ def qualify(source, version, github_version, output):
     hosted_identity = signed_release("github-v" + github_version)
     if hosted_identity[1] != source:
         raise ValueError("hosted immutable tag does not bind the selected source")
-    installation = core_installation(engine_identity[1], source)
-    binding = (
-        {"core_installation": installation}
-        if installation is not None
-        else {"core_equivalence": core_equivalence(engine_identity[1], source)}
-    )
+    if require_exact_pair:
+        if engine_identity[1] != source:
+            raise ValueError(
+                "stable requires both Python releases from the exact source"
+            )
+        binding = {"exact_python_pair": True}
+    else:
+        installation = core_installation(engine_identity[1], source)
+        binding = (
+            {"core_installation": installation}
+            if installation is not None
+            else {"core_equivalence": core_equivalence(engine_identity[1], source)}
+        )
     receipt = {"source": source, **binding, "projects": {}}
     plan = []
     for (
@@ -487,6 +504,8 @@ def qualify(source, version, github_version, output):
         }
         receipt["projects"][project] = record
         for name, metadata in artifacts.items():
+            if wheels_only and not name.endswith(".whl"):
+                continue
             raw = public_read(metadata["url"], MAX_ARTIFACT)
             if (
                 len(raw) != metadata["size"]
@@ -550,6 +569,10 @@ def assert_current(receipt):
         raise ValueError("both Python publication identities are required")
     for project, record in receipt["projects"].items():
         expected_source = record.get("source", receipt["source"])
+        if receipt.get("exact_python_pair") is True and (
+            record.get("source") != receipt["source"]
+        ):
+            raise ValueError("stable Python publication differs from the exact source")
         if project == "review-sensei-github" and expected_source != receipt["source"]:
             raise ValueError("hosted publication differs from selected workflow source")
         if signed_release(record["tag"]) != (record["tag_object"], expected_source):
@@ -558,6 +581,12 @@ def assert_current(receipt):
             raise ValueError(
                 "public PyPI distribution identity changed during validation"
             )
+    if receipt.get("exact_python_pair") is True:
+        if "core_installation" in receipt or "core_equivalence" in receipt:
+            raise ValueError(
+                "stable Python publication cannot use a split-source proof"
+            )
+        return
     engine_source = receipt["projects"]["review-sensei"].get(
         "source", receipt["source"]
     )
@@ -590,6 +619,8 @@ def main():
     parser.add_argument("--version")
     parser.add_argument("--github-version")
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--require-exact-pair", action="store_true")
+    parser.add_argument("--wheels-only", action="store_true")
     args = parser.parse_args()
     try:
         if args.verify_plan:
@@ -598,7 +629,12 @@ def main():
             if not all([args.source, args.version, args.github_version, args.output]):
                 parser.error("source, versions and fresh output required")
             result = qualify(
-                args.source, args.version, args.github_version, args.output
+                args.source,
+                args.version,
+                args.github_version,
+                args.output,
+                require_exact_pair=args.require_exact_pair,
+                wheels_only=args.wheels_only,
             )
             (args.output / "publication.json").write_text(
                 json.dumps(result, indent=2) + "\n"

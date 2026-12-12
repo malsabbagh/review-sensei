@@ -50,6 +50,7 @@ from review_sensei.decision_provider import canonical as decision_canonical
 from review_sensei.decision_provider import digest as decision_digest
 from review_sensei.dependencies import lockfile_kind
 from review_sensei.diff import (
+    DiffAnalysis,
     DiffFileRecord,
     analyze_diff,
     analyze_materialized_file_diff,
@@ -117,7 +118,7 @@ from review_sensei.remaining_progress import (
     coverage_units,
     matches_remaining_coverage,
 )
-from review_sensei.request_packing import PACKING_POLICY
+from review_sensei.request_packing import PACKING_POLICY, has_primary_wire_encoder
 from review_sensei.review_decision_evidence import safe_source_path
 from review_sensei.review_decision_receipt import (
     MAX_RECEIPT_BYTES,
@@ -464,6 +465,11 @@ class V6FreshAnalysisContext:
     targeted_diff_evidence: TargetedDiffEvidence | None = field(
         default=None, repr=False
     )
+
+    @property
+    def primary_input_window_bytes(self) -> int | None:
+        """The hosted primary planner and Decision calls share the admitted window."""
+        return self.request_window_bytes
 
     @property
     def budgeted_discovery(self) -> bool:
@@ -1947,6 +1953,21 @@ def format_batch_inventory_instructions(
     return block
 
 
+def _prior_findings_for_paths(
+    prior: Sequence[PriorFinding],
+    *,
+    paths: Collection[str],
+    diff_renames: Mapping[str, str],
+    incremental_renames: Mapping[str, str],
+) -> tuple[PriorFinding, ...]:
+    if not prior:
+        return ()
+    allowed = paths_with_rename_sources(paths, diff_renames)
+    return tuple(
+        pf for pf in prior if incremental_renames.get(pf.path, pf.path) in allowed
+    )
+
+
 def _batch_prior_findings(
     prior: Sequence[PriorFinding],
     batch: V6PlannedBatch,
@@ -1954,11 +1975,34 @@ def _batch_prior_findings(
 ) -> tuple[PriorFinding, ...]:
     if not prior:
         return ()
-    allowed = paths_with_rename_sources(
-        (*batch.paths, *batch.alias_paths), verified_diff_renames(batch.diff_text)
+    return _prior_findings_for_paths(
+        prior,
+        paths=(*batch.paths, *batch.alias_paths),
+        diff_renames=verified_diff_renames(batch.diff_text),
+        incremental_renames=incremental_renames,
     )
-    return tuple(
-        pf for pf in prior if incremental_renames.get(pf.path, pf.path) in allowed
+
+
+def _format_batch_prior_instructions(
+    prior: Sequence[PriorFinding],
+    *,
+    prior_head_sha: str | None,
+    base_instructions: str | None,
+    required_only: bool,
+    max_total_bytes: int = DEFAULT_REVIEW_LIMITS.max_instructions_bytes,
+) -> str | None:
+    # Optional historical prose is a display aid, not settlement authority.
+    # The caller retains the full prior inventory for metadata and reconciliation.
+    shown = (
+        tuple(item for item in prior if item.blocks_approval or item.needs_human)
+        if required_only
+        else prior
+    )
+    return format_prior_findings_instructions(
+        shown,
+        prior_head_sha=prior_head_sha,
+        base_instructions=base_instructions,
+        max_total_bytes=max_total_bytes,
     )
 
 
@@ -1974,14 +2018,16 @@ def build_v6_batch_instructions(
     incremental_renames: Mapping[str, str] | None = None,
     max_inventory_bytes: int = _MAX_BATCH_INVENTORY_BYTES_SMALL,
     max_total_bytes: int = DEFAULT_REVIEW_LIMITS.max_instructions_bytes,
+    required_prior_instructions_only: bool = False,
 ) -> str | None:
     """Build bounded per-batch ``ReviewRequest.instructions`` with prior history and PR inventory."""
 
-    with_prior = format_prior_findings_instructions(
+    with_prior = _format_batch_prior_instructions(
         _batch_prior_findings(prior_findings, batch, incremental_renames or {}),
         prior_head_sha=prior_head_sha,
         base_instructions=context_instructions,
         max_total_bytes=max_total_bytes,
+        required_only=required_prior_instructions_only,
     )
     return format_batch_inventory_instructions(
         inventory=inventory,
@@ -2098,11 +2144,10 @@ def _resolve_batch_inventory_budget(
         0, DEFAULT_REVIEW_LIMITS.max_instructions_bytes - prior_bytes - sep_bytes
     )
     service = context.service
-    if (
-        context.request_window_bytes is not None
-        and context.batch_inventory_max_bytes is not None
-    ):
-        return min(context.batch_inventory_max_bytes, remaining_instr)
+    if context.primary_input_window_bytes is not None:
+        # The hosted planner already remeasured this inventory cap with the
+        # exact primary renderer. Do not recompute it with a text-only estimate.
+        return min(context.batch_inventory_max_bytes or 0, remaining_instr)
     service_ceiling = _resolve_service_prompt_ceiling(service)
     if not (
         hasattr(service, "measure_prompt_bytes")
@@ -3669,7 +3714,10 @@ def prepare_v6_fresh_analysis_context(
     )
 
     def _measure_fn_with_instructions(
-        candidate_diff: str, candidate_instructions: str | None
+        candidate_diff: str,
+        candidate_instructions: str | None,
+        *,
+        metadata: Mapping[str, str] | None = None,
     ) -> int:
         return _measure_prompt_bytes(
             service,
@@ -3681,7 +3729,7 @@ def prepare_v6_fresh_analysis_context(
             head_sha=head_sha,
             model_name=settings.model,
             instructions=candidate_instructions,
-            metadata=prior_metadata,
+            metadata=prior_metadata if metadata is None else metadata,
             diff_text=candidate_diff,
             max_prompt_bytes=prompt_ceiling_bytes,
             learnings=learnings,
@@ -3702,10 +3750,8 @@ def prepare_v6_fresh_analysis_context(
     use_serialized_sizing = (
         isinstance(service, _REAL_REVIEW_SERVICE)
         and service.work_budgets.mode == "unified"
-        and all(
-            callable(
-                getattr(service._provider_for_stage(stage), "encode_request", None)
-            )
+        and any(
+            has_primary_wire_encoder(service._provider_for_stage(stage))
             for stage in service.stages
         )
     )
@@ -3728,6 +3774,7 @@ def prepare_v6_fresh_analysis_context(
 
     def measure_wire(
         diff_text: str,
+        analysis: DiffAnalysis,
         selected_instructions: str | None,
         metadata: Mapping[str, str],
         selected_targeted: TargetedDiffEvidence | None,
@@ -3753,13 +3800,17 @@ def prepare_v6_fresh_analysis_context(
         )
         partial_paths = {
             record.canonical_path
-            for record in analyze_diff(diff_text).file_records
+            for record in analysis.file_records
             if record.canonical_path is not None
             and record.canonical_path in original_by_path
             and record.text != original_by_path[record.canonical_path].text
         }
         return measure_discovery_request_bytes(
-            service, candidate, window=prompt_ceiling_bytes, partial_paths=partial_paths
+            service,
+            candidate,
+            window=prompt_ceiling_bytes,
+            partial_paths=partial_paths,
+            compact_summary=not real_decision.enabled,
         )
 
     record_stage("batch_planning")
@@ -3797,15 +3848,43 @@ def prepare_v6_fresh_analysis_context(
     )
     sizing_instructions = _pad_sizing_instructions(
         prior_instructions,
-        target_additional_bytes=prior_slack + inventory_budget_bytes,
+        # Preserve prior-finding authority. The inventory display is a
+        # redundant, optional view of the already verified plan, not evidence
+        # or a capability. Admit it only after complete required work is packed.
+        target_additional_bytes=prior_slack
+        + (0 if use_serialized_sizing else inventory_budget_bytes),
     )
 
     def _measure_fn(candidate_diff: str) -> int:
         return _measure_fn_with_instructions(candidate_diff, sizing_instructions)
 
     def _measure_wire_fn(candidate_diff: str) -> int:
+        analysis = analyze_diff(candidate_diff)
+        # Admission and dispatch both carry the complete applicable batch prior,
+        # never the history of unrelated paths. Whole-PR settlement retains it.
+        scoped_prior = _prior_findings_for_paths(
+            prior_history.prior_findings,
+            paths={
+                record.canonical_path
+                for record in analysis.file_records
+                if record.canonical_path is not None
+            },
+            diff_renames=dict(analysis.renamed_paths),
+            incremental_renames=prior_history.incremental_renames,
+        )
         return measure_wire(
-            candidate_diff, sizing_instructions, prior_metadata, targeted_sizing
+            candidate_diff,
+            analysis,
+            _format_batch_prior_instructions(
+                scoped_prior,
+                prior_head_sha=prior_history.prior_head_sha,
+                base_instructions=instructions,
+                required_only=True,
+            ),
+            build_prior_findings_metadata(
+                scoped_prior, prior_head_sha=prior_history.prior_head_sha
+            ),
+            targeted_sizing,
         )
 
     try:
@@ -3881,11 +3960,9 @@ def prepare_v6_fresh_analysis_context(
                 batch=batch,
                 batch_index=batch_idx,
                 max_inventory_bytes=cap_bytes,
+                required_prior_instructions_only=use_serialized_sizing,
             )
-            measured_bytes = _measure_fn_with_instructions(
-                batch.diff_text, batch_instructions
-            )
-            measured_input = measured_bytes
+            batch_metadata = None
             if use_serialized_sizing:
                 batch_metadata = build_prior_findings_metadata(
                     _batch_prior_findings(
@@ -3895,8 +3972,17 @@ def prepare_v6_fresh_analysis_context(
                     ),
                     prior_head_sha=prior_history.prior_head_sha,
                 )
+            measured_bytes = _measure_fn_with_instructions(
+                batch.diff_text, batch_instructions, metadata=batch_metadata
+            )
+            measured_input = measured_bytes
+            if batch_metadata is not None:
                 measured_input = measure_wire(
-                    batch.diff_text, batch_instructions, batch_metadata, targeted_sizing
+                    batch.diff_text,
+                    analyze_diff(batch.diff_text),
+                    batch_instructions,
+                    batch_metadata,
+                    targeted_sizing,
                 )
             if measured_input > prompt_ceiling_bytes:
                 max_excess = max(max_excess, measured_input - prompt_ceiling_bytes)
@@ -3924,15 +4010,29 @@ def prepare_v6_fresh_analysis_context(
         for _ in range(4):
             if max_excess <= 0 or inventory_budget_bytes <= 0:
                 break
-            inventory_budget_bytes = _shrink_inventory_budget(
-                inventory_budget_bytes, max_excess
-            )
+            if use_serialized_sizing:
+                # The pure sizing probe reports a bound on rejected frames,
+                # not their exact excess. Test a shorter display instead of
+                # subtracting the synthetic one-byte overflow marker.
+                inventory_budget_bytes //= 2
+                if inventory_budget_bytes < _MIN_BATCH_INVENTORY_BYTES:
+                    inventory_budget_bytes = 0
+            else:
+                inventory_budget_bytes = _shrink_inventory_budget(
+                    inventory_budget_bytes, max_excess
+                )
             finalized_batches, max_excess = _finalize_batch_prompt_bytes(
                 inventory_budget_bytes
             )
         if max_excess > 0 and inventory_budget_bytes > 0:
             inventory_budget_bytes = 0
-            finalized_batches, _ = _finalize_batch_prompt_bytes(0)
+            finalized_batches, max_excess = _finalize_batch_prompt_bytes(0)
+        if use_serialized_sizing and max_excess > 0:
+            raise V6FreshAnalysisError(
+                "v6_primary_wire_plan_unfit",
+                "The final required primary request does not fit the wire window.",
+                provider_calls=0,
+            )
         planned_batches = finalized_batches
 
     inventory_tuple = tuple(dict(entry) for entry in file_inventory)
@@ -4243,10 +4343,11 @@ def execute_v6_batch(
     batch_prior = _batch_prior_findings(
         context.prior_findings, batch, context.incremental_renames or {}
     )
-    prior_instructions = format_prior_findings_instructions(
+    prior_instructions = _format_batch_prior_instructions(
         batch_prior,
         prior_head_sha=context.prior_head_sha,
         base_instructions=context.instructions,
+        required_only=context.primary_input_window_bytes is not None,
     )
     batch_index = next(
         (
@@ -4266,13 +4367,17 @@ def execute_v6_batch(
         prior_instructions=prior_instructions,
         batch_index=batch_index,
     )
-    batch_instructions = format_batch_inventory_instructions(
+    batch_instructions = build_v6_batch_instructions(
+        context_instructions=context.instructions,
+        prior_findings=context.prior_findings,
+        prior_head_sha=context.prior_head_sha,
+        incremental_renames=context.incremental_renames,
         inventory=context.inventory,
         planned_batches=context.planned_batches,
         batch=batch,
         batch_index=batch_index,
-        base_instructions=prior_instructions,
-        max_block_bytes=max_inventory_bytes,
+        max_inventory_bytes=max_inventory_bytes,
+        required_prior_instructions_only=context.primary_input_window_bytes is not None,
     )
     batch_metadata = build_prior_findings_metadata(
         batch_prior,

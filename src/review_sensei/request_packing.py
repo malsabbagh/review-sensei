@@ -26,10 +26,42 @@ if TYPE_CHECKING:
         ReviewDecisionResponse,
     )
 
+PRIMARY_WIRE_ADMISSION_POLICY = "primary-wire-admission-v1"
 PACKING_POLICY = "serialized-review-request-v1"
 T = TypeVar("T")
 ReviewAdapter = TypeVar("ReviewAdapter", bound="ReviewProvider")
 DecisionAdapter = TypeVar("DecisionAdapter", bound="ReviewDecisionProvider")
+
+
+_Completion = TypeVar("_Completion", bound=Callable[..., object])
+
+
+def primary_wire_adapter(complete: _Completion) -> _Completion:
+    """Declare that this concrete completion route consumes its bound byte body."""
+    setattr(complete, "_uses_primary_wire_admission", True)
+    return complete
+
+
+def has_primary_wire_encoder(provider: ReviewProvider) -> bool:
+    """An extension can measure bodies without adopting the dispatch contract."""
+    return getattr(
+        provider.complete, "_uses_primary_wire_admission", False
+    ) is True and callable(getattr(type(provider), "encode_request", None))
+
+
+def probe_primary_wire(
+    provider: ReviewProvider, request: ProviderRequest, *, window: int
+) -> tuple[bool, EncodedRequest | None]:
+    """Size the complete provider POST, not a prompt-length approximation."""
+    if not has_primary_wire_encoder(provider):
+        return False, None
+    try:
+        encoded = getattr(provider, "encode_request")(request)
+    except (ProviderError, ReviewInputError, ValueError, TypeError):
+        return False, None
+    if not isinstance(encoded, EncodedRequest) or type(encoded.body) is not bytes:
+        return False, None
+    return len(encoded.body) <= min(window, request.max_prompt_bytes), encoded
 
 
 class RequestHeld(ReviewInputError):
@@ -269,7 +301,7 @@ def primary_adapter(
             plan, lambda: deadline - monotonic(), lambda _: complete(provider, request)
         )
 
-    return guarded
+    return primary_wire_adapter(guarded)
 
 
 def dispatch_primary(

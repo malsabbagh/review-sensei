@@ -187,6 +187,7 @@ class EffectiveWorkBudget:
     capabilities: ProviderCapabilities | None = None
     max_output_tokens: int | None = None
     resource_budget: ResourceBudget | None = None
+    primary_wire_admission: bool = False
 
     def __post_init__(self) -> None:
         for name, maximum in (
@@ -212,6 +213,8 @@ class EffectiveWorkBudget:
             raise ReviewInputError("effective provider qualification is invalid")
         if self.max_output_tokens is not None:
             _positive(self.max_output_tokens, 16384, "effective output tokens")
+        if type(self.primary_wire_admission) is not bool:
+            raise ReviewInputError("primary wire admission flag is invalid")
         if self.resource_budget is not None:
             if not isinstance(self.resource_budget, ResourceBudget):
                 raise ReviewInputError("effective resource budget is invalid")
@@ -221,7 +224,10 @@ class EffectiveWorkBudget:
     def digest(self) -> str:
         from .evidence import evidence_digest
 
-        return evidence_digest(asdict(self))
+        payload = asdict(self)
+        if not payload["primary_wire_admission"]:
+            del payload["primary_wire_admission"]
+        return evidence_digest(payload)
 
     def effective_prompt_ceiling_bytes(
         self, *, output_tokens: int | None = None

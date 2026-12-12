@@ -3658,7 +3658,7 @@ class V6MixedFragmentDiscoveryTests(_Wave2BHarness):
         # Two long insertions split the first hunk. The unchanged lines separate
         # the short replacement into its own intact hunk.
         inserted = "".join(
-            f"{i} " + ("x" * 5500 if i < 2 else "y") + "\n" for i in range(8)
+            f"{i} " + ("x" * 8000 if i < 2 else "y") + "\n" for i in range(8)
         )
         self.reassessment_base = {"mixed.txt": unchanged + "old\n"}
         self.reassessment_head = {

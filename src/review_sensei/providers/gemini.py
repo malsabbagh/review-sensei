@@ -70,10 +70,10 @@ class GeminiAPI:
             ),
         )
 
-    def post(self, path: str, body: str, timeout: float, maximum: int) -> str:
+    def post(self, path: str, body: str | bytes, timeout: float, maximum: int) -> str:
         request = Request(
             f"{GEMINI_BASE_URL}/{path}",
-            data=body.encode("utf-8"),
+            data=body.encode("utf-8") if isinstance(body, str) else body,
             headers={"Content-Type": "application/json", "x-goog-api-key": self._key},
             method="POST",
         )
@@ -177,10 +177,16 @@ class GeminiProvider:
         )
         self._api = GeminiAPI(api_key)
 
-    def encode_request(self, request: ProviderRequest) -> EncodedRequest:
+    def _effective_model(self, request: ProviderRequest) -> str:
         model = (request.model if self.allow_model_override else None) or self.model
         if not valid_gemini_model(model) or len(model) > request.limits.max_model_bytes:
             raise ProviderError("Gemini review model ID is invalid")
+        return model
+
+    def encode_request(self, request: ProviderRequest) -> EncodedRequest:
+        return self._encode_request(request, self._effective_model(request))
+
+    def _encode_request(self, request: ProviderRequest, model: str) -> EncodedRequest:
         output_limit = min(
             self.max_output_tokens, request.max_output_tokens or self.max_output_tokens
         )
@@ -201,16 +207,17 @@ class GeminiProvider:
 
     @primary_adapter
     def complete(self, request: ProviderRequest) -> ProviderResponse:
-        encoded = self.encode_request(request)
-        model, output_limit = encoded.model, encoded.output_tokens
-        assert model is not None and output_limit is not None
+        model = self._effective_model(request)
         timeout = bounded_transport_timeout(
             self.timeout_seconds, request.timeout_seconds, label="Gemini"
         )
+        encoded = self._encode_request(request, model)
+        output_limit = encoded.output_tokens
+        assert output_limit is not None
         body, timeout = consume_transport(encoded, timeout)
         raw = self._api.post(
-            f"models/{model}:generateContent",
-            body.decode("utf-8"),
+            encoded.endpoint.removeprefix(GEMINI_BASE_URL + "/"),
+            body,
             timeout,
             request.max_response_bytes,
         )
