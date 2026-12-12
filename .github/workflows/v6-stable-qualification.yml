@@ -93,7 +93,7 @@ jobs:
           github=$(jq -er '.projects["review-sensei-github"].version' "$receipt")
           core_sha=$(jq -er --arg name "review_sensei-$core-py3-none-any.whl" '.projects["review-sensei"].artifacts[$name].sha256' "$receipt")
           github_sha=$(jq -er --arg name "review_sensei_github-$github-py3-none-any.whl" '.projects["review-sensei-github"].artifacts[$name].sha256' "$receipt")
-          python scripts/qualify_published_cli.py --version "$core" --github-version "$github" \
+          python scripts/qualify_published_cli.py --stable-published --version "$core" --github-version "$github" \
             --expected-wheel-sha256 "$core_sha" --expected-github-wheel-sha256 "$github_sha" \
             --output "$RUNNER_TEMP/stable-installed"
 

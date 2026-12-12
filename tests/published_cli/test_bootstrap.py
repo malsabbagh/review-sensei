@@ -80,6 +80,52 @@ class BootstrapContracts(unittest.TestCase):
             ):
                 expected_review_resources(version, wheel_source=source)
 
+    def test_new_wheel_profiles_have_independent_exact_version_expectations(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "tests/published_cli").mkdir(parents=True)
+            (root / "pyproject.toml").write_text(
+                '[project]\nname = "review-sensei"\nversion = "0.9.4"\n'
+            )
+            profile = root / "tests/published_cli/source-resource-profile.txt"
+            profile.write_bytes(b"review-resource-profile:v1:deadline-1800\n")
+            with patch("qualify_published_cli.SOURCE_ROOT", root):
+                for source in ("published", "called-source", "stable-published"):
+                    self.assertEqual(
+                        expected_review_resources("0.9.4", wheel_source=source),
+                        ReviewResourceContract(64, 600, 1800),
+                    )
+                with self.assertRaisesRegex(ValueError, "No review resource contract"):
+                    expected_review_resources("0.9.5", wheel_source="stable-published")
+                profile.write_bytes(b"arbitrary profile")
+                with self.assertRaisesRegex(ValueError, "No review resource contract"):
+                    expected_review_resources("0.9.4", wheel_source="called-source")
+
+    def test_stable_cli_requires_both_digest_pins_before_running(self):
+        with tempfile.TemporaryDirectory() as d, redirect_stderr(io.StringIO()) as out:
+            with (
+                self.assertRaises(SystemExit) as result,
+                patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "qualify_published_cli.py",
+                        "--stable-published",
+                        "--version",
+                        "0.9.4",
+                        "--github-version",
+                        "0.3.39",
+                        "--output",
+                        d + "/out",
+                        "--expected-wheel-sha256",
+                        "a" * 64,
+                    ],
+                ),
+            ):
+                qualify_main()
+            self.assertEqual(result.exception.code, 2)
+            self.assertIn("requires both wheel digests", out.getvalue())
+
     def test_only_deadline_suites_get_the_expected_ceiling(self):
         for suite in ("qualify", "seam_boundaries", "operations"):
             with self.subTest(suite=suite):

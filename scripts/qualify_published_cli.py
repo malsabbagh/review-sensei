@@ -21,6 +21,8 @@ HOSTED = "review-sensei-github"
 HOSTED_MANIFEST = "packages/python/review-sensei-github/pyproject.toml"
 CALLED_SOURCE = "called-source"
 SIGNED_V6_BASELINE = "signed-v6-baseline"
+STABLE_PUBLISHED = "stable-published"
+SOURCE_ROOT = Path(__file__).resolve().parents[1]
 # Suites that exercise the hosted runtime also verify its exact version.
 HOSTED_SUITES = frozenset({"qualify", "operations", "operation_state", "lifecycle"})
 
@@ -48,6 +50,11 @@ class ReviewResourceContract(NamedTuple):
 
 
 _ORIGINAL_RELEASE = ReviewResourceContract(32, 120, 600)
+_CURRENT_RESOURCE_PROFILES = {
+    b"review-resource-profile:v1:deadline-1800\n": ReviewResourceContract(
+        64, 600, 1800
+    ),
+}
 # Independent expectations from the named release artifacts and called source.
 # Add an explicit entry when qualifying another artifact; do not extrapolate.
 REVIEW_RESOURCE_CONTRACTS = {
@@ -59,6 +66,7 @@ REVIEW_RESOURCE_CONTRACTS = {
     },
     CALLED_SOURCE: {"0.9.3": ReviewResourceContract(64, 600, 1800)},
     SIGNED_V6_BASELINE: {"0.9.3": ReviewResourceContract(64, 600, 900)},
+    STABLE_PUBLISHED: {},
 }
 
 
@@ -67,9 +75,24 @@ def expected_review_resources(version, *, wheel_source):
     try:
         return REVIEW_RESOURCE_CONTRACTS[wheel_source][version]
     except KeyError:
-        raise ValueError(
-            f"No review resource contract for {wheel_source} {version}"
-        ) from None
+        pass
+    if wheel_source in ("published", CALLED_SOURCE, STABLE_PUBLISHED):
+        # For new versions, require the exact checkout manifest and an
+        # independently reviewed, recognized profile. Never infer expectations
+        # from the installed wheel or fall back for a historical signed source.
+        try:
+            manifest = tomllib.loads((SOURCE_ROOT / "pyproject.toml").read_text())
+            profile = (
+                SOURCE_ROOT / "tests/published_cli/source-resource-profile.txt"
+            ).read_bytes()
+            if (
+                manifest["project"]["name"] == ENGINE
+                and manifest["project"]["version"] == version
+            ):
+                return _CURRENT_RESOURCE_PROFILES[profile]
+        except (OSError, KeyError, ValueError):
+            pass
+    raise ValueError(f"No review resource contract for {wheel_source} {version}")
 
 
 def add_resource_contract_arguments(parser):
@@ -398,10 +421,23 @@ def main():
     parser.add_argument("--expected-wheel-sha256", type=wheel_sha256)
     parser.add_argument("--expected-github-wheel-sha256", type=wheel_sha256)
     parser.add_argument("--historical-baseline", action="store_true")
+    parser.add_argument(
+        "--stable-published",
+        action="store_true",
+        help="Require the exact release checkout resource profile and both wheel digests.",
+    )
     args = parser.parse_args()
     try:
         suites = selected_suites(args.suite)
         mode, operation_script = qualification_mode(args, suites)
+        if args.stable_published:
+            if args.historical_baseline or not (
+                args.expected_wheel_sha256 and args.expected_github_wheel_sha256
+            ):
+                raise ValueError(
+                    "stable published qualification requires both wheel digests"
+                )
+            mode = STABLE_PUBLISHED
     except ValueError as error:
         parser.error(str(error))
     if args.output.exists():
@@ -463,12 +499,18 @@ def qualify_installed(
         )
     exit_code = 1
     try:
-        wheel_source = "published"
+        wheel_source = STABLE_PUBLISHED if mode == STABLE_PUBLISHED else "published"
         if workflow_source is not None:
             wheel_source = workflow_source.review_resource_wheel_source(env)
             version, github_version = workflow_source.versions(env)
             report.update(
                 requested_version=version, requested_github_version=github_version
+            )
+        if wheel_source == STABLE_PUBLISHED and not (
+            expected_wheel_sha256 and expected_github_wheel_sha256
+        ):
+            raise ValueError(
+                "stable published qualification requires both wheel digests"
             )
         resources = expected_review_resources(version, wheel_source=wheel_source)
         report["review_resource_wheel_source"] = wheel_source
