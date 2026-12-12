@@ -152,11 +152,11 @@ sibling or an explicitly requested whole reference stays pending if it
 cannot fit. Clean answers on separate fragments cannot settle that request.
 The model's `kind` label does not certify independence.
 
-Targeted discovery permits one scope correction for a denied request. If a
-response is not valid JSON, it can also request one format repair, in either
-order. These are not two retries for the same mistake. A second format error or
-second scope denial stops the batch. Schema or semantic failures do not
-qualify for the extra correction. All attempts still share the original
+Targeted discovery permits one scope correction for a denied request, and one
+format repair for invalid JSON or a line locator on a file-level comment, in
+either order. The format reasons share one slot: a second format error or scope
+denial stops the batch. Other schema or semantic failures do not qualify for the
+extra correction. All attempts still share the original
 structural-retry, provider-call, byte, and time budgets. Other lanes retain
 their single correction. If a targeted repair stops, the runner logs its
 validation reasons and the stop cause (including transport or budget stops),
