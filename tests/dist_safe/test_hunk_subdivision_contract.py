@@ -19,6 +19,10 @@ from packaging_guard import assert_distribution_import  # noqa: E402
 
 assert_distribution_import()
 
+# The default prompt window is 256 KiB, so fixtures exceed it to force subdivision.
+PROMPT_CEILING_BYTES = 262_144
+LARGE_HUNK_LINES = 1_000
+
 # Only transport/observation ports are injected. All planning, execution,
 # recovery, CLI parsing and normalization come from the installed distribution.
 CHILD = r"""
@@ -82,7 +86,7 @@ class InstalledHunkSubdivisionTests(unittest.TestCase):
     def run_cli(
         self,
         *,
-        lines=200,
+        lines=LARGE_HUNK_LINES,
         giant=False,
         calls=8,
         recovery=False,
@@ -99,7 +103,7 @@ class InstalledHunkSubdivisionTests(unittest.TestCase):
             for index in range(lines)
         ]
         if giant:
-            bodies[0] = "+" + "x" * 200_000 + "\n"
+            bodies[0] = "+" + "x" * 300_000 + "\n"
         diff = self.root / "change.patch"
         diff.write_bytes(
             (
@@ -181,9 +185,11 @@ class InstalledHunkSubdivisionTests(unittest.TestCase):
         calls = witness["calls"]
         self.assertGreater(len(calls), 1)
         self.assertLessEqual(len(calls), 8)
-        self.assertTrue(all(item["prompt_bytes"] <= 49_152 for item in calls))
+        self.assertTrue(
+            all(item["prompt_bytes"] <= PROMPT_CEILING_BYTES for item in calls)
+        )
         lines = [line for call in calls for line in call["added_lines"]]
-        self.assertEqual(sorted(lines), list(range(1, 201)))
+        self.assertEqual(sorted(lines), list(range(1, LARGE_HUNK_LINES + 1)))
         self.assertEqual(len(lines), len(set(lines)))
         # Select by content even if an unrelated stage executes beforehand.
         witness["plans"].insert(0, {"records": [], "unprocessed": []})
@@ -237,12 +243,15 @@ class InstalledHunkSubdivisionTests(unittest.TestCase):
                 self.assertGreater(len(witness["calls"]), 1)
                 self.assertLessEqual(len(witness["calls"]), 8)
                 self.assertTrue(
-                    all(call["prompt_bytes"] <= 49_152 for call in witness["calls"])
+                    all(
+                        call["prompt_bytes"] <= PROMPT_CEILING_BYTES
+                        for call in witness["calls"]
+                    )
                 )
                 observed = [
                     line for call in witness["calls"] for line in call["added_lines"]
                 ]
-                self.assertEqual(sorted(observed), list(range(1, 201)))
+                self.assertEqual(sorted(observed), list(range(1, LARGE_HUNK_LINES + 1)))
                 self.assertEqual(len(observed), len(set(observed)))
                 diff = (self.root / "change.patch").read_bytes()
                 hunk = diff.split(b"\n", 3)[3]
@@ -288,7 +297,7 @@ class InstalledHunkSubdivisionTests(unittest.TestCase):
         self.assertTrue(
             any(
                 record["fragment"]["body_end"] - record["fragment"]["body_start"]
-                == 200_002
+                == 300_002
                 for record in records
             )
         )
