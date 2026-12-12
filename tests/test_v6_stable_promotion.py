@@ -203,6 +203,9 @@ class StablePromotionTests(unittest.TestCase):
 
     def git(self, root, *args):
         if args[0] == "rev-parse":
+            if args[-1] == "FETCH_HEAD^{commit}":
+                self.assertTrue(root.name.startswith("stable-signing-"))
+                return SOURCE
             return MAIN if root == marshal.ROOT else SOURCE
         if args[0] == "rev-list":
             self.assertIn("--first-parent", args)
@@ -242,12 +245,40 @@ class StablePromotionTests(unittest.TestCase):
     def mock_sign(self, checkout, source, selected, *identity, signing_secrets):
         for name in signing_secrets:
             self.assertNotIn(name, os.environ)
+        self.assertTrue(checkout.name.startswith("stable-signing-"))
         self.assertEqual(source, SOURCE)
         self.assertEqual([tag for tag, _ in selected], ["v6-stable"])
         yield {}, [(marshal.TAG, OBJECT)]
 
     def intercept(self, args, **kwargs):
-        if args[0] == "bash":
+        if args[0] == "git" and "worktree" in args:
+            self.assertEqual(
+                args[1:7],
+                [
+                    "-C",
+                    str(marshal.ROOT),
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "worktree",
+                    "add",
+                ],
+            )
+            self.assertEqual(args[-1], SOURCE)
+            self.assertEqual(Path(args[-2]).name, "release-source")
+        elif args[:2] == ["git", "init"]:
+            self.assertEqual(args[2:4], ["--bare", "--template="])
+        elif args[0] == "git" and "fetch" in args:
+            self.assertEqual(
+                args[-5:],
+                [
+                    "fetch",
+                    "--no-tags",
+                    "--no-recurse-submodules",
+                    str(marshal.ROOT),
+                    SOURCE,
+                ],
+            )
+        elif args[0] == "bash":
             destination = Path(args[-1])
             destination.mkdir()
             (destination / "publication.json").write_text(json.dumps(self.receipt))
@@ -259,7 +290,7 @@ class StablePromotionTests(unittest.TestCase):
         elif "--stable-published" in args:
             self.assertEqual(
                 args[3],
-                str(marshal.ROOT / "release-source/scripts/qualify_published_cli.py"),
+                str(kwargs["cwd"] / "scripts/qualify_published_cli.py"),
             )
             self.assertEqual(args[args.index("--expected-wheel-sha256") + 1], CORE_HASH)
             self.assertEqual(
@@ -401,6 +432,20 @@ class StablePromotionTests(unittest.TestCase):
         marshal.push_once(self.temp, OBJECT, plan.previous, {})
         self.assertEqual(self.pushed[0][-3], "--force-with-lease=refs/tags/v6-stable:")
 
+    def test_unqualified_release_never_materializes_or_runs_release_files(self):
+        self.latest = MAIN
+        self.command("preflight", 1)
+        self.process.assert_not_called()
+        self.signer.assert_not_called()
+
+    def test_signing_rejects_prepared_source_as_its_working_tree(self):
+        binding = marshal.digest(marshal.snapshot(self.plan, self.plan.runs))
+        with self.assertRaisesRegex(marshal.Hold, "protected main checkout"):
+            marshal.promote(
+                self.plan, self.temp, binding, token="write-only", signing={}
+            )
+        self.signer.assert_not_called()
+
     def test_incomplete_installed_suite_is_not_an_admission(self):
         self.bad_summary["excluded_suites"] = ["lifecycle"]
         self.command("preflight", 1)
@@ -453,7 +498,7 @@ class StablePromotionTests(unittest.TestCase):
             self.assertRaises(marshal.Hold),
         ):
             marshal.promote(
-                self.plan, self.temp, binding, token="write-only", signing={}
+                self.plan, marshal.ROOT, binding, token="write-only", signing={}
             )
         with self.assertRaises(marshal.Hold):
             marshal.promote(self.plan, self.temp, "", token="write-only", signing={})
@@ -461,7 +506,7 @@ class StablePromotionTests(unittest.TestCase):
         self.ci.side_effect = [{"id": 4, "run_attempt": 2}, {"id": 4, "run_attempt": 3}]
         with self.assertRaises(marshal.Hold):
             marshal.promote(
-                self.plan, self.temp, binding, token="write-only", signing={}
+                self.plan, marshal.ROOT, binding, token="write-only", signing={}
             )
         self.signer.assert_called_once()
         self.assertFalse(self.pushed)
@@ -473,7 +518,7 @@ class StablePromotionTests(unittest.TestCase):
         ] += 1
         with self.assertRaises(marshal.Hold):
             marshal.promote(
-                self.plan, self.temp, binding, token="write-only", signing={}
+                self.plan, marshal.ROOT, binding, token="write-only", signing={}
             )
         self.artifact.assert_not_called()
         self.signer.assert_not_called()
@@ -519,7 +564,11 @@ class StablePromotionTests(unittest.TestCase):
         self.assertIn("inputs.promote && needs.preflight.result == 'success'", sign)
         self.assertIn("github.triggering_actor == 'malsabbagh'", sign)
         self.assertIn("environment: release-docs-main", sign)
-        self.assertIn("fetch-tags: false", sign)
+        self.assertNotIn("ref: ${{ inputs.source_sha }}", text)
+        self.assertEqual(sign.count("uses: actions/checkout@"), 1)
+        self.assertIn("ref: ${{ github.sha }}", sign)
+        self.assertIn("--no-cache-dir", before)
+        self.assertNotIn("actions/cache", text)
         self.assertNotIn("download-artifact", sign)
         self.assertNotIn("pip install", sign)
         self.assertIn("needs: [preflight, sign]", after)

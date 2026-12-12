@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -305,11 +306,36 @@ def verify_live(plan, runs, receipt, *, promoted=None):
     return before
 
 
-def preflight(plan, checkout, directory):
+def materialize_release(plan, directory):
+    # Resolve both signed tags and the latest first-parent preparation using
+    # protected main before putting any release files on disk.
+    prepared = resolve(plan)
+    checkout = directory / "release-source"
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(ROOT),
+            "-c",
+            "core.hooksPath=/dev/null",
+            "worktree",
+            "add",
+            "--detach",
+            str(checkout),
+            plan.source,
+        ],
+        check=True,
+        capture_output=True,
+    )
+    if prepared != prep.verify_commit(checkout, plan.source):
+        raise Hold("signed source does not match the reviewed preparation")
+    return checkout
+
+
+def preflight(plan, directory):
     current_main(plan)
     lease(plan)
-    if resolve(plan) != prep.verify_commit(checkout, plan.source):
-        raise Hold("signed source does not match the reviewed preparation")
+    checkout = materialize_release(plan, directory)
     # These scripts run only in the read-only job, from the signed release.
     wheels = directory / "wheels"
     runtime = directory / "runtime"
@@ -408,15 +434,44 @@ def push_once(root, obj, old, env):
         pass
 
 
+def init_signing_repo(checkout, source, directory):
+    # Full protected-main history is needed for authorization, but its local
+    # tag refs must not collide with the new annotation. Import one object into
+    # a fresh bare repository; no release tree, templates or tags are loaded.
+    subprocess.run(
+        ["git", "init", "--bare", "--template=", str(directory)],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(directory),
+            "-c",
+            "core.hooksPath=/dev/null",
+            "fetch",
+            "--no-tags",
+            "--no-recurse-submodules",
+            str(checkout),
+            source,
+        ],
+        check=True,
+        capture_output=True,
+    )
+    if git(directory, "rev-parse", "--verify", "FETCH_HEAD^{commit}") != source:
+        raise Hold("signing repository did not receive the authorized commit")
+
+
 def promote(plan, checkout, admission, *, token, signing):
     if os.environ.get("PROMOTE") != "true" or not publication.DIGEST.fullmatch(
         admission
     ):
         raise Hold("explicit promotion and a successful read-only gate are required")
-    if git(checkout, "rev-parse", "HEAD") != plan.source or git(
+    if git(checkout, "rev-parse", "HEAD") != plan.main or git(
         checkout, "remote", "get-url", "origin"
     ).removesuffix(".git") != ORIGIN.removesuffix(".git"):
-        raise Hold("wrong signing checkout")
+        raise Hold("signing requires only the protected main checkout")
     fingerprint, email = signer.signing_identity()
 
     def authorize():
@@ -437,24 +492,29 @@ def promote(plan, checkout, admission, *, token, signing):
 
     authorize()
     message = f"ReviewSensei {TAG} {plan.release} {plan.source}\nAdmission SHA256: {admission}\nPrevious object: {plan.previous}"
-    with signer.local_signed_tags(
-        checkout,
-        plan.source,
-        [(TAG, message)],
-        fingerprint,
-        email,
-        signing_secrets=signing,
-    ) as (child_env, tags):
-        if len(tags) != 1 or tags[0][0] != TAG:
-            raise Hold("unexpected signed channel")
-        obj = sha(tags[0][1])
-        authorize()
-        push_once(checkout, obj, plan.previous, {**child_env, "GH_TOKEN": token})
-        if signed_identity(docs.api, TAG) != (obj, plan.source):
-            raise Hold(
-                "unconfirmed signed stable object; reconcile before any further write"
+    with tempfile.TemporaryDirectory(prefix="stable-signing-") as temp:
+        signing_repo = Path(temp)
+        init_signing_repo(checkout, plan.source, signing_repo)
+        with signer.local_signed_tags(
+            signing_repo,
+            plan.source,
+            [(TAG, message)],
+            fingerprint,
+            email,
+            signing_secrets=signing,
+        ) as (child_env, tags):
+            if len(tags) != 1 or tags[0][0] != TAG:
+                raise Hold("unexpected signed channel")
+            obj = sha(tags[0][1])
+            authorize()
+            push_once(
+                signing_repo, obj, plan.previous, {**child_env, "GH_TOKEN": token}
             )
-        confirmed = datetime.now(timezone.utc).isoformat()
+            if signed_identity(docs.api, TAG) != (obj, plan.source):
+                raise Hold(
+                    "unconfirmed signed stable object; reconcile before any further write"
+                )
+            confirmed = datetime.now(timezone.utc).isoformat()
     return {
         "object": obj,
         "confirmed": confirmed,
@@ -513,19 +573,16 @@ def main():
             if not token or not all(signing.values()):
                 raise Hold("missing dedicated signing credentials")
         plan = intent(env)
-        checkout = ROOT / "release-source"
         directory = Path(env["RUNNER_TEMP"]) / "stable-marshal"
         directory.mkdir()
         if args.operation == "preflight":
-            result = preflight(plan, checkout, directory)
+            result = preflight(plan, directory)
             outputs = {
                 "admission": digest(result),
                 "pair": digest(result["publication"]),
             }
         elif args.operation == "promote":
-            result = promote(
-                plan, checkout, env["ADMISSION"], token=token, signing=signing
-            )
+            result = promote(plan, ROOT, env["ADMISSION"], token=token, signing=signing)
             outputs = {"object": result["object"], "confirmed": result["confirmed"]}
         else:
             result = smoke(

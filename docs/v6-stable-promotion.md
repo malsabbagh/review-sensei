@@ -55,8 +55,12 @@ CLI summary. After separate authorization, dispatch a **new** run with the
 same checked inputs and `promote=true`. This repeats all proof; it never
 accepts an uploaded receipt or a dry-run ID as authority.
 
-Only the main-only signing job uses the existing Release Marshal App and key.
-It runs reviewed main code, not release scripts. Before the one fixed-target
+Preflight validates the latest protected-main preparation and both immutable
+signed tags before materializing the release in an isolated worktree. It does
+not set up a shared dependency cache. The signing job checks out only the
+reviewed main workflow commit. It uses the existing Release Marshal App and key
+to sign the authorized Git object in a fresh bare repository, never to run
+release scripts or build dependencies. Before the one fixed-target
 leased push it rechecks public identities against the read-only admission,
 including current main, signed tags, both publishers, the latest PR runs and
 native verdicts. The annotation records the admission SHA-256 and prior object.
