@@ -17,7 +17,7 @@ from urllib.request import (
 
 import certifi
 
-from ..errors import ProviderError, ReviewInputError
+from ..errors import ProviderError, ProviderHTTPRejected, ReviewInputError
 from ..models import ProviderRequest, ProviderResponse
 from ..request_packing import EncodedRequest, consume_transport, primary_adapter
 from ..validation import validate_bounded_text
@@ -284,12 +284,14 @@ class OllamaProvider:
             method="POST",
         )
 
+        opened = False
         try:
             if self._opener is urlopen:
                 assert self._safe_opener is not None
                 response_ctx = self._safe_opener.open(http_request, timeout=timeout)
             else:
                 response_ctx = self._call_custom_opener(http_request, timeout=timeout)
+            opened = True
             with response_ctx as response:
                 body = read_bounded_body(
                     response,
@@ -298,7 +300,8 @@ class OllamaProvider:
                 )
         except HTTPError as exc:
             transient = exc.code == 429 or 500 <= exc.code < 600
-            raise ProviderError(
+            failure = ProviderError if opened else ProviderHTTPRejected
+            raise failure(
                 f"Ollama request failed with HTTP {exc.code}",
                 transient=transient,
                 retry_after_seconds=parse_retry_after_seconds(exc),

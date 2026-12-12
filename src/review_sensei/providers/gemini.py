@@ -12,7 +12,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 import certifi
 
 from ..decision_provider import canonical
-from ..errors import ProviderError, ReviewInputError
+from ..errors import ProviderError, ProviderHTTPRejected, ReviewInputError
 from ..models import ProviderRequest, ProviderResponse, ProviderTokenUsage
 from ..request_packing import EncodedRequest, consume_transport, primary_adapter
 from ..review_decision_contract import strict_json
@@ -77,8 +77,11 @@ class GeminiAPI:
             headers={"Content-Type": "application/json", "x-goog-api-key": self._key},
             method="POST",
         )
+        opened = False
         try:
-            with self._opener.open(request, timeout=timeout) as response:
+            response_ctx = self._opener.open(request, timeout=timeout)
+            opened = True
+            with response_ctx as response:
                 if response.status != 200:
                     raise ProviderError("Gemini HTTP response was unsuccessful")
                 raw = read_bounded_body(response, maximum, label="Gemini response")
@@ -87,7 +90,8 @@ class GeminiAPI:
                 return raw.decode("utf-8", errors="strict")
         except HTTPError as exc:
             exc.close()
-            raise ProviderError(
+            failure = ProviderError if opened else ProviderHTTPRejected
+            raise failure(
                 f"Gemini request failed with HTTP {exc.code}",
                 transient=exc.code == 429 or 500 <= exc.code < 600,
                 retry_after_seconds=parse_retry_after_seconds(exc),
