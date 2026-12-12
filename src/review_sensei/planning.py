@@ -198,6 +198,7 @@ class PromptOverflowDetail:
     hunk_indexes: tuple[int, ...] = ()
     hunk_ranges: tuple[HunkLineRange, ...] = ()
     subdivision_stop_reason: str | None = None
+    wire_bytes: int | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -205,6 +206,7 @@ class PromptOverflowDetail:
             "reason": self.reason,
             "prompt_ceiling_bytes": self.prompt_ceiling_bytes,
             "rendered_prompt_bytes": self.rendered_prompt_bytes,
+            **({"wire_bytes": self.wire_bytes} if self.wire_bytes is not None else {}),
             "over_budget_bytes": self.over_budget_bytes,
             "mandatory_doc_bytes": self.mandatory_doc_bytes,
             "mandatory_doc_paths": list(self.mandatory_doc_paths),
@@ -466,6 +468,7 @@ def plan_work(
             reason=reason,
             prompt_ceiling_bytes=ceiling,
             rendered_prompt_bytes=rendered,
+            wire_bytes=overflow.wire_bytes if overflow is not None else None,
             over_budget_bytes=over_budget,
             mandatory_doc_bytes=mandatory_doc_bytes,
             mandatory_doc_paths=mandatory_doc_paths,

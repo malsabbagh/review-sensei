@@ -229,6 +229,17 @@ class WorkRecoveryStore:
         admitted = self._load(plan, tracker, budgets, decode, request_digests)
         return admitted[0] if admitted is not None else None
 
+    def has_plan_artifact(self, plan: ReviewWorkPlan) -> bool:
+        """Layout hint only. The executor must still authenticate the admission."""
+        self._validate_directory()
+        try:
+            (self.directory / (plan.plan_id + ".json")).lstat()
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise ReviewInputError("cannot identify prior work layout") from exc
+        return True
+
     def load_admission(
         self,
         plan: ReviewWorkPlan,

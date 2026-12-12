@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING
@@ -46,6 +47,7 @@ from .outcomes import ResourceBudgetTracker
 from .planning import (
     MAX_RELATED_PATHS,
     PromptOverflowDetail,
+    ReviewWorkPlan,
     WorkBatch,
     WorkRequirement,
     _bounded_scope_manifest,
@@ -153,6 +155,7 @@ def _render_stage_request(
     scope_note: str,
     suffix: str,
     correction: str,
+    compact_bridge: bool = False,
     before_probe: Callable[[], None] | None = None,
 ) -> tuple[ProviderRequest, PromptContextAdmission]:
     correction_tail = "\n\n" + correction
@@ -172,22 +175,31 @@ def _render_stage_request(
             max_output_tokens=budgets.max_output_tokens,
         )
 
+    wire_bytes: int | None = None
+    wire_limit = min(prompt_ceiling, window)
+    compact_attempt = False
+    can_compact = False
+
     def fits(prompt: str) -> bool:
+        nonlocal wire_bytes, can_compact
         corrected = prompt + correction_tail
         if not budgets.fits_prompt(corrected, output_tokens=budgets.max_output_tokens):
+            if not compact_attempt:
+                wire_bytes = None
+                can_compact = len(corrected.encode("utf-8")) > prompt_ceiling
             return False
-        return (
-            not budgets.primary_wire_admission
-            or probe_primary_wire(
-                provider, prepare(corrected), window=min(prompt_ceiling, window)
-            )[0]
+        if not budgets.primary_wire_admission:
+            return True
+        allowed, encoded = probe_primary_wire(
+            provider, prepare(corrected), window=wire_limit
         )
+        if not compact_attempt:
+            wire_bytes = len(encoded.body) if encoded is not None else None
+            can_compact = wire_bytes is not None and wire_bytes > wire_limit
+        return allowed
 
-    admission = admit_prompt_context(
-        request,
-        active_category_ids=tuple(category.id for category in categories),
-        changed_paths=review_paths,
-        render=lambda selected: (
+    def render(selected: ReviewRequest, *, compact: bool = False) -> str:
+        return (
             service._format_prompt(
                 stage,
                 selected,
@@ -197,16 +209,39 @@ def _render_stage_request(
                 related_paths=related_paths,
                 max_prompt_bytes=max(0, budgets.batch_prompt_bytes - frame_bytes),
                 analysis=analysis,
+                compact_context=compact,
             )
             + scope_note
             + suffix
-        ),
-        fits=fits,
-        before_probe=before_probe,
-        prompt_ceiling_bytes=prompt_ceiling,
-        extra_prompt_bytes=correction_bytes,
-        clamped_by_legacy_48k=clamped,
-    )
+        )
+
+    def compact_render(selected: ReviewRequest) -> str | None:
+        nonlocal compact_attempt
+        compact_attempt = True
+        # Unknown/failed encoding is not evidence of a size overrun.
+        return render(selected, compact=True) if can_compact else None
+
+    try:
+        admission = admit_prompt_context(
+            request,
+            active_category_ids=tuple(category.id for category in categories),
+            changed_paths=review_paths,
+            render=render,
+            compact_render=compact_render
+            if compact_bridge and budgets.primary_wire_admission
+            else None,
+            fits=fits,
+            before_probe=before_probe,
+            prompt_ceiling_bytes=prompt_ceiling,
+            extra_prompt_bytes=correction_bytes,
+            clamped_by_legacy_48k=clamped,
+        )
+    except PromptContextOverflow as exc:
+        if wire_bytes is not None and wire_bytes > wire_limit:
+            exc.wire_bytes = wire_bytes
+            exc.prompt_ceiling_bytes = wire_limit
+            exc.over_budget_bytes = wire_bytes - wire_limit
+        raise
     return prepare(admission.prompt), admission
 
 
@@ -773,6 +808,8 @@ def discover(
             value = admission.diagnostic_document()
             return {"stage": stage.name, "batch_id": batch.batch_id, **value}
 
+        compact_bridge = False
+
         def render(batch: WorkBatch) -> ProviderRequest:
             # All metadata/documents and JSON escaping are included before
             # admission. ReviewRequest also revalidates line/file/hunk limits.
@@ -856,6 +893,10 @@ def discover(
                 scope_note=scope_note,
                 suffix=active_suffix,
                 correction=active_correction,
+                # Let ordinary packing split independent scopes first.
+                compact_bridge=compact_bridge
+                and is_bridge
+                and len(batch.requirements) == 1,
                 before_probe=check_deadline,
             )
             if len(admissions) >= 8:
@@ -1298,20 +1339,59 @@ def discover(
                     tuple(bridge_records.values()),
                     analysis.enumeration_complete,
                 )
-                bridge_plan = plan_work(
-                    "discovery",
-                    bridge_bundle,
-                    bridge_requirements,
-                    budgets=budgets,
-                    render=render,
-                    correction=bridge_correction,
-                    max_batches=bridge_limit
-                    if targeted is not None
-                    else DEFAULT_TOTAL_WORK_MAX_CHUNKS,
-                    authority_digest=plan.plan_id
-                    if targeted is not None
-                    else plan.authority_digest,
-                )
+
+                def plan_bridge() -> ReviewWorkPlan:
+                    return plan_work(
+                        "discovery",
+                        bridge_bundle,
+                        bridge_requirements,
+                        budgets=budgets,
+                        render=render,
+                        correction=bridge_correction,
+                        max_batches=bridge_limit
+                        if targeted is not None
+                        else DEFAULT_TOTAL_WORK_MAX_CHUNKS,
+                        authority_digest=plan.plan_id
+                        if targeted is not None
+                        else plan.authority_digest,
+                    )
+
+                # A pre-upgrade diagnostic receipt can contain paid sibling
+                # calls and a terminal oversized scope. Locate that original
+                # layout first; execute_plan still authenticates every byte.
+                recovering = recovery is not None and recovery.enabled
+                compact_bridge = not recovering
+                bridge_plan = plan_bridge()
+                if (
+                    recovering
+                    and recovery is not None
+                    and targeted is not None
+                    and budgets.primary_wire_admission
+                    and bridge_plan.unprocessed_diagnostics
+                    and not recovery.has_plan_artifact(bridge_plan)
+                ):
+                    compact_bridge = True
+                    bridge_plan = plan_bridge()
+                if targeted is not None and bridge_plan.unprocessed_diagnostics:
+                    # The hosted runner retains a reason code, not the prompt
+                    # or requested paths. Log one bounded, numeric observation.
+                    worst = max(
+                        bridge_plan.unprocessed_diagnostics,
+                        key=lambda d: d.over_budget_bytes or 0,
+                    )
+                    logging.getLogger(__name__).warning(
+                        "review-sensei: evidence_overflow %s",
+                        json.dumps(
+                            {
+                                "limit_bytes": worst.prompt_ceiling_bytes,
+                                "prompt_bytes": worst.rendered_prompt_bytes,
+                                "wire_bytes": worst.wire_bytes,
+                                "over_budget_bytes": worst.over_budget_bytes or None,
+                            },
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        ),
+                    )
                 # Different requests can form separate batches. One relationship
                 # needs all of its required evidence before it can be assessed.
                 if targeted is not None and remaining_chunks is not None:
@@ -1574,6 +1654,8 @@ def discover(
         if (
             primary.rendered_prompt_bytes is not None
             and primary.prompt_ceiling_bytes is not None
+            and (primary.wire_bytes or primary.rendered_prompt_bytes)
+            > primary.prompt_ceiling_bytes
         ):
             overage = (
                 primary.over_budget_bytes
@@ -1589,8 +1671,11 @@ def discover(
                 budget_parts.append(f"framing {primary.framing_bytes} bytes")
             if primary.clamped_by_legacy_48k:
                 budget_parts.append("legacy 48 KiB ceiling")
+            observed = f"rendered {primary.rendered_prompt_bytes} bytes"
+            if primary.wire_bytes is not None:
+                observed += f", wire {primary.wire_bytes} bytes"
             line = (
-                f"\nPrompt budget overflow: rendered {primary.rendered_prompt_bytes} bytes "
+                f"\nPrompt budget overflow: {observed} "
                 f"> {primary.prompt_ceiling_bytes}-byte ceiling ({'; '.join(budget_parts)})."
             )
             if len((refusal_summary + line).encode("utf-8")) <= max_refusal_bytes:
