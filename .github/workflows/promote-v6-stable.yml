@@ -94,7 +94,8 @@ jobs:
         id: gate
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python scripts/promote_v6_stable.py preflight
+          RELEASE_SOURCE_DIR: ${{ github.workspace }}/release-source
+        run: python "${{ github.workspace }}/scripts/promote_v6_stable.py" preflight
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: stable-admission-${{ github.run_id }}
