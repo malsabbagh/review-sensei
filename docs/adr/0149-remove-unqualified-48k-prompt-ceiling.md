@@ -4,7 +4,7 @@ Status: Proposed
 Date: 2026-12-12
 Decision owner: ReviewSensei maintainers
 Related issue: none; user-directed follow-up to the PR #692 review hold
-Related PR: pending
+Related PR: #726, #727
 Amends: [ADR 0067](0067-shared-review-work-mechanics.md),
 [ADR 0137](0137-operational-limits-title-policy-and-quota-boundaries.md) and
 [ADR 0147](0147-serialized-review-request-admission.md).
@@ -40,6 +40,13 @@ every built-in per-request prompt ceiling:
 - Conversation replies, legacy human assessment, hosted reply reassessment
   (`MAX_REASSESSMENT_PROMPT_BYTES`) and prior-finding verification
   (`MAX_VERIFICATION_PROMPT_BYTES`) use `MIN_PROMPT_BYTES`.
+- `ReviewWorkBudgets.batch_diff_bytes` defaults to `MIN_PROMPT_BYTES`. An
+  explicit value remains an operator choice from 1 byte up to the 1 MiB diff
+  ceiling.
+- The primary diff partition's built-in byte cap
+  (`DEFAULT_PRIMARY_BATCH_MAX_BYTES`) is `MIN_PROMPT_BYTES`, so the default
+  prompt window, not a smaller raw-diff cap, decides where a batch ends. A
+  configured prompt target above 256 KiB does not raise this cap.
 - Qualified capabilities still intersect the ceiling with native context
   headroom; a qualified model window is a measured limit, not a configured one.
 
@@ -47,7 +54,8 @@ every built-in per-request prompt ceiling:
 The `clamped_by_legacy_48k` overflow diagnostic and the
 `legacy_unqualified_prompt_bytes` G09 boundary contract are removed.
 
-Unchanged: every other G09 boundary, the never-truncate rule and the atomic
+Unchanged: every other G09 boundary, including the 1 MiB per-request diff
+ceiling, the never-truncate rule and the atomic
 relationship rule (an overflow above the new ceiling still stays pending);
 response and output caps; total prompt/output budgets; exact wire admission and
 adapter `max_wire_input_bytes` limits.

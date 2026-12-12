@@ -61,6 +61,26 @@ class ReviewWorkBudgetTests(unittest.TestCase):
         self.assertEqual(unified.advanced.review_work.mode, "unified")
         self.assertEqual(unified.advanced.review_work.batch_diff_bytes, 65536)
 
+    def test_yaml_diff_target_preserves_defaults_and_smaller_explicit_caps(self):
+        self.assertEqual(ReviewWorkBudgets().batch_diff_bytes, 262_144)
+        for override, expected in (
+            (None, 262_144),
+            (262_144, 262_144),
+            (65_536, 65_536),
+        ):
+            with self.subTest(override=override):
+                text = "schema: 1\nadvanced:\n  review_work:\n    mode: unified\n"
+                if override is not None:
+                    text += f"    batch_diff_bytes: {override}\n"
+                budgets = parse_configuration_text(text).advanced.review_work
+                self.assertEqual(budgets.batch_diff_bytes, expected)
+                effective = budgets.effective(
+                    limits=ReviewLimits(),
+                    resource=ResourceBudget.create(),
+                    mode="discovery",
+                )
+                self.assertEqual(effective.batch_diff_bytes, expected)
+
     def test_unknown_provider_uses_configured_reassessment_prompt_target(self):
         budgets = ReviewWorkBudgets(mode="unified")
         effective = budgets.effective(

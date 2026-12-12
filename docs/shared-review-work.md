@@ -21,7 +21,7 @@ schema: 1
 advanced:
   review_work:
     mode: unified
-    batch_diff_bytes: 131072
+    batch_diff_bytes: 262144
     batch_prompt_bytes: 262144
     max_total_prompt_bytes: 2097152
     max_total_output_bytes: 1048576
@@ -30,17 +30,17 @@ advanced:
 ```
 
 The YAML values are preferred targets intersected with public, resource and
-provider bounds. 128 KiB of diff is not a 128k-token model context window.
+provider bounds. 256 KiB of diff is not a 256k-token model context window.
 Unknown providers receive up to the configured prompt target, 256 KiB by
 default ([ADR 0149](adr/0149-remove-unqualified-48k-prompt-ceiling.md));
 reassessment responses remain at most 16 KiB. JSON escaping, finding text, instructions and
 correction reserve count toward admission. A trusted library integration may
 pass `ProviderCapabilities` after qualifying an exact provider/model and the
 UTF-8-byte token upper bound, framing, output reservation and safety margin.
-The CLI does not accept a self-declared qualification from YAML or a PR: larger
-prompt admission requires trusted library-supplied capabilities for the exact
-provider/model. This change qualifies no production model or hosted routing
-profile.
+Operators can set a larger prompt target within the resource and public limits.
+Only a trusted library integration can supply qualified provider limits, which
+can further reduce the effective window. YAML and PR content cannot qualify a
+provider or model.
 
 The shared run envelope defaults to eight actual provider dispatches, two
 transport retries, two structural retries and 600 seconds. Failed dispatches

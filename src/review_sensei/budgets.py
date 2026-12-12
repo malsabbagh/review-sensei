@@ -275,7 +275,7 @@ class ReviewWorkBudgets:
     """Opt-in targets intersected with existing public and run ceilings."""
 
     mode: str = "legacy"
-    batch_diff_bytes: int = 128 * 1024
+    batch_diff_bytes: int = MIN_PROMPT_BYTES
     batch_prompt_bytes: int = MIN_PROMPT_BYTES
     max_total_prompt_bytes: int = MAX_TOTAL_PROMPT_BYTES
     max_total_output_bytes: int = MAX_TOTAL_OUTPUT_BYTES
