@@ -881,9 +881,8 @@ def discover(
             is_bridge = targeted is not None and bool(requested)
             active_correction = _PROVIDER_OUTPUT_CORRECTION if is_bridge else correction
             active_suffix = (
-                "\nThis is the final context wave: omit context_requests, and report "
-                "findings only on the assigned reference path(s) (never on sibling "
-                "context diff paths).\n"
+                "\nThis is the final context wave: report findings only on the "
+                "assigned reference path(s) (never on sibling context diff paths).\n"
                 if is_bridge
                 else suffix
             )
