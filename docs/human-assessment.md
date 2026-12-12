@@ -39,7 +39,7 @@ The full published human inventory and every other approval blocker remain.
 Admission counts original UTF-8 bytes without trimming or clipping. A 32,769-byte
 source is refused before inference. Admission alone does not guarantee a model
 call: JSON escaping, complete current patches and framing still have to fit the
-48 KiB reassessment prompt. The 4 KiB model reply-body ceiling, response/token
+256 KiB reassessment prompt. The 4 KiB model reply-body ceiling, response/token
 ceilings, total execution budget and source/head/authorization fences are unchanged.
 
 ## Read the pending receipt

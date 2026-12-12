@@ -4,7 +4,11 @@ import json
 import unittest
 from dataclasses import replace
 
-from review_sensei.budgets import ProviderCapabilities, ReviewWorkBudgets
+from review_sensei.budgets import (
+    MIN_PROMPT_BYTES,
+    ProviderCapabilities,
+    ReviewWorkBudgets,
+)
 from review_sensei.configuration import parse_configuration_text
 from review_sensei.errors import ProviderError, ReviewFormatError, ReviewInputError
 from review_sensei.evidence import EvidenceBundle, EvidenceRecord, EvidenceSnapshot
@@ -57,12 +61,12 @@ class ReviewWorkBudgetTests(unittest.TestCase):
         self.assertEqual(unified.advanced.review_work.mode, "unified")
         self.assertEqual(unified.advanced.review_work.batch_diff_bytes, 65536)
 
-    def test_unknown_provider_does_not_expand_reassessment_prompt(self):
+    def test_unknown_provider_uses_configured_reassessment_prompt_target(self):
         budgets = ReviewWorkBudgets(mode="unified")
         effective = budgets.effective(
             limits=ReviewLimits(), resource=ResourceBudget.create(), mode="reassessment"
         )
-        self.assertEqual(effective.batch_prompt_bytes, 48 * 1024)
+        self.assertEqual(effective.batch_prompt_bytes, MIN_PROMPT_BYTES)
         self.assertEqual(effective.batch_output_bytes, 16 * 1024)
         self.assertFalse(effective.provider_qualified)
 
@@ -891,7 +895,7 @@ class UnifiedAdaptersTests(unittest.TestCase):
     def test_cross_file_groups_remain_pending_on_actual_diff_or_prompt_overflow(self):
         for limit in ("diff", "prompt"):
             with self.subTest(limit=limit):
-                size = 100 if limit == "diff" else 8000
+                size = 100 if limit == "diff" else 40000
                 pending, bundle = self.fixture((size,) * 8)
                 finding = replace(
                     pending.findings[0],
@@ -899,7 +903,7 @@ class UnifiedAdaptersTests(unittest.TestCase):
                 )
                 pending = PendingHumanReview(pending.base_sha, (finding,))
                 work_budgets = ReviewWorkBudgets(
-                    mode="unified", batch_diff_bytes=512 if limit == "diff" else 131072
+                    mode="unified", batch_diff_bytes=512 if limit == "diff" else 524288
                 )
                 diff_bytes = len(
                     "\n".join(
@@ -909,9 +913,9 @@ class UnifiedAdaptersTests(unittest.TestCase):
                 )
                 if limit == "diff":
                     self.assertGreater(diff_bytes, work_budgets.batch_diff_bytes)
-                    self.assertLess(diff_bytes, 48 * 1024)
+                    self.assertLess(diff_bytes, MIN_PROMPT_BYTES)
                 else:
-                    self.assertGreater(diff_bytes, 48 * 1024)
+                    self.assertGreater(diff_bytes, MIN_PROMPT_BYTES)
                     self.assertLess(diff_bytes, work_budgets.batch_diff_bytes)
                 self.assertTrue(all(record.complete for record in bundle.records))
                 provider = AssessingProvider()
@@ -1115,7 +1119,7 @@ class UnifiedAdaptersTests(unittest.TestCase):
                 self.assertFalse(pending.apply(run.reply.decisions).pending)
                 self.assertTrue(
                     all(
-                        len(call.prompt.encode()) <= 48 * 1024
+                        len(call.prompt.encode()) <= MIN_PROMPT_BYTES
                         for call in provider.calls
                     )
                 )
@@ -1125,7 +1129,7 @@ class UnifiedAdaptersTests(unittest.TestCase):
                     )
 
     def test_oversized_single_file_does_not_clear_that_finding(self):
-        pending, bundle = self.fixture((80000, 500))
+        pending, bundle = self.fixture((300000, 500))
         provider = AssessingProvider()
         run = reassess(
             provider=provider,

@@ -22,7 +22,7 @@ advanced:
   review_work:
     mode: unified
     batch_diff_bytes: 131072
-    batch_prompt_bytes: 262144  # Preferred target; unqualified CLI admission is 48 KiB.
+    batch_prompt_bytes: 262144
     max_total_prompt_bytes: 2097152
     max_total_output_bytes: 1048576
   resources:
@@ -31,8 +31,9 @@ advanced:
 
 The YAML values are preferred targets intersected with public, resource and
 provider bounds. 128 KiB of diff is not a 128k-token model context window.
-Unknown providers retain at most 48 KiB of serialized work prompt; reassessment
-responses remain at most 16 KiB. JSON escaping, finding text, instructions and
+Unknown providers receive up to the configured prompt target, 256 KiB by
+default ([ADR 0149](adr/0149-remove-unqualified-48k-prompt-ceiling.md));
+reassessment responses remain at most 16 KiB. JSON escaping, finding text, instructions and
 correction reserve count toward admission. A trusted library integration may
 pass `ProviderCapabilities` after qualifying an exact provider/model and the
 UTF-8-byte token upper bound, framing, output reservation and safety margin.

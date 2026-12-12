@@ -12,7 +12,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from review_sensei.budgets import MAX_TOTAL_OUTPUT_BYTES, MAX_TOTAL_PROMPT_BYTES
+from review_sensei.budgets import (
+    MAX_TOTAL_OUTPUT_BYTES,
+    MAX_TOTAL_PROMPT_BYTES,
+    MIN_PROMPT_BYTES,
+)
 from review_sensei.diff import analyze_diff
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
 from review_sensei.human_assessment import finding_instance_fingerprint
@@ -56,7 +60,7 @@ from .v6_finding_history import (
     read_prior_evidence,
 )
 
-MAX_VERIFICATION_PROMPT_BYTES = 48 * 1024
+MAX_VERIFICATION_PROMPT_BYTES = MIN_PROMPT_BYTES
 MAX_VERIFICATION_RESPONSE_BYTES = 16 * 1024
 MAX_VERIFICATION_CANDIDATES = 10
 

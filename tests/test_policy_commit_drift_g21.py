@@ -32,7 +32,7 @@ from test_review_run_rescan import partial_fixture, request
 from review_sensei import cli as core_cli
 from review_sensei.api_work import ApiRunAccounting, FrozenApiConfiguration
 from review_sensei.bounded_evidence import EvidenceReadBudget
-from review_sensei.budgets import LEGACY_ASSESSMENT_PROMPT_BYTES
+from review_sensei.budgets import MIN_PROMPT_BYTES
 from review_sensei.configuration import load_configuration
 from review_sensei.context import RepositoryContextStore, admit_prompt_context
 from review_sensei.diff import analyze_diff
@@ -1167,7 +1167,7 @@ class PolicyCommitDriftG21Tests(unittest.TestCase):
                 partial_service.run(req_p2, prior_partial=run_p0.result)
             self.assertEqual(len(provider.requests), 1)
 
-            # Prompt context admission at P2 stays strictly inside LEGACY_ASSESSMENT_PROMPT_BYTES:
+            # Prompt context admission at P2 stays strictly inside MIN_PROMPT_BYTES:
             admitted_ctx = admit_prompt_context(
                 req_p2,
                 active_category_ids=("architecture",),
@@ -1179,12 +1179,10 @@ class PolicyCommitDriftG21Tests(unittest.TestCase):
                     coverage_mode="full",
                     reviewed_paths=("src/first.py", "src/second.py"),
                     related_paths=(),
-                    max_prompt_bytes=LEGACY_ASSESSMENT_PROMPT_BYTES,
+                    max_prompt_bytes=MIN_PROMPT_BYTES,
                     analysis=analyze_diff(selected.diff),
                 ),
-                fits=lambda prompt: (
-                    len(prompt.encode("utf-8")) <= LEGACY_ASSESSMENT_PROMPT_BYTES
-                ),
+                fits=lambda prompt: len(prompt.encode("utf-8")) <= MIN_PROMPT_BYTES,
             )
             self.assertNotIsInstance(admitted_ctx, Exception)
 

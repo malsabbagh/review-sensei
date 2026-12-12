@@ -6,8 +6,8 @@ referenced per review lens and path scope in ReviewSensei `v6` reviews.
 ## Why this replaces `mandatory-rules.md` pinning
 
 Pinning the 41.9 KB monolithic extract (`docs/architecture/mandatory-rules.md`)
-leaves almost no room for pull-request diffs inside the 49,152-byte
-unqualified request frame (`LEGACY_ASSESSMENT_PROMPT_BYTES`). Conversely,
+spends a large share of every request frame on guidance instead of
+pull-request diffs. Conversely,
 keeping all architectural rules purely optional risks silent omission on tight
 batches.
 

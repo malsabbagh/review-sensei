@@ -38,8 +38,7 @@ deterministic recovery steps for each boundary.
 | Boundary ID | Enforced Ceiling | Source Symbol |
 |---|---|---|
 | `per_request_diff_bytes` | `1,048,576` UTF-8 bytes | `review_sensei.validation.ReviewLimits.max_diff_bytes` |
-| `legacy_unqualified_prompt_bytes` | `49,152` UTF-8 bytes | `review_sensei.budgets.LEGACY_ASSESSMENT_PROMPT_BYTES` |
-| `unified_batch_prompt_bytes` | `262,144` UTF-8 bytes (`131,072` diff bytes) | `review_sensei.budgets.ReviewWorkBudgets.batch_prompt_bytes` |
+| `unified_batch_prompt_bytes` | `262,144` UTF-8 bytes (`131,072` diff bytes); default `review_sensei.budgets.MIN_PROMPT_BYTES` | `review_sensei.budgets.ReviewWorkBudgets.batch_prompt_bytes` |
 | `qualified_token_window_input_ceiling` | `utf8_size(prompt) + framing_tokens + reserved_output_tokens + max(512, ceil(context_tokens / 20)) <= context_tokens` | `review_sensei.budgets.ProviderCapabilities.fits` |
 | `per_run_provider_calls` | `8` calls default (`<= RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING`) | `review_sensei.outcomes.DEFAULT_RESOURCE_BUDGET_MAX_PROVIDER_CALLS` |
 

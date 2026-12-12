@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 from typing import Mapping
 
 from .bounded_evidence import canonical_bytes, decode_evidence, encode_evidence
-from .budgets import provider_output_tokens
+from .budgets import MIN_PROMPT_BYTES, provider_output_tokens
 from .context import finding_lifecycle_for_comment
 from .errors import ProviderError, ReviewFormatError, ReviewInputError
 from .feedback import FeedbackSelection
@@ -838,7 +838,7 @@ class HumanAssessmentService:
             diff_context=context.diff_context,
             model=model,
             feedback=feedback,
-            max_prompt_bytes=min(48 * 1024, tracker.budget.max_prompt_bytes),
+            max_prompt_bytes=min(MIN_PROMPT_BYTES, tracker.budget.max_prompt_bytes),
             max_response_bytes=min(16 * 1024, tracker.budget.max_output_bytes),
             max_output_tokens=provider_output_tokens(self.provider),
         )
@@ -996,7 +996,7 @@ class HumanAssessmentService:
         source_body: str,
         diff_context: str,
         model: str | None = None,
-        max_prompt_bytes: int = 48 * 1024,
+        max_prompt_bytes: int = MIN_PROMPT_BYTES,
         max_response_bytes: int = 16 * 1024,
         max_output_tokens: int | None = None,
         allow_context_requests: bool = False,

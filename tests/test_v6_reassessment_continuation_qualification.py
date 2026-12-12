@@ -639,12 +639,12 @@ class V6ReassessmentContinuationQualificationTests(_ReassessmentQualificationHar
         # without repeating part 0, and holds on in-flight claimed dispatch.
         with self.subTest(mode="targeted_parts"):
             self.reassessment_base = {
-                "src/a.py": ("old " + "δ" * 92 + "\n") * 170 + "return data\n",
-                "src/b.py": ("old " + "δ" * 92 + "\n") * 170 + "return token\n",
+                "src/a.py": ("old " + "δ" * 92 + "\n") * 400 + "return data\n",
+                "src/b.py": ("old " + "δ" * 92 + "\n") * 400 + "return token\n",
             }
             self.reassessment_head = {
-                "src/a.py": ("new " + "ϐ" * 91 + "\n") * 170 + _EVIDENCE_A[1:] + "\n",
-                "src/b.py": ("new " + "ϐ" * 91 + "\n") * 170 + _EVIDENCE_B[1:] + "\n",
+                "src/a.py": ("new " + "ϐ" * 91 + "\n") * 400 + _EVIDENCE_A[1:] + "\n",
+                "src/b.py": ("new " + "ϐ" * 91 + "\n") * 400 + _EVIDENCE_B[1:] + "\n",
             }
             self.files = [
                 {"filename": p, "status": "modified", "patch": "+untrusted"}
@@ -763,12 +763,12 @@ class V6ReassessmentContinuationQualificationTests(_ReassessmentQualificationHar
         with self.subTest(mode="targeted_part_inflight_claim"):
             self.setUp()
             self.reassessment_base = {
-                "src/a.py": ("old " + "δ" * 92 + "\n") * 170 + "return data\n",
-                "src/b.py": ("old " + "δ" * 92 + "\n") * 170 + "return token\n",
+                "src/a.py": ("old " + "δ" * 92 + "\n") * 400 + "return data\n",
+                "src/b.py": ("old " + "δ" * 92 + "\n") * 400 + "return token\n",
             }
             self.reassessment_head = {
-                "src/a.py": ("new " + "ϐ" * 91 + "\n") * 170 + _EVIDENCE_A[1:] + "\n",
-                "src/b.py": ("new " + "ϐ" * 91 + "\n") * 170 + _EVIDENCE_B[1:] + "\n",
+                "src/a.py": ("new " + "ϐ" * 91 + "\n") * 400 + _EVIDENCE_A[1:] + "\n",
+                "src/b.py": ("new " + "ϐ" * 91 + "\n") * 400 + _EVIDENCE_B[1:] + "\n",
             }
             self.files = [
                 {"filename": p, "status": "modified", "patch": "+untrusted"}
@@ -1138,12 +1138,12 @@ class V6ReassessmentContinuationQualificationTests(_ReassessmentQualificationHar
         with self.subTest(drift="policy_and_part_binding"):
             self.setUp()
             self.reassessment_base = {
-                "src/a.py": ("old " + "δ" * 92 + "\n") * 170 + "return data\n",
-                "src/b.py": ("old " + "δ" * 92 + "\n") * 170 + "return token\n",
+                "src/a.py": ("old " + "δ" * 92 + "\n") * 400 + "return data\n",
+                "src/b.py": ("old " + "δ" * 92 + "\n") * 400 + "return token\n",
             }
             self.reassessment_head = {
-                "src/a.py": ("new " + "ϐ" * 91 + "\n") * 170 + _EVIDENCE_A[1:] + "\n",
-                "src/b.py": ("new " + "ϐ" * 91 + "\n") * 170 + _EVIDENCE_B[1:] + "\n",
+                "src/a.py": ("new " + "ϐ" * 91 + "\n") * 400 + _EVIDENCE_A[1:] + "\n",
+                "src/b.py": ("new " + "ϐ" * 91 + "\n") * 400 + _EVIDENCE_B[1:] + "\n",
             }
             self.files = [
                 {"filename": p, "status": "modified", "patch": "+untrusted"}

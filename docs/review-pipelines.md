@@ -91,7 +91,7 @@ sequenceDiagram
             Engine->>Engine: Pack files or exhaustive hunks into at most 8 batches
             loop Batches and configured stages within shared allowance
                 Engine->>Model: Admitted discovery prompt
-                Note over Engine,Model: Unqualified prompt at most 48 KiB<br/> totals 2 MiB prompt / 1 MiB output
+                Note over Engine,Model: Unqualified prompt at most 256 KiB<br/> totals 2 MiB prompt / 1 MiB output
                 Model-->>Engine: Validated discovery result and optional context requests
             end
             Engine->>Engine: One bounded expansion wave<br/> retain unfinished requirements
@@ -219,7 +219,7 @@ sequenceDiagram
             Host-->>Human: Evidence diagnostic<br/> inventory stays unresolved
         else Complete evidence
             Host->>Assess: Source reply, inventory and bounded current diff
-            Assess->>Model: Dedicated reassessment prompt (48 KiB / 16 KiB response)
+            Assess->>Model: Dedicated reassessment prompt (256 KiB / 16 KiB response)
             Model-->>Assess: Decisions, rationale and verbatim human/diff citations
             Assess->>Assess: Strict semantic validation<br/> no lens-stage execution
             Assess-->>Host: Validated assessments
@@ -261,7 +261,7 @@ sequenceDiagram
     Note over Host,GitHub: 512 KiB response<br/> 1,000 items<br/> at most 64 reads / 60 s
     Host->>Planner: Pending finding requirements and shared run budget
     Planner->>Planner: Pack complete path groups and serialize actual prompts
-    Note over Planner: Preferred diff 128 KiB<br/> prompt 256 KiB, unqualified cap 48 KiB
+    Note over Planner: Preferred diff 128 KiB<br/> prompt 256 KiB default
     loop Admitted batches within 8 total dispatches and 600 s
         Planner->>Model: Dedicated assessment prompt<br/> normally at most 4 findings
         Model-->>Planner: Decisions and citations<br/> response at most 16 KiB
@@ -364,7 +364,7 @@ library-tightenable, not repository YAML knobs.
 | Core prompt / raw provider response | Public 4 MiB / 1 MiB | Library downward only; default `ResourceBudget` admits 1 MiB prompt and 1 MiB output per call |
 | Run resources | 8 dispatches; 2 transport retries; 2 structural retries; 600,000 ms | Shared tracked allowance; ordinary stage allows at most 2 output attempts; provider errors/budget exhaustion do not imply clean review |
 | Unified preferred batch / totals | 128 KiB diff, 256 KiB prompt; 2 MiB total prompt, 1 MiB total output | `advanced.review_work.*` targets, bounded by public/resource/provider admission |
-| Unified unqualified prompt | 48 KiB for discovery/reassessment | Fixed admission; YAML cannot qualify a model |
+| Unified unqualified prompt | 256 KiB for discovery/reassessment | `batch_prompt_bytes` may change it; YAML cannot qualify a model |
 | Unified reassessment response / packing | 16 KiB; normally 4 findings per batch | Fixed response ceiling; output token reservation can reduce packing below 4 |
 | Result | 250 deduplicated comments, 16 KiB each; summary 32 KiB; serialized result 2 MiB | `ReviewLimits`, downward only; aggregate failure stops further stages |
 | Learning proposals | 100, 16 KiB each, 256 KiB total | `ReviewLimits`; `github.learning` selects disabled/proposals/pull-requests |
@@ -393,9 +393,9 @@ remaining allowance. YAML timeout has a 3,600 s ceiling, and YAML calls accept
 | Stage/category files | 32 stage files × 128 KiB; 64 category files × 64 KiB | Malformed, duplicate or oversized configuration rejected |
 | Per-stage lens definition | 16 categories/stage; 16 focus items/category; 32 patterns/sources per relevant field | More categories than this need a valid staged design within run budgets |
 | Approved learning files / feedback | 100 files, 64 KiB/file; feedback 256 KiB/file, 256 records; finding identity 256 B, note 512 B | Repository loaders reject oversized or invalid inputs; feedback is not automatically approved learning |
-| Conversation | 20 messages; 64 KiB serialized context/prompt; 16 KiB reply | Chat context can be bounded/clipped; not complete reassessment evidence |
+| Conversation | 20 messages; 256 KiB serialized context/prompt; 16 KiB reply | Chat context can be bounded/clipped; not complete reassessment evidence |
 | Hosted conversation selection | 1 KiB/message, 2 KiB PR title, 4 KiB PR body, 512 B/finding, 6 KiB learnings, 12 KiB diff | Tighter than model-level conversation fields (8 KiB PR body / 16 KiB diff) |
-| Single-source human reply | Source 32 KiB; whole evidence diff 12 KiB; prompt 48 KiB; response 16 KiB | Admission preserves original UTF-8; required complete rendered evidence overflow/missing/conflict keeps inventory pending |
+| Single-source human reply | Source 32 KiB; whole evidence diff 12 KiB; prompt 256 KiB; response 16 KiB | Admission preserves original UTF-8; required complete rendered evidence overflow/missing/conflict keeps inventory pending |
 | Assessment reply / decisions | Reply body 4 KiB; at most 20 decisions/request; rationale 1 KiB, human/diff citation 512 B each; at most 7 related-path citations of 512 B each | Resolution requires a rationale and exact-source human citation of at least 20 stripped characters, and exact-path diff citations of at least 10; valid JSON alone cannot resolve an obligation |
 | REST | 512 KiB response; at most 1,000 list items | Failed/incomplete authority scan is not a clean lookup |
 | Review threads | 10 pages × 100 threads | Incomplete pagination withholds authority/approval |
@@ -575,7 +575,7 @@ advanced:
   review_work:
     mode: unified
     batch_diff_bytes: 32768
-    batch_prompt_bytes: 49152
+    batch_prompt_bytes: 262144
     max_total_prompt_bytes: 524288
     max_total_output_bytes: 262144
   resources:

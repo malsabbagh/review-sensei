@@ -5,6 +5,7 @@
 - Decision owner/reviewers: ReviewSensei maintainers; independent source review
 - Linked GitHub Issue: pending; lifecycle operational-boundary qualification (G09, G19, G20, G21, G25)
 - Linked PR: pending; prospective contract qualification and recovery diagnostics
+- Amended by: [ADR 0149](0149-remove-unqualified-48k-prompt-ceiling.md) (`LEGACY_ASSESSMENT_PROMPT_BYTES` and its G09 boundary removed)
 
 ## Context
 

@@ -124,7 +124,7 @@ class LargeReassessmentPromptTests(unittest.TestCase):
         for evidence, diagnostic in (
             ({}, "v6_reassessment_diff_unverified"),
             (
-                {_PATH: diff.replace(" inventory ", " inventory " + "é" * 560)},
+                {_PATH: diff.replace(" inventory ", " inventory " + "é" * 7000)},
                 "v6_reassessment_diff_does_not_fit",
             ),
         ):

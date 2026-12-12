@@ -175,10 +175,10 @@ class JointReassessmentCLI(_Wave2BHarness):
             patch("socket.socket.connect", side_effect=AssertionError("offline"))
         )
         self.reassessment_base = {
-            p: ("old " + "δ" * 92 + "\n") * 53 + "return record\n" for p in (_A, _B)
+            p: ("old " + "δ" * 92 + "\n") * 318 + "return record\n" for p in (_A, _B)
         }
         self.reassessment_head = {
-            p: ("new " + "ϐ" * 91 + "\n") * 53 + _WITNESS[p][1:] + "\n"
+            p: ("new " + "ϐ" * 91 + "\n") * 318 + _WITNESS[p][1:] + "\n"
             for p in (_A, _B)
         }
         self.files = [
@@ -438,7 +438,7 @@ class JointReassessmentCLI(_Wave2BHarness):
 
     def test_indivisible_unique_group_fails_closed_without_spending_on_prefixes(self):
         self.reassessment_head[_B] = "".join(
-            hashlib.sha256(str(i).encode()).hexdigest() + "\n" for i in range(999)
+            hashlib.sha256(str(i).encode()).hexdigest() + "\n" for i in range(4500)
         )
         rc, result = self._invoke_cli("issue_comment")
         self.assertNotEqual(rc, 0, result)

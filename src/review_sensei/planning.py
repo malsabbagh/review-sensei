@@ -197,7 +197,6 @@ class PromptOverflowDetail:
     mandatory_doc_paths: tuple[str, ...] = ()
     evidence_bytes: int | None = None
     framing_bytes: int | None = None
-    clamped_by_legacy_48k: bool = False
     rejected_paths: tuple[str, ...] = ()
     hunk_indexes: tuple[int, ...] = ()
     hunk_ranges: tuple[HunkLineRange, ...] = ()
@@ -216,7 +215,6 @@ class PromptOverflowDetail:
             "mandatory_doc_paths": list(self.mandatory_doc_paths),
             "evidence_bytes": self.evidence_bytes,
             "framing_bytes": self.framing_bytes,
-            "clamped_by_legacy_48k": self.clamped_by_legacy_48k,
             "rejected_paths": list(self.rejected_paths),
             "hunk_indexes": list(self.hunk_indexes),
             "hunk_ranges": [item.to_dict() for item in self.hunk_ranges],
@@ -430,7 +428,7 @@ def plan_work(
         if not budgets.fits_prompt(prompt, output_tokens=request.max_output_tokens):
             return False
         if provider is not None:
-            native_ceiling, _ = budgets.effective_prompt_ceiling_bytes(
+            native_ceiling = budgets.effective_prompt_ceiling_bytes(
                 output_tokens=request.max_output_tokens
             )
             try:
@@ -453,7 +451,7 @@ def plan_work(
         item_records = tuple(
             records[key] for key in item.evidence_ids if key in records
         )
-        default_ceiling, default_clamped = budgets.effective_prompt_ceiling_bytes(
+        default_ceiling = budgets.effective_prompt_ceiling_bytes(
             output_tokens=budgets.max_output_tokens
         )
         ceiling = (
@@ -477,9 +475,6 @@ def plan_work(
             overflow.mandatory_doc_paths if overflow is not None else ()
         )
         framing_bytes = overflow.framing_bytes if overflow is not None else None
-        clamped = (
-            overflow.clamped_by_legacy_48k if overflow is not None else default_clamped
-        )
         stop_reason = None
         if subdivision_stop_reasons:
             for eid in item.evidence_ids:
@@ -497,7 +492,6 @@ def plan_work(
             mandatory_doc_paths=mandatory_doc_paths,
             evidence_bytes=evidence_bytes,
             framing_bytes=framing_bytes,
-            clamped_by_legacy_48k=clamped,
             rejected_paths=tuple(dict.fromkeys(rec.path for rec in item_records)),
             hunk_indexes=item.hunk_indexes,
             hunk_ranges=_hunk_line_ranges_for_records(item_records),

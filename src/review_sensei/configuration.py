@@ -26,7 +26,11 @@ from typing import Any, Mapping, Sequence
 from urllib.parse import urlsplit
 
 from .api_work import DEFAULT_API_REQUEST_LIMIT, MAX_API_REQUEST_LIMIT
-from .budgets import MAX_TOTAL_OUTPUT_BYTES, MAX_TOTAL_PROMPT_BYTES, ReviewWorkBudgets
+from .budgets import (
+    MAX_TOTAL_OUTPUT_BYTES,
+    MAX_TOTAL_PROMPT_BYTES,
+    ReviewWorkBudgets,
+)
 from .decision_configuration import DecisionConfiguration
 from .errors import ReviewInputError
 from .outcomes import (

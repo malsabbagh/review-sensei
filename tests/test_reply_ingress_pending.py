@@ -27,6 +27,7 @@ from review_sensei_github.reply_budget import (
     reply_publication_budget,
 )
 
+from review_sensei.budgets import MIN_PROMPT_BYTES
 from review_sensei.errors import ReviewInputError
 from review_sensei.human_assessment import (
     MAX_HUMAN_SOURCE_BYTES,
@@ -37,6 +38,7 @@ from review_sensei.human_assessment import (
     PendingHumanReview,
 )
 from review_sensei.models import ConversationReply
+from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.presentation import assign_finding_identifiers
 from tests.test_human_assessment import (
     APP,
@@ -109,8 +111,10 @@ class ReplyIngressTests(unittest.TestCase):
                         prompt = provider.calls[0].prompt
                         reference = json.loads(prompt[prompt.index("{") :])
                         self.assertEqual(reference["human_reply"], source)
-                        self.assertLessEqual(len(prompt.encode()), 49152)
-                        self.assertEqual(provider.calls[0].max_prompt_bytes, 49152)
+                        self.assertLessEqual(len(prompt.encode()), MIN_PROMPT_BYTES)
+                        self.assertEqual(
+                            provider.calls[0].max_prompt_bytes, MIN_PROMPT_BYTES
+                        )
 
     def test_admitted_escaped_source_still_refuses_oversized_prompt_without_inference(
         self,
@@ -127,12 +131,25 @@ class ReplyIngressTests(unittest.TestCase):
             app_slug=APP,
         )
         self.assertEqual(admitted["body"], source)
+        fits = Provider(response_for(state.eligibility))
+        HumanAssessmentService(fits).reply(
+            context=state.prepared().context,
+            pending=state.eligibility.human_review,
+            source_body=source,
+        )
+        (request,) = fits.calls
+        rendered = len(request.prompt.encode())
+        self.assertGreater(rendered, 2 * 32768)
+        self.assertLessEqual(rendered, MIN_PROMPT_BYTES)
         provider = Provider(response_for(state.eligibility))
         with self.assertRaises(ReviewInputError):
             HumanAssessmentService(provider).reply(
                 context=state.prepared().context,
                 pending=state.eligibility.human_review,
                 source_body=source,
+                tracker=ResourceBudgetTracker(
+                    ResourceBudget.create(max_prompt_bytes=rendered - 1)
+                ),
             )
         self.assertEqual(provider.calls, [])
         self.assertEqual(state.events(), [])

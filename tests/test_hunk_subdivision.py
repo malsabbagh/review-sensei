@@ -8,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from review_sensei.budgets import LEGACY_ASSESSMENT_PROMPT_BYTES, ReviewWorkBudgets
+from review_sensei.budgets import ReviewWorkBudgets
 from review_sensei.diff import analyze_diff
 from review_sensei.document_context import DocumentDecision, DocumentSelectionReport
 from review_sensei.errors import ReviewInputError
@@ -32,6 +32,7 @@ from review_sensei.service import (
 from review_sensei.stages import Stage
 from review_sensei.work_recovery import WorkRecoveryStore
 
+PROMPT_CEILING_BYTES = 49_152
 SOURCE_SEPARATORS = (
     "\r",
     "\v",
@@ -463,7 +464,11 @@ class DiscoverySubdivisionTests(unittest.TestCase):
                 ),
             ),
             budget=ResourceBudget.create(max_provider_calls=calls),
-            work_budgets=ReviewWorkBudgets(mode="unified", batch_diff_bytes=2000),
+            work_budgets=ReviewWorkBudgets(
+                mode="unified",
+                batch_diff_bytes=2000,
+                batch_prompt_bytes=PROMPT_CEILING_BYTES,
+            ),
         )
         return record, provider, service
 
@@ -699,7 +704,9 @@ class DiscoverySubdivisionTests(unittest.TestCase):
         service = ReviewService(
             provider,
             budget=ResourceBudget.create(max_provider_calls=8),
-            work_budgets=ReviewWorkBudgets(mode="unified"),
+            work_budgets=ReviewWorkBudgets(
+                mode="unified", batch_prompt_bytes=PROMPT_CEILING_BYTES
+            ),
         )
         run = service.run(
             ReviewRequest(diff=full_diff, base_sha="a" * 40, head_sha="b" * 40)
@@ -714,7 +721,7 @@ class DiscoverySubdivisionTests(unittest.TestCase):
                 len(
                     (req.prompt + "\n\n" + _PROVIDER_OUTPUT_CORRECTION).encode("utf-8")
                 ),
-                LEGACY_ASSESSMENT_PROMPT_BYTES,
+                PROMPT_CEILING_BYTES,
             )
 
         batch1_scope = (

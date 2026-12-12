@@ -11,6 +11,7 @@ Process: `docs/process/adr-process.md`
 
 | ADR | Status | Decision | Related issue | Notes |
 | --- | --- | --- | --- | --- |
+| [0149](0149-remove-unqualified-48k-prompt-ceiling.md) | Proposed | Remove the 48 KiB prompt ceiling and set 256 KiB built-in limits | PR #692 review hold | Amends 0061/0067/0076/0137/0147; configured targets may still go lower; no provider qualification |
 | [0148](0148-v6-stable-release-channel.md) | Proposed | Separate published-only stable releases from source-built V6 | V6 stable channel | Qualified wheel pair and public canary; no existing caller migration |
 | [0146](0146-review-by-exception.md) | Proposed | Settle verified claims for an exact head and escalate exceptions | Review-by-exception v2 | Opt-in only; isolated shadow, bounded evidence, no merge or live promotion |
 | [0147](0147-serialized-review-request-admission.md) | Proposed | Bind exact serialized review requests to the original route and budget | Unified request packing | Keep joint evidence and unknown attempts pending |

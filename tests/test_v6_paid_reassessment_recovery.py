@@ -55,8 +55,8 @@ def _job(connection, mode, prior, run_id, scratch):
         )
         # Repetition fits the lossless final dictionary frame, but the whole actual
         # patch does not fit a single request. An ordinary second file follows it.
-        h.reassessment_base["src/a.py"] = ("before " + "δ" * 91 + "\n") * 190
-        h.reassessment_head["src/a.py"] = ("after " + "ϐ" * 91 + "\n") * 190
+        h.reassessment_base["src/a.py"] = ("before " + "δ" * 91 + "\n") * 800
+        h.reassessment_head["src/a.py"] = ("after " + "ϐ" * 91 + "\n") * 800
         calls = []
         clock_reads = None
 

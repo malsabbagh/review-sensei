@@ -14,7 +14,7 @@ from review_sensei.bounded_evidence import (
     EvidenceReadBudget,
     read_partitioned_evidence,
 )
-from review_sensei.budgets import provider_output_tokens
+from review_sensei.budgets import MIN_PROMPT_BYTES, provider_output_tokens
 from review_sensei.context import finding_lifecycle_for_comment
 from review_sensei.errors import (
     ProviderError,
@@ -96,7 +96,7 @@ MIN_DIFF_EXCERPT_CHARS = 10
 MAX_RATIONALE_BYTES = 1024
 MAX_EXCERPT_BYTES = 512
 MAX_REPLY_BODY_BYTES = 4096
-MAX_REASSESSMENT_PROMPT_BYTES = 48 * 1024
+MAX_REASSESSMENT_PROMPT_BYTES = MIN_PROMPT_BYTES
 MAX_REASSESSMENT_RESPONSE_BYTES = 16 * 1024
 
 VALID_DISPOSITIONS = frozenset({"addressed", "dismissed", "unresolved"})

@@ -5,6 +5,7 @@ Date: 2026-12-11
 Decision owner: ReviewSensei maintainers
 Related work: Unified review request packing. No separate issue was assigned.
 Extends: [ADR 0124](0124-review-engine-decision-providers.md) and [ADR 0144](0144-github-governed-recovery.md).
+Amended by: [ADR 0149](0149-remove-unqualified-48k-prompt-ceiling.md) (unqualified ceiling is the configured target, at least 262,144 bytes).
 
 ## Context
 

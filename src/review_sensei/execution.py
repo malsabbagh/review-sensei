@@ -576,7 +576,7 @@ def execute_call(
 
     while True:
         require_binding()
-        native_ceiling, _ = budgets.effective_prompt_ceiling_bytes(
+        native_ceiling = budgets.effective_prompt_ceiling_bytes(
             output_tokens=request.max_output_tokens
         )
         window = tracker.input_window(native_ceiling)
@@ -923,7 +923,7 @@ def execute_plan(
     for batch in plan.batches:
         try:
             request = render(batch)
-            window, _ = budgets.effective_prompt_ceiling_bytes(
+            window = budgets.effective_prompt_ceiling_bytes(
                 output_tokens=request.max_output_tokens
             )
             window = tracker.input_window(window)

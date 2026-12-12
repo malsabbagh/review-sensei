@@ -35,7 +35,7 @@ class Provider:
 
 
 class SharedDocumentPromptTests(unittest.TestCase):
-    def run_review(self, content, *, active=4):
+    def run_review(self, content, *, active=4, work_budgets=None):
         categories = tuple(
             ReviewCategory(id=f"lens{i}", title=f"Lens {i}", focus=("correctness",))
             for i in range(4)
@@ -57,7 +57,9 @@ class SharedDocumentPromptTests(unittest.TestCase):
         )
         provider = Provider()
         service = ReviewService(
-            provider, stages=(stage,), work_budgets=ReviewWorkBudgets(mode="unified")
+            provider,
+            stages=(stage,),
+            work_budgets=work_budgets or ReviewWorkBudgets(mode="unified"),
         )
         run = service.run(
             ReviewRequest(
@@ -92,7 +94,10 @@ class SharedDocumentPromptTests(unittest.TestCase):
         self.assertEqual(contexts[0].documents[0].content, content)
 
     def test_mandatory_atomic_overflow_stays_pending_without_provider_calls(self):
-        run, provider, _, _ = self.run_review("Repository rule.\n" * 4_500)
+        run, provider, _, _ = self.run_review(
+            "Repository rule.\n" * 4_500,
+            work_budgets=ReviewWorkBudgets(mode="unified", batch_prompt_bytes=49_152),
+        )
         self.assertEqual(provider.requests, [])
         self.assertEqual(run.result.review_status, "partial")
 

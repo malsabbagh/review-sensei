@@ -19,7 +19,11 @@ from review_sensei_github.publication import (
     approval_eligibility_from_body,
 )
 
-from review_sensei.budgets import ProviderCapabilities, ReviewWorkBudgets
+from review_sensei.budgets import (
+    MIN_PROMPT_BYTES,
+    ProviderCapabilities,
+    ReviewWorkBudgets,
+)
 from review_sensei.context import (
     PROMPT_CONTEXT_POLICY,
     IncrementalReviewPlan,
@@ -161,7 +165,7 @@ def unfinished_diff() -> str:
     return (
         DIFF
         + "diff --git a/src/big.py b/src/big.py\n--- a/src/big.py\n+++ b/src/big.py\n@@ -1 +1 @@\n-old\n+"
-        + "x" * 60000
+        + "x" * 300_000
         + "\n"
     )
 
@@ -288,7 +292,8 @@ class PromptContextAdmissionTests(unittest.TestCase):
         self.assertTrue(run.result.coverage.fully_reviewed)
         prompt = provider.calls[0].prompt
         self.assertLessEqual(
-            len((prompt + "\n\n" + _PROVIDER_OUTPUT_CORRECTION).encode()), 49152
+            len((prompt + "\n\n" + _PROVIDER_OUTPUT_CORRECTION).encode()),
+            MIN_PROMPT_BYTES,
         )
         self.assertEqual(
             provider.calls[0].max_response_bytes,
@@ -319,7 +324,7 @@ class PromptContextAdmissionTests(unittest.TestCase):
     def test_mandatory_only_overflow_has_zero_calls_and_precise_pending(self):
         provider = Provider()
         run = service(provider).run(
-            request(lens(size=70000, count=1, omitted=0, pinned=True))
+            request(lens(size=70000, count=4, omitted=0, pinned=True))
         )
         self.assertFalse(provider.calls)
         self.assertEqual(run.result.review_status, "partial")
@@ -507,7 +512,7 @@ class PromptContextAdmissionTests(unittest.TestCase):
         diff = (
             DIFF
             + "diff --git a/src/big.py b/src/big.py\n--- a/src/big.py\n+++ b/src/big.py\n@@ -1 +1 @@\n-old\n+"
-            + "x" * 60000
+            + "x" * 300_000
             + "\n"
         )
         for summary_size in (29000, 32768):

@@ -20,7 +20,6 @@ from .api_work import (
 )
 from .budgets import (
     COMPLETE_TEXT_CONTRACT,
-    LEGACY_ASSESSMENT_PROMPT_BYTES,
     MAX_TOTAL_OUTPUT_BYTES,
     MAX_TOTAL_PROMPT_BYTES,
     ProviderCapabilities,
@@ -965,7 +964,6 @@ def inspect_indivisible_boundary_contracts() -> tuple[IndivisibleBoundaryContrac
     if (
         limits.max_diff_bytes != 1_048_576
         or limits.max_prompt_bytes != 4_194_304
-        or LEGACY_ASSESSMENT_PROMPT_BYTES != 49_152
         or work_budgets.batch_diff_bytes != 131_072
         or work_budgets.batch_prompt_bytes != 262_144
         or MAX_TOTAL_PROMPT_BYTES != 2_097_152
@@ -1004,14 +1002,6 @@ def inspect_indivisible_boundary_contracts() -> tuple[IndivisibleBoundaryContrac
             truncates_silently=False,
             raises_limit=False,
             source_symbol="review_sensei.validation.ReviewLimits.max_diff_bytes:1048576",
-        ),
-        IndivisibleBoundaryContract(
-            boundary_id="legacy_unqualified_prompt_bytes",
-            ceiling_value=LEGACY_ASSESSMENT_PROMPT_BYTES,
-            unit="utf8_bytes",
-            truncates_silently=False,
-            raises_limit=False,
-            source_symbol="review_sensei.budgets.LEGACY_ASSESSMENT_PROMPT_BYTES:49152",
         ),
         IndivisibleBoundaryContract(
             boundary_id="unified_batch_prompt_bytes",
