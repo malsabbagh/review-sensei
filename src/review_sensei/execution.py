@@ -19,6 +19,7 @@ from .models import ProviderRequest, ProviderResponse
 from .outcomes import ResourceBudgetTracker
 from .planning import ReviewWorkPlan, WorkBatch
 from .providers.base import ReviewProvider
+from .request_packing import complete_primary, probe_primary_wire
 from .validation import utf8_size, validate_bounded_text
 
 _LOGGER = logging.getLogger(__name__)
@@ -509,8 +510,20 @@ def execute_call(
         if diagnostic:
             return CallResult(diagnostic=diagnostic)
         prompt_bytes = utf8_size(request.prompt, label="work prompt")
+        wire_fits, admitted = (
+            probe_primary_wire(
+                provider,
+                request,
+                window=budgets.effective_prompt_ceiling_bytes(
+                    output_tokens=request.max_output_tokens
+                )[0],
+            )
+            if budgets.primary_wire_admission
+            else (True, None)
+        )
         if (
-            not budgets.fits_prompt(
+            not wire_fits
+            or not budgets.fits_prompt(
                 request.prompt, output_tokens=request.max_output_tokens
             )
             or tracker.prompt_bytes + prompt_bytes > budgets.max_total_prompt_bytes
@@ -577,7 +590,7 @@ def execute_call(
             return CallResult(diagnostic="deadline_exceeded")
         bounded = replace(bounded, timeout_seconds=min(timeout, remaining))
         try:
-            response = provider.complete(bounded)
+            response = complete_primary(provider, bounded, admitted)
         except ProviderError as exc:
             output_accounting.uncertain()
             if after_accounting is not None:

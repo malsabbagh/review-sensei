@@ -4,12 +4,16 @@ import json
 import socket
 import tempfile
 import unittest
+from dataclasses import replace
 from http.client import RemoteDisconnected
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 
-from review_sensei.errors import ProviderError
+from review_sensei.budgets import ReviewWorkBudgets
+from review_sensei.errors import ProviderError, ReviewFormatError
+from review_sensei.execution import execute_call
 from review_sensei.models import ProviderRequest, ProviderResponse
+from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.providers.fixture import FixtureProvider
 from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.providers.openai_compatible import OpenAICompatibleProvider
@@ -17,6 +21,7 @@ from review_sensei.providers.openrouter import (
     OpenRouterProvider,
     OpenRouterRoutingPolicy,
 )
+from review_sensei.request_packing import primary_wire_adapter
 from review_sensei.validation import ReviewLimits
 
 
@@ -162,6 +167,73 @@ class ProviderConformanceTests(unittest.TestCase):
                         provider.routing_policy.to_request_provider(),
                     )
                 self.assertFalse(payload["stream"])
+
+    def test_wire_budget_blocks_overflowed_correction_before_its_call_charge(self):
+        opened = []
+
+        def opener(sent, timeout, context):
+            opened.append(sent.data)
+            return _Response(b'{"response":"malformed"}')
+
+        def validate(response):
+            raise ReviewFormatError("synthetic malformed output")
+
+        provider = _ollama(opener)
+        request = ProviderRequest('input: café 🐇 and quotes "x"')
+        ceiling = len(provider.encode_request(request).body)
+        correction = "Only JSON."
+        self.assertLess(len((request.prompt + "\n\n" + correction).encode()), ceiling)
+        resource = ResourceBudget.create(max_provider_calls=3)
+        budgets = replace(
+            ReviewWorkBudgets(mode="unified").effective(
+                limits=request.limits, resource=resource, mode="discovery"
+            ),
+            batch_prompt_bytes=ceiling,
+            primary_wire_admission=True,
+        )
+        tracker = ResourceBudgetTracker(resource)
+        result = execute_call(
+            request,
+            provider=provider,
+            validate=validate,
+            tracker=tracker,
+            budgets=budgets,
+            correction=correction,
+        )
+        self.assertEqual(result.diagnostic, "prompt_budget")
+        self.assertEqual(tracker.provider_calls, 1)
+        self.assertEqual(opened, [provider.encode_request(request).body])
+
+    def test_primary_wire_identity_drift_fails_before_transport(self):
+        class DriftProvider(OllamaProvider):
+            @primary_wire_adapter
+            def complete(self, request):
+                return super().complete(
+                    replace(request, prompt="changed after admission")
+                )
+
+        def opener(sent, timeout, context):
+            self.fail("the unadmitted request reached the opener")
+
+        provider = DriftProvider(opener=opener)
+        request = ProviderRequest("admitted prompt")
+        resource = ResourceBudget.create(max_provider_calls=3)
+        budgets = replace(
+            ReviewWorkBudgets(mode="unified").effective(
+                limits=request.limits, resource=resource, mode="discovery"
+            ),
+            primary_wire_admission=True,
+        )
+        tracker = ResourceBudgetTracker(resource)
+        result = execute_call(
+            request,
+            provider=provider,
+            validate=lambda value: value,
+            tracker=tracker,
+            budgets=budgets,
+        )
+        self.assertEqual(result.diagnostic, "provider_failed")
+        self.assertEqual(tracker.provider_calls, 1)
 
     def test_successful_complete_returns_provider_and_model(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
