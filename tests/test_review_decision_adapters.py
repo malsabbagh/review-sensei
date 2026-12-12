@@ -22,6 +22,7 @@ from review_sensei.providers.decision import (
     OpenRouterDecisionProvider,
     default_decision_registry,
 )
+from review_sensei.request_packing import _attempt
 from review_sensei.review_decision_contract import (
     ReviewDecisionQuestion,
     ReviewDecisionRequest,
@@ -90,6 +91,12 @@ class Wire:
         self.requests = []
 
     def __call__(self, request, *, timeout):
+        attempt = _attempt.get()
+        assert (
+            attempt is not None and attempt.consumed and attempt.plan.wire is not None
+        )
+        assert request.data == attempt.plan.wire.body
+        assert request.full_url == attempt.plan.wire.endpoint
         self.requests.append((request, timeout))
         if self.after_open:
             self.after_open()

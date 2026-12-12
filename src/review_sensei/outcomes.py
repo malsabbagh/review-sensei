@@ -15,10 +15,12 @@ import sys
 import time
 import unicodedata
 import uuid
+from _thread import LockType
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Lock
 from typing import Mapping
 
 from .broker_diagnostics import outcome_broker_diagnostic
@@ -914,8 +916,15 @@ class ResourceBudgetTracker:
 
     # A caller continuing unified discovery in the same execution can carry the
     # original per-stage planner allowances forward independently of dispatches.
+    # The legacy prompt counter remains available to callers and old receipts.
+    request_body_bytes: int | None = field(default=None, init=False)
     remaining_discovery_chunks: dict[str, int] | None = None
+    request_window_bytes: int | None = field(default=None, init=False)
+    dispatch_lock: LockType = field(
+        default_factory=Lock, init=False, repr=False, compare=False
+    )
     discovery_expansion_used: bool = field(default=False, init=False)
+    discovery_subdivision_remaining: int | None = field(default=None, init=False)
     # Unresolved response allowances share the same lifetime as observed bytes.
     response_bytes_reserved: int = field(default=0, init=False)
 
@@ -962,6 +971,22 @@ class ResourceBudgetTracker:
         self.record_prompt_attempt(prompt)
         self.record_provider_call()
         self.record_response(response_text)
+
+    @property
+    def charged_input_bytes(self) -> int:
+        return (
+            self.prompt_bytes
+            if self.request_body_bytes is None
+            else self.request_body_bytes
+        )
+
+    def record_packed_request(self, source_bytes: int, body_bytes: int | None) -> None:
+        if body_bytes is not None or self.request_body_bytes is not None:
+            self.request_body_bytes = self.charged_input_bytes + (
+                source_bytes if body_bytes is None else body_bytes
+            )
+        self.prompt_bytes += source_bytes
+        self.record_provider_call()
 
     def admit_transport_retry(self, retry_after_seconds: float | None) -> str | None:
         if self.transport_retries >= self.budget.max_retry_attempts:

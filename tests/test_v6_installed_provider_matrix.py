@@ -1084,7 +1084,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
         policy = _make_policy(
             ROUTES[0],
             artifacts="none",
-            extra_advanced="  review_work:\n    mode: unified\n    batch_prompt_bytes: 16000\n",
+            extra_advanced="  review_work:\n    mode: unified\n    batch_prompt_bytes: 23500\n",
         )
         with self.matrix_fixture(ROUTES[0], policy_text=policy) as (h, requests):
             added_lines = 400
@@ -1114,17 +1114,23 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
             real_handle_app = h.pr.handle_app
             real_release = h.coordinator.release
 
+            class SimulatedCrash(BaseException):
+                pass
+
             def crash_before_second_batch(call):
                 nonlocal crash_once
                 body_str = str((call.get("body") or {}).get("body", ""))
                 if (
                     crash_once
                     and call["method"] == "POST"
-                    and "batch-dispatch:v1" in body_str
-                    and "batch-001" in body_str
+                    and any(
+                        isinstance(record, BatchDispatchRecord)
+                        and record.batch_id.startswith("batch-001")
+                        for record in extract_v6_record_markers(body_str)
+                    )
                 ):
                     crash_once = False
-                    raise RuntimeError("simulated runner crash after batch-000")
+                    raise SimulatedCrash("simulated runner crash after batch-000")
                 return real_handle_app(call)
 
             h.pr.handle_app = crash_before_second_batch
@@ -1136,14 +1142,15 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 patch.object(
                     h.coordinator,
                     "release",
-                    side_effect=RuntimeError("simulated sudden death before release"),
+                    side_effect=SimulatedCrash("simulated sudden death before release"),
                 ),
-                self.assertRaises(RuntimeError),
+                self.assertRaises(SimulatedCrash),
             ):
                 self.invoke_v6(
                     h, "pull_request", plan_sha=plan["plan_sha"], run_id=5002
                 )
 
+            self.assertFalse(crash_once)
             self.assertEqual(len(requests), 1)
             self.assertIn("src/a.py", requests[0]["prompt"])
             self.assertEqual(h.store.state, "ACTIVE")

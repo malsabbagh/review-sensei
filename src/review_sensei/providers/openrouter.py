@@ -38,11 +38,7 @@ from ..models import (
     ProviderTokenUsage,
     _validate_observed_identifier,
 )
-from ..request_packing import (
-    EncodedRequest,
-    primary_transport_body,
-    primary_wire_adapter,
-)
+from ..request_packing import EncodedRequest, consume_transport, primary_adapter
 from ..validation import validate_bounded_text
 from .transport import (
     MAX_TRANSPORT_TIMEOUT_SECONDS,
@@ -449,7 +445,7 @@ class OpenRouterProvider:
             output_tokens,
         )
 
-    @primary_wire_adapter
+    @primary_adapter
     def complete(self, request: ProviderRequest) -> ProviderResponse:
         timeout = bounded_transport_timeout(
             self.timeout_seconds, request.timeout_seconds, label="OpenRouter"
@@ -457,9 +453,10 @@ class OpenRouterProvider:
         encoded = self.encode_request(request)
         model = encoded.model
         assert isinstance(model, str)
+        request_body, timeout = consume_transport(encoded, timeout)
         http_request = Request(
             encoded.endpoint,
-            data=primary_transport_body(encoded),
+            data=request_body,
             headers={
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {self.api_key}",

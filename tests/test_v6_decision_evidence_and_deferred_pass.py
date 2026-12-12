@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import unittest
 from dataclasses import replace
+from io import BytesIO
 from typing import Any
 
+from review_sensei_github.v6_batch_usage import BatchUsage
 from review_sensei_github.v6_coordinator_client import build_v6_slot_key
 from review_sensei_github.v6_credential_matrix import (
     WORKFLOW_READ_ONLY_SCOPES,
@@ -72,6 +75,8 @@ from review_sensei.models import (
 from review_sensei.outcomes import ResourceBudget
 from review_sensei.providers.base import ReviewProvider
 from review_sensei.providers.decision import OllamaCloudDecisionProvider
+from review_sensei.providers.ollama import OllamaProvider
+from review_sensei.request_packing import EncodedRequest, consume_transport
 from review_sensei.review_decision_contract import (
     MAX_PACKET_BYTES,
     ReviewDecisionAnswer,
@@ -80,6 +85,10 @@ from review_sensei.review_decision_contract import (
 )
 from review_sensei.service import ReviewService
 from review_sensei.stages import Stage
+from tests.provider_common_flow_contract import (
+    assert_transport_admission,
+    ollama_recording_opener,
+)
 from tests.test_v6_one_writer_runner import (
     APP_ID,
     BOT_LOGIN,
@@ -168,6 +177,14 @@ class _DummyReviewProvider(ReviewProvider):
         self.outcome = outcome
         self.calls: list[Any] = []
 
+    def encode_request(self, request):
+        return EncodedRequest(
+            self.name,
+            self.model,
+            "https://fixture.example/verify",
+            request.prompt.encode(),
+        )
+
     def complete(self, request: Any) -> ProviderResponse:
         self.calls.append(request)
         payload = json.loads(request.prompt)
@@ -176,7 +193,10 @@ class _DummyReviewProvider(ReviewProvider):
                 {
                     c["candidate_id"]: {
                         "outcome": self.outcome,
-                        "evidence_sha256": [e["sha256"] for e in c["evidence"]],
+                        "evidence_sha256": [
+                            e if isinstance(e, str) else e["sha256"]
+                            for e in c["evidence"][:1]
+                        ],
                     }
                     for c in payload["candidates"]
                 }
@@ -202,13 +222,15 @@ def _fence_verifier(proof: WriterOwnershipProof) -> dict[str, Any]:
 
 def _make_18_hunk_file_diff(
     path: str = "deploy/cloudflare/src/v6-pr-coordinator.ts",
+    *,
+    line_chars: int = 78,
 ) -> str:
     """Create a synthetic 18-hunk ~22.4 KiB diff resembling #651 v6-pr-coordinator.ts."""
     hunks: list[str] = []
     for idx in range(18):
         start = idx * 40 + 1
         lines = "\n".join(
-            f'+  const seg_{idx}_{j} = "' + ("x" * 78) + '";' for j in range(12)
+            f'+  const seg_{idx}_{j} = "' + ("x" * line_chars) + '";' for j in range(12)
         )
         hunks.append(
             f"@@ -{start},1 +{start},12 @@ export function part{idx}()\n-  old();\n{lines}\n"
@@ -237,9 +259,10 @@ def _build_two_batch_split_context(
     service: ReviewService,
     max_provider_calls: int = 64,
     review_deadline_seconds: int = 900,
+    line_chars: int = 78,
 ) -> tuple[V6FreshAnalysisContext, str]:
     file_path = "deploy/cloudflare/src/v6-pr-coordinator.ts"
-    file_diff = _make_18_hunk_file_diff(file_path)
+    file_diff = _make_18_hunk_file_diff(file_path, line_chars=line_chars)
     fa = analyze_materialized_file_diff(file_diff).file_records[0]
     ordered_ids = tuple(_compute_hunk_id(file_path, h) for h in fa.hunks)
 
@@ -603,7 +626,12 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
 
         class ExactEvidenceVerifier(_DummyReviewProvider):
             def complete(self, request: Any) -> ProviderResponse:
-                response = super().complete(request)
+                # The clock fixture also models an exact adapter: consume the
+                # bound request before constructing the synthetic response.
+                encoded = self.encode_request(request)
+                body, timeout = consume_transport(encoded, request.timeout_seconds)
+                assert body == request.prompt.encode("utf-8")
+                response = super().complete(replace(request, timeout_seconds=timeout))
                 answers = json.loads(response.text)
                 for answer in answers.values():
                     answer["evidence_sha256"] = answer["evidence_sha256"][:1]
@@ -836,6 +864,165 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
         now[0] = 1_080.0
         mixed_replay = run("op-mixed", mixed, mixed_parts)
         self.assertEqual((mixed_replay.new_calls, mixed_replay.replayed_calls), (0, 2))
+
+    def test_deferred_verification_compacts_exact_body_and_replays_charges(
+        self,
+    ) -> None:
+        settings = _decision_settings(timeout_ms=30_000)
+        clef = _RecordingClefAdapter(settings, next_choice="verify_further")
+        captured: list[bytes] = []
+        model = "deepseek-v4.1-flash:cloud"
+        path = "deploy/cloudflare/src/v6-pr-coordinator.ts"
+
+        def opener(request, timeout, context):
+            captured.append(request.data)
+            prompt = json.loads(json.loads(request.data)["prompt"])
+            shared = prompt["shared_reviewed_diff_hunks"]
+            self.assertEqual(set(shared), {path})
+            self.assertEqual(len(shared[path]), 18)
+            expected = [
+                decision_digest(h.text)
+                for h in analyze_materialized_file_diff(
+                    _make_18_hunk_file_diff(path, line_chars=62)
+                )
+                .file_records[0]
+                .hunks
+            ]
+            self.assertTrue(
+                all(c["evidence"] == expected for c in prompt["candidates"])
+            )
+            raw = canonical(
+                {
+                    c["candidate_id"]: {
+                        "outcome": "supported",
+                        "evidence_sha256": [expected[0]],
+                    }
+                    for c in prompt["candidates"]
+                }
+            )
+            return BytesIO(
+                canonical(
+                    {
+                        "response": raw,
+                        "done": True,
+                        "done_reason": "stop",
+                        "eval_count": 71,
+                        "model": model,
+                    }
+                ).encode("utf-8")
+            )
+
+        verifier = OllamaProvider(
+            model=model,
+            opener=opener,
+            allow_model_override=False,
+            require_completion_metadata=True,
+        )
+        service = ReviewService(
+            verifier,
+            budget=ResourceBudget.create(max_provider_calls=64),
+            decision_provider=clef,
+            decision_configuration=settings,
+        )
+        context, plan_sha = _build_two_batch_split_context(
+            service=service, line_chars=62
+        )
+        comments = tuple(
+            ReviewComment(
+                path=path,
+                side="FILE",
+                line=None,
+                body=f"Review whole file concern {idx}.",
+                blocking=True,
+            )
+            for idx in range(3)
+        )
+        original = ReviewResult(
+            "Summary",
+            comments,
+            "cloud-ollama",
+            review_status="partial",
+            decision_pass=_make_sample_dp(
+                comments,
+                calls=0,
+                input_bytes=0,
+                output_bytes=0,
+                output_reserved=0,
+                elapsed_ms=0,
+                unprocessed_indices=(0, 1, 2),
+            ),
+            decision_origin_provenance=_make_origin_provenance(
+                comments,
+                deadline_ms=1_030_000,
+                unprocessed_reasons={
+                    idx: (False, "analysis_incomplete") for idx in range(3)
+                },
+            ),
+        )
+        saved: list[str] = []
+
+        def run(clock):
+            return run_deferred_decision_pass(
+                context=context,
+                plan_sha256=plan_sha,
+                operation_id="op-byte-exact-verify",
+                batch_results=(
+                    original,
+                    ReviewResult(
+                        "Second", (), "cloud-ollama", review_status="complete"
+                    ),
+                ),
+                outputs_by_id=None,
+                remaining_review_calls=2,
+                verify_deadline_ms=1_600_000,
+                now_fn=lambda: clock,
+                existing_parts=[
+                    part for body in saved for part in extract_v6_record_markers(body)
+                ],
+                persist_part=lambda part: (
+                    saved.append(format_v6_record_marker(part)) or len(saved)
+                ),
+            )
+
+        first = run(1_000.0)
+        self.assertEqual((first.new_calls, first.replayed_calls), (2, 0))
+        [body] = captured
+        payloads = [
+            part.part_payload
+            for marker in saved
+            for part in extract_v6_record_markers(marker)
+            if part.part_payload.get("request_kind") == "verification"
+        ]
+        intent, outcome = payloads
+        self.assertEqual(intent["charge_basis"], "encoded_request")
+        self.assertEqual(intent["wire_sha256"], hashlib.sha256(body).hexdigest())
+        self.assertEqual(intent["wire_bytes"], len(body))
+        self.assertEqual(intent["budget_charge"]["input_bytes"], len(body))
+        self.assertEqual(outcome["actual_charge"]["input_bytes"], len(body))
+        self.assertEqual(intent["candidate_ids"], ["c0000", "c0001", "c0002"])
+        self.assertEqual(outcome["status"], "verified")
+        first_pass = first.batch_results[0].decision_pass
+        self.assertEqual(first.batch_results[0].review_status, "complete")
+        self.assertEqual(
+            first_pass["input_bytes"],
+            len(clef.wire_bodies[0].encode("utf-8")) + len(body),
+        )
+        count = len(saved)
+        replay = run(1_040.0)
+        self.assertEqual((replay.new_calls, replay.replayed_calls), (0, 2))
+        self.assertEqual(len(saved), count)
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(len(clef.wire_bodies), 1)
+        replay_pass = replay.batch_results[0].decision_pass
+        for identity in (
+            "candidates",
+            "calls",
+            "input_bytes",
+            "output_bytes",
+            "output_reserved",
+            "status",
+        ):
+            self.assertEqual(first_pass[identity], replay_pass[identity])
 
     def test_verification_intent_is_not_a_call_when_checkpoint_exhausts_deadline(
         self,
@@ -2434,36 +2621,70 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
         self.assertEqual(out_res.new_calls, 1)
         self.assertEqual(out_res.batch_results[1].decision_pass["status"], "complete")
 
-        # 4) Verify-further replay + verify_model binding + failed verification empty candidate_updates.
-        clef_vf = _RecordingClefAdapter(
-            settings,
-            next_choice="verify_further",
-            evidence_choice="insufficient_evidence",
+        # 4) Verify-further replay and the real HTTP bindings for both lanes.
+        decision_wires = []
+
+        def decide(request, **_transport):
+            assert_transport_admission(request)
+            decision_wires.append(request.data)
+            wire = json.loads(request.data)
+            choices = {
+                "kind": "behavioral_defect",
+                "evidence": "insufficient_evidence",
+                "next": "verify_further",
+                "duplicate": "different_concern",
+            }
+            answers = {}
+            for name, question in wire["questions"].items():
+                chosen = choices[name.rsplit("_", 1)[1]]
+                answers[name] = {
+                    "type": "choice",
+                    "choice": chosen,
+                    "probabilities": {
+                        choice: float(choice == chosen)
+                        for choice in question["criteria"]
+                    },
+                    "confidence": 1.0,
+                }
+            return io.BytesIO(
+                canonical(
+                    {
+                        "model": wire["model"],
+                        "answers": answers,
+                        "usage": {"input_tokens": 80, "output_tokens": 12},
+                    }
+                ).encode()
+            )
+
+        clef_vf = OllamaCloudDecisionProvider(
+            settings, key="offline-clef-key", opener=decide
         )
 
-        class _BoundedVerifyProvider(_DummyReviewProvider):
-            allow_model_override = False
+        verification_requests = []
 
-            def complete(self, request: Any) -> ProviderResponse:
-                self.calls.append(request)
-                payload = json.loads(request.prompt)
-                return ProviderResponse(
-                    text=canonical(
-                        {
-                            c["candidate_id"]: {
-                                "outcome": self.outcome,
-                                "evidence_sha256": [
-                                    e["sha256"] for e in c["evidence"][:8]
-                                ],
-                            }
-                            for c in payload["candidates"]
+        def verify(request):
+            verification_requests.append(request)
+            payload = json.loads(request.prompt)
+            return ProviderResponse(
+                text=canonical(
+                    {
+                        c["candidate_id"]: {
+                            "outcome": "supported",
+                            "evidence_sha256": [e["sha256"] for e in c["evidence"][:8]],
                         }
-                    ),
-                    provider=self.name,
-                    model=self.model,
-                )
+                        for c in payload["candidates"]
+                    }
+                ),
+                provider="ollama",
+                model=request.model,
+            )
 
-        rev_vf = _BoundedVerifyProvider()
+        rev_vf = OllamaProvider(
+            model="primary-verify",
+            max_output_tokens=1024,
+            allow_model_override=False,
+            opener=ollama_recording_opener(verify),
+        )
         svc_vf = ReviewService(
             rev_vf,
             stages=(Stage("review", "Review {diff}", ("summary", "comments")),),
@@ -2486,8 +2707,8 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
             persist_part=lambda r: parts_vf.append(r) or len(parts_vf),
         )
         self.assertEqual(out_vf.new_calls, 2)
-        self.assertEqual(len(rev_vf.calls), 1)
-        self.assertEqual(rev_vf.calls[0].model, rev_vf.model)
+        self.assertEqual(len(verification_requests), 1)
+        self.assertEqual(verification_requests[0].model, rev_vf.model)
         v_intents = [
             p
             for p in parts_vf
@@ -2497,6 +2718,32 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
         self.assertEqual(len(v_intents), 1)
         self.assertEqual(v_intents[0].part_payload["model"], rev_vf.model)
         self.assertEqual(v_intents[0].part_payload["max_output_tokens"], 1024)
+
+        # The live operation's primary spend is already charged before
+        # deferred Decision considers either of its routes.
+        primary_usage = BatchUsage(
+            provider_calls=2, input_bytes=10_000, output_bytes=600, output_reserved=500
+        )
+        prior_decision_requests = len(decision_wires)
+        new_parts: list[ReassessmentPartRecord] = []
+        blocked = run_deferred_decision_pass(
+            context=replace(ctx_vf, request_window_bytes=49_152),
+            plan_sha256=plan_vf,
+            operation_id="op-deferred-packed-input-exhausted",
+            batch_results=(b0_res, valid_res),
+            outputs_by_id=None,
+            remaining_review_calls=40,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_005.0,
+            existing_parts=new_parts,
+            persist_part=lambda rec: new_parts.append(rec) or len(new_parts),
+            total_input_limit=primary_usage.input_bytes,
+            primary_usage=primary_usage,
+        )
+        self.assertEqual(blocked.total_calls, 0)
+        self.assertEqual(len(decision_wires), prior_decision_requests)
+        self.assertEqual(len(verification_requests), 1)
+        self.assertFalse(any(rec.part_payload["kind"] == "intent" for rec in new_parts))
 
         # Replay decision outcome with verify_further when total_input_limit < evidence size
         # still verifies because verification packets use max(route_limit, prompt_cap).
@@ -2554,7 +2801,7 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
         # Replay decision outcome with verify_further:
         # - If total_input_limit < evidence bytes, candidate must NOT be stranded as verify_further.
         too_tight_parts = list(dec_parts_only)
-        rev_vf.calls.clear()
+        verification_requests.clear()
         out_too_tight = run_deferred_decision_pass(
             context=ctx_vf,
             plan_sha256=plan_vf,
@@ -2582,7 +2829,7 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
 
         # - With enough total_input_limit for prompt, verify_further proceeds and completes cleanly.
         tight_replay_parts = list(dec_parts_only)
-        rev_vf.calls.clear()
+        verification_requests.clear()
         out_tight = run_deferred_decision_pass(
             context=ctx_vf,
             plan_sha256=plan_vf,
@@ -2599,7 +2846,7 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
             total_input_limit=60_000,
         )
         self.assertEqual(out_tight.new_calls, 1)
-        self.assertEqual(len(rev_vf.calls), 1)
+        self.assertEqual(len(verification_requests), 1)
         self.assertEqual(out_tight.batch_results[1].decision_pass["status"], "complete")
 
 

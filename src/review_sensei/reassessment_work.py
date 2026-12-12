@@ -30,6 +30,7 @@ from .planning import (
     plan_work,
 )
 from .providers.base import ReviewProvider
+from .request_packing import pack_primary
 from .validation import DEFAULT_REVIEW_LIMITS, validate_bounded_text
 
 if TYPE_CHECKING:
@@ -281,6 +282,15 @@ def reassess(
                     request.prompt + "\n\n" + _CORRECTION,
                     output_tokens=request.max_output_tokens,
                 )
+                if fits:
+                    window, _ = budgets.effective_prompt_ceiling_bytes(
+                        output_tokens=request.max_output_tokens
+                    )
+                    pack_primary(
+                        provider,
+                        replace(request, prompt=request.prompt + "\n\n" + _CORRECTION),
+                        window=window,
+                    )
             except ReviewInputError:
                 fits = False
             if not fits:
@@ -307,6 +317,8 @@ def reassess(
         render=render,
         max_batches=max(1, tracker.budget.max_provider_calls),
         correction=_CORRECTION,
+        provider=provider,
+        window=tracker.request_window_bytes,
         authority_digest=authority_digest,
     )
 

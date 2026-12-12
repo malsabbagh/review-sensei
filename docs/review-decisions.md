@@ -260,13 +260,25 @@ not substitute a model summary for the missing joint evidence. Later candidates
 can still run. Unprocessed candidates stay visible; in legacy mode the review stays partial.
 
 Decision and verification batches share the original run tracker and deadline.
-Verification sends each candidate's full finding and un-compacted exact hunks,
-but leaves out duplicate-matching and lifecycle metadata used only by triage. A group that
-does not fit goes into separate requests, charged to the existing budget.
-A complete singleton that cannot fit remains pending. A hold due to remaining
-input allowance is reported separately from a per-request size hold. That is separate from `unprocessed_reasons`, which only
-counts candidates that never received a validated decision. Exhausting decision
-calls can leave no allowance for verification. Unknown decision output retains its reserved byte
+Legacy verification sends each candidate's full finding and ordered exact evidence,
+omitting only duplicate-matching and lifecycle metadata used by triage. Identical
+reviewed hunks shared by multiple candidates on the same path can be represented
+once, with the exact hash at each candidate's original position. Fetched evidence
+remains inline. A candidate can cite only its own supplied hashes (up to eight),
+not other candidates' shared evidence.
+
+Core and hosted deferred verification use the same packer. With built-in wire-aware
+adapters the actual encoded request body is measured, charged, and bound to the
+POST. Existing extension adapters without that interface remain prompt-metered.
+If a group does not fit, split between intact candidates without expanding the
+budget. An indivisible candidate that cannot fit stays pending. Verification logs
+distinguish remaining-budget holds, route size holds, transport errors, invalid JSON,
+response shape, candidate identity and invalid evidence hashes. Diagnostic fields
+are fixed labels and counts, not source or responses. A valid insufficient-evidence
+answer remains an assessment, not a parser error. Verification holds do not change
+`unprocessed_reasons`, which counts only candidates without a validated Decision
+assessment. Replaying a confirmed held attempt never retries it with this packer.
+Unknown decision output retains its reserved byte
 allowance. No retry or provider fallback is available. Decision processing is
 withheld after partial analysis or an analysis transport retry, because this
 first integration does not import unknown output reservations from that analysis.

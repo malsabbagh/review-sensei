@@ -31,7 +31,7 @@ class Fail(DecisionFixture):
             raise DecisionUnavailable(
                 DecisionReason.BUDGET, "rejected before transmission"
             )
-        work.execute("bounded", lambda timeout, maximum: "{}")
+        work.execute(self.serialize_request(request), lambda timeout, maximum: "{}")
         if self.mode == "refusal":
             raise DecisionAnswerError(
                 DecisionReason.REFUSAL, refused_subject=request.questions[0].subject

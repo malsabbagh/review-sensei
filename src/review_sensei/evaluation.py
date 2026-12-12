@@ -37,6 +37,7 @@ from .models import (
 from .providers.base import ReviewProvider
 from .providers.openrouter import is_allowlisted_openrouter_endpoint
 from .providers.profiles import ProviderProfile, get_provider_profile
+from .request_packing import EncodedRequest, encode_primary
 from .schemas import validate_public_document
 from .service import ReviewService
 from .stages import ReviewCategory, Stage
@@ -1009,6 +1010,35 @@ class MeasuredProvider:
         )
         self._usage_totals = dict(self._usage_known)
         self._reported_attempts = 0
+
+    @property
+    def allow_model_override(self) -> bool:
+        return bool(getattr(self._provider, "allow_model_override", True))
+
+    @property
+    def endpoint(self) -> object:
+        return getattr(self._provider, "endpoint", None)
+
+    @property
+    def completion_contract(self) -> object:
+        return getattr(self._provider, "completion_contract", None)
+
+    @property
+    def max_output_tokens(self) -> int | None:
+        return getattr(self._provider, "max_output_tokens", None)
+
+    @property
+    def max_wire_input_bytes(self) -> int | None:
+        return getattr(self._provider, "max_wire_input_bytes", None)
+
+    @property
+    def routing_policy(self) -> object:
+        return getattr(self._provider, "routing_policy", None)
+
+    def encode_request(self, request: ProviderRequest) -> EncodedRequest | None:
+        if self._provider is None:
+            raise RuntimeError("aggregate metrics provider cannot complete requests")
+        return encode_primary(self._provider, request)
 
     def complete(self, request: ProviderRequest) -> ProviderResponse:
         if self._provider is None:

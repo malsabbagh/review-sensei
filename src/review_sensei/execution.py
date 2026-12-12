@@ -19,7 +19,15 @@ from .models import ProviderRequest, ProviderResponse
 from .outcomes import ResourceBudgetTracker
 from .planning import ReviewWorkPlan, WorkBatch
 from .providers.base import ReviewProvider
-from .request_packing import EncodedRequest, complete_primary, probe_primary_wire
+from .request_packing import (
+    PACKING_POLICY,
+    EncodedRequest,
+    PlannedRequest,
+    RequestHeld,
+    complete_primary,
+    pack_primary,
+    probe_primary_wire,
+)
 from .validation import utf8_size, validate_bounded_text
 
 _LOGGER = logging.getLogger(__name__)
@@ -510,6 +518,7 @@ def execute_call(
     after_accounting: Callable[[], None] | None = None,
     output_accounting: OutputAccounting | None = None,
     defer_response_accounting: bool = False,
+    planned_request: PlannedRequest | None = None,
 ) -> CallResult[T]:
     """Count every dispatch, bound correction and transport retries, fail closed."""
     tracker.budget.validate_against_limits(request.limits)
@@ -527,6 +536,7 @@ def execute_call(
     tracker.response_bytes_reserved = max(
         tracker.response_bytes_reserved, output_accounting.unknown_response_bytes
     )
+    evidence_ids = planned_request.evidence_ids if planned_request is not None else ()
     # Per logical call, not per transport attempt. Never pool classes across
     # batches or give other schema/semantic errors a second correction.
     validation_reasons: list[str] = []
@@ -587,35 +597,57 @@ def execute_call(
 
     while True:
         require_binding()
-        diagnostic = tracker.admit_call(request.prompt)
-        if diagnostic:
-            return stopped(diagnostic)
-        prompt_fits, admitted = probe_dispatch(request)
-        if not prompt_fits:
-            return stopped("prompt_budget")
-        output_limit = min(
-            request.max_response_bytes,
-            budgets.batch_output_bytes,
-            budgets.max_total_output_bytes
-            - tracker.response_bytes
-            - tracker.response_bytes_reserved,
+        native_ceiling, _ = budgets.effective_prompt_ceiling_bytes(
+            output_tokens=request.max_output_tokens
         )
-        # Reserve the bounded response before dispatch. Do not send a request
-        # whose valid response could exceed the remaining aggregate allowance.
-        if output_limit <= 0:
-            return stopped("output_budget")
-        timeout = tracker.remaining_seconds()
-        if request.timeout_seconds is not None:
-            timeout = min(timeout, request.timeout_seconds)
-        if timeout <= 0:
-            return stopped("deadline_exceeded")
-        bounded = replace(
-            request, max_response_bytes=output_limit, timeout_seconds=timeout
+        window = min(
+            native_ceiling,
+            tracker.request_window_bytes
+            if tracker.request_window_bytes is not None
+            else native_ceiling,
         )
-        tracker.record_prompt_attempt(request.prompt)
-        tracker.record_provider_call()
-        output_accounting.inflight_response_bytes = output_limit
-        tracker.response_bytes_reserved += output_limit
+        try:
+            plan = planned_request or pack_primary(
+                provider, request, window=window, evidence_ids=evidence_ids
+            )
+        except RequestHeld as exc:
+            return stopped(exc.diagnostic or "request_encoding_unavailable")
+        planned_request = None
+        with tracker.dispatch_lock:
+            diagnostic = tracker.admit_call(request.prompt)
+            if diagnostic:
+                return stopped(diagnostic)
+            if (
+                plan.input_bytes > window
+                or not budgets.fits_prompt(
+                    request.prompt, output_tokens=request.max_output_tokens
+                )
+                or tracker.charged_input_bytes + plan.input_bytes
+                > budgets.max_total_prompt_bytes
+            ):
+                return stopped("prompt_budget")
+            output_limit = min(
+                request.max_response_bytes,
+                budgets.batch_output_bytes,
+                budgets.max_total_output_bytes
+                - tracker.response_bytes
+                - tracker.response_bytes_reserved,
+            )
+            if output_limit <= 0:
+                return stopped("output_budget")
+            timeout = tracker.remaining_seconds()
+            if request.timeout_seconds is not None:
+                timeout = min(timeout, request.timeout_seconds)
+            if timeout <= 0:
+                return stopped("deadline_exceeded")
+            bounded = replace(
+                request, max_response_bytes=output_limit, timeout_seconds=timeout
+            )
+            tracker.record_packed_request(
+                plan.source_bytes, plan.input_bytes if plan.wire is not None else None
+            )
+            output_accounting.inflight_response_bytes = output_limit
+            tracker.response_bytes_reserved += output_limit
         if before_dispatch is not None:
             before_dispatch(
                 evidence_digest(
@@ -631,6 +663,18 @@ def execute_call(
                         "max_response_bytes": bounded.max_response_bytes,
                         "timeout_seconds": bounded.timeout_seconds,
                         "provider_call": tracker.provider_calls,
+                        **(
+                            {
+                                "packing_policy": PACKING_POLICY,
+                                "wire_sha256": plan.wire.digest,
+                                "wire_bytes": plan.input_bytes,
+                                "route_sha256": plan.wire.route_digest,
+                                "window_bytes": plan.window,
+                                "evidence_ids": plan.evidence_ids,
+                            }
+                            if plan.wire is not None
+                            else {}
+                        ),
                     }
                 )
             )
@@ -654,7 +698,14 @@ def execute_call(
             return stopped("deadline_exceeded")
         bounded = replace(bounded, timeout_seconds=min(timeout, remaining))
         try:
-            response = complete_primary(provider, bounded, admitted)
+            response = complete_primary(
+                provider, bounded, plan, tracker.remaining_seconds
+            )
+        except RequestHeld as exc:
+            output_accounting.uncertain()
+            if after_accounting is not None:
+                after_accounting()
+            return stopped(exc.diagnostic or "request_encoding_unavailable")
         except ProviderError as exc:
             output_accounting.uncertain()
             if after_accounting is not None:
@@ -823,7 +874,7 @@ def execute_plan(
         raise ReviewInputError("work execution budgets do not match the admitted plan")
     cached: dict[str, CompletedBatch[T]] = {}
     terminal_pending: dict[str, str] = {}
-    requests: dict[str, ProviderRequest] = {}
+    requests: dict[str, tuple[ProviderRequest, PlannedRequest]] = {}
     request_digests: dict[str, str | None] = {}
     checkpoint_loaded = False
     admission_checked = False
@@ -876,6 +927,17 @@ def execute_plan(
     for batch in plan.batches:
         try:
             request = render(batch)
+            window, _ = budgets.effective_prompt_ceiling_bytes(
+                output_tokens=request.max_output_tokens
+            )
+            if tracker.request_window_bytes is not None:
+                window = min(window, tracker.request_window_bytes)
+            packed = pack_primary(
+                provider,
+                request,
+                window=window,
+                evidence_ids=tuple(record.evidence_id for record in batch.records),
+            )
         except ReviewInputError:
             if tracker.elapsed_ms() >= tracker.budget.timeout_ms:
                 raise ReviewInputError(
@@ -883,7 +945,7 @@ def execute_plan(
                 ) from None
             request_digests[batch.batch_id] = None
             continue
-        requests[batch.batch_id] = request
+        requests[batch.batch_id] = (request, packed)
         request_digests[batch.batch_id] = evidence_digest(
             {
                 "domain": "reviewsensei:work-request:v1",
@@ -897,6 +959,18 @@ def execute_plan(
                 "max_prompt_bytes": request.max_prompt_bytes,
                 "max_response_bytes": request.max_response_bytes,
                 "budget": budgets.digest,
+                **(
+                    {
+                        "packing_policy": PACKING_POLICY,
+                        "wire_sha256": packed.wire.digest,
+                        "wire_bytes": packed.input_bytes,
+                        "route_sha256": packed.wire.route_digest,
+                        "window_bytes": packed.window,
+                        "evidence_ids": packed.evidence_ids,
+                    }
+                    if packed.wire is not None
+                    else {}
+                ),
             }
         )
     if admitted_digests is not None and dict(admitted_digests) != request_digests:
@@ -1018,11 +1092,11 @@ def execute_plan(
             retained_pending = pending + [
                 (
                     identity,
-                    "interrupted"
-                    if checkpoint is None
+                    "dispatch-outcome-unknown"
+                    if dispatched and offset == next_index
                     else (
-                        "dispatch-outcome-unknown"
-                        if dispatched and offset == next_index
+                        "interrupted"
+                        if checkpoint is None
                         else terminal_pending.get(identity, "queued")
                     ),
                 )
@@ -1052,6 +1126,7 @@ def execute_plan(
                     "response_bytes",
                 )
             )
+            counters += (tracker.charged_input_bytes,)
             signature = (execution, counters)
             # The last per-batch receipt already accounts for all obligations.
             # Repeating its activation cannot add durability or replenish time.
@@ -1113,7 +1188,7 @@ def execute_plan(
             )
             save_state(index + 1, batch=batch)
             continue
-        request = planned_request
+        request, packed = planned_request
         request_digest = request_digests[batch.batch_id]
         assert request_digest is not None
         previous = cached.get(batch.batch_id)
@@ -1181,6 +1256,7 @@ def execute_plan(
             ),
             output_accounting=accounting,
             defer_response_accounting=checkpoint is not None,
+            planned_request=packed,
         )
         if result.value is None or result.diagnostic is not None:
             pending.extend(

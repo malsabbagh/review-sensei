@@ -16,7 +16,7 @@ Planner roles across ``review_sensei``:
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from typing import Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Callable, Mapping, Sequence
 
 from .budgets import EffectiveWorkBudget
 from .context import PromptContextOverflow
@@ -37,6 +37,7 @@ from .evidence import (
     evidence_digest,
     evidence_order,
 )
+from .request_packing import RequestHeld, pack_primary
 from .validation import (
     DEFAULT_REVIEW_LIMITS,
     DEFAULT_TOTAL_WORK_BUDGET,
@@ -47,6 +48,9 @@ from .validation import (
     validate_bounded_text,
     validate_repository_path,
 )
+
+if TYPE_CHECKING:
+    from .providers.base import ReviewProvider
 
 
 @dataclass(frozen=True)
@@ -324,6 +328,8 @@ def plan_work(
     render: Callable[[WorkBatch], object],
     max_batches: int = 8,
     correction: str = "",
+    provider: ReviewProvider | None = None,
+    window: int | None = None,
     authority_digest: str = "",
     subdivision_stop_reasons: Mapping[str, str] | None = None,
 ) -> ReviewWorkPlan:
@@ -420,7 +426,23 @@ def plan_work(
         if not isinstance(request, ProviderRequest):
             raise ReviewInputError("work renderer must return a ProviderRequest")
         prompt = request.prompt + ("\n\n" + correction if correction else "")
-        return budgets.fits_prompt(prompt, output_tokens=request.max_output_tokens)
+        if not budgets.fits_prompt(prompt, output_tokens=request.max_output_tokens):
+            return False
+        if provider is not None:
+            native_ceiling, _ = budgets.effective_prompt_ceiling_bytes(
+                output_tokens=request.max_output_tokens
+            )
+            try:
+                pack_primary(
+                    provider,
+                    replace(request, prompt=prompt),
+                    window=min(native_ceiling, window)
+                    if window is not None
+                    else native_ceiling,
+                )
+            except RequestHeld:
+                return False
+        return True
 
     def _overflow_detail(
         item: WorkRequirement,
@@ -537,6 +559,8 @@ def plan_continuation(
     budgets: EffectiveWorkBudget,
     render: Callable[[WorkBatch], object],
     correction: str = "",
+    provider: ReviewProvider | None = None,
+    window: int | None = None,
     deferred: dict[str, str] | None = None,
 ) -> ReviewWorkPlan:
     """Keep compatible receipts fixed and pack remaining work with plan_work."""
@@ -572,6 +596,8 @@ def plan_continuation(
         budgets=budgets,
         render=render,
         correction=correction,
+        provider=provider,
+        window=window,
         authority_digest=previous.authority_digest,
     )
     return ReviewWorkPlan(

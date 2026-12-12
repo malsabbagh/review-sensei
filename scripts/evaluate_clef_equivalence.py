@@ -129,6 +129,7 @@ def _fixture_context(case, provider, settings, *, reorder):
         pull_request=1,
         head_sha="c" * 40,
         model_name="frozen-review-input",
+        request_window_bytes=None,  # Offline fixture has no hosted route window.
         planned_batches=(batch,),
         prior_findings=tuple(item[1] for item in prior.values()),
         service=SimpleNamespace(

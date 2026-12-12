@@ -55,6 +55,11 @@
           "minimum": 0,
           "maximum": 86400000
         },
+        "response_bytes_reserved": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1048576
+        },
         "counters": {
           "type": "object",
           "additionalProperties": false,
@@ -90,6 +95,11 @@
               "type": "integer",
               "minimum": 0,
               "maximum": 1048576
+            },
+            "request_body_bytes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2097152
             }
           }
         },

@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from review_sensei.budgets import MAX_TOTAL_OUTPUT_BYTES, MAX_TOTAL_PROMPT_BYTES
 from review_sensei.decision_configuration import DecisionConfiguration
 from review_sensei.decision_execution import DecisionExecution
 from review_sensei.decision_provider import canonical
@@ -15,6 +16,7 @@ from review_sensei.errors import ReviewSenseiError
 from review_sensei.human_assessment import finding_instance_fingerprint
 from review_sensei.models import ReviewComment, ReviewResult
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
+from review_sensei.request_packing import dispatch_decision
 from review_sensei.review_decision_contract import (
     ReviewDecisionQuestion,
     ReviewDecisionRequest,
@@ -72,6 +74,9 @@ def assess_associations(
     remaining_calls: int,
     timeout_seconds: float,
     partial_link_only: bool = False,
+    tracker: ResourceBudgetTracker | None = None,
+    total_input_limit: int = MAX_TOTAL_PROMPT_BYTES,
+    total_output_limit: int = MAX_TOTAL_OUTPUT_BYTES,
 ) -> tuple[dict[str, PriorFindingResolution], int]:
     prior = context.prior_findings
     if not prior or not result.comments:
@@ -116,15 +121,19 @@ def assess_associations(
         return retained, 0
     if timeout_seconds < 0.001:
         return retained, 0
-    work = DecisionExecution(
-        ResourceBudgetTracker(
-            replace(
-                budget, timeout_ms=min(budget.timeout_ms, int(timeout_seconds * 1000))
-            )
-        ),
-        settings,
-        min(remaining_calls, budget.max_provider_calls),
+    tracker = tracker or ResourceBudgetTracker(
+        replace(budget, timeout_ms=min(budget.timeout_ms, int(timeout_seconds * 1000)))
     )
+    work = DecisionExecution(
+        tracker,
+        settings,
+        min(
+            tracker.provider_calls + remaining_calls, tracker.budget.max_provider_calls
+        ),
+        total_input_limit=total_input_limit,
+        total_output_limit=total_output_limit,
+    )
+    work.tracker.request_window_bytes = context.request_window_bytes
     previous = result.decision_pass or {}
     counters = {
         key: previous.get(key, 0)
@@ -229,7 +238,12 @@ def assess_associations(
                     settings.provider or "",
                     settings.model,
                 )
-                response = provider.evaluate(request, work)
+                response = dispatch_decision(
+                    provider,
+                    request,
+                    work,
+                    require_wire=context.request_window_bytes is not None,
+                )
                 response.validate(request)
                 if (
                     work.calls != before + 1

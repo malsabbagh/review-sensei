@@ -7,6 +7,7 @@ library seams, not live capabilities, hosted delivery or model quality.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import itertools
 import json
@@ -15,6 +16,7 @@ import tempfile
 import unittest
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
@@ -42,19 +44,41 @@ from review_sensei.cli import main
 from review_sensei.context import ReviewContextCacheKey
 from review_sensei.convergence import ReviewConvergencePolicy
 from review_sensei.conversation import ConversationService
+from review_sensei.decision_configuration import DecisionConfiguration
+from review_sensei.decision_diagnostics import DecisionUnavailable
+from review_sensei.decision_execution import DecisionExecution
+from review_sensei.decision_shadow import replay_finalized_shadow
 from review_sensei.errors import ProviderError, ReviewInputError
 from review_sensei.human_assessment import HumanAssessmentService
 from review_sensei.models import (
     ConversationContext,
+    ProviderRequest,
     ReviewComment,
     ReviewRequest,
     ReviewResult,
 )
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.providers import registry
+from review_sensei.providers.decision import (
+    OllamaDecisionProvider,
+    default_decision_registry,
+)
 from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.providers.openrouter import OpenRouterRoutingPolicy
 from review_sensei.providers.registry import ProviderSettings
+from review_sensei.request_packing import (
+    RequestHeld,
+    _attempt,
+    complete_primary,
+    consume_transport,
+    dispatch_decision,
+    dispatch_primary,
+    pack_primary,
+)
+from review_sensei.review_decision_contract import (
+    ReviewDecisionQuestion,
+    ReviewDecisionRequest,
+)
 from review_sensei.service import ReviewService
 from review_sensei.stages import Stage
 
@@ -242,6 +266,49 @@ ADAPTER_CASES = (
 )
 
 
+def assert_transport_admission(request):
+    attempt = _attempt.get()
+    assert attempt is not None and attempt.consumed
+    assert attempt.plan.wire is not None
+    wire = attempt.plan.wire
+    assert request.full_url == wire.endpoint
+    assert request.data == wire.body
+    assert len(request.data) <= attempt.plan.window
+    assert hashlib.sha256(request.data).hexdigest() == wire.digest
+
+
+def ollama_recording_opener(reply):
+    """Return a local opener that checks the actual HTTP request before replying."""
+
+    def respond(request, **_transport):
+        assert_transport_admission(request)
+        payload = json.loads(request.data)
+        output = reply(
+            ProviderRequest(prompt=payload["prompt"], model=payload["model"])
+        )
+        return io.BytesIO(
+            json.dumps(
+                {
+                    "response": output.text,
+                    "model": payload["model"],
+                    "done": True,
+                    "done_reason": "stop",
+                    "eval_count": 1,
+                }
+            ).encode()
+        )
+
+    return respond
+
+
+def recording_ollama(reply):
+    """Inject a local opener while preserving the real adapter's encoding path."""
+    return patch(
+        "review_sensei.providers.registry.OllamaProvider",
+        partial(OllamaProvider, opener=ollama_recording_opener(reply)),
+    )
+
+
 class Transport:
     def __init__(self, case, actions):
         self.case = case
@@ -250,10 +317,12 @@ class Transport:
         self.calls = []
 
     def __call__(self, request, timeout, context):
+        assert_transport_admission(request)
         payload = json.loads(request.data)
         self.calls.append(
             {
                 "payload": payload,
+                "wire": request.data,
                 "timeout": timeout,
                 "url": request.full_url,
                 "authorization": request.get_header("Authorization"),
@@ -867,6 +936,46 @@ class _CommonFlows:
                 self.assertEqual(run.outcome.retry_attempts, 0)
                 self.assert_withheld(run)
 
+    def test_exact_serialized_window_includes_unicode_escaping_and_routing(self):
+        provider, transport = self.fixture([(0, CLEAN)])
+        request = ProviderRequest(
+            prompt='héllo 🐙\n"quoted" and ' + chr(92), model=provider.model
+        )
+        planned = pack_primary(provider, request, require_wire=True)
+        self.assertGreater(planned.input_bytes, planned.source_bytes)
+        tracker = ResourceBudgetTracker(ResourceBudget.create())
+        tracker.request_window_bytes = planned.input_bytes - 1
+        with self.assertRaisesRegex(RequestHeld, "prompt_budget"):
+            dispatch_primary(provider, request, tracker, require_wire=True)
+        self.assertEqual((tracker.provider_calls, transport.calls), (0, []))
+
+        tracker.request_window_bytes = planned.input_bytes
+        dispatch_primary(provider, request, tracker, require_wire=True)
+        self.assertEqual((tracker.provider_calls, len(transport.calls)), (1, 1))
+        self.assertEqual(tracker.prompt_bytes, planned.source_bytes)
+        self.assertEqual(tracker.request_body_bytes, planned.input_bytes)
+
+    def test_missing_mismatched_expired_or_reused_admission_has_zero_extra_sends(self):
+        provider, transport = self.fixture([(0, CLEAN)])
+        request = ProviderRequest(
+            prompt="Synthetic bounded input", model=provider.model
+        )
+        original = pack_primary(provider, request, require_wire=True)
+        with self.assertRaisesRegex(RequestHeld, "request_admission_missing"):
+            consume_transport(original.wire, 1.0)
+        with self.assertRaisesRegex(RequestHeld, "deadline_exceeded"):
+            complete_primary(provider, request, original, lambda: 0.0)
+        changed = replace(request, prompt=request.prompt.replace("bounded", "changed"))
+        with self.assertRaisesRegex(RequestHeld, "request_admission_mismatch"):
+            complete_primary(provider, changed, original, lambda: 1.0)
+        self.assertEqual(transport.calls, [])
+
+        renewed = pack_primary(provider, request, require_wire=True)
+        complete_primary(provider, request, renewed, lambda: 1.0)
+        with self.assertRaisesRegex(RequestHeld, "request_admission_mismatch"):
+            complete_primary(provider, request, renewed, lambda: 1.0)
+        self.assertEqual(len(transport.calls), 1)
+
     def test_prompt_budget_exhaustion_refuses_before_real_transport(self):
         for mode in ("legacy", "unified"):
             with self.subTest(mode=mode):
@@ -1174,6 +1283,179 @@ class OllamaApprovedSettingsTests(unittest.TestCase):
                 self.assertEqual(run.result.review_status, "complete")
                 self.assertEqual(transport.calls[0]["payload"]["model"], model)
                 self.assertIsNone(provider.completion_contract)
+
+    def test_shared_window_resolves_the_smallest_of_primary_stage_and_decision_routes(
+        self,
+    ):
+        case = ADAPTER_CASES[0]
+        default = case.create(Transport(case, []))
+        override = case.create(Transport(case, []), model="glm-5.3:cloud")
+        stage = Stage(
+            name="alternate", prompt_template="{diff}", outputs=("summary", "comments")
+        )
+        primary_stage = replace(stage, name="primary")
+        request = ReviewRequest(diff=DIFF)
+        budget = ResourceBudget.create()
+        for primary, alternate, decision in (
+            (20000, 30000, 40000),
+            (40000, 20000, 30000),
+            (30000, 40000, 20000),
+        ):
+            with self.subTest(primary=primary, alternate=alternate, decision=decision):
+                default.max_wire_input_bytes = primary
+                override.max_wire_input_bytes = alternate
+                settings = DecisionConfiguration(
+                    enabled=True,
+                    provider="ollama",
+                    model="fixture-decision",
+                )
+                decision_provider = default_decision_registry().create(settings, {})
+                decision_provider.max_wire_input_bytes = decision
+                service = ReviewService(
+                    default,
+                    stages=(primary_stage, stage),
+                    stage_providers={"alternate": override},
+                    work_budgets=ReviewWorkBudgets(mode="unified"),
+                    budget=budget,
+                    decision_configuration=settings,
+                    decision_provider=decision_provider,
+                )
+                self.assertEqual(service.request_window_bytes(request, budget), 20000)
+
+    def test_shadow_only_input_limit_preserves_live_bytes_coverage_spend_and_verdict(
+        self,
+    ):
+        case = ADAPTER_CASES[0]
+        request = ReviewRequest(
+            diff=DIFF.replace(
+                "+return reject_remote_requests(data)", "+value = " + "a" * 9000
+            ),
+            base_sha=BASE,
+            head_sha=HEAD,
+            repository="example/repository",
+            pull_request_number=7,
+        )
+        finding = {
+            "path": "app.py",
+            "line": 1,
+            "body": "The replacement has no defined input.",
+            "severity": "high",
+            "blocking": True,
+        }
+        review_answer = json.dumps(
+            {"summary": "Synthetic review.", "comments": [finding]}
+        )
+        legacy = DecisionConfiguration(
+            enabled=True, provider="ollama", model="fixture-decision"
+        )
+        smaller = 6000
+        shadow = replace(legacy, verdict_mode="shadow", shadow_max_input_bytes=smaller)
+        enforce = replace(legacy, verdict_mode="enforce", max_input_bytes=smaller)
+        decisions = []
+        body_counts = []
+        services = []
+        live_results = []
+        budget = ResourceBudget.create()
+
+        def decide(http_request, *, timeout):
+            assert_transport_admission(http_request)
+            decisions.append(http_request.data)
+            payload = json.loads(http_request.data)
+            picks = {
+                "kind": "behavioral_defect",
+                "evidence": "supported",
+                "next": "continue",
+                "duplicate": "different_concern",
+            }
+            answers = {
+                name: picks[name.rsplit("_", 1)[1]]
+                for name in payload["format"]["required"]
+            }
+            return io.BytesIO(
+                json.dumps(
+                    {
+                        "model": payload["model"],
+                        "done": True,
+                        "done_reason": "stop",
+                        "response": json.dumps(answers),
+                    }
+                ).encode()
+            )
+
+        for settings in (legacy, shadow):
+            transport = Transport(case, [(0, review_answer)])
+            provider = case.create(transport)
+            live_decisions = OllamaDecisionProvider(settings, opener=decide)
+            service = ReviewService(
+                provider,
+                work_budgets=ReviewWorkBudgets(mode="unified"),
+                budget=budget,
+                decision_configuration=settings,
+                decision_provider=live_decisions,
+            )
+            services.append(service)
+            tracker = ResourceBudgetTracker(budget, monotonic=transport.clock)
+            run = service.run(request, tracker=tracker, collect_shadow_snapshot=True)
+            self.assertEqual(run.result.review_status, "complete")
+            self.assertEqual(tracker.request_window_bytes, 49_152)
+            self.assertGreater(tracker.request_body_bytes, smaller)
+            live_results.append((run.result.to_dict(), run.outcome.to_dict()))
+            body_counts.append(transport.calls[0]["wire"])
+        self.assertEqual(body_counts[0], body_counts[1])
+        self.assertEqual(decisions[0], decisions[1])
+        self.assertEqual(live_results[0], live_results[1])
+
+        # A smaller shadow-only binding has its own request gate and tracker.
+        shadow_provider = OllamaDecisionProvider(
+            shadow.shadow_configuration(), opener=decide
+        )
+        shadow_provider.max_wire_input_bytes = smaller
+        replay = replay_finalized_shadow(
+            request=request,
+            primary_result=run.shadow_primary,
+            settings=shadow,
+            decision_provider=shadow_provider,
+            review_provider=services[-1].provider,
+            primary_complete=True,
+        )
+        self.assertEqual(replay.decision_pass["calls"], 0)
+        self.assertEqual(len(decisions), 2)
+
+        transport = Transport(case, [])
+        enforced_provider = OllamaDecisionProvider(enforce, opener=decide)
+        enforced_provider.max_wire_input_bytes = shadow_provider.max_wire_input_bytes
+        enforcement = ReviewService(
+            case.create(transport),
+            work_budgets=ReviewWorkBudgets(mode="unified"),
+            decision_configuration=enforce,
+            decision_provider=enforced_provider,
+        )
+        tracker = ResourceBudgetTracker(budget, monotonic=transport.clock)
+        enforced = enforcement.run(request, tracker=tracker)
+        self.assertEqual(tracker.request_window_bytes, smaller)
+        self.assertFalse(enforced.analysis_complete)
+        self.assertEqual(transport.calls, [])
+        live_packet = ReviewDecisionRequest(
+            json.dumps({"evidence": "a" * 9000}),
+            (
+                ReviewDecisionQuestion(
+                    "probe",
+                    "candidate",
+                    "Assess the supplied evidence.",
+                    ("supports", "uncertain"),
+                ),
+            ),
+            enforce.provider,
+            enforce.model,
+        )
+        with self.assertRaises(DecisionUnavailable):
+            dispatch_decision(
+                enforcement.decision_provider,
+                live_packet,
+                DecisionExecution(tracker, enforce, budget.max_provider_calls),
+            )
+        self.assertEqual(tracker.provider_calls, 0)
+        self.assertEqual(len(decisions), 2)
 
     def test_strict_ollama_completion_is_an_explicit_library_opt_in(self):
         case = ADAPTER_CASES[0]
