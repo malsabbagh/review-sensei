@@ -14,6 +14,10 @@ class ReviewInputError(ReviewSenseiError, ValueError):
         self.diagnostic = diagnostic
 
 
+class ReviewResultSizeError(ReviewInputError):
+    """Raised only when the complete result exceeds its configured byte limit."""
+
+
 BENIGN_LIFECYCLE_RACE_REASONS = frozenset(
     {
         "policy_commit_superseded",
