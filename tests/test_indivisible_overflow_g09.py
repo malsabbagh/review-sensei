@@ -21,7 +21,6 @@ from test_review_run_rescan import partial_fixture, request
 from review_sensei import cli as core_cli
 from review_sensei.budgets import (
     COMPLETE_TEXT_CONTRACT,
-    LEGACY_ASSESSMENT_PROMPT_BYTES,
     ProviderCapabilities,
     ReviewWorkBudgets,
 )
@@ -71,6 +70,8 @@ from review_sensei.service import _PROVIDER_OUTPUT_CORRECTION, ReviewService
 from review_sensei.session import InMemorySessionLedger, SessionIdentity
 from review_sensei.stages import ReviewCategory, Stage
 from review_sensei.validation import ReviewLimits
+
+PROMPT_CEILING_BYTES = 49_152
 
 
 class _RecordingProvider:
@@ -259,9 +260,7 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
                     + "\n"
                     + selected.diff
                 ),
-                fits=lambda prompt: (
-                    len(prompt.encode("utf-8")) <= LEGACY_ASSESSMENT_PROMPT_BYTES
-                ),
+                fits=lambda prompt: len(prompt.encode("utf-8")) <= PROMPT_CEILING_BYTES,
             )
 
         provider = _RecordingProvider()
@@ -281,7 +280,9 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
                 ),
             ),
             budget=ResourceBudget.create(max_provider_calls=4),
-            work_budgets=ReviewWorkBudgets(mode="unified"),
+            work_budgets=ReviewWorkBudgets(
+                mode="unified", batch_prompt_bytes=PROMPT_CEILING_BYTES
+            ),
         )
         run = service.run(request)
         self.assertEqual(len(provider.requests), 0)
@@ -293,7 +294,7 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
         report = classify_mandatory_prompt_overflow(
             request,
             active_category_ids=("architecture",),
-            max_prompt_bytes=LEGACY_ASSESSMENT_PROMPT_BYTES,
+            max_prompt_bytes=PROMPT_CEILING_BYTES,
             error=overflow_ctx.exception,
             result=run.result,
         )
@@ -308,7 +309,7 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
         )
         self.assertNotIn("docs/guide.md", unit.mandatory_documents)
         self.assertEqual(unit.unit_bytes, len(pinned.content.encode("utf-8")))
-        self.assertEqual(unit.limit_bytes, LEGACY_ASSESSMENT_PROMPT_BYTES)
+        self.assertEqual(unit.limit_bytes, PROMPT_CEILING_BYTES)
         self.assertEqual(unit.coverage_reason, "chunk-preflight-failed")
         self.assertTrue(unit.indivisible)
         self.assertNotIn("review_remaining", unit.permitted_routes)
@@ -318,7 +319,7 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
         )
         self.assertTrue(report.incomplete_coverage_tokens)
         self.assertIn("docs/architecture/mandatory-rules.md", unit.diagnostic)
-        self.assertIn(str(LEGACY_ASSESSMENT_PROMPT_BYTES), unit.diagnostic)
+        self.assertIn(str(PROMPT_CEILING_BYTES), unit.diagnostic)
 
     def test_binary_generated_lockfile_rename_and_deletion_classifications(
         self,
@@ -581,7 +582,9 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
         )
         self.assertEqual(wunits2[0].unit_kind, "oversized_hunk")
 
-        prompt_budget = ReviewWorkBudgets(mode="unified").effective(
+        prompt_budget = ReviewWorkBudgets(
+            mode="unified", batch_prompt_bytes=PROMPT_CEILING_BYTES
+        ).effective(
             limits=ReviewLimits(),
             resource=ResourceBudget.create(max_provider_calls=4),
             mode="discovery",
@@ -971,7 +974,6 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
             set(contracts),
             {
                 "per_request_diff_bytes",
-                "legacy_unqualified_prompt_bytes",
                 "unified_batch_prompt_bytes",
                 "qualified_token_window_input_ceiling",
                 "per_run_provider_calls",
@@ -1087,7 +1089,7 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
                     self.assertFalse(cov_rep.fully_reviewed)
                     self.assertEqual(cov_rep.units[0].unit_kind, "oversized_hunk")
 
-        # 2. Exact unqualified prompt-byte boundary (LEGACY_ASSESSMENT_PROMPT_BYTES = 49,152)
+        # 2. Exact configured prompt-byte boundary (PROMPT_CEILING_BYTES = 49,152)
         # AND 3. Exact qualified token-window boundary (ProviderCapabilities.fits)
         # with mandatory pinned context (`reason="pinned"`):
         small_diff = (
@@ -1137,7 +1139,9 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
                 probe_prov,
                 stages=(stage,),
                 budget=ResourceBudget.create(max_provider_calls=2),
-                work_budgets=ReviewWorkBudgets(mode="unified"),
+                work_budgets=ReviewWorkBudgets(
+                    mode="unified", batch_prompt_bytes=PROMPT_CEILING_BYTES
+                ),
                 capabilities=caps,
             )
             probe_run = probe_svc.run(_req_with_pinned_len(n_bytes))
@@ -1160,15 +1164,17 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
             measured_near = _measure_framed(near_target, caps=caps)
             return target_ceiling - (measured_near - near_target)
 
-        # 2a. Unqualified LEGACY_ASSESSMENT_PROMPT_BYTES (49,151 / 49,152 / 49,153 UTF-8 bytes):
-        exact_pinned_legacy = _calibrate_exact_pinned(LEGACY_ASSESSMENT_PROMPT_BYTES)
+        # 2a. Configured PROMPT_CEILING_BYTES (49,151 / 49,152 / 49,153 UTF-8 bytes):
+        exact_pinned_legacy = _calibrate_exact_pinned(PROMPT_CEILING_BYTES)
         for delta, should_admit in ((-1, True), (0, True), (1, False)):
             p_prov = _RecordingProvider()
             p_svc = ReviewService(
                 p_prov,
                 stages=(stage,),
                 budget=ResourceBudget.create(max_provider_calls=2),
-                work_budgets=ReviewWorkBudgets(mode="unified"),
+                work_budgets=ReviewWorkBudgets(
+                    mode="unified", batch_prompt_bytes=PROMPT_CEILING_BYTES
+                ),
             )
             req_cand = _req_with_pinned_len(exact_pinned_legacy + delta)
             res_cand = p_svc.run(req_cand)
@@ -1183,7 +1189,7 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
                         + _PROVIDER_OUTPUT_CORRECTION
                     ).encode("utf-8")
                 )
-                self.assertEqual(framed_len, LEGACY_ASSESSMENT_PROMPT_BYTES + delta)
+                self.assertEqual(framed_len, PROMPT_CEILING_BYTES + delta)
                 self.assertIn(
                     "R" * (exact_pinned_legacy + delta), p_prov.requests[-1].prompt
                 )
@@ -1218,7 +1224,9 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
                 t_prov,
                 stages=(stage,),
                 budget=ResourceBudget.create(max_provider_calls=2),
-                work_budgets=ReviewWorkBudgets(mode="unified"),
+                work_budgets=ReviewWorkBudgets(
+                    mode="unified", batch_prompt_bytes=PROMPT_CEILING_BYTES
+                ),
                 capabilities=qual_cap,
             )
             req_tok = _req_with_pinned_len(exact_pinned_tokens + delta)

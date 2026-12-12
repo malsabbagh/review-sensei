@@ -8,7 +8,7 @@ from dataclasses import replace
 
 from review_sensei_github.publication import approval_eligibility_from_body
 
-from review_sensei.budgets import ReviewWorkBudgets
+from review_sensei.budgets import MIN_PROMPT_BYTES, ReviewWorkBudgets
 from review_sensei.human_assessment import HumanReviewFinding, PendingHumanReview
 from review_sensei.models import ProviderResponse
 from tests import test_human_assessment as host
@@ -58,7 +58,7 @@ class PackingLifecycleTests(unittest.TestCase):
                 self.assertEqual(outcome.approval_status, "approved")
                 self.assertEqual(len(provider.calls), 1)
                 request = provider.calls[0]
-                self.assertLessEqual(len(request.prompt.encode()), 48 * 1024)
+                self.assertLessEqual(len(request.prompt.encode()), MIN_PROMPT_BYTES)
                 self.assertLessEqual(request.max_response_bytes, 16 * 1024)
                 document = request_document(request)
                 self.assertEqual(len(document["pending"]), 1)
@@ -151,10 +151,10 @@ class PackingLifecycleTests(unittest.TestCase):
                 if case == "missing":
                     state.files.pop()
                 elif case == "single-oversized":
-                    state.files[-1]["patch"] = large_patch(60 * 1024)
+                    state.files[-1]["patch"] = large_patch(300 * 1024)
                 else:
                     for file in state.files:
-                        file["patch"] = large_patch(7 * 1024)
+                        file["patch"] = large_patch(40 * 1024)
                 provider = AssessingProvider()
                 outcome, _ = state.application_reply(
                     provider, work_budgets=ReviewWorkBudgets(mode="unified")

@@ -8,7 +8,7 @@ import unittest
 
 from review_sensei.budgets import (
     COMPLETE_TEXT_CONTRACT,
-    LEGACY_ASSESSMENT_PROMPT_BYTES,
+    MIN_PROMPT_BYTES,
     ProviderCapabilities,
     ReviewWorkBudgets,
 )
@@ -35,6 +35,8 @@ from review_sensei.providers.base import ReviewProvider
 from review_sensei.service import ReviewService
 from review_sensei.stages import ReviewCategory, Stage
 from review_sensei.validation import ReviewLimits
+
+PROMPT_CEILING_BYTES = 49_152
 
 
 class _RecordingProvider(ReviewProvider):
@@ -82,18 +84,18 @@ def _make_lens(category_id: str, *, doc_path: str, size: int) -> ReviewLensConte
 
 
 class MandatoryOverflowDiagnosticsTests(unittest.TestCase):
-    def test_effective_prompt_ceiling_bytes_reports_legacy_clamp(self) -> None:
+    def test_unqualified_prompt_ceiling_is_the_configured_target(self) -> None:
         budgets = ReviewWorkBudgets(mode="unified")
-        unqualified = budgets.effective(
-            limits=ReviewLimits(),
-            resource=ResourceBudget.create(),
-            mode="discovery",
-            capabilities=None,
-        )
-        self.assertEqual(
-            unqualified.effective_prompt_ceiling_bytes(),
-            (LEGACY_ASSESSMENT_PROMPT_BYTES, True),
-        )
+        for mode in ("discovery", "reassessment"):
+            unqualified = budgets.effective(
+                limits=ReviewLimits(),
+                resource=ResourceBudget.create(),
+                mode=mode,
+                capabilities=None,
+            )
+            self.assertEqual(
+                unqualified.effective_prompt_ceiling_bytes(), MIN_PROMPT_BYTES
+            )
 
         small = ReviewWorkBudgets(mode="unified", batch_prompt_bytes=16384).effective(
             limits=ReviewLimits(),
@@ -101,7 +103,7 @@ class MandatoryOverflowDiagnosticsTests(unittest.TestCase):
             mode="discovery",
             capabilities=None,
         )
-        self.assertEqual(small.effective_prompt_ceiling_bytes(), (16384, False))
+        self.assertEqual(small.effective_prompt_ceiling_bytes(), 16384)
 
         caps = ProviderCapabilities(
             context_tokens=128_000,
@@ -119,8 +121,7 @@ class MandatoryOverflowDiagnosticsTests(unittest.TestCase):
             mode="discovery",
             capabilities=caps,
         )
-        ceiling, clamped = qualified.effective_prompt_ceiling_bytes(output_tokens=4096)
-        self.assertFalse(clamped)
+        ceiling = qualified.effective_prompt_ceiling_bytes(output_tokens=4096)
         margin = max(512, (128_000 + 19) // 20)
         self.assertEqual(
             ceiling,
@@ -157,7 +158,6 @@ index 1111111..2222222 100644
                 fits=lambda prompt: len(prompt.encode("utf-8")) <= 1000,
                 prompt_ceiling_bytes=1000,
                 extra_prompt_bytes=50,
-                clamped_by_legacy_48k=False,
             )
         exc = ctx.exception
         self.assertEqual(exc.prompt_ceiling_bytes, 1000)
@@ -170,7 +170,6 @@ index 1111111..2222222 100644
         self.assertEqual(
             exc.framing_bytes, expected_rendered - exc.evidence_bytes - 1200
         )
-        self.assertFalse(exc.clamped_by_legacy_48k)
 
     def test_subdivide_hunk_records_all_four_stop_reasons(self) -> None:
         snapshot = EvidenceSnapshot(base_sha="a" * 40, head_sha="b" * 40)
@@ -304,9 +303,7 @@ index 1111111..2222222 100644
         small_note = _batch_scope_note(
             batch,
             changed_paths=("src/a.py", *many_paths),
-            max_other_paths_bytes=min(
-                2048, max(512, LEGACY_ASSESSMENT_PROMPT_BYTES // 16)
-            ),
+            max_other_paths_bytes=min(2048, max(512, PROMPT_CEILING_BYTES // 16)),
         )
         self.assertLessEqual(len(small_note.encode("utf-8")), 4096)
 
@@ -339,7 +336,9 @@ index 1111111..2222222 100644
             provider,
             stages=(stage,),
             budget=ResourceBudget.create(max_provider_calls=4),
-            work_budgets=ReviewWorkBudgets(mode="unified"),
+            work_budgets=ReviewWorkBudgets(
+                mode="unified", batch_prompt_bytes=PROMPT_CEILING_BYTES
+            ),
         )
         req = ReviewRequest(
             diff=diff,
@@ -375,16 +374,14 @@ index 1111111..2222222 100644
         diag = run.context_admission["overflow_diagnostics"]
         self.assertTrue(diag)
         first = diag[0]
-        self.assertEqual(first["prompt_ceiling_bytes"], LEGACY_ASSESSMENT_PROMPT_BYTES)
-        self.assertGreater(
-            first["rendered_prompt_bytes"], LEGACY_ASSESSMENT_PROMPT_BYTES
-        )
+        self.assertEqual(first["prompt_ceiling_bytes"], PROMPT_CEILING_BYTES)
+        self.assertGreater(first["rendered_prompt_bytes"], PROMPT_CEILING_BYTES)
         self.assertEqual(
             first["over_budget_bytes"],
-            first["rendered_prompt_bytes"] - LEGACY_ASSESSMENT_PROMPT_BYTES,
+            first["rendered_prompt_bytes"] - PROMPT_CEILING_BYTES,
         )
         self.assertEqual(first["mandatory_doc_bytes"], 48_500)
-        self.assertTrue(first["clamped_by_legacy_48k"])
+        self.assertNotIn("clamped_by_legacy_48k", first)
         self.assertEqual(first["rejected_paths"], ["src/large.py"])
         self.assertTrue(first["hunk_ranges"])
 
@@ -393,7 +390,9 @@ index 1111111..2222222 100644
         rec = EvidenceRecord("src/large.py", diff, snapshot)
         bundle = EvidenceBundle(snapshot, (rec,), True)
         work_req = WorkRequirement("file:src/large.py", (rec.evidence_id,), (1,))
-        eff = ReviewWorkBudgets(mode="unified").effective(
+        eff = ReviewWorkBudgets(
+            mode="unified", batch_prompt_bytes=PROMPT_CEILING_BYTES
+        ).effective(
             limits=ReviewLimits(),
             resource=ResourceBudget.create(),
             mode="discovery",
@@ -410,7 +409,6 @@ index 1111111..2222222 100644
                 mandatory_doc_paths=("docs/mandatory_arch.md",),
                 evidence_bytes=len(batch.diff_context.encode("utf-8")),
                 framing_bytes=1000,
-                clamped_by_legacy_48k=True,
             )
 
         plan = plan_work(
@@ -431,7 +429,7 @@ index 1111111..2222222 100644
         units = classify_work_plan_unprocessed(
             plan,
             max_diff_bytes=128 * 1024,
-            max_prompt_bytes=LEGACY_ASSESSMENT_PROMPT_BYTES,
+            max_prompt_bytes=PROMPT_CEILING_BYTES,
         )
         self.assertEqual(len(units), 1)
         self.assertEqual(units[0].unit_bytes, 52_000)
@@ -452,7 +450,7 @@ index 1111111..2222222 100644
         report = classify_mandatory_prompt_overflow(
             req,
             active_category_ids=("arch",),
-            max_prompt_bytes=LEGACY_ASSESSMENT_PROMPT_BYTES,
+            max_prompt_bytes=PROMPT_CEILING_BYTES,
             error=overflow_err,
             result=run.result,
         )

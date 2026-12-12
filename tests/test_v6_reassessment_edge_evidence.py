@@ -625,7 +625,7 @@ class BinaryMissingOpaqueEdgeTests(_EdgeEvidenceHarness):
 
 
 class IndivisibleGiantGroupTests(_EdgeEvidenceHarness):
-    def _giant_unique_lines(self, count: int = 999) -> str:
+    def _giant_unique_lines(self, count: int = 4500) -> str:
         return "".join(
             hashlib.sha256(f"unique-{i}".encode()).hexdigest() + "\n"
             for i in range(count)
@@ -634,12 +634,12 @@ class IndivisibleGiantGroupTests(_EdgeEvidenceHarness):
     def test_single_giant_line_and_multi_file_atomic_group_with_giant_file_stay_pending(
         self,
     ) -> None:
-        # 1) Single line > 48 KiB cannot fit even after dictionary encoding.
+        # 1) Single line > 256 KiB cannot fit even after dictionary encoding.
         # 2) Normal file + indivisible giant unique-line file via Evidence paths.
         cases = (
             (
                 "single_giant_line",
-                {"src/giant.py": "payload = '" + "x" * 60_000 + "'\n"},
+                {"src/giant.py": "payload = '" + "x" * 300_000 + "'\n"},
                 (),
             ),
             (
@@ -713,10 +713,10 @@ class IndivisibleGiantGroupTests(_EdgeEvidenceHarness):
             pending_findings=(small, giant),
             file_diffs={
                 "src/small.py": "@@ -1 +1 @@\n-x = 1\n+x = 2\n",
-                "src/giant.py": "@@ -0,0 +1,999 @@\n"
+                "src/giant.py": "@@ -0,0 +1,4500 @@\n"
                 + "".join(
                     "+" + hashlib.sha256(str(i).encode()).hexdigest() + "\n"
-                    for i in range(999)
+                    for i in range(4500)
                 ),
             },
             human_reply="@sensei " + _EXPLANATION,
@@ -987,13 +987,13 @@ class RebaseAndBaseAdvanceTests(_EdgeEvidenceHarness):
     ) -> None:
         large_a = (
             "new " + "ϐ" * 91 + "\n"
-        ) * 180 + "if len(data) > MAX_SIZE: raise ValueError('too big')\n"
+        ) * 400 + "if len(data) > MAX_SIZE: raise ValueError('too big')\n"
         large_b = (
             "new " + "δ" * 91 + "\n"
-        ) * 180 + "if not token: raise ValueError('missing token')\n"
+        ) * 400 + "if not token: raise ValueError('missing token')\n"
         self.reassessment_base = {
-            "src/a.py": ("old " + "α" * 91 + "\n") * 180 + "return data\n",
-            "src/b.py": ("old " + "β" * 91 + "\n") * 180 + "return token\n",
+            "src/a.py": ("old " + "α" * 91 + "\n") * 400 + "return data\n",
+            "src/b.py": ("old " + "β" * 91 + "\n") * 400 + "return token\n",
         }
         self.reassessment_head = {"src/a.py": large_a, "src/b.py": large_b}
         self.files = [

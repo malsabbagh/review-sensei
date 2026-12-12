@@ -502,7 +502,7 @@ class HumanAssessmentTests(unittest.TestCase):
         state.files = [
             {
                 "filename": "src/app.py",
-                "patch": large_patch(80000),
+                "patch": large_patch(300000),
                 "additions": 1,
                 "deletions": 1,
             },

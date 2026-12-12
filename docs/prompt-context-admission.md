@@ -13,7 +13,7 @@ active lenses. Instructions, learnings, categories, source context and atomic
 evidence remain unchanged. Selection ranks against the actual batch paths and
 uses exact UTF-8 rendered bytes, including JSON escaping. Existing qualified
 provider capacity uses the configured adapter output-token reserve; unqualified
-input stays at 49,152 bytes. Omitting a whole document never grows the
+input uses the configured prompt target, at least 262,144 bytes. Omitting a whole document never grows the
 rendered frame, so the fewest lowest-ranked omissions that fit are found by
 bisection: at most 9 formatter probes fit the existing
 64-unique-document envelope, with original-deadline checks before ranking and
@@ -57,9 +57,10 @@ the rest of `docs/architecture/`, and `docs/adr/`. Admission may trim it when
 the diff needs the room; a direct single-file source would pin it, and at
 about 37 KB a pinned copy leaves a real review frame no room for evidence.
 `tests/test_pr253_context_policy.py` proves that this file, unchanged and
-pinned, plus a one-file complete diff, admits through the unqualified complete-frame
-ceiling of 49,152 UTF-8 bytes, including the reserved structural correction. A
-frame of exactly 49,152 bytes admits. One byte over that ceiling raises
+pinned, plus a one-file complete diff, admits through a library-configured
+49,152-byte complete-frame target, including the reserved structural correction.
+That target is a test fixture below the 262,144-byte default. A frame of
+exactly 49,152 bytes admits. One byte over that ceiling raises
 `PromptContextOverflow` and the unified review path makes zero provider calls.
 The test uses that reduced fixture. It does not show that a frame which still
 carries the full supplemental guide (about 65,740 bytes when the guide itself
@@ -79,8 +80,8 @@ PR231 provider assessment also remain separate obligations.
 
 ## V6 lens-targeted architectural rules (#270)
 
-To enforce governing architectural rules deterministically under the 49,152-byte
-unqualified frame without pinning the ~42 KB `docs/architecture/mandatory-rules.md`
+To enforce governing architectural rules deterministically within the request
+frame without pinning the ~42 KB `docs/architecture/mandatory-rules.md`
 extract, ReviewSensei `v6` pairs compact concern-scoped rule files under
 [`docs/architecture/rules/`](architecture/rules/README.md) with trusted
 repository category/stage configuration under `.reviewsensei/categories/` and

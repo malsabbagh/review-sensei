@@ -109,7 +109,8 @@ class CompleteFeedbackAssessmentTests(unittest.TestCase):
         eligibility = prior()
         pending = eligibility.human_review
         feedback = selection(
-            pending, ("@sensei This path is intentionally local-only " + "字" * 17500,)
+            pending,
+            ("@sensei This path is intentionally local-only " + "字" * 21_800,) * 4,
         )
         provider = Provider(response_for(eligibility))
         context = State(eligibility).prepared().context

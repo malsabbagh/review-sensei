@@ -1115,6 +1115,21 @@ class RaisedResourceCeilingTests(unittest.TestCase):
                 self.assertEqual(budget.timeout_ms, 1_800_000)
                 budget.validate_against_limits()
 
+    def test_review_work_prompt_target_defaults_to_256_kib_and_stays_configurable(
+        self,
+    ):
+        default = parse("schema: 1\nadvanced:\n  review_work:\n    mode: unified\n")
+        self.assertEqual(default.advanced.review_work.batch_prompt_bytes, 262_144)
+        for value in (49_152, 524_288):
+            with self.subTest(value=value):
+                configured = parse(
+                    "schema: 1\nadvanced:\n  review_work:\n    mode: unified\n"
+                    f"    batch_prompt_bytes: {value}\n"
+                )
+                self.assertEqual(
+                    configured.advanced.review_work.batch_prompt_bytes, value
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

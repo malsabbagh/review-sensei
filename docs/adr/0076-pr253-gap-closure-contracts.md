@@ -6,6 +6,7 @@ Owners/Reviewers: Maintainers
 Approved by: not applicable
 Related issues: [#238](https://github.com/malsabbagh/review-sensei/issues/238), [#253](https://github.com/malsabbagh/review-sensei/pull/253)
 Related PR: this change
+Amended by: [ADR 0149](0149-remove-unqualified-48k-prompt-ceiling.md) (unqualified admission is no longer 49,152 bytes)
 
 ## Context
 

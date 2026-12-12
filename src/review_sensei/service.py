@@ -695,7 +695,7 @@ class ReviewService:
                 capabilities=self.capabilities,
                 output_tokens=provider_output_tokens(provider),
             )
-            ceiling, _ = effective.effective_prompt_ceiling_bytes()
+            ceiling = effective.effective_prompt_ceiling_bytes()
             caps.append(
                 route_input_ceiling(
                     provider, min(ceiling, effective.max_total_prompt_bytes)

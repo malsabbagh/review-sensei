@@ -1409,8 +1409,8 @@ class V6ChildProcessCrashRecoveryTests(unittest.TestCase):
     ) -> None:
         # Exercise ReassessmentPartRecord cursor claim & confirmation boundaries
         # using a pending needs_human finding and an oversized dictionary-compressible
-        # diff (>48 KiB) so PartJournal partitions and commits parts incrementally.
-        b_lines = ["    x = check(x)\n" for _ in range(3600)]
+        # diff (>256 KiB) so PartJournal partitions and commits parts incrementally.
+        b_lines = ["    x = check(x)\n" for _ in range(17000)]
         b_head = "def helper(x):\n" + "".join(b_lines) + "    return x\n"
         b_patch = (
             f"@@ -1,2 +1,{len(b_lines) + 2} @@\n"

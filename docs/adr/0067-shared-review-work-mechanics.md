@@ -6,6 +6,7 @@ Owners/Reviewers: Maintainers
 Approved by: not applicable
 Related issue: none; user-authorized implementation of the unified review plan
 Related PR: [#228](https://github.com/malsabbagh/review-sensei/pull/228)
+Amended by: [ADR 0149](0149-remove-unqualified-48k-prompt-ceiling.md) (unknown providers no longer keep a 48 KiB prompt)
 
 ## Context
 

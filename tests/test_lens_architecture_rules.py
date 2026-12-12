@@ -21,7 +21,7 @@ from review_sensei_github.v6_fresh_analysis import (
     prepare_v6_fresh_analysis_context,
 )
 
-from review_sensei.budgets import LEGACY_ASSESSMENT_PROMPT_BYTES, ReviewWorkBudgets
+from review_sensei.budgets import ReviewWorkBudgets
 from review_sensei.configuration import default_configuration, load_configuration
 from review_sensei.context import (
     MAX_CONTEXT_FILE_BYTES,
@@ -48,6 +48,7 @@ from review_sensei.stages import (
     load_stages_from_dir,
 )
 
+PROMPT_CEILING_BYTES = 49_152
 ROOT = Path(__file__).resolve().parents[1]
 CATEGORIES_DIR = ROOT / ".reviewsensei" / "categories"
 STAGES_DIR = ROOT / ".reviewsensei" / "stages"
@@ -349,7 +350,9 @@ class LensArchitectureRulesTests(unittest.TestCase):
             provider,
             stages=stages,
             budget=ResourceBudget.create(max_provider_calls=4),
-            work_budgets=ReviewWorkBudgets(mode="unified"),
+            work_budgets=ReviewWorkBudgets(
+                mode="unified", batch_prompt_bytes=PROMPT_CEILING_BYTES
+            ),
         )
         request = ReviewRequest(
             diff=diff,
@@ -381,7 +384,7 @@ class LensArchitectureRulesTests(unittest.TestCase):
         complete_frame = (
             admission.prompt + "\n\n" + _PROVIDER_OUTPUT_CORRECTION
         ).encode("utf-8")
-        self.assertLessEqual(len(complete_frame), LEGACY_ASSESSMENT_PROMPT_BYTES)
+        self.assertLessEqual(len(complete_frame), PROMPT_CEILING_BYTES)
         self.assertIn(SHARED_DOCUMENT_PROMPT_FORMAT, admission.prompt)
         core_rule_text = (
             (RULES_DIR / "core-boundaries-and-contracts.md")
@@ -462,7 +465,9 @@ class LensArchitectureRulesTests(unittest.TestCase):
                     provider,
                     stages=stages,
                     budget=ResourceBudget.create(max_provider_calls=4),
-                    work_budgets=ReviewWorkBudgets(mode="unified"),
+                    work_budgets=ReviewWorkBudgets(
+                        mode="unified", batch_prompt_bytes=PROMPT_CEILING_BYTES
+                    ),
                 )
                 diff = _realistic_diff("src/review_sensei/diff.py", line_count=40)
                 request = ReviewRequest(

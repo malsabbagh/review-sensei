@@ -19,7 +19,6 @@ from typing import Any, Literal
 
 import review_sensei
 from review_sensei.budgets import (
-    LEGACY_ASSESSMENT_PROMPT_BYTES,
     MAX_TOTAL_OUTPUT_BYTES,
     MAX_TOTAL_PROMPT_BYTES,
     EffectiveWorkBudget,
@@ -2090,10 +2089,10 @@ def _resolve_service_prompt_ceiling(service: Any) -> int:
                 capabilities if isinstance(capabilities, ProviderCapabilities) else None
             ),
         )
-        ceiling_bytes, _ = effective.effective_prompt_ceiling_bytes()
+        ceiling_bytes = effective.effective_prompt_ceiling_bytes()
         return min(ceiling_bytes, effective.batch_prompt_bytes)
 
-    service_ceiling = LEGACY_ASSESSMENT_PROMPT_BYTES
+    service_ceiling = ReviewWorkBudgets().batch_prompt_bytes
     if work_budgets is not None and isinstance(
         getattr(work_budgets, "batch_prompt_bytes", None), int
     ):
@@ -3621,7 +3620,7 @@ def prepare_v6_fresh_analysis_context(
             mode="discovery",
         )
     )
-    ceiling_bytes, _ = effective_work_budget.effective_prompt_ceiling_bytes()
+    ceiling_bytes = effective_work_budget.effective_prompt_ceiling_bytes()
     if isinstance(service, _REAL_REVIEW_SERVICE):
         ceiling_bytes = service.request_window_bytes(
             ReviewRequest(diff=_PROBE_DIFF_TEXT, model=settings.model), resource_budget

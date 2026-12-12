@@ -6,6 +6,7 @@ Owners/Reviewers: Maintainers
 Approved by: not applicable
 GitHub Issue: release request tracked in PR #212
 GitHub PR: [#212](https://github.com/malsabbagh/review-sensei/pull/212)
+Amended by: [ADR 0149](0149-remove-unqualified-48k-prompt-ceiling.md) (48 KiB request ceiling is now 256 KiB)
 
 ## Context
 

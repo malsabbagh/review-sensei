@@ -14,7 +14,7 @@ from .outcomes import ResourceBudget
 from .validation import DEFAULT_REVIEW_LIMITS, ReviewLimits, utf8_size
 
 WORK_MODES = frozenset({"discovery", "reassessment"})
-LEGACY_ASSESSMENT_PROMPT_BYTES = 48 * 1024
+MIN_PROMPT_BYTES = 256 * 1024
 ASSESSMENT_OUTPUT_BYTES = 16 * 1024
 MAX_TOTAL_PROMPT_BYTES = 2 * 1024 * 1024
 MAX_TOTAL_OUTPUT_BYTES = 1024 * 1024
@@ -231,8 +231,8 @@ class EffectiveWorkBudget:
 
     def effective_prompt_ceiling_bytes(
         self, *, output_tokens: int | None = None
-    ) -> tuple[int, bool]:
-        """Return ``(ceiling_bytes, clamped_by_legacy_48k)`` for rendered prompts."""
+    ) -> int:
+        """Return the rendered prompt ceiling in UTF-8 bytes."""
         if self.provider_qualified and self.capabilities is not None:
             effective_output = (
                 self.max_output_tokens if output_tokens is None else output_tokens
@@ -253,11 +253,8 @@ class EffectiveWorkBudget:
                 - reserved
                 - margin,
             )
-            return min(self.batch_prompt_bytes, cap_ceiling), False
-        return (
-            self.batch_prompt_bytes,
-            self.batch_prompt_bytes == LEGACY_ASSESSMENT_PROMPT_BYTES,
-        )
+            return min(self.batch_prompt_bytes, cap_ceiling)
+        return self.batch_prompt_bytes
 
     def fits_prompt(self, prompt: str, *, output_tokens: int | None = None) -> bool:
         if utf8_size(prompt, label="work prompt") > self.batch_prompt_bytes:
@@ -279,7 +276,7 @@ class ReviewWorkBudgets:
 
     mode: str = "legacy"
     batch_diff_bytes: int = 128 * 1024
-    batch_prompt_bytes: int = 256 * 1024
+    batch_prompt_bytes: int = MIN_PROMPT_BYTES
     max_total_prompt_bytes: int = MAX_TOTAL_PROMPT_BYTES
     max_total_output_bytes: int = MAX_TOTAL_OUTPUT_BYTES
 
@@ -325,10 +322,6 @@ class ReviewWorkBudgets:
         output = min(limits.max_provider_response_bytes, resource.max_output_bytes)
         if mode == "reassessment":
             output = min(output, ASSESSMENT_OUTPUT_BYTES)
-            if not qualified:
-                prompt = min(prompt, LEGACY_ASSESSMENT_PROMPT_BYTES)
-        elif self.mode == "unified" and not qualified:
-            prompt = min(prompt, LEGACY_ASSESSMENT_PROMPT_BYTES)
         findings = 4
         if output_tokens is not None:
             # Reserve framing and at least 512 output tokens per decision. This

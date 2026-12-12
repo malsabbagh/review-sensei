@@ -588,7 +588,6 @@ class PromptContextOverflow(ReviewInputError):
         mandatory_doc_paths: tuple[str, ...] = (),
         evidence_bytes: int | None = None,
         framing_bytes: int | None = None,
-        clamped_by_legacy_48k: bool = False,
     ) -> None:
         super().__init__(message, diagnostic=diagnostic)
         self.rendered_prompt_bytes = rendered_prompt_bytes
@@ -599,7 +598,6 @@ class PromptContextOverflow(ReviewInputError):
         self.mandatory_doc_paths = tuple(mandatory_doc_paths)
         self.evidence_bytes = evidence_bytes
         self.framing_bytes = framing_bytes
-        self.clamped_by_legacy_48k = bool(clamped_by_legacy_48k)
 
 
 class PromptContextDeadline(ReviewInputError):
@@ -682,7 +680,6 @@ def admit_prompt_context(
     before_probe: Callable[[], None] | None = None,
     prompt_ceiling_bytes: int | None = None,
     extra_prompt_bytes: int = 0,
-    clamped_by_legacy_48k: bool = False,
 ) -> PromptContextAdmission:
     """Remove whole supplemental documents until the actual rendered frame fits.
 
@@ -857,7 +854,6 @@ def admit_prompt_context(
             mandatory_doc_paths=mandatory_paths,
             evidence_bytes=evidence_bytes,
             framing_bytes=framing_bytes,
-            clamped_by_legacy_48k=clamped_by_legacy_48k,
         )
     selected, prompt = found
     reports = tuple(

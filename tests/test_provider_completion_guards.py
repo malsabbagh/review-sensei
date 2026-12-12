@@ -5,7 +5,11 @@ import json
 import unittest
 from dataclasses import replace
 
-from review_sensei.budgets import ProviderCapabilities, ReviewWorkBudgets
+from review_sensei.budgets import (
+    MIN_PROMPT_BYTES,
+    ProviderCapabilities,
+    ReviewWorkBudgets,
+)
 from review_sensei.errors import ProviderError, ReviewInputError
 from review_sensei.execution import (
     OutputAccounting,
@@ -414,7 +418,7 @@ class QualifiedEndpointGuardTests(unittest.TestCase):
             ).endpoint,
         )
 
-    def test_false_candidate_keeps_legacy_limit_and_does_not_adopt(self):
+    def test_false_candidate_keeps_configured_target_and_does_not_adopt(self):
         cap = capability(qualified=False)
         budgets = ReviewWorkBudgets(mode="unified").effective(
             limits=ReviewLimits(),
@@ -422,5 +426,5 @@ class QualifiedEndpointGuardTests(unittest.TestCase):
             mode="discovery",
             capabilities=cap,
         )
-        self.assertEqual(budgets.batch_prompt_bytes, 49152)
+        self.assertEqual(budgets.batch_prompt_bytes, MIN_PROMPT_BYTES)
         self.assertFalse(budgets.provider_qualified)

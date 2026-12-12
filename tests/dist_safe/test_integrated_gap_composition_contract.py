@@ -87,10 +87,7 @@ from review_sensei.api_work import (  # noqa: E402
     initial_accounting,
 )
 from review_sensei.bounded_evidence import EvidenceReadBudget  # noqa: E402
-from review_sensei.budgets import (  # noqa: E402
-    LEGACY_ASSESSMENT_PROMPT_BYTES,
-    ReviewWorkBudgets,
-)
+from review_sensei.budgets import ReviewWorkBudgets  # noqa: E402
 from review_sensei.diff import analyze_diff  # noqa: E402
 from review_sensei.errors import EvidenceBudgetExhausted, ReviewInputError  # noqa: E402
 from review_sensei.finding_lifecycle_store import (  # noqa: E402
@@ -124,6 +121,7 @@ from review_sensei.session import (  # noqa: E402
 )
 from review_sensei.writer_containment import LIVE_CANONICAL_CUTOVER_ENABLED  # noqa: E402
 
+PROMPT_CEILING_BYTES = 49_152
 BASE_SHA = "a" * 40
 HEAD_SHA = "b" * 40
 POLICY_SHA = "1" * 40
@@ -601,7 +599,9 @@ class InstalledPR491CompositionTests(unittest.TestCase):
         run = ReviewService(
             provider,
             budget=ResourceBudget.create(max_provider_calls=8),
-            work_budgets=ReviewWorkBudgets(mode="unified"),
+            work_budgets=ReviewWorkBudgets(
+                mode="unified", batch_prompt_bytes=PROMPT_CEILING_BYTES
+            ),
         ).run(
             ReviewRequest(
                 diff="".join(prod_diffs) + test_diff,
@@ -619,7 +619,7 @@ class InstalledPR491CompositionTests(unittest.TestCase):
             self.assertIn("<review-batch-scope>", prompt)
             self.assertLessEqual(
                 len((prompt + "\n\n" + _PROVIDER_OUTPUT_CORRECTION).encode("utf-8")),
-                LEGACY_ASSESSMENT_PROMPT_BYTES,
+                PROMPT_CEILING_BYTES,
             )
         self.assertIn("**Batch 1/3 (", run.result.summary)
         self.assertIn("lines 1-538):**", run.result.summary)

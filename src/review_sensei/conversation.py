@@ -6,7 +6,7 @@ import json
 from dataclasses import replace
 from typing import Mapping
 
-from .budgets import EffectiveWorkBudget, provider_output_tokens
+from .budgets import MIN_PROMPT_BYTES, EffectiveWorkBudget, provider_output_tokens
 from .errors import ProviderError, ReviewFormatError, ReviewInputError
 from .execution import OutputAccounting, execute_call
 from .models import (
@@ -19,7 +19,7 @@ from .outcomes import ResourceBudget, ResourceBudgetTracker
 from .providers.base import ReviewProvider
 from .validation import validate_bounded_text
 
-MAX_CONVERSATION_PROMPT_BYTES = 64 * 1024
+MAX_CONVERSATION_PROMPT_BYTES = MIN_PROMPT_BYTES
 _CONVERSATION_OUTPUT_CORRECTION = """
 <conversation-output-correction>
 Your previous response failed validation. Return a fresh JSON object with keys

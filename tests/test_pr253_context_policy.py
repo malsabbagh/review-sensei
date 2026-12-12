@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from review_sensei.budgets import LEGACY_ASSESSMENT_PROMPT_BYTES, ReviewWorkBudgets
+from review_sensei.budgets import ReviewWorkBudgets
 from review_sensei.context import (
     PromptContextOverflow,
     RepositoryContextStore,
@@ -33,6 +33,7 @@ from review_sensei.service import (
 )
 from review_sensei.stages import ContextDocumentSource, ReviewCategory, Stage
 
+PROMPT_CEILING_BYTES = 49_152
 ROOT = Path(__file__).resolve().parents[1]
 RULES_PATH = ROOT / "docs/architecture/mandatory-rules.md"
 GUIDE_PATH = ROOT / "docs/architecture.md"
@@ -130,7 +131,9 @@ def _service(provider: _Provider) -> ReviewService:
         provider,
         stages=(stage,),
         budget=ResourceBudget.create(max_provider_calls=4),
-        work_budgets=ReviewWorkBudgets(mode="unified"),
+        work_budgets=ReviewWorkBudgets(
+            mode="unified", batch_prompt_bytes=PROMPT_CEILING_BYTES
+        ),
     )
 
 
@@ -206,14 +209,12 @@ class Pr253ContextPolicyTests(unittest.TestCase):
         rules = _document(RULES_DOCUMENT, self.rules)
         request = _request((rules, "pinned"))
         frame = _complete_frame(self.service, request)
-        self.assertLessEqual(len(frame.encode("utf-8")), LEGACY_ASSESSMENT_PROMPT_BYTES)
-        self.assertEqual(LEGACY_ASSESSMENT_PROMPT_BYTES, 49152)
-
+        self.assertLessEqual(len(frame.encode("utf-8")), PROMPT_CEILING_BYTES)
         admitted = _admit(self.service, request)
         admitted_frame = (
             admitted.prompt + "\n\n" + _PROVIDER_OUTPUT_CORRECTION
         ).encode("utf-8")
-        self.assertLessEqual(len(admitted_frame), LEGACY_ASSESSMENT_PROMPT_BYTES)
+        self.assertLessEqual(len(admitted_frame), PROMPT_CEILING_BYTES)
         self.assertEqual(admitted.request.lens_contexts[0].documents, (rules,))
         self.assertIn(json.dumps(self.rules, ensure_ascii=False)[1:-1], admitted.prompt)
         self.assertIn(COMPLETE_DIFF.strip(), admitted.prompt)
@@ -225,7 +226,7 @@ class Pr253ContextPolicyTests(unittest.TestCase):
         sent = (provider.calls[0].prompt + "\n\n" + _PROVIDER_OUTPUT_CORRECTION).encode(
             "utf-8"
         )
-        self.assertLessEqual(len(sent), LEGACY_ASSESSMENT_PROMPT_BYTES)
+        self.assertLessEqual(len(sent), PROMPT_CEILING_BYTES)
         self.assertEqual(run.result.review_status, "complete")
 
     def test_exact_ceiling_admits_and_one_extra_byte_makes_zero_provider_calls(
@@ -242,24 +243,24 @@ class Pr253ContextPolicyTests(unittest.TestCase):
 
         low = 1
         high = 80_000
-        self.assertLess(size(low), LEGACY_ASSESSMENT_PROMPT_BYTES)
-        self.assertGreater(size(high), LEGACY_ASSESSMENT_PROMPT_BYTES)
+        self.assertLess(size(low), PROMPT_CEILING_BYTES)
+        self.assertGreater(size(high), PROMPT_CEILING_BYTES)
         while low < high:
             mid = (low + high) // 2
-            if size(mid) < LEGACY_ASSESSMENT_PROMPT_BYTES:
+            if size(mid) < PROMPT_CEILING_BYTES:
                 low = mid + 1
             else:
                 high = mid
-        if size(low) != LEGACY_ASSESSMENT_PROMPT_BYTES:
+        if size(low) != PROMPT_CEILING_BYTES:
             low -= 1
-        self.assertEqual(size(low), LEGACY_ASSESSMENT_PROMPT_BYTES)
-        self.assertEqual(size(low + 1), LEGACY_ASSESSMENT_PROMPT_BYTES + 1)
+        self.assertEqual(size(low), PROMPT_CEILING_BYTES)
+        self.assertEqual(size(low + 1), PROMPT_CEILING_BYTES + 1)
 
         fitting = _request((_document(RULES_DOCUMENT, "rule " + ("a" * low)), "pinned"))
         admitted = _admit(self.service, fitting)
         self.assertEqual(
             len((admitted.prompt + "\n\n" + _PROVIDER_OUTPUT_CORRECTION).encode()),
-            LEGACY_ASSESSMENT_PROMPT_BYTES,
+            PROMPT_CEILING_BYTES,
         )
 
         oversized = _request(
@@ -281,7 +282,7 @@ class Pr253ContextPolicyTests(unittest.TestCase):
         request = _request((rules, "pinned"), (guide, "configured-source"))
         self.assertGreater(
             len(_complete_frame(self.service, request).encode("utf-8")),
-            LEGACY_ASSESSMENT_PROMPT_BYTES,
+            PROMPT_CEILING_BYTES,
         )
         admitted = _admit(self.service, request)
         self.assertEqual(

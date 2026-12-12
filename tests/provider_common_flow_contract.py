@@ -39,7 +39,11 @@ from review_sensei.baseline import (
     plan_verification_scope,
     reconcile_overflow_review,
 )
-from review_sensei.budgets import ProviderCapabilities, ReviewWorkBudgets
+from review_sensei.budgets import (
+    MIN_PROMPT_BYTES,
+    ProviderCapabilities,
+    ReviewWorkBudgets,
+)
 from review_sensei.cli import main
 from review_sensei.context import ReviewContextCacheKey
 from review_sensei.convergence import ReviewConvergencePolicy
@@ -1412,7 +1416,7 @@ class OllamaApprovedSettingsTests(unittest.TestCase):
             tracker = ResourceBudgetTracker(budget, monotonic=transport.clock)
             run = service.run(request, tracker=tracker, collect_shadow_snapshot=True)
             self.assertEqual(run.result.review_status, "complete")
-            self.assertEqual(tracker.request_window_bytes, 49_152)
+            self.assertEqual(tracker.request_window_bytes, MIN_PROMPT_BYTES)
             self.assertGreater(tracker.request_body_bytes, smaller)
             live_results.append((run.result.to_dict(), run.outcome.to_dict()))
             body_counts.append(transport.calls[0]["wire"])

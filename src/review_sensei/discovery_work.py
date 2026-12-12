@@ -210,7 +210,7 @@ def _render_stage_request(
     correction_tail = "\n\n" + correction
     correction_bytes = len(correction_tail.encode("utf-8"))
     frame_bytes = len((scope_note + suffix).encode("utf-8")) + correction_bytes
-    prompt_ceiling, clamped = budgets.effective_prompt_ceiling_bytes(
+    prompt_ceiling = budgets.effective_prompt_ceiling_bytes(
         output_tokens=budgets.max_output_tokens
     )
 
@@ -283,7 +283,6 @@ def _render_stage_request(
             before_probe=before_probe,
             prompt_ceiling_bytes=prompt_ceiling,
             extra_prompt_bytes=correction_bytes,
-            clamped_by_legacy_48k=clamped,
         )
     except PromptContextOverflow as exc:
         if wire_bytes is not None and wire_bytes > wire_limit:
@@ -1785,8 +1784,6 @@ def discover(
                 budget_parts.append(f"evidence {primary.evidence_bytes} bytes")
             if primary.framing_bytes is not None:
                 budget_parts.append(f"framing {primary.framing_bytes} bytes")
-            if primary.clamped_by_legacy_48k:
-                budget_parts.append("legacy 48 KiB ceiling")
             observed = f"rendered {primary.rendered_prompt_bytes} bytes"
             if primary.wire_bytes is not None:
                 observed += f", wire {primary.wire_bytes} bytes"
