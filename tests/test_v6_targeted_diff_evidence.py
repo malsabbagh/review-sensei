@@ -144,7 +144,10 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
             self.reads_at_dispatch.append(tuple(self.reassessment_reads))
             output = {"summary": "Reviewed.", "comments": []}
             if "+price = cents * 100" in request.prompt:
-                output.update(next(responses))
+                reply = next(responses)
+                if isinstance(reply, str):
+                    return ProviderResponse(reply, "ollama")
+                output.update(reply)
             return ProviderResponse(json.dumps(output), "ollama")
 
         with patch.object(OllamaProvider, "complete", side_effect=respond):
@@ -673,6 +676,150 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
         self.assertEqual(
             ids,
             ([r["id"] for r in self.pr.reviews], [c["id"] for c in self.pr.check_runs]),
+        )
+
+    def check_mixed_repair(self, failures):
+        with self.assertLogs("review_sensei.execution") as logs:
+            rc, outcome = self.run_review([*failures, request_for("units.py"), {}])
+        self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
+        self.assertEqual(self.pr.reviews[-1]["state"], "APPROVED")
+        self.assertEqual(self.pr.reviews[-1]["commit_id"], HEAD_A)
+        self.assertEqual(self.prompts[1], self.prompts[2])  # Never stack retry text.
+        self.assertIn("without Markdown fences or prose", self.prompts[1])
+        self.assertEqual(len(set(self.reads_at_dispatch[:3])), 1)
+        self.assertIn("+cents = 100", self.prompts[3])
+        for secret in ["PRIVATE_MALFORMED_OUTPUT", "UNREQUESTED_UNCHANGED_BYTES"]:
+            self.assertNotIn(secret, str(self.prompts) + str(logs.output))
+
+    def test_scope_then_invalid_json_can_recover_on_one_format_repair(self):
+        self.check_mixed_repair(
+            [request_for("unchanged.txt"), "PRIVATE_MALFORMED_OUTPUT"]
+        )
+
+    def test_invalid_json_then_scope_can_recover_on_one_scope_correction(self):
+        self.check_mixed_repair(
+            ["PRIVATE_MALFORMED_OUTPUT", request_for("unchanged.txt")]
+        )
+
+    def test_fenced_invalid_json_then_scope_reuses_the_format_guidance(self):
+        self.check_mixed_repair(
+            ["```json\n{PRIVATE_MALFORMED_OUTPUT\n```", request_for("unchanged.txt")]
+        )
+
+    def test_validated_finding_still_blocks_after_mixed_repairs(self):
+        finding = {
+            "path": "app.py",
+            "line": 1,
+            "blocking": True,
+            "severity": "high",
+            "body": "The caller multiplies cents twice.",
+        }
+        with self.assertLogs("review_sensei.execution"):
+            rc, outcome = self.run_review(
+                [
+                    request_for("unchanged.txt"),
+                    "{",
+                    request_for("units.py"),
+                    {"comments": [finding]},
+                ]
+            )
+        self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
+        self.assertTrue(any(finding["body"] in r["body"] for r in self.pr.reviews))
+        self.assertIsNone(outcome.get("approval_review_id"))
+        self.assertEqual(self.pr.check_runs[-1]["conclusion"], "failure")
+
+    def check_failed_repairs(self, replies, validation_reasons, stopped_by):
+        with self.assertLogs("review_sensei.execution") as logs:
+            rc, outcome = self.run_review(replies)
+        self.assertEqual((rc, outcome["status"]), (1, "hold"))
+        blocker = (
+            "v6_batch_unverified:provider_call_limit"
+            if stopped_by == "provider_call_limit"
+            else "v6_batch_unverified:invalid_provider_output"
+        )
+        self.assertEqual(outcome["blocker"], blocker)
+        self.assertEqual(outcome["diagnostic"], blocker)
+        self.assertEqual(outcome["model_calls_started"], len(replies))
+        self.assertFalse(self.decisions)
+        self.assertFalse(self.pr.reviews)
+        self.assertEqual(len(self.prompts), len(replies))
+        stops = [
+            json.loads(line.split("targeted_repair_stopped ", 1)[1])
+            for line in logs.output
+            if "targeted_repair_stopped " in line
+        ]
+        self.assertEqual(len(stops), 1, logs.output)
+        self.assertEqual(stops[0]["validation_reasons"], validation_reasons)
+        self.assertEqual(stops[0]["stopped_by"], stopped_by)
+        for marker in (
+            "PRIVATE_MALFORMED_OUTPUT",
+            "unchanged.txt",
+            "UNREQUESTED_UNCHANGED_BYTES",
+        ):
+            self.assertNotIn(marker, str(self.prompts))
+            self.assertNotIn(marker, str(logs.output))
+        return logs.output
+
+    def test_non_repairable_scope_shape_cannot_spend_first_correction(self):
+        self.check_failed_repairs(
+            [{"context_requests": {"not": "an array"}}],
+            ["scope_request_array_invalid"],
+            "validation_not_repairable",
+        )
+
+    def test_non_repairable_scope_shape_stops_after_format_repair(self):
+        logs = self.check_failed_repairs(
+            ["PRIVATE_MALFORMED_OUTPUT", {"context_requests": {"not": "an array"}}],
+            ["json_decode_error", "scope_request_array_invalid"],
+            "validation_not_repairable",
+        )
+        validation = [
+            json.loads(line.split("invalid_provider_output ", 1)[1])
+            for line in logs
+            if "invalid_provider_output " in line
+        ]
+        self.assertEqual(
+            [
+                (item["call"], item["repairable"], item["retrying"])
+                for item in validation
+            ],
+            [(1, True, True), (2, False, False)],
+        )
+
+    def test_mixed_correction_may_not_drop_previously_approved_evidence(self):
+        original = request_for("unchanged.txt")
+        original["context_requests"][0]["required_paths"].append("units.py")
+        self.check_failed_repairs(
+            [original, "PRIVATE_MALFORMED_OUTPUT", {}],
+            [
+                "scope_request_out_of_scope",
+                "json_decode_error",
+                "scope_request_obligations_not_preserved",
+            ],
+            "correction_class_used",
+        )
+        self.assertTrue(all("+cents = 100" not in p for p in self.prompts))
+
+    def test_repeated_malformed_json_cannot_spend_the_scope_correction(self):
+        self.check_failed_repairs(
+            ["PRIVATE_MALFORMED_OUTPUT"] * 2,
+            ["json_decode_error"] * 2,
+            "correction_class_used",
+        )
+
+    def test_unrelated_schema_error_has_no_extra_correction(self):
+        self.check_failed_repairs(
+            [{"unexpected_field": 1}, "PRIVATE_MALFORMED_OUTPUT"],
+            ["unexpected_top_level_fields", "json_decode_error"],
+            "incompatible_correction_class",
+        )
+
+    def test_second_correction_cannot_exceed_provider_call_budget(self):
+        self.policy.write_text(POLICY + "  resources:\n    max_provider_calls: 2\n")
+        self.check_failed_repairs(
+            [request_for("unchanged.txt"), "PRIVATE_MALFORMED_OUTPUT"],
+            ["scope_request_out_of_scope", "json_decode_error"],
+            "provider_call_limit",
         )
 
     def check_denial(self, last_reply):

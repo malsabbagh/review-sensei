@@ -11,6 +11,7 @@ from review_sensei.evidence import EvidenceBundle, EvidenceRecord, EvidenceSnaps
 from review_sensei.execution import (
     INVALID_PROVIDER_OUTPUT_REASONS,
     classify_invalid_provider_output,
+    execute_call,
     execute_plan,
 )
 from review_sensei.human_assessment import HumanReviewFinding, PendingHumanReview
@@ -323,6 +324,87 @@ class SharedWorkTests(unittest.TestCase):
         self.assertEqual(tracker.structural_retries, 1)
         self.assertNotIn("malformed", provider.calls[-1].prompt)
         self.assertLessEqual(provider.calls[-1].timeout_seconds, 600)
+
+    def test_mixed_repair_hard_stops_remain_funded_and_sanitized(self):
+        from unittest.mock import Mock
+
+        canary = "PRIVATE_DIAGNOSTIC_FROM_ADAPTER"
+
+        class UnmappedCallLimitTracker(ResourceBudgetTracker):
+            def admit_call(self, prompt: str) -> str | None:
+                # Preserve normal accounting and admission. Replace only an
+                # already-denied call's reason to exercise the log allowlist.
+                reason = super().admit_call(prompt)
+                return canary if reason == "provider_call_limit" else reason
+
+        _, _, resource, budgets, _ = self.fixture()
+        for kind, diagnostic, expected_stop, corrections in (
+            ("untargeted", "invalid_provider_output", None, 1),
+            ("retry", "invalid_provider_output", "structural_retry_limit", 1),
+            ("time", "deadline_exceeded", "deadline_exceeded", 2),
+            ("unknown", canary, "unknown_stop", 2),
+        ):
+            with self.subTest(kind=kind):
+                budget = replace(
+                    resource,
+                    max_provider_calls=2 if kind == "unknown" else 4,
+                    max_retry_attempts=1 if kind == "retry" else 2,
+                )
+                now = [0.0]
+                tracker_type = (
+                    UnmappedCallLimitTracker
+                    if kind == "unknown"
+                    else ResourceBudgetTracker
+                )
+                tracker = tracker_type(budget, monotonic=lambda: now[0])
+                provider = Mock(name="fixture", model="fixture")
+                provider.complete.return_value = ProviderResponse("{}", "fixture")
+
+                def validate(response):
+                    if tracker.provider_calls == 1:
+                        raise ReviewInputError(
+                            "scope request exceeds host-approved evidence"
+                        )
+                    if kind == "time":
+                        now[0] += budget.timeout_ms / 1000 + 1
+                    raise json.JSONDecodeError("synthetic", "", 0)
+
+                with self.assertLogs("review_sensei.execution") as logs:
+                    result = execute_call(
+                        ProviderRequest(
+                            prompt="test",
+                            max_prompt_bytes=8192,
+                            max_response_bytes=2048,
+                        ),
+                        provider=provider,
+                        validate=validate,
+                        tracker=tracker,
+                        budgets=replace(budgets, resource_budget=budget),
+                        correction="Return JSON.",
+                        allow_mixed_scope_json_repair=kind != "untargeted",
+                    )
+                self.assertIsNone(result.value)
+                self.assertEqual(result.diagnostic, diagnostic)
+                self.assertEqual(provider.complete.call_count, 2)
+                self.assertEqual(tracker.provider_calls, 2)
+                self.assertEqual(tracker.structural_retries, corrections)
+                if kind == "untargeted":
+                    self.assertNotIn("targeted_repair_stopped", str(logs.output))
+                    continue
+                terminal = json.loads(
+                    logs.output[-1].split("targeted_repair_stopped ", 1)[1]
+                )
+                self.assertEqual(
+                    terminal,
+                    {
+                        "validation_reasons": [
+                            "scope_request_out_of_scope",
+                            "json_decode_error",
+                        ],
+                        "stopped_by": expected_stop,
+                    },
+                )
+                self.assertNotIn(canary, str(logs.output))
 
     def test_deadline_and_total_prompt_budget_stop_before_dispatch(self):
         bundle, requirements, resource, budgets, render = self.fixture()

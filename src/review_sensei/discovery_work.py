@@ -88,8 +88,9 @@ class DiscoveryBatchOutput(_ValidatedStageOutput):
 PENDING_APPENDIX_RESERVE = 2048
 
 _TARGETED_OUTPUT_CORRECTION = """<review-output-correction>
-Return fresh, valid stage JSON with findings bound to the assigned diff. For a
-denied context request, replace each request with one anchored to an assigned
+Return exactly one valid stage JSON object, without Markdown fences or prose.
+Keep findings bound to the assigned diff. For a denied context request,
+replace each request with one anchored to an assigned
 path and literal, permitted changed paths that answer the same concern. Preserve
 each approved path-only request as a full diff and keep each approved line range.
 Omit head_ranges unless preserving an already-approved range (never emit {{}} or
@@ -1119,6 +1120,7 @@ def discover(
                 )
                 == value
             ),
+            allow_mixed_scope_json_repair=targeted is not None,
             repairable_validation=lambda exc: (
                 isinstance(exc, (ReviewFormatError, json.JSONDecodeError))
                 or (targeted is not None and isinstance(exc, ScopeRequestDenied))
