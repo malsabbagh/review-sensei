@@ -366,12 +366,12 @@ class MigrateRepoToV6Tests(unittest.TestCase):
                     )
                 if args[:2] == ["gh", "api"]:
                     path = args[2]
-                    if path == "repos/malsabbagh/review-sensei/git/ref/tags/v6":
+                    if path == "repos/malsabbagh/review-sensei/git/ref/tags/v6-stable":
                         return _proc(
                             args,
                             stdout=json.dumps(
                                 {
-                                    "ref": "refs/tags/v6",
+                                    "ref": "refs/tags/v6-stable",
                                     "object": {"type": "tag", "sha": tag},
                                 }
                             ),
@@ -382,7 +382,7 @@ class MigrateRepoToV6Tests(unittest.TestCase):
                             stdout=json.dumps(
                                 {
                                     "sha": tag,
-                                    "tag": "v6",
+                                    "tag": "v6-stable",
                                     "verification": {"verified": case != "unsigned"},
                                     "object": {
                                         "type": "commit",
@@ -447,7 +447,7 @@ class MigrateRepoToV6Tests(unittest.TestCase):
                     if args[:2] == ["git", "push"]:
                         self.assertEqual(
                             (cwd / self.mod.WORKFLOW_PATH).read_bytes(),
-                            canonical.encode("utf-8"),
+                            self.mod._stable_caller(canonical).encode("utf-8"),
                         )
                         self.assertEqual(
                             (cwd / self.mod.CONFIG_PATH).read_bytes(),

@@ -17,7 +17,11 @@ from pathlib import Path
 WORKFLOW_PATH = ".github/workflows/review-sensei-review.yml"
 CONFIG_PATH = ".reviewsensei.yml"
 UNINSTALL_PATH = ".github/workflows/review-sensei-uninstall.yml"
-V6_REUSABLE_REF = "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6"
+SOURCE_V6_REUSABLE_REF = (
+    "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6"
+)
+STABLE_TAG = "v6-stable"
+V6_REUSABLE_REF = SOURCE_V6_REUSABLE_REF + "-stable"
 SELF_REPOSITORY = "malsabbagh/review-sensei"
 DEFAULT_BRANCH = "chore/migrate-reviewsensei-v6"
 MAX_WORKFLOW_BYTES = 262_144
@@ -125,8 +129,28 @@ def _gh_api_content(slug: str, rel_path: str, ref: str) -> str | None:
         raise ApiLookupError(f"failed to decode {rel_path}: {exc}") from exc
 
 
+def _stable_caller(source_caller: str) -> str:
+    return source_caller.replace(
+        SOURCE_V6_REUSABLE_REF + "\n", V6_REUSABLE_REF + "\n", 1
+    )
+
+
+def _is_exact_v6_caller(caller: str) -> bool:
+    source = _RECEIPT_HEADER.sub("", caller, count=1)
+    if _digest(source) == CONTRACT["caller_sha256"]:
+        return True
+    return (
+        caller == source
+        and V6_REUSABLE_REF + "\n" in source
+        and _digest(
+            source.replace(V6_REUSABLE_REF + "\n", SOURCE_V6_REUSABLE_REF + "\n", 1)
+        )
+        == CONTRACT["caller_sha256"]
+    )
+
+
 def _require_v6_contract(caller: str) -> None:
-    if _digest(caller) != CONTRACT["caller_sha256"]:
+    if V6_REUSABLE_REF + "\n" not in caller or not _is_exact_v6_caller(caller):
         raise ApiLookupError("v6_setup_caller_contract_mismatch")
 
     def read(path: str) -> dict:
@@ -137,10 +161,10 @@ def _require_v6_contract(caller: str) -> None:
             raise ApiLookupError("v6_setup_runner_identity_unverified")
         return result
 
-    ref = read("git/ref/tags/v6")
+    ref = read(f"git/ref/tags/{STABLE_TAG}")
     obj = ref.get("object")
     if (
-        ref.get("ref") != "refs/tags/v6"
+        ref.get("ref") != f"refs/tags/{STABLE_TAG}"
         or not isinstance(obj, dict)
         or obj.get("type") != "tag"
         or not isinstance(obj.get("sha"), str)
@@ -151,7 +175,7 @@ def _require_v6_contract(caller: str) -> None:
     target = tag.get("object")
     verification = tag.get("verification")
     if (
-        tag.get("tag") != "v6"
+        tag.get("tag") != STABLE_TAG
         or tag.get("sha") != obj["sha"]
         or not isinstance(verification, dict)
         or verification.get("verified") is not True
@@ -320,12 +344,12 @@ def inspect_repo(target: RepoTarget, *, branch: str) -> RepoInspection:
     uses_lines = _extract_review_sensei_uses(workflow)
     overrides = _detect_custom_overrides(workflow)
 
-    if V6_REUSABLE_REF in uses_lines:
+    if V6_REUSABLE_REF in uses_lines or SOURCE_V6_REUSABLE_REF in uses_lines:
         return RepoInspection(
             repo=target.slug,
             default_branch=target.default_branch,
             status="already_v6"
-            if _digest(_RECEIPT_HEADER.sub("", workflow)) == CONTRACT["caller_sha256"]
+            if _is_exact_v6_caller(workflow)
             else "unmanaged_workflow",
             current_uses=uses_lines,
             has_config=has_config,
@@ -480,10 +504,7 @@ def apply_migration(
         except UnicodeDecodeError:
             return replace(info, status="unmanaged_workflow")
         # Short-circuit if the branch already transitioned to the exact v6 caller.
-        if (
-            existing_bytes == target_bytes
-            or _RECEIPT_HEADER.sub("", existing_text, count=1) == caller_text
-        ):
+        if _is_exact_v6_caller(existing_text):
             return RepoInspection(
                 repo=info.repo,
                 default_branch=info.default_branch,
@@ -624,7 +645,7 @@ def main(argv: list[str] | None = None) -> int:
     if not RESOURCE_CALLER.is_file():
         print(f"missing v6 caller template: {RESOURCE_CALLER}", file=sys.stderr)
         return 1
-    caller_text = RESOURCE_CALLER.read_bytes().decode("utf-8")
+    caller_text = _stable_caller(RESOURCE_CALLER.read_bytes().decode("utf-8"))
 
     targets_by_slug: dict[str, RepoTarget] = {}
     if args.scan_owner:

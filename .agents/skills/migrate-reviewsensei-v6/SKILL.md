@@ -3,7 +3,7 @@ name: migrate-reviewsensei-v6
 description: >-
   Audit and migrate external or third-party GitHub repositories from older
   ReviewSensei workflows (v5/v4) to the official v6 workflow
-  (`review-sensei-v6.yml@v6`) by opening reviewable pull requests while
+  (`review-sensei-v6.yml@v6-stable`) by opening reviewable pull requests while
   preserving `.reviewsensei.yml`. Use when asked to upgrade, migrate, or roll out
   ReviewSensei v6 across one or more repositories.
 ---
@@ -12,8 +12,9 @@ description: >-
 
 Use this skill to safely upgrade repositories still calling
 `malsabbagh/review-sensei/.github/workflows/review-sensei-run.yml@v5` (or older)
-to the official v6 caller defined in
-[review-sensei-review-v6.yml](./resources/review-sensei-review-v6.yml).
+to the published-only `v6-stable` channel. The script derives the stable
+caller from the reviewed [V6 template](./resources/review-sensei-review-v6.yml).
+Existing source-built `@v6` callers remain unchanged.
 
 ## Rules
 
@@ -58,11 +59,11 @@ to the official v6 caller defined in
    python3 .agents/skills/migrate-reviewsensei-v6/scripts/migrate_repo_to_v6.py \
      --scan-owner <owner> --apply
    ```
-   Apply verifies the signed public tag and the callable workflow bytes at its
+   Apply verifies the signed `v6-stable` tag and the callable workflow bytes at its
    peeled source, then checks the cloned caller again before editing.
    This creates branch `chore/migrate-reviewsensei-v6`, replaces
    `.github/workflows/review-sensei-review.yml` with
-   [review-sensei-review-v6.yml](./resources/review-sensei-review-v6.yml), pushes
+   the verified stable caller, pushes
    over SSH/HTTPS, and opens a pull request against each repo's default branch.
    Existing open PRs (`open_pr_exists`) or stale unmerged branches
    (`branch_exists_without_pr`) are skipped cleanly without clobbering work.

@@ -813,7 +813,7 @@ export class GitHubSetupService {
           publicWorkflowTag,
           onboarding === null ? undefined : { policy: onboarding, delivery },
           defaultV6Tag,
-          stableV6Enabled(this.env) && delivery.event === "installation" && delivery.action === "created",
+          stableV6Enabled(this.env),
         ),
       );
     }
@@ -1012,7 +1012,7 @@ export class GitHubSetupService {
         setupFiles = [v6Caller];
       }
     } else if (defaultV6Tag !== undefined) {
-      const v6SetupFiles = setupFiles;
+      let v6SetupFiles = setupFiles;
       v6Caller = v6SetupFiles[0];
       publicWorkflowTag = defaultV6Tag;
       baseSha = await this.defaultHeadSha(repository, installationToken, baseBranch);
@@ -1022,22 +1022,23 @@ export class GitHubSetupService {
       if (caller === v6Caller.content || caller === stableFiles[0].content) {
         return { repository, status: "skipped_current" };
       }
-      if (preferStable && Object.values(files).every(content => content === null)) {
-        const runtime = await this.github.publicWorkflowRuntimeShas(V6_STABLE_TAG);
-        await this.requireV6CallerContract(V6_STABLE_TAG, stableFiles[0].content, runtime);
-        publicWorkflowTag = V6_STABLE_TAG;
-        v6Caller = stableFiles[0];
-        setupFiles = stableFiles;
-      }
       // The legacy runner switch applied only to trigger resolution. Do not
       // drop it or apply it automatically to credential-bearing v6 jobs.
       if (caller !== null && needsManualV6RunnerMigration(caller)) {
         return { repository, status: "skipped_runner_selection_unverified" };
       }
-      if (!Object.values(files).every((content) => content === null)) {
-        if (caller === null || !(await isRecognizedManagedSetupFile(SETUP_WORKFLOW_PATH, caller))) {
-          return { repository, status: "skipped_unknown_setup" };
-        }
+      const empty = Object.values(files).every(content => content === null);
+      if (!empty && (caller === null || !(await isRecognizedManagedSetupFile(SETUP_WORKFLOW_PATH, caller)))) {
+        return { repository, status: "skipped_unknown_setup" };
+      }
+      if (preferStable) {
+        const runtime = await this.github.publicWorkflowRuntimeShas(V6_STABLE_TAG);
+        await this.requireV6CallerContract(V6_STABLE_TAG, stableFiles[0].content, runtime);
+        publicWorkflowTag = V6_STABLE_TAG;
+        v6SetupFiles = stableFiles;
+        v6Caller = stableFiles[0];
+      }
+      if (!empty) {
         if (files[CONFIG_PATH] !== null) {
           replaceCaller = true;
           setupFiles =
@@ -1054,7 +1055,7 @@ export class GitHubSetupService {
           }
           setupFiles = v6SetupFiles;
         }
-      } else if (publicWorkflowTag !== V6_STABLE_TAG) {
+      } else {
         setupFiles = v6SetupFiles;
       }
     } else {
@@ -1138,7 +1139,7 @@ export class GitHubSetupService {
             "unsupported migration exceptions. Before merging, verify the signed v6 workflow, settle prior ReviewSensei " +
             "write obligations, and complete the v5 writer fence and token drain. Review the proposed files together on this branch."
           : defaultV6Tag !== undefined
-            ? setupV6PullRequestBody(importedConfiguration?.carried ?? [], replaceCaller)
+            ? setupV6PullRequestBody(importedConfiguration?.carried ?? [], replaceCaller, publicWorkflowTag)
             : setupPullRequestBody(importedConfiguration?.carried ?? []),
       },
     );
