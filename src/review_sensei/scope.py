@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from typing import TypeVar
 
-from .errors import ReviewInputError
+from .errors import ReviewFormatError, ReviewInputError
 from .validation import validate_bounded_text, validate_repository_path
 
 
@@ -19,6 +20,7 @@ class ScopeRequestDenied(ReviewInputError):
 
 
 MAX_REQUESTED_HEAD_LINES = 32
+T = TypeVar("T")
 
 
 @dataclass(frozen=True, order=True)
@@ -118,7 +120,11 @@ def parse_context_requests(
 ) -> tuple[ContextRequest, ...]:
     if not isinstance(value, list) or len(value) > 4:
         raise ReviewInputError("scope request array is invalid")
+    # Reject malformed fields or duplicate identities anywhere in the list
+    # before treating an earlier denied path as an eligible scope correction.
     requests = []
+    seen_references: set[str] = set()
+    invalid_path = False
     for item in value:
         if (
             not isinstance(item, dict)
@@ -126,25 +132,33 @@ def parse_context_requests(
             or not isinstance(item["required_paths"], list)
         ):
             raise ReviewInputError("scope request fields are invalid")
-        request = ContextRequest(
-            item["reference"],
-            item["kind"],
-            tuple(item["required_paths"]),
-            item["reason"],
-        )
-        permitted = (
+        try:
+            requests.append(
+                ContextRequest(
+                    item["reference"],
+                    item["kind"],
+                    tuple(item["required_paths"]),
+                    item["reason"],
+                )
+            )
+        except ScopeRequestDenied:
+            # The constructor already checked the reference fields before the
+            # noncanonical path. Continue validation, but never admit this item.
+            invalid_path = True
+        if item["reference"] in seen_references:
+            raise ReviewInputError("scope request identities conflict")
+        seen_references.add(item["reference"])
+    if invalid_path or any(
+        request.reference not in references
+        or not set(request.required_paths)
+        <= (
             allowed_paths | {request.reference}
             if allow_self_reference
             else allowed_paths
         )
-        if (
-            request.reference not in references
-            or not set(request.required_paths) <= permitted
-        ):
-            raise ScopeRequestDenied()
-        requests.append(request)
-    if len({item.reference for item in requests}) != len(requests):
-        raise ReviewInputError("scope request identities conflict")
+        for request in requests
+    ):
+        raise ScopeRequestDenied()
     return tuple(sorted(requests, key=lambda item: item.reference))
 
 
@@ -152,6 +166,7 @@ def parse_context_requests(
 class _ScopeObligations:
     paths: set[str] = field(default_factory=set)
     ranges: dict[str, RequestedHeadRange | None] = field(default_factory=dict)
+    kind: str | None = None
 
 
 class TargetedScopeValidator:
@@ -165,6 +180,80 @@ class TargetedScopeValidator:
         self.allowed_paths = allowed_paths
         self.range_available = range_available
         self.denied: dict[str, tuple[int, dict[str, _ScopeObligations]]] = {}
+        self._validated: dict[str, tuple[int, dict[str, _ScopeObligations]]] = {}
+
+    def parse_with_output_validation(
+        self,
+        value: object,
+        batch_id: str,
+        references: set[str],
+        validate_output: Callable[[tuple[ContextRequest, ...]], T],
+        *,
+        live_response: bool = True,
+    ) -> tuple[tuple[ContextRequest, ...], T]:
+        """Keep parsed live scope if a different response field fails validation."""
+        requests = self.parse(value, batch_id, references, live_response=live_response)
+        try:
+            return requests, validate_output(requests)
+        except ReviewFormatError:
+            # Only this authenticated parse may supply a validated witness.
+            # Readback revalidates obligations but cannot create live state.
+            if live_response and requests:
+                self._validated[batch_id] = (
+                    len(requests),
+                    {
+                        item.reference: _ScopeObligations(
+                            paths=set(item.required_paths)
+                            - {r.path for r in item.head_ranges},
+                            ranges={r.path: r for r in item.head_ranges},
+                            kind=item.kind,
+                        )
+                        for item in requests
+                    },
+                )
+            raise
+
+    def _requirements(
+        self, batch_id: str
+    ) -> tuple[tuple[int, dict[str, _ScopeObligations]], ...]:
+        return tuple(
+            record[batch_id]
+            for record in (self.denied, self._validated)
+            if batch_id in record
+        )
+
+    def repair_witness(self, batch_id: str) -> dict[str, object] | None:
+        """Expose only host-approved metadata, not unverified range selectors."""
+        requirements = self._requirements(batch_id)
+        if not requirements:
+            return None
+        combined: dict[str, _ScopeObligations] = {}
+        for _, retained in requirements:
+            for reference, source in retained.items():
+                item = combined.setdefault(reference, _ScopeObligations())
+                item.paths.update(source.paths)
+                item.ranges.update(
+                    (path, selector)
+                    for path, selector in source.ranges.items()
+                    if selector is not None and self.range_available(selector)
+                )
+                if source.kind is not None:
+                    item.kind = source.kind
+        return {
+            "minimum_requests": max(count for count, _ in requirements),
+            "references": {
+                ref: {
+                    "full_paths": sorted(item.paths),
+                    "head_ranges": {
+                        path: [selector.start_line, selector.end_line]
+                        for path, selector in item.ranges.items()
+                        if selector is not None
+                    },
+                    **({"kind": item.kind} if item.kind is not None else {}),
+                }
+                for ref, item in combined.items()
+            },
+        }
 
     def _ranges(
         self, selectors: object, request: ContextRequest
@@ -231,6 +320,8 @@ class TargetedScopeValidator:
         self, original: _ScopeObligations, replacement: ContextRequest
     ) -> bool:
         new_ranges = {r.path: r for r in replacement.head_ranges}
+        if original.kind is not None and replacement.kind != original.kind:
+            return False
         if not original.paths.issubset(replacement.required_paths):
             return False
         if not original.paths.isdisjoint(new_ranges):
@@ -257,7 +348,12 @@ class TargetedScopeValidator:
         return True
 
     def parse(
-        self, value: object, batch_id: str, references: set[str]
+        self,
+        value: object,
+        batch_id: str,
+        references: set[str],
+        *,
+        live_response: bool = True,
     ) -> tuple[ContextRequest, ...]:
         if not isinstance(value, list) or len(value) > 4:
             raise ReviewInputError("scope request array is invalid")
@@ -292,13 +388,13 @@ class TargetedScopeValidator:
         except ScopeRequestDenied as exc:
             # Keep only approved identifiers. The denied selector and free-form
             # explanation never enter the correction or diagnostics.
-            self.denied.setdefault(
-                batch_id, (len(value), self._obligations(value, references))
-            )
+            if live_response:
+                self.denied.setdefault(
+                    batch_id, (len(value), self._obligations(value, references))
+                )
             raise ScopeRequestDenied(str(exc)) from None
-        if batch_id in self.denied:
-            count, retained = self.denied[batch_id]
-            replacements = {item.reference: item for item in requests}
+        replacements = {item.reference: item for item in requests}
+        for count, retained in self._requirements(batch_id):
             if len(requests) < count or any(
                 ref not in replacements
                 or not self._preserves(original, replacements[ref])

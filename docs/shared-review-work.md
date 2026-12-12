@@ -170,6 +170,12 @@ An omitted request, a second denial or an unfunded follow-up leaves the batch
 incomplete and withholds approval. Set `advanced.context.targeted_diff_evidence`
 to `false` in the trusted configuration to use the original batch-local behavior.
 
+The final scope wave uses the original budget and cannot start another wave.
+A response that still requests valid additional context holds with scope exhaustion,
+even if its findings also have a format error. It does not get an extra
+format retry or a new scope witness. Format-only errors in that wave can
+still use the existing bounded correction.
+
 ### Hosted discovery prior findings
 
 For exact-wire hosted discovery, sizing and execution use the same applicable

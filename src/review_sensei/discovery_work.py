@@ -89,6 +89,7 @@ class DiscoveryBatchOutput(_ValidatedStageOutput):
 
 
 PENDING_APPENDIX_RESERVE = 2048
+_MAX_SCOPE_REPAIR_CONTEXT_BYTES = 2048
 
 _TARGETED_OUTPUT_CORRECTION = """<review-output-correction>
 Return exactly one valid stage JSON object, without Markdown fences or prose.
@@ -106,6 +107,33 @@ evidence so the review stays incomplete. Do not omit an unresolved request or
 infer a clean result.
 Permitted literal changed paths (bounded list): {paths}
 </review-output-correction>"""
+
+_SCOPE_REPAIR_CONTEXT = """Keep at least the stated number of context requests.
+For every listed reference, keep each full path without a line selector and
+each exact head range with its path. Keep the kind if listed. This is existing
+host-validated scope metadata, not permission to read any other evidence.
+<scope-repair-obligations>
+{witness}
+</scope-repair-obligations>"""
+
+
+def _scope_repair_context(
+    validator: TargetedScopeValidator, batch_id: str
+) -> str | None:
+    witness = validator.repair_witness(batch_id)
+    if witness is None:
+        return ""
+    encoded = (
+        json.dumps(witness, sort_keys=True, separators=(",", ":"))
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+    )
+    context = _SCOPE_REPAIR_CONTEXT.format(witness=encoded)
+    return (
+        context
+        if len(context.encode("utf-8")) <= _MAX_SCOPE_REPAIR_CONTEXT_BYTES
+        else None
+    )
 
 
 def _decode_discovery_json(text: str) -> object:
@@ -1069,29 +1097,51 @@ def discover(
                 )
 
         def validate(
-            response: ProviderResponse, batch: WorkBatch
+            response: ProviderResponse,
+            batch: WorkBatch,
+            *,
+            live_response: bool = True,
+            final_scope_wave: bool = False,
         ) -> DiscoveryBatchOutput:
             value = _decode_discovery_json(response.text)
             if not isinstance(value, dict):
                 raise ReviewFormatError("provider response must be a JSON object")
-            if not set(value) <= set(stage.outputs) | {"context_requests"}:
+            fields_valid = set(value) <= set(stage.outputs) | {"context_requests"}
+            if not fields_valid and scope_validator is None:
                 raise ReviewFormatError("discovery output fields are invalid")
             raw = value.pop("context_requests", [])
             references = set(batch.paths)
-            scope = (
-                scope_validator.parse(raw, batch.batch_id, references)
-                if scope_validator is not None
-                else parse_context_requests(
+
+            def validate_output(
+                scope: tuple[ContextRequest, ...],
+            ) -> _ValidatedStageOutput:
+                # The final wave has no further scope to fund. Refuse before
+                # malformed findings can misclassify this as a format retry.
+                if final_scope_wave and scope:
+                    raise ReviewInputError("scope expansion wave exhausted")
+                if not fields_valid:
+                    raise ReviewFormatError("discovery output fields are invalid")
+                return service._validated_stage_output(
+                    json.dumps(value),
+                    stage=stage,
+                    analysis=analyze_diff(batch.diff_context, limits=request.limits),
+                    active_categories=categories,
+                    propose_learnings=request.propose_learnings,
+                )
+
+            if scope_validator is None:
+                scope = parse_context_requests(
                     raw, references=references, allowed_paths=allowed_paths
                 )
-            )
-            output = service._validated_stage_output(
-                json.dumps(value),
-                stage=stage,
-                analysis=analyze_diff(batch.diff_context, limits=request.limits),
-                active_categories=categories,
-                propose_learnings=request.propose_learnings,
-            )
+                output = validate_output(scope)
+            else:
+                scope, output = scope_validator.parse_with_output_validation(
+                    raw,
+                    batch.batch_id,
+                    references,
+                    validate_output,
+                    live_response=live_response,
+                )
             return DiscoveryBatchOutput(
                 output.summary, output.comments, output.proposals, scope
             )
@@ -1171,7 +1221,9 @@ def discover(
             recovery=recovery,
             encode_recovery=encode_output,
             decode_recovery=lambda value, batch: validate(
-                ProviderResponse(json.dumps(value), stage_provider.name), batch
+                ProviderResponse(json.dumps(value), stage_provider.name),
+                batch,
+                live_response=False,
             ),
             revalidate_cached=lambda value, batch: (
                 validate(
@@ -1179,10 +1231,16 @@ def discover(
                         json.dumps(encode_output(value)), stage_provider.name
                     ),
                     batch,
+                    live_response=False,
                 )
                 == value
             ),
             allow_mixed_scope_json_repair=targeted is not None,
+            correction_context=(
+                (lambda batch: _scope_repair_context(scope_validator, batch.batch_id))
+                if scope_validator is not None
+                else None
+            ),
             repairable_validation=lambda exc: (
                 isinstance(exc, (ReviewFormatError, json.JSONDecodeError))
                 or (targeted is not None and isinstance(exc, ScopeRequestDenied))
@@ -1428,11 +1486,17 @@ def discover(
                         )
 
                 def validate_bridge(
-                    response: ProviderResponse, batch: WorkBatch
+                    response: ProviderResponse,
+                    batch: WorkBatch,
+                    *,
+                    live_response: bool = True,
                 ) -> DiscoveryBatchOutput:
-                    output = validate(response, batch)
-                    if output.context_requests:
-                        raise ReviewInputError("scope expansion wave exhausted")
+                    output = validate(
+                        response,
+                        batch,
+                        live_response=live_response,
+                        final_scope_wave=True,
+                    )
                     if targeted is not None:
                         anchors = [
                             record
@@ -1480,7 +1544,9 @@ def discover(
                     recovery=recovery,
                     encode_recovery=encode_output,
                     decode_recovery=lambda value, batch: validate_bridge(
-                        ProviderResponse(json.dumps(value), stage_provider.name), batch
+                        ProviderResponse(json.dumps(value), stage_provider.name),
+                        batch,
+                        live_response=False,
                     ),
                     revalidate_cached=lambda value, batch: (
                         validate_bridge(
@@ -1488,6 +1554,7 @@ def discover(
                                 json.dumps(encode_output(value)), stage_provider.name
                             ),
                             batch,
+                            live_response=False,
                         )
                         == value
                     ),

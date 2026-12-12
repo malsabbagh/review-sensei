@@ -19,6 +19,11 @@ from review_sensei.models import ProviderRequest, ProviderResponse, ReviewReques
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.planning import WorkRequirement, plan_work
 from review_sensei.reassessment_work import reassess, validate_work
+from review_sensei.request_packing import (
+    EncodedRequest,
+    primary_transport_body,
+    primary_wire_adapter,
+)
 from review_sensei.service import ReviewService
 from review_sensei.stages import Stage
 from review_sensei.validation import ReviewLimits
@@ -442,6 +447,110 @@ class SharedWorkTests(unittest.TestCase):
                 )
                 self.assertFalse(run.completed)
                 self.assertEqual(run.pending_ids, ("0", "1"))
+
+    def test_correction_context_uses_original_per_request_and_aggregate_limits(self):
+        bundle, requirements, resource, budgets, render = self.fixture()
+
+        class Provider:
+            name = "fixture"
+            model = "fixture"
+            calls = 0
+
+            def complete(self, request):
+                self.calls += 1
+                return ProviderResponse("{}", self.name, self.model)
+
+        def invalid(*_args):
+            raise ReviewFormatError("synthetic stage format failure")
+
+        requested_correction = "Return strict JSON."
+        witness = "a" * 64
+        for per_request, aggregate in ((48, 1024), (1024, 80)):
+            with self.subTest(per_request=per_request, aggregate=aggregate):
+                effective = replace(budgets, max_total_prompt_bytes=aggregate)
+
+                def bounded_render(batch):
+                    return replace(render(batch), max_prompt_bytes=per_request)
+
+                plan = plan_work(
+                    "reassessment",
+                    bundle,
+                    requirements[:1],
+                    budgets=effective,
+                    render=bounded_render,
+                    correction=requested_correction,
+                )
+                provider = Provider()
+                tracker = ResourceBudgetTracker(resource)
+                with self.assertLogs("review_sensei.execution"):
+                    result = execute_plan(
+                        plan,
+                        provider=provider,
+                        render=bounded_render,
+                        validate=invalid,
+                        tracker=tracker,
+                        budgets=effective,
+                        correction=requested_correction,
+                        correction_context=lambda _batch: witness,
+                    )
+                self.assertEqual(result.pending, (("0", "prompt_budget"),))
+                self.assertEqual(provider.calls, 1)
+                self.assertEqual(tracker.provider_calls, 1)
+                self.assertEqual(tracker.structural_retries, 0)
+
+    def test_correction_context_checks_wire_bytes_before_charging_retry(self):
+        _, _, resource, budgets, _ = self.fixture()
+
+        class Provider:
+            name = "fixture"
+            model = "fixture"
+
+            def __init__(self):
+                self.bodies = []
+
+            def encode_request(self, request):
+                return EncodedRequest(
+                    self.name,
+                    self.model,
+                    "https://fixture.example/api",
+                    json.dumps({"prompt": request.prompt}).encode("utf-8"),
+                )
+
+            @primary_wire_adapter
+            def complete(self, request):
+                self.bodies.append(primary_transport_body(self.encode_request(request)))
+                return ProviderResponse("{}", self.name, self.model)
+
+        def invalid(_response):
+            raise ReviewFormatError("synthetic stage format failure")
+
+        provider = Provider()
+        request = ProviderRequest(prompt="Review this.", max_prompt_bytes=80)
+        correction = "Return JSON."
+        witness = "Δ" * 21
+        corrected = replace(
+            request, prompt=f"{request.prompt}\n\n{correction}\n\n{witness}"
+        )
+        self.assertLess(len(corrected.prompt.encode("utf-8")), request.max_prompt_bytes)
+        self.assertGreater(
+            len(provider.encode_request(corrected).body), request.max_prompt_bytes
+        )
+        tracker = ResourceBudgetTracker(resource)
+        with self.assertLogs("review_sensei.execution") as logs:
+            result = execute_call(
+                request,
+                provider=provider,
+                validate=invalid,
+                tracker=tracker,
+                budgets=replace(budgets, primary_wire_admission=True),
+                correction=correction,
+                correction_context=lambda: witness,
+            )
+        self.assertEqual(result.diagnostic, "prompt_budget")
+        self.assertEqual(provider.bodies, [provider.encode_request(request).body])
+        self.assertEqual(tracker.provider_calls, 1)
+        self.assertEqual(tracker.structural_retries, 0)
+        self.assertIn('"retrying":false', str(logs.output))
 
     def fixture(self):
         snapshot = EvidenceSnapshot(base_sha="a" * 40, head_sha="b" * 40)

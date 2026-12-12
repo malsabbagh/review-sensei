@@ -19,7 +19,7 @@ from .models import ProviderRequest, ProviderResponse
 from .outcomes import ResourceBudgetTracker
 from .planning import ReviewWorkPlan, WorkBatch
 from .providers.base import ReviewProvider
-from .request_packing import complete_primary, probe_primary_wire
+from .request_packing import EncodedRequest, complete_primary, probe_primary_wire
 from .validation import utf8_size, validate_bounded_text
 
 _LOGGER = logging.getLogger(__name__)
@@ -503,6 +503,7 @@ def execute_call(
     tracker: ResourceBudgetTracker,
     budgets: EffectiveWorkBudget,
     correction: str = "",
+    correction_context: Callable[[], str | None] | None = None,
     repairable_validation: Callable[[Exception], bool] | None = None,
     allow_mixed_scope_json_repair: bool = False,
     before_dispatch: Callable[[str], None] | None = None,
@@ -559,30 +560,38 @@ def execute_call(
             ) or provider.model
             budgets.capabilities.require_provider(provider, model=selected_model)
 
+    def probe_dispatch(
+        candidate: ProviderRequest, *, correction_prompt: str | None = None
+    ) -> tuple[bool, EncodedRequest | None]:
+        prompt = candidate.prompt if correction_prompt is None else correction_prompt
+        prompt_size = utf8_size(prompt, label="work prompt")
+        if (
+            prompt_size > candidate.max_prompt_bytes
+            or tracker.prompt_bytes + prompt_size > budgets.max_total_prompt_bytes
+            or not budgets.fits_prompt(
+                prompt, output_tokens=candidate.max_output_tokens
+            )
+        ):
+            return False, None
+        if not budgets.primary_wire_admission:
+            return True, None
+        return probe_primary_wire(
+            provider,
+            candidate
+            if correction_prompt is None
+            else replace(candidate, prompt=correction_prompt),
+            window=budgets.effective_prompt_ceiling_bytes(
+                output_tokens=candidate.max_output_tokens
+            )[0],
+        )
+
     while True:
         require_binding()
         diagnostic = tracker.admit_call(request.prompt)
         if diagnostic:
             return stopped(diagnostic)
-        prompt_bytes = utf8_size(request.prompt, label="work prompt")
-        wire_fits, admitted = (
-            probe_primary_wire(
-                provider,
-                request,
-                window=budgets.effective_prompt_ceiling_bytes(
-                    output_tokens=request.max_output_tokens
-                )[0],
-            )
-            if budgets.primary_wire_admission
-            else (True, None)
-        )
-        if (
-            not wire_fits
-            or not budgets.fits_prompt(
-                request.prompt, output_tokens=request.max_output_tokens
-            )
-            or tracker.prompt_bytes + prompt_bytes > budgets.max_total_prompt_bytes
-        ):
+        prompt_fits, admitted = probe_dispatch(request)
+        if not prompt_fits:
             return stopped("prompt_budget")
         output_limit = min(
             request.max_response_bytes,
@@ -743,6 +752,17 @@ def execute_call(
                 stop_reason = "structural_retry_limit"
             else:
                 stop_reason = None
+            correction_prompt = original.prompt + "\n\n" + correction
+            correction_unfit = False
+            if stop_reason is None and correction_context is not None:
+                context = correction_context()
+                if context:
+                    correction_prompt += "\n\n" + context
+                if context is None or not probe_dispatch(
+                    original, correction_prompt=correction_prompt
+                )[0]:
+                    stop_reason = "prompt_budget"
+                    correction_unfit = True
             retry_eligible = stop_reason is None
             validation_reasons.append(reason)
             response_bytes = (
@@ -759,13 +779,16 @@ def execute_call(
                 response_bytes=response_bytes,
             )
             if not retry_eligible:
-                return stopped("invalid_provider_output", stopped_by=stop_reason)
+                return stopped(
+                    "prompt_budget" if correction_unfit else "invalid_provider_output",
+                    stopped_by=stop_reason,
+                )
             # Eligible is not yet dispatched: the loop reapplies the original
             # call, time, prompt and response gates before sending anything.
             tracker.structural_retries += 1
             if after_accounting is not None:
                 after_accounting()
-            request = replace(original, prompt=original.prompt + "\n\n" + correction)
+            request = replace(original, prompt=correction_prompt)
             continue
         if tracker.elapsed_ms() >= tracker.budget.timeout_ms:
             return stopped("deadline_exceeded")
@@ -784,6 +807,7 @@ def execute_plan(
     accept: Callable[[CompletedBatch[T]], bool] | None = None,
     prior: WorkExecution[T] | None = None,
     revalidate_cached: Callable[[T, WorkBatch], bool] | None = None,
+    correction_context: Callable[[WorkBatch], str | None] | None = None,
     repairable_validation: Callable[[Exception], bool] | None = None,
     allow_mixed_scope_json_repair: bool = False,
     recovery: WorkRecoveryStore | None = None,
@@ -1134,6 +1158,11 @@ def execute_plan(
             tracker=tracker,
             budgets=budgets,
             correction=correction,
+            correction_context=(
+                (lambda: correction_context(batch))
+                if correction_context is not None
+                else None
+            ),
             repairable_validation=repairable_validation,
             allow_mixed_scope_json_repair=allow_mixed_scope_json_repair,
             before_dispatch=before_dispatch,
