@@ -339,9 +339,11 @@ diagnostic is not approval authority. Older receipts, rerouted or unmatched
 batches, and unavailable diagnostics must not receive an inferred completion.
 Use a runner that understands the new receipt before relying on its diagnostics.
 If the optional fields would exceed the receipt or result byte limit, the
-runner keeps the original 1.0 or 1.1 receipt when possible. An older receipt
-and one saved without room for diagnostics have the same shape. Neither can
-establish why a partial review stopped.
+runner keeps the exact 1.0 or 1.1 assessment when possible, including after
+applying or merging deferred decisions. Dropping optional fields does not change
+the verdict or the saved call charges. An older receipt and one saved without
+room for diagnostics have the same shape. Neither can establish why a partial
+review stopped.
 
 A future approval projection needs separate authenticated proof that the exact
 published result belongs to the current head, base, policy, and original

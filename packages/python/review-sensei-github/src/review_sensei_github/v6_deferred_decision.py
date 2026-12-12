@@ -44,6 +44,7 @@ from review_sensei.review_decision_contract import (
 from review_sensei.review_decision_receipt import (
     LEGACY_COMPLETENESS_SCHEMA,
     MAX_RECEIPT_BYTES,
+    build_result_with_legacy_diagnostics,
     canonical_decision_receipt,
     strip_legacy_completeness,
     with_legacy_completeness,
@@ -1926,10 +1927,11 @@ def run_deferred_decision_pass(
         else:
             new_review_status = "partial"
         updated_results.append(
-            replace(
-                res,
-                decision_pass=validated_dp,
-                review_status=new_review_status,
+            build_result_with_legacy_diagnostics(
+                validated_dp,
+                lambda receipt: replace(
+                    res, decision_pass=receipt, review_status=new_review_status
+                ),
             )
         )
 

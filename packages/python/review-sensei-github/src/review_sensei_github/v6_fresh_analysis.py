@@ -117,6 +117,7 @@ from review_sensei.review_decision_evidence import safe_source_path
 from review_sensei.review_decision_receipt import (
     LEGACY_COMPLETENESS_SCHEMA,
     MAX_RECEIPT_BYTES,
+    build_result_with_legacy_diagnostics,
     canonical_decision_receipt,
     strip_legacy_completeness,
     with_legacy_completeness,
@@ -2856,20 +2857,23 @@ def _merge_batch_results(
     else:
         coverage_mode = "full"
 
-    return ReviewResult(
-        summary=merged_summary,
-        comments=merged_comments_tuple,
-        provider=provider_name,
-        model=model_name,
-        learning_proposals=sel.kept_proposals,
-        review_status="complete" if all_complete else "partial",
-        evidence_policy=evidence_policy,
-        coverage_mode=coverage_mode,
-        finding_lifecycles=sel.merged_lifecycles,
-        review_verdict=merged_verdict,
-        decision_pass=merged_decision_pass,
-        persistence_status=persistence_status,
-        limits=limits,
+    return build_result_with_legacy_diagnostics(
+        merged_decision_pass,
+        lambda receipt: ReviewResult(
+            summary=merged_summary,
+            comments=merged_comments_tuple,
+            provider=provider_name,
+            model=model_name,
+            learning_proposals=sel.kept_proposals,
+            review_status="complete" if all_complete else "partial",
+            evidence_policy=evidence_policy,
+            coverage_mode=coverage_mode,
+            finding_lifecycles=sel.merged_lifecycles,
+            review_verdict=merged_verdict,
+            decision_pass=receipt,
+            persistence_status=persistence_status,
+            limits=limits,
+        ),
     )
 
 

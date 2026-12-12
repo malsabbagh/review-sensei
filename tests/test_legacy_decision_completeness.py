@@ -6,11 +6,13 @@ import json
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import test_review_decision_engine as decision_engine
 import test_v6_decision_evidence_and_deferred_pass as deferred_fixture
 from jsonschema import Draft202012Validator
 from review_sensei_github.v6_fresh_analysis import (
+    _merge_batch_results,
     _merge_decision_passes,
     scope_v6_batch_result_to_paths,
 )
@@ -22,8 +24,9 @@ from test_review_decision_engine import (
 )
 
 from review_sensei.decision_provider import canonical
-from review_sensei.errors import ReviewInputError
-from review_sensei.models import ReviewResult
+from review_sensei.errors import ReviewInputError, ReviewResultSizeError
+from review_sensei.models import ReviewLimits, ReviewResult
+from review_sensei.outcomes import ResourceBudgetTracker
 from review_sensei.review_decision_receipt import (
     canonical_decision_receipt,
     strip_legacy_completeness,
@@ -228,9 +231,11 @@ class LegacyDecisionCompletenessTests(unittest.TestCase):
                 }
                 self.assertFalse(validator.is_valid(absent_reasons))
 
-    def test_deferred_pass_preserves_provenance_and_reports_expiry(self):
+    def _deferred_diagnostic_case(self, *, next_choice="continue"):
         settings = deferred_fixture._decision_settings()
-        adapter = deferred_fixture._RecordingClefAdapter(settings)
+        adapter = deferred_fixture._RecordingClefAdapter(
+            settings, next_choice=next_choice
+        )
         primary = deferred_fixture._DummyReviewProvider()
         service = decision_engine.ReviewService(
             primary,
@@ -275,24 +280,40 @@ class LegacyDecisionCompletenessTests(unittest.TestCase):
         first = ReviewResult(
             "No earlier findings.", (), "cloud-ollama", review_status="complete"
         )
+
+        def run(source, moment=1_005.0, *, existing_parts=(), retained_parts=None):
+            parts = [] if retained_parts is None else retained_parts
+
+            def persist(part):
+                parts.append(part)
+                return len(parts)
+
+            return deferred_fixture.run_deferred_decision_pass(
+                context=context,
+                plan_sha256=plan_sha,
+                operation_id=f"diagnostic-{moment}",
+                batch_results=(first, source),
+                outputs_by_id=None,
+                remaining_review_calls=8,
+                verify_deadline_ms=1_900_000,
+                now_fn=lambda: moment,
+                existing_parts=existing_parts,
+                persist_part=persist,
+            )
+
+        return run, original, adapter
+
+    def test_deferred_pass_preserves_provenance_and_reports_expiry(self):
+        run, original, _ = self._deferred_diagnostic_case()
         for moment, expected_calls in ((1_042.0, 0), (1_005.0, 1)):
             with self.subTest(moment=moment):
-                outcome = deferred_fixture.run_deferred_decision_pass(
-                    context=context,
-                    plan_sha256=plan_sha,
-                    operation_id=f"diagnostic-{moment}",
-                    batch_results=(first, original),
-                    outputs_by_id=None,
-                    remaining_review_calls=8,
-                    verify_deadline_ms=1_900_000,
-                    now_fn=lambda: moment,
-                    existing_parts=(),
-                    persist_part=lambda _: 1,
-                )
+                outcome = run(original, moment)
                 self.assertEqual(outcome.new_calls, expected_calls)
                 updated = outcome.batch_results[1].decision_pass
                 self.assertEqual(updated["schema_version"], "1.2")
-                self.assertEqual(updated["head_sha"], context.head_sha)
+                self.assertEqual(
+                    updated["head_sha"], original.decision_pass["head_sha"]
+                )
                 self.assertIs(updated["primary_complete"], True)
                 if expected_calls:
                     self.assertEqual(updated["partial_reasons"], [])
@@ -303,6 +324,113 @@ class LegacyDecisionCompletenessTests(unittest.TestCase):
                     self.assertEqual(
                         updated["unprocessed_reasons"], {"deadline_exceeded": 1}
                     )
+
+    def test_optional_deferred_diagnostic_capacity_preserves_assessment_and_replay(
+        self,
+    ):
+        for next_choice, status in (
+            ("continue", "complete"),
+            ("human_review", "partial"),
+        ):
+            with (
+                self.subTest(next_choice=next_choice),
+                patch.object(ResourceBudgetTracker, "elapsed_ms", return_value=0),
+            ):
+                run, original, adapter = self._deferred_diagnostic_case(
+                    next_choice=next_choice
+                )
+                original = replace(original, summary="Primary reviewed the café.")
+                original_wire = canonical(original.to_dict())
+                normal = run(original).batch_results[-1]
+                self.assertEqual(normal.decision_pass["schema_version"], "1.2")
+                self.assertEqual(normal.review_status, status)
+                legacy = replace(
+                    normal,
+                    decision_pass=strip_legacy_completeness(normal.decision_pass),
+                )
+                cap = len(canonical(legacy.to_dict()).encode("utf-8"))
+                self.assertLess(len(original_wire.encode("utf-8")), cap)
+                self.assertGreater(
+                    len(canonical(normal.to_dict()).encode("utf-8")), cap
+                )
+                limited = replace(original, limits=ReviewLimits(max_result_bytes=cap))
+                retained = []
+                capped = run(limited, retained_parts=retained)
+                self.assertEqual(capped.new_calls, 1)
+                self.assertEqual(capped.total_calls, 1)
+                self.assertEqual(capped.batch_results[-1].to_dict(), legacy.to_dict())
+                self.assertEqual(canonical(limited.to_dict()), original_wire)
+                [charge] = [
+                    p.part_payload["actual_charge"]
+                    for p in retained
+                    if p.part_payload.get("kind") == "outcome"
+                ]
+                self.assertEqual(charge["calls"], 1)
+                cold = run(limited, existing_parts=retained)
+                self.assertEqual((cold.new_calls, cold.replayed_calls), (0, 1))
+                self.assertEqual(len(adapter.requests), 2)
+                self.assertEqual(cold.batch_results[-1].to_dict(), legacy.to_dict())
+
+                with self.assertRaises(ReviewResultSizeError):
+                    run(
+                        replace(original, limits=ReviewLimits(max_result_bytes=cap - 1))
+                    )
+
+    def test_invalid_deferred_receipt_is_not_stripped_as_capacity_error(self):
+        for invalid_fields, expected in (
+            ({"primary_complete": 1}, "completeness provenance is invalid"),
+            ({"calls": -1}, "decision receipt accounting is invalid"),
+        ):
+            run, original, _ = self._deferred_diagnostic_case()
+
+            def invalid(receipt, **kwargs):
+                return {**with_legacy_completeness(receipt, **kwargs), **invalid_fields}
+
+            with (
+                self.subTest(fields=invalid_fields),
+                patch(
+                    "review_sensei_github.v6_deferred_decision.with_legacy_completeness",
+                    side_effect=invalid,
+                ),
+                self.assertRaisesRegex(ReviewInputError, expected),
+            ):
+                run(original)
+
+    def test_aggregate_optional_size_fallback_preserves_exact_hold(self):
+        fixture = decision_engine.ReviewDecisionEngineTests()
+        batches = tuple(
+            fixture.service(
+                ReviewFixture(), DecisionFixture(answers={"next": next_choice})
+            )
+            .run(fixture.request(path, head_sha=HEAD))
+            .result
+            for next_choice, path in (
+                ("human_review", "src/a.py"),
+                ("continue", "src/b.py"),
+            )
+        )
+
+        def merge(limits):
+            return _merge_batch_results(
+                batches,
+                provider_name="ollama",
+                model_name="test",
+                has_unsupported=False,
+                limits=limits,
+            )
+
+        normal = merge(ReviewLimits())
+        self.assertEqual(normal.decision_pass["schema_version"], "1.2")
+        self.assertEqual(normal.review_status, "partial")
+        legacy = replace(
+            normal, decision_pass=strip_legacy_completeness(normal.decision_pass)
+        )
+        cap = len(canonical(legacy.to_dict()).encode("utf-8"))
+        self.assertEqual(
+            merge(ReviewLimits(max_result_bytes=cap)).to_dict(), legacy.to_dict()
+        )
+        with self.assertRaises(ReviewResultSizeError):
+            merge(ReviewLimits(max_result_bytes=cap - 1))
 
     def test_diagnostic_overall_result_capacity_falls_back_to_exact_receipt(self):
         fixture = decision_engine.ReviewDecisionEngineTests()
