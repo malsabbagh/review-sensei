@@ -52,6 +52,8 @@ from review_sensei.models import (
     ReviewComment,
     ReviewResult,
 )
+from review_sensei.providers.ollama import OllamaProvider
+from tests.provider_common_flow_contract import ollama_recording_opener
 
 OWNER = "octo"
 REPO = "repo"
@@ -1146,7 +1148,7 @@ class V6ReplyReassessmentTests(unittest.TestCase):
             file_diffs={"src/retry.py": live_diff},
             human_reply=human_reply,
         )
-        provider = _FakeProvider(
+        scripted = _FakeProvider(
             [
                 "NOT VALID JSON {{{",
                 json.dumps(
@@ -1165,11 +1167,14 @@ class V6ReplyReassessmentTests(unittest.TestCase):
                 ),
             ]
         )
+        provider = OllamaProvider(
+            model="fixture", opener=ollama_recording_opener(scripted.complete)
+        )
         outcome = reassess_v6_human_reply(provider=provider, context=ctx)
         self.assertEqual(outcome.provider_calls, 2)
         self.assertEqual(outcome.cleared_fingerprints, (fp,))
         self.assertIs(outcome.all_pending_cleared, True)
-        self.assertNotIn("NOT VALID JSON", provider.requests[1].prompt)
+        self.assertNotIn("NOT VALID JSON", scripted.requests[1].prompt)
 
     def test_inline_reply_reassessment_and_cross_file_citation_rejected(self) -> None:
         c1 = ReviewComment(

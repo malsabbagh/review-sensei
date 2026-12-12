@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .budgets import ProviderCapabilities, ReviewWorkBudgets
+from .budgets import ProviderCapabilities, ReviewWorkBudgets, provider_output_tokens
 from .concurrency import ReviewConcurrencyPlan
 from .configuration import GeneratedMirrorRule
 from .context import (
@@ -64,6 +64,11 @@ from .planning import (
     plan_change,
 )
 from .providers.base import ReviewProvider
+from .request_packing import (
+    RequestHeld,
+    dispatch_primary,
+    route_input_ceiling,
+)
 from .review_decision_contract import ReviewDecisionProvider
 from .stages import (
     ReviewCategory,
@@ -503,65 +508,6 @@ def same_admitted_primary(primary: ReviewResult, admitted: ReviewResult) -> bool
     )
 
 
-@dataclass
-class _CallBudget:
-    max_calls: int
-    calls: int = 0
-    exhausted: bool = False
-
-
-class _BudgetedProvider:
-    """Count provider calls against a total-work budget without raising per-request limits."""
-
-    def __init__(self, provider: ReviewProvider, *, budget: _CallBudget) -> None:
-        self._provider = provider
-        self._budget = budget
-
-    @property
-    def name(self) -> str:
-        return self._provider.name
-
-    @name.setter
-    def name(self, value: str) -> None:
-        self._provider.name = value
-
-    @property
-    def model(self) -> str | None:
-        return self._provider.model
-
-    @model.setter
-    def model(self, value: str | None) -> None:
-        self._provider.model = value
-
-    @property
-    def endpoint(self) -> object:
-        return getattr(self._provider, "endpoint", None)
-
-    @property
-    def completion_contract(self) -> object:
-        return getattr(self._provider, "completion_contract", None)
-
-    @property
-    def allow_model_override(self) -> bool:
-        return getattr(self._provider, "allow_model_override", True)
-
-    @property
-    def exhausted(self) -> bool:
-        return self._budget.exhausted
-
-    def has_remaining_calls(self) -> bool:
-        return self._budget.calls < self._budget.max_calls
-
-    def complete(self, request):
-        if self._budget.calls >= self._budget.max_calls:
-            self._budget.exhausted = True
-            raise ReviewFormatError("provider call budget exhausted")
-        try:
-            return self._provider.complete(request)
-        finally:
-            self._budget.calls += 1
-
-
 def _location_valid(comment: ReviewComment, analysis: DiffAnalysis) -> bool:
     if comment.side == "FILE":
         return comment.path in analysis.changed_paths
@@ -588,6 +534,8 @@ def review_work_policy_digest(
 ) -> str | None:
     """Compute review configuration identity without constructing a provider."""
 
+    if decision is not None and decision.verdict_mode == "shadow":
+        decision = decision.legacy_configuration()
     if decision is not None and decision.enabled:
         from .decision_provider import digest
 
@@ -722,6 +670,46 @@ class ReviewService:
     ) -> ReviewProvider:
         return self.stage_providers.get(stage.name, default or self.provider)
 
+    def request_window_bytes(
+        self,
+        request: ReviewRequest,
+        resource: ResourceBudget,
+        *,
+        provider_override: ReviewProvider | None = None,
+    ) -> int:
+        """Resolve the shared window from the selected stage and Decision routes."""
+        caps = []
+        for stage in self.stages:
+            provider = self._provider_for_stage(stage, default=provider_override)
+            model = (
+                request.model
+                if getattr(provider, "allow_model_override", True)
+                else None
+            ) or provider.model
+            if self.capabilities is not None:
+                self.capabilities.require_provider(provider, model=model)
+            effective = self.work_budgets.effective(
+                limits=request.limits,
+                resource=resource,
+                mode="discovery",
+                capabilities=self.capabilities,
+                output_tokens=provider_output_tokens(provider),
+            )
+            ceiling, _ = effective.effective_prompt_ceiling_bytes()
+            caps.append(
+                route_input_ceiling(
+                    provider, min(ceiling, effective.max_total_prompt_bytes)
+                )
+            )
+        live_decision = self.decision_configuration
+        if live_decision.verdict_mode == "shadow":
+            live_decision = live_decision.legacy_configuration()
+        if live_decision.enabled:
+            caps.append(
+                route_input_ceiling(self.decision_provider, resource.max_prompt_bytes)
+            )
+        return min(caps)
+
     def context_cache_key(
         self,
         request: ReviewRequest,
@@ -843,13 +831,6 @@ class ReviewService:
             )
         return replace(run, result=result)
 
-    def _budgeted_provider(
-        self, provider: ReviewProvider, budgeted: _BudgetedProvider
-    ) -> ReviewProvider:
-        if isinstance(provider, _BudgetedProvider):
-            return provider
-        return _BudgetedProvider(provider, budget=budgeted._budget)
-
     @staticmethod
     def _source_context_coverage(request: ReviewRequest) -> object | None:
         source = request.source_context
@@ -926,8 +907,13 @@ class ReviewService:
         prior_partial: ReviewResult | None = None,
     ) -> ReviewRun:
         """Run bounded chunk orchestration against one shared resource budget."""
-        call_budget = _CallBudget(max_calls=request.work_budget.max_provider_calls)
-        budgeted = _BudgetedProvider(self.provider, budget=call_budget)
+        tracker.budget = replace(
+            tracker.budget,
+            max_provider_calls=min(
+                tracker.budget.max_provider_calls,
+                request.work_budget.max_provider_calls,
+            ),
+        )
         accumulated_summary = ""
         accumulated_comments: list[ReviewComment] = []
         accumulated_proposals: list[LearningProposal] = []
@@ -965,12 +951,12 @@ class ReviewService:
                 or tracker.provider_calls >= tracker.budget.max_provider_calls
             )
 
+        def call_limit_reached() -> bool:
+            return tracker.provider_calls >= tracker.budget.max_provider_calls
+
         for chunk in plan.reviewable_chunks:
-            if tracker_exhausted() or not budgeted.has_remaining_calls():
-                clean_limit_stop = (
-                    not budgeted.has_remaining_calls()
-                    or tracker.provider_calls >= tracker.budget.max_provider_calls
-                )
+            if tracker_exhausted():
+                clean_limit_stop = call_limit_reached()
                 coverage = apply_chunk_outcomes(
                     coverage,
                     paths=chunk.paths,
@@ -1035,7 +1021,6 @@ class ReviewService:
                     trusted_head_sha=trusted_head_sha,
                     profile=profile,
                     tracker=tracker,
-                    provider_override=budgeted,
                     attach_change_coverage=False,
                 )
             except (ReviewInputError, ContextLoadError, ReviewFormatError) as exc:
@@ -1049,7 +1034,7 @@ class ReviewService:
                         reason="chunk-preflight-failed",
                         limits=request.limits,
                     )
-                elif not budgeted.has_remaining_calls():
+                elif call_limit_reached():
                     coverage = apply_chunk_outcomes(
                         coverage,
                         paths=chunk.paths,
@@ -1082,14 +1067,10 @@ class ReviewService:
             if chunk_run.error is not None or chunk_run.result is None:
                 actual_failure = True
                 chunk_outcome = (
-                    "budget-exhausted"
-                    if not budgeted.has_remaining_calls()
-                    else "partially-reviewed"
+                    "budget-exhausted" if call_limit_reached() else "partially-reviewed"
                 )
                 chunk_reason = (
-                    "provider-call-budget"
-                    if not budgeted.has_remaining_calls()
-                    else "chunk-failed"
+                    "provider-call-budget" if call_limit_reached() else "chunk-failed"
                 )
                 coverage = apply_chunk_outcomes(
                     coverage,
@@ -1099,7 +1080,7 @@ class ReviewService:
                     reason=chunk_reason,
                     limits=request.limits,
                 )
-                if not budgeted.has_remaining_calls():
+                if call_limit_reached():
                     for item in plan.reviewable_chunks:
                         if item.index > chunk.index:
                             coverage = apply_chunk_outcomes(
@@ -1180,7 +1161,7 @@ class ReviewService:
                     hunk_indexes=chunk.hunk_indexes,
                     limits=request.limits,
                 )
-            if not budgeted.has_remaining_calls():
+            if call_limit_reached():
                 clean_limit_stop = any(
                     item.index > chunk.index for item in plan.reviewable_chunks
                 )
@@ -1240,7 +1221,7 @@ class ReviewService:
                 summary=accumulated_summary
                 or "Review incomplete: no chunk produced a validated result.",
                 comments=tuple(accumulated_comments),
-                provider=budgeted.name,
+                provider=self.provider.name,
                 model=last_model,
                 learning_proposals=tuple(accumulated_proposals),
                 limits=request.limits,
@@ -1578,6 +1559,12 @@ class ReviewService:
                 sleeper=sleeper or time.sleep,
             )
         effective_budget = tracker.budget
+        if tracker.request_window_bytes is None and (
+            self.work_budgets.mode == "unified" or self.decision_configuration.enabled
+        ):
+            tracker.request_window_bytes = self.request_window_bytes(
+                request, effective_budget, provider_override=active_provider
+            )
         continuation_scope_digest = self._continuation_scope_digest(
             key_request,
             provider=active_provider,
@@ -1780,9 +1767,15 @@ class ReviewService:
         prompt_limit = min(
             request.limits.max_prompt_bytes, effective_budget.max_prompt_bytes
         )
+        # Keep room for the original retry allowance while retaining
+        # unknown response reservations after a transport failure.
+        response_slots = min(
+            effective_budget.max_provider_calls, effective_budget.max_retry_attempts + 1
+        )
         response_limit = min(
             request.limits.max_provider_response_bytes,
             effective_budget.max_output_bytes,
+            max(1, self.work_budgets.max_total_output_bytes // max(1, response_slots)),
         )
 
         for stage in self.stages:
@@ -1825,10 +1818,6 @@ class ReviewService:
             response_provider = last_provider
             response_model = last_model
             stage_provider = self._provider_for_stage(stage, default=active_provider)
-            if isinstance(active_provider, _BudgetedProvider):
-                stage_provider = self._budgeted_provider(
-                    stage_provider, active_provider
-                )
             stage_completed = False
             for attempt in range(_MAX_PROVIDER_OUTPUT_ATTEMPTS):
                 retryable_format_error: ReviewFormatError | None = None
@@ -1844,12 +1833,27 @@ class ReviewService:
                             repository=request.repository,
                             pull_request_number=request.pull_request_number,
                         )
+                    available_output = min(
+                        response_limit,
+                        self.work_budgets.max_total_output_bytes
+                        - tracker.response_bytes
+                        - tracker.response_bytes_reserved,
+                    )
+                    if available_output <= 0:
+                        return self._finish_run(
+                            tracker=tracker,
+                            status="budget_exhausted",
+                            stage_summary=stage_summary,
+                            diagnostic="output_budget",
+                            repository=request.repository,
+                            pull_request_number=request.pull_request_number,
+                        )
                     try:
                         provider_request = self._provider_request(
                             current_prompt,
                             request=request,
                             max_prompt_bytes=prompt_limit,
-                            max_response_bytes=response_limit,
+                            max_response_bytes=available_output,
                         )
                     except ReviewInputError as exc:
                         size = utf8_size(current_prompt, label="review prompt")
@@ -1893,24 +1897,24 @@ class ReviewService:
                         provider_request, timeout_seconds=remaining
                     )
                     try:
-                        tracker.record_prompt_attempt(current_prompt)
-                        response = stage_provider.complete(provider_request)
+                        response = dispatch_primary(
+                            stage_provider,
+                            provider_request,
+                            tracker,
+                            max_total_input_bytes=self.work_budgets.max_total_prompt_bytes,
+                            max_total_output_bytes=self.work_budgets.max_total_output_bytes,
+                        )
+                    except RequestHeld as exc:
+                        return self._finish_run(
+                            tracker=tracker,
+                            status="budget_exhausted",
+                            stage_summary=stage_summary,
+                            diagnostic=exc.diagnostic,
+                            repository=request.repository,
+                            pull_request_number=request.pull_request_number,
+                        )
                     except ReviewFormatError as exc:
-                        tracker.record_provider_call()
                         self._provider_calls = tracker.provider_calls
-                        if (
-                            isinstance(stage_provider, _BudgetedProvider)
-                            and stage_provider.exhausted
-                        ):
-                            return self._finish_run(
-                                tracker=tracker,
-                                status="provider_failed",
-                                stage_summary=stage_summary,
-                                diagnostic="invalid_provider_output",
-                                error=exc,
-                                repository=request.repository,
-                                pull_request_number=request.pull_request_number,
-                            )
                         if tracker.elapsed_ms() >= tracker.budget.timeout_ms:
                             return self._finish_run(
                                 tracker=tracker,
@@ -1923,7 +1927,6 @@ class ReviewService:
                         retryable_format_error = exc
                         break
                     except ReviewInputError as exc:
-                        tracker.record_provider_call()
                         self._provider_calls = tracker.provider_calls
                         if tracker.elapsed_ms() >= tracker.budget.timeout_ms:
                             return self._finish_run(
@@ -1952,7 +1955,6 @@ class ReviewService:
                         # Every dispatched attempt consumes a call slot, including
                         # transient failures. Retry attempts have their own
                         # counter and cannot replace the provider-call charge.
-                        tracker.record_provider_call()
                         self._provider_calls = tracker.provider_calls
                         if tracker.remaining_seconds() <= 0:
                             return self._finish_run(
@@ -1990,7 +1992,6 @@ class ReviewService:
                             pull_request_number=request.pull_request_number,
                         )
                     except ReviewSenseiError as exc:
-                        tracker.record_provider_call()
                         self._provider_calls = tracker.provider_calls
                         return self._finish_run(
                             tracker=tracker,
@@ -2005,7 +2006,6 @@ class ReviewService:
                         # Provider adapters should sanitize their own failures.
                         # Keep this fallback static so a third-party adapter
                         # cannot echo a prompt, response body, or credential.
-                        tracker.record_provider_call()
                         self._provider_calls = tracker.provider_calls
                         error = ReviewFormatError("provider request failed")
                         error.__cause__ = exc
@@ -2019,7 +2019,6 @@ class ReviewService:
                             pull_request_number=request.pull_request_number,
                         )
                     else:
-                        tracker.record_provider_call()
                         self._provider_calls = tracker.provider_calls
                         if tracker.elapsed_ms() >= tracker.budget.timeout_ms:
                             return self._finish_run(
@@ -2030,12 +2029,6 @@ class ReviewService:
                                 repository=request.repository,
                                 pull_request_number=request.pull_request_number,
                             )
-                        raw_text = getattr(response, "text", None)
-                        if isinstance(raw_text, str) and raw_text:
-                            try:
-                                tracker.record_response(raw_text)
-                            except ReviewInputError:
-                                pass
                         break
                 if retryable_format_error is None:
                     if not hasattr(response, "text") or not isinstance(

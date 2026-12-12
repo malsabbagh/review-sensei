@@ -60,6 +60,7 @@ from review_sensei.scope import (
 from review_sensei.service import ReviewService
 from review_sensei.validation import DEFAULT_TOTAL_WORK_BUDGET
 from review_sensei.work_recovery import WorkRecoveryStore
+from tests.provider_common_flow_contract import recording_ollama
 from tests.qualify_v6_installed_convergence import POLICY
 from tests.test_service import FakeProvider
 from tests.test_v6_wave2b_integration import BASE_SHA, HEAD_A, _Wave2BHarness
@@ -150,7 +151,7 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
                 output.update(reply)
             return ProviderResponse(json.dumps(output), "ollama")
 
-        with patch.object(OllamaProvider, "complete", side_effect=respond):
+        with recording_ollama(respond):
             rc, outcome = self._invoke_cli("pull_request")
         self.assertIsNone(next(responses, None), outcome)
         return rc, outcome
@@ -516,7 +517,7 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
             return ProviderResponse(json.dumps(reply), "ollama")
 
         with (
-            patch.object(OllamaProvider, "complete", side_effect=respond),
+            recording_ollama(respond),
             patch(
                 "review_sensei.discovery_work.original_head_range",
                 wraps=original_head_range,
@@ -958,7 +959,7 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
                 )
             return ProviderResponse(json.dumps(output), "ollama")
 
-        with patch.object(OllamaProvider, "complete", side_effect=respond):
+        with recording_ollama(respond):
             rc, outcome = self._invoke_cli("pull_request")
         self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
         self.assertIsNotNone(outcome.get("approval_review_id"))
@@ -1022,7 +1023,7 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
 
         with (
             self.assertLogs("review_sensei.execution"),
-            patch.object(OllamaProvider, "complete", side_effect=respond),
+            recording_ollama(respond),
         ):
             rc, outcome = self._invoke_cli("pull_request")
         self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)

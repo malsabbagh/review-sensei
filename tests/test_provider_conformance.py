@@ -92,7 +92,8 @@ class ProviderConformanceTests(unittest.TestCase):
                     )
                 )
                 payload, timeout = calls[-1]
-                self.assertEqual(timeout, 2)
+                self.assertGreater(timeout, 0)
+                self.assertLessEqual(timeout, 2)
                 self.assertEqual(
                     payload["options"]["num_predict"]
                     if factory is _ollama
@@ -149,7 +150,8 @@ class ProviderConformanceTests(unittest.TestCase):
                 [(sent, timeout)] = calls
                 self.assertEqual(sent.full_url, encoded.endpoint)
                 self.assertEqual(sent.data, encoded.body)
-                self.assertEqual(timeout, 2)
+                self.assertGreater(timeout, 0)
+                self.assertLessEqual(timeout, 2)
                 payload = json.loads(encoded.body)
                 if factory is _ollama:
                     self.assertEqual(payload["prompt"], prompt)
@@ -232,7 +234,7 @@ class ProviderConformanceTests(unittest.TestCase):
             tracker=tracker,
             budgets=budgets,
         )
-        self.assertEqual(result.diagnostic, "provider_failed")
+        self.assertEqual(result.diagnostic, "request_admission_mismatch")
         self.assertEqual(tracker.provider_calls, 1)
 
     def test_successful_complete_returns_provider_and_model(self) -> None:

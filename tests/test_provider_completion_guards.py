@@ -15,7 +15,7 @@ from review_sensei.execution import (
 from review_sensei.models import ProviderRequest, ProviderResponse, ReviewRequest
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.providers.ollama import OllamaProvider
-from review_sensei.service import ReviewService, _BudgetedProvider, _CallBudget
+from review_sensei.service import ReviewService
 from review_sensei.stages import Stage
 from review_sensei.validation import ReviewLimits
 
@@ -347,7 +347,7 @@ class QualifiedEndpointGuardTests(unittest.TestCase):
         self.assertEqual(tracker.response_bytes, 0)
         self.assertEqual(accounting.unknown_response_bytes, budgets.batch_output_bytes)
 
-    def test_budgeted_wrapper_reads_underlying_identity_before_and_after_callback(self):
+    def test_shared_execution_fences_provider_identity_before_and_after_callback(self):
         class DeclaredAdapter:
             name = "ollama"
             model = MODEL
@@ -367,7 +367,6 @@ class QualifiedEndpointGuardTests(unittest.TestCase):
             for moment in ("initial", "callback"):
                 with self.subTest(field=field, moment=moment):
                     instance = DeclaredAdapter()
-                    wrapped = _BudgetedProvider(instance, budget=_CallBudget(3))
                     resource = ResourceBudget.create()
                     tracker = ResourceBudgetTracker(resource)
                     budgets = ReviewWorkBudgets(mode="unified").effective(
@@ -381,7 +380,7 @@ class QualifiedEndpointGuardTests(unittest.TestCase):
                         with self.assertRaises(ReviewInputError):
                             execute_call(
                                 ProviderRequest(prompt="synthetic"),
-                                provider=wrapped,
+                                provider=instance,
                                 validate=lambda response: response.text,
                                 tracker=tracker,
                                 budgets=budgets,
@@ -390,7 +389,7 @@ class QualifiedEndpointGuardTests(unittest.TestCase):
                     else:
                         result = execute_call(
                             ProviderRequest(prompt="synthetic"),
-                            provider=wrapped,
+                            provider=instance,
                             validate=lambda response: response.text,
                             tracker=tracker,
                             budgets=budgets,

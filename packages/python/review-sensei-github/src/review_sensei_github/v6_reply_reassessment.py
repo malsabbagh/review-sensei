@@ -34,6 +34,12 @@ from review_sensei.models import (
 )
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.providers.base import ReviewProvider
+from review_sensei.request_packing import (
+    PlannedRequest,
+    RequestHeld,
+    dispatch_primary,
+    pack_primary,
+)
 from review_sensei.validation import (
     DEFAULT_REVIEW_LIMITS,
     utf8_size,
@@ -1821,8 +1827,8 @@ def reassess_v6_human_reply(
         MAX_REASSESSMENT_RESPONSE_BYTES, tracker.budget.max_output_bytes
     )
 
-    def dispatch(prompt: str, field: str) -> Mapping[str, Any]:
-        request = ProviderRequest(
+    def prepare(prompt: str) -> ProviderRequest:
+        return ProviderRequest(
             prompt=prompt,
             model=model,
             json_mode=True,
@@ -1830,7 +1836,16 @@ def reassess_v6_human_reply(
             max_response_bytes=max_response_bytes,
             max_output_tokens=provider_output_tokens(provider),
         )
-        return _complete_reassessment_json(provider, request, tracker, field)
+
+    def pack_request(prompt: str) -> PlannedRequest:
+        if len(prompt.encode("utf-8")) > max_prompt_bytes:
+            raise RequestHeld("prompt_budget")
+        return pack_primary(
+            provider, prepare(prompt), window=tracker.request_window_bytes
+        )
+
+    def dispatch(prompt: str, field: str) -> Mapping[str, Any]:
+        return _complete_reassessment_json(provider, prepare(prompt), tracker, field)
 
     joint = any(len(f.evidence_paths) > 1 for f in context.pending_findings)
     if not joint:
@@ -1843,8 +1858,12 @@ def reassess_v6_human_reply(
                 file_diffs=file_diffs,
                 max_prompt_bytes=max_prompt_bytes,
             )
+            pack_request(prompt)
         except ReviewInputError as exc:
-            if exc.diagnostic != "v6_reassessment_diff_does_not_fit":
+            if exc.diagnostic not in {
+                "v6_reassessment_diff_does_not_fit",
+                "prompt_budget",
+            }:
                 raise
             joint = True
     if joint:
@@ -1869,7 +1888,9 @@ def reassess_v6_human_reply(
             tracker=tracker,
             dispatch=dispatch,
             available_calls=tracker.budget.max_provider_calls - tracker.provider_calls,
-            available_bytes=tracker.budget.max_prompt_bytes - tracker.prompt_bytes,
+            available_bytes=tracker.budget.max_prompt_bytes
+            - tracker.charged_input_bytes,
+            pack_request=pack_request,
         )
     else:
         if journal is not None and journal.restoring:
@@ -1908,11 +1929,13 @@ def _complete_reassessment_json(
     for attempt in range(2):
         prompt_bytes = utf8_size(request.prompt, label="v6 reassessment prompt")
         diagnostic = tracker.admit_call(request.prompt)
-        if tracker.prompt_bytes + prompt_bytes > tracker.budget.max_prompt_bytes:
+        if tracker.charged_input_bytes + prompt_bytes > tracker.budget.max_prompt_bytes:
             diagnostic = diagnostic or "prompt_budget"
         output_limit = min(
             request.max_response_bytes,
-            tracker.budget.max_output_bytes - tracker.response_bytes,
+            tracker.budget.max_output_bytes
+            - tracker.response_bytes
+            - tracker.response_bytes_reserved,
         )
         if output_limit <= 0:
             diagnostic = diagnostic or "output_budget"
@@ -1932,10 +1955,16 @@ def _complete_reassessment_json(
             max_response_bytes=output_limit,
             timeout_seconds=remaining,
         )
-        tracker.record_prompt_attempt(request.prompt)
-        tracker.record_provider_call()
         try:
-            response = provider.complete(bounded)
+            response = dispatch_primary(
+                provider,
+                bounded,
+                tracker,
+                max_total_input_bytes=tracker.budget.max_prompt_bytes,
+                max_total_output_bytes=tracker.budget.max_output_bytes,
+            )
+        except RequestHeld:
+            raise
         except ProviderError as exc:
             if tracker.remaining_seconds() <= 0:
                 raise ReviewInputError(
@@ -1957,7 +1986,6 @@ def _complete_reassessment_json(
 
         if not isinstance(response, ProviderResponse):
             raise ReviewFormatError("v6 reassessment provider response was invalid")
-        tracker.record_response(response.text)
         validate_bounded_text(
             response.text,
             output_limit,

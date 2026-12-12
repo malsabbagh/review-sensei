@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import tempfile
@@ -83,10 +84,16 @@ from review_sensei.models import (
     ReviewResult,
 )
 from review_sensei.outcomes import ResourceBudget, RunOutcome
+from review_sensei.providers.decision import OllamaDecisionProvider
+from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.review_decision_contract import (
     ReviewDecisionAnswer,
     ReviewDecisionRequest,
     ReviewDecisionResponse,
+)
+from tests.provider_common_flow_contract import (
+    assert_transport_admission,
+    ollama_recording_opener,
 )
 from tests.test_v6_finding_history import (
     APP_ID,
@@ -268,7 +275,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             "     return list(items)\n"
         )
         excerpt = '+    if len(items) > max_items:\n+        raise ValueError("flush item limit exceeded")'
-        provider = _RecordingProvider(
+        scripted = _RecordingProvider(
             [
                 ProviderResponse(
                     text=json.dumps(
@@ -291,6 +298,9 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             ]
         )
 
+        provider = OllamaProvider(
+            model="gpt-4o-mini", opener=ollama_recording_opener(scripted.complete)
+        )
         merged = _clean_complete_result()
         verified_fps, calls_used = verify_carried_forward_prior_findings(
             head_sha=HEAD_A,
@@ -306,8 +316,8 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
 
         self.assertEqual(calls_used, 1)
         self.assertEqual(set(verified_fps), frozenset({prior.fingerprint}))
-        self.assertEqual(len(provider.requests), 1)
-        prompt = provider.requests[0].prompt
+        self.assertEqual(len(scripted.requests), 1)
+        prompt = scripted.requests[0].prompt
         self.assertIn("<untrusted-candidate-findings>", prompt)
         self.assertIn("</untrusted-candidate-findings>", prompt)
         self.assertIn("<untrusted-incremental-diff>", prompt)
@@ -2992,13 +3002,35 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
 
         # Both same-digest publications are distinct from the new finding; the
         # separate, uniquely matching original remains a valid target.
-        dp_dup = _StubDecisionProvider(
-            lambda q, req: (
-                _same_witness(q, req) if q.name == "old0" else "distinct_operations"
+        def decide(request, **_transport):
+            assert_transport_admission(request)
+            payload = json.loads(request.data)
+            choices = payload["format"]["properties"]
+            answers = {
+                key: next(
+                    choice for choice in prop["enum"] if choice.startswith("same_at_")
+                )
+                if key == "old0"
+                else "distinct_operations"
+                for key, prop in choices.items()
+            }
+            return io.BytesIO(
+                json.dumps(
+                    {
+                        "model": payload["model"],
+                        "done": True,
+                        "done_reason": "stop",
+                        "response": json.dumps(answers),
+                    }
+                ).encode()
             )
-        )
+
+        dp_dup = OllamaDecisionProvider(decision_cfg, opener=decide)
         res_dup, calls_dup = assess_associations(
-            _make_ctx((prior_unique, dup_a, dup_b), dp_dup),
+            replace(
+                _make_ctx((prior_unique, dup_a, dup_b), dp_dup),
+                request_window_bytes=49_152,
+            ),
             merged,
             {},
             remaining_calls=4,

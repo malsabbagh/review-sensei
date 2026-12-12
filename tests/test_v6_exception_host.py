@@ -378,7 +378,7 @@ class HostedExceptionTests(unittest.TestCase):
 
         # A never-sent observation may legally lack a per-row diagnostic.
         # Rebuilding the aggregate must neither invalidate the receipt nor admit it.
-        def never_sent(packets, request, provider, work, records, selected):
+        def never_sent(packets, request, provider, work, records, selected, *, plan):
             for packet in packets:
                 record_dispatch(
                     records[packet["candidate_id"]], None, "never_sent", None

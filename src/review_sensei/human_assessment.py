@@ -22,6 +22,7 @@ from .models import (
 )
 from .outcomes import ResourceBudget, ResourceBudgetTracker
 from .providers.base import ReviewProvider
+from .request_packing import RequestHeld, dispatch_primary
 from .scope import CONTEXT_REQUEST_INSTRUCTION, ContextRequest, parse_context_requests
 from .validation import (
     DEFAULT_REVIEW_LIMITS,
@@ -847,11 +848,16 @@ class HumanAssessmentService:
         for attempt in range(2):
             prompt_bytes = utf8_size(request.prompt, label="human assessment prompt")
             diagnostic = tracker.admit_call(request.prompt)
-            if tracker.prompt_bytes + prompt_bytes > tracker.budget.max_prompt_bytes:
+            if (
+                tracker.charged_input_bytes + prompt_bytes
+                > tracker.budget.max_prompt_bytes
+            ):
                 diagnostic = diagnostic or "prompt_budget"
             output_limit = min(
                 request.max_response_bytes,
-                tracker.budget.max_output_bytes - tracker.response_bytes,
+                tracker.budget.max_output_bytes
+                - tracker.response_bytes
+                - tracker.response_bytes_reserved,
             )
             if output_limit <= 0:
                 diagnostic = diagnostic or "output_budget"
@@ -875,11 +881,23 @@ class HumanAssessmentService:
                 max_response_bytes=output_limit,
                 timeout_seconds=remaining,
             )
-            tracker.record_prompt_attempt(request.prompt)
-            tracker.record_provider_call()
             corrected_dispatched = attempt > 0
             try:
-                response = self.provider.complete(bounded)
+                response = dispatch_primary(
+                    self.provider,
+                    bounded,
+                    tracker,
+                    max_total_input_bytes=tracker.budget.max_prompt_bytes,
+                    max_total_output_bytes=tracker.budget.max_output_bytes,
+                )
+            except RequestHeld as exc:
+                if syntax_error is not None:
+                    raise self._syntax_failure(
+                        syntax_error,
+                        corrected_dispatched,
+                        exc.diagnostic or "prompt_budget",
+                    ) from None
+                raise
             except ProviderError as exc:
                 if tracker.remaining_seconds() <= 0:
                     raise ReviewInputError(
@@ -904,7 +922,6 @@ class HumanAssessmentService:
                 raise HumanAssessmentValidationError(
                     "human_assessment_invalid_response"
                 ) from None
-            tracker.record_response(response.text)
             validate_bounded_text(
                 response.text,
                 output_limit,
@@ -1196,6 +1213,8 @@ class HumanAssessmentService:
             raise HumanAssessmentValidationError(reason) from None
 
 
-from review_sensei.source_registry import seal_module as _seal_original_source  # noqa: E402
+from review_sensei.source_registry import (  # noqa: E402
+    seal_module as _seal_original_source,
+)
 
 _seal_original_source()

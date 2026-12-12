@@ -6,6 +6,7 @@ import io
 import json
 import unittest
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from review_sensei.configuration import parse_configuration_text, resolve_inference
@@ -18,10 +19,12 @@ from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.providers.decision import default_decision_registry
 from review_sensei.providers.gemini import GEMINI_BASE_URL, GeminiProvider
 from review_sensei.providers.registry import ProviderSettings, default_registry
+from review_sensei.request_packing import RequestHeld, dispatch_primary
 from review_sensei.review_decision_contract import (
     ReviewDecisionQuestion,
     ReviewDecisionRequest,
 )
+from tests.provider_common_flow_contract import assert_transport_admission
 
 
 class GeminiAdapterTests(unittest.TestCase):
@@ -67,6 +70,53 @@ class GeminiAdapterTests(unittest.TestCase):
             settings or self.settings,
             8,
         )
+
+    def test_primary_and_decision_post_the_admitted_wire_on_their_bound_routes(self):
+        posts = []
+
+        def respond(request, *, timeout):
+            assert_transport_admission(request)
+            posts.append((request.full_url, len(request.data)))
+            self.assertGreater(timeout, 0)
+            if request.full_url.endswith("/decisions"):
+                result = {"answers": {"prior_1": self.choice}}
+            else:
+                result = {
+                    "candidates": [
+                        {
+                            "finishReason": "STOP",
+                            "content": {"parts": [{"text": "Synthetic review"}]},
+                        }
+                    ]
+                }
+            response = io.BytesIO(json.dumps(result).encode())
+            response.status = 200
+            return response
+
+        primary = GeminiProvider(model="gemini-2.5-flash", api_key="synthetic-key")
+        request = ProviderRequest(prompt='é 🐙 quoted "value" ' + chr(92))
+        tracker = ResourceBudgetTracker(ResourceBudget.create())
+        wire = primary.encode_request(request)
+        tracker.request_window_bytes = len(wire.body) - 1
+        with (
+            patch.object(primary._api, "_opener", SimpleNamespace(open=respond)),
+            patch.object(self.adapter._api, "_opener", SimpleNamespace(open=respond)),
+        ):
+            with self.assertRaisesRegex(RequestHeld, "prompt_budget"):
+                dispatch_primary(primary, request, tracker)
+            self.assertEqual(posts, [])
+            tracker.request_window_bytes += 1
+            dispatch_primary(primary, request, tracker)
+            work = self.work()
+            self.adapter.evaluate(self.request, work)
+        self.assertEqual(
+            posts,
+            [
+                (wire.endpoint, len(wire.body)),
+                (f"{GEMINI_BASE_URL}/decisions", work.input_bytes),
+            ],
+        )
+        self.assertEqual((tracker.provider_calls, work.calls), (1, 1))
 
     def test_native_witness_and_abstention_are_bound_to_the_requested_options(self):
         for choice in ("line_2", "distinct_operations", "uncertain"):
@@ -325,7 +375,9 @@ class GeminiAdapterTests(unittest.TestCase):
             )
         _, body, timeout, maximum = post.call_args.args
         self.assertEqual(json.loads(body)["generationConfig"], {"maxOutputTokens": 7})
-        self.assertEqual((timeout, maximum), (2.5, 512))
+        self.assertGreater(timeout, 0)
+        self.assertLessEqual(timeout, 2.5)
+        self.assertEqual(maximum, 512)
         self.assertEqual(response.text, "ab")
         self.assertIsNone(response.revision)
         self.assertEqual(response.token_usage.total_tokens, 14)

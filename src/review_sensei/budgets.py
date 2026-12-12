@@ -264,7 +264,12 @@ class EffectiveWorkBudget:
             return False
         return not self.provider_qualified or (
             self.capabilities is not None
-            and self.capabilities.fits(prompt, output_tokens=output_tokens)
+            and self.capabilities.fits(
+                prompt,
+                output_tokens=self.max_output_tokens
+                if output_tokens is None
+                else output_tokens,
+            )
         )
 
 

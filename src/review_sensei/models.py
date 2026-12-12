@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 from .coverage import CoverageManifest
 from .errors import ReviewInputError, ReviewResultSizeError
-from .evidence import EvidenceSnapshot, TargetedDiffEvidence
+from .evidence import EvidenceSnapshot, HunkFragment, TargetedDiffEvidence
 from .generated_mirrors import VerifiedMirrorAttestation
 from .review_verdict import ReviewVerdict, comment_admission, comment_selection_digest
 from .validation import (
@@ -542,6 +542,9 @@ class ReviewRequest:
     decision_whole_diff_paths: tuple[str, ...] | None = None
     # Exact file sections a trusted host derived from subdivided diff evidence.
     discovery_hunk_record_digests: tuple[str, ...] = ()
+    discovery_hunk_fragments: tuple[tuple[str, HunkFragment], ...] = field(
+        default=(), repr=False
+    )
     # Private host input. Only requested records may enter an evidence follow-up.
     targeted_diff_evidence: TargetedDiffEvidence | None = field(
         default=None, repr=False
@@ -563,6 +566,20 @@ class ReviewRequest:
             for digest in self.discovery_hunk_record_digests
         ):
             raise ReviewInputError("discovery hunk record digests are invalid")
+        if (
+            not isinstance(self.discovery_hunk_fragments, tuple)
+            or any(
+                not isinstance(item, tuple)
+                or len(item) != 2
+                or not isinstance(item[0], str)
+                or not _SHA256.fullmatch(item[0])
+                or not isinstance(item[1], HunkFragment)
+                for item in self.discovery_hunk_fragments
+            )
+            or len(dict(self.discovery_hunk_fragments))
+            != len(self.discovery_hunk_fragments)
+        ):
+            raise ReviewInputError("discovery hunk fragment bindings are invalid")
         if not isinstance(self.diff, str) or not self.diff.strip():
             raise ReviewInputError("diff must be a non-empty string")
         # Encode once here so lone surrogates and other invalid Unicode fail
@@ -2562,6 +2579,8 @@ def _json_compact(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-from review_sensei.source_registry import seal_module as _seal_original_source  # noqa: E402
+from review_sensei.source_registry import (  # noqa: E402
+    seal_module as _seal_original_source,
+)
 
 _seal_original_source()

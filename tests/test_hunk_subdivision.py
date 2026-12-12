@@ -52,6 +52,50 @@ class HunkSubdivisionTests(unittest.TestCase):
         record = source.analysis.file_records[0]
         return snapshot, source, record, record.hunks[0]
 
+    def test_nested_segment_keeps_original_parent_intervals_and_markers(self):
+        snapshot, _, record, hunk = self.fixture(
+            "@@ -4,2 +8,4 @@ original section\n"
+            " same\n-old\n+新\n+next\n+last\n\\ No newline at end of file\n"
+        )
+        left, right = subdivide_hunk(
+            record,
+            hunk,
+            snapshot,
+            admit=lambda part: (
+                part.fragment.body_end - part.fragment.body_start
+                < part.fragment.body_bytes
+            ),
+        )
+        assigned = right.fragment
+        right_record = right.analysis.file_records[0]
+        children = subdivide_hunk(
+            right_record,
+            right.analysis.hunk_records[0],
+            snapshot,
+            parent_fragment=assigned,
+            admit=lambda part: (
+                part.fragment.body_end - part.fragment.body_start
+                < assigned.body_end - assigned.body_start
+            ),
+        )
+        self.assertGreater(len(children), 1)
+        cursor = left.fragment.body_end
+        rebuilt = [left.analysis.hunk_records[0].text.partition("\n")[2]]
+        for child in children:
+            proof = child.fragment
+            self.assertEqual(proof.source_hunk_sha256, assigned.source_hunk_sha256)
+            self.assertEqual(proof.source_evidence_id, assigned.source_evidence_id)
+            self.assertEqual(proof.body_bytes, assigned.body_bytes)
+            self.assertEqual(proof.body_start, cursor)
+            self.assertEqual(
+                child.diff.count("reviewsensei canonical-hunk-segment "), 1
+            )
+            cursor = proof.body_end
+            rebuilt.append(child.analysis.hunk_records[0].text.partition("\n")[2])
+        self.assertEqual(cursor, assigned.body_end)
+        self.assertEqual("".join(rebuilt), hunk.text.partition("\n")[2])
+        self.assertTrue(rebuilt[-1].endswith("last\n\\ No newline at end of file\n"))
+
     def test_every_body_byte_and_current_line_survives_balanced_subdivision(self):
         patch = "@@ -7,3 +11,4 @@ function\n context\n-old\n+新\n+next\n tail\n"
         snapshot, source, record, hunk = self.fixture(patch)
@@ -494,7 +538,7 @@ class DiscoverySubdivisionTests(unittest.TestCase):
             service.run(ReviewRequest(diff=record.diff, work_policy_digest=previous))
         self.assertFalse(provider.requests)
 
-    def test_each_stage_uses_its_own_subdivision_allowance(self):
+    def test_stages_share_one_subdivision_allowance(self):
         record, provider, service = self.fixture()
         stages = (service.stages[0], replace(service.stages[0], name="second"))
         service = ReviewService(
@@ -515,9 +559,9 @@ class DiscoverySubdivisionTests(unittest.TestCase):
             side_effect=make_allowance,
         ) as construct:
             run = service.run(ReviewRequest(diff=record.diff))
-        self.assertEqual(construct.call_count, 2)
-        self.assertEqual(len(allowances), 2)
-        self.assertTrue(all(item.remaining == 0 for item in allowances))
+        self.assertEqual(construct.call_count, 1)
+        [allowance] = allowances
+        self.assertEqual(allowance.remaining, 0)
         self.assertEqual(run.outcome.status, "partial")
         self.assertFalse(run.result.coverage.fully_reviewed)
         self.assertLessEqual(len(provider.requests), service.budget.max_provider_calls)

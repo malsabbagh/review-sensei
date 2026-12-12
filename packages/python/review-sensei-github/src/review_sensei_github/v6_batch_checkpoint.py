@@ -14,17 +14,67 @@ from review_sensei.bounded_evidence import (
     read_partitioned_evidence,
 )
 from review_sensei.errors import ReviewInputError
+from review_sensei.hunk_subdivision import MAX_HUNK_SEGMENTS
 
 from .v6_batch_progress import BatchProgress
+from .v6_batch_usage import BatchAccounting, BatchUsage, unverified_accounting
 from .v6_recovery_ledger import (
     BATCH_CHECKPOINT_ID_PREFIX,
     BatchAttemptRecord,
+    BatchDispatchRecord,
+    BatchOutputRecord,
     ResultPartRecord,
     V6LedgerIntegrityError,
     canonical_sha256,
     format_v6_record_comment,
     record_to_dict,
 )
+
+
+def restore_batch_accounting(
+    dispatches: Sequence[BatchDispatchRecord],
+    outcomes: Sequence[BatchAttemptRecord | BatchOutputRecord],
+    positions: Mapping[str, int],
+    batch_prompts: Mapping[str, str],
+) -> BatchAccounting | None:
+    """Reconstruct the original allowance from ordered, authenticated terminal pairs."""
+
+    def key(
+        record: BatchDispatchRecord | BatchAttemptRecord | BatchOutputRecord,
+    ) -> tuple[str, str, str, int]:
+        return record.operation_id, record.plan_sha256, record.batch_id, record.attempt
+
+    terminals = {key(outcome): outcome for outcome in outcomes}
+    if len(terminals) != len(outcomes) or len({key(d) for d in dispatches}) != len(
+        dispatches
+    ):
+        raise unverified_accounting()
+    if {key(d) for d in dispatches} != set(terminals):
+        raise unverified_accounting()
+
+    current: BatchAccounting | None = None
+    previous_end = 0
+    for dispatch in sorted(
+        dispatches, key=lambda item: positions.get(item.record_id, 0)
+    ):
+        terminal = terminals[key(dispatch)]
+        before, after = dispatch.accounting, terminal.accounting
+        start = positions.get(dispatch.record_id, 0)
+        end = positions.get(terminal.record_id, 0)
+        if (
+            before is None
+            or after is None
+            or not previous_end < start < end
+            or dispatch.prompt_sha256 != batch_prompts.get(dispatch.batch_id)
+            or (current is None and before.usage != BatchUsage())
+            or (current is not None and before != current)
+            or before.deadline_ms != after.deadline_ms
+        ):
+            raise unverified_accounting()
+        before.usage.require_successor(after.usage, new_calls=terminal.provider_calls)
+        previous_end = end
+        current = after
+    return current
 
 
 def _checkpoint_id(
@@ -165,4 +215,16 @@ def read_checkpoint(
     progress = BatchProgress.from_document(doc)
     if progress.counters.provider_calls < attempt.provider_calls:
         raise ReviewInputError("batch checkpoint omits the dispatch charge")
+    accounting = attempt.accounting
+    if accounting is not None and (
+        accounting.deadline_ms != progress.deadline_ms
+        or accounting.usage.input_bytes != progress.counters.request_body_bytes
+        or accounting.usage.prompt_bytes != progress.counters.prompt_bytes
+        or accounting.usage.output_bytes != progress.counters.response_bytes
+        or accounting.usage.transport_retries != progress.counters.transport_retries
+        or accounting.usage.structural_retries != progress.counters.structural_retries
+        or progress.counters.discovery_subdivision_remaining
+        != MAX_HUNK_SEGMENTS - 1 - accounting.usage.subdivisions
+    ):
+        raise unverified_accounting()
     return progress

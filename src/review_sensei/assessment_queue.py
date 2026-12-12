@@ -598,14 +598,21 @@ class AssessmentCheckpoint:
             "saved_at": now.isoformat(),
             "elapsed_ms": tracker.elapsed_ms(),
             "counters": {
-                name: getattr(tracker, name)
-                for name in (
-                    "provider_calls",
-                    "transport_retries",
-                    "structural_retries",
-                    "prompt_bytes",
-                    "response_bytes",
-                )
+                **{
+                    name: getattr(tracker, name)
+                    for name in (
+                        "provider_calls",
+                        "transport_retries",
+                        "structural_retries",
+                        "prompt_bytes",
+                        "response_bytes",
+                    )
+                },
+                **(
+                    {"request_body_bytes": tracker.request_body_bytes}
+                    if tracker.request_body_bytes is not None
+                    else {}
+                ),
             },
             "completed": [
                 {
@@ -766,6 +773,8 @@ class AssessmentCheckpoint:
                 "prompt_bytes": budgets.max_total_prompt_bytes,
                 "response_bytes": budgets.max_total_output_bytes,
             }
+            if isinstance(counters, dict) and "request_body_bytes" in counters:
+                maxima["request_body_bytes"] = budgets.max_total_prompt_bytes
             if (
                 not isinstance(counters, dict)
                 or set(counters) != set(maxima)
@@ -857,7 +866,7 @@ class AssessmentCheckpoint:
             self._saved = saved
             tracker.execution_identity = identity
             for name, count in counters.items():
-                setattr(tracker, name, max(getattr(tracker, name), count))
+                setattr(tracker, name, max(getattr(tracker, name) or 0, count))
             restored = max(
                 elapsed + int((now - saved).total_seconds() * 1000),
                 int((now - origin).total_seconds() * 1000),
@@ -993,10 +1002,17 @@ class AssessmentJournal:
                     "assessment journal update changed original admission"
                 )
             old_counts, new_counts = previous.get("counters"), receipt.get("counters")
+            added_wire_accounting = (
+                isinstance(old_counts, dict)
+                and isinstance(new_counts, dict)
+                and "request_body_bytes" not in old_counts
+                and "request_body_bytes" in new_counts
+                and old_counts.get("provider_calls") == 0
+            )
             if (
                 not isinstance(old_counts, dict)
                 or not isinstance(new_counts, dict)
-                or set(old_counts) != set(new_counts)
+                or (set(old_counts) != set(new_counts) and not added_wire_accounting)
                 or any(
                     not isinstance(old_counts[name], int)
                     or isinstance(old_counts[name], bool)
