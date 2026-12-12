@@ -806,6 +806,8 @@ def classify_work_plan_unprocessed(
             budget_details: list[str] = []
             if rendered is not None:
                 budget_details.append(f"rendered {rendered} bytes")
+            if detail is not None and detail.wire_bytes is not None:
+                budget_details.append(f"wire {detail.wire_bytes} bytes")
             budget_details.append(f"{effective_ceiling}-byte ceiling")
             if overage is not None:
                 budget_details.append(f"+{overage} overage")
@@ -834,7 +836,9 @@ def classify_work_plan_unprocessed(
                     unit_kind="mandatory_prompt_overflow",
                     path=primary_path,
                     hunk_index=primary_hunk,
-                    unit_bytes=rendered if rendered is not None else evidence_bytes,
+                    unit_bytes=detail.wire_bytes
+                    if detail is not None and detail.wire_bytes is not None
+                    else (rendered if rendered is not None else evidence_bytes),
                     limit_bytes=effective_ceiling,
                     coverage_outcome="unsupported",
                     coverage_reason="chunk-preflight-failed",

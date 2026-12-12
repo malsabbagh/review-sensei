@@ -194,6 +194,7 @@ def _render_stage_prompt(
     max_prompt_bytes: int | None = None,
     analysis: DiffAnalysis | None = None,
     coverage_appendix_fn: Callable[..., str] | None = None,
+    compact_context: bool = False,
 ) -> str:
     active_ids = {category.id for category in active_categories}
     lens_learning_ids = {
@@ -235,11 +236,8 @@ def _render_stage_prompt(
         if request.instructions
         else "No additional instructions were provided."
     )
-    review_categories = json.dumps(
-        [category.to_prompt_dict() for category in active_categories],
-        ensure_ascii=False,
-        indent=2,
-    )
+
+    category_payload = [category.to_prompt_dict() for category in active_categories]
     review_context_payload = _lens_prompt_payload(
         tuple(
             context
@@ -252,11 +250,6 @@ def _render_stage_prompt(
 
         if isinstance(request.source_context, SourceContextSelection):
             review_context_payload.append(request.source_context.to_prompt_dict())
-    review_context = json.dumps(
-        review_context_payload,
-        ensure_ascii=False,
-        indent=2,
-    )
     replacements = {
         "diff": request.diff,
         "repository": request.repository or "",
@@ -266,21 +259,41 @@ def _render_stage_prompt(
         "learnings": learning_text,
         "context_text": context_text,
         "proposal_instruction": proposal_instruction,
-        "review_categories": review_categories,
-        "review_context": review_context,
+        "review_categories": json.dumps(category_payload, ensure_ascii=False, indent=2),
+        "review_context": json.dumps(
+            review_context_payload, ensure_ascii=False, indent=2
+        ),
     }
     appendix_builder = coverage_appendix_fn or _coverage_appendix_text
-    prompt = _PROMPT_PLACEHOLDER.sub(
-        lambda match: replacements[match.group(1)],
-        stage.prompt_template,
-    ) + appendix_builder(
+    appendix = appendix_builder(
         coverage_mode=coverage_mode,
         reviewed_paths=reviewed_paths,
         related_paths=related_paths,
     )
+
+    def render() -> str:
+        return (
+            _PROMPT_PLACEHOLDER.sub(
+                lambda match: replacements[match.group(1)],
+                stage.prompt_template,
+            )
+            + appendix
+        )
+
+    prompt = render()
     remaining = (max_prompt_bytes or request.limits.max_prompt_bytes) - utf8_size(
         prompt, label="review prompt"
     )
+    if compact_context:
+        # Keep even the optional dependency note on the original allowance.
+        # Re-render only generated JSON; never rewrite opaque prompt text.
+        replacements["review_categories"] = json.dumps(
+            category_payload, ensure_ascii=False, separators=(",", ":")
+        )
+        replacements["review_context"] = json.dumps(
+            review_context_payload, ensure_ascii=False, separators=(",", ":")
+        )
+        prompt = render()
     return prompt + dependency_review_note(
         analysis or analyze_diff(request.diff, limits=request.limits),
         max_bytes=max(0, remaining),
@@ -2495,6 +2508,7 @@ class ReviewService:
         related_paths: tuple[str, ...] = (),
         max_prompt_bytes: int | None = None,
         analysis: DiffAnalysis | None = None,
+        compact_context: bool = False,
     ) -> str:
         return _render_stage_prompt(
             stage,
@@ -2506,6 +2520,7 @@ class ReviewService:
             max_prompt_bytes=max_prompt_bytes,
             analysis=analysis,
             coverage_appendix_fn=self._coverage_appendix,
+            compact_context=compact_context,
         )
 
     @staticmethod

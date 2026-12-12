@@ -592,6 +592,7 @@ class PromptContextOverflow(ReviewInputError):
     ) -> None:
         super().__init__(message, diagnostic=diagnostic)
         self.rendered_prompt_bytes = rendered_prompt_bytes
+        self.wire_bytes: int | None = None
         self.prompt_ceiling_bytes = prompt_ceiling_bytes
         self.over_budget_bytes = over_budget_bytes
         self.mandatory_doc_bytes = mandatory_doc_bytes
@@ -677,6 +678,7 @@ def admit_prompt_context(
     changed_paths: tuple[str, ...],
     render: Callable[[ReviewRequest], str],
     fits: Callable[[str], bool],
+    compact_render: Callable[[ReviewRequest], str | None] | None = None,
     before_probe: Callable[[], None] | None = None,
     prompt_ceiling_bytes: int | None = None,
     extra_prompt_bytes: int = 0,
@@ -812,6 +814,16 @@ def admit_prompt_context(
         if found is not None:
             omitted.clear()
             omitted.update(candidates[:high])
+    if found is None and compact_render is not None:
+        # One last local probe on exactly the failed mandatory selection.
+        # Ordinary admission (including its optional-document choices) wins.
+        if before_probe is not None:
+            before_probe()
+        selected = selected_request()
+        compact = compact_render(selected)
+        if compact is not None and fits(compact):
+            found = selected, compact
+        # Failed compaction must not change a terminal plan's diagnostics.
     if found is None:
         rendered_bytes = (
             len(last_failed_prompt.encode("utf-8")) + max(0, extra_prompt_bytes)
