@@ -333,6 +333,26 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
             len(self.prompts) + len(self.decisions),
         )
 
+    def test_final_evidence_wave_reports_a_hold_without_another_call(self):
+        with self.assertLogs("review_sensei.execution") as logs:
+            rc, outcome = self.run_review(
+                [request_for("units.py"), request_for("notes.txt")]
+            )
+        self.assertEqual((rc, outcome["status"]), (1, "hold"), outcome)
+        self.assertEqual((len(self.prompts), outcome["model_calls_started"]), (2, 2))
+        self.assertIn("This is the final context wave", self.prompts[1])
+        self.assertIn(
+            "If more evidence is necessary, return a context request to keep this review incomplete.",
+            self.prompts[1],
+        )
+        self.assertNotIn("omit context_requests", self.prompts[1])
+        self.assertNotIn("UNRELATED_DIFF_BYTES", self.prompts[1])
+        self.assertIn('"reason":"scope_expansion_exhausted"', str(logs.output))
+        self.assertIn('"retrying":false', str(logs.output))
+        self.assertFalse(self.decisions)
+        self.assertFalse(self.pr.reviews)
+        self.assertIsNone(outcome.get("approval_review_id"))
+
     def test_denied_request_can_recover_with_a_literal_approved_alternative(self):
         with self.assertLogs("review_sensei.execution") as logs:
             rc, outcome = self.run_review(
@@ -1464,9 +1484,14 @@ class TargetedInventoryTests(unittest.TestCase):
         ]
         self.assertEqual(len(bridge_prompts), 1)
         self.assertIn(
-            "This is the final context wave: omit context_requests",
+            "This is the final context wave: report findings only",
             bridge_prompts[0],
         )
+        self.assertIn(
+            "return a context request to keep this review incomplete.",
+            bridge_prompts[0],
+        )
+        self.assertNotIn("omit context_requests", bridge_prompts[0])
         self.assertNotIn(
             "You may optionally return context_requests", bridge_prompts[0]
         )

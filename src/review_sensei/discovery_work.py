@@ -611,9 +611,8 @@ def discover(
                 else correction_bytes
             )
             active_suffix = (
-                "\nThis is the final context wave: omit context_requests, and report "
-                "findings only on the assigned reference path(s) (never on sibling "
-                "context diff paths).\n"
+                "\nThis is the final context wave: report findings only on the "
+                "assigned reference path(s) (never on sibling context diff paths).\n"
                 if is_bridge
                 else suffix
             )
