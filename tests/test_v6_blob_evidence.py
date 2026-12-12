@@ -211,6 +211,9 @@ class BlobEvidenceTests(unittest.TestCase):
         self.assertTrue(tighter.has_unsupported)
         self.assertEqual(tighter.inventory[0]["disposition"], "partial_text")
         self.assertEqual(len(tighter.non_text_changes[0]["unsupported_hunks"]), 1)
+        self.assertTrue(
+            all("+x" not in batch.diff_text for batch in tighter.planned_batches)
+        )
 
     def test_legacy_default_window_includes_the_full_encoded_post(self) -> None:
         def single_post(width: int) -> bytes:

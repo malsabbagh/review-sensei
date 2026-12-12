@@ -3831,6 +3831,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         batch_ids = [b["batch_id"] for b in plan.batches]
         partition = [list(b["primary_hunk_ids"]) for b in plan.batches]
         self.assertGreater(len(partition), pause_after)
+        self.assertEqual(max(map(len, partition)), 16)
         self.assertCountEqual([h for group in partition for h in group], hunks.keys())
 
         def path_for(hunk_id):

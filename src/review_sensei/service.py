@@ -2498,6 +2498,8 @@ class ReviewService:
             selected: ReviewRequest,
             stage: Stage,
             categories: tuple[ReviewCategory, ...],
+            *,
+            allow_removal: bool,
         ) -> tuple[ReviewRequest, int]:
             provider = self._provider_for_stage(stage)
 
@@ -2522,7 +2524,9 @@ class ReviewService:
                     analysis=analysis,
                 )
 
-            if not any(lens.documents for lens in selected.lens_contexts):
+            if not allow_removal or not any(
+                lens.documents for lens in selected.lens_contexts
+            ):
                 return selected, size(render(selected))
             admission = admit_prompt_context(
                 selected,
@@ -2534,6 +2538,8 @@ class ReviewService:
             )
             return admission.request, size(admission.prompt)
 
+        original_contexts = request.lens_contexts
+        active_stages: list[tuple[Stage, tuple[ReviewCategory, ...]]] = []
         measured = 0
         for stage in self.stages:
             categories = tuple(
@@ -2544,8 +2550,17 @@ class ReviewService:
             )
             if stage.categories and not categories:
                 continue
-            request, size = admit_stage(request, stage, categories)
+            active_stages.append((stage, categories))
+            request, size = admit_stage(request, stage, categories, allow_removal=True)
             measured = max(measured, size)
+        if len(active_stages) > 1 and request.lens_contexts != original_contexts:
+            # Dropping a shared document can free room for a larger dependency
+            # note in an earlier stage. Measure the exact final selection with
+            # each stage's own encoder, without changing that selection again.
+            measured = max(
+                admit_stage(request, stage, categories, allow_removal=False)[1]
+                for stage, categories in active_stages
+            )
         return request, measured
 
     def measure_prompt_bytes(
