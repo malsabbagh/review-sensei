@@ -281,7 +281,7 @@ ReviewBaseline -------------> IncrementalReviewPlan + late classification
                                (C4 verification scope; C2 admits)
 ```
 
-ReviewService.run emits versioned RunOutcome. Hard budgets cap provider calls, transport retries, prompt/output bytes and elapsed time. One structural-correction retry differs from transport retry. Opt-in RecoveryArtifact republishes validated results without models or trusted learnings/configuration changes (ADR 0043).
+ReviewService.run emits versioned RunOutcome. Hard budgets cap provider calls, transport retries, prompt/output bytes and elapsed time. Primary review allows up to three structural corrections. Transport retries have a separate limit. Opt-in RecoveryArtifact republishes validated results without models or trusted learnings/configuration changes (ADR 0043).
 
 Reference: [ADR 0043](adr/0043-structured-run-outcomes-budgets-and-publication-recovery.md).
 
@@ -493,7 +493,7 @@ or grant approval. Rendering/sink failure preserves the original exit. See
 [ADR 0123](adr/0123-review-lifecycle-diagnostics.md).
 
 - Provider transport or envelope failures raise ProviderError.
-- Invalid JSON, stage output, categories, or learning proposals receive one sanitized provider correction attempt. The rejected attempt is discarded transactionally; a second invalid response raises ReviewFormatError.
+- Repairable primary output can receive up to three sanitized corrections. Each attempt is independently validated. Rejected output is discarded and an invalid fourth response leaves that work incomplete.
 - Provider transport failures, oversized responses, invalid provider protocol objects, prompt-limit failures, and aggregate result-limit failures are not retried by the structured-output recovery policy.
 - Empty or malformed stage pipelines raise ReviewInputError before a provider is called.
 - A model-supplied comment category outside a stage's declared ids raises ReviewFormatError.

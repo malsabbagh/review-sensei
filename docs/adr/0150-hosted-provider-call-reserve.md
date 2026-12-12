@@ -36,6 +36,21 @@ A restart cannot replenish either allowance. A separately authorized
 remaining-work window receives its existing base allowance only. Unverified
 accounting or missing evidence still prevents completion.
 
+### Correcting primary responses
+
+Allow up to three corrections after the original primary response, even
+when a repairable error repeats. Use the same tracker for the shared
+structural count and keep the two transport retries independent. Revalidate
+the complete corrected response against the original assignment. Invalid
+scope metadata requires a fully verifiable, unchanged selector set. A
+finding outside the assigned paths can be corrected on the existing
+evidence only. Reject any attempt to open another evidence wave.
+
+This correction policy also applies without a reserve. Each admitted
+correction consumes one primary call. Discovery recovery records now
+accept up to three structural retries. Other work retains its existing
+limits. Older readers can reject records with a third correction.
+
 ## Scope
 
 Any repository using hosted v6 unified review with serialized requests and

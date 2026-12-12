@@ -703,11 +703,13 @@ class PartialBatchProgressTests(unittest.TestCase):
                 self.invalid = True
                 self.invalid_path = "+++ b/first"
                 self.provider_calls_budget = 10
-                self.interrupt_after = 5
+                # Exhaust all three corrections on the first batch, then
+                # interrupt the same sibling dispatch as the cold replay.
+                self.interrupt_after = 7
                 with self.assertRaises(InterruptedErrorDuringJob):
                     self.run_pilot(self.config)
                 self.assertEqual(len(self.checkpoints(BatchAttemptRecord)), 1)
-                self.assertEqual(len(self.prompts), 5)
+                self.assertEqual(len(self.prompts), 7)
                 self.invalid = False
                 self.interrupt_after = None
                 if new_head:
@@ -722,7 +724,7 @@ class PartialBatchProgressTests(unittest.TestCase):
                     )
                 )
                 self.assertEqual(again.status, "hold", again.diagnostic)
-                self.assertEqual(len(self.prompts), 5)
+                self.assertEqual(len(self.prompts), 7)
                 self.assertEqual(self.pr.reviews, [])
 
     def stop_after_next_output(self, config):

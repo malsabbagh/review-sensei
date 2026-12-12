@@ -458,8 +458,8 @@ class CoveragePlanningTests(unittest.TestCase):
                         ],
                     }
                 ),
-                "not-json",
-                "not-json",
+                # The second chunk remains invalid after all three corrections.
+                *(["not-json"] * 4),
             ]
         )
         result = ReviewService(provider).review(
@@ -469,6 +469,7 @@ class CoveragePlanningTests(unittest.TestCase):
                 orchestrate_large_changes=True,
             )
         )
+        self.assertEqual(len(provider.requests), 5)
         self.assertEqual(result.review_status, "partial")
         self.assertEqual([comment.path for comment in result.comments], ["src/a.py"])
         outcomes = {entry.path: entry.outcome for entry in result.coverage.files}

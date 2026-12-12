@@ -7,6 +7,7 @@ from dataclasses import replace
 from unittest.mock import patch
 
 from review_sensei_github.v6_recovery_ledger import (
+    BatchAttemptRecord,
     BatchOutputRecord,
     BatchPlanRecord,
     canonical_sha256,
@@ -34,6 +35,33 @@ class HostedProviderCallReserveTests(unittest.TestCase):
 
     def _warnings(self):
         return [s for s in self.summaries if "Provider call reserve" in s]
+
+    def _discovery_with_invalid_replies(
+        self, invalid_calls, *, batches=1, cap=1, reserve=32, retry_limit=None
+    ):
+        config, provider, _ = self._prepare([0] * batches, cap=cap, reserve=reserve)
+        context = config.fresh_analysis_context_loader()
+        budget = context.service.budget
+        if retry_limit is not None:
+            budget = replace(budget, max_retry_attempts=retry_limit)
+        service = ReviewService(
+            provider,
+            stages=context.service.stages,
+            budget=budget,
+            work_budgets=context.service.work_budgets,
+        )
+        context = replace(context, service=service)
+        complete = provider.complete
+
+        def reply(request):
+            # Keep the fixture's encoded transport and count actual dispatches.
+            response = complete(request)
+            if len(provider.primary_paths) in invalid_calls:
+                return replace(response, text="{")
+            return response
+
+        provider.complete = reply
+        return replace(config, fresh_analysis_context_loader=lambda: context), provider
 
     def test_ninety_sixth_primary_call_runs_but_ninety_seventh_holds(self):
         config, provider, clef = self._prepare([0] * 97, cap=64, reserve=32)
@@ -64,6 +92,77 @@ class HostedProviderCallReserveTests(unittest.TestCase):
         replay = self.runner.run_pilot(replace(config, run_attempt=2))
         self.assertEqual((replay.status, replay.model_calls_started), ("completed", 0))
         self.assertEqual(self._warnings(), [warning])
+
+    def test_failed_primary_corrections_stop_at_the_first_exhausted_limit(self):
+        for reserve, retry_limit, calls, reason in (
+            (32, None, 4, "invalid_provider_output"),
+            (32, 0, 1, "invalid_provider_output"),
+            (32, 1, 2, "invalid_provider_output"),
+            (2, None, 3, "provider_call_limit"),
+        ):
+            with self.subTest(reserve=reserve, retry_limit=retry_limit):
+                config, provider = self._discovery_with_invalid_replies(
+                    {1, 2, 3, 4}, reserve=reserve, retry_limit=retry_limit
+                )
+                result = self.runner.run_pilot(config)
+                self.assertEqual(result.status, "hold")
+                self.assertEqual(result.diagnostic, f"v6_batch_partial:{reason}")
+                self.assertEqual(result.operation_model_calls_total, calls)
+                ((attempt, _),) = self.runner.checkpoints(BatchAttemptRecord)
+                usage = attempt.accounting.usage
+                self.assertEqual(
+                    (attempt.provider_calls, usage.metered_calls), (calls, calls)
+                )
+                self.assertEqual(
+                    (usage.structural_retries, usage.transport_retries), (calls - 1, 0)
+                )
+                replay = self.runner.run_pilot(replace(config, run_attempt=2))
+                self.assertEqual(
+                    (replay.status, replay.model_calls_started), ("hold", 0)
+                )
+                self.assertEqual(provider.primary_paths, ["src/f00.py"] * calls)
+                self.assertFalse(self.runner.pr.reviews)
+                if calls == 1:
+                    self.assertFalse(self._warnings())
+                else:
+                    (warning,) = self._warnings()
+                    self.assertIn(
+                        f"used {calls - 1} of {reserve} extra primary calls", warning
+                    )
+
+    def test_cold_writer_inherits_structural_retries_across_batches(self):
+        config, provider = self._discovery_with_invalid_replies(
+            {1, 2, 4, 5}, batches=2, cap=3
+        )
+        self.runner.stop_after_next_output(config)
+        ((output, _),) = self.runner.checkpoints(BatchOutputRecord)
+        self.assertEqual(
+            (output.provider_calls, output.accounting.usage.structural_retries), (3, 2)
+        )
+        self.assertFalse(self._warnings())
+
+        # The first batch spent two corrections. Only one can follow the
+        # second batch's initial failure, even in a new process with spare calls.
+        takeover = replace(config, operation_id="new-writer", run_id=102)
+        result = self.runner.run_pilot(takeover)
+        self.assertEqual(result.diagnostic, "v6_batch_partial:invalid_provider_output")
+        self.assertEqual(result.model_calls_started, 2)
+        ((attempt, _),) = self.runner.checkpoints(BatchAttemptRecord)
+        usage = attempt.accounting.usage
+        self.assertEqual(
+            (attempt.provider_calls, usage.metered_calls, usage.structural_retries),
+            (2, 5, 3),
+        )
+        replay = self.runner.run_pilot(replace(takeover, run_attempt=2))
+        self.assertEqual((replay.status, replay.model_calls_started), ("hold", 0))
+        self.assertEqual(
+            provider.primary_paths, ["src/f00.py"] * 3 + ["src/f01.py"] * 2
+        )
+        self.assertFalse(self.runner.pr.reviews)
+        (warning,) = self._warnings()
+        self.assertIn(
+            "used 2 of 32 extra primary calls (base 3, total 5 of 35)", warning
+        )
 
     def test_decision_api_never_consumes_reserve_but_llm_verification_does(self):
         for count, choice, api_calls, verifiers in (

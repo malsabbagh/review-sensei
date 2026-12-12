@@ -10,6 +10,10 @@ from .errors import ReviewFormatError, ReviewInputError
 from .validation import validate_bounded_text, validate_repository_path
 
 
+class ScopeValueInvalid(ReviewInputError):
+    """Only scope metadata needs repair. All evidence selectors are pinned."""
+
+
 class ScopeRequestDenied(ReviewInputError):
     """A request supplied an unapproved path or reference. Never echo its contents."""
 
@@ -199,25 +203,70 @@ class TargetedScopeValidator:
             # Only this authenticated parse may supply a validated witness.
             # Readback revalidates obligations but cannot create live state.
             if live_response and requests:
-                self._validated[batch_id] = (
-                    len(requests),
-                    {
-                        item.reference: _ScopeObligations(
-                            paths=set(item.required_paths)
-                            - {r.path for r in item.head_ranges},
-                            ranges={r.path: r for r in item.head_ranges},
-                            kind=item.kind,
-                        )
-                        for item in requests
-                    },
-                )
+                self._retain(batch_id, requests)
             raise
+
+    def _retain(
+        self,
+        batch_id: str,
+        requests: tuple[ContextRequest, ...],
+        unknown_kinds: set[str] | None = None,
+    ) -> None:
+        self._validated[batch_id] = (
+            len(requests),
+            {
+                item.reference: _ScopeObligations(
+                    paths=set(item.required_paths) - {r.path for r in item.head_ranges},
+                    ranges={r.path: r for r in item.head_ranges},
+                    kind=(
+                        None
+                        if unknown_kinds and item.reference in unknown_kinds
+                        else item.kind
+                    ),
+                )
+                for item in requests
+            },
+        )
+
+    def _retain_selectors(
+        self, value: list, batch_id: str, references: set[str]
+    ) -> bool:
+        """Check every selector independently of the rejected kind or reason."""
+        _, previous = self._validated.get(batch_id, (0, {}))
+        unknown_kinds = set()
+        probe = []
+        for item in value:
+            if not (
+                isinstance(item, dict)
+                and isinstance(item.get("reference"), str)
+                and isinstance(item.get("kind"), str)
+                and isinstance(item.get("reason"), str)
+            ):
+                return False
+            ref, kind = item["reference"], item["kind"]
+            if kind not in ("joint", "discovery"):
+                known = previous.get(ref)
+                if known is None or known.kind is None:
+                    unknown_kinds.add(ref)
+                    # A type-correct placeholder for the selector check only.
+                    kind = "joint"
+                else:
+                    kind = known.kind
+            probe.append({**item, "kind": kind, "reason": "validation"})
+        try:
+            # Readback checks all paths, ranges, duplicates, and previous
+            # obligations without updating live state or fetching evidence.
+            requests = self.parse(probe, batch_id, references, live_response=False)
+        except ReviewInputError:
+            return False
+        self._retain(batch_id, requests, unknown_kinds)
+        return True
 
     def _requirements(
         self, batch_id: str
-    ) -> tuple[tuple[int, dict[str, _ScopeObligations]], ...]:
+    ) -> tuple[tuple[int, dict[str, _ScopeObligations], bool], ...]:
         return tuple(
-            record[batch_id]
+            (*record[batch_id], record is self._validated)
             for record in (self.denied, self._validated)
             if batch_id in record
         )
@@ -228,7 +277,7 @@ class TargetedScopeValidator:
         if not requirements:
             return None
         combined: dict[str, _ScopeObligations] = {}
-        for _, retained in requirements:
+        for _, retained, _ in requirements:
             for reference, source in retained.items():
                 item = combined.setdefault(reference, _ScopeObligations())
                 item.paths.update(source.paths)
@@ -240,7 +289,7 @@ class TargetedScopeValidator:
                 if source.kind is not None:
                     item.kind = source.kind
         return {
-            "minimum_requests": max(count for count, _ in requirements),
+            "minimum_requests": max(count for count, _, _ in requirements),
             "references": {
                 ref: {
                     "full_paths": sorted(item.paths),
@@ -317,11 +366,16 @@ class TargetedScopeValidator:
         return retained
 
     def _preserves(
-        self, original: _ScopeObligations, replacement: ContextRequest
+        self, original: _ScopeObligations, replacement: ContextRequest, *, exact: bool
     ) -> bool:
         new_ranges = {r.path: r for r in replacement.head_ranges}
         if original.kind is not None and replacement.kind != original.kind:
             return False
+        if exact:
+            return (
+                original.paths == set(replacement.required_paths) - new_ranges.keys()
+                and original.ranges == new_ranges
+            )
         if not original.paths.issubset(replacement.required_paths):
             return False
         if not original.paths.isdisjoint(new_ranges):
@@ -387,18 +441,34 @@ class TargetedScopeValidator:
             )
         except ScopeRequestDenied as exc:
             # Keep only approved identifiers. The denied selector and free-form
-            # explanation never enter the correction or diagnostics.
-            if live_response:
+            # explanation never enter the correction or diagnostics. A
+            # later denial cannot add obligations to an already exact scope.
+            if live_response and batch_id not in self._validated:
                 self.denied.setdefault(
                     batch_id, (len(value), self._obligations(value, references))
                 )
             raise ScopeRequestDenied(str(exc)) from None
+        except ReviewInputError as exc:
+            if (
+                live_response
+                and (
+                    str(exc) == "scope request is invalid"
+                    or str(exc).startswith("scope reason ")
+                )
+                and self._retain_selectors(value, batch_id, references)
+            ):
+                raise ScopeValueInvalid("scope request is invalid") from None
+            raise
         replacements = {item.reference: item for item in requests}
-        for count, retained in self._requirements(batch_id):
-            if len(requests) < count or any(
-                ref not in replacements
-                or not self._preserves(original, replacements[ref])
-                for ref, original in retained.items()
+        for count, retained, exact in self._requirements(batch_id):
+            if (
+                len(requests) < count
+                or (exact and len(requests) != count)
+                or any(
+                    ref not in replacements
+                    or not self._preserves(original, replacements[ref], exact=exact)
+                    for ref, original in retained.items()
+                )
             ):
                 raise ScopeRequestDenied(
                     "scope request retry did not preserve obligations"

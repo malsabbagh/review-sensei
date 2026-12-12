@@ -122,7 +122,6 @@ DEFAULT_STAGES = tuple(
     )
 )
 _PROMPT_PLACEHOLDER = re.compile(r"\{([a-z][a-z0-9_]*)\}")
-_MAX_PROVIDER_OUTPUT_ATTEMPTS = 2
 _RETRYABLE_PROVIDER_OUTPUT_INPUT_MESSAGES = frozenset(
     {
         "provider response must be a string",
@@ -1827,7 +1826,9 @@ class ReviewService:
             response_model = last_model
             stage_provider = self._provider_for_stage(stage, default=active_provider)
             stage_completed = False
-            for attempt in range(_MAX_PROVIDER_OUTPUT_ATTEMPTS):
+            correction_limit = tracker.budget.primary_output_retry_limit
+            for attempt in range(correction_limit + 1):
+                calls_before_attempt = tracker.provider_calls
                 retryable_format_error: ReviewFormatError | None = None
                 response: Any = None
                 while True:
@@ -1912,6 +1913,9 @@ class ReviewService:
                             max_total_input_bytes=self.work_budgets.max_total_prompt_bytes,
                             max_total_output_bytes=self.work_budgets.max_total_output_bytes,
                             legacy_callback=True,
+                            # Transport retries repeat the same correction.
+                            structural_retry=attempt > 0
+                            and tracker.provider_calls == calls_before_attempt,
                         )
                     except RequestHeld as exc:
                         return self._finish_run(
@@ -2106,9 +2110,8 @@ class ReviewService:
                         retryable_format_error = exc
                 if retryable_format_error is not None:
                     if (
-                        attempt + 1 >= _MAX_PROVIDER_OUTPUT_ATTEMPTS
-                        or tracker.structural_retries
-                        >= tracker.budget.max_retry_attempts
+                        attempt >= correction_limit
+                        or tracker.structural_retries >= correction_limit
                     ):
                         stage_summary[stage.name] = "failed"
                         return self._finish_run(
@@ -2120,7 +2123,6 @@ class ReviewService:
                             repository=request.repository,
                             pull_request_number=request.pull_request_number,
                         )
-                    tracker.structural_retries += 1
                     current_prompt = f"{prompt}\n\n{_PROVIDER_OUTPUT_CORRECTION}"
                     continue
                 response_provider = response.provider

@@ -1547,7 +1547,7 @@ class InvalidProviderOutputDiagnosticTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     run.outcome.provider_calls,
-                    1 if reason == "scope_request_array_invalid" else 2,
+                    1 if reason == "scope_request_array_invalid" else 4,
                 )
 
     def test_discovery_logs_sanitized_retry_and_terminal_validation_reasons(self):
@@ -1598,13 +1598,13 @@ class InvalidProviderOutputDiagnosticTests(unittest.TestCase):
 
         self.assertEqual(run.outcome.status, "partial")
         self.assertEqual(run.outcome.diagnostic, "partial_coverage")
-        self.assertEqual(run.outcome.provider_calls, 2)
-        self.assertEqual(run.outcome.structural_retries, 1)
+        self.assertEqual(run.outcome.provider_calls, 4)
+        self.assertEqual(run.outcome.structural_retries, 3)
         self.assertFalse(run.result.coverage.fully_reviewed)
         self.assertIn("invalid_provider_output", run.result.summary)
 
         parsed = self._parse_diagnostic_logs(captured.output)
-        self.assertEqual(len(parsed), 2)
+        self.assertEqual(len(parsed), 4)
         self.assertEqual(
             parsed[0],
             {
@@ -1616,17 +1616,18 @@ class InvalidProviderOutputDiagnosticTests(unittest.TestCase):
                 "stage": "output_validation",
             },
         )
-        self.assertEqual(
-            parsed[1],
-            {
-                "call": 2,
-                "reason": "comment_file_has_line",
-                "repairable": True,
-                "response_bytes": len(file_line_zero_payload.encode("utf-8")),
-                "retrying": False,
-                "stage": "output_validation",
-            },
-        )
+        for call in (2, 3, 4):
+            self.assertEqual(
+                parsed[call - 1],
+                {
+                    "call": call,
+                    "reason": "comment_file_has_line",
+                    "repairable": True,
+                    "response_bytes": len(file_line_zero_payload.encode("utf-8")),
+                    "retrying": call < 4,
+                    "stage": "output_validation",
+                },
+            )
         joined = "\n".join(captured.output)
         for canary in (
             "SYNTHETIC_FENCED_MARKER",

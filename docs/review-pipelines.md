@@ -362,7 +362,7 @@ library-tightenable, not repository YAML knobs.
 | Ordinary diff | 1 MiB, 50,000 lines, 500 files, 5,000 hunks | `ReviewLimits`, library downward only; malformed/oversized input rejected |
 | Orchestrated total change | 8 MiB, 400,000 lines, 4,000 files, 40,000 hunks; 8 chunks/calls | `TotalWorkBudget`, downward only; direct CLI `--orchestrate-large-changes` or unified mode enables routing, without raising ceilings |
 | Core prompt / raw provider response | Public 4 MiB / 1 MiB | Library downward only; default `ResourceBudget` admits 1 MiB prompt and 1 MiB output per call |
-| Run resources | 8 dispatches; 2 transport retries; 2 structural retries; 600,000 ms | Shared tracked allowance; ordinary stage allows at most 2 output attempts; provider errors/budget exhaustion do not imply clean review |
+| Run resources | 8 dispatches, 2 transport retries, 3 primary corrections, 600,000 ms | [Primary review](shared-review-work.md#primary-output-corrections) allows up to 4 output attempts within the shared allowance. Unresolved failures leave coverage incomplete |
 | Unified preferred batch / totals | 256 KiB diff, 256 KiB prompt; 2 MiB total prompt, 1 MiB total output | `advanced.review_work.*` targets, bounded by public/resource/provider admission |
 | Unified unqualified prompt | 256 KiB for discovery/reassessment | `batch_prompt_bytes` may change it; YAML cannot qualify a model |
 | Unified reassessment response / packing | 16 KiB; normally 4 findings per batch | Fixed response ceiling; output token reservation can reduce packing below 4 |

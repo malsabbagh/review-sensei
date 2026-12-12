@@ -4664,32 +4664,40 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         source = policy / ".reviewsensei.yml"
         settings = yaml.safe_load(source.read_text())
         settings["advanced"]["review_work"] = {"mode": "unified"}
-        settings["advanced"]["resources"]["provider_call_reserve"] = 1
+        settings["advanced"]["resources"]["provider_call_reserve"] = 3
         source.write_text(yaml.safe_dump(settings))
         number, run = 82, 9282
         pr = self.gh_state.ensure_pr(number)
 
         def review(_prompt):
-            # Exercise a paid structural correction after the single base call.
-            provider.invalid_review = provider.calls == 1
+            # Three invalid JSON replies require all three paid corrections.
+            provider.invalid_review = provider.calls <= 3
             return {"summary": "Reviewed.", "comments": []}
 
         provider.review_for_prompt = review
         result = self._push_review(number, HEAD_SHA, run, policy)
         self.assertEqual(result["status"], "completed", result)
         self.assertEqual(
-            (provider.calls, result["operation_model_calls_total"]), (2, 2)
+            (provider.calls, result["operation_model_calls_total"]), (4, 4)
         )
-        (plan,) = [
+        records = [
             item
             for comment in pr["comments"]
             for item in extract_v6_record_markers(comment["body"])
-            if isinstance(item, BatchPlanRecord)
         ]
-        self.assertEqual((plan.max_provider_calls, plan.provider_call_reserve), (1, 1))
+        (plan,) = [item for item in records if isinstance(item, BatchPlanRecord)]
+        self.assertEqual((plan.max_provider_calls, plan.provider_call_reserve), (1, 3))
+        (output,) = [item for item in records if isinstance(item, BatchOutputRecord)]
+        usage = output.accounting.usage
+        self.assertEqual((output.provider_calls, usage.metered_calls), (4, 4))
+        self.assertEqual((usage.structural_retries, usage.transport_retries), (3, 0))
+        self.assertEqual(usage.input_bytes, sum(provider.request_sizes))
         summary = self.tmp_path / f"summary-{run}.md"
-        self.assertEqual(
-            summary.read_text().count("Provider call reserve used 1 of 1"), 1
+        markdown = summary.read_text()
+        self.assertEqual(markdown.count("Provider call reserve"), 1)
+        self.assertIn(
+            "Provider call reserve used 3 of 3 extra primary calls (base 1, total 4 of 4)",
+            markdown,
         )
         self._assert_no_secret_leaks(summary)
 

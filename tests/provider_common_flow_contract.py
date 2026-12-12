@@ -988,18 +988,38 @@ class _CommonFlows:
                 self.assertNotEqual(run.outcome.status, "reviewed")
                 self.assert_withheld(run)
 
+    def test_legacy_correction_requires_room_for_the_complete_wire_body(self):
+        actions = [(0, "{")] * 3 + [(0, CLEAN)]
+        run, transport = self.run_review(actions)
+        self.assertEqual(run.outcome.status, "reviewed")
+        self.assertEqual(run.outcome.structural_retries, 3)
+        self.assertEqual(len(transport.calls), 4)
+        correction = transport.calls[1]
+        ceiling = len(correction["wire"]) - 1
+        self.assertLessEqual(len(transport.calls[0]["wire"]), ceiling)
+        self.assertLessEqual(
+            len(self.case.prompt(correction["payload"]).encode()), ceiling
+        )
+
+        held, transport = self.run_review(actions, prompt_bytes=ceiling)
+        self.assertEqual(held.outcome.diagnostic, "prompt_budget")
+        self.assertEqual(len(transport.calls), 1)
+        self.assertEqual(held.outcome.provider_calls, 1)
+        self.assertEqual(held.outcome.structural_retries, 0)
+        self.assert_withheld(held)
+
     def test_invalid_review_output_stays_blocked_and_is_not_echoed_to_correction(self):
         secret = "SYNTHETIC_INVALID_RESPONSE_SENTINEL"
         for mode in ("legacy", "unified"):
             with self.subTest(mode=mode):
                 run, transport = self.run_review(
-                    [(0.125, secret), (0.125, secret)], mode=mode
+                    [(0.125, secret)] * 4 + [(0.125, CLEAN)], mode=mode
                 )
-                self.assertEqual(len(transport.calls), 2)
-                self.assertEqual(run.outcome.structural_retries, 1)
-                self.assertNotIn(
-                    secret, self.case.prompt(transport.calls[1]["payload"])
-                )
+                self.assertEqual(len(transport.calls), 4)
+                self.assertEqual(run.outcome.provider_calls, 4)
+                self.assertEqual(run.outcome.structural_retries, 3)
+                for call in transport.calls[1:]:
+                    self.assertNotIn(secret, self.case.prompt(call["payload"]))
                 self.assertNotIn(secret, json.dumps(run.outcome.to_dict()))
                 self.assert_withheld(run)
 

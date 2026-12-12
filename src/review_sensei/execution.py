@@ -523,6 +523,7 @@ def execute_call(
     correction_context: Callable[[], str | None] | None = None,
     repairable_validation: Callable[[Exception], bool] | None = None,
     allow_mixed_scope_json_repair: bool = False,
+    primary_output_retries: bool = False,
     before_dispatch: Callable[[str], None] | None = None,
     after_accounting: Callable[[], None] | None = None,
     output_accounting: OutputAccounting | None = None,
@@ -546,8 +547,14 @@ def execute_call(
         tracker.response_bytes_reserved, output_accounting.unknown_response_bytes
     )
     evidence_ids = planned_request.evidence_ids if planned_request is not None else ()
-    # Per logical call, not per transport attempt. Never pool classes across
-    # batches or give other schema/semantic errors a second correction.
+    # One logical primary response can use the remaining structural allowance.
+    # Transport backoff and reassessment corrections keep their original limits.
+    correction_pending = False
+    retry_limit = (
+        tracker.budget.primary_output_retry_limit
+        if primary_output_retries
+        else tracker.budget.max_retry_attempts
+    )
     validation_reasons: list[str] = []
 
     def stopped(diagnostic: str, *, stopped_by: str | None = None) -> CallResult[T]:
@@ -631,6 +638,9 @@ def execute_call(
             tracker.record_packed_request(
                 plan.source_bytes, plan.input_bytes if plan.wire is not None else None
             )
+            if correction_pending:
+                tracker.structural_retries += 1
+                correction_pending = False
             output_accounting.inflight_response_bytes = output_limit
             tracker.response_bytes_reserved += output_limit
         if before_dispatch is not None:
@@ -789,14 +799,14 @@ def execute_call(
             stop_reason: str | None
             if not repairable:
                 stop_reason = "validation_not_repairable"
-            elif validation_reasons and not mixed_pair:
+            elif validation_reasons and not primary_output_retries and not mixed_pair:
                 stop_reason = (
                     "correction_class_used"
                     if _correction_class(reason)
                     in map(_correction_class, validation_reasons)
                     else "incompatible_correction_class"
                 )
-            elif tracker.structural_retries >= tracker.budget.max_retry_attempts:
+            elif tracker.structural_retries >= retry_limit:
                 stop_reason = "structural_retry_limit"
             else:
                 stop_reason = None
@@ -855,9 +865,13 @@ def execute_call(
                 )
             # Eligible is not yet dispatched: the loop reapplies the original
             # call, time, prompt and response gates before sending anything.
-            tracker.structural_retries += 1
-            if after_accounting is not None:
-                after_accounting()
+            if primary_output_retries:
+                # Count only the first admitted dispatch of the correction.
+                correction_pending = True
+            else:
+                tracker.structural_retries += 1
+                if after_accounting is not None:
+                    after_accounting()
             request = replace(original, prompt=correction_prompt)
             continue
         if tracker.elapsed_ms() >= tracker.budget.timeout_ms:
@@ -880,6 +894,7 @@ def execute_plan(
     correction_context: Callable[[WorkBatch], str | None] | None = None,
     repairable_validation: Callable[[Exception], bool] | None = None,
     allow_mixed_scope_json_repair: bool = False,
+    primary_output_retries: bool = False,
     recovery: WorkRecoveryStore | None = None,
     encode_recovery: Callable[[T], object] | None = None,
     decode_recovery: Callable[[object, WorkBatch], T] | None = None,
@@ -1258,6 +1273,7 @@ def execute_plan(
             ),
             repairable_validation=repairable_validation,
             allow_mixed_scope_json_repair=allow_mixed_scope_json_repair,
+            primary_output_retries=primary_output_retries,
             before_dispatch=before_dispatch,
             after_accounting=(
                 (
