@@ -1,0 +1,529 @@
+"""Exercise the Marshal entry point without a key, network, provider or tag mutation."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import contextmanager, redirect_stderr
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    import promote_v6_stable as marshal
+finally:
+    sys.path.pop(0)
+
+MAIN, SOURCE, CORE, HOSTED, PREVIOUS, PRIOR, OBJECT = (c * 40 for c in "1234567")
+CORE_HASH, HOSTED_HASH = "a" * 64, "b" * 64
+RELEASE = "v1.2.3"
+PREPARED = {
+    "version": "1.2.3",
+    "github_version": "0.3.1",
+    "engine_tag": RELEASE,
+    "github_tag": "github-v0.3.1",
+}
+CONTEXT = {
+    "GITHUB_REPOSITORY": marshal.docs.REPOSITORY,
+    "GITHUB_REPOSITORY_ID": "1336322077",
+    "GITHUB_WORKFLOW_REF": marshal.WORKFLOW,
+    "GITHUB_WORKFLOW_SHA": MAIN,
+    "GITHUB_REF": "refs/heads/main",
+    "GITHUB_SHA": MAIN,
+    "GITHUB_ACTOR": "malsabbagh",
+    "GITHUB_TRIGGERING_ACTOR": "malsabbagh",
+    "GITHUB_EVENT_NAME": "workflow_dispatch",
+    "GITHUB_RUN_ATTEMPT": "1",
+    "RELEASE_TAG": RELEASE,
+    "RELEASE_SOURCE": SOURCE,
+    "OLD_STABLE_OBJECT": PREVIOUS,
+    "CLEAN_PR": "12",
+    "REQUIRED_PR": "13",
+    "CLEAN_RUN": "31",
+    "REQUIRED_RUN": "32",
+    "PATH": "/usr/bin",
+    "RELEASE_DOCS_APP_ID": "100",
+    "RELEASE_DOCS_APP_SLUG": "fixture",
+    "PROMOTE": "true",
+    "GH_TOKEN": "read-only",
+}
+
+
+def fixtures(stable=False):
+    tag = marshal.TAG if stable else RELEASE
+    repo = {"id": marshal.canary.REPOSITORY_ID}
+    records = {}
+    for i, (state, factor) in enumerate(zip(marshal.FIXTURES, (3600, 60), strict=True)):
+        pr, run = 12 + i, 31 + i + (2 if stable else 0)
+        head = ("89ab"[i + (2 if stable else 0)]) * 40
+        base = ("d" if stable else "c") * 40
+        prefix = "2030-01-01" if stable else "2026-12-01"
+        records[f"pulls/{pr}"] = {
+            "head": {"sha": head, "repo": repo},
+            "base": {"repo": repo, "ref": "main", "sha": base},
+            "draft": False,
+            "state": "open",
+        }
+        records[f"pulls/{pr}/files?per_page=2"] = [
+            {
+                "filename": "duration.py",
+                "deletions": 0,
+                "patch": '@@ -1 +1,4 @@\n+def hours_to_seconds(hours: int) -> int:\n+    """Convert whole hours to seconds."""\n+    return hours * '
+                + str(factor),
+            }
+        ]
+        records[f"pulls/{pr}/reviews?per_page=100"] = [
+            {
+                "id": run + 100,
+                "user": {"type": "Bot", "login": marshal.canary.APP},
+                "state": state,
+                "commit_id": head,
+                "submitted_at": prefix + "T09:02:00Z",
+            }
+        ]
+        row = {
+            "id": run,
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "event": "pull_request",
+            "path": marshal.canary.WORKFLOW,
+            "head_sha": head,
+            "repository": repo,
+            "head_repository": repo,
+            "pull_requests": [
+                {"number": pr, "head": {"sha": head}, "base": {"sha": base}}
+            ],
+            "created_at": prefix + "T09:00:00Z",
+            "run_started_at": prefix + "T09:01:00Z",
+            "updated_at": prefix + "T09:03:00Z",
+            "referenced_workflows": [
+                {
+                    "path": marshal.canary.CALLEE + "@" + tag,
+                    "ref": "refs/tags/" + tag,
+                    "sha": OBJECT if stable else CORE,
+                }
+            ],
+        }
+        records[f"actions/runs/{run}"] = row
+        records[
+            f"actions/workflows/review-sensei-review.yml/runs?event=pull_request&head_sha={head}&per_page=100"
+        ] = {"total_count": 1, "workflow_runs": [row]}
+        name = f"v6-stable-canary-packages-{run}-1"
+        records[f"actions/runs/{run}/artifacts?name={name}&per_page=2"] = {
+            "total_count": 1,
+            "artifacts": [
+                {
+                    "id": run + 200,
+                    "name": name,
+                    "digest": "sha256:" + CORE_HASH,
+                    "expired": False,
+                }
+            ],
+        }
+    return records
+
+
+class StablePromotionTests(unittest.TestCase):
+    def mocked(self, target, attribute, **kwargs):
+        return self.enterContext(patch.object(target, attribute, **kwargs))
+
+    def setUp(self):
+        self.temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, CONTEXT, clear=True))
+        self.main = MAIN
+        self.latest = SOURCE
+        self.prepared = PREPARED.copy()
+        self.previous = (PREVIOUS, PRIOR)
+        self.publish_status = {
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+        }
+        self.data = fixtures()
+        self.bad_summary = {}
+        self.mismatch = False
+        self.pushed = []
+        self.mocked(marshal, "git", side_effect=self.git)
+        self.mocked(marshal.prep, "receipt_record", return_value=self.prepared)
+        self.mocked(marshal.prep, "verify_commit", return_value=PREPARED)
+        self.ci = self.mocked(
+            marshal.prep, "ci_once", return_value={"id": 4, "run_attempt": 2}
+        )
+        self.mocked(marshal.docs, "api", side_effect=self.github)
+        self.mocked(
+            marshal.publication,
+            "signed_release",
+            side_effect=lambda tag: (CORE if tag == RELEASE else HOSTED, SOURCE),
+        )
+        self.mocked(
+            marshal.publication,
+            "publication_run",
+            side_effect=lambda source, tag, workflow, *_: {
+                "run_id": 1 if tag == RELEASE else 2,
+                "run_attempt": 1,
+                "workflow": workflow,
+                "publication_job_id": 7,
+                "publication_attempt": 1,
+            },
+        )
+        self.mocked(
+            marshal.publication,
+            "distribution_metadata",
+            side_effect=lambda project, version: {
+                f"{project.replace('-', '_')}-{version}-py3-none-any.whl": {
+                    "sha256": CORE_HASH if project == "review-sensei" else HOSTED_HASH
+                }
+            },
+        )
+        self.mocked(marshal.canary, "api", side_effect=self.canary_api)
+        self.plan = marshal.intent(os.environ)
+        self.receipt = marshal.publication_identity(self.plan)
+        self.artifact = self.mocked(
+            marshal.canary, "read_run_receipt", return_value=self.receipt
+        )
+        self.mocked(marshal.bot, "check")
+        self.mocked(
+            marshal.signer,
+            "signing_identity",
+            return_value=("F" * 40, "fixture@example.invalid"),
+        )
+        self.mocked(marshal.signer, "registered_identity")
+        self.signer = self.mocked(
+            marshal.signer, "local_signed_tags", side_effect=self.mock_sign
+        )
+        self.process = self.mocked(subprocess, "run", side_effect=self.intercept)
+
+    def git(self, root, *args):
+        if args[0] == "rev-parse":
+            return MAIN if root == marshal.ROOT else SOURCE
+        if args[0] == "rev-list":
+            self.assertIn("--first-parent", args)
+            return self.latest
+        if args[0] == "merge-base":
+            return PRIOR
+        self.assertEqual(args, ("remote", "get-url", "origin"))
+        return marshal.ORIGIN
+
+    def canary_api(self, path):
+        self.assertEqual(os.environ["GH_TOKEN"], "read-only")
+        for name in (
+            "MARSHAL_WRITE_TOKEN",
+            "RELEASE_SIGNING_PRIVATE_KEY",
+            "RELEASE_SIGNING_PASSPHRASE",
+        ):
+            self.assertNotIn(name, os.environ)
+        return self.data[path]
+
+    def github(self, path):
+        if path == "branches/main":
+            return {"protected": True, "commit": {"sha": self.main}}
+        if path.startswith("actions/runs/"):
+            return self.publish_status
+        obj, source = self.previous
+        if path == "git/ref/tags/v6-stable":
+            return {"ref": marshal.REF, "object": {"sha": obj, "type": "tag"}}
+        self.assertEqual(path, "git/tags/" + obj)
+        return {
+            "sha": obj,
+            "tag": marshal.TAG,
+            "object": {"sha": source, "type": "commit"},
+            "verification": {"verified": True},
+        }
+
+    @contextmanager
+    def mock_sign(self, checkout, source, selected, *identity, signing_secrets):
+        for name in signing_secrets:
+            self.assertNotIn(name, os.environ)
+        self.assertEqual(source, SOURCE)
+        self.assertEqual([tag for tag, _ in selected], ["v6-stable"])
+        yield {}, [(marshal.TAG, OBJECT)]
+
+    def intercept(self, args, **kwargs):
+        if args[0] == "bash":
+            destination = Path(args[-1])
+            destination.mkdir()
+            (destination / "publication.json").write_text(json.dumps(self.receipt))
+        elif args[0].endswith("/review-sensei-github"):
+            self.assertEqual(args[1:], ["v6-run", "--help"])
+        elif "--stable-published" in args:
+            self.assertEqual(
+                args[3],
+                str(marshal.ROOT / "release-source/scripts/qualify_published_cli.py"),
+            )
+            self.assertEqual(args[args.index("--expected-wheel-sha256") + 1], CORE_HASH)
+            self.assertEqual(
+                args[args.index("--expected-github-wheel-sha256") + 1], HOSTED_HASH
+            )
+            self.assertNotIn("GH_TOKEN", kwargs["env"])
+            out = Path(args[-1])
+            out.mkdir()
+            summary = {
+                "status": "PASS",
+                "wheel": {"sha256": CORE_HASH},
+                "github_wheel": {"sha256": HOSTED_HASH},
+                "expected_wheel_sha256": CORE_HASH,
+                "expected_github_wheel_sha256": HOSTED_HASH,
+                "requested_version": "1.2.3",
+                "requested_github_version": "0.3.1",
+                "excluded_suites": [],
+                **self.bad_summary,
+            }
+            (out / "summary.json").write_text(json.dumps(summary))
+        elif "push" in args:
+            if args[-3].endswith(PREVIOUS):
+                self.assertEqual(kwargs["env"]["GH_TOKEN"], "write-only")
+            self.pushed.append(args)
+            if not self.mismatch:
+                self.previous = (OBJECT, SOURCE)
+            raise subprocess.TimeoutExpired(args, 60)
+        else:
+            self.fail("unexpected command")
+        return subprocess.CompletedProcess(args, 0)
+
+    def command(self, operation, expected=0, **values):
+        directory = self.temp / operation
+        directory.mkdir()
+        output = directory / "outputs"
+        if operation == "promote":
+            values.update(
+                MARSHAL_WRITE_TOKEN="write-only",
+                RELEASE_SIGNING_PRIVATE_KEY="fake-key",
+                RELEASE_SIGNING_PASSPHRASE="fake-password",
+            )
+        with (
+            patch.dict(
+                os.environ,
+                {"RUNNER_TEMP": str(directory), "GITHUB_OUTPUT": str(output), **values},
+            ),
+            patch.object(sys, "argv", ["promote_v6_stable.py", operation]),
+        ):
+            self.assertEqual(marshal.main(), expected)
+        if expected:
+            self.assertFalse(output.exists())
+            return None
+        return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+    def test_entry_point_lease_exact_signed_readback_and_both_fresh_cases(self):
+        gate = self.command("preflight")
+        self.assertEqual(self.artifact.call_count, 2)
+        self.signer.assert_not_called()
+        move = self.command("promote", ADMISSION=gate["admission"])
+        self.assertEqual(self.artifact.call_count, 2)
+        self.assertEqual(move["object"], OBJECT)
+        self.assertEqual(len(self.pushed), 1)
+        self.assertEqual(
+            self.pushed[0][-3:],
+            [
+                f"--force-with-lease=refs/tags/v6-stable:{PREVIOUS}",
+                marshal.ORIGIN,
+                OBJECT + ":refs/tags/v6-stable",
+            ],
+        )
+        self.data = fixtures(True)
+        self.command(
+            "smoke",
+            CONFIRMED=move["confirmed"],
+            PAIR=gate["pair"],
+            STABLE_OBJECT=OBJECT,
+        )
+        self.assertEqual(self.artifact.call_count, 4)
+        self.assertEqual(len(self.pushed), 1)
+
+    def test_gate_requires_owner_dispatch_fresh_attempt_exact_main_and_distinct_cases(
+        self,
+    ):
+        for key, value in (
+            ("GITHUB_EVENT_NAME", "workflow_run"),
+            ("GITHUB_ACTOR", "other"),
+            ("GITHUB_TRIGGERING_ACTOR", "other"),
+            ("GITHUB_REF", "refs/heads/topic"),
+            ("GITHUB_REPOSITORY_ID", "1"),
+            ("GITHUB_WORKFLOW_SHA", SOURCE),
+            ("GITHUB_RUN_ATTEMPT", "2"),
+            ("REQUIRED_PR", "12"),
+            ("CLEAN_RUN", "32"),
+            ("RELEASE_TAG", "v6"),
+            ("OLD_STABLE_OBJECT", ""),
+        ):
+            with (
+                self.subTest(key=key),
+                patch.dict(os.environ, {key: value}),
+                self.assertRaises(ValueError),
+            ):
+                marshal.intent(os.environ)
+
+    def test_superseded_preparation_split_source_changed_publisher_and_old_lease_hold(
+        self,
+    ):
+        self.latest = MAIN
+        with self.assertRaises(marshal.Hold):
+            marshal.resolve(self.plan)
+        self.latest = SOURCE
+        self.prepared["github_tag"] = ""
+        with self.assertRaises(marshal.Hold):
+            marshal.resolve(self.plan)
+        self.prepared.update(PREPARED)
+        with (
+            patch.object(
+                marshal.publication, "signed_release", return_value=(CORE, MAIN)
+            ),
+            self.assertRaises(marshal.Hold),
+        ):
+            marshal.resolve(self.plan)
+        self.publish_status["run_attempt"] = 2
+        with self.assertRaises(marshal.Hold):
+            marshal.publication_identity(self.plan)
+        for previous in ((PREVIOUS, SOURCE), (CORE, PRIOR), (PREVIOUS, MAIN)):
+            self.previous = previous
+            with self.assertRaises(marshal.Hold):
+                marshal.lease(self.plan)
+        self.assertFalse(self.pushed)
+
+    def test_first_stable_publication_requires_absence_and_empty_lease(self):
+        plan = replace(self.plan, previous="absent")
+        with patch.object(marshal.prep, "absent_github") as absent:
+            self.assertIsNone(marshal.lease(plan))
+            absent.assert_called_once_with("git/ref/tags/v6-stable")
+            absent.side_effect = ValueError("not absent")
+            with self.assertRaises(ValueError):
+                marshal.lease(plan)
+        marshal.push_once(self.temp, OBJECT, plan.previous, {})
+        self.assertEqual(self.pushed[0][-3], "--force-with-lease=refs/tags/v6-stable:")
+
+    def test_incomplete_installed_suite_is_not_an_admission(self):
+        self.bad_summary["excluded_suites"] = ["lifecycle"]
+        self.command("preflight", 1)
+        self.signer.assert_not_called()
+
+    def test_mismatched_pair_and_wrong_native_or_later_run_stop_preflight(self):
+        altered = {**self.receipt, "source": MAIN}
+        for changed in (
+            "pair",
+            "verdict",
+            "head",
+            "newer",
+            "artifact",
+            "wrong_base",
+            "receipt",
+        ):
+            self.data = fixtures()
+            rows = self.data
+            if changed == "verdict":
+                rows["pulls/13/reviews?per_page=100"][0]["state"] = "APPROVED"
+            elif changed == "head":
+                rows["pulls/12"]["head"]["sha"] = MAIN
+            elif changed == "newer":
+                inventory = next(v for k, v in rows.items() if "workflows/" in k)
+                inventory["workflow_runs"] = [{"id": 101, "run_attempt": 1}]
+            elif changed == "artifact":
+                next(v for k, v in rows.items() if "artifacts?" in k)["artifacts"][0][
+                    "expired"
+                ] = True
+            elif changed == "wrong_base":
+                rows["pulls/13"]["base"]["sha"] = MAIN
+            self.artifact.return_value = (
+                altered if changed == "receipt" else self.receipt
+            )
+            with (
+                self.subTest(changed=changed),
+                self.assertRaises((ValueError, KeyError)),
+            ):
+                marshal.verify_live(
+                    self.plan,
+                    self.plan.runs,
+                    altered if changed == "pair" else self.receipt,
+                )
+        self.assertFalse(self.pushed)
+
+    def test_empty_or_drifted_admission_never_pushes(self):
+        binding = marshal.digest(marshal.snapshot(self.plan, self.plan.runs))
+        with (
+            patch.dict(os.environ, {"PROMOTE": "false"}),
+            self.assertRaises(marshal.Hold),
+        ):
+            marshal.promote(
+                self.plan, self.temp, binding, token="write-only", signing={}
+            )
+        with self.assertRaises(marshal.Hold):
+            marshal.promote(self.plan, self.temp, "", token="write-only", signing={})
+        self.signer.assert_not_called()
+        self.ci.side_effect = [{"id": 4, "run_attempt": 2}, {"id": 4, "run_attempt": 3}]
+        with self.assertRaises(marshal.Hold):
+            marshal.promote(
+                self.plan, self.temp, binding, token="write-only", signing={}
+            )
+        self.signer.assert_called_once()
+        self.assertFalse(self.pushed)
+
+    def test_changed_artifact_no_download_no_write(self):
+        binding = marshal.digest(marshal.snapshot(self.plan, self.plan.runs))
+        next(v for k, v in self.data.items() if "artifacts?" in k)["artifacts"][0][
+            "id"
+        ] += 1
+        with self.assertRaises(marshal.Hold):
+            marshal.promote(
+                self.plan, self.temp, binding, token="write-only", signing={}
+            )
+        self.artifact.assert_not_called()
+        self.signer.assert_not_called()
+        self.assertFalse(self.pushed)
+
+    def test_lost_response_cannot_repush_or_ignore_wrong_remote_object(self):
+        self.mismatch = True
+        gate = self.command("preflight")
+        self.command("promote", 1, ADMISSION=gate["admission"])
+        self.assertEqual(len(self.pushed), 1)
+
+    def test_smoke_rejects_pre_move_or_superseded_evidence(self):
+        for tag, records, when in (
+            ((OBJECT, SOURCE), fixtures(), "2026-11-01T11:00:00Z"),
+            ((OBJECT, SOURCE), fixtures(True), "2030-02-01T10:00:00Z"),
+            ((PREVIOUS, SOURCE), fixtures(True), "2026-12-01T11:00:00Z"),
+        ):
+            self.previous = tag
+            self.data = records
+            with self.assertRaises(marshal.Hold):
+                marshal.smoke(
+                    self.plan, OBJECT, when, marshal.digest(self.receipt), polls=1
+                )
+        self.assertFalse(self.pushed)
+
+    def test_secret_failure_is_redacted(self):
+        message = io.StringIO()
+        with (
+            patch.object(marshal, "promote", side_effect=ValueError("do-not-print")),
+            redirect_stderr(message),
+        ):
+            self.command("promote", 1, ADMISSION="a" * 64)
+        self.assertNotIn("do-not-print", message.getvalue())
+
+    def test_workflow_only_signs_on_explicit_fresh_main_dispatch(self):
+        text = (ROOT / ".github/workflows/promote-v6-stable.yml").read_text()
+        before, rest = text.split("  sign:\n")
+        sign, after = rest.split("  smoke:\n")
+        self.assertIn("cache-mode: none", text)
+        self.assertNotIn("workflow_run:", text)
+        self.assertNotIn("secrets.", before + after)
+        self.assertIn("default: false", before)
+        self.assertIn("inputs.promote && needs.preflight.result == 'success'", sign)
+        self.assertIn("github.triggering_actor == 'malsabbagh'", sign)
+        self.assertIn("environment: release-docs-main", sign)
+        self.assertIn("fetch-tags: false", sign)
+        self.assertNotIn("download-artifact", sign)
+        self.assertNotIn("pip install", sign)
+        self.assertIn("needs: [preflight, sign]", after)
+        self.assertNotIn("actions: write", text)
+        self.assertNotIn("V6_STABLE_ENABLED", text)
+        self.assertNotIn("id-token: write", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
