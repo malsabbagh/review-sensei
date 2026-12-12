@@ -4344,9 +4344,12 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         diffs = []
         compare_files = []
         trees = {BASE_SHA: [], HEAD_SHA: []}
+        # Widths fill the 64 KiB primary diff cap: 28 narrow hunks, then 8
+        # wide hunks, and the last wide hunk alone. The 256 KiB prompt window
+        # admits each of those batches.
         for path, numbers, width in (
-            ("first.py", range(1, 29), 1250),
-            ("shared.py", range(29, 38), 4550),
+            ("first.py", range(1, 29), 2200),
+            ("shared.py", range(29, 38), 7800),
         ):
             before, after, hunks = [], [], []
             for number in numbers:
@@ -4470,8 +4473,8 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self.assertEqual(first["diagnostic"], "v6_batch_partial:output_budget", first)
         self.assertEqual(first["status"], "hold")
         (plan,) = records(BatchPlanRecord)
-        # Eight shared.py hunks fit including wire and correction overhead.
-        # Optional inventory yields to required evidence, not the reverse.
+        # Eight wide hunks fill the primary diff cap. Optional inventory
+        # yields to required evidence, not the reverse.
         self.assertEqual([len(b["primary_hunk_ids"]) for b in plan.batches], [28, 8, 1])
         for batch in plan.batches:
             packing = batch["request_packing"]
@@ -4533,7 +4536,8 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         pr["compare_files"] = compare_files
         push["pull_request"]["number"] = 43
         remaining["inputs"]["pull_request_number"] = "43"
-        policy["advanced"]["review_work"]["batch_diff_bytes"] = 11_000
+        # Two wide hunks fit; three do not. The failed inner batch stays a pair.
+        policy["advanced"]["review_work"]["batch_diff_bytes"] = 20_000
         policy_file.write_text(yaml.safe_dump(policy))
         seen.clear()
         refuse_middle = True
