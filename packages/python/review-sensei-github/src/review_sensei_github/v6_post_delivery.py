@@ -74,6 +74,11 @@ from .v6_fresh_analysis import (
     v6_inline_comment_body,
     v6_review_envelope_from_payloads,
 )
+from .v6_legacy_settlement import (
+    LEGACY_SETTLEMENT_BINDING,
+    project_legacy_settlement,
+    verify_legacy_settlement_binding,
+)
 from .v6_maintainer_commands import (
     V6MaintainerState,
     latest_v6_batch_plan,
@@ -2856,6 +2861,7 @@ class _VerifiedReviewEnvelope:
     payloads: tuple[Mapping[str, Any], ...]
     inventory_sha256: str | None
     native_review_id: int | None = None
+    legacy_settlement_authenticated: bool = False
 
 
 def load_latest_v6_review_envelope(
@@ -2917,6 +2923,7 @@ def _load_verified_v6_review_envelope(
     reviews: Sequence[Mapping[str, Any]] | None = None,
     replayed_receipt: CompletionReceiptRecord | None = None,
     current_binding: V6ReviewBinding | None = None,
+    legacy_settlement_repository_id: int | None = None,
 ) -> _VerifiedReviewEnvelope:
     if comments is None:
         resolved_comments = read_maintainer_surface(
@@ -3086,6 +3093,7 @@ def _load_verified_v6_review_envelope(
         )
     latest_payloads = tuple(latest_result.findings_payload)
     is_exception_review = _has_exception_receipt(latest_payloads)
+    is_legacy_settlement_review = _has_legacy_settlement_binding(latest_payloads)
     if (
         is_exception_review
         and replayed_receipt is not None
@@ -3101,6 +3109,7 @@ def _load_verified_v6_review_envelope(
         )
     if (
         is_exception_review
+        or is_legacy_settlement_review
         or _has_detail_records(all_records, latest_result.operation_id)
         or latest_result.record_id.startswith("result-manifest:")
     ):
@@ -3162,7 +3171,38 @@ def _load_verified_v6_review_envelope(
     raw_inv = latest_payloads[0].get("inventory_sha256")
     if isinstance(raw_inv, str) and raw_inv.strip():
         latest_inv_sha = raw_inv.strip()
-    return _VerifiedReviewEnvelope(latest_payloads, latest_inv_sha, latest_review_id)
+    legacy_settlement_authenticated = (
+        is_legacy_settlement_review
+        and current_binding is not None
+        and legacy_settlement_repository_id is not None
+        and latest_plan is not None
+        and latest_plan_position
+        < first_result_position[
+            (latest_result.operation_id, latest_result.payload_sha256)
+        ]
+        and verify_legacy_settlement_binding(
+            result=latest_result,
+            plan=latest_plan,
+            records=all_records[
+                : first_result_position[
+                    (latest_result.operation_id, latest_result.payload_sha256)
+                ]
+            ],
+            repository_id=legacy_settlement_repository_id,
+        )
+    )
+    return _VerifiedReviewEnvelope(
+        latest_payloads,
+        latest_inv_sha,
+        latest_review_id,
+        legacy_settlement_authenticated,
+    )
+
+
+def _has_legacy_settlement_binding(
+    payloads: Sequence[Mapping[str, Any]] | None,
+) -> bool:
+    return bool(payloads and any(LEGACY_SETTLEMENT_BINDING in row for row in payloads))
 
 
 def _has_exception_receipt(payloads: Sequence[Mapping[str, Any]] | None) -> bool:
@@ -3179,7 +3219,7 @@ def _has_exception_receipt(payloads: Sequence[Mapping[str, Any]] | None) -> bool
     )
 
 
-def _live_exception_review_scope(
+def _live_settlement_scope(
     dual_client: DualCredentialGitHubClient,
     *,
     owner: str,
@@ -3193,6 +3233,7 @@ def _live_exception_review_scope(
     visibility: RepositoryVisibility,
     granted_scopes: Collection[str],
     now_epoch: float | None,
+    legacy_settlement: bool = False,
 ) -> bool:
     from .v6_exception_policy import eligible_repository_change
 
@@ -3223,7 +3264,17 @@ def _live_exception_review_scope(
         and meta["head"].get("sha") == head_sha
         and isinstance(meta.get("base"), Mapping)
         and meta["base"].get("sha") == base_sha
-        and eligible_repository_change(meta, inventory, repository_id)
+        and (
+            eligible_repository_change(meta, inventory, repository_id)
+            if not legacy_settlement
+            else meta.get("draft") is False
+            and all(
+                isinstance(side.get("repo"), Mapping)
+                and type(side["repo"].get("id")) is int
+                and side["repo"]["id"] == repository_id
+                for side in (meta["head"], meta["base"])
+            )
+        )
     )
 
 
@@ -3346,6 +3397,10 @@ def run_v6_post_delivery(
 
     confirmed_native_review_id = None
     claimed_exception = _has_exception_receipt(effective_review_payloads)
+    claimed_legacy_settlement = _has_legacy_settlement_binding(
+        effective_review_payloads
+    )
+    legacy_settlement_authenticated = False
     approval_evidence_diagnostic = None
     if head_mismatch:
         effective_review_payloads = ()
@@ -3355,7 +3410,10 @@ def run_v6_post_delivery(
         outcome_status == "completed"
         and allow_check_and_approval
         and (
-            (claimed_exception and current_binding is not None)
+            (
+                (claimed_exception or claimed_legacy_settlement)
+                and current_binding is not None
+            )
             or (
                 review_published_payloads is None
                 and effective_review_outcome is not None
@@ -3395,6 +3453,7 @@ def run_v6_post_delivery(
                 ),
                 current_binding=current_binding,
                 comments=evidence.comments,
+                legacy_settlement_repository_id=repository_id,
             )
             if verified.payloads and (
                 review_published_payloads is None
@@ -3404,6 +3463,9 @@ def run_v6_post_delivery(
                 effective_review_payloads, inventory_sha256 = (
                     verified.payloads,
                     verified.inventory_sha256,
+                )
+                legacy_settlement_authenticated = (
+                    verified.legacy_settlement_authenticated
                 )
                 if current_binding is not None and _has_exception_receipt(
                     verified.payloads
@@ -3562,7 +3624,7 @@ def run_v6_post_delivery(
             and dec.verdict_mode == "enforce"
             and current_binding.base_sha
             and current_binding.configuration_digest
-            and _live_exception_review_scope(
+            and _live_settlement_scope(
                 dual_client,
                 owner=owner,
                 repo=repo,
@@ -3609,6 +3671,52 @@ def run_v6_post_delivery(
                 approval_evidence_diagnostic = "v6_review_binding_unverified"
                 diagnostics.append(approval_evidence_diagnostic)
             cleared = replace(cleared, review_status="incomplete")
+        if (
+            outcome_status == "completed"
+            and allow_check_and_approval
+            and legacy_settlement_authenticated
+            and current_binding is not None
+            and current_binding.base_sha
+            and approval_evidence_diagnostic is None
+            and not head_mismatch
+            and maintainer_state is not None
+            and _live_settlement_scope(
+                dual_client,
+                owner=owner,
+                repo=repo,
+                repository_id=repository_id,
+                pull_request=pull_request,
+                head_sha=head_sha,
+                base_sha=current_binding.base_sha,
+                envelope=envelope,
+                event=event,
+                visibility=visibility,
+                granted_scopes=granted_scopes,
+                now_epoch=now_epoch,
+                legacy_settlement=True,
+            )
+        ):
+            # Accept only separately recorded, exact-instance outcomes. The
+            # legacy alias map and deferred maintainer actions aren't proof.
+            settled = project_legacy_settlement(
+                result,
+                authenticated=True,
+                head_sha=head_sha,
+                accepted_instances=frozenset(
+                    d.fingerprint
+                    for d in maintainer_state.dispositions_for_head(head_sha)
+                    if d.action in {"accept-risk", "dismiss"}
+                ),
+                has_carried_obligation=cf_blocking or cf_needs_human,
+            )
+            if settled is not result:
+                cleared = _apply_maintainer_clearances(
+                    settled,
+                    rows,
+                    disposed_fps=disposed_fps,
+                    cleared_human_fps=cleared_human_fps,
+                    targets=targets,
+                )
         prepared = _PreparedReview(
             cleared,
             targets,

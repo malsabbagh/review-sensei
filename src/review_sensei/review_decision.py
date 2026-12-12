@@ -34,6 +34,7 @@ from .review_decision_contract import (
     strict_json,
 )
 from .review_decision_receipt import (
+    LEGACY_CLAIMS,
     LEGACY_COMPLETENESS_SCHEMA,
     MAX_RECEIPT_BYTES,
     strip_legacy_completeness,
@@ -1495,10 +1496,13 @@ def run_decisions(
         if utf8_size(canonical(diagnostic_receipt)) <= MAX_RECEIPT_BYTES:
             receipt = diagnostic_receipt
     if not exception_mode and isinstance(request.head_sha, str):
+        from .human_assessment import finding_instance_fingerprint
+
         receipt = with_legacy_completeness(
             receipt,
             head_sha=request.head_sha,
             primary_complete=primary_complete,
+            claims=tuple(finding_instance_fingerprint(c) for c in result.comments),
             byte_limit=MAX_RECEIPT_BYTES,
         )
     if receipt.get("schema_version") == LEGACY_COMPLETENESS_SCHEMA:
@@ -1597,22 +1601,33 @@ def run_decisions(
                 bounded_work_receipt=None,
                 coverage_only_partial=preserve_coverage_only_partial,
             )
-        except ReviewInputError:
+        except ReviewInputError as exc:
             if receipt.get("schema_version") == LEGACY_COMPLETENESS_SCHEMA:
-                # Keep the bounded v1 Decision receipt. A primary-only work
-                # receipt cannot witness the execution after Decision calls;
-                # the service also clears bounded_stop_execution for this run.
-                try:
-                    return replace(
-                        result,
-                        decision_pass=strip_legacy_completeness(receipt),
-                        decision_origin_provenance=origin_provenance,
-                        review_status=result.review_status if complete else "partial",
-                        bounded_work_receipt=None,
-                        coverage_only_partial=preserve_coverage_only_partial,
-                    )
-                except ReviewInputError:
-                    pass
+                # Lose optional settlement proof before explanatory diagnostics.
+                # Neither downgrade may convert invalid data into approval.
+                size_error = "review result exceeds the configured size limit"
+                if str(exc) != size_error:
+                    raise
+                fallbacks = [strip_legacy_completeness(receipt)]
+                if LEGACY_CLAIMS in receipt:
+                    diagnostic = dict(receipt)
+                    del diagnostic[LEGACY_CLAIMS]
+                    fallbacks.insert(0, diagnostic)
+                for fallback in fallbacks:
+                    try:
+                        return replace(
+                            result,
+                            decision_pass=fallback,
+                            decision_origin_provenance=origin_provenance,
+                            review_status=result.review_status
+                            if complete
+                            else "partial",
+                            bounded_work_receipt=None,
+                            coverage_only_partial=preserve_coverage_only_partial,
+                        )
+                    except ReviewInputError as fallback_error:
+                        if str(fallback_error) != size_error:
+                            raise
             return replace(
                 result,
                 decision_origin_provenance=origin_provenance,

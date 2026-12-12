@@ -42,6 +42,7 @@ from review_sensei.review_decision_contract import (
     ReviewDecisionRequest,
 )
 from review_sensei.review_decision_receipt import (
+    LEGACY_CLAIMS,
     LEGACY_COMPLETENESS_SCHEMA,
     MAX_RECEIPT_BYTES,
     build_result_with_legacy_diagnostics,
@@ -1943,9 +1944,13 @@ def run_deferred_decision_pass(
             orig_dp.get("schema_version") == LEGACY_COMPLETENESS_SCHEMA
             and orig_dp.get("head_sha") == context.head_sha
         ):
+            from review_sensei.human_assessment import finding_instance_fingerprint
+
+            claims = [finding_instance_fingerprint(c) for c in res.comments]
             new_dp = with_legacy_completeness(
                 new_dp,
                 head_sha=context.head_sha,
+                claims=claims if orig_dp.get(LEGACY_CLAIMS) == claims else (),
                 primary_complete=orig_dp["primary_complete"] is True,
                 inventory_changed=orig_dp["candidate_inventory_changed"] is True,
             )

@@ -118,6 +118,7 @@ from review_sensei.remaining_progress import (
 from review_sensei.request_packing import has_primary_wire_encoder
 from review_sensei.review_decision_evidence import safe_source_path
 from review_sensei.review_decision_receipt import (
+    LEGACY_CLAIMS,
     LEGACY_COMPLETENESS_SCHEMA,
     MAX_RECEIPT_BYTES,
     build_result_with_legacy_diagnostics,
@@ -2523,9 +2524,42 @@ def _merge_decision_passes(
             for dp in decision_passes
         )
     ):
+        # Legacy lifecycle aliases can identify several distinct findings.
+        # Rebind the exact selected instance to its unchanged candidate row.
+        source_rows: dict[str, Mapping[str, Any]] = {}
+        for batch, dp in zip(batch_results, decision_passes, strict=True):
+            claims = [finding_instance_fingerprint(c) for c in batch.comments]
+            rows = dp.get("candidates")
+            # Core omits the optional binding on a reviewed, finding-free
+            # batch. A nonempty inventory still requires every exact claim.
+            if (
+                not isinstance(rows, list)
+                or len(rows) != len(claims)
+                or dp.get(LEGACY_CLAIMS, [] if not rows else None) != claims
+                or any(claim in source_rows for claim in claims)
+                or any(
+                    row.get("candidate_id") != f"c{i:04d}" for i, row in enumerate(rows)
+                )
+            ):
+                source_rows = {}
+                break
+            source_rows.update(zip(claims, rows, strict=True))
+        merged_claims = [finding_instance_fingerprint(c) for c in merged_comments]
+        rebound_claims = (
+            merged_claims
+            if len(merged_claims) == len(candidates) == len(source_rows)
+            and len(set(merged_claims)) == len(merged_claims)
+            and all(
+                claim in source_rows
+                and {**source_rows[claim], "candidate_id": row["candidate_id"]} == row
+                for claim, row in zip(merged_claims, candidates, strict=True)
+            )
+            else ()
+        )
         return with_legacy_completeness(
             merged_dp,
             head_sha=head_sha,
+            claims=rebound_claims,
             primary_complete=all(
                 dp["primary_complete"] is True for dp in decision_passes
             ),
@@ -3068,6 +3102,7 @@ def _review_result_to_unresolved_payload(
     advisory: bool = False,
     prior_finding_dispositions: Sequence[Mapping[str, Any]] = (),
     exception_binding: Mapping[str, Any] | None = None,
+    legacy_settlement_binding: Mapping[str, Any] | None = None,
 ) -> tuple[Sequence[Mapping[str, Any]], Sequence[str]]:
     """Convert ``ReviewResult`` into lossless ``UnresolvedResultRecord`` payload and digests."""
 
@@ -3145,6 +3180,10 @@ def _review_result_to_unresolved_payload(
     }
     if exception_binding is not None:
         envelope["exception_binding"] = dict(exception_binding)
+    if legacy_settlement_binding is not None:
+        from .v6_legacy_settlement import LEGACY_SETTLEMENT_BINDING
+
+        envelope[LEGACY_SETTLEMENT_BINDING] = dict(legacy_settlement_binding)
     if prior_finding_dispositions:
         envelope["prior_finding_dispositions"] = list(prior_finding_dispositions)
     if carried_forward_findings:
@@ -4787,6 +4826,8 @@ def finalize_v6_fresh_analysis_result(
     *,
     merged_result: ReviewResult | None = None,
     exception_plan_sha256: str | None = None,
+    legacy_settlement_plan_sha256: str | None = None,
+    legacy_settlement_covered_hunks: Sequence[str] = (),
 ) -> tuple[Sequence[Mapping[str, Any]], Sequence[str]]:
     """Merge verified per-batch ``ReviewResult``s into an unresolved envelope payload."""
 
@@ -4845,9 +4886,32 @@ def finalize_v6_fresh_analysis_result(
             pf.to_dict() for pf in reconciliation.carried_forward_findings
         )
 
+    legacy_binding = None
+    if (
+        legacy_settlement_plan_sha256
+        and not context.exception_eligible
+        and not context.has_unsupported
+        and not context.non_text_changes
+        and not context.prior_findings
+        and context.prior_head_sha is None
+        and len(batch_results) == len(context.planned_batches)
+        and all(batch_has_complete_analysis_coverage(r) for r in batch_results)
+    ):
+        from .v6_legacy_settlement import build_legacy_settlement_binding
+
+        legacy_binding = build_legacy_settlement_binding(
+            result=resolved_merged,
+            repository_id=context.repository_id,
+            head_sha=context.head_sha,
+            plan_sha256=legacy_settlement_plan_sha256,
+            diff_sha256=context.combined_diff_sha256,
+            covered_hunks=legacy_settlement_covered_hunks,
+        )
+
     return _review_result_to_unresolved_payload(
         resolved_merged,
         diff_sha256=context.combined_diff_sha256,
+        legacy_settlement_binding=legacy_binding,
         advisory=context.review_mode == "advisory",
         publication_scope=(
             (

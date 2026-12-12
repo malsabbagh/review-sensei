@@ -9560,6 +9560,8 @@ class V6RecoveryEngine:
             ordered_batch_results,
             assessments=assessments,
             merged_result=merged_result,
+            legacy_settlement_plan_sha256=plan_sha256_for_deferred,
+            legacy_settlement_covered_hunks=reviewed_hunk_ids,
             **(
                 {"exception_plan_sha256": plan_sha256_for_deferred}
                 if context.exception_eligible
