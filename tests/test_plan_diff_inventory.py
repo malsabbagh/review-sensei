@@ -22,6 +22,7 @@ ORIGINAL = FIXTURES / "diff-inventory" / "ordinary-text.json"
 GOLDEN = FIXTURES / "schemas" / "golden" / "diff-inventory.json"
 ONE = """\
 diff --git a/notes.txt b/notes.txt
+index 1111111..2222222 100644
 --- a/notes.txt
 +++ b/notes.txt
 @@ -1 +1 @@
@@ -42,16 +43,18 @@ class PlanDiffInventoryTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {}, clear=True))
         self.enterContext(patch("socket.socket.connect", side_effect=AssertionError))
         self.enterContext(patch("socket.getaddrinfo", side_effect=AssertionError))
-        registry_probe = patch(
-            "review_sensei.cli.default_registry", side_effect=AssertionError
-        )
-        registry_probe.start()
-        self.stop_registry_probe = registry_probe.stop
-        self.addCleanup(self.stop_registry_probe)
 
     def run_cli(self, *args: str) -> tuple[int, str, str]:
         stdout, stderr = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+        with contextlib.ExitStack() as context:
+            if args and args[0] == "plan":
+                context.enter_context(
+                    patch(
+                        "review_sensei.cli.default_registry", side_effect=AssertionError
+                    )
+                )
+            context.enter_context(contextlib.redirect_stdout(stdout))
+            context.enter_context(contextlib.redirect_stderr(stderr))
             rc = main(list(args))
         return rc, stdout.getvalue(), stderr.getvalue()
 
@@ -111,8 +114,6 @@ class PlanDiffInventoryTests(unittest.TestCase):
         planned = json.loads(self.plan()[1])
         fixture = self.root / "response.json"
         fixture.write_bytes(b'{"summary":"Synthetic review","comments":[]}\n')
-        # Restore the registry for the fixture backend only; network stays disabled.
-        self.stop_registry_probe()
         rc, out, err = self.run_cli(
             "--diff",
             str(self.diff),
@@ -154,6 +155,14 @@ class PlanDiffInventoryTests(unittest.TestCase):
                 "rename or copy",
             ),
             (
+                "copy plus text",
+                "diff --git a/old.txt b/new.txt\n"
+                "similarity index 82%\ncopy from old.txt\ncopy to new.txt\n"
+                "index 1111111..2222222 100644\n--- a/old.txt\n+++ b/new.txt\n"
+                "@@ -1 +1 @@\n-old\n+new\n",
+                "rename or copy",
+            ),
+            (
                 "metadata-only",
                 "diff --git a/tool b/tool\nold mode 100644\nnew mode 100755\n",
                 "text hunks",
@@ -168,9 +177,7 @@ class PlanDiffInventoryTests(unittest.TestCase):
             ),
             (
                 "symlink",
-                ONE.replace(
-                    "--- a/notes.txt", "index 1111111..2222222 120000\n--- a/notes.txt"
-                ),
+                ONE.replace("100644", "120000"),
                 "regular files",
             ),
             ("duplicate", ONE + ONE, "unique file records"),
@@ -180,13 +187,72 @@ class PlanDiffInventoryTests(unittest.TestCase):
                 # A supported sibling must not turn an unreadable diff into
                 # an apparently complete inventory.
                 self.diff.write_bytes(
-                    diff.encode()
+                    diff.encode("utf-8")
                     if problem == "duplicate"
-                    else (ONE.replace("notes.txt", "other.txt") + diff).encode()
+                    else (ONE.replace("notes.txt", "other.txt") + diff).encode("utf-8")
                 )
                 rc, out, err = self.plan()
                 self.assertEqual((rc, out), (2, ""))
                 self.assertIn(diagnostic, err)
+
+    def test_inventory_requires_a_regular_mode_witness_for_each_file(self) -> None:
+        index = "index 1111111..2222222 100644\n"
+        no_mode = ONE.replace(index, "")
+        for problem, diff in (
+            ("missing index", no_mode),
+            ("index without mode", ONE.replace(" 100644", "")),
+            ("plain unified diff", no_mode.partition("\n")[2]),
+            ("mode-like source line", no_mode.replace("green\n", index)),
+            (
+                "addition without file mode",
+                "diff --git a/notes.txt b/notes.txt\nindex 0000000..2222222\n"
+                "--- /dev/null\n+++ b/notes.txt\n@@ -0,0 +1 @@\n+green\n",
+            ),
+            (
+                "deletion without file mode",
+                "diff --git a/notes.txt b/notes.txt\nindex 1111111..0000000\n"
+                "--- a/notes.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-red\n",
+            ),
+        ):
+            with self.subTest(problem=problem):
+                self.diff.write_bytes(diff.encode("utf-8"))
+                rc, out, err = self.plan()
+                self.assertEqual((rc, out), (2, ""))
+                self.assertIn("requires explicit regular file mode metadata", err)
+                rc, ordinary, err = self.plan(inventory=False)
+                self.assertEqual((rc, err), (0, ""))
+                self.assertEqual(json.loads(ordinary)["diff"]["status"], "ready")
+
+        # A mode on a different file must not validate the mode-less record.
+        self.diff.write_bytes(
+            (ONE.replace("notes.txt", "sibling.txt") + no_mode).encode("utf-8")
+        )
+        rc, out, err = self.plan()
+        self.assertEqual((rc, out), (2, ""))
+        self.assertIn("requires explicit regular file mode metadata", err)
+
+    def test_inventory_refuses_conflicting_mode_declarations(self) -> None:
+        index = "index 1111111..2222222 100644\n"
+        for diff in (
+            ONE.replace(index, "new file mode 100644\n" + index),
+            ONE.replace(index, index + index),
+            ONE.replace(index, "deleted file mode 100644\n" + index),
+        ):
+            with self.subTest(diff=diff):
+                self.diff.write_bytes(diff.encode("utf-8"))
+                rc, out, err = self.plan()
+                self.assertEqual((rc, out), (2, ""))
+                self.assertIn("ambiguous file mode metadata", err)
+
+    def test_inventory_accepts_verified_git_executable_modes(self) -> None:
+        source = self.diff.read_bytes().replace(b"100644", b"100755")
+        self.diff.write_bytes(source)
+        rc, out, err = self.plan()
+        self.assertEqual((rc, err), (0, ""))
+        inventory = json.loads(out)
+        validate_public_document(inventory, "diff-inventory")
+        self.assertEqual(inventory["diff_sha256"], hashlib.sha256(source).hexdigest())
+        self.assertEqual(inventory["hunks"], json.loads(GOLDEN.read_text())["hunks"])
 
     def test_opt_in_requires_diff_and_json_and_is_bounded_before_writing(self) -> None:
         for args in (["--json"], ["--diff", str(self.diff)]):
@@ -222,6 +288,14 @@ class PlanDiffInventoryTests(unittest.TestCase):
             self.assertEqual(self.plan(inventory=False), published)
 
     def test_inventory_refuses_invalid_utf8_or_more_than_one_mebibyte(self) -> None:
+        self.assertEqual(DEFAULT_REVIEW_LIMITS.max_diff_bytes, 1 << 20)
+        self.assertEqual(
+            min(
+                DEFAULT_REVIEW_LIMITS.max_diff_bytes,
+                DEFAULT_REVIEW_LIMITS.max_result_bytes,
+            ),
+            1 << 20,
+        )
         for raw in (self.diff.read_bytes() + b"\xff", b"x" * (1048576 + 1)):
             self.diff.write_bytes(raw)
             rc, out, err = self.plan()

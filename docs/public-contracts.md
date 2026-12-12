@@ -951,9 +951,13 @@ This mode takes only `--diff` and `--json`. It does not load review configuratio
 provider settings, or the session ledger. It emits no patch text, makes no
 provider calls, and does not write to GitHub. It refuses malformed or incomplete
 inventories, binary, rename/copy, non-regular and mode changes, records without
-text hunks, and inputs or outputs beyond 1 MiB. A refusal exits 2 without
-emitting a partial inventory. The ordinary plan output and all review behavior
-are unchanged.
+text hunks, and inputs or outputs beyond 1 MiB. Each file must declare its
+regular Git mode (`100644` or `100755`): on the `index` line for a modification,
+or on the matching `new file mode` or `deleted file mode` header. A mode-less
+patch cannot establish file type and is refused, even if its text hunks parse.
+A refusal exits 2 without emitting a partial inventory. Ordinary plan still
+accepts plain unified diffs, and ordinary plan output and review behavior are
+unchanged.
 
 Doctor and plan also report the resolved review-convergence policy
 (`merge-focused` by default via `REVIEWSENSEI_REVIEW_MODE` / `--review-mode`).
