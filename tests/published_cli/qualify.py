@@ -125,6 +125,7 @@ def cases(
     max_provider_calls_ceiling: int,
     review_deadline_default: int,
     review_deadline_ceiling: int,
+    primary_output_attempts: int,
 ):
     out = []
 
@@ -413,7 +414,7 @@ def cases(
             "retries",
             response_raw=raw,
             expected=2,
-            expect_max_calls=3,
+            expect_max_calls=primary_output_attempts,
         )
     for option in [
         "timeout-seconds",
@@ -1044,6 +1045,7 @@ def main():
         max_provider_calls_ceiling=resources.provider_calls_ceiling,
         review_deadline_default=resources.deadline_default_seconds,
         review_deadline_ceiling=resources.deadline_ceiling_seconds,
+        primary_output_attempts=resources.primary_output_attempts,
     )
     selected = [
         c

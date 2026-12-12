@@ -10,6 +10,7 @@ from review_sensei.decision_provider import sha256
 from review_sensei.errors import ReviewInputError
 from review_sensei.hunk_subdivision import MAX_HUNK_SEGMENTS
 from review_sensei.outcomes import RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING
+from review_sensei.validation import MAX_PROVIDER_CALL_RESERVE
 
 if TYPE_CHECKING:
     from review_sensei.outcomes import ResourceBudgetTracker
@@ -90,12 +91,17 @@ class BatchUsage:
     decision_api_calls: int | None = None
 
     def __post_init__(self) -> None:
+        # This is the representation ceiling. Replay also checks the immutable
+        # plan's own allowance, which may have a smaller reserve or none at all.
+        ceiling = RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING
+        if self.decision_api_calls is not None:
+            ceiling += MAX_PROVIDER_CALL_RESERVE
         if (
             any(
                 type(n) is not int or not 0 <= n < 2**32
                 for n in self.to_document().values()
             )
-            or not 0 <= self.metered_calls <= RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING
+            or not 0 <= self.metered_calls <= ceiling
             or self.subdivisions >= MAX_HUNK_SEGMENTS
             or self.structural_retries > self.metered_calls
             or self.transport_retries > self.metered_calls

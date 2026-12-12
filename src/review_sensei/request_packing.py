@@ -387,6 +387,7 @@ def dispatch_primary(
     require_wire: bool = False,
     plan: PlannedRequest | None = None,
     legacy_callback: bool = False,
+    structural_retry: bool = False,
 ) -> ProviderResponse:
     """Meter a completed inline response or conservatively retain unknown usage."""
     window = tracker.input_window(request.max_prompt_bytes)
@@ -423,6 +424,8 @@ def dispatch_primary(
         tracker.record_packed_request(
             plan.source_bytes, plan.input_bytes if plan.wire is not None else None
         )
+        if structural_retry:
+            tracker.structural_retries += 1
         tracker.response_bytes_reserved += request.max_response_bytes
     try:
         response = complete_primary(provider, request, plan, tracker.remaining_seconds)

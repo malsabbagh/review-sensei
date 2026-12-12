@@ -216,7 +216,8 @@ class ProviderDeadlineContractTests(unittest.TestCase):
                 self.assert_pending(run, mode, "provider_call_limit")
                 self.assertEqual(len(requests), 1)
                 self.assertEqual(run.outcome.provider_calls, len(requests))
-                self.assertEqual(run.outcome.retry_attempts, 1)
+                # The failed dispatch is paid. No retry can start or consume backoff.
+                self.assertEqual(run.outcome.retry_attempts, 0)
                 self.assertEqual(run.outcome.structural_retries, 0)
 
     def test_shorter_transport_timeout_keeps_retry_diagnostic(self):

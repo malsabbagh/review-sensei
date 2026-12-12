@@ -28,8 +28,9 @@ for review alone. The Gemini backend sends the existing text prompt to
 `POST /v1beta/models/{model}:generateContent` with the run's output cap and
 requests JSON for stages that expect JSON. The adapter accepts a single finished
 text candidate, drops thought parts, and passes the visible text to the engine's
-usual result and location validators. The engine can use its existing bounded
-repair call on the same reviewer for malformed review JSON. Use a bare model ID
+usual result and location validators. For malformed review JSON, the engine
+can ask the same reviewer for up to three corrections within the original
+budgets. Use a bare model ID
 compatible with `generateContent`. [Google's generation reference](https://aistudio.google.com/api-reference/generate-content)
 and [Gemini 3.8 Flash model card](https://aistudio.google.com/docs/models/gemini-3.8-flash).
 

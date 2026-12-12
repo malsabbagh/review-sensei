@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -156,6 +157,56 @@ class WorkRecoveryTests(unittest.TestCase):
                     ),
                 )
             self.assertEqual(provider.calls, 2)
+
+    def test_discovery_restart_retains_three_output_corrections(self):
+        bundle, requirements, resource, budgets, render = (
+            test_review_work.SharedWorkTests().fixture()
+        )
+        resource = replace(resource, max_provider_calls=5)
+        budgets = replace(budgets, resource_budget=resource, batch_diff_bytes=2048)
+        plan = plan_work(
+            "discovery",
+            bundle,
+            requirements[:1],
+            budgets=budgets,
+            render=render,
+            authority_digest="e" * 64,
+        )
+        provider = Provider()
+
+        def validate(response, batch):
+            if provider.calls <= 3:
+                raise ValueError("synthetic malformed response")
+            return response.text
+
+        with tempfile.TemporaryDirectory() as root:
+            for _ in range(2):
+                tracker = ResourceBudgetTracker(resource)
+                result = execute_plan(
+                    plan,
+                    provider=provider,
+                    render=render,
+                    validate=validate,
+                    tracker=tracker,
+                    budgets=budgets,
+                    primary_output_retries=True,
+                    correction="Return one complete JSON object.",
+                    recovery=WorkRecoveryStore(
+                        Path(root),
+                        key=b"k" * 32,
+                        artifacts="diagnostics",
+                        now=lambda: NOW,
+                    ),
+                    encode_recovery=lambda value: {"text": value},
+                    decode_recovery=lambda value, batch: value["text"],
+                    revalidate_cached=lambda value, batch: value == "{}",
+                )
+                self.assertEqual(result.pending, ())
+                self.assertEqual(len(result.completed), 1)
+                self.assertEqual(
+                    (tracker.provider_calls, tracker.structural_retries), (4, 3)
+                )
+                self.assertEqual(provider.calls, 4)
 
     def test_restart_does_not_retry_a_terminal_semantic_rejection(self):
         plan, resource, budgets, render = self.fixture()

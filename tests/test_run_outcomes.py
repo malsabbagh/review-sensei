@@ -251,6 +251,8 @@ class RunOutcomeWiringTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
             [
                 ReviewFormatError("first bad output"),
                 ReviewFormatError("second bad output"),
+                ReviewFormatError("third bad output"),
+                ReviewFormatError("fourth bad output"),
                 '{"summary":"Too late.","comments":[]}',
             ]
         )
@@ -258,9 +260,9 @@ class RunOutcomeWiringTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
         self.assertEqual(run.outcome.status, "provider_failed")
         self.assertEqual(run.outcome.diagnostic, "invalid_provider_output")
         self.assertEqual(run.outcome.stage_summary["Default Review Stage"], "failed")
-        self.assertEqual(run.outcome.provider_calls, 2)
+        self.assertEqual(run.outcome.provider_calls, 4)
         self.assertEqual(run.outcome.retry_attempts, 0)
-        self.assertEqual(run.outcome.structural_retries, 1)
+        self.assertEqual(run.outcome.structural_retries, 3)
         self.assertIsInstance(run.error, ReviewFormatError)
         self.assertEqual(len(provider.responses), 1)
 
@@ -282,17 +284,14 @@ class RunOutcomeWiringTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                 self.assertEqual(run.outcome.structural_retries, 1)
 
         exhausted = SequenceProvider(
-            [
-                ReviewInputError("provider response must be non-empty"),
-                ReviewInputError("provider response must be non-empty"),
-            ]
+            [ReviewInputError("provider response must be non-empty") for _ in range(4)]
         )
         run = ReviewService(exhausted).run(ReviewRequest(diff=DIFF))
         self.assertEqual(run.outcome.status, "provider_failed")
         self.assertEqual(run.outcome.diagnostic, "invalid_provider_output")
         self.assertEqual(run.outcome.stage_summary["Default Review Stage"], "failed")
-        self.assertEqual(run.outcome.provider_calls, 2)
-        self.assertEqual(run.outcome.structural_retries, 1)
+        self.assertEqual(run.outcome.provider_calls, 4)
+        self.assertEqual(run.outcome.structural_retries, 3)
         self.assertIsInstance(run.error, ReviewFormatError)
 
     def test_empty_or_missing_response_text_retries_structurally(self):
@@ -330,16 +329,13 @@ class RunOutcomeWiringTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                 self.assertEqual(run.outcome.structural_retries, 1)
 
         exhausted = DuckResponseProvider(
-            [
-                SimpleNamespace(text="", provider="duck", model="duck-model"),
-                SimpleNamespace(text="", provider="duck", model="duck-model"),
-            ]
+            [SimpleNamespace(text="", provider="duck", model="duck-model")] * 4
         )
         run = ReviewService(exhausted).run(ReviewRequest(diff=DIFF))
         self.assertEqual(run.outcome.status, "provider_failed")
         self.assertEqual(run.outcome.diagnostic, "invalid_provider_output")
-        self.assertEqual(run.outcome.provider_calls, 2)
-        self.assertEqual(run.outcome.structural_retries, 1)
+        self.assertEqual(run.outcome.provider_calls, 4)
+        self.assertEqual(run.outcome.structural_retries, 3)
 
     def test_non_output_provider_input_error_does_not_retry(self):
         provider = SequenceProvider(
@@ -358,8 +354,8 @@ class RunOutcomeWiringTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
         clock = Clock()
         provider = SequenceProvider(
             [
-                ProviderError("rate limited", transient=True, retry_after_seconds=0.25),
                 ReviewFormatError("malformed json"),
+                ProviderError("rate limited", transient=True, retry_after_seconds=0.25),
                 '{"summary":"Recovered.","comments":[]}',
             ]
         )
@@ -372,6 +368,7 @@ class RunOutcomeWiringTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
         self.assertEqual(run.outcome.provider_calls, 3)
         self.assertEqual(run.outcome.retry_attempts, 1)
         self.assertEqual(run.outcome.structural_retries, 1)
+        self.assertEqual(provider.requests[1].prompt, provider.requests[2].prompt)
         self.assertEqual(clock.sleeps, [0.25])
 
     def test_provider_format_error_after_deadline_reports_deadline_exceeded(self):
@@ -396,14 +393,63 @@ class RunOutcomeWiringTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
         self.assertEqual(run.outcome.structural_retries, 0)
 
     def test_structural_retries_respect_budget_retry_ceiling(self):
-        provider = SequenceProvider(["not-json", "still-not-json"])
-        run = ReviewService(
-            provider,
-            budget=ResourceBudget.create(max_retry_attempts=0),
-        ).run(ReviewRequest(diff=DIFF))
-        self.assertEqual(run.outcome.status, "provider_failed")
-        self.assertEqual(run.outcome.structural_retries, 0)
-        self.assertEqual(run.outcome.provider_calls, 1)
+        for limit in (0, 1):
+            with self.subTest(limit=limit):
+                provider = SequenceProvider(["not-json"] * 4)
+                run = ReviewService(
+                    provider,
+                    budget=ResourceBudget.create(max_retry_attempts=limit),
+                ).run(ReviewRequest(diff=DIFF))
+                self.assertEqual(run.outcome.status, "provider_failed")
+                self.assertEqual(run.outcome.structural_retries, limit)
+                self.assertEqual(run.outcome.provider_calls, limit + 1)
+                self.assertEqual(len(provider.requests), limit + 1)
+
+    def test_third_correction_can_complete_without_replaying_invalid_responses(self):
+        invalid = [f"invalid output {i}" for i in range(3)]
+        provider = SequenceProvider([*invalid, '{"summary":"Valid.","comments":[]}'])
+        run = ReviewService(provider).run(ReviewRequest(diff=DIFF))
+        self.assertEqual(run.outcome.status, "reviewed")
+        self.assertEqual(run.result.summary, "Valid.")
+        self.assertEqual(run.outcome.provider_calls, 4)
+        self.assertEqual(run.outcome.structural_retries, 3)
+        corrections = [request.prompt for request in provider.requests[1:]]
+        self.assertEqual(corrections, [corrections[0]] * 3)
+        self.assertTrue(corrections[0].startswith(provider.requests[0].prompt))
+        self.assertEqual(corrections[0].count("<review-output-correction>"), 1)
+        for response in invalid:
+            self.assertNotIn(response, corrections[0])
+
+    def test_primary_corrections_are_shared_across_stages(self):
+        stages = [
+            Stage(name=name, prompt_template="{diff}", outputs=("summary",))
+            for name in ("one", "two")
+        ]
+        provider = SequenceProvider(
+            ["{", "{", '{"summary":"First."}', "{", "{", '{"summary":"Too late."}']
+        )
+        run = ReviewService(provider, stages=stages).run(ReviewRequest(diff=DIFF))
+        self.assertEqual(
+            run.outcome.stage_summary, {"one": "complete", "two": "failed"}
+        )
+        self.assertEqual(run.outcome.diagnostic, "invalid_provider_output")
+        self.assertEqual(run.outcome.provider_calls, 5)
+        self.assertEqual(run.outcome.structural_retries, 3)
+        self.assertEqual(len(provider.responses), 1)
+        self.assertIsNone(run.result)
+
+    def test_undispatched_corrections_do_not_consume_retries(self):
+        for calls in (1, 2, 3):
+            with self.subTest(calls=calls):
+                provider = SequenceProvider(["{"] * 4)
+                run = ReviewService(provider).run(
+                    ReviewRequest(diff=DIFF),
+                    budget=ResourceBudget.create(max_provider_calls=calls),
+                )
+                self.assertEqual(run.outcome.diagnostic, "provider_call_limit")
+                self.assertEqual(run.outcome.provider_calls, calls)
+                self.assertEqual(run.outcome.structural_retries, calls - 1)
+                self.assertEqual(len(provider.requests), calls)
 
     def test_load_recovery_artifact_rejects_directory_path(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -447,14 +493,14 @@ class RunOutcomeWiringTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
         self.assertIn("Recovered.", run.result.summary)
 
     def test_structural_retry_exhaustion_returns_provider_failed(self):
-        provider = SequenceProvider(["not-json", "still-not-json"])
+        provider = SequenceProvider(["not-json"] * 4)
         run = ReviewService(provider).run(ReviewRequest(diff=DIFF))
         self.assertEqual(run.outcome.status, "provider_failed")
         self.assertEqual(run.outcome.diagnostic, "invalid_provider_output")
         self.assertEqual(run.outcome.stage_summary["Default Review Stage"], "failed")
-        self.assertEqual(run.outcome.provider_calls, 2)
+        self.assertEqual(run.outcome.provider_calls, 4)
         self.assertEqual(run.outcome.retry_attempts, 0)
-        self.assertEqual(run.outcome.structural_retries, 1)
+        self.assertEqual(run.outcome.structural_retries, 3)
 
     def test_transport_retry_exhaustion_reports_budget_exhausted(self):
         provider = SequenceProvider(

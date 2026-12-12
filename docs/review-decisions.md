@@ -101,6 +101,11 @@ per allotted Decision call, bounded by the whole-review deadline.
 | 16 | 8 | 60 seconds |
 | 64 (ceiling) | 8 | 60 seconds |
 
+A trusted repository can add a [hosted primary call reserve](shared-review-work.md#optional-hosted-call-reserve).
+The reserve leaves the Decision defaults above and the aggregate input budget
+unchanged. An LLM verifier spends primary calls even when a Decision request
+triggered it.
+
 Discovery, targeted follow-ups, retries, and any verification that calls the
 LLM all draw from the same LLM quota. Actual Decision API requests do not
 consume that quota and have no separate review-wide call cap. This applies

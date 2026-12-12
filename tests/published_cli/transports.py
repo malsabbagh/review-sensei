@@ -11,20 +11,22 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-
-from qualify import CLEAN, PATCH, Runner
+from runpy import run_path
 
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--expected-version", required=True)
+    contracts = run_path(
+        str(Path(__file__).resolve().parents[2] / "scripts/qualify_published_cli.py")
+    )
+    contracts["add_resource_contract_arguments"](p)
     p.add_argument("--report", type=Path, required=True)
     p.add_argument("--native-executable", type=Path)
     a = p.parse_args()
     a.case_timeout = 15
-    import importlib.metadata
+    resources = contracts["require_installed_review_resources"](p, a)
+    from qualify import CLEAN, PATCH, Runner
 
-    assert importlib.metadata.version("review-sensei") == a.expected_version
     runner = Runner(a)
     rows = []
     state = {"responses": [], "requests": [], "delay": 0}
@@ -74,7 +76,13 @@ def main():
         specs = [
             ("clean", [{}], 0, 1, {}),
             ("structural-correction", [{"text": "{"}, {}], 0, 2, {}),
-            ("structural-exhaustion", [{"text": "{"}], 2, 2, {}),
+            (
+                "structural-exhaustion",
+                [{"text": "{"}],
+                2,
+                resources.primary_output_attempts,
+                {},
+            ),
             ("transient-then-clean", [{"http": 429}, {}], 0, 2, {}),
             ("transient-exhaustion", [{"http": 503}], 2, 3, {}),
             ("nontransient", [{"http": 400}], 2, 1, {}),
@@ -95,7 +103,7 @@ def main():
                 "unified-call-cap-two",
                 [{"http": 503}],
                 2,
-                1,
+                resources.unified_503_attempts_at_cap_two,
                 {
                     "advanced.review_work.mode": "unified",
                     "advanced.resources.max_provider_calls": 2,

@@ -47,13 +47,14 @@ class ReviewResourceContract(NamedTuple):
     provider_calls_ceiling: int
     deadline_default_seconds: int
     deadline_ceiling_seconds: int
+    primary_output_attempts: int
+    unified_503_attempts_at_cap_two: int
 
 
-_ORIGINAL_RELEASE = ReviewResourceContract(32, 120, 600)
+_ORIGINAL_RELEASE = ReviewResourceContract(32, 120, 600, 2, 1)
+_CURRENT_SOURCE = ReviewResourceContract(64, 600, 1800, 4, 2)
 _CURRENT_RESOURCE_PROFILES = {
-    b"review-resource-profile:v1:deadline-1800\n": ReviewResourceContract(
-        64, 600, 1800
-    ),
+    b"review-resource-profile:v1:deadline-1800\n": _CURRENT_SOURCE,
 }
 # Independent expectations from the named release artifacts and called source.
 # Add an explicit entry when qualifying another artifact; do not extrapolate.
@@ -62,10 +63,10 @@ REVIEW_RESOURCE_CONTRACTS = {
         HISTORICAL_PAIR[0]: _ORIGINAL_RELEASE,
         "0.8.14": _ORIGINAL_RELEASE,
         "0.9.0": _ORIGINAL_RELEASE,
-        "0.9.3": ReviewResourceContract(64, 120, 600),
+        "0.9.3": ReviewResourceContract(64, 120, 600, 2, 1),
     },
-    CALLED_SOURCE: {"0.9.3": ReviewResourceContract(64, 600, 1800)},
-    SIGNED_V6_BASELINE: {"0.9.3": ReviewResourceContract(64, 600, 900)},
+    CALLED_SOURCE: {"0.9.3": _CURRENT_SOURCE},
+    SIGNED_V6_BASELINE: {"0.9.3": ReviewResourceContract(64, 600, 900, 2, 1)},
     STABLE_PUBLISHED: {},
 }
 
@@ -155,8 +156,9 @@ def require_installed_review_resources(parser, args):
 
 
 def deadline_suite_options(suite, *, wheel_source):
-    # Only these suites assert whole-review deadlines, including the historical lane.
-    if suite in {"qualify", "seam_boundaries"}:
+    # Bind deadline and retry probes to the selected artifact, including
+    # historical wheels that share a version with a newer source build.
+    if suite in {"qualify", "seam_boundaries", "transports"}:
         return ["--wheel-source", wheel_source]
     return []
 

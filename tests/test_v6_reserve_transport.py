@@ -1,0 +1,167 @@
+"""Exercise hosted call accounting through an offline, HTTP-shaped transport."""
+
+import io
+import json
+import unittest
+from dataclasses import replace
+from urllib.error import HTTPError
+
+from review_sensei_github.v6_recovery_ledger import (
+    BatchAttemptRecord,
+    BatchOutputRecord,
+)
+
+from review_sensei.budgets import ReviewWorkBudgets
+from review_sensei.execution import execute_call
+from review_sensei.models import ProviderRequest
+from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
+from review_sensei.providers.openai_compatible import OpenAICompatibleProvider
+from tests import test_v6_primary_call_budget as pilot
+from tests.provider_common_flow_contract import assert_transport_admission
+
+
+class ReserveTransportTests(unittest.TestCase):
+    def _run(self, statuses, *, reserve, retry_after=0):
+        harness = pilot.PrimaryCallBudgetTests()
+        config, _, decision = harness._prepare([0], cap=1)
+        context = config.fresh_analysis_context_loader()
+        requests, messages = [], []
+
+        def open_fixture(request, **_):
+            assert_transport_admission(request)
+            requests.append(request.data)
+            status = statuses[len(requests) - 1]
+            if status is None:
+                raise TimeoutError("lost response")
+            if status != 200:
+                raise HTTPError(
+                    request.full_url,
+                    status,
+                    "synthetic rejection",
+                    {"Retry-After": str(retry_after)},
+                    None,
+                )
+            return io.BytesIO(
+                json.dumps(
+                    {
+                        "model": "gpt-4o-mini",
+                        "choices": [
+                            {
+                                "finish_reason": "stop",
+                                "message": {
+                                    "content": '{"summary":"Reviewed","comments":[]}'
+                                },
+                            }
+                        ],
+                    }
+                ).encode()
+            )
+
+        provider = OpenAICompatibleProvider(api_key="fixture", opener=open_fixture)
+        context.service.provider = provider
+        context = replace(
+            context,
+            provider_name=provider.name,
+            model_name=provider.model,
+            provider_call_reserve=reserve,
+            review_deadline_seconds=20,
+        )
+        config = replace(
+            config,
+            fresh_analysis_context_loader=lambda: context,
+            step_summary_sink=messages.append,
+        )
+        result = harness.fixture.run_pilot(config)
+        self.assertEqual(len(requests), len(statuses))
+        self.assertFalse(decision.requests)
+        self.assertEqual(result.operation_model_calls_total, len(requests))
+        record = (
+            BatchOutputRecord if result.status == "completed" else BatchAttemptRecord
+        )
+        ((output, _),) = harness.fixture.checkpoints(record)
+        usage = output.accounting.usage
+        self.assertEqual(usage.metered_calls, len(requests))
+        self.assertEqual(usage.input_bytes, sum(map(len, requests)))
+        warnings = [m for m in messages if "Provider call reserve" in m]
+        if len(requests) > 1:
+            self.assertEqual(len(warnings), 1)
+            self.assertIn(
+                f"used {len(requests) - 1} of {reserve} extra primary calls",
+                warnings[0],
+            )
+        else:
+            self.assertFalse(warnings)
+        if result.status != "completed":
+            self.assertFalse(harness.fixture.pr.reviews)
+        return result, usage
+
+    def test_transient_rejection_costs_one_call_and_retry_uses_reserve(self):
+        for status in (429, 503):
+            with self.subTest(status=status):
+                result, usage = self._run([status, 200], reserve=1)
+                self.assertEqual(result.status, "completed", result.diagnostic)
+                self.assertEqual(usage.transport_retries, 1)
+                self.assertEqual(usage.output_reserved, 0)
+
+    def test_call_limit_retry_limit_and_deadline_are_independent(self):
+        for statuses, reserve, delay, reason, retries in (
+            ([429], 0, 0, "provider_call_limit", 0),
+            ([429, 429], 1, 0, "provider_call_limit", 1),
+            ([503, 503, 503], 32, 0, "transport_retry_exhausted", 2),
+            ([429], 32, 300, "deadline_exceeded", 0),
+            ([400], 32, 0, "provider_failed", 0),
+        ):
+            with self.subTest(statuses=statuses, reason=reason):
+                result, usage = self._run(statuses, reserve=reserve, retry_after=delay)
+                self.assertEqual(result.diagnostic, f"v6_batch_unverified:{reason}")
+                self.assertEqual(usage.transport_retries, retries)
+
+    def test_retry_must_fit_remaining_serialized_input_before_backoff(self):
+        request = ProviderRequest(prompt="Synthetic review", max_response_bytes=256)
+        resource = ResourceBudget.create(max_provider_calls=2)
+
+        def reject(req, **_):
+            assert_transport_admission(req)
+            bodies.append(req.data)
+            raise HTTPError(req.full_url, 429, "busy", {"Retry-After": "5"}, None)
+
+        provider = OpenAICompatibleProvider(api_key="fixture", opener=reject)
+        body = provider.encode_request(request).body
+        for shortfall in (1, 0):
+            with self.subTest(shortfall=shortfall):
+                bodies, waits = [], []
+                tracker = ResourceBudgetTracker(
+                    resource, monotonic=lambda: 0.0, sleeper=waits.append
+                )
+                budgets = ReviewWorkBudgets(
+                    mode="unified",
+                    max_total_prompt_bytes=2 * len(body) - shortfall,
+                ).effective(limits=request.limits, resource=resource, mode="discovery")
+                result = execute_call(
+                    request,
+                    provider=provider,
+                    validate=lambda response: response.text,
+                    tracker=tracker,
+                    budgets=budgets,
+                )
+                self.assertEqual(
+                    result.diagnostic,
+                    "prompt_budget" if shortfall else "provider_call_limit",
+                )
+                self.assertEqual(bodies, [body] * (2 - shortfall))
+                self.assertEqual(tracker.charged_input_bytes, sum(map(len, bodies)))
+                self.assertEqual(waits, [] if shortfall else [5.0])
+                self.assertEqual(tracker.transport_retries, 1 - shortfall)
+
+    def test_backoff_cannot_consume_the_entire_remaining_deadline(self):
+        tracker = ResourceBudgetTracker(
+            ResourceBudget.create(timeout_ms=5000), monotonic=lambda: 0.0
+        )
+        self.assertIsNone(tracker.admit_transport_retry(4.999))
+        self.assertEqual(tracker.admit_transport_retry(5.0), "deadline_exceeded")
+
+    def test_lost_response_retains_unknown_output_even_with_full_reserve(self):
+        result, usage = self._run([None], reserve=32)
+        self.assertEqual(result.diagnostic, "v6_batch_unverified:output_budget")
+        self.assertGreater(usage.output_reserved, 0)
+        self.assertEqual(usage.transport_retries, 0)

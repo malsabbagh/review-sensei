@@ -45,13 +45,16 @@ class ProseJsonRecoveryTests(unittest.TestCase):
         ).run(ReviewRequest(diff=DIFF))
 
     def test_multiple_json_documents_are_not_extracted_as_complete_review(self):
-        provider = SequenceProvider(PROSE, PROSE)
+        provider = SequenceProvider(*([PROSE] * 4))
         run = self.run_review(provider)
-        self.assertEqual(len(provider.requests), 2)
+        self.assertEqual(len(provider.requests), 4)
+        self.assertEqual(run.outcome.structural_retries, 3)
         self.assertEqual(run.outcome.status, "partial")
         self.assertFalse(run.result.coverage.fully_reviewed)
         self.assertNotIn("final interpretation", run.result.summary)
-        self.assertNotIn(PROSE, provider.requests[1].prompt)
+        corrections = [request.prompt for request in provider.requests[1:]]
+        self.assertEqual(len(set(corrections)), 1)
+        self.assertNotIn(PROSE, corrections[0])
 
     def test_fresh_valid_correction_can_complete_without_reusing_draft(self):
         corrected = json.dumps({"summary": "Fresh validated review.", "comments": []})

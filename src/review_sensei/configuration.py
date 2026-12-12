@@ -64,6 +64,7 @@ from .providers.openrouter import (
 )
 from .validation import (
     DEFAULT_TOTAL_WORK_MAX_PROVIDER_CALLS,
+    MAX_PROVIDER_CALL_RESERVE,
     TOTAL_WORK_MAX_PROVIDER_CALLS_CEILING,
     read_bounded_utf8,
 )
@@ -164,7 +165,12 @@ SUPPLEMENTAL_DOCUMENTS_FIELDS = (
 SUPPLEMENTAL_GUIDANCE_PATHS_CEILING = 64
 EGRESS_FIELDS = ("allow_data_egress",)
 LARGE_CHANGE_FIELDS = ("orchestrate",)
-RESOURCE_FIELDS = ("timeout_seconds", "max_provider_calls", "review_deadline_seconds")
+RESOURCE_FIELDS = (
+    "timeout_seconds",
+    "max_provider_calls",
+    "review_deadline_seconds",
+    "provider_call_reserve",
+)
 REVIEW_WORK_FIELDS = (
     "mode",
     "batch_diff_bytes",
@@ -481,6 +487,8 @@ class ResourceSection:
     timeout_seconds: float | None = None
     max_provider_calls: int | None = None
     review_deadline_seconds: int | None = None
+    # Only hosted plans with separate primary-call accounting may use this.
+    provider_call_reserve: int = 0
 
 
 @dataclass(frozen=True)
@@ -1678,6 +1686,14 @@ def _build_resources(
             ceiling=TOTAL_WORK_MAX_PROVIDER_CALLS_CEILING,
             fail=fail,
         )
+    reserve = mapping.get("provider_call_reserve")
+    if reserve is None:
+        reserve = 0
+    if type(reserve) is not int or not 0 <= reserve <= MAX_PROVIDER_CALL_RESERVE:
+        raise fail(
+            "advanced.resources.provider_call_reserve",
+            f"must be an integer from 0 to {MAX_PROVIDER_CALL_RESERVE}",
+        )
     review_deadline_seconds: int | None = None
     if mapping.get("review_deadline_seconds") is not None:
         review_deadline_seconds = _positive_int_field(
@@ -1691,6 +1707,7 @@ def _build_resources(
         timeout_seconds=timeout_seconds,
         max_provider_calls=max_provider_calls,
         review_deadline_seconds=review_deadline_seconds,
+        provider_call_reserve=reserve,
     )
 
 
@@ -3191,6 +3208,12 @@ def _advanced_rows(configuration: ProductConfiguration) -> list[str]:
         rows.append(
             f"resources.max_provider_calls: {advanced.resources.max_provider_calls}"
         )
+    if advanced.resources.provider_call_reserve or configuration.is_declared(
+        "advanced.resources.provider_call_reserve"
+    ):
+        rows.append(
+            f"resources.provider_call_reserve: {advanced.resources.provider_call_reserve}"
+        )
     if advanced.resources.review_deadline_seconds is not None:
         rows.append(
             "resources.review_deadline_seconds: "
@@ -3244,6 +3267,7 @@ _DEFAULT_FIELD_VALUES: Mapping[str, Any] = {
     "advanced.large_changes.orchestrate": False,
     "advanced.resources.timeout_seconds": ("packaged default for the selected backend"),
     "advanced.resources.max_provider_calls": DEFAULT_TOTAL_WORK_MAX_PROVIDER_CALLS,
+    "advanced.resources.provider_call_reserve": 0,
     "advanced.resources.review_deadline_seconds": (
         DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS // 1000
     ),

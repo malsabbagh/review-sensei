@@ -22,6 +22,7 @@ from typing import Any, TypeAlias
 from review_sensei.errors import ReviewInputError
 from review_sensei.outcomes import RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING
 from review_sensei.review_decision_receipt import canonical_decision_receipt
+from review_sensei.validation import MAX_PROVIDER_CALL_RESERVE
 
 from .v6_batch_usage import BatchAccounting
 
@@ -772,6 +773,23 @@ class ResultManifestRecord:
             _require_sha256_64(self.artifact_cache_sha256, name="artifact_cache_sha256")
 
 
+def _validate_plan_call_budget(plan: BatchPlanRecord | BatchPlanManifestRecord) -> None:
+    _require_strict_int(plan.max_provider_calls, name="max_provider_calls", minimum=1)
+    _require_strict_int(plan.provider_call_reserve, name="provider_call_reserve")
+    if (
+        type(plan.primary_call_budget) is not bool
+        or (
+            plan.primary_call_budget
+            and plan.max_provider_calls > RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING
+        )
+        or plan.provider_call_reserve > MAX_PROVIDER_CALL_RESERVE
+        or (plan.provider_call_reserve and not plan.primary_call_budget)
+    ):
+        raise ReviewInputError(
+            "invalid primary call budget", diagnostic="v6_invalid_ledger_field"
+        )
+
+
 @dataclass(frozen=True)
 class BatchPlanRecord:
     """Immutable PR-resident batch plan binding PR inputs and hunk partition."""
@@ -789,6 +807,11 @@ class BatchPlanRecord:
     non_text_changes: tuple[Mapping[str, Any], ...] = ()
     schema: str = BATCH_PLAN_SCHEMA
     primary_call_budget: bool = False
+    provider_call_reserve: int = 0
+
+    @property
+    def effective_provider_calls(self) -> int:
+        return self.max_provider_calls + self.provider_call_reserve
 
     def __post_init__(self) -> None:
         if self.schema != BATCH_PLAN_SCHEMA:
@@ -804,16 +827,7 @@ class BatchPlanRecord:
         _require_sha256_64(self.inventory_sha256, name="inventory_sha256")
         _require_sha256_64(self.policy_digest, name="policy_digest")
         _require_sha256_64(self.configuration_digest, name="configuration_digest")
-        _require_strict_int(
-            self.max_provider_calls, name="max_provider_calls", minimum=1
-        )
-        if type(self.primary_call_budget) is not bool or (
-            self.primary_call_budget
-            and self.max_provider_calls > RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING
-        ):
-            raise ReviewInputError(
-                "invalid primary call budget", diagnostic="v6_invalid_ledger_field"
-            )
+        _validate_plan_call_budget(self)
 
         if not isinstance(self.batches, Sequence) or isinstance(
             self.batches, (str, bytes, bytearray)
@@ -970,6 +984,11 @@ class BatchPlanManifestRecord:
     batch_count: int
     schema: str = BATCH_PLAN_MANIFEST_SCHEMA
     primary_call_budget: bool = False
+    provider_call_reserve: int = 0
+
+    @property
+    def effective_provider_calls(self) -> int:
+        return self.max_provider_calls + self.provider_call_reserve
 
     def __post_init__(self) -> None:
         if self.schema != BATCH_PLAN_MANIFEST_SCHEMA:
@@ -985,16 +1004,7 @@ class BatchPlanManifestRecord:
         _require_sha256_64(self.inventory_sha256, name="inventory_sha256")
         _require_sha256_64(self.policy_digest, name="policy_digest")
         _require_sha256_64(self.configuration_digest, name="configuration_digest")
-        _require_strict_int(
-            self.max_provider_calls, name="max_provider_calls", minimum=1
-        )
-        if type(self.primary_call_budget) is not bool or (
-            self.primary_call_budget
-            and self.max_provider_calls > RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING
-        ):
-            raise ReviewInputError(
-                "invalid primary call budget", diagnostic="v6_invalid_ledger_field"
-            )
+        _validate_plan_call_budget(self)
         _require_sha256_64(self.plan_sha256, name="plan_sha256")
         total = _require_strict_int(self.total_parts, name="total_parts", minimum=1)
         if (
@@ -1581,6 +1591,26 @@ def _read_batch_accounting(payload: Mapping[str, Any]) -> BatchAccounting | None
     return BatchAccounting.from_document(payload["accounting"])
 
 
+def _plan_call_fields(
+    plan: BatchPlanRecord | BatchPlanManifestRecord,
+) -> dict[str, Any]:
+    fields: dict[str, Any] = {"max_provider_calls": plan.max_provider_calls}
+    if plan.primary_call_budget:
+        fields["primary_call_budget"] = True
+    if plan.provider_call_reserve:
+        fields["provider_call_reserve"] = plan.provider_call_reserve
+    return fields
+
+
+def _read_plan_reserve(payload: Mapping[str, Any]) -> int:
+    # The only canonical representation of zero is omission, preserving old digests.
+    if "provider_call_reserve" not in payload:
+        return 0
+    return _require_strict_int(
+        payload["provider_call_reserve"], name="provider_call_reserve", minimum=1
+    )
+
+
 def record_to_dict(record: V6LedgerRecord) -> dict[str, Any]:
     """Convert a v6 ledger record dataclass into a canonical JSON-compatible dict."""
 
@@ -1719,8 +1749,7 @@ def record_to_dict(record: V6LedgerRecord) -> dict[str, Any]:
             "inventory_sha256": record.inventory_sha256,
             "policy_digest": record.policy_digest,
             "configuration_digest": record.configuration_digest,
-            "max_provider_calls": record.max_provider_calls,
-            **({"primary_call_budget": True} if record.primary_call_budget else {}),
+            **_plan_call_fields(record),
             "batches": _to_json_compatible(record.batches),
             "non_text_changes": _to_json_compatible(record.non_text_changes),
         }
@@ -1747,8 +1776,7 @@ def record_to_dict(record: V6LedgerRecord) -> dict[str, Any]:
             "inventory_sha256": record.inventory_sha256,
             "policy_digest": record.policy_digest,
             "configuration_digest": record.configuration_digest,
-            "max_provider_calls": record.max_provider_calls,
-            **({"primary_call_budget": True} if record.primary_call_budget else {}),
+            **_plan_call_fields(record),
             "plan_sha256": record.plan_sha256,
             "total_parts": record.total_parts,
             "part_record_ids": list(record.part_record_ids),
@@ -2277,7 +2305,10 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 "batches",
                 "non_text_changes",
             }
-            if set(payload) - {"primary_call_budget"} != expected_keys or (
+            if set(payload) - {
+                "primary_call_budget",
+                "provider_call_reserve",
+            } != expected_keys or (
                 "primary_call_budget" in payload
                 and payload["primary_call_budget"] is not True
             ):
@@ -2315,6 +2346,7 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 ),
                 max_provider_calls=_require_mapping_int(payload, "max_provider_calls"),
                 primary_call_budget=payload.get("primary_call_budget") is True,
+                provider_call_reserve=_read_plan_reserve(payload),
                 batches=tuple(raw_batches),
                 non_text_changes=tuple(raw_non_text),
             )
@@ -2372,7 +2404,10 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 "part_sha256s",
                 "batch_count",
             }
-            if set(payload) - {"primary_call_budget"} != expected_keys or (
+            if set(payload) - {
+                "primary_call_budget",
+                "provider_call_reserve",
+            } != expected_keys or (
                 "primary_call_budget" in payload
                 and payload["primary_call_budget"] is not True
             ):
@@ -2410,6 +2445,7 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 ),
                 max_provider_calls=_require_mapping_int(payload, "max_provider_calls"),
                 primary_call_budget=payload.get("primary_call_budget") is True,
+                provider_call_reserve=_read_plan_reserve(payload),
                 plan_sha256=_require_mapping_str(payload, "plan_sha256"),
                 total_parts=_require_mapping_int(payload, "total_parts"),
                 part_record_ids=tuple(raw_part_ids),

@@ -56,6 +56,7 @@ MAX_STAGE_SUMMARY_KEY_LENGTH = 128
 MAX_STAGE_SUMMARY_VALUE_LENGTH = 128
 DEFAULT_RESOURCE_BUDGET_MAX_PROVIDER_CALLS = DEFAULT_TOTAL_WORK_MAX_PROVIDER_CALLS
 DEFAULT_RESOURCE_BUDGET_MAX_RETRY_ATTEMPTS = 2
+MAX_PRIMARY_OUTPUT_RETRIES = 3
 DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS = 600_000
 DEFAULT_RESOURCE_BUDGET_MAX_PROMPT_BYTES = 1_048_576
 DEFAULT_RESOURCE_BUDGET_MAX_OUTPUT_BYTES = 1_048_576
@@ -299,7 +300,7 @@ class ResourceBudget:
     Embedders publish these bounds alongside ``RunOutcome`` so callers can
     reason about budget exhaustion consistently.  ``ReviewService.run``
     enforces the ceilings: transport retries stay distinct from structural
-    correction, structural retries are capped by ``max_retry_attempts``, and
+    correction, primary output retries use ``primary_output_retry_limit``, and
     deadline admission is checked before and after each provider call. In-flight
     provider calls are not interrupted.
 
@@ -328,6 +329,13 @@ class ResourceBudget:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ReviewInputError(f"{name} must be a non-negative integer")
+
+    @property
+    def primary_output_retry_limit(self) -> int:
+        """Permit three primary corrections while preserving tighter retry policies."""
+        if self.max_retry_attempts < DEFAULT_RESOURCE_BUDGET_MAX_RETRY_ATTEMPTS:
+            return self.max_retry_attempts
+        return MAX_PRIMARY_OUTPUT_RETRIES
 
     def validate_against_limits(
         self, limits: ReviewLimits = DEFAULT_REVIEW_LIMITS
@@ -1023,8 +1031,11 @@ class ResourceBudgetTracker:
         if self.elapsed_ms() >= self.budget.timeout_ms:
             return "deadline_exceeded"
         wait = 0.0 if retry_after_seconds is None else float(retry_after_seconds)
-        if wait > self.remaining_seconds():
+        # A retry still needs positive time after the backoff.
+        if wait >= self.remaining_seconds():
             return "deadline_exceeded"
+        if self.metered_provider_calls >= self.discovery_call_limit:
+            return "provider_call_limit"
         return None
 
     def sleep_transport_retry(self, retry_after_seconds: float | None) -> None:

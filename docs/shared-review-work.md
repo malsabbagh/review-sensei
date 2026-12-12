@@ -43,7 +43,7 @@ can further reduce the effective window. YAML and PR content cannot qualify a
 provider or model.
 
 The shared run envelope defaults to eight actual provider dispatches, two
-transport retries, two structural retries and 600 seconds. Failed dispatches
+transport retries, three primary output corrections and 600 seconds. Failed dispatches
 consume calls. `advanced.resources.max_provider_calls` sets the dispatch cap for
 both opt-in CLI routes, up to 64, and raises the unified chunk cap to match.
 When Decision is enabled, the same setting derives its default call and time
@@ -153,29 +153,37 @@ sibling or an explicitly requested whole reference stays pending if it
 cannot fit. Clean answers on separate fragments cannot settle that request.
 The model's `kind` label does not certify independence.
 
-Targeted discovery permits one scope correction for a denied request, and one
-format repair for invalid JSON or a line locator on a file-level comment, in
-either order. The format reasons share one slot: a second format error or scope
-denial stops the batch. Other schema or semantic failures do not qualify for the
-extra correction. All attempts still share the original
-structural-retry, provider-call, byte, and time budgets. Other lanes retain
-their single correction. If a targeted repair stops, the runner logs its
-validation reasons and the stop cause (including transport or budget stops),
-never the raw response or denied paths.
-The model preserves every approved path-only request as a whole diff and keeps
-the exact coordinates of each approved line range. A denied selector can use
-another eligible path that answers the same question. When keeping the same
-path for an unavailable range, the correction can select available lines
-within the original coordinates.
-An omitted request, a second denial or an unfunded follow-up leaves the batch
-incomplete and withholds approval. Set `advanced.context.targeted_diff_evidence`
-to `false` in the trusted configuration to use the original batch-local behavior.
+### Primary output corrections
 
-The final scope wave uses the original budget and cannot start another wave.
-A response that still requests valid additional context holds with scope exhaustion,
-even if its findings also have a format error. It does not get an extra
-format retry or a new scope witness. Format-only errors in that wave can
-still use the existing bounded correction.
+A repairable primary response can receive three corrections after the initial
+attempt, for up to four model responses. An invalid fourth response leaves
+the work incomplete. This applies to legacy primary stages, unified discovery
+and the final targeted evidence request. A transient transport failure has a
+separate allowance of up to two retries. Reassessment, chat and Decision
+requests retain their own policies.
+
+The three corrections are shared by work using the same tracker. Packed
+hosted v6 plans retain the count across batches and restarts. Historical
+legacy batches can have separate trackers. A tighter retry setting of zero
+or one still applies. Each dispatch costs a call and input bytes, including
+failed attempts. The original deadline, output allowance and provider
+window still apply. A reserve can fund a correction but cannot reset the
+correction count. Rejected text never enters a correction prompt or log.
+
+Targeted discovery can repair an invalid request kind or reason only when
+the host can verify every original selector. The count, references, paths,
+exact line ranges and known kinds must match. The runner fetches no evidence
+from a rejected request. Malformed fields or ambiguous selectors still stop
+the batch. A denied path can use an eligible alternative under the existing
+scope rules. Approved paths and ranges remain mandatory.
+
+A finding on a borrowed sibling can be corrected only within the original
+assignment. Each response is checked against the same anchors. The final
+evidence request cannot open another context wave. Unmet obligations,
+missing evidence and unfunded corrections keep the review incomplete
+and withhold automatic approval.
+Set `advanced.context.targeted_diff_evidence` to `false` to use only
+the original batch scope.
 
 ### Hosted discovery prior findings
 
@@ -277,3 +285,33 @@ by this implementation.
 Provider quality/capacity qualification, hosted pilots and any default or
 consumer rollout remain separate phases. Broader publication and recovery need
 the explicit trusted opt-ins described above. See [ADR 0067](adr/0067-shared-review-work-mechanics.md).
+
+## Optional hosted call reserve
+
+Use a compatible v6 runner before adding this setting to trusted configuration.
+The following example authorizes 64 primary calls plus up to 32 extra calls
+when needed.
+
+```yaml
+schema: 1
+advanced:
+  review_work:
+    mode: unified
+  resources:
+    max_provider_calls: 64
+    provider_call_reserve: 32
+```
+
+The reserve accepts integers from 0 to 32. Omit it to keep the existing
+hard cap. Only new hosted plans with separate primary accounting can use
+it. Direct CLI and legacy reviews keep their existing limits.
+
+With this example, call 65 uses the first extra slot and call 97 is refused.
+The GitHub Actions summary warns when extra calls are used. Failed attempts
+and retries each consume a slot. A restart keeps the charges. A separately
+requested remaining-work window cannot grant another reserve.
+
+A reserve cannot override a provider rate limit. Transient rejections can
+retry within the original retry limit and deadline. Timeouts retain unknown
+output charges. Permanent errors, invalid evidence and exhausted byte limits
+can still stop the review. See [ADR 0150](adr/0150-hosted-provider-call-reserve.md).
