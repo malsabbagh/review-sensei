@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import time
@@ -192,6 +193,7 @@ _PR_SCOPED_PATH_RE = re.compile(
     r"^/repos/([^/]+)/([^/]+)/(pulls|issues)/([1-9][0-9]*)(?:/|$)"
 )
 _SHA1_40_RE = re.compile(r"^[0-9a-f]{40}$")
+_LOGGER = logging.getLogger(__name__)
 
 
 def _default_trusted_digests() -> tuple[str, str]:
@@ -7814,12 +7816,19 @@ class V6RecoveryEngine:
             # Pure replay and Decision API calls never create another warning.
             if "reserve_usage" in pause_accounting:
                 base, reserve, total = pause_accounting["reserve_usage"]
-                write_v6_step_summary(
-                    "\n> [!WARNING]\n"
-                    f"> Provider call reserve used {total - base} of {reserve} extra primary calls "
-                    f"(base {base}, total {total} of {base + reserve}).\n",
-                    sink=request.step_summary_sink,
+                warning = (
+                    f"Provider call reserve used {total - base} of {reserve} extra primary calls "
+                    f"(base {base}, total {total} of {base + reserve})."
                 )
+                try:
+                    written = write_v6_step_summary(
+                        f"\n> [!WARNING]\n> {warning}\n", sink=request.step_summary_sink
+                    )
+                except Exception:
+                    # A caller's optional summary callback must not mask the outcome.
+                    written = False
+                if not written:
+                    _LOGGER.warning("%s", warning)
 
     def _run_restartable_batch_analysis_impl(
         self,

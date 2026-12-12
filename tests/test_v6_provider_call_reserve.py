@@ -93,6 +93,33 @@ class HostedProviderCallReserveTests(unittest.TestCase):
         self.assertEqual((replay.status, replay.model_calls_started), ("completed", 0))
         self.assertEqual(self._warnings(), [warning])
 
+    def test_reserve_warning_failure_preserves_publication_and_budget_hold(self):
+        def fail_warning(markdown):
+            if "Provider call reserve" in markdown:
+                raise OSError("PRIVATE_CALLBACK_ERROR")
+
+        for batches, status in ((2, "completed"), (3, "hold")):
+            with self.subTest(batches=batches):
+                config, provider, _ = self._prepare([0] * batches)
+                config = replace(config, step_summary_sink=fail_warning)
+                with self.assertLogs(
+                    "review_sensei_github.v6_recovery_engine", "WARNING"
+                ) as logs:
+                    result = self.runner.run_pilot(config)
+                self.assertEqual(result.status, status)
+                self.assertEqual(len(provider.primary_paths), 2)
+                self.assertEqual(result.operation_model_calls_total, 2)
+                self.assertEqual(bool(self.runner.pr.reviews), status == "completed")
+                if status == "hold":
+                    self.assertEqual(
+                        result.diagnostic, "review_provider_call_budget_exhausted"
+                    )
+                (warning,) = logs.output
+                self.assertIn(
+                    "used 1 of 1 extra primary calls (base 1, total 2 of 2)", warning
+                )
+                self.assertNotIn("PRIVATE_CALLBACK_ERROR", warning)
+
     def test_failed_primary_corrections_stop_at_the_first_exhausted_limit(self):
         for reserve, retry_limit, calls, reason in (
             (32, None, 4, "invalid_provider_output"),
