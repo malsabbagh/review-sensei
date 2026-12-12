@@ -2720,6 +2720,27 @@ class TargetedInventoryTests(unittest.TestCase):
         self.assertNotIsInstance(err.exception, ScopeValueInvalid)
         self.assertIsNone(validator.repair_witness(batch))
 
+    def test_unknown_kind_never_pins_the_selector_probe_placeholder(self):
+        validator = TargetedScopeValidator({"units.py"}, lambda _r: True)
+        refs, batch = {"app.py"}, "batch"
+        item = request_for("units.py")["context_requests"][0]
+        invalid = {**item, "kind": "invalid"}
+        with self.assertRaises(ScopeValueInvalid):
+            validator.parse([invalid], batch, refs)
+        witness = validator.repair_witness(batch)
+        self.assertNotIn("kind", witness["references"]["app.py"])
+
+        discovery = {**item, "kind": "discovery"}
+        for rejected in ({**discovery, "reason": ""}, invalid):
+            with self.assertRaises(ScopeValueInvalid):
+                validator.parse([rejected], batch, refs)
+            witness = validator.repair_witness(batch)
+            self.assertEqual(witness["references"]["app.py"]["kind"], "discovery")
+        with self.assertRaises(ScopeRequestDenied):
+            validator.parse([item], batch, refs)
+        (accepted,) = validator.parse([discovery], batch, refs)
+        self.assertEqual(accepted.kind, "discovery")
+
     def test_invalid_scope_value_pins_count_kind_and_selectors_across_readback(self):
         validator = TargetedScopeValidator({"units.py", "notes.txt"}, lambda _r: True)
         refs, batch = {"app.py", "other.py"}, "batch"

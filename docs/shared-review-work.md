@@ -180,7 +180,8 @@ scope rules. Approved paths and ranges remain mandatory.
 A finding on a borrowed sibling can be corrected only within the original
 assignment. Each response is checked against the same anchors. The final
 evidence request cannot open another context wave. Unmet obligations,
-missing evidence and unfunded corrections keep the review incomplete.
+missing evidence and unfunded corrections keep the review incomplete
+and withhold automatic approval.
 Set `advanced.context.targeted_diff_evidence` to `false` to use only
 the original batch scope.
 

@@ -8,7 +8,12 @@ Decision owner: ReviewSensei maintainers
 
 Related issue: User request during [PR #727](https://github.com/malsabbagh/review-sensei/pull/727)
 
-Amends [ADR 0147](0147-serialized-review-request-admission.md).
+Implementation in [PR #728](https://github.com/malsabbagh/review-sensei/pull/728).
+
+Amends [ADR 0147](0147-serialized-review-request-admission.md) and the primary
+correction limits in [ADR 0028](0028-bounded-review-output-recovery.md),
+[ADR 0043](0043-structured-run-outcomes-budgets-and-publication-recovery.md)
+and [ADR 0067](0067-shared-review-work-mechanics.md).
 
 ## Context
 
@@ -30,7 +35,8 @@ a structural correction, a targeted follow-up or an LLM verification. Continue
 to track actual Decision API calls separately. Preserve each Decision pass's
 call and time limits, the shared byte limits and the original deadline.
 
-Persist nonzero reserve permission in the plan and its split manifest. Bind it
+Charge the base allowance first. Persist nonzero reserve permission in the
+v1 batch plan and its split manifest. An absent field means zero. Bind it
 to the trusted configuration. Subtract confirmed charges before new work.
 A restart cannot replenish either allowance. A separately authorized
 remaining-work window receives its existing base allowance only. Unverified

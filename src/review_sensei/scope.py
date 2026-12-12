@@ -10,6 +10,10 @@ from .errors import ReviewFormatError, ReviewInputError
 from .validation import validate_bounded_text, validate_repository_path
 
 
+class _InvalidScopeMetadata(ReviewInputError):
+    """A kind or reason failed validation before selectors were verified."""
+
+
 class ScopeValueInvalid(ReviewInputError):
     """Only scope metadata needs repair. All evidence selectors are pinned."""
 
@@ -57,10 +61,16 @@ class ContextRequest:
         validate_bounded_text(
             self.reference, 512, label="scope reference", allow_empty=False
         )
-        validate_bounded_text(self.reason, 512, label="scope reason", allow_empty=False)
+        try:
+            validate_bounded_text(
+                self.reason, 512, label="scope reason", allow_empty=False
+            )
+        except ReviewInputError as exc:
+            raise _InvalidScopeMetadata(str(exc)) from exc
+        if self.kind not in ("joint", "discovery"):
+            raise _InvalidScopeMetadata("scope request is invalid")
         if (
-            self.kind not in ("joint", "discovery")
-            or not isinstance(self.required_paths, tuple)
+            not isinstance(self.required_paths, tuple)
             or not 1 <= len(self.required_paths) <= 8
         ):
             raise ReviewInputError("scope request is invalid")
@@ -448,15 +458,8 @@ class TargetedScopeValidator:
                     batch_id, (len(value), self._obligations(value, references))
                 )
             raise ScopeRequestDenied(str(exc)) from None
-        except ReviewInputError as exc:
-            if (
-                live_response
-                and (
-                    str(exc) == "scope request is invalid"
-                    or str(exc).startswith("scope reason ")
-                )
-                and self._retain_selectors(value, batch_id, references)
-            ):
+        except _InvalidScopeMetadata:
+            if live_response and self._retain_selectors(value, batch_id, references):
                 raise ScopeValueInvalid("scope request is invalid") from None
             raise
         replacements = {item.reference: item for item in requests}
