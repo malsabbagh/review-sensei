@@ -110,7 +110,10 @@ class _DummyReviewProvider:
                 {
                     c["candidate_id"]: {
                         "outcome": self.verification_outcome,
-                        "evidence_sha256": [e["sha256"] for e in c["evidence"]],
+                        "evidence_sha256": [
+                            e if isinstance(e, str) else e["sha256"]
+                            for e in c["evidence"][:1]
+                        ],
                     }
                     for c in payload["candidates"]
                 }
