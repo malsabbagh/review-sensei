@@ -3,21 +3,22 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING
 
-from .budgets import provider_output_tokens
+from .budgets import EffectiveWorkBudget, provider_output_tokens
 from .context import (
     PROMPT_CONTEXT_POLICY,
     IncrementalReviewPlan,
     PromptContextAdmission,
     PromptContextDeadline,
+    PromptContextOverflow,
     ReviewContextCacheKey,
     admit_prompt_context,
     stage_applies_to_paths,
 )
-from .diff import DiffAnalysis, DiffFileRecord, DiffHunk, analyze_diff
+from .diff import DiffAnalysis, DiffFileRecord, analyze_diff
 from .document_context import DocumentSelectionReport
 from .errors import ReviewFormatError, ReviewInputError
 from .evidence import EvidenceBundle, EvidenceRecord, EvidenceSnapshot, evidence_digest
@@ -54,12 +55,12 @@ from .planning import (
     _format_scoped_summary,
     _hunk_record,
     _reconcile_file_outcomes_from_hunks,
-    _slice_record,
     apply_chunk_outcomes,
     extract_prior_reviewed_coverage,
     plan_work,
 )
 from .providers.base import ReviewProvider
+from .request_packing import has_primary_wire_encoder, probe_primary_wire
 from .review_decision_evidence import PinnedEvidenceExcerpt, original_head_range
 from .scope import (
     CONTEXT_REQUEST_INSTRUCTION,
@@ -71,6 +72,7 @@ from .scope import (
     parse_context_requests,
 )
 from .service import _PROVIDER_OUTPUT_CORRECTION, _location_valid, _ValidatedStageOutput
+from .stages import ReviewCategory, Stage
 from .validation import DEFAULT_TOTAL_WORK_MAX_CHUNKS, TotalWorkBudget
 
 if TYPE_CHECKING:
@@ -128,6 +130,211 @@ def _scope_repair_context(
         if len(context.encode("utf-8")) <= _MAX_SCOPE_REPAIR_CONTEXT_BYTES
         else None
     )
+
+
+def _initial_frame(
+    targeted_paths: Collection[str] | None, prompt_bytes: int
+) -> tuple[str, str]:
+    suffix = "\n" + CONTEXT_REQUEST_INSTRUCTION
+    if targeted_paths is None:
+        return suffix, _PROVIDER_OUTPUT_CORRECTION
+    manifest_cap = min(2048, max(512, prompt_bytes // 16))
+    permitted, _ = _bounded_scope_manifest(
+        sorted(targeted_paths), max_bytes=manifest_cap
+    )
+    return (
+        suffix + "Only request literal sibling paths from permitted changed PR files "
+        "(never unchanged repository files, dot-prefixed paths such as .github/ "
+        "or .agents/, or binary/unsupported files), and never include reference "
+        "itself in head_ranges. Only emit context_requests when a permitted "
+        "sibling changed diff is required to verify a concrete defect in this "
+        "batch; otherwise omit context_requests. "
+        'Omit "head_ranges" unless exact inclusive, one-based head line numbers '
+        f"(at most {MAX_REQUESTED_HEAD_LINES}) inside a sibling PR hunk are "
+        'already shown in this prompt (never emit "head_ranges" as {} or null '
+        "and never guess sibling line numbers); request sibling paths via "
+        "required_paths only. Each range path must also appear in required_paths.\n",
+        _TARGETED_OUTPUT_CORRECTION.format(paths=permitted or "(none)"),
+    )
+
+
+def _scope_manifest_budget(prompt_bytes: int) -> int:
+    if prompt_bytes <= 65_536:
+        return min(2048, max(512, prompt_bytes // 16))
+    return min(8192, max(512, prompt_bytes // 4))
+
+
+def _render_stage_request(
+    service: ReviewService,
+    request: ReviewRequest,
+    *,
+    stage: Stage,
+    categories: tuple[ReviewCategory, ...],
+    provider: ReviewProvider,
+    budgets: EffectiveWorkBudget,
+    window: int,
+    analysis: DiffAnalysis,
+    review_paths: tuple[str, ...],
+    coverage_mode: str,
+    related_paths: tuple[str, ...],
+    scope_note: str,
+    suffix: str,
+    correction: str,
+    before_probe: Callable[[], None] | None = None,
+) -> tuple[ProviderRequest, PromptContextAdmission]:
+    correction_tail = "\n\n" + correction
+    correction_bytes = len(correction_tail.encode("utf-8"))
+    frame_bytes = len((scope_note + suffix).encode("utf-8")) + correction_bytes
+    prompt_ceiling, clamped = budgets.effective_prompt_ceiling_bytes(
+        output_tokens=budgets.max_output_tokens
+    )
+
+    def prepare(prompt: str) -> ProviderRequest:
+        return ProviderRequest(
+            prompt=prompt,
+            model=request.model,
+            limits=request.limits,
+            max_prompt_bytes=budgets.batch_prompt_bytes,
+            max_response_bytes=budgets.batch_output_bytes,
+            max_output_tokens=budgets.max_output_tokens,
+        )
+
+    def fits(prompt: str) -> bool:
+        corrected = prompt + correction_tail
+        if not budgets.fits_prompt(corrected, output_tokens=budgets.max_output_tokens):
+            return False
+        return (
+            not budgets.primary_wire_admission
+            or probe_primary_wire(
+                provider, prepare(corrected), window=min(prompt_ceiling, window)
+            )[0]
+        )
+
+    admission = admit_prompt_context(
+        request,
+        active_category_ids=tuple(category.id for category in categories),
+        changed_paths=review_paths,
+        render=lambda selected: (
+            service._format_prompt(
+                stage,
+                selected,
+                active_categories=categories,
+                coverage_mode=coverage_mode,
+                reviewed_paths=review_paths,
+                related_paths=related_paths,
+                max_prompt_bytes=max(0, budgets.batch_prompt_bytes - frame_bytes),
+                analysis=analysis,
+            )
+            + scope_note
+            + suffix
+        ),
+        fits=fits,
+        before_probe=before_probe,
+        prompt_ceiling_bytes=prompt_ceiling,
+        extra_prompt_bytes=correction_bytes,
+        clamped_by_legacy_48k=clamped,
+    )
+    return prepare(admission.prompt), admission
+
+
+def measure_discovery_request_bytes(
+    service: ReviewService,
+    request: ReviewRequest,
+    *,
+    window: int,
+    partial_paths: Collection[str] = (),
+    compact_summary: bool = False,
+    before_probe: Callable[[], None] | None = None,
+) -> int:
+    """Render the proposed single discovery batch without provider I/O."""
+    analysis = analyze_diff(request.diff, limits=request.limits)
+    snapshot = EvidenceSnapshot(
+        request.repository,
+        request.pull_request_number,
+        request.base_sha,
+        request.head_sha,
+    )
+    partial = set(partial_paths)
+    records = tuple(
+        replace(record, supplied_complete=False, provenance="discovery-hunk")
+        if record.path in partial
+        else record
+        for item in analysis.file_records
+        for record in (EvidenceRecord.from_diff_record(item, snapshot),)
+    )
+    if not records:
+        return 0
+    batch = WorkBatch(
+        "discovery",
+        (WorkRequirement("primary", tuple(record.evidence_id for record in records)),),
+        records,
+    )
+    targeted = request.targeted_diff_evidence
+    measured = 0
+    for stage in service.stages:
+        categories = tuple(
+            category
+            for category in stage.categories
+            if request.active_category_ids is None
+            or category.id in request.active_category_ids
+        )
+        if stage.categories and not categories:
+            continue
+        provider = service._provider_for_stage(stage)
+        budgets = service.work_budgets.effective(
+            limits=request.limits,
+            resource=service.budget,
+            mode="discovery",
+            capabilities=service.capabilities,
+            output_tokens=provider_output_tokens(provider),
+        )
+        suffix, correction = _initial_frame(
+            targeted.by_path.keys() if targeted is not None else None,
+            budgets.batch_prompt_bytes,
+        )
+        budgets = replace(
+            budgets, primary_wire_admission=has_primary_wire_encoder(provider)
+        )
+        if compact_summary:
+            suffix += "\nKeep the summary within 512 UTF-8 bytes. Include every required finding."
+            budgets = replace(
+                budgets, max_output_tokens=min(budgets.max_output_tokens or 2048, 2048)
+            )
+        try:
+            rendered, _ = _render_stage_request(
+                service,
+                request,
+                stage=stage,
+                categories=categories,
+                provider=provider,
+                budgets=budgets,
+                window=window,
+                analysis=analysis,
+                review_paths=batch.paths,
+                coverage_mode="full",
+                related_paths=(),
+                scope_note=_batch_scope_note(
+                    batch,
+                    changed_paths=analysis.changed_paths,
+                    max_other_paths_bytes=_scope_manifest_budget(
+                        budgets.batch_prompt_bytes
+                    ),
+                ),
+                suffix=suffix,
+                correction=correction,
+                before_probe=before_probe,
+            )
+            corrected = replace(rendered, prompt=rendered.prompt + "\n\n" + correction)
+            if budgets.primary_wire_admission:
+                fits, encoded = probe_primary_wire(provider, corrected, window=window)
+                if not fits or encoded is None:
+                    return window + 1
+                measured = max(measured, len(encoded.body))
+            else:
+                measured = max(measured, len(corrected.prompt.encode("utf-8")))
+        except PromptContextOverflow:
+            return window + 1
+    return measured
 
 
 def _targeted_work_fits(
@@ -538,28 +745,13 @@ def discover(
             capabilities=service.capabilities,
             output_tokens=provider_output_tokens(stage_provider),
         )
-        correction = _PROVIDER_OUTPUT_CORRECTION
-        if targeted is not None:
-            manifest_cap = min(2048, max(512, budgets.batch_prompt_bytes // 16))
-            permitted, _ = _bounded_scope_manifest(
-                sorted(allowed_paths), max_bytes=manifest_cap
-            )
-            correction = _TARGETED_OUTPUT_CORRECTION.format(paths=permitted or "(none)")
-        suffix = "\n" + CONTEXT_REQUEST_INSTRUCTION
-        if targeted is not None:
-            suffix += (
-                "Only request literal sibling paths from permitted changed PR files "
-                "(never unchanged repository files, dot-prefixed paths such as .github/ "
-                "or .agents/, or binary/unsupported files), and never include reference "
-                "itself in head_ranges. Only emit context_requests when a permitted "
-                "sibling changed diff is required to verify a concrete defect in this "
-                "batch; otherwise omit context_requests. "
-                'Omit "head_ranges" unless exact inclusive, one-based head line numbers '
-                f"(at most {MAX_REQUESTED_HEAD_LINES}) inside a sibling PR hunk are "
-                'already shown in this prompt (never emit "head_ranges" as {} or null '
-                "and never guess sibling line numbers); request sibling paths via "
-                "required_paths only. Each range path must also appear in required_paths.\n"
-            )
+        budgets = replace(
+            budgets, primary_wire_admission=has_primary_wire_encoder(stage_provider)
+        )
+        suffix, correction = _initial_frame(
+            allowed_paths if targeted is not None else None,
+            budgets.batch_prompt_bytes,
+        )
         if compact_summary:
             # Reserve the correction and the shorter output contract during
             # prompt admission. A truncated or malformed response earns no credit.
@@ -567,10 +759,9 @@ def discover(
             budgets = replace(
                 budgets, max_output_tokens=min(budgets.max_output_tokens or 2048, 2048)
             )
-        correction_bytes = len(("\n\n" + correction).encode("utf-8"))
-        frame_bytes = len(suffix.encode("utf-8")) + correction_bytes
         admissions: dict[str, PromptContextAdmission] = {}
         bridge_scopes: dict[str, ContextRequest] = {}
+        bridge_anchors: dict[str, tuple[EvidenceRecord, ...]] = {}
         excerpts: dict[RequestedHeadRange, PinnedEvidenceExcerpt] = {}
 
         def range_available(selector: RequestedHeadRange) -> bool:
@@ -613,15 +804,12 @@ def discover(
             # All metadata/documents and JSON escaping are included before
             # admission. ReviewRequest also revalidates line/file/hunk limits.
             diff = batch.diff_context
-            max_other_paths_bytes = (
-                min(2048, max(512, budgets.batch_prompt_bytes // 16))
-                if budgets.batch_prompt_bytes <= 65_536
-                else min(8192, max(512, budgets.batch_prompt_bytes // 4))
-            )
             scope_note = _batch_scope_note(
                 batch,
                 changed_paths=analysis.changed_paths,
-                max_other_paths_bytes=max_other_paths_bytes,
+                max_other_paths_bytes=_scope_manifest_budget(
+                    budgets.batch_prompt_bytes
+                ),
             )
             review_paths = batch.paths
             requested = list(
@@ -633,22 +821,12 @@ def discover(
             )
             is_bridge = targeted is not None and bool(requested)
             active_correction = _PROVIDER_OUTPUT_CORRECTION if is_bridge else correction
-            active_correction_bytes = (
-                len(("\n\n" + active_correction).encode("utf-8"))
-                if is_bridge
-                else correction_bytes
-            )
             active_suffix = (
                 "\nThis is the final context wave: omit context_requests, and report "
                 "findings only on the assigned reference path(s) (never on sibling "
                 "context diff paths).\n"
                 if is_bridge
                 else suffix
-            )
-            active_frame_bytes = (
-                len(active_suffix.encode("utf-8")) + active_correction_bytes
-                if is_bridge
-                else frame_bytes
             )
             if is_bridge:
                 review_paths = tuple(sorted({item.reference for item in requested}))
@@ -679,61 +857,38 @@ def discover(
                                 for r in sorted(selected_ranges)
                             ],
                             "relationships": [item.to_dict() for item in requested],
-                            "patch_sha256": {
-                                r.path: r.patch_sha256 for r in batch.records
-                            },
+                            "patches": [
+                                {"path": r.path, "sha256": r.patch_sha256}
+                                for r in batch.records
+                                if r.path in full_paths
+                            ],
                         },
                         sort_keys=True,
                     )
                 )
             batch_request = replace(request, diff=diff, orchestrate_large_changes=False)
             batch_analysis = analyze_diff(diff, limits=request.limits)
-            batch_frame_bytes = active_frame_bytes + len(scope_note.encode("utf-8"))
-            prompt_ceiling_bytes, clamped_by_legacy_48k = (
-                budgets.effective_prompt_ceiling_bytes(
-                    output_tokens=budgets.max_output_tokens
-                )
-            )
-            admission = admit_prompt_context(
+            rendered, admission = _render_stage_request(
+                service,
                 batch_request,
-                active_category_ids=tuple(category.id for category in categories),
-                changed_paths=review_paths,
-                render=lambda selected: (
-                    service._format_prompt(
-                        stage,
-                        selected,
-                        active_categories=categories,
-                        coverage_mode=coverage_decision.mode,
-                        reviewed_paths=review_paths,
-                        related_paths=coverage_decision.related_paths,
-                        max_prompt_bytes=max(
-                            0, budgets.batch_prompt_bytes - batch_frame_bytes
-                        ),
-                        analysis=batch_analysis,
-                    )
-                    + scope_note
-                    + active_suffix
-                ),
-                fits=lambda prompt: budgets.fits_prompt(
-                    prompt + "\n\n" + active_correction,
-                    output_tokens=budgets.max_output_tokens,
-                ),
+                stage=stage,
+                categories=categories,
+                provider=stage_provider,
+                budgets=budgets,
+                window=budgets.batch_prompt_bytes,
+                analysis=batch_analysis,
+                review_paths=review_paths,
+                coverage_mode=coverage_decision.mode,
+                related_paths=coverage_decision.related_paths,
+                scope_note=scope_note,
+                suffix=active_suffix,
+                correction=active_correction,
                 before_probe=check_deadline,
-                prompt_ceiling_bytes=prompt_ceiling_bytes,
-                extra_prompt_bytes=active_correction_bytes,
-                clamped_by_legacy_48k=clamped_by_legacy_48k,
             )
             if len(admissions) >= 8:
                 admissions.pop(next(iter(admissions)))
             admissions[batch.batch_id] = admission
-            return ProviderRequest(
-                prompt=admission.prompt,
-                model=request.model,
-                limits=request.limits,
-                max_prompt_bytes=budgets.batch_prompt_bytes,
-                max_response_bytes=budgets.batch_output_bytes,
-                max_output_tokens=budgets.max_output_tokens,
-            )
+            return rendered
 
         evidence = []
         requirements = []
@@ -882,35 +1037,38 @@ def discover(
             response: ProviderResponse, batch: WorkBatch, *, live_response: bool = True
         ) -> DiscoveryBatchOutput:
             value = json.loads(response.text)
-            if not isinstance(value, dict) or not set(value) <= set(stage.outputs) | {
-                "context_requests"
-            }:
+            if not isinstance(value, dict):
+                raise ReviewFormatError("discovery output fields are invalid")
+            fields_valid = set(value) <= set(stage.outputs) | {"context_requests"}
+            if not fields_valid and scope_validator is None:
                 raise ReviewFormatError("discovery output fields are invalid")
             raw = value.pop("context_requests", [])
             references = set(batch.paths)
-            scope = (
-                scope_validator.parse(
-                    raw, batch.batch_id, references, live_response=live_response
-                )
-                if scope_validator is not None
-                else parse_context_requests(
-                    raw, references=references, allowed_paths=allowed_paths
-                )
-            )
-            try:
-                output = service._validated_stage_output(
+
+            def validate_output() -> _ValidatedStageOutput:
+                if not fields_valid:
+                    raise ReviewFormatError("discovery output fields are invalid")
+                return service._validated_stage_output(
                     json.dumps(value),
                     stage=stage,
                     analysis=analyze_diff(batch.diff_context, limits=request.limits),
                     active_categories=categories,
                     propose_learnings=request.propose_learnings,
                 )
-            except ReviewFormatError:
-                # Valid scope is a separate obligation. Do not drop it merely
-                # because the model malformed the findings or summary.
-                if scope_validator is not None and live_response:
-                    scope_validator.retain_validated(batch.batch_id, scope)
-                raise
+
+            if scope_validator is None:
+                scope = parse_context_requests(
+                    raw, references=references, allowed_paths=allowed_paths
+                )
+                output = validate_output()
+            else:
+                scope, output = scope_validator.parse_with_output_validation(
+                    raw,
+                    batch.batch_id,
+                    references,
+                    validate_output,
+                    live_response=live_response,
+                )
             return DiscoveryBatchOutput(
                 output.summary, output.comments, output.proposals, scope
             )
@@ -1018,13 +1176,20 @@ def discover(
             execution.attempt_accounting_complete
             and execution.response_bytes_reserved == 0
         )
-        scope_origins: dict[ContextRequest, list[EvidenceRecord]] = {}
+        scope_origins: dict[
+            ContextRequest, list[tuple[str, tuple[EvidenceRecord, ...]]]
+        ] = {}
         for completed in execution.completed:
             for scope in completed.value.context_requests:
-                scope_origins.setdefault(scope, []).extend(
-                    record
-                    for record in completed.batch.records
-                    if record.path == scope.reference
+                scope_origins.setdefault(scope, []).append(
+                    (
+                        completed.batch.batch_id,
+                        tuple(
+                            record
+                            for record in completed.batch.records
+                            if record.path == scope.reference
+                        ),
+                    )
                 )
         scopes = tuple(scope_origins)
         bridge_pending = []
@@ -1062,32 +1227,72 @@ def discover(
                     targeted.by_path if targeted is not None else assigned_records
                 )
 
-                def _resolve_bridge_record(
-                    path: str, scope: ContextRequest
-                ) -> EvidenceRecord | None:
-                    if path == scope.reference and path not in scope.required_paths:
-                        return assigned_records.get(path) or whole_records.get(path)
-                    rec = whole_records.get(path)
-                    if rec is None and path == scope.reference:
-                        return assigned_records.get(path)
-                    return rec
-
                 bridge_requirements = []
                 bridge_records = {}
-                for scope in scopes:
+                scoped_origins: list[
+                    tuple[str, ContextRequest, tuple[EvidenceRecord, ...]]
+                ] = []
+                for scope, origins in scope_origins.items():
+                    identity = "bridge:" + evidence_digest(scope.to_dict())
+                    if (
+                        targeted is not None
+                        and len(origins) > 1
+                        and scope.reference not in scope.required_paths
+                    ):
+                        # Each originating batch owns its assigned reference bytes.
+                        # Equal model requests do not impose unrelated anchors on
+                        # one another. Keep every requested companion together.
+                        scoped_origins.extend(
+                            (f"{identity}:origin:{origin}", scope, anchor)
+                            for origin, anchor in origins
+                        )
+                    else:
+                        scoped_origins.append(
+                            (
+                                identity,
+                                scope,
+                                tuple(
+                                    record for _, group in origins for record in group
+                                ),
+                            )
+                        )
+                for identity, scope, anchors in scoped_origins:
                     paths = tuple(sorted({scope.reference, *scope.required_paths}))
                     if len(paths) > 8:
                         bridge_pending.append(scope)
                         continue
-                    keys = []
                     scope_records: dict[str, EvidenceRecord] = {}
+                    keys = []
                     for path in paths:
-                        bridge_record = _resolve_bridge_record(path, scope)
-                        if bridge_record is None or not bridge_record.complete:
-                            keys.append(evidence_digest({"missing_bridge": path}))
+                        assigned_reference = (
+                            targeted is not None
+                            and path == scope.reference
+                            and path not in scope.required_paths
+                        )
+                        if assigned_reference:
+                            related = anchors
                         else:
-                            keys.append(bridge_record.evidence_id)
-                            scope_records[bridge_record.evidence_id] = bridge_record
+                            companion = whole_records.get(path)
+                            if (
+                                companion is None
+                                and path == scope.reference
+                                and (
+                                    request.decision_whole_diff_paths is None
+                                    or path in request.decision_whole_diff_paths
+                                )
+                            ):
+                                companion = assigned_records.get(path)
+                            related = (companion,) if companion is not None else ()
+                        if not related or (
+                            not assigned_reference
+                            and any(not record.complete for record in related)
+                        ):
+                            keys.append(evidence_digest({"missing_bridge": path}))
+                            continue
+                        scope_records.update(
+                            (record.evidence_id, record) for record in related
+                        )
+                        keys.extend(record.evidence_id for record in related)
                     for selector in scope.head_ranges:
                         if selector not in excerpts:
                             target = whole_records.get(selector.path)
@@ -1108,11 +1313,25 @@ def discover(
                                 break
                             excerpts[selector] = excerpt
                     bridge_records.update(scope_records)
-                    identity = "bridge:" + evidence_digest(scope.to_dict())
                     bridge_scopes[identity] = scope
-                    bridge_requirements.append(WorkRequirement(identity, tuple(keys)))
+                    bridge_anchors[identity] = anchors
+                    bridge_requirements.append(
+                        WorkRequirement(identity, tuple(dict.fromkeys(keys)))
+                    )
+                owned_ids = {
+                    record.evidence_id
+                    for origins in scope_origins.values()
+                    for _, anchors in origins
+                    for record in anchors
+                }
                 if targeted is not None and not _targeted_work_fits(
-                    analysis, tuple(bridge_records.values()), work
+                    analysis,
+                    tuple(
+                        record
+                        for eid, record in bridge_records.items()
+                        if eid not in owned_ids
+                    ),
+                    work,
                 ):
                     bridge_pending = list(scopes)
                     bridge_records.clear()
@@ -1139,193 +1358,8 @@ def discover(
                     if targeted is not None
                     else plan.authority_digest,
                 )
-                oversized_ids = {
-                    identity
-                    for identity, reason in bridge_plan.unprocessed
-                    if reason
-                    in {
-                        "mandatory-context-and-evidence-oversized",
-                        "required-evidence-oversized",
-                    }
-                    and identity in bridge_scopes
-                }
-                if targeted is not None and oversized_ids:
-
-                    def _bridge_part_fits(
-                        scope_id: str, part_records: Sequence[EvidenceRecord]
-                    ) -> bool:
-                        try:
-                            check_deadline()
-                        except PromptContextDeadline:
-                            return False
-                        probe_req = WorkRequirement(
-                            scope_id,
-                            tuple(dict.fromkeys(r.evidence_id for r in part_records)),
-                        )
-                        probe_bundle = EvidenceBundle(
-                            snapshot,
-                            tuple({r.evidence_id: r for r in part_records}.values()),
-                            analysis.enumeration_complete,
-                        )
-                        return bool(
-                            plan_work(
-                                "discovery",
-                                probe_bundle,
-                                (probe_req,),
-                                budgets=budgets,
-                                render=render,
-                                correction=bridge_correction,
-                            ).batches
-                        )
-
-                    expanded_requirements: list[WorkRequirement] = []
-                    expanded_records = dict(bridge_records)
-                    for req in bridge_requirements:
-                        if req.identity not in oversized_ids:
-                            expanded_requirements.append(req)
-                            continue
-                        scope = bridge_scopes[req.identity]
-                        ref_record = _resolve_bridge_record(scope.reference, scope)
-                        ranged_paths = {selector.path for selector in scope.head_ranges}
-                        ranged_records = [
-                            whole_records[path]
-                            for path in sorted(ranged_paths)
-                            if path in whole_records and whole_records[path].complete
-                        ]
-                        full_sibling_paths = [
-                            path
-                            for path in scope.required_paths
-                            if path != scope.reference and path not in ranged_paths
-                        ]
-                        if (
-                            ref_record is None
-                            or not ref_record.complete
-                            or len(ranged_records) != len(ranged_paths)
-                            or not full_sibling_paths
-                        ):
-                            expanded_requirements.append(req)
-                            continue
-                        base_records = (ref_record, *ranged_records)
-                        sibling_chunks: list[EvidenceRecord] = []
-                        splittable = True
-                        for path in full_sibling_paths:
-                            sib = whole_records.get(path)
-                            if (
-                                sib is None
-                                or not sib.complete
-                                or sib.analysis is None
-                                or not sib.analysis.file_records
-                            ):
-                                splittable = False
-                                break
-                            if _bridge_part_fits(req.identity, (*base_records, sib)):
-                                sibling_chunks.append(sib)
-                                continue
-                            file_rec = sib.analysis.file_records[0]
-                            if not file_rec.hunks:
-                                splittable = False
-                                break
-
-                            def as_chunk(hunks: tuple[DiffHunk, ...]) -> EvidenceRecord:
-                                return replace(
-                                    EvidenceRecord.from_diff_record(
-                                        _slice_record(file_rec, hunks), snapshot
-                                    ),
-                                    provenance="discovery-hunk",
-                                    supplied_complete=False,
-                                )
-
-                            cur_hunks: list[DiffHunk] = []
-                            cur_rec: EvidenceRecord | None = None
-                            for hunk in file_rec.hunks:
-                                trial_hunks = (*cur_hunks, hunk)
-                                trial_rec = as_chunk(trial_hunks)
-                                if _bridge_part_fits(
-                                    req.identity, (*base_records, trial_rec)
-                                ):
-                                    cur_hunks = list(trial_hunks)
-                                    cur_rec = trial_rec
-                                    continue
-                                if cur_rec is not None:
-                                    sibling_chunks.append(cur_rec)
-                                    # That complete chunk is already retained; any
-                                    # subsequent segment starts a fresh chunk.
-                                    cur_hunks = []
-                                    cur_rec = None
-                                    single_rec = as_chunk((hunk,))
-                                    if _bridge_part_fits(
-                                        req.identity, (*base_records, single_rec)
-                                    ):
-                                        cur_hunks = [hunk]
-                                        cur_rec = single_rec
-                                        continue
-
-                                # The requested full sibling remains an atomic
-                                # obligation. Try lossless line-boundary segments,
-                                # but replace it only if every segment is admitted.
-                                unadmitted: dict[str, str] = {}
-                                segments = subdivide_hunk(
-                                    file_rec,
-                                    hunk,
-                                    snapshot,
-                                    admit=lambda part: _bridge_part_fits(
-                                        req.identity, (*base_records, part)
-                                    ),
-                                    before_probe=check_deadline,
-                                    allowance=subdivision_allowance,
-                                    unadmitted_reasons=unadmitted,
-                                )
-                                if not segments or unadmitted:
-                                    splittable = False
-                                    break
-                                sibling_chunks.extend(segments)
-                            if not splittable:
-                                break
-                            if cur_rec is not None:
-                                sibling_chunks.append(cur_rec)
-                        if not splittable or not sibling_chunks:
-                            expanded_requirements.append(req)
-                            continue
-                        for part_idx, chunk in enumerate(sibling_chunks):
-                            sub_id = f"{req.identity}:part:{part_idx}"
-                            bridge_scopes[sub_id] = scope
-                            expanded_records[chunk.evidence_id] = chunk
-                            sub_records = (*base_records, chunk)
-                            expanded_requirements.append(
-                                WorkRequirement(
-                                    sub_id,
-                                    tuple(
-                                        dict.fromkeys(
-                                            r.evidence_id for r in sub_records
-                                        )
-                                    ),
-                                )
-                            )
-                    if expanded_requirements != bridge_requirements:
-                        needed_ids = {
-                            eid
-                            for req in expanded_requirements
-                            for eid in req.evidence_ids
-                        }
-                        bridge_bundle = EvidenceBundle(
-                            snapshot,
-                            tuple(
-                                rec
-                                for eid, rec in expanded_records.items()
-                                if eid in needed_ids
-                            ),
-                            analysis.enumeration_complete,
-                        )
-                        bridge_plan = plan_work(
-                            "discovery",
-                            bridge_bundle,
-                            expanded_requirements,
-                            budgets=budgets,
-                            render=render,
-                            correction=bridge_correction,
-                            max_batches=bridge_limit,
-                            authority_digest=plan.plan_id,
-                        )
+                # Different requests can form separate batches. One relationship
+                # needs all of its required evidence before it can be assessed.
                 if targeted is not None and remaining_chunks is not None:
                     remaining_chunks[stage.name] -= len(bridge_plan.batches)
                 if len(bridge_plan.batches) > 1 or len(plan.batches) > 1:
@@ -1339,16 +1373,19 @@ def discover(
                         )
 
                 def validate_bridge(
-                    response: ProviderResponse, batch: WorkBatch
+                    response: ProviderResponse,
+                    batch: WorkBatch,
+                    *,
+                    live_response: bool = True,
                 ) -> DiscoveryBatchOutput:
-                    output = validate(response, batch)
+                    output = validate(response, batch, live_response=live_response)
                     if output.context_requests:
                         raise ReviewInputError("scope expansion wave exhausted")
                     if targeted is not None:
                         anchors = [
                             record
                             for key in batch.requirement_ids
-                            for record in scope_origins[bridge_scopes[key]]
+                            for record in bridge_anchors[key]
                         ]
                         expanded_ref_paths = {
                             bridge_scopes[key].reference
@@ -1391,7 +1428,9 @@ def discover(
                     recovery=recovery,
                     encode_recovery=encode_output,
                     decode_recovery=lambda value, batch: validate_bridge(
-                        ProviderResponse(json.dumps(value), stage_provider.name), batch
+                        ProviderResponse(json.dumps(value), stage_provider.name),
+                        batch,
+                        live_response=False,
                     ),
                     revalidate_cached=lambda value, batch: (
                         validate_bridge(
@@ -1399,6 +1438,7 @@ def discover(
                                 json.dumps(encode_output(value)), stage_provider.name
                             ),
                             batch,
+                            live_response=False,
                         )
                         == value
                     ),

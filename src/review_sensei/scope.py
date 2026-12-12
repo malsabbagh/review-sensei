@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from typing import TypeVar
 
-from .errors import ReviewInputError
+from .errors import ReviewFormatError, ReviewInputError
 from .validation import validate_bounded_text, validate_repository_path
 
 
@@ -19,6 +20,7 @@ class ScopeRequestDenied(ReviewInputError):
 
 
 MAX_REQUESTED_HEAD_LINES = 32
+T = TypeVar("T")
 
 
 @dataclass(frozen=True, order=True)
@@ -118,8 +120,11 @@ def parse_context_requests(
 ) -> tuple[ContextRequest, ...]:
     if not isinstance(value, list) or len(value) > 4:
         raise ReviewInputError("scope request array is invalid")
-    # Check the closed shape of the whole list before a scope denial can make
-    # a malformed later item eligible for correction.
+    # Reject malformed fields or duplicate identities anywhere in the list
+    # before treating an earlier denied path as an eligible scope correction.
+    requests = []
+    seen_references: set[str] = set()
+    invalid_path = False
     for item in value:
         if (
             not isinstance(item, dict)
@@ -127,27 +132,33 @@ def parse_context_requests(
             or not isinstance(item["required_paths"], list)
         ):
             raise ReviewInputError("scope request fields are invalid")
-    requests = []
-    for item in value:
-        request = ContextRequest(
-            item["reference"],
-            item["kind"],
-            tuple(item["required_paths"]),
-            item["reason"],
-        )
-        permitted = (
+        try:
+            requests.append(
+                ContextRequest(
+                    item["reference"],
+                    item["kind"],
+                    tuple(item["required_paths"]),
+                    item["reason"],
+                )
+            )
+        except ScopeRequestDenied:
+            # The constructor already checked the reference fields before the
+            # noncanonical path. Continue validation, but never admit this item.
+            invalid_path = True
+        if item["reference"] in seen_references:
+            raise ReviewInputError("scope request identities conflict")
+        seen_references.add(item["reference"])
+    if invalid_path or any(
+        request.reference not in references
+        or not set(request.required_paths)
+        <= (
             allowed_paths | {request.reference}
             if allow_self_reference
             else allowed_paths
         )
-        if (
-            request.reference not in references
-            or not set(request.required_paths) <= permitted
-        ):
-            raise ScopeRequestDenied()
-        requests.append(request)
-    if len({item.reference for item in requests}) != len(requests):
-        raise ReviewInputError("scope request identities conflict")
+        for request in requests
+    ):
+        raise ScopeRequestDenied()
     return tuple(sorted(requests, key=lambda item: item.reference))
 
 
@@ -171,23 +182,36 @@ class TargetedScopeValidator:
         self.denied: dict[str, tuple[int, dict[str, _ScopeObligations]]] = {}
         self._validated: dict[str, tuple[int, dict[str, _ScopeObligations]]] = {}
 
-    def retain_validated(
-        self, batch_id: str, requests: tuple[ContextRequest, ...]
-    ) -> None:
-        """Lock an already validated scope when a different output field fails."""
-        if requests:
-            self._validated[batch_id] = (
-                len(requests),
-                {
-                    item.reference: _ScopeObligations(
-                        paths=set(item.required_paths)
-                        - {r.path for r in item.head_ranges},
-                        ranges={r.path: r for r in item.head_ranges},
-                        kind=item.kind,
-                    )
-                    for item in requests
-                },
-            )
+    def parse_with_output_validation(
+        self,
+        value: object,
+        batch_id: str,
+        references: set[str],
+        validate_output: Callable[[], T],
+        *,
+        live_response: bool = True,
+    ) -> tuple[tuple[ContextRequest, ...], T]:
+        """Keep parsed live scope if a different response field fails validation."""
+        requests = self.parse(value, batch_id, references, live_response=live_response)
+        try:
+            return requests, validate_output()
+        except ReviewFormatError:
+            # Only this authenticated parse may supply a validated witness.
+            # Readback revalidates obligations but cannot create live state.
+            if live_response and requests:
+                self._validated[batch_id] = (
+                    len(requests),
+                    {
+                        item.reference: _ScopeObligations(
+                            paths=set(item.required_paths)
+                            - {r.path for r in item.head_ranges},
+                            ranges={r.path: r for r in item.head_ranges},
+                            kind=item.kind,
+                        )
+                        for item in requests
+                    },
+                )
+            raise
 
     def _requirements(
         self, batch_id: str

@@ -14,6 +14,11 @@ import certifi
 from ..decision_provider import canonical
 from ..errors import ProviderError, ReviewInputError
 from ..models import ProviderRequest, ProviderResponse, ProviderTokenUsage
+from ..request_packing import (
+    EncodedRequest,
+    primary_transport_body,
+    primary_wire_adapter,
+)
 from ..review_decision_contract import strict_json
 from .transport import (
     DestinationBoundHTTPSHandler,
@@ -69,10 +74,10 @@ class GeminiAPI:
             ),
         )
 
-    def post(self, path: str, body: str, timeout: float, maximum: int) -> str:
+    def post(self, path: str, body: str | bytes, timeout: float, maximum: int) -> str:
         request = Request(
             f"{GEMINI_BASE_URL}/{path}",
-            data=body.encode("utf-8"),
+            data=body.encode("utf-8") if isinstance(body, str) else body,
             headers={"Content-Type": "application/json", "x-goog-api-key": self._key},
             method="POST",
         )
@@ -176,13 +181,16 @@ class GeminiProvider:
         )
         self._api = GeminiAPI(api_key)
 
-    def complete(self, request: ProviderRequest) -> ProviderResponse:
+    def _effective_model(self, request: ProviderRequest) -> str:
         model = (request.model if self.allow_model_override else None) or self.model
         if not valid_gemini_model(model) or len(model) > request.limits.max_model_bytes:
             raise ProviderError("Gemini review model ID is invalid")
-        timeout = bounded_transport_timeout(
-            self.timeout_seconds, request.timeout_seconds, label="Gemini"
-        )
+        return model
+
+    def encode_request(self, request: ProviderRequest) -> EncodedRequest:
+        return self._encode_request(request, self._effective_model(request))
+
+    def _encode_request(self, request: ProviderRequest, model: str) -> EncodedRequest:
         output_limit = min(
             self.max_output_tokens, request.max_output_tokens or self.max_output_tokens
         )
@@ -193,9 +201,26 @@ class GeminiProvider:
             "contents": [{"role": "user", "parts": [{"text": request.prompt}]}],
             "generationConfig": config,
         }
+        return EncodedRequest(
+            self.name,
+            model,
+            f"{GEMINI_BASE_URL}/models/{model}:generateContent",
+            canonical(payload).encode("utf-8"),
+            output_limit,
+        )
+
+    @primary_wire_adapter
+    def complete(self, request: ProviderRequest) -> ProviderResponse:
+        model = self._effective_model(request)
+        timeout = bounded_transport_timeout(
+            self.timeout_seconds, request.timeout_seconds, label="Gemini"
+        )
+        encoded = self._encode_request(request, model)
+        output_limit = encoded.output_tokens
+        assert output_limit is not None
         raw = self._api.post(
-            f"models/{model}:generateContent",
-            canonical(payload),
+            encoded.endpoint.removeprefix(GEMINI_BASE_URL + "/"),
+            primary_transport_body(encoded),
             timeout,
             request.max_response_bytes,
         )

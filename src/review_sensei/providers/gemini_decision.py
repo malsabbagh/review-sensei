@@ -6,6 +6,7 @@ from ..decision_configuration import DecisionConfiguration
 from ..decision_execution import DecisionExecution
 from ..decision_provider import canonical
 from ..errors import ReviewInputError
+from ..request_packing import EncodedRequest
 from ..review_decision_contract import (
     PROBABILITY_TOLERANCE,
     ReviewDecisionAnswer,
@@ -13,7 +14,7 @@ from ..review_decision_contract import (
     ReviewDecisionResponse,
     strict_json,
 )
-from .gemini import GeminiAPI
+from .gemini import GEMINI_BASE_URL, GeminiAPI
 
 
 class GeminiDecisionProvider:
@@ -52,14 +53,26 @@ class GeminiDecisionProvider:
             }
         )
 
+    def encode_request(self, request: ReviewDecisionRequest) -> EncodedRequest:
+        return EncodedRequest(
+            self.name,
+            self.model,
+            f"{GEMINI_BASE_URL}/decisions",
+            self.serialize_request(request).encode("utf-8"),
+        )
+
     def evaluate(
         self, request: ReviewDecisionRequest, execution: DecisionExecution
     ) -> ReviewDecisionResponse:
-        payload = self.serialize_request(request)
+        encoded = self.encode_request(request)
+
         raw = execution.execute(
-            payload,
+            encoded.body.decode("utf-8"),
             lambda timeout, maximum: self._api.post(
-                "decisions", payload, timeout, maximum
+                encoded.endpoint.removeprefix(GEMINI_BASE_URL + "/"),
+                encoded.body,
+                timeout,
+                maximum,
             ),
         )
         value = strict_json(raw)

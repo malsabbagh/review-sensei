@@ -19,6 +19,7 @@ from .models import ProviderRequest, ProviderResponse
 from .outcomes import ResourceBudgetTracker
 from .planning import ReviewWorkPlan, WorkBatch
 from .providers.base import ReviewProvider
+from .request_packing import EncodedRequest, complete_primary, probe_primary_wire
 from .validation import utf8_size, validate_bounded_text
 
 _LOGGER = logging.getLogger(__name__)
@@ -504,18 +505,38 @@ def execute_call(
             ) or provider.model
             budgets.capabilities.require_provider(provider, model=selected_model)
 
+    def probe_dispatch(
+        candidate: ProviderRequest, *, correction_prompt: str | None = None
+    ) -> tuple[bool, EncodedRequest | None]:
+        prompt = candidate.prompt if correction_prompt is None else correction_prompt
+        prompt_size = utf8_size(prompt, label="work prompt")
+        if (
+            prompt_size > candidate.max_prompt_bytes
+            or tracker.prompt_bytes + prompt_size > budgets.max_total_prompt_bytes
+            or not budgets.fits_prompt(
+                prompt, output_tokens=candidate.max_output_tokens
+            )
+        ):
+            return False, None
+        if not budgets.primary_wire_admission:
+            return True, None
+        return probe_primary_wire(
+            provider,
+            candidate
+            if correction_prompt is None
+            else replace(candidate, prompt=correction_prompt),
+            window=budgets.effective_prompt_ceiling_bytes(
+                output_tokens=candidate.max_output_tokens
+            )[0],
+        )
+
     while True:
         require_binding()
         diagnostic = tracker.admit_call(request.prompt)
         if diagnostic:
             return CallResult(diagnostic=diagnostic)
-        prompt_bytes = utf8_size(request.prompt, label="work prompt")
-        if (
-            not budgets.fits_prompt(
-                request.prompt, output_tokens=request.max_output_tokens
-            )
-            or tracker.prompt_bytes + prompt_bytes > budgets.max_total_prompt_bytes
-        ):
+        prompt_fits, admitted = probe_dispatch(request)
+        if not prompt_fits:
             return CallResult(diagnostic="prompt_budget")
         output_limit = min(
             request.max_response_bytes,
@@ -578,7 +599,7 @@ def execute_call(
             return CallResult(diagnostic="deadline_exceeded")
         bounded = replace(bounded, timeout_seconds=min(timeout, remaining))
         try:
-            response = provider.complete(bounded)
+            response = complete_primary(provider, bounded, admitted)
         except ProviderError as exc:
             output_accounting.uncertain()
             if after_accounting is not None:
@@ -656,17 +677,13 @@ def execute_call(
                 context = correction_context()
                 if context:
                     correction_prompt += "\n\n" + context
-                # A caller may require a complete witness to repair safely.
-                # Refuse rather than omit it or build an oversized request.
-                prompt_size = utf8_size(correction_prompt, label="work correction")
+                # None means the whole required witness cannot fit. An empty
+                # string means there were no host-approved obligations to add.
                 correction_unfit = (
                     context is None
-                    or prompt_size > original.max_prompt_bytes
-                    or tracker.prompt_bytes + prompt_size
-                    > budgets.max_total_prompt_bytes
-                    or not budgets.fits_prompt(
-                        correction_prompt, output_tokens=original.max_output_tokens
-                    )
+                    or not probe_dispatch(
+                        original, correction_prompt=correction_prompt
+                    )[0]
                 )
                 if correction_unfit:
                     retrying = False

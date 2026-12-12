@@ -141,17 +141,22 @@ invalidate the targeted evidence policy identity. Unchanged-source lookup
 follows its separate trusted-base symbol policy. The approved index stays in
 memory for the run. Each follow-up renders the selected evidence within its
 batch limits and charges it against the original aggregate budget.
-If a requested full sibling does not fit, the runner can send exact hunks
-or split a large hunk only at original line boundaries. Every fragment keeps
-the assigned reference and required context. An indivisible line or exhausted
-budget leaves the relationship pending; a fragment never substitutes for
-the full requested evidence.
+Independent scope requests can go in separate batches. When two completed
+primary batches request the same sibling for their own assigned reference
+hunks, the runner keeps the exact origin of each request instead of requiring
+both sets of reference hunks in one request. Every request keeps its full
+approved companion evidence. A single relationship that requires the whole
+sibling or an explicitly requested whole reference stays pending if it
+cannot fit. Clean answers on separate fragments cannot settle that request.
+The model's `kind` label does not certify independence.
 
 A denied request permits one correction within the original batch allowance.
-The correction receives the exact approved path and range obligations that the
-host will recheck, even if valid scope preceded a format error in another part
-of the reply. This bounded metadata contains no raw reply, denied paths,
-unavailable ranges or explanations. The model must preserve approved path-only
+When host-approved scope obligations exist, the correction carries the exact
+paths and available ranges that the host will recheck. An already validated
+live scope remains an obligation if another reply field has a format error.
+An ordinary format correction with no retained scope does not add a witness.
+The bounded metadata contains no raw reply, denied paths, unavailable ranges
+or explanations. The model must preserve approved path-only
 requests as whole diffs and keep the exact coordinates of approved ranges. A
 denied selector can use another eligible path that answers the same question;
 keeping the same path requires available lines inside the original coordinates.
@@ -160,6 +165,16 @@ the original budget, it is not sent. An omitted obligation, a second denial or
 an unfunded follow-up leaves the batch incomplete and withholds approval. Set
 `advanced.context.targeted_diff_evidence` to `false` in the trusted configuration
 to use the original batch-local behavior.
+
+### Hosted discovery prior findings
+
+For exact-wire hosted discovery, sizing and execution use the same applicable
+prior findings for each batch, including verified rename aliases. Required
+fixes and human decisions retain their existing bounded instruction snippets.
+Optional historical prose is not repeated in each request. Request metadata
+keeps its bounded scoped IDs, and every original finding instance and full body
+remain available to hosted verification, output, and reconciliation. Omitting
+optional prose never closes a finding or releases a required obligation.
 
 A broader discovery request remains a separate mode. A trusted library host may
 provide `broader_service` to `reassess` and receive its full `ReviewRun` in

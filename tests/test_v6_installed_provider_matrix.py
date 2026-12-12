@@ -11,6 +11,7 @@ import runpy
 import ssl
 import sys
 import unittest
+from collections import Counter
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from email.message import Message
 from functools import partial
@@ -1078,25 +1079,27 @@ class InstalledReadOnlyAndRefusalMatrixTests(_MatrixHarnessMixin):
 
 class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
     def test_artifacts_none_persists_pr_ledger_and_recovers_multi_batch_restart(self):
-        # Set batch_prompt_bytes and per-file patches so src/a.py and src/b.py split into two batches.
+        # Exact wire admission can subdivide either file. Crash at the second
+        # persisted batch, regardless of its assigned file or fragment.
         policy = _make_policy(
             ROUTES[0],
             artifacts="none",
             extra_advanced="  review_work:\n    mode: unified\n    batch_prompt_bytes: 16000\n",
         )
         with self.matrix_fixture(ROUTES[0], policy_text=policy) as (h, requests):
-            pad_a = "\n".join(f"+    val_{i} = {i}" for i in range(400))
-            pad_b = "\n".join(f"+    tok_{i} = {i}" for i in range(400))
+            added_lines = 400
+            pad_a = "\n".join(f"+    val_{i} = {i}" for i in range(added_lines))
+            pad_b = "\n".join(f"+    tok_{i} = {i}" for i in range(added_lines))
             h.files = [
                 {
                     "filename": "src/a.py",
                     "status": "modified",
-                    "patch": f"@@ -1,2 +1,402 @@\n def check(data):\n{pad_a}\n     return data\n",
+                    "patch": f"@@ -1,2 +1,{added_lines + 2} @@\n def check(data):\n{pad_a}\n     return data\n",
                 },
                 {
                     "filename": "src/b.py",
                     "status": "modified",
-                    "patch": f"@@ -1,2 +1,402 @@\n def validate(token):\n{pad_b}\n     return token\n",
+                    "patch": f"@@ -1,2 +1,{added_lines + 2} @@\n def validate(token):\n{pad_b}\n     return token\n",
                 },
             ]
             h.reassessment_head = {
@@ -1155,6 +1158,33 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
             self.assertTrue(
                 batch_outputs_after_crash[0].batch_id.startswith("batch-000")
             )
+            [persisted_plan] = [
+                r
+                for c in h.pr.comments
+                for r in extract_v6_record_markers(c["body"])
+                if isinstance(r, BatchPlanRecord)
+            ]
+            self.assertGreaterEqual(len(persisted_plan.batches), 2)
+            first = persisted_plan.batches[0]
+            self.assertEqual(
+                batch_outputs_after_crash[0].hunk_ids_reviewed,
+                tuple(first["primary_hunk_ids"]),
+            )
+
+            def reviewed_lines(provider_requests):
+                return Counter(
+                    line
+                    for request in provider_requests
+                    for line in request["prompt"]
+                    .split("<pull-request-diff>", 1)[1]
+                    .split("</pull-request-diff>", 1)[0]
+                    .splitlines()
+                    if line.startswith(("+    val_", "+    tok_"))
+                )
+
+            paid_lines = reviewed_lines(requests)
+            self.assertTrue(paid_lines)
+            paid_calls = len(requests)
 
             # Run 2 (fresh runner job, zero local artifacts, run_id=5003) restarts from PR ledger.
             requests.clear()
@@ -1168,12 +1198,19 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
             self.assertEqual(outcome["status"], "completed", outcome)
             self.assertTrue(outcome["lease_released"])
             self.assertEqual(h.store.state, "IDLE")
-            # Only batch-001 (src/b.py) diff runs inference; batch-000 is reconstructed from PR ledger!
-            self.assertEqual(len(requests), 1)
-            diff_section = requests[0]["prompt"].split("<pull-request-diff>", 1)[1]
-            self.assertIn("diff --git a/src/b.py", diff_section)
-            self.assertNotIn("diff --git a/src/a.py", diff_section)
-            self.assertEqual(outcome["model_calls_started"], 1)
+            # The first persisted range is never redispatched, even when
+            # the remaining batch contains more hunks from that same path.
+            resumed_lines = reviewed_lines(requests)
+            self.assertTrue(resumed_lines)
+            self.assertFalse(paid_lines & resumed_lines)
+            self.assertEqual(
+                paid_lines + resumed_lines,
+                Counter(pad_a.splitlines() + pad_b.splitlines()),
+            )
+            self.assertEqual(outcome["model_calls_started"], len(requests))
+            self.assertEqual(
+                outcome["operation_model_calls_total"], paid_calls + len(requests)
+            )
             self.assertEqual(
                 [r["state"] for r in h.pr.reviews], ["COMMENTED", "APPROVED"]
             )
@@ -1181,10 +1218,21 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
             records = [
                 r for c in h.pr.comments for r in extract_v6_record_markers(c["body"])
             ]
-            self.assertTrue(any(isinstance(r, BatchPlanRecord) for r in records))
+            [plan] = [r for r in records if isinstance(r, BatchPlanRecord)]
+            self.assertEqual(plan, persisted_plan)
             self.assertTrue(any(isinstance(r, BatchDispatchRecord) for r in records))
+            outputs = [r for r in records if isinstance(r, BatchOutputRecord)]
+            self.assertEqual(len(outputs), len(plan.batches))
             self.assertEqual(
-                len([r for r in records if isinstance(r, BatchOutputRecord)]), 2
+                {r.batch_id: r.hunk_ids_reviewed for r in outputs},
+                {
+                    batch["batch_id"]: tuple(batch["primary_hunk_ids"])
+                    for batch in plan.batches
+                },
+            )
+            self.assertEqual(
+                sum(r.provider_calls for r in outputs),
+                outcome["operation_model_calls_total"],
             )
 
     def test_partial_coverage_withholds_approval_and_requires_attention(self):
