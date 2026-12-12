@@ -61,11 +61,29 @@ class ReviewWorkBudgetTests(unittest.TestCase):
         self.assertEqual(unified.advanced.review_work.mode, "unified")
         self.assertEqual(unified.advanced.review_work.batch_diff_bytes, 65536)
 
+    def test_yaml_diff_target_defaults_to_and_accepts_the_prompt_floor(self):
+        omitted = parse_configuration_text(
+            "schema: 1\nadvanced:\n  review_work:\n    mode: unified\n"
+        )
+        self.assertEqual(
+            omitted.advanced.review_work.batch_diff_bytes, MIN_PROMPT_BYTES
+        )
+        explicit = parse_configuration_text(
+            "schema: 1\nadvanced:\n  review_work:\n    mode: unified\n"
+            f"    batch_diff_bytes: {MIN_PROMPT_BYTES}\n"
+        )
+        effective = explicit.advanced.review_work.effective(
+            limits=ReviewLimits(), resource=ResourceBudget.create(), mode="discovery"
+        )
+        self.assertEqual(effective.batch_diff_bytes, MIN_PROMPT_BYTES)
+
     def test_unknown_provider_uses_configured_reassessment_prompt_target(self):
         budgets = ReviewWorkBudgets(mode="unified")
         effective = budgets.effective(
             limits=ReviewLimits(), resource=ResourceBudget.create(), mode="reassessment"
         )
+        self.assertEqual(budgets.batch_diff_bytes, MIN_PROMPT_BYTES)
+        self.assertEqual(effective.batch_diff_bytes, MIN_PROMPT_BYTES)
         self.assertEqual(effective.batch_prompt_bytes, MIN_PROMPT_BYTES)
         self.assertEqual(effective.batch_output_bytes, 16 * 1024)
         self.assertFalse(effective.provider_qualified)

@@ -84,7 +84,9 @@ class V6DecisionRequestPackingTests(_Wave2BHarness):
         wire_sizes = []
 
         def prepare(**kwargs):
-            context = prepare_v6_fresh_analysis_context(**kwargs, batch_max_files=1)
+            context = prepare_v6_fresh_analysis_context(
+                **kwargs, batch_max_files=1, batch_max_bytes=64 * 1024
+            )
             contexts.append(context)
             return context
 

@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .budgets import MIN_PROMPT_BYTES
 from .diff import DiffFileRecord, DiffHunk, analyze_diff, analyze_materialized_file_diff
 from .errors import ReviewInputError, ReviewSenseiError
 from .evidence import EvidenceSnapshot, HunkFragment
@@ -34,7 +35,9 @@ from .hunk_subdivision import subdivide_hunk
 from .request_packing import plan_atomic_batches
 from .validation import DEFAULT_REVIEW_LIMITS
 
-DEFAULT_PRIMARY_BATCH_MAX_BYTES = 64 * 1024
+# The raw-diff cap matches the built-in prompt floor. A lower default would
+# split a batch whose measured prompt still fits. Callers may pass a tighter cap.
+DEFAULT_PRIMARY_BATCH_MAX_BYTES = MIN_PROMPT_BYTES
 DEFAULT_PRIMARY_BATCH_MAX_FILES = 50
 DEFAULT_PRIMARY_BATCH_MAX_HUNKS = 200
 

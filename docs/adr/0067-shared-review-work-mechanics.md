@@ -6,7 +6,7 @@ Owners/Reviewers: Maintainers
 Approved by: not applicable
 Related issue: none; user-authorized implementation of the unified review plan
 Related PR: [#228](https://github.com/malsabbagh/review-sensei/pull/228)
-Amended by: [ADR 0149](0149-remove-unqualified-48k-prompt-ceiling.md) (unknown providers no longer keep a 48 KiB prompt)
+Amended by: [ADR 0149](0149-remove-unqualified-48k-prompt-ceiling.md) (256 KiB built-in prompt and diff targets; the 48 KiB unqualified prompt is removed)
 
 ## Context
 
@@ -44,8 +44,11 @@ it is unrelated to the retired legacy convergence-policy selection. No consumer 
 changes are made here. The reusable workflow source serializes provider work
 for each PR across modes and backends without cancelling an active sibling.
 
-128 KiB diff / 256 KiB prompt are configurable preferred batch targets, not
-model-capacity claims. Unknown providers keep a 48 KiB serialized work prompt;
+128 KiB diff / 256 KiB prompt were the original configurable preferred batch
+targets, not model-capacity claims. ADR 0149 raises the packaged diff target
+to 256 KiB so it does not bind below the prompt floor; an explicit
+`batch_diff_bytes` may still be lower. Unknown providers no longer keep a
+48 KiB serialized work prompt;
 reassessment output remains at most 16 KiB. Qualified capabilities require a
 trusted exact provider/model identity and a qualified UTF-8-byte upper-bound
 token estimator. Context admission reserves model output, framing and a safety

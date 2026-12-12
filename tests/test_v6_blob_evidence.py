@@ -248,6 +248,10 @@ class BlobEvidenceTests(unittest.TestCase):
         verify_expected_hunks_reviewed(ctx, ids)
         (parent,) = ctx.sub_hunks_by_parent
         # Neither a parent label nor the adjacent fragments cover the missing middle.
+        self.assertGreater(len(ids), 2)
+        middle = len(ids) // 2
         with self.assertRaises(ReviewInputError) as missing:
-            verify_expected_hunks_reviewed(ctx, (*ids[:10], parent, *ids[11:]))
+            verify_expected_hunks_reviewed(
+                ctx, (*ids[:middle], parent, *ids[middle + 1 :])
+            )
         self.assertEqual(missing.exception.diagnostic, "v6_batch_incomplete_coverage")
