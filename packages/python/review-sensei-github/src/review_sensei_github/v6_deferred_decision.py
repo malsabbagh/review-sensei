@@ -611,6 +611,7 @@ def run_deferred_decision_pass(
     total_input_limit: int = MAX_TOTAL_PROMPT_BYTES,
     total_output_limit: int = MAX_TOTAL_OUTPUT_BYTES,
     primary_usage: BatchUsage | None = None,
+    on_primary_usage: Callable[[int], None] | None = None,
 ) -> DeferredDecisionPassOutcome:
     """Authenticate cross-batch evidence and run/replay deferred Decision triage."""
     prefix = deferred_decision_prefix(operation_id)
@@ -1775,6 +1776,10 @@ def run_deferred_decision_pass(
                 calls_remaining = max(0, calls_remaining - metered_delta)
                 if primary_only:
                     deferred_primary_total += metered_delta
+                    if metered_delta and on_primary_usage and primary_usage is not None:
+                        on_primary_usage(
+                            primary_usage.metered_calls + deferred_primary_total
+                        )
             outcome_rec = ReassessmentPartRecord(
                 record_id=f"{prefix}outcome:{b.batch_id}:{seq:03d}:{req_digest[:12]}",
                 operation_id=operation_id,
@@ -1953,6 +1958,10 @@ def run_deferred_decision_pass(
                     calls_remaining = max(0, calls_remaining - calls_delta)
                     if primary_only:
                         deferred_primary_total += calls_delta
+                        if on_primary_usage and primary_usage is not None:
+                            on_primary_usage(
+                                primary_usage.metered_calls + deferred_primary_total
+                            )
                 v_updates = (
                     []
                     if v_status == "failed"

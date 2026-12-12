@@ -4656,6 +4656,43 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         )
         return report
 
+    def test_installed_retry_uses_configured_reserve_and_warns_once(self) -> None:
+        provider, port = self._start_mock_provider()
+        policy = self._write_trusted_policy(
+            "reserve-policy", port, max_provider_calls=1
+        )
+        source = policy / ".reviewsensei.yml"
+        settings = yaml.safe_load(source.read_text())
+        settings["advanced"]["review_work"] = {"mode": "unified"}
+        settings["advanced"]["resources"]["provider_call_reserve"] = 1
+        source.write_text(yaml.safe_dump(settings))
+        number, run = 82, 9282
+        pr = self.gh_state.ensure_pr(number)
+
+        def review(_prompt):
+            # Exercise a paid structural correction after the single base call.
+            provider.invalid_review = provider.calls == 1
+            return {"summary": "Reviewed.", "comments": []}
+
+        provider.review_for_prompt = review
+        result = self._push_review(number, HEAD_SHA, run, policy)
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(
+            (provider.calls, result["operation_model_calls_total"]), (2, 2)
+        )
+        (plan,) = [
+            item
+            for comment in pr["comments"]
+            for item in extract_v6_record_markers(comment["body"])
+            if isinstance(item, BatchPlanRecord)
+        ]
+        self.assertEqual((plan.max_provider_calls, plan.provider_call_reserve), (1, 1))
+        summary = self.tmp_path / f"summary-{run}.md"
+        self.assertEqual(
+            summary.read_text().count("Provider call reserve used 1 of 1"), 1
+        )
+        self._assert_no_secret_leaks(summary)
+
     def test_installed_ollama_equivalence_preserves_original_blocking_thread(
         self,
     ) -> None:

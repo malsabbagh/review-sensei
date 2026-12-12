@@ -19,6 +19,11 @@ candidates. All use the selected adapter's encoder to measure requests.
 final host instructions, single-writer fencing, ledger persistence, restart
 accounting and approval eligibility. [ADR 0147](adr/0147-serialized-review-request-admission.md)
 
+A new packed v6 plan may carry an explicit primary call reserve. The
+coordinator counts attempts across restarts and reports reserve use in the
+Actions summary. The base allowance still determines Decision defaults.
+See [ADR 0150](adr/0150-hosted-provider-call-reserve.md).
+
 See [hosted discovery prior findings](shared-review-work.md#hosted-discovery-prior-findings)
 for the scope used by sizing and dispatch.
 

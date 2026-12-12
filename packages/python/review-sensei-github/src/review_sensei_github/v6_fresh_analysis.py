@@ -475,6 +475,9 @@ class V6FreshAnalysisContext:
     # Legacy dispatch has a byte ceiling without a unified recovery ledger.
     legacy_prompt_ceiling_bytes: int | None = None
 
+    # Optional headroom for a packed, authenticated hosted review only.
+    provider_call_reserve: int = 0
+
     @property
     def primary_input_window_bytes(self) -> int | None:
         """The hosted primary planner and Decision calls share the admitted window."""
@@ -721,6 +724,12 @@ def compute_trusted_policy_and_config_digests(
     configuration_digest = ReviewTransaction.compute_configuration_digest(
         config_context
     )
+    reserve = configuration.advanced.resources.provider_call_reserve
+    if reserve and configuration.advanced.review_work.mode == "unified":
+        # Preserve historical identities for the ordinary zero-reserve policy.
+        configuration_digest = canonical_sha256(
+            {"configuration": configuration_digest, "provider_call_reserve": reserve}
+        )
     return policy_digest, configuration_digest
 
 
@@ -4237,6 +4246,11 @@ def prepare_v6_fresh_analysis_context(
         request_window_bytes=prompt_ceiling_bytes if unified_wire else None,
         legacy_prompt_ceiling_bytes=(
             prompt_ceiling_bytes if use_serialized_sizing and not unified_wire else None
+        ),
+        provider_call_reserve=(
+            configuration.advanced.resources.provider_call_reserve
+            if unified_wire
+            else 0
         ),
     )
     if exception_eligible:

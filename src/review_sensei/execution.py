@@ -13,7 +13,12 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Generic, Protocol, TypeVar
 
 from .budgets import EffectiveWorkBudget
-from .errors import ProviderError, ReviewFormatError, ReviewInputError
+from .errors import (
+    ProviderError,
+    ProviderHTTPRejected,
+    ReviewFormatError,
+    ReviewInputError,
+)
 from .evidence import evidence_digest
 from .models import ProviderRequest, ProviderResponse
 from .outcomes import ResourceBudgetTracker
@@ -681,7 +686,14 @@ def execute_call(
                 after_accounting()
             return stopped(exc.diagnostic or "request_encoding_unavailable")
         except ProviderError as exc:
-            output_accounting.uncertain()
+            # Match dispatch_primary: an HTTP status rejected before the body
+            # was opened has no model output. The attempt and input stay charged.
+            if plan.wire is not None and isinstance(exc, ProviderHTTPRejected):
+                with tracker.dispatch_lock:
+                    tracker.response_bytes_reserved -= output_limit
+                    output_accounting.inflight_response_bytes = 0
+            else:
+                output_accounting.uncertain()
             if after_accounting is not None:
                 after_accounting()
             if tracker.remaining_seconds() <= 0:
@@ -690,6 +702,10 @@ def execute_call(
                 return stopped("provider_failed")
             reason = tracker.admit_transport_retry(exc.retry_after_seconds)
             if reason:
+                return stopped(reason)
+            # Do not sleep or charge a retry when the failed dispatch spent
+            # the final call in the current window.
+            if reason := tracker.admit_call(request.prompt):
                 return stopped(reason)
             tracker.sleep_transport_retry(exc.retry_after_seconds)
             if after_accounting is not None:

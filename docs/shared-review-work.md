@@ -277,3 +277,33 @@ by this implementation.
 Provider quality/capacity qualification, hosted pilots and any default or
 consumer rollout remain separate phases. Broader publication and recovery need
 the explicit trusted opt-ins described above. See [ADR 0067](adr/0067-shared-review-work-mechanics.md).
+
+## Optional hosted call reserve
+
+Use a compatible v6 runner before adding this setting to trusted configuration.
+The following example authorizes 64 primary calls plus up to 32 extra calls
+when needed.
+
+```yaml
+schema: 1
+advanced:
+  review_work:
+    mode: unified
+  resources:
+    max_provider_calls: 64
+    provider_call_reserve: 32
+```
+
+The reserve accepts integers from 0 to 32. Omit it to keep the existing
+hard cap. Only new hosted plans with separate primary accounting can use
+it. Direct CLI and legacy reviews keep their existing limits.
+
+With this example, call 65 uses the first extra slot and call 97 is refused.
+The GitHub Actions summary warns when extra calls are used. Failed attempts
+and retries each consume a slot. A restart keeps the charges. A separately
+requested remaining-work window cannot grant another reserve.
+
+A reserve cannot override a provider rate limit. Transient rejections can
+retry within the original retry limit and deadline. Timeouts retain unknown
+output charges. Permanent errors, invalid evidence and exhausted byte limits
+can still stop the review. See [ADR 0150](adr/0150-hosted-provider-call-reserve.md).

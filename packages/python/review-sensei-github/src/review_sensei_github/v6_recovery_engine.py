@@ -941,9 +941,10 @@ class _CollectedLedger:
                 return (
                     _attempt_plan(self, latest) == plan
                     and latest.accounting is not None
-                    and latest.accounting.usage.metered_calls == plan.max_provider_calls
+                    and latest.accounting.usage.metered_calls
+                    == plan.effective_provider_calls
                     and evidence
-                    == f"primary_call_budget:{plan.max_provider_calls}/{plan.max_provider_calls}"
+                    == f"primary_call_budget:{plan.effective_provider_calls}/{plan.effective_provider_calls}"
                 )
             _, _, used = _summarize_operation_provider_calls(
                 self, operation_id=hold.operation_id, plan_sha256=plan_sha
@@ -1079,7 +1080,7 @@ def _attempt_plan(
                 or after is None
                 or before.usage.decision_api_calls is None
                 or before.deadline_ms != after.deadline_ms
-                or after.usage.metered_calls > plan.max_provider_calls
+                or after.usage.metered_calls > plan.effective_provider_calls
                 or not previous_end < start < end
                 or (previous_accounting is not None and previous_accounting != before)
             ):
@@ -1110,7 +1111,8 @@ def _attempt_plan(
 class _PriorBatchWindow:
     """Prior provider charges and the latest verified outcome for each batch."""
 
-    call_limit: int
+    base_calls: int
+    provider_call_reserve: int = 0
     calls: int = 0
     primary_call_budget: bool | None = None
     started_at: float | None = None
@@ -1122,6 +1124,17 @@ class _PriorBatchWindow:
     paid_outcomes: list[BatchAttemptRecord | BatchOutputRecord] = field(
         default_factory=list
     )
+
+    @property
+    def call_limit(self) -> int:
+        return self.base_calls + self.provider_call_reserve
+
+    def restrict_to(self, plan: BatchPlanRecord) -> None:
+        # A takeover cannot turn the remaining base or reserve into a new grant.
+        self.base_calls = min(self.base_calls, plan.max_provider_calls)
+        self.provider_call_reserve = min(
+            self.provider_call_reserve, plan.provider_call_reserve
+        )
 
     def add_outcomes(
         self,
@@ -1171,6 +1184,41 @@ def _snapshot_plans(
             context.configuration_digest,
         )
     ]
+
+
+def _reserve_plan_conflict(
+    ledger: _CollectedLedger, context: V6FreshAnalysisContext, request: RecoveryRequest
+) -> str | None:
+    """A changed configuration must not hide charges on an unfinished review."""
+    pending = {request.operation_id}
+    if not request.full_rescan:
+        published = {i.operation_id for i in ledger.intents} | {
+            r.operation_id for r in ledger.receipts
+        }
+        pending.update(
+            d.operation_id
+            for d in ledger.batch_dispatches
+            if d.operation_id not in published
+        )
+    plans: tuple[BatchPlanRecord | BatchPlanManifestRecord, ...] = (
+        *ledger.batch_plans,
+        *ledger.batch_plan_manifests,
+    )
+    for plan in plans:
+        if (
+            plan.operation_id in pending
+            and (plan.provider_call_reserve or context.provider_call_reserve)
+            and plan.pr_head_sha == context.head_sha
+            and plan.base_sha == context.base_sha
+            and plan.merge_base_sha == context.merge_base_sha
+            and plan.inventory_sha256 == context.inventory_sha256
+            and (
+                plan.configuration_digest != context.configuration_digest
+                or plan.policy_digest != context.policy_digest
+            )
+        ):
+            return plan.record_id
+    return None
 
 
 def _checkpoint_context(
@@ -1303,6 +1351,8 @@ def _retain_prior_window(
         ) or canonical_sha256(plan.non_text_changes) != canonical_sha256(
             context.non_text_changes
         ):
+            if plan.provider_call_reserve or context.provider_call_reserve:
+                return plan.record_id
             continue
         if context.request_window_bytes is not None and not review_remaining:
             # A follow-on allowance can replay bounded primary receipts. Post-
@@ -1341,7 +1391,7 @@ def _retain_prior_window(
                     acquired = datetime.fromisoformat(owner.acquired_at).timestamp()
                     window.started_at = min(acquired, window.started_at or acquired)
             window.calls += sum(r.provider_calls for r in outcomes)
-            window.call_limit = min(window.call_limit, plan.max_provider_calls)
+            window.restrict_to(plan)
             window.paid_dispatches.extend(
                 d for d in ledger.batch_dispatches if d.operation_id == op
             )
@@ -1541,7 +1591,7 @@ def _retained_post_batch_cost(
     )
     primary_limit = min(
         (
-            plan.max_provider_calls
+            plan.effective_provider_calls
             for plan in plans
             if plan.operation_id == operation_id and plan.primary_call_budget
         ),
@@ -1620,9 +1670,9 @@ def _retained_post_batch_cost(
                 continue
             count = int(raw_total)
             primary = int(primary_tags[0])
-            if not primary <= min(
-                RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING, count
-            ) or (key in primary_charges and primary_charges[key] != primary):
+            if not primary <= min(primary_limit, count) or (
+                key in primary_charges and primary_charges[key] != primary
+            ):
                 unknown = True
                 continue
             primary_charges[key] = primary
@@ -3307,6 +3357,7 @@ def _split_batch_plan_into_parts(
         configuration_digest=plan_rec.configuration_digest,
         max_provider_calls=plan_rec.max_provider_calls,
         primary_call_budget=plan_rec.primary_call_budget,
+        provider_call_reserve=plan_rec.provider_call_reserve,
         plan_sha256=plan_sha256,
         total_parts=total_parts,
         part_record_ids=tuple(part.record_id for part in parts),
@@ -7492,6 +7543,9 @@ class V6RecoveryEngine:
             configuration_digest=context.configuration_digest,
             max_provider_calls=context.max_provider_calls,
             primary_call_budget=primary_call_budget,
+            provider_call_reserve=context.provider_call_reserve
+            if primary_call_budget
+            else 0,
             batches=tuple(b.to_plan_dict() for b in context.planned_batches),
             non_text_changes=context.non_text_changes,
         )
@@ -7755,6 +7809,17 @@ class V6RecoveryEngine:
                 ),
                 accounting_attached=True,
             ) from paused
+        finally:
+            # Report only newly charged primary work, including failed attempts.
+            # Pure replay and Decision API calls never create another warning.
+            if "reserve_usage" in pause_accounting:
+                base, reserve, total = pause_accounting["reserve_usage"]
+                write_v6_step_summary(
+                    "\n> [!WARNING]\n"
+                    f"> Provider call reserve used {total - base} of {reserve} extra primary calls "
+                    f"(base {base}, total {total} of {base + reserve}).\n",
+                    sink=request.step_summary_sink,
+                )
 
     def _run_restartable_batch_analysis_impl(
         self,
@@ -7918,38 +7983,61 @@ class V6RecoveryEngine:
         context, conflicting_plan_id = _checkpoint_context(
             collected, context, operation_id=scoped_request.operation_id
         )
-        prior_window = _PriorBatchWindow(context.max_provider_calls)
-        incomplete_batches: dict[str, BatchAttemptRecord] = {}
-        if not scoped_request.full_rescan:
-            record_id = conflicting_plan_id or _retain_prior_window(
-                collected,
-                context,
-                scoped_request.operation_id,
-                prior_window,
-                review_remaining=scoped_request.review_remaining,
-            )
-            if record_id is not None:
-                return (
-                    scoped_request,
-                    None,
-                    calls_started_this_run,
-                    owners,
-                    owner_cid,
-                    unresolved_results,
-                    result_parts,
-                    result_manifests,
-                    comment_ids_by_record_id,
-                    self._finalize_hold(
-                        request=scoped_request,
-                        guard=guard,
-                        prior_hint=prior_hint,
-                        blocker="ambiguous_batch_inference_outcome",
-                        missing_evidence=(record_id,),
-                        model_calls_started=calls_started_this_run,
-                        operation_model_calls_total=known_op_calls,
-                        operation_model_calls_unknown=op_calls_unknown,
-                    ),
+        prior_window = _PriorBatchWindow(
+            context.max_provider_calls,
+            # An explicit remaining-work operation already owns a separate
+            # base allowance. It cannot renew the original reserve.
+            context.provider_call_reserve
+            if context.planned_batches
+            and context.request_window_bytes is not None
+            and not scoped_request.review_remaining
+            else 0,
+        )
+
+        def record_primary_usage(total: int) -> None:
+            if prior_window.base_calls < total <= prior_window.call_limit:
+                pause_accounting["reserve_usage"] = (
+                    prior_window.base_calls,
+                    prior_window.provider_call_reserve,
+                    total,
                 )
+
+        incomplete_batches: dict[str, BatchAttemptRecord] = {}
+        record_id = _reserve_plan_conflict(collected, context, scoped_request)
+        if not scoped_request.full_rescan:
+            record_id = (
+                record_id
+                or conflicting_plan_id
+                or _retain_prior_window(
+                    collected,
+                    context,
+                    scoped_request.operation_id,
+                    prior_window,
+                    review_remaining=scoped_request.review_remaining,
+                )
+            )
+        if record_id is not None:
+            return (
+                scoped_request,
+                None,
+                calls_started_this_run,
+                owners,
+                owner_cid,
+                unresolved_results,
+                result_parts,
+                result_manifests,
+                comment_ids_by_record_id,
+                self._finalize_hold(
+                    request=scoped_request,
+                    guard=guard,
+                    prior_hint=prior_hint,
+                    blocker="ambiguous_batch_inference_outcome",
+                    missing_evidence=(record_id,),
+                    model_calls_started=calls_started_this_run,
+                    operation_model_calls_total=known_op_calls,
+                    operation_model_calls_unknown=op_calls_unknown,
+                ),
+            )
 
         retained_coverage: V6RetainedCoverageSummary | None = None
         if scoped_request.review_remaining:
@@ -8106,7 +8194,11 @@ class V6RecoveryEngine:
         if context.planned_batches:
             plan_rec, plan_hold = self._ensure_pr_batch_plan(
                 request=scoped_request,
-                context=context,
+                context=replace(
+                    context,
+                    max_provider_calls=prior_window.base_calls,
+                    provider_call_reserve=prior_window.provider_call_reserve,
+                ),
                 input_digest=input_digest,
                 guard=guard,
                 prior_hint=prior_hint,
@@ -8167,9 +8259,7 @@ class V6RecoveryEngine:
                     ),
                 )
 
-            prior_window.call_limit = min(
-                prior_window.call_limit, plan_rec.max_provider_calls
-            )
+            prior_window.restrict_to(plan_rec)
             accounting_unverified = (
                 plan_rec.primary_call_budget and context.request_window_bytes is None
             ) or prior_window.primary_call_budget not in (
@@ -8911,6 +9001,8 @@ class V6RecoveryEngine:
                     if batch_accounting is None or batch_accounting_after is not None:
                         raise unverified_accounting()
                     batch_accounting_after = after
+                    if after.usage.metered_calls > batch_accounting.usage.metered_calls:
+                        record_primary_usage(after.usage.metered_calls)
 
                 def _find_dispatch_cid(
                     ledger: _CollectedLedger,
@@ -9207,17 +9299,33 @@ class V6RecoveryEngine:
                                 exc.diagnostic or "v6_event_binding_invalid",
                                 provider_calls=0,
                             ) from exc
+                    prior_checkpoint = checkpoints.get(b.batch_id)
+                    scope_calls = prior_window.call_limit
+                    if (
+                        scoped_request.review_remaining
+                        and plan_rec.primary_call_budget
+                        and prior_checkpoint is not None
+                        and prior_checkpoint.call_ceiling > scope_calls
+                    ):
+                        # The original scope authenticates partial discovery.
+                        # Only the smaller live allowance can fund new calls.
+                        scope_calls = (
+                            context.max_provider_calls + context.provider_call_reserve
+                        )
                     batch_res, batch_calls = execute_v6_batch(
                         context,
                         b,
-                        remaining_provider_calls=(
-                            prior_window.call_limit - metered_calls
+                        remaining_provider_calls=min(
+                            RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING,
+                            prior_window.call_limit - metered_calls,
                         ),
                         window=BatchWindow(
                             deadline_ms,
                             self.now_fn,
-                            context.max_provider_calls,
-                            checkpoints.get(b.batch_id),
+                            min(
+                                RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING, scope_calls
+                            ),
+                            prior_checkpoint,
                             bool(prior_attempt and newly_funded(b.batch_id)),
                             accounting=batch_accounting,
                             settle=record_batch_usage
@@ -9892,6 +10000,7 @@ class V6RecoveryEngine:
                 now_fn=self.now_fn,
                 existing_parts=verified_deferred_parts,
                 persist_part=_persist_deferred_part,
+                on_primary_usage=record_primary_usage,
                 total_input_limit=total_input_limit,
                 total_output_limit=total_output_limit,
                 primary_usage=(
@@ -9966,8 +10075,9 @@ class V6RecoveryEngine:
                 in_window_calls_used = (
                     batch_accounting.usage.metered_calls + deferred_primary_calls
                 )
-            remaining_verify_calls = max(
-                0, prior_window.call_limit - in_window_calls_used
+            remaining_verify_calls = min(
+                RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING,
+                max(0, prior_window.call_limit - in_window_calls_used),
             )
             verify_timeout_seconds: float | None = None
             if remaining_verify_calls > 0 or can_associate_at_primary_limit:
@@ -9998,6 +10108,14 @@ class V6RecoveryEngine:
                     and verify_timeout_seconds is not None
                     and isinstance(service_budget, ResourceBudget)
                 ):
+                    if (
+                        primary_only
+                        and prior_window.provider_call_reserve
+                        and remaining_verify_calls > service_budget.max_provider_calls
+                    ):
+                        service_budget = replace(
+                            service_budget, max_provider_calls=remaining_verify_calls
+                        )
                     verification_tracker = new_batch_tracker(
                         service_budget,
                         BatchWindow(
@@ -10085,6 +10203,8 @@ class V6RecoveryEngine:
             )
             if verification_tracker is not None and primary_only:
                 verify_primary_calls = verification_tracker.metered_provider_calls
+                if verify_primary_calls:
+                    record_primary_usage(in_window_calls_used + verify_primary_calls)
             if verify_calls > 0:
                 calls_started_this_run += verify_calls
                 known_op_calls += verify_calls
