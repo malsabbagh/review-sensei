@@ -625,7 +625,7 @@ class V6DecisionWholeFileEvidenceTests(_Wave2BHarness):
             "advanced:\n"
             "  review_work:\n"
             "    mode: unified\n"
-            "    batch_prompt_bytes: 20000\n",
+            f"    batch_prompt_bytes: {20000 if split else 24000}\n",
             encoding="utf-8",
         )
         primary = []
@@ -785,14 +785,14 @@ class V6DecisionWholeFileEvidenceTests(_Wave2BHarness):
             self.assertEqual(candidate["verification"], "supported")
 
     def test_split_file_refuses_a_file_level_verdict_on_one_hunk(self) -> None:
-        self._exercise_file_level_finding(line_bytes=10_500, split=True)
+        self._exercise_file_level_finding(line_bytes=7_400, split=True)
 
     def test_whole_file_keeps_both_hunks_in_targeted_verification(self) -> None:
         self._exercise_file_level_finding(line_bytes=4_500, split=False)
 
     def test_later_compare_file_refuses_a_verdict_on_one_hunk(self) -> None:
         self._exercise_file_level_finding(
-            line_bytes=10_500, split=True, compare_diff=True
+            line_bytes=7_400, split=True, compare_diff=True
         )
 
     def test_later_compare_file_keeps_both_hunks_in_targeted_verification(self) -> None:

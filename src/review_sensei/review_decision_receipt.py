@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from typing import TYPE_CHECKING
 
 from .decision_diagnostics import DecisionReason
 from .decision_provider import canonical, sha256
-from .errors import ReviewInputError
+from .errors import ReviewInputError, ReviewResultSizeError
 from .review_decision_contract import bounded_identity, bounded_name
 from .validation import DEFAULT_REVIEW_LIMITS, utf8_size
+
+if TYPE_CHECKING:
+    from .models import ReviewResult
 
 MAX_RECEIPT_BYTES = 65_536
 LEGACY_COMPLETENESS_SCHEMA = "1.2"
@@ -112,6 +116,42 @@ def strip_legacy_completeness(receipt: Mapping[str, object]) -> dict[str, object
             copied.pop("unprocessed_reasons", None)
             copied["schema_version"] = "1.0"
     return copied
+
+
+def build_result_with_legacy_diagnostics(
+    receipt: Mapping[str, object] | None,
+    build: Callable[[Mapping[str, object] | None], ReviewResult],
+) -> ReviewResult:
+    """Only trim optional diagnostic tiers when the exact result exceeds its cap."""
+    try:
+        return build(receipt)
+    except ReviewResultSizeError:
+        if (
+            receipt is None
+            or receipt.get("schema_version") != LEGACY_COMPLETENESS_SCHEMA
+        ):
+            raise
+        validated = canonical_decision_receipt(receipt)
+        legacy = strip_legacy_completeness(validated)
+        # If a known optional extension is present, retain the original reason
+        # diagnostics before falling back to the exact old receipt.
+        diagnostic = {
+            **legacy,
+            **{
+                key: validated[key]
+                for key in (
+                    *LEGACY_COMPLETENESS_FIELDS,
+                    "schema_version",
+                    "unprocessed_reasons",
+                )
+            },
+        }
+        if diagnostic != validated:
+            try:
+                return build(diagnostic)
+            except ReviewResultSizeError:
+                pass
+        return build(legacy)
 
 
 def validate_decision_receipt(value: object) -> None:

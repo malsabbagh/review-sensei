@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Mapping, Sequence, cast
 from urllib.parse import urlsplit
 
 from .coverage import CoverageManifest
-from .errors import ReviewInputError
+from .errors import ReviewInputError, ReviewResultSizeError
 from .evidence import EvidenceSnapshot, TargetedDiffEvidence
 from .generated_mirrors import VerifiedMirrorAttestation
 from .review_verdict import ReviewVerdict, comment_admission, comment_selection_digest
@@ -1706,7 +1706,9 @@ class ReviewResult:
             utf8_size(_json_compact(self.to_dict()), label="review result")
             > self.limits.max_result_bytes
         ):
-            raise ReviewInputError("review result exceeds the configured size limit")
+            raise ReviewResultSizeError(
+                "review result exceeds the configured size limit"
+            )
         if (
             self.transaction is not None
             and self.transaction.result_sha256 is not None
