@@ -91,7 +91,9 @@ signed object, source, wheel availability, provenance and prior smoke. Restore
 a recently reread unknown value. From the trusted checkout retaining both
 objects, after explicit authorization:
 
-```sh
+```bash
+[[ "$failed_object" =~ ^[0-9a-f]{40}$ && "$saved_previous_object" =~ ^[0-9a-f]{40}$ ]] || exit 1
+git cat-file -e "$failed_object^{tag}" && git cat-file -e "$saved_previous_object^{tag}" || exit 1
 git push --force-with-lease="refs/tags/v6-stable:$failed_object" \
   https://github.com/malsabbagh/review-sensei.git "$saved_previous_object:refs/tags/v6-stable"
 ```
