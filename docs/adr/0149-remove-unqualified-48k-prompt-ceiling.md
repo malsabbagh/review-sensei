@@ -44,10 +44,9 @@ every built-in per-request prompt ceiling:
   explicit value remains an operator choice from 1 byte up to the 1 MiB diff
   ceiling.
 - The primary diff partition's built-in byte cap
-  (`DEFAULT_PRIMARY_BATCH_MAX_BYTES`) is `MIN_PROMPT_BYTES`. Hosted preparation
-  raises that default to the effective prompt ceiling when the caller did not
-  pass a smaller cap, so a raw diff is not cut while its measured prompt still
-  fits.
+  (`DEFAULT_PRIMARY_BATCH_MAX_BYTES`) is `MIN_PROMPT_BYTES`, so the default
+  prompt window, not a smaller raw-diff cap, decides where a batch ends. A
+  configured prompt target above 256 KiB does not raise this cap.
 - Qualified capabilities still intersect the ceiling with native context
   headroom; a qualified model window is a measured limit, not a configured one.
 

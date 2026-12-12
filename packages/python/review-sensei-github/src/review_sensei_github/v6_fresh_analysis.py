@@ -3630,10 +3630,6 @@ def prepare_v6_fresh_analysis_context(
         effective_work_budget.batch_prompt_bytes,
         batch_prompt_bytes if batch_prompt_bytes is not None else ceiling_bytes,
     )
-    # An explicit batch_max_bytes stays a tighter partition. The packaged
-    # default must not cut a diff the prompt window still admits.
-    if batch_max_bytes == DEFAULT_BATCH_MAX_BYTES:
-        batch_max_bytes = max(batch_max_bytes, prompt_ceiling_bytes)
 
     policy_digest, configuration_digest = compute_trusted_policy_and_config_digests(
         configuration,
