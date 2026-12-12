@@ -54,10 +54,7 @@ class DecisionExecution:
     def remaining_input_bytes(self) -> int:
         """Maximum UTF-8 payload at this point, without spending or resetting a budget."""
         return min(
-            self.tracker.budget.max_prompt_bytes,
-            self.tracker.request_window_bytes
-            if self.tracker.request_window_bytes is not None
-            else self.tracker.budget.max_prompt_bytes,
+            self.tracker.input_window(),
             self.settings.max_input_bytes - self.input_bytes,
             self.total_input_limit - self.tracker.charged_input_bytes,
         )

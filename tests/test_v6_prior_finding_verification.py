@@ -83,7 +83,7 @@ from review_sensei.models import (
     ReviewComment,
     ReviewResult,
 )
-from review_sensei.outcomes import ResourceBudget, RunOutcome
+from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker, RunOutcome
 from review_sensei.providers.decision import OllamaDecisionProvider
 from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.review_decision_contract import (
@@ -254,6 +254,68 @@ def _fence_verifier(proof_arg: WriterOwnershipProof) -> dict[str, Any]:
 
 class V6PriorFindingVerificationTests(unittest.TestCase):
     """Verify explicit diff-grounded verification and all fail-closed invariants."""
+
+    def test_current_window_splits_prior_claims_before_call_but_never_clears_without_proof(
+        self,
+    ):
+        prior = tuple(
+            _make_prior_finding(
+                path="src/flush.py",
+                line=120 + i,
+                symbol=f"flush_{i}",
+                body=f"Missing guard {i} for buffered values",
+            )
+            for i in range(2)
+        )
+        diff = (
+            "diff --git a/src/flush.py b/src/flush.py\n"
+            "--- a/src/flush.py\n+++ b/src/flush.py\n"
+            "@@ -1 +1 @@\n-old\n+assert len(items) <= max_items\n"
+        )
+        bodies = []
+
+        def opener(request, **kwargs):
+            assert_transport_admission(request)
+            bodies.append(request.data)
+            return io.BytesIO(
+                json.dumps(
+                    {"response": json.dumps({"head_sha": HEAD_A, "assessments": []})}
+                ).encode()
+            )
+
+        def run(claims, window, calls):
+            bodies.clear()
+            tracker = ResourceBudgetTracker(ResourceBudget.create(max_provider_calls=4))
+            tracker.request_window_bytes = window
+            verified, charged = verify_carried_forward_prior_findings(
+                head_sha=HEAD_A,
+                prior_head_sha=PRIOR_HEAD_SHA,
+                prior_findings=claims,
+                merged_result=_clean_complete_result(),
+                incremental_changed_paths=("src/flush.py",),
+                incremental_diff_text=diff,
+                provider=OllamaProvider(model="fixture", opener=opener),
+                model="fixture",
+                tracker=tracker,
+                remaining_provider_calls=calls,
+            )
+            self.assertEqual(verified, {})
+            self.assertEqual(charged, len(bodies))
+            self.assertEqual(tracker.charged_input_bytes, sum(map(len, bodies)))
+
+        run(prior[:1], 49_152, 2)
+        [first] = bodies
+        run(prior, len(first), 2)
+        self.assertEqual(len(bodies), 2)
+        for claim, body in zip(prior, bodies, strict=True):
+            self.assertLessEqual(len(body), len(first))
+            prompt = json.loads(body)["prompt"]
+            self.assertIn(claim.body, prompt)
+            self.assertIn(diff, prompt)
+        run(prior, len(first), 1)
+        self.assertEqual(bodies, [first])
+        run(prior, len(first) - 1, 2)
+        self.assertEqual(bodies, [])
 
     def test_same_file_cross_hunk_fix_verified_and_reconciled(self) -> None:
         prior = _make_prior_finding(

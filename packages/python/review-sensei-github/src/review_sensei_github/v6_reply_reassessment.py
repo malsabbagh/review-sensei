@@ -1844,10 +1844,15 @@ def reassess_v6_human_reply(
             provider, prepare(prompt), window=tracker.request_window_bytes
         )
 
-    def dispatch(prompt: str, field: str) -> Mapping[str, Any]:
-        return _complete_reassessment_json(provider, prepare(prompt), tracker, field)
+    def dispatch(
+        prompt: str, field: str, plan: PlannedRequest | None
+    ) -> Mapping[str, Any]:
+        return _complete_reassessment_json(
+            provider, prepare(prompt), tracker, field, plan=plan
+        )
 
     joint = any(len(f.evidence_paths) > 1 for f in context.pending_findings)
+    simple_plan = None
     if not joint:
         try:
             prompt = _render_reassessment_prompt(
@@ -1858,7 +1863,7 @@ def reassess_v6_human_reply(
                 file_diffs=file_diffs,
                 max_prompt_bytes=max_prompt_bytes,
             )
-            pack_request(prompt)
+            simple_plan = pack_request(prompt)
         except ReviewInputError as exc:
             if exc.diagnostic not in {
                 "v6_reassessment_diff_does_not_fit",
@@ -1895,7 +1900,7 @@ def reassess_v6_human_reply(
     else:
         if journal is not None and journal.restoring:
             raise refused()
-        parsed = dispatch(prompt, "assessments")
+        parsed = dispatch(prompt, "assessments", simple_plan)
     outcome = _validate_provider_reassessment(
         parsed,
         head_sha=context.head_sha,
@@ -1917,6 +1922,8 @@ def _complete_reassessment_json(
     original_request: ProviderRequest,
     tracker: ResourceBudgetTracker,
     field: str,
+    *,
+    plan: PlannedRequest | None = None,
 ) -> Mapping[str, Any]:
     correction = (
         _JSON_CORRECTION
@@ -1962,6 +1969,7 @@ def _complete_reassessment_json(
                 tracker,
                 max_total_input_bytes=tracker.budget.max_prompt_bytes,
                 max_total_output_bytes=tracker.budget.max_output_bytes,
+                plan=plan,
             )
         except RequestHeld:
             raise
@@ -2010,8 +2018,16 @@ def _complete_reassessment_json(
                     utf8_size(corrected_prompt, label="v6 reassessment correction")
                     <= original_request.max_prompt_bytes
                 ):
-                    tracker.structural_retries += 1
                     request = replace(original_request, prompt=corrected_prompt)
+                    plan = pack_primary(
+                        provider,
+                        request,
+                        window=tracker.input_window(
+                            tracker.budget.max_prompt_bytes
+                            - tracker.charged_input_bytes
+                        ),
+                    )
+                    tracker.structural_retries += 1
                     continue
             raise ReviewFormatError(
                 "v6 reassessment response was not valid JSON"
@@ -2040,8 +2056,16 @@ def _complete_reassessment_json(
                     utf8_size(corrected_prompt, label="v6 reassessment correction")
                     <= original_request.max_prompt_bytes
                 ):
-                    tracker.structural_retries += 1
                     request = replace(original_request, prompt=corrected_prompt)
+                    plan = pack_primary(
+                        provider,
+                        request,
+                        window=tracker.input_window(
+                            tracker.budget.max_prompt_bytes
+                            - tracker.charged_input_bytes
+                        ),
+                    )
+                    tracker.structural_retries += 1
                     continue
             raise ReviewFormatError("v6 reassessment response fields are invalid")
 

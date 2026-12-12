@@ -210,7 +210,7 @@ def assess_group(
     reply: str,
     patches: Mapping[str, str],
     limit: int,
-    dispatch: Callable[[str, str], Mapping[str, Any]],
+    dispatch: Callable[[str, str, PlannedRequest | None], Mapping[str, Any]],
     available_calls: int,
     available_bytes: int,
     journal: PartJournal | None = None,
@@ -233,26 +233,33 @@ def assess_group(
         "human_reply": reply,
     }
 
-    def size(prompt: str) -> int:
+    # Retain only selected attempts, never the binary-search probes. The
+    # restoration journal and transport must use the same admitted bytes.
+    plans: dict[str, PlannedRequest] = {}
+
+    def size(prompt: str, *, retain: bool = False) -> int:
         if tracker is not None and tracker.remaining_seconds() <= 0:
             raise _hold("deadline_exceeded")
         if pack_request is None:
             return len(prompt.encode())
         try:
-            return pack_request(prompt).input_bytes
+            plan = pack_request(prompt)
+            if retain and plan.input_bytes <= limit:
+                plans[prompt] = plan
+            return plan.input_bytes
         except RequestHeld as exc:
             if exc.diagnostic != "prompt_budget":
                 raise
             return limit + 1
 
     final = _REVIEW + _json({**common, "literal_patches": patches})
-    final_bytes = size(final)
+    final_bytes = size(final, retain=True)
     needs_parts = final_bytes > limit
     if needs_parts:
         final = _REVIEW + _json(
             {**common, "dictionary_patches": dictionary_patches(patches)}
         )
-        final_bytes = size(final)
+        final_bytes = size(final, retain=True)
         if final_bytes > limit:
             raise _hold("v6_reassessment_diff_does_not_fit")
     # Reserve the joint request before spending on any part. An invalid part
@@ -267,7 +274,10 @@ def assess_group(
         parts: list[tuple[str, str, str]] = []
         for identity, prompt, exact in _pieces(common, patches, limit, size):
             part_calls -= 1
-            part_bytes -= size(prompt)
+            measured = size(prompt, retain=True)
+            if measured > limit:
+                raise _hold("v6_reassessment_diff_does_not_fit")
+            part_bytes -= measured
             if part_calls < 0:
                 raise _hold("provider_call_limit")
             if part_bytes < 0:
@@ -276,12 +286,18 @@ def assess_group(
         skip = 0
         if journal is not None:
             assert tracker is not None
-            skip = journal.open(group, parts, final, tracker, pack_request=pack_request)
+            skip = journal.open(
+                group,
+                parts,
+                final,
+                tracker,
+                pack_request=plans.__getitem__ if pack_request is not None else None,
+            )
         for identity, prompt, exact in parts[skip:]:
             before = tracker.response_bytes if tracker is not None else 0
             if journal is not None:
                 journal.claim(identity)
-            checked = dispatch(prompt, "piece_sha256")
+            checked = dispatch(prompt, "piece_sha256", plans.get(prompt))
             excerpt = checked.get("read_excerpt")
             if (
                 set(checked)
@@ -306,7 +322,7 @@ def assess_group(
             journal.claim(group)
     elif journal is not None and journal.restoring:
         raise refused()
-    result = dispatch(final, "group_sha256")
+    result = dispatch(final, "group_sha256", plans.get(final))
     if result.get("group_sha256") != group:
         raise _hold("v6_reassessment_joint_unverified")
     return result

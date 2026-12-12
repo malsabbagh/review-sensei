@@ -8,6 +8,7 @@ import re
 import time
 from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +29,12 @@ from review_sensei.outcomes import (
     ResourceBudgetTracker,
 )
 from review_sensei.providers.base import ReviewProvider
-from review_sensei.request_packing import dispatch_primary
+from review_sensei.request_packing import (
+    PlannedRequest,
+    dispatch_primary,
+    pack_primary,
+    plan_atomic_batches,
+)
 from review_sensei.review_decision_contract import strict_json
 from review_sensei.validation import (
     DEFAULT_REVIEW_LIMITS,
@@ -573,37 +579,98 @@ def verify_carried_forward_prior_findings(
     )
     calls_before = tracker.provider_calls
     assessments: dict[str, PriorFindingResolution] = {}
-    for offset in range(0, len(candidates), MAX_VERIFICATION_CANDIDATES):
-        timeout = deadline - time.monotonic() if deadline is not None else None
-        if (
+
+    def exhausted() -> bool:
+        return (
             tracker.provider_calls >= tracker.budget.max_provider_calls
             or tracker.provider_calls - calls_before >= remaining_provider_calls
-            or (timeout is not None and timeout <= 0)
-        ):
-            break
-        batch, _ = _verify_batch(
+            or tracker.remaining_seconds() <= 0
+            or (deadline is not None and time.monotonic() >= deadline)
+        )
+
+    def admit(group: tuple[PriorFinding, ...]) -> tuple[_PriorBatch | None, str | None]:
+        if exhausted() or len(group) > MAX_VERIFICATION_CANDIDATES:
+            return None, "verification_budget"
+        batch = _plan_prior_batch(
             head_sha=head_sha,
             prior_head_sha=prior_head_sha,
-            candidates=candidates[offset : offset + MAX_VERIFICATION_CANDIDATES],
+            candidates=group,
             changed_paths_set=changed_paths_set,
             incremental_diff_text=incremental_diff_text,
             provider=provider,
             model=model,
             max_prompt_bytes=max_prompt_bytes,
             max_response_bytes=max_response_bytes,
-            timeout_seconds=timeout,
+            timeout_seconds=timeout_seconds,
             exact_current=exact_current,
             tracker=tracker,
             total_input_limit=total_input_limit,
             total_output_limit=total_output_limit,
         )
+        return (
+            (batch, None) if batch is not None else (None, "verification_unavailable")
+        )
+
+    for group, batch, _ in plan_atomic_batches(candidates, admit):
+        if exhausted():
+            break
+        if batch is None:
+            continue
+        request = batch.request
+        if deadline is not None:
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                break
+            request = replace(request, timeout_seconds=min(timeout, 3600.0))
+        try:
+            response = dispatch_primary(
+                provider,
+                request,
+                tracker,
+                plan=batch.plan,
+                max_total_input_bytes=total_input_limit,
+                max_total_output_bytes=total_output_limit,
+                require_wire=tracker.request_window_bytes is not None,
+            )
+        except (ReviewSenseiError, OSError, TimeoutError) as exc:
+            _LOGGER.warning(
+                "v6 carried-forward verification provider call failed (%s)",
+                type(exc).__name__,
+            )
+            continue
         if deadline is not None and time.monotonic() >= deadline:
             break
-        assessments.update(batch)
+        if not isinstance(response, ProviderResponse):
+            continue
+        assessments.update(
+            _validate_assessments(
+                response.text,
+                head_sha=head_sha,
+                candidates=[
+                    pf
+                    for pf in group
+                    if pf.path not in changed_paths_set or pf.path in batch.paths
+                ],
+                changed_paths=batch.paths,
+                normalized_file_diffs=batch.diffs,
+                max_response_bytes=request.max_response_bytes,
+                exact_current=exact_current,
+                added_rows=batch.added_rows,
+            )
+        )
     return assessments, tracker.provider_calls - calls_before
 
 
-def _verify_batch(
+@dataclass(frozen=True)
+class _PriorBatch:
+    request: ProviderRequest
+    plan: PlannedRequest
+    paths: set[str]
+    diffs: Mapping[str, tuple[str, ...]]
+    added_rows: Mapping[str, set[str]] | None
+
+
+def _plan_prior_batch(
     *,
     head_sha: str,
     prior_head_sha: str | None,
@@ -619,12 +686,12 @@ def _verify_batch(
     tracker: ResourceBudgetTracker,
     total_input_limit: int,
     total_output_limit: int,
-) -> tuple[dict[str, PriorFindingResolution], int]:
+) -> _PriorBatch | None:
     bounded_diff, covered = _bound_incremental_diff_with_paths(
         incremental_diff_text, max_bytes=MAX_PRIOR_VERIFICATION_DIFF_BYTES
     )
     if not bounded_diff.strip():
-        return {}, 0
+        return None
     added_rows: dict[str, set[str]] | None = {} if exact_current is not None else None
     normalized_file_diffs = _parse_normalized_file_diffs(
         bounded_diff,
@@ -638,7 +705,7 @@ def _verify_batch(
             len(candidates),
             len(changed_paths_set),
         )
-        return {}, 0
+        return None
 
     effective_prompt_cap = min(
         max_prompt_bytes,
@@ -652,7 +719,7 @@ def _verify_batch(
         total_output_limit - tracker.response_bytes - tracker.response_bytes_reserved,
     )
     if effective_prompt_cap < 1 or effective_response_cap < 1:
-        return {}, 0
+        return None
 
     rendered = _render_verification_prompt(
         prior_head_sha=prior_head_sha,
@@ -669,7 +736,7 @@ def _verify_batch(
             len(candidates),
             effective_prompt_cap,
         )
-        return {}, 0
+        return None
     prompt, rendered_diff = rendered
     if rendered_diff != bounded_diff:
         if added_rows is not None:
@@ -685,7 +752,7 @@ def _verify_batch(
             _LOGGER.info(
                 "v6 carried-forward verification skipped (reason=prompt_shrink_dropped_all_diffs)"
             )
-            return {}, 0
+            return None
         if shrunk_paths != prompt_paths:
             prompt_paths = shrunk_paths
             re_rendered = _render_verification_prompt(
@@ -703,7 +770,7 @@ def _verify_batch(
                     len(candidates),
                     effective_prompt_cap,
                 )
-                return {}, 0
+                return None
             prompt, final_rendered_diff = re_rendered
             if final_rendered_diff != rendered_diff:
                 if added_rows is not None:
@@ -718,7 +785,7 @@ def _verify_batch(
                     _LOGGER.info(
                         "v6 carried-forward verification skipped (reason=prompt_rerender_diverged)"
                     )
-                    return {}, 0
+                    return None
 
     raw_max_tokens = getattr(provider, "max_output_tokens", None)
     max_output_tokens = (
@@ -739,44 +806,18 @@ def _verify_batch(
             max_output_tokens=max_output_tokens,
             timeout_seconds=bounded_timeout,
         )
-    except ReviewSenseiError:
-        return {}, 0
-
-    calls_before = tracker.provider_calls
-    try:
-        response = dispatch_primary(
+        plan = pack_primary(
             provider,
             request,
-            tracker,
-            max_total_input_bytes=total_input_limit,
-            max_total_output_bytes=total_output_limit,
+            window=tracker.input_window(
+                total_input_limit - tracker.charged_input_bytes
+            ),
+            evidence_ids=tuple(pf.instance for pf in candidates),
             require_wire=tracker.request_window_bytes is not None,
         )
-    except (ReviewSenseiError, OSError, TimeoutError) as exc:
-        _LOGGER.warning(
-            "v6 carried-forward verification provider call failed (%s)",
-            type(exc).__name__,
-        )
-        return {}, tracker.provider_calls - calls_before
-
-    if not isinstance(response, ProviderResponse):
-        return {}, 1
-
-    verified = _validate_assessments(
-        response.text,
-        head_sha=head_sha,
-        candidates=[
-            pf
-            for pf in candidates
-            if pf.path not in changed_paths_set or pf.path in prompt_paths
-        ],
-        changed_paths=prompt_paths,
-        normalized_file_diffs=normalized_file_diffs,
-        max_response_bytes=effective_response_cap,
-        exact_current=exact_current,
-        added_rows=added_rows,
-    )
-    return verified, 1
+    except ReviewSenseiError:
+        return None
+    return _PriorBatch(request, plan, prompt_paths, normalized_file_diffs, added_rows)
 
 
 __all__ = [

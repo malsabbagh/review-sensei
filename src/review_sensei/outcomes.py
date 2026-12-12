@@ -940,6 +940,13 @@ class ResourceBudgetTracker:
         elapsed = max(0.0, self.monotonic() - self.started)
         return max(0.0, self.budget.timeout_ms / 1000 - elapsed)
 
+    def input_window(self, ceiling: int | None = None) -> int:
+        """Only narrow the review-wide input window, never replenish a budget."""
+        limit = self.budget.max_prompt_bytes
+        if self.request_window_bytes is not None:
+            limit = min(limit, self.request_window_bytes)
+        return min(limit, ceiling) if ceiling is not None else limit
+
     @property
     def discovery_call_limit(self) -> int:
         """Number of calls admitted to this discovery allocation, including prior charges."""

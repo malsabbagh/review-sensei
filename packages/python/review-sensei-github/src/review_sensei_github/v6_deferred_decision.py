@@ -27,16 +27,14 @@ from review_sensei.models import (
 )
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.request_packing import (
-    RequestHeld,
     dispatch_decision,
-    pack_decision,
 )
 from review_sensei.review_decision import (
     apply_decision_response_to_records,
     build_authenticated_packets,
     build_decision_context,
     decision_route_input_limit,
-    plan_authenticated_decision_batches,
+    plan_authenticated_decision_requests,
 )
 from review_sensei.review_decision_contract import (
     ReviewDecisionProvider,
@@ -1490,32 +1488,23 @@ def run_deferred_decision_pass(
         fetch_calls_at_start = session.total_calls_used if session is not None else 0
         fetch_bytes_at_start = session.total_bytes_used if session is not None else 0
 
-        for grouped_batch, dec_req in plan_authenticated_decision_batches(
+        for (
+            grouped_batch,
+            dec_req,
+            packed_decision,
+        ) in plan_authenticated_decision_requests(
             packets,
             build_withheld,
             context_doc,
             decision_provider,
             work,
             new_reasons,
-            **({"skipped_by_id": skipped_by_id} if v2 else {}),
+            skipped_by_id=skipped_by_id if v2 else None,
         ):
             seq = next_seq
             next_seq += 1
             cids = [p["candidate_id"] for p in grouped_batch]
             req_digest = dec_req.digest()
-            try:
-                packed_decision = pack_decision(
-                    decision_provider,
-                    dec_req,
-                    window=work.remaining_input_bytes(),
-                    require_wire=True,
-                )
-            except RequestHeld:
-                for cid in cids:
-                    skipped_by_id[cid] = DecisionReason.UNKNOWN.value
-                new_reasons[DecisionReason.UNKNOWN.value] += len(cids)
-                next_seq -= 1
-                continue
             assert packed_decision.wire is not None
             wire_sha, wire_bytes = (
                 packed_decision.wire.digest,

@@ -44,6 +44,33 @@ from isolated pieces cannot settle the relationship. Subdivision preserves the
 bytes and old and new coordinates of owned work. Borrowed context adds no
 coverage and cannot supply a publication anchor.
 
+### Adding work to the planner
+
+1. Declare one independently decidable unit. The primary inventory may supply
+   reversible hunk fragments. A follow-up unit includes its reference, required
+   paths and exact ranges together. A Decision unit retains every question for
+   one candidate. A verifier keeps the complete claim and its evidence. The
+   stage owns these boundaries and cannot derive extra authority by splitting.
+2. Use `request_packing.plan_atomic_batches` with a side-effect-free admission
+   callback. The callback renders the actual proposed group, including framing
+   and any required correction space, and uses `pack_primary` or `pack_decision`
+   for provider bytes. An unfit singleton stays pending without forcing its
+   neighbors apart. Mark a static plan only when no dispatch occurs between
+   groups. Live plans remeasure speculative work after each accepted yield.
+3. Pass the accepted `PlannedRequest` into the matching dispatch helper.
+   Reuse the same bytes for any intent and charge, not a second serialization
+   for the ledger. A correction or transport retry is a fresh attempt under
+   the same tracker. Recheck the shared window and remaining resources. Never
+   reinterpret a journal on route, layout or request mismatch.
+
+A narrower configured stage, fallback verifier or live Decision transport
+constrains the entire run. A pre-existing tighter window cannot be widened by
+continuation. An individually oversized relationship is not permission to
+switch models or settings. Without an explicitly qualified route, hold it.
+For example, two independent relationships may produce two final requests;
+a single 78,342-byte relationship under a 49,152-byte limit must not produce
+two votes or spend an extra attempt on incomplete evidence.
+
 ## Scope
 
 The core owns packing, dispatch and response validation. Adapters own

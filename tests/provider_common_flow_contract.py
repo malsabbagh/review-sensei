@@ -1322,6 +1322,21 @@ class OllamaApprovedSettingsTests(unittest.TestCase):
                 )
                 self.assertEqual(service.request_window_bytes(request, budget), 20000)
 
+                # The default route still runs verification when every primary
+                # stage has an alternate binding.
+                fully_overridden = ReviewService(
+                    default,
+                    stages=(stage,),
+                    stage_providers={"alternate": override},
+                    work_budgets=ReviewWorkBudgets(mode="unified"),
+                    budget=budget,
+                    decision_configuration=settings,
+                    decision_provider=decision_provider,
+                )
+                self.assertEqual(
+                    fully_overridden.request_window_bytes(request, budget), 20000
+                )
+
     def test_shadow_only_input_limit_preserves_live_bytes_coverage_spend_and_verdict(
         self,
     ):

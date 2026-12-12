@@ -21,14 +21,12 @@ from .planning import ReviewWorkPlan, WorkBatch
 from .providers.base import ReviewProvider
 from .request_packing import (
     PACKING_POLICY,
-    EncodedRequest,
     PlannedRequest,
     RequestHeld,
     complete_primary,
     pack_primary,
-    probe_primary_wire,
 )
-from .validation import utf8_size, validate_bounded_text
+from .validation import validate_bounded_text
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -570,42 +568,12 @@ def execute_call(
             ) or provider.model
             budgets.capabilities.require_provider(provider, model=selected_model)
 
-    def probe_dispatch(
-        candidate: ProviderRequest, *, correction_prompt: str | None = None
-    ) -> tuple[bool, EncodedRequest | None]:
-        prompt = candidate.prompt if correction_prompt is None else correction_prompt
-        prompt_size = utf8_size(prompt, label="work prompt")
-        if (
-            prompt_size > candidate.max_prompt_bytes
-            or tracker.prompt_bytes + prompt_size > budgets.max_total_prompt_bytes
-            or not budgets.fits_prompt(
-                prompt, output_tokens=candidate.max_output_tokens
-            )
-        ):
-            return False, None
-        if not budgets.primary_wire_admission:
-            return True, None
-        return probe_primary_wire(
-            provider,
-            candidate
-            if correction_prompt is None
-            else replace(candidate, prompt=correction_prompt),
-            window=budgets.effective_prompt_ceiling_bytes(
-                output_tokens=candidate.max_output_tokens
-            )[0],
-        )
-
     while True:
         require_binding()
         native_ceiling, _ = budgets.effective_prompt_ceiling_bytes(
             output_tokens=request.max_output_tokens
         )
-        window = min(
-            native_ceiling,
-            tracker.request_window_bytes
-            if tracker.request_window_bytes is not None
-            else native_ceiling,
-        )
+        window = tracker.input_window(native_ceiling)
         try:
             plan = planned_request or pack_primary(
                 provider, request, window=window, evidence_ids=evidence_ids
@@ -805,16 +773,35 @@ def execute_call(
                 stop_reason = None
             correction_prompt = original.prompt + "\n\n" + correction
             correction_unfit = False
-            if stop_reason is None and correction_context is not None:
-                context = correction_context()
+            if stop_reason is None:
+                context = correction_context() if correction_context is not None else ""
                 if context:
                     correction_prompt += "\n\n" + context
-                if (
-                    context is None
-                    or not probe_dispatch(
-                        original, correction_prompt=correction_prompt
-                    )[0]
-                ):
+                # Reserve the exact corrected request before announcing a retry.
+                # A failed probe is neither a provider call nor a spent retry.
+                try:
+                    if (
+                        context is None
+                        or len(correction_prompt.encode("utf-8"))
+                        > original.max_prompt_bytes
+                        or not budgets.fits_prompt(
+                            correction_prompt, output_tokens=original.max_output_tokens
+                        )
+                    ):
+                        raise RequestHeld("prompt_budget")
+                    planned_request = pack_primary(
+                        provider,
+                        replace(original, prompt=correction_prompt),
+                        window=window,
+                        evidence_ids=evidence_ids,
+                        require_wire=budgets.primary_wire_admission,
+                    )
+                    if (
+                        tracker.charged_input_bytes + planned_request.input_bytes
+                        > budgets.max_total_prompt_bytes
+                    ):
+                        raise RequestHeld("prompt_budget")
+                except RequestHeld:
                     stop_reason = "prompt_budget"
                     correction_unfit = True
             retry_eligible = stop_reason is None
@@ -933,8 +920,7 @@ def execute_plan(
             window, _ = budgets.effective_prompt_ceiling_bytes(
                 output_tokens=request.max_output_tokens
             )
-            if tracker.request_window_bytes is not None:
-                window = min(window, tracker.request_window_bytes)
+            window = tracker.input_window(window)
             packed = pack_primary(
                 provider,
                 request,
