@@ -171,6 +171,7 @@ from .v6_deferred_decision import (
 from .v6_finding_equivalence import assess_associations
 from .v6_finding_history import (
     _MAX_PRIOR_INSTRUCTIONS_BYTES,
+    EXACT_PRIOR_THREAD_PROOF,
     PriorFinding,
     PriorFindingHistory,
     PriorFindingResolution,
@@ -2971,6 +2972,7 @@ def _review_result_to_unresolved_payload(
     advisory: bool = False,
     prior_finding_dispositions: Sequence[Mapping[str, Any]] = (),
     exception_binding: Mapping[str, Any] | None = None,
+    exact_prior_thread_fixes: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[Sequence[Mapping[str, Any]], Sequence[str]]:
     """Convert ``ReviewResult`` into lossless ``UnresolvedResultRecord`` payload and digests."""
 
@@ -3048,6 +3050,11 @@ def _review_result_to_unresolved_payload(
     }
     if exception_binding is not None:
         envelope["exception_binding"] = dict(exception_binding)
+    if exact_prior_thread_fixes:
+        envelope["verified_prior_thread_fixes"] = {
+            "schema": EXACT_PRIOR_THREAD_PROOF,
+            "rows": list(exact_prior_thread_fixes),
+        }
     if prior_finding_dispositions:
         envelope["prior_finding_dispositions"] = list(prior_finding_dispositions)
     if carried_forward_findings:
@@ -4459,6 +4466,7 @@ def verify_context_carried_forward_fixes(
     context: V6FreshAnalysisContext,
     *,
     merged_result: ReviewResult,
+    batch_results: Sequence[ReviewResult] = (),
     remaining_provider_calls: int,
     timeout_seconds: float | None = None,
 ) -> tuple[dict[str, PriorFindingResolution], int]:
@@ -4471,8 +4479,12 @@ def verify_context_carried_forward_fixes(
         and not context.has_unsupported
         and has_open_link_candidate(merged_result, context.head_sha)
     )
+    exact_partial = _has_exact_prior_thread_fix_scope(
+        context, merged_result, batch_results
+    )
     if not context.prior_findings or (
-        merged_result.review_status != "complete" and not partial_link_only
+        merged_result.review_status != "complete"
+        and not (partial_link_only or exact_partial)
     ):
         return {}, 0
     if remaining_provider_calls <= 0:
@@ -4516,7 +4528,13 @@ def verify_context_carried_forward_fixes(
         timeout_seconds=effective_timeout,
         max_prompt_bytes=max_prompt_bytes,
         max_response_bytes=max_response_bytes,
+        exact_partial_thread_fixes=exact_partial,
     )
+    if exact_partial:
+        # A historical thread fix is local to its exact finding. Keep the
+        # incomplete Decision result and all new claims as published, including
+        # any claim presented to this narrow verifier as a possible recurrence.
+        return verified, verify_calls
     remaining_seconds = (
         effective_timeout if effective_timeout is not None else 120.0
     ) - (time.monotonic() - started)
@@ -4529,6 +4547,40 @@ def verify_context_carried_forward_fixes(
         **({"partial_link_only": True} if partial_link_only else {}),
     )
     return assessments, verify_calls + decision_calls
+
+
+def _has_exact_prior_thread_fix_scope(
+    context: V6FreshAnalysisContext,
+    result: ReviewResult,
+    batch_results: Sequence[ReviewResult],
+) -> bool:
+    if (
+        context.has_unsupported
+        or not context.planned_batches
+        or not context.inventory
+        or any(item.get("disposition") != "text" for item in context.inventory)
+        or result.coverage_only_partial
+        or not is_decision_only_partial_result(result)
+        or (result.decision_pass or {}).get("schema_version") not in ("1.0", "1.1")
+        or len(batch_results) != len(context.planned_batches)
+        or any(
+            r.coverage_only_partial or not batch_has_complete_analysis_coverage(r)
+            for r in batch_results
+        )
+    ):
+        return False
+    try:
+        verify_expected_hunks_reviewed(
+            context,
+            [
+                hid
+                for batch in context.planned_batches
+                for hid in batch.primary_hunk_ids
+            ],
+        )
+    except V6FreshAnalysisError:
+        return False
+    return True
 
 
 def finalize_v6_fresh_analysis_result(
@@ -4550,6 +4602,7 @@ def finalize_v6_fresh_analysis_result(
     dispositions: tuple[dict[str, Any], ...] = ()
     resolved_fingerprints: tuple[str, ...] = ()
     carried_forward_dicts: tuple[dict[str, Any], ...] = ()
+    exact_thread_fixes: tuple[Mapping[str, Any], ...] = ()
     if context.prior_head_sha is not None or context.prior_findings:
         from .v6_exception_policy import (
             has_open_link_candidate,
@@ -4563,6 +4616,9 @@ def finalize_v6_fresh_analysis_result(
         )
         reconciliation = reconcile_prior_findings(
             partial_link_only=linkable,
+            exact_partial_thread_fixes=_has_exact_prior_thread_fix_scope(
+                context, resolved_merged, batch_results
+            ),
             prior_head_sha=context.prior_head_sha,
             prior_findings=context.prior_findings,
             merged_result=resolved_merged,
@@ -4592,6 +4648,7 @@ def finalize_v6_fresh_analysis_result(
             finding_lifecycles=reconciliation.finding_lifecycles,
         )
         resolved_fingerprints = reconciliation.resolved_finding_fingerprints
+        exact_thread_fixes = reconciliation.exact_thread_fixes
         carried_forward_dicts = tuple(
             pf.to_dict() for pf in reconciliation.carried_forward_findings
         )
@@ -4622,6 +4679,7 @@ def finalize_v6_fresh_analysis_result(
         resolved_finding_fingerprints=resolved_fingerprints,
         carried_forward_findings=carried_forward_dicts,
         prior_finding_dispositions=dispositions,
+        exact_prior_thread_fixes=exact_thread_fixes,
         exception_binding={
             "eligible": True,
             "head_sha": context.head_sha,
@@ -4812,6 +4870,7 @@ def analyze_v6_context(
         assessments, verify_calls = verify_context_carried_forward_fixes(
             context,
             merged_result=merged_result,
+            batch_results=batch_results,
             remaining_provider_calls=remaining_for_verify,
             timeout_seconds=(
                 context.review_deadline_seconds - (time.monotonic() - started)

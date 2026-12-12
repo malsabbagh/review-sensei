@@ -57,6 +57,15 @@ An unverified match, an open blocking finding, or a pending human decision
 withholds approval. After a lost approval response, the active writer reads back
 the exact App approval and records its receipt, or holds the unresolved intent.
 
+A new v6 review with verified text coverage may prove an individual prior App
+thread fixed even when Decision API work stays incomplete. The proof compares
+the original full finding and its current related claims against added lines
+on the same path. The publisher verifies the original native thread, the
+current review receipt and the unchanged head and base before resolving it.
+This does not clear a current finding, waive coverage or human decisions, or
+make the partial review eligible for approval. Existing partial receipts do
+not acquire this proof retroactively.
+
 - A normal review performs analysis. Resolving a GitHub thread by hand does not
   itself trigger a new workflow or prove the finding was independently fixed.
 - `review status` inspects the saved review without starting analysis.

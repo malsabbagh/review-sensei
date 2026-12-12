@@ -63,6 +63,7 @@ from .v6_credential_matrix import (
 from .v6_finding_history import (
     PriorFinding,
     _reconstruct_partitioned_unresolved_record,
+    exact_fixed_prior_threads,
     fixed_prior_rows,
     parse_carried_forward_findings,
 )
@@ -126,6 +127,7 @@ _THREADS_QUERY = """query V6PostDeliveryThreads($owner: String!, $name: String!,
  repository(owner: $owner, name: $name) {
   pullRequest(number: $number) {
    headRefOid
+   baseRefOid
    reviewThreads(first: $first, after: $after) {
     nodes {
      id
@@ -672,6 +674,7 @@ def _scan_review_threads(
     granted_scopes: Collection[str],
     now_epoch: float | None,
     expected_head: str | None = None,
+    expected_base: str | None = None,
 ) -> list[Mapping[str, Any]] | None:
     """Paginate PR review threads via read-only workflow token. Returns None on failure."""
 
@@ -713,8 +716,14 @@ def _scan_review_threads(
         if not isinstance(repository_data, Mapping):
             return None
         pr_data = repository_data.get("pullRequest")
-        if not isinstance(pr_data, Mapping) or (
-            expected_head is not None and pr_data.get("headRefOid") != expected_head
+        if (
+            not isinstance(pr_data, Mapping)
+            or (
+                expected_head is not None and pr_data.get("headRefOid") != expected_head
+            )
+            or (
+                expected_base is not None and pr_data.get("baseRefOid") != expected_base
+            )
         ):
             return None
         threads_conn = pr_data.get("reviewThreads")
@@ -782,6 +791,7 @@ def _resolve_threads(
     targets: FindingTargets,
     automatic_thread_before_write: Callable[[], None] | None,
     carried_threads: frozenset[tuple[str, str, str]] = frozenset(),
+    exact_prior_base: str | None = None,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Resolve App-authored threads requested by inline reply or resolved fingerprints."""
 
@@ -791,6 +801,7 @@ def _resolve_threads(
     command_fps = _normalized_fingerprints(extra_resolved_fingerprints) & disposed_fps
     reply_human_fps: set[str] = set()
     fixed: dict[str, Mapping[str, Any]] = {}
+    exact_fixed: dict[str, Mapping[str, Any]] = {}
     review_resolved_fps: set[str] = set()
     diagnostics: list[str] = []
 
@@ -834,12 +845,21 @@ def _resolve_threads(
                 review_resolved_fps.update(
                     fp for fp, row in fixed.items() if row.get("thread_id")
                 )
+        elif exact_prior_base is not None and "verified_prior_thread_fixes" in item:
+            exact_fixed = exact_fixed_prior_threads(item, evidence.head_sha)
+            if not exact_fixed:
+                diagnostics.append("prior_finding_verification_unconfirmed")
 
     command_instances = targets.cleared_instances(command_fps)
     reply_instances = targets.cleared_instances(reply_human_fps)
     targeted_instances = command_instances | reply_instances
     fingerprint_targets = command_fps | reply_human_fps | review_resolved_fps
-    if target_root_id is None and not fingerprint_targets and not targeted_instances:
+    if (
+        target_root_id is None
+        and not fingerprint_targets
+        and not targeted_instances
+        and not exact_fixed
+    ):
         return (), tuple(diagnostics)
 
     resolved_ids: list[str] = []
@@ -853,7 +873,10 @@ def _resolve_threads(
             visibility=visibility,
             granted_scopes=granted_scopes,
             now_epoch=now_epoch,
-            expected_head=evidence.head_sha if review_resolved_fps else None,
+            expected_head=evidence.head_sha
+            if review_resolved_fps or exact_fixed
+            else None,
+            expected_base=exact_prior_base if exact_fixed else None,
         )
     except (GitHubHTTPError, ReviewSenseiError):
         return (), (*diagnostics, "thread_resolution_lookup_failed")
@@ -862,6 +885,7 @@ def _resolve_threads(
 
     candidate_ids: list[str] = []
     verified_targets: dict[str, str] = {}
+    verified_exact_targets: set[str] = set()
     ambiguous: set[str] = set()
     seen_review_fps: set[str] = set()
     for node in nodes:
@@ -895,6 +919,7 @@ def _resolve_threads(
         )
         if not (
             root_targeted
+            or thread_id in exact_fixed
             or (marker_fps & fingerprint_targets)
             or (possible_instances & targeted_instances)
             or (not marker_fps and (fingerprint_targets or targeted_instances))
@@ -923,6 +948,23 @@ def _resolve_threads(
         original_oid = (
             original_commit.get("oid") if isinstance(original_commit, Mapping) else None
         )
+        exact = exact_fixed.get(thread_id)
+        if (
+            exact is not None
+            and finding.classified
+            and finding.receipted
+            and not finding.instance_unverified
+            and not finding.current_head
+            and finding.blocking
+            and not finding.needs_human
+            and finding.instance == exact["instance"]
+            and exact["fingerprint"] in finding.fingerprints
+            and original_oid == exact["prior_head_sha"]
+            and node.get("path") == exact["prior_path"]
+        ):
+            verified_exact_targets.add(thread_id)
+            candidate_ids.append(thread_id)
+            continue
         carried_targeted = (
             not finding.current_head
             and finding.classified
@@ -1009,7 +1051,7 @@ def _resolve_threads(
     for thread_id in dict.fromkeys(candidate_ids):
         if verified_targets.get(thread_id) in ambiguous:
             continue
-        if thread_id in verified_targets:
+        if thread_id in verified_targets or thread_id in verified_exact_targets:
             # The scan and original-review authentication may predate a push.
             # GitHub's mutation accepts a thread ID, not an expected PR head.
             if automatic_thread_before_write is None:
@@ -1018,6 +1060,32 @@ def _resolve_threads(
             try:
                 automatic_thread_before_write()
             except (ReviewSenseiError, OSError):
+                diagnostics.append("thread_resolution_write_fence_unverified")
+                break
+        if thread_id in verified_exact_targets:
+            try:
+                pr = dual_client.execute(
+                    "pr_metadata",
+                    method="GET",
+                    path=f"/repos/{owner}/{repo}/pulls/{pull_request}",
+                    event=event,
+                    visibility=visibility,
+                    granted_scopes=granted_scopes,
+                    credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
+                    now_epoch=now_epoch,
+                )
+            except (GitHubHTTPError, ReviewSenseiError, OSError):
+                diagnostics.append("thread_resolution_write_fence_unverified")
+                break
+            if (
+                pr.status != 200
+                or not isinstance(pr.body, Mapping)
+                or pr.body.get("state") != "open"
+                or not isinstance(head := pr.body.get("head"), Mapping)
+                or head.get("sha") != evidence.head_sha
+                or not isinstance(base := pr.body.get("base"), Mapping)
+                or base.get("sha") != exact_prior_base
+            ):
                 diagnostics.append("thread_resolution_write_fence_unverified")
                 break
         try:
@@ -3086,8 +3154,14 @@ def _load_verified_v6_review_envelope(
         )
     latest_payloads = tuple(latest_result.findings_payload)
     is_exception_review = _has_exception_receipt(latest_payloads)
+    has_thread_fix = _has_exact_prior_thread_proof(latest_payloads)
+    if has_thread_fix and not exact_fixed_prior_threads(latest_payloads[0], head_sha):
+        raise ReviewInputError(
+            "The exact historical thread proof does not match the saved review.",
+            diagnostic="prior_finding_verification_unconfirmed",
+        )
     if (
-        is_exception_review
+        (is_exception_review or has_thread_fix)
         and replayed_receipt is not None
         and (
             latest_result.operation_id != replayed_receipt.operation_id
@@ -3096,11 +3170,12 @@ def _load_verified_v6_review_envelope(
         )
     ):
         raise ReviewInputError(
-            "The latest native review is not the replayed exception review.",
+            "The latest native review is not the replayed proof-bound review.",
             diagnostic="approval_review_receipt_unverified",
         )
     if (
         is_exception_review
+        or has_thread_fix
         or _has_detail_records(all_records, latest_result.operation_id)
         or latest_result.record_id.startswith("result-manifest:")
     ):
@@ -3176,6 +3251,14 @@ def _has_exception_receipt(payloads: Sequence[Mapping[str, Any]] | None) -> bool
             )
             for payload in payloads
         )
+    )
+
+
+def _has_exact_prior_thread_proof(
+    payloads: Sequence[Mapping[str, Any]] | None,
+) -> bool:
+    return bool(
+        payloads and any("verified_prior_thread_fixes" in row for row in payloads)
     )
 
 
@@ -3345,7 +3428,9 @@ def run_v6_post_delivery(
     )
 
     confirmed_native_review_id = None
+    exact_prior_base = None
     claimed_exception = _has_exception_receipt(effective_review_payloads)
+    claimed_exact_prior = _has_exact_prior_thread_proof(effective_review_payloads)
     approval_evidence_diagnostic = None
     if head_mismatch:
         effective_review_payloads = ()
@@ -3356,6 +3441,9 @@ def run_v6_post_delivery(
         and allow_check_and_approval
         and (
             (claimed_exception and current_binding is not None)
+            or (
+                claimed_exact_prior and current_binding is not None and not reply_effect
+            )
             or (
                 review_published_payloads is None
                 and effective_review_outcome is not None
@@ -3411,6 +3499,18 @@ def run_v6_post_delivery(
                     # The exact native review ID comes from its typed write intent,
                     # ledger receipt and visible App review, not a generic effect ID.
                     confirmed_native_review_id = verified.native_review_id
+                if (
+                    claimed_exact_prior
+                    and not reply_effect
+                    and current_binding is not None
+                    and current_binding.base_sha
+                    and effective_review_outcome is not None
+                    and verified.native_review_id
+                    == effective_review_outcome.github_effect_id
+                    and effective_review_outcome.receipt.payload_sha256
+                    == canonical_sha256(verified.payloads)
+                ):
+                    exact_prior_base = current_binding.base_sha
             else:
                 approval_evidence_diagnostic = "approval_review_receipt_unverified"
         except (ReviewSenseiError, OSError) as exc:
@@ -3424,6 +3524,7 @@ def run_v6_post_delivery(
             diagnostics.append(approval_evidence_diagnostic)
             if (
                 claimed_exception
+                or claimed_exact_prior
                 or (
                     effective_review_outcome is not None
                     and effective_review_outcome.reconciled_from_existing_effect
@@ -3658,6 +3759,9 @@ def run_v6_post_delivery(
             if approval_writer is not None
             else None,
             carried_threads=prepared.carried_threads,
+            exact_prior_base=exact_prior_base
+            if approval_evidence_diagnostic is None
+            else None,
         )
         diagnostics.extend(thread_diags)
 

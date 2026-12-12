@@ -9546,6 +9546,7 @@ class V6RecoveryEngine:
             assessments, verify_calls = verify_context_carried_forward_fixes(
                 context,
                 merged_result=merged_result,
+                batch_results=ordered_batch_results,
                 remaining_provider_calls=remaining_verify_calls,
                 timeout_seconds=verify_timeout_seconds,
             )
