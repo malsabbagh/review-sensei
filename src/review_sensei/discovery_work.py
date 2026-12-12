@@ -293,65 +293,6 @@ def _render_stage_request(
     return prepare(admission.prompt), admission
 
 
-def admit_legacy_batch(
-    service: ReviewService, request: ReviewRequest, *, window: int
-) -> tuple[ReviewRequest, int]:
-    """Select optional documents against the legacy stage POSTs without inference."""
-    analysis = analyze_diff(request.diff, limits=request.limits)
-
-    def admit_stage(
-        selected: ReviewRequest, stage: Stage, categories: tuple[ReviewCategory, ...]
-    ) -> tuple[ReviewRequest, int]:
-        provider = service._provider_for_stage(stage)
-
-        def size(prompt: str) -> int:
-            raw = len(prompt.encode("utf-8"))
-            if raw > window or not has_primary_wire_encoder(provider):
-                return raw
-            rendered = service._provider_request(
-                prompt, request=selected, max_prompt_bytes=window
-            )
-            fits, encoded = probe_primary_wire(provider, rendered, window=window)
-            return len(encoded.body) if fits and encoded is not None else window + 1
-
-        # The legacy path renders the stage directly, without the unified
-        # scope or correction frame. Dispatch must retain this same selection.
-        def render(candidate: ReviewRequest) -> str:
-            return service._format_prompt(
-                stage,
-                candidate,
-                active_categories=categories,
-                max_prompt_bytes=window,
-                analysis=analysis,
-            )
-
-        if not any(lens.documents for lens in selected.lens_contexts):
-            return selected, size(render(selected))
-        admission = admit_prompt_context(
-            selected,
-            active_category_ids=tuple(category.id for category in categories),
-            changed_paths=analysis.changed_paths,
-            render=render,
-            fits=lambda prompt: size(prompt) <= window,
-            prompt_ceiling_bytes=window,
-        )
-        return admission.request, size(admission.prompt)
-
-    measured = 0
-    for stage in service.stages:
-        categories = tuple(
-            category
-            for category in stage.categories
-            if request.active_category_ids is None
-            or category.id in request.active_category_ids
-        )
-        if stage.categories and not categories:
-            continue
-        request, size = admit_stage(request, stage, categories)
-        measured = max(measured, size)
-    return request, measured
-
-
 def measure_discovery_request_bytes(
     service: ReviewService,
     request: ReviewRequest,

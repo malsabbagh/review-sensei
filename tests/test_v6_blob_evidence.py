@@ -25,6 +25,8 @@ from review_sensei_github.v6_fresh_analysis import (
 
 from review_sensei.diff import analyze_diff, analyze_materialized_file_diff
 from review_sensei.errors import ReviewInputError
+from review_sensei.models import ReviewRequest
+from review_sensei.service import ReviewService, Stage
 from tests.provider_common_flow_contract import assert_transport_admission
 from tests.test_v6_one_writer_runner import HEAD_A, OWNER, PR_NUMBER, REPO
 from tests.test_v6_restartable_batching_and_delivery import BASE_SHA, _DictGitTransport
@@ -82,6 +84,25 @@ def plan(
         )
     assert all(method == "GET" for method, _ in transport.calls)
     return context
+
+
+def _record_posts(bodies: list[bytes]):
+    def respond(req, **_):
+        assert_transport_admission(req)
+        bodies.append(req.data)
+        return io.BytesIO(
+            json.dumps(
+                {
+                    "model": json.loads(req.data)["model"],
+                    "response": '{"summary":"Reviewed","comments":[]}',
+                    "done": True,
+                    "done_reason": "stop",
+                    "eval_count": 1,
+                }
+            ).encode()
+        )
+
+    return respond
 
 
 class BlobEvidenceTests(unittest.TestCase):
@@ -173,6 +194,43 @@ class BlobEvidenceTests(unittest.TestCase):
             with self.subTest(diff=incorrect), self.assertRaises(ReviewInputError):
                 analyze_materialized_file_diff(incorrect)
 
+    def test_legacy_indivisible_line_admission_includes_json_escaping(self) -> None:
+        # Both raw lines clear the old 64 KiB cap and fit the new diff target.
+        # Only the escaped line exceeds the complete request window.
+        allowed = plan("old\n", "x" * 70_000 + "\n", "")
+        self.assertFalse(allowed.has_unsupported)
+        self.assertEqual(len(allowed.planned_batches), 1)
+        held = plan("old\n", "é" * 50_000 + "\n", "")
+        self.assertTrue(held.has_unsupported)
+        self.assertEqual(len(held.non_text_changes[0]["unsupported_hunks"]), 1)
+        self.assertTrue(
+            all("é" not in batch.diff_text for batch in held.planned_batches)
+        )
+
+    def test_legacy_window_covers_largest_encoded_stage_in_either_order(self) -> None:
+        ctx = plan("old\n", "new\n", "")
+        request = ReviewRequest(
+            diff=ctx.planned_batches[0].diff_text, model=ctx.model_name
+        )
+        # Fewer rendered bytes, but a larger escaped body than the ASCII stage.
+        escaped = Stage("escaped", "é" * 1_000 + "{diff}", ("summary", "comments"))
+        plain = Stage("plain", "x" * 3_000 + "{diff}", ("summary", "comments"))
+        bodies = []
+
+        provider = ctx.service.provider
+        service = ReviewService(provider, stages=(escaped, plain))
+        with mock_patch.object(provider, "_opener", _record_posts(bodies)):
+            run = service.run(request)
+        self.assertEqual(run.outcome.provider_calls, 2)
+        self.assertGreater(len(bodies[0]), len(bodies[1]))
+        largest = len(bodies[0])
+        for stages in ((escaped, plain), (plain, escaped)):
+            service = ReviewService(provider, stages=stages)
+            _, size = service.admit_legacy_batch(request, window=largest)
+            self.assertEqual(size, largest)
+            _, overflow = service.admit_legacy_batch(request, window=largest - 1)
+            self.assertGreater(overflow, largest - 1)
+
     def test_legacy_batches_fit_the_encoded_post_and_recheck_at_dispatch(self) -> None:
         for override, width in ((None, 25_000), (32_768, 3_500)):
             with self.subTest(override=override):
@@ -189,22 +247,9 @@ class BlobEvidenceTests(unittest.TestCase):
                 self.assertEqual(len(ctx.planned_batches), 2)
                 posts = []
 
-                def respond(request, **_):
-                    assert_transport_admission(request)
-                    posts.append(request.data)
-                    return io.BytesIO(
-                        json.dumps(
-                            {
-                                "model": ctx.model_name,
-                                "response": '{"summary":"Reviewed","comments":[]}',
-                                "done": True,
-                                "done_reason": "stop",
-                                "eval_count": 1,
-                            }
-                        ).encode()
-                    )
-
-                with mock_patch.object(ctx.service.provider, "_opener", respond):
+                with mock_patch.object(
+                    ctx.service.provider, "_opener", _record_posts(posts)
+                ):
                     for batch in ctx.planned_batches:
                         self.assertIsNone(batch.input_window_bytes)
                         execute_v6_batch(ctx, batch, remaining_provider_calls=1)

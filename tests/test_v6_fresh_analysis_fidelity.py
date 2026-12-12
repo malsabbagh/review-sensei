@@ -1466,6 +1466,21 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
                 execute_v6_batch(
                     ctx, ctx.planned_batches[0], remaining_provider_calls=1
                 )
+                # Without an authenticated selection report the same documents
+                # are mandatory. Recheck before transport, even on a saved batch.
+                mandatory = replace(
+                    ctx,
+                    lens_contexts=tuple(
+                        replace(lens, document_selection=None)
+                        for lens in ctx.lens_contexts
+                    ),
+                )
+                with self.assertRaises(V6FreshAnalysisError) as held:
+                    execute_v6_batch(
+                        mandatory, ctx.planned_batches[0], remaining_provider_calls=1
+                    )
+                self.assertEqual(held.exception.diagnostic, "prompt_budget")
+                self.assertEqual(held.exception.provider_calls, 0)
             send.assert_called_once()
             body = send.call_args.args[0].data
             self.assertLessEqual(len(body), 49_152)

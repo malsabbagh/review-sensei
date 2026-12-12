@@ -55,10 +55,7 @@ from review_sensei.diff import (
     analyze_diff,
     analyze_materialized_file_diff,
 )
-from review_sensei.discovery_work import (
-    admit_legacy_batch,
-    measure_discovery_request_bytes,
-)
+from review_sensei.discovery_work import measure_discovery_request_bytes
 from review_sensei.document_context import SupplementalDocumentPolicy
 from review_sensei.errors import ReviewInputError
 from review_sensei.evidence import (
@@ -3900,8 +3897,8 @@ def prepare_v6_fresh_analysis_context(
         )
         if not unified_wire:
             try:
-                _, size = admit_legacy_batch(
-                    service, candidate, window=prompt_ceiling_bytes
+                _, size = service.admit_legacy_batch(
+                    candidate, window=prompt_ceiling_bytes
                 )
             except PromptContextOverflow:
                 return prompt_ceiling_bytes + 1
@@ -4563,12 +4560,12 @@ def execute_v6_batch(
         budget = ResourceBudget.create(**budget_kwargs)
         if (
             context.legacy_prompt_ceiling_bytes is not None
-            and isinstance(context.service, _REAL_REVIEW_SERVICE)
             and any(lens.documents for lens in req.lens_contexts)
+            and callable(getattr(context.service, "admit_legacy_batch", None))
         ):
             try:
-                req, _ = admit_legacy_batch(
-                    context.service, req, window=budget.max_prompt_bytes
+                req, _ = context.service.admit_legacy_batch(
+                    req, window=budget.max_prompt_bytes
                 )
             except PromptContextOverflow as exc:
                 raise V6FreshAnalysisError("prompt_budget", provider_calls=0) from exc

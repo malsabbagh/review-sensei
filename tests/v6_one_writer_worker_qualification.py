@@ -2119,8 +2119,10 @@ def _large_file_fixture(
         trailing = [f"# {index} after {i}\n" for i in range(4)]
         # Alternating hunks share their text across files or carry a distinct
         # path marker. This catches both mistaken de-duplication and relabeling.
+        # JSON escaping makes 16 of these hunks fit a 256 KiB POST, but not
+        # 17. The 129-hunk fixture must still exhaust an eight-call allowance.
         value = (
-            f'value_{index} = "' + (f"{path}: " if index % 2 == 0 else "") + "é" * 1100
+            f'value_{index} = "' + (f"{path}: " if index % 2 == 0 else "") + "é" * 1_290
         )
         old = value + 'a"\n'
         new = value + ('秋"\n' if index == 1 else 'b"\n')
@@ -3922,6 +3924,8 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self.assertEqual(
             records(GitHubThrottleCheckpoint), [ticket, replace(ticket, claimed=True)]
         )
+        self.assertEqual(len(provider.request_sizes), len(diffs))
+        self.assertLessEqual(max(provider.request_sizes), 256 * 1024)
         if len(partition) > plan.max_provider_calls:
             limit = plan.max_provider_calls
             self.assertEqual(
@@ -5862,8 +5866,14 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         head_t4 = "e" * 40
         dir_base = "3" * 40
         dir_head = "4" * 40
-        big_base_text = "\n".join(f"row_{i} = {i}" for i in range(6000))
-        big_head_text = "\n".join(f"row_{i} = {i + 50000}" for i in range(6000))
+        # The materialized replacement itself must need multiple requests,
+        # independently of the oversized compare response that triggers blob reads.
+        rows = range(10_000)
+        big_base_text = "\n".join(f"row_{i} = {i}" for i in rows)
+        big_head_text = "\n".join(f"row_{i} = {i + 50000}" for i in rows)
+        self.assertGreater(
+            len(big_base_text.encode()) + len(big_head_text.encode()), 256 * 1024
+        )
         with self.gh_state.lock:
             blob_big_base = self.gh_state.store_blob(big_base_text.encode("utf-8"))
             blob_big_head = self.gh_state.store_blob(big_head_text.encode("utf-8"))
@@ -5990,6 +6000,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         self.assertEqual(rc_r1, -signal.SIGKILL, stderr_r1)
         with provider_state.lock:
             calls_after_r1 = provider_state.calls
+            self.assertLessEqual(max(provider_state.request_sizes), 256 * 1024)
         self.assertGreaterEqual(calls_after_r1, 2)
 
         recs_54 = [
