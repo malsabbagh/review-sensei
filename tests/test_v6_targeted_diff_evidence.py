@@ -1689,6 +1689,55 @@ class TargetedInventoryTests(unittest.TestCase):
         self.assertEqual(retried[0].required_paths, ("units.py",))
         self.assertEqual(retried[0].head_ranges, ())
 
+    def test_readback_cannot_seed_or_bypass_live_scope_repair_obligations(self):
+        validator = TargetedScopeValidator(
+            {"notes.txt", "units.py"},
+            lambda item: item == RequestedHeadRange("units.py", 1, 1),
+        )
+        batch, references = "batch-1", {"app.py"}
+
+        readback = request_for("unchanged.txt")["context_requests"]
+        readback[0]["required_paths"].append("notes.txt")
+        with self.assertRaisesRegex(ScopeRequestDenied, "host-approved evidence"):
+            validator.parse(readback, batch, references, live_response=False)
+        self.assertIsNone(validator.repair_witness(batch))
+
+        live = request_for("unchanged.txt")["context_requests"]
+        live[0].update(
+            required_paths=["unchanged.txt", "notes.txt", "units.py"],
+            head_ranges={"units.py": [1, 1]},
+        )
+        with self.assertRaisesRegex(ScopeRequestDenied, "host-approved evidence"):
+            validator.parse(live, batch, references)
+        witness = {
+            "minimum_requests": 1,
+            "references": {
+                "app.py": {
+                    "full_paths": ["notes.txt"],
+                    "head_ranges": {"units.py": [1, 1]},
+                }
+            },
+        }
+        self.assertEqual(validator.repair_witness(batch), witness)
+
+        with self.assertRaisesRegex(ScopeRequestDenied, "host-approved evidence"):
+            validator.parse(readback, batch, references, live_response=False)
+        allowed_but_incomplete = request_for("notes.txt")["context_requests"]
+        with self.assertRaisesRegex(ScopeRequestDenied, "did not preserve obligations"):
+            validator.parse(
+                allowed_but_incomplete, batch, references, live_response=False
+            )
+        self.assertEqual(validator.repair_witness(batch), witness)
+
+        corrected = request_for("units.py")["context_requests"]
+        corrected[0].update(
+            required_paths=["notes.txt", "units.py"],
+            head_ranges={"units.py": [1, 1]},
+        )
+        [accepted] = validator.parse(corrected, batch, references)
+        self.assertEqual(accepted.required_paths, ("notes.txt", "units.py"))
+        self.assertEqual(accepted.head_ranges, (RequestedHeadRange("units.py", 1, 1),))
+
     def test_scope_validator_distinguishes_range_and_obligation_denials(self) -> None:
         validator = TargetedScopeValidator({"app.py", "units.py"}, lambda r: False)
         with self.assertRaises(ScopeRequestDenied) as range_err:
