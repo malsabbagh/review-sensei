@@ -280,7 +280,7 @@ class SigningOperationTests(unittest.TestCase):
         calls = []
         secret_locations = []
 
-        def safe_run(args, *, operation, env, cwd=None):
+        def safe_run(args, *, operation, env, cwd=None, stdin_text=None, pass_fds=()):
             calls.append(args)
             self.assertIsInstance(operation, SIGN.Operation)
             self.assertNotIn("RELEASE_SIGNING_PRIVATE_KEY", env)
@@ -288,9 +288,22 @@ class SigningOperationTests(unittest.TestCase):
             self.assertEqual(env["GIT_CONFIG_GLOBAL"], os.devnull)
             home = Path(env["GNUPGHOME"])
             secret_locations.append(home)
-            self.assertEqual(
-                (home / "key.asc").read_text(), IDENTITY["RELEASE_SIGNING_PRIVATE_KEY"]
-            )
+            self.assertFalse((home / "key.asc").exists())
+            self.assertFalse((home / "passphrase").exists())
+            if operation is SIGN.Operation.IMPORT_KEY:
+                self.assertEqual(stdin_text, IDENTITY["RELEASE_SIGNING_PRIVATE_KEY"])
+            else:
+                self.assertIsNone(stdin_text)
+            if operation is SIGN.Operation.SIGN_TAG:
+                self.assertEqual(len(pass_fds), 1)
+                self.assertEqual(env["RS_GPG_SIGN_PIPE_FD"], str(pass_fds[0]))
+                self.assertEqual(
+                    os.read(pass_fds[0], 513),
+                    (IDENTITY["RELEASE_SIGNING_PASSPHRASE"] + "\n").encode(),
+                )
+            else:
+                self.assertFalse(pass_fds)
+                self.assertNotIn("RS_GPG_SIGN_PIPE_FD", env)
             self.assertNotIn(IDENTITY["RELEASE_SIGNING_PASSPHRASE"], " ".join(args))
             if (operation is SIGN.Operation.STOP_AGENT and fail_agent) or (
                 operation is SIGN.Operation.DELETE_TAG and fail_delete

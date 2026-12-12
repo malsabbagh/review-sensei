@@ -134,11 +134,21 @@ def run(
     operation: Operation,
     env: dict[str, str],
     cwd: Path | None = None,
+    stdin_text: str | None = None,
+    pass_fds: tuple[int, ...] = (),
 ) -> str:
     # Never print command output on failure: GPG and credential tools can
     # return private input in diagnostics. Only public tag metadata is emitted.
     try:
-        result = subprocess.run(args, env=env, cwd=cwd, capture_output=True, text=True)
+        result = subprocess.run(
+            args,
+            env=env,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            input=stdin_text,
+            pass_fds=pass_fds,
+        )
     except OSError as exc:
         raise SigningCommandError(
             f"{operation.value} failed ({type(exc).__name__}); private diagnostics withheld"
@@ -173,21 +183,28 @@ def local_signed_tags(
     """Create and verify local annotations; callers retain all remote authority."""
     with signing_home() as home:
         home.chmod(0o700)
-        key = home / "key.asc"
-        password = home / "passphrase"
         secrets = os.environ if signing_secrets is None else signing_secrets
-        for path, variable in zip((key, password), SIGNING_SECRET_NAMES, strict=True):
-            value = secrets.get(variable, "")
-            if not value:
-                raise ValueError("dedicated signing secret is missing")
-            with open(
-                path, "x", encoding="utf-8", opener=lambda p, f: os.open(p, f, 0o600)
-            ) as handle:
-                handle.write(value)
+        private_key, passphrase = (
+            secrets.get(name, "") for name in SIGNING_SECRET_NAMES
+        )
+        if not private_key or not passphrase:
+            raise ValueError("dedicated signing secret is missing")
+        # GPG consumes a single line. A small bound ensures one atomic pipe
+        # write on the POSIX signing runner, without a background writer.
+        passphrase_line = passphrase.encode("utf-8") + b"\n"
+        if (
+            len(passphrase_line) > 512
+            or b"\r" in passphrase_line
+            or b"\n" in passphrase_line[:-1]
+        ):
+            raise ValueError(
+                "dedicated signing passphrase must be a single bounded line"
+            )
         env = {
             key: value
             for key, value in os.environ.items()
-            if key not in SIGNING_SECRET_NAMES and not key.startswith("GIT_CONFIG_")
+            if key not in (*SIGNING_SECRET_NAMES, "RS_GPG_SIGN_PIPE_FD")
+            and not key.startswith("GIT_CONFIG_")
         }
         env.update(
             GNUPGHOME=str(home), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull
@@ -195,7 +212,12 @@ def local_signed_tags(
         gpg = ["gpg", "--batch", "--no-tty", "--homedir", str(home)]
         created: list[str] = []
         try:
-            run([*gpg, "--import", str(key)], operation=Operation.IMPORT_KEY, env=env)
+            run(
+                [*gpg, "--import"],
+                operation=Operation.IMPORT_KEY,
+                env=env,
+                stdin_text=private_key,
+            )
             keys = run(
                 [*gpg, "--with-colons", "--list-secret-keys"],
                 operation=Operation.LIST_KEYS,
@@ -215,11 +237,15 @@ def local_signed_tags(
                 raise ValueError(
                     "imported dedicated key identity differs from the tagger"
                 )
-            # This wrapper contains a path, never the passphrase or key bytes.
+            # Signing receives only a fresh read descriptor; verification receives none.
             wrapper = home / "gpg-sign"
             wrapper.write_text(
-                "#!/bin/sh\nexec gpg --batch --no-tty --pinentry-mode loopback "
-                '--passphrase-file "$GNUPGHOME/passphrase" "$@"\n',
+                "#!/bin/sh\n"
+                'if [ -n "${RS_GPG_SIGN_PIPE_FD:-}" ]; then\n'
+                "  exec gpg --batch --no-tty --pinentry-mode loopback "
+                '--passphrase-fd "$RS_GPG_SIGN_PIPE_FD" "$@"\n'
+                "fi\n"
+                'exec gpg --batch --no-tty "$@"\n',
                 encoding="utf-8",
             )
             wrapper.chmod(0o700)
@@ -242,11 +268,21 @@ def local_signed_tags(
             ]
             signed: list[tuple[str, str]] = []
             for tag, message in selected:
-                run(
-                    [*command, "tag", "--sign", tag, sha, "-m", message],
-                    operation=Operation.SIGN_TAG,
-                    env=env,
-                )
+                read_fd, write_fd = os.pipe()
+                try:
+                    try:
+                        if os.write(write_fd, passphrase_line) != len(passphrase_line):
+                            raise ValueError("could not supply signing passphrase")
+                    finally:
+                        os.close(write_fd)
+                    run(
+                        [*command, "tag", "--sign", tag, sha, "-m", message],
+                        operation=Operation.SIGN_TAG,
+                        env={**env, "RS_GPG_SIGN_PIPE_FD": str(read_fd)},
+                        pass_fds=(read_fd,),
+                    )
+                finally:
+                    os.close(read_fd)
                 created.append(tag)
                 tag_object = run(
                     [*command, "rev-parse", "--verify", f"refs/tags/{tag}^{{tag}}"],
