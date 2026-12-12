@@ -61,9 +61,13 @@ the exact App approval and records its receipt, or holds the unresolved intent.
   itself trigger a new workflow or prove the finding was independently fixed.
 - `review status` inspects the saved review without starting analysis.
 - With authenticated complete current review evidence, `verify` reloads decisions
-  and reconciles approval and thread cleanup without model calls. A partial
-  result or missing complete current review can trigger fresh bounded analysis;
-  unauthenticated evidence is not accepted.
+  and reconciles approval and thread cleanup without model calls. This includes
+  an otherwise complete review whose saved Decision receipt and exact-head
+  human dispositions already satisfy the normal settlement checks. Verification
+  rechecks the original evidence and native gates without changing the saved
+  receipt. A partial result that cannot be settled, or a missing complete
+  current review, can still trigger fresh bounded analysis; unauthenticated
+  evidence is not accepted.
 - `review continue` unpauses a review or admits the separately authorized bounded
   failed-attempt window. It does not currently mean “review every remaining file
   of a published partial result.”

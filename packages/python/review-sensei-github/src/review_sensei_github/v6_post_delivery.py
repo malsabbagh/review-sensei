@@ -166,6 +166,7 @@ class V6PostDeliveryOutcome:
     resolved_thread_ids: tuple[str, ...] = ()
     diagnostics: tuple[str, ...] = ()
     throttle_pause: RecoveryPaused | None = None
+    settled_decision_reusable: bool = False
 
 
 @dataclass(frozen=True)
@@ -3255,8 +3256,13 @@ def run_v6_post_delivery(
     extra_resolved_fingerprints: Collection[str] = (),
     approval_writer: V6ApprovalWriter | None = None,
     current_binding: V6ReviewBinding | None = None,
+    probe_settled_decision: bool = False,
 ) -> V6PostDeliveryOutcome:
-    """Execute v6 post-delivery thread resolution, check-run publishing, and auto-approval."""
+    """Execute v6 post-delivery actions, or only qualify saved evidence for reuse.
+
+    The probe never writes. A positive result selects the normal finalizer,
+    which must independently revalidate the evidence and every native gate.
+    """
 
     effective_config = (
         configuration if configuration is not None else default_configuration()
@@ -3621,6 +3627,22 @@ def run_v6_post_delivery(
             carried_threads=carried_threads,
             cleared_fresh_instances=exception_instances,
             cleared_fresh_review_id=exception_review_id,
+        )
+
+    if probe_settled_decision:
+        # Routing is not verdict authority. Measure the actual authenticated
+        # projection, without changing the saved partial review or its receipt.
+        return V6PostDeliveryOutcome(
+            settled_decision_reusable=(
+                prepared is not None
+                and prepared.has_envelope
+                and prepared.approval_evidence_diagnostic is None
+                and result.review_status == "partial"
+                and result.decision_pass is not None
+                and result.decision_pass.get("status") == "incomplete"
+                and prepared.result.review_status == "complete"
+                and prepared.result.decision_pass is None
+            )
         )
 
     if (

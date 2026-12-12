@@ -403,6 +403,79 @@ class _FakeGitHub:
 
 
 class V6PostDeliveryTests(unittest.TestCase):
+    def test_verify_probe_does_not_promote_legacy_partial_receipt(self) -> None:
+        from tests.test_review_decision_engine import (
+            DecisionFixture,
+            ReviewDecisionEngineTests,
+            ReviewFixture,
+            comment,
+        )
+
+        engine = ReviewDecisionEngineTests()
+        result = (
+            engine.service(
+                ReviewFixture(comments=[comment("src/app.py")]),
+                DecisionFixture(answers={"next": "human_review"}),
+            )
+            .run(engine.request("src/app.py", base_sha=BASE_A))
+            .result
+        )
+        # Preserve the historical receipt shape even on newer writers: the
+        # original Decision pass has no independent exact-head proof.
+        self.assertEqual(result.review_status, "partial")
+        self.assertEqual(result.decision_pass["schema_version"], "1.0")
+        self.assertEqual(result.decision_pass["status"], "incomplete")
+        payload, _ = _review_result_to_unresolved_payload(
+            result,
+            diff_sha256="e" * 64,
+        )
+        original_digest = canonical_sha256(payload)
+        state = V6MaintainerState(
+            head_sha=HEAD_A,
+            dispositions=(
+                V6MaintainerDisposition(
+                    action="accept-risk",
+                    fingerprint=finding_instance_fingerprint(result.comments[0]),
+                    reason="independently assessed",
+                    actor="maintainer",
+                    head_sha=HEAD_A,
+                    recorded_at="2026-12-12T00:00:00Z",
+                ),
+            ),
+        )
+        gh = _FakeGitHub()
+        dual, _, app = gh.client()
+        kwargs = dict(
+            dual_client=dual,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish", "thread_resolve"),
+            outcome_status="completed",
+            recovery_outcome=None,
+            configuration=_config_with_reviews("auto-approve"),
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            maintainer_state=state,
+            review_published_payloads=payload,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        probe = run_v6_post_delivery(**kwargs, probe_settled_decision=True)
+        self.assertFalse(probe.settled_decision_reusable)
+        self.assertEqual(app.calls, [])
+        self.assertEqual(canonical_sha256(payload), original_digest)
+
+        normal = run_v6_post_delivery(**kwargs)
+        self.assertIsNone(normal.approval_review_id)
+        self.assertEqual(normal.check_conclusion, "action_required")
+        self.assertIn("review_incomplete", normal.diagnostics)
+
     def test_check_run_conclusions_across_modes_and_outcomes(self) -> None:
         clean_completed = RecoveryCompleted(
             operation_id="op-clean",
