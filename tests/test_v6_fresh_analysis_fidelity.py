@@ -315,6 +315,23 @@ def _sample_decision_pass(
     }
 
 
+def _reviewed_response(request, **_transport):
+    assert_transport_admission(request)
+    return io.BytesIO(
+        json.dumps(
+            {
+                "model": "gpt-4o-mini",
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": '{"summary":"Reviewed","comments":[]}'},
+                    }
+                ],
+            }
+        ).encode()
+    )
+
+
 class V6FragmentDiscoveryTests(unittest.TestCase):
     def setUp(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -362,25 +379,7 @@ class V6FragmentDiscoveryTests(unittest.TestCase):
             b for b in self.ctx.planned_batches if b.paths == ("z.txt",)
         )
 
-        def respond(request, **_transport):
-            assert_transport_admission(request)
-            return io.BytesIO(
-                json.dumps(
-                    {
-                        "model": "gpt-4o-mini",
-                        "choices": [
-                            {
-                                "finish_reason": "stop",
-                                "message": {
-                                    "content": '{"summary":"Reviewed","comments":[]}'
-                                },
-                            }
-                        ],
-                    }
-                ).encode()
-            )
-
-        self.send = mock.Mock(side_effect=respond)
+        self.send = mock.Mock(side_effect=_reviewed_response)
         self.enterContext(
             mock.patch.object(
                 self.ctx.service.provider, "_opener", SimpleNamespace(open=self.send)
@@ -1459,6 +1458,18 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
                 inv_by_path["src/app.py"].get("reason"),
                 "single_line_exceeds_review_limit",
             )
+
+            send = mock.Mock(side_effect=_reviewed_response)
+            with mock.patch.object(
+                ctx.service.provider, "_opener", SimpleNamespace(open=send)
+            ):
+                execute_v6_batch(
+                    ctx, ctx.planned_batches[0], remaining_provider_calls=1
+                )
+            send.assert_called_once()
+            body = send.call_args.args[0].data
+            self.assertLessEqual(len(body), 49_152)
+            self.assertIn(b"src/app.py", body)
 
     def test_multi_batch_prompt_includes_pr_inventory_split_files_and_test_batch_guidance(
         self,

@@ -34,6 +34,7 @@ from review_sensei.configuration import (
 )
 from review_sensei.context import (
     ContextSnapshot,
+    PromptContextOverflow,
     RepositoryContextStore,
     SymbolAwareContextPolicy,
     build_review_context_selection,
@@ -54,7 +55,10 @@ from review_sensei.diff import (
     analyze_diff,
     analyze_materialized_file_diff,
 )
-from review_sensei.discovery_work import measure_discovery_request_bytes
+from review_sensei.discovery_work import (
+    admit_legacy_batch,
+    measure_discovery_request_bytes,
+)
 from review_sensei.document_context import SupplementalDocumentPolicy
 from review_sensei.errors import ReviewInputError
 from review_sensei.evidence import (
@@ -470,6 +474,9 @@ class V6FreshAnalysisContext:
     targeted_diff_evidence: TargetedDiffEvidence | None = field(
         default=None, repr=False
     )
+
+    # Legacy dispatch has a byte ceiling without a unified recovery ledger.
+    legacy_prompt_ceiling_bytes: int | None = None
 
     @property
     def primary_input_window_bytes(self) -> int | None:
@@ -2149,7 +2156,10 @@ def _resolve_batch_inventory_budget(
         0, DEFAULT_REVIEW_LIMITS.max_instructions_bytes - prior_bytes - sep_bytes
     )
     service = context.service
-    if context.primary_input_window_bytes is not None:
+    if (
+        context.primary_input_window_bytes is not None
+        or context.legacy_prompt_ceiling_bytes is not None
+    ):
         # The hosted planner already remeasured this inventory cap with the
         # exact primary renderer. Do not recompute it with a text-only estimate.
         return min(context.batch_inventory_max_bytes or 0, remaining_instr)
@@ -3841,14 +3851,11 @@ def prepare_v6_fresh_analysis_context(
         base_sha=merge_base_sha,
         head_sha=head_sha,
     )
-    use_serialized_sizing = (
-        isinstance(service, _REAL_REVIEW_SERVICE)
-        and service.work_budgets.mode == "unified"
-        and any(
-            has_primary_wire_encoder(service._provider_for_stage(stage))
-            for stage in service.stages
-        )
+    use_serialized_sizing = isinstance(service, _REAL_REVIEW_SERVICE) and any(
+        has_primary_wire_encoder(service._provider_for_stage(stage))
+        for stage in service.stages
     )
+    unified_wire = use_serialized_sizing and service.work_budgets.mode == "unified"
     targeted_sizing = (
         _targeted_diff_evidence(
             snapshot,
@@ -3858,8 +3865,7 @@ def prepare_v6_fresh_analysis_context(
             max_diff_bytes=effective_work_budget.batch_diff_bytes,
             verified_mirrors=verified_mirrors,
         )
-        if use_serialized_sizing
-        and configuration.advanced.context.targeted_diff_evidence
+        if unified_wire and configuration.advanced.context.targeted_diff_evidence
         else None
     )
     original_by_path = {
@@ -3892,6 +3898,14 @@ def prepare_v6_fresh_analysis_context(
             verified_mirrors=verified_mirrors,
             targeted_diff_evidence=selected_targeted,
         )
+        if not unified_wire:
+            try:
+                _, size = admit_legacy_batch(
+                    service, candidate, window=prompt_ceiling_bytes
+                )
+            except PromptContextOverflow:
+                return prompt_ceiling_bytes + 1
+            return size
         partial_paths = {
             record.canonical_path
             for record in analysis.file_records
@@ -3973,7 +3987,7 @@ def prepare_v6_fresh_analysis_context(
                 scoped_prior,
                 prior_head_sha=prior_history.prior_head_sha,
                 base_instructions=instructions,
-                required_only=True,
+                required_only=unified_wire,
             ),
             build_prior_findings_metadata(
                 scoped_prior, prior_head_sha=prior_history.prior_head_sha
@@ -4054,7 +4068,7 @@ def prepare_v6_fresh_analysis_context(
                 batch=batch,
                 batch_index=batch_idx,
                 max_inventory_bytes=cap_bytes,
-                required_prior_instructions_only=use_serialized_sizing,
+                required_prior_instructions_only=unified_wire,
             )
             batch_metadata = None
             if use_serialized_sizing:
@@ -4078,19 +4092,18 @@ def prepare_v6_fresh_analysis_context(
                     batch_metadata,
                     targeted_sizing,
                 )
+                if not unified_wire:
+                    measured_input = max(measured_input, measured_bytes)
             if measured_input > prompt_ceiling_bytes:
                 max_excess = max(max_excess, measured_input - prompt_ceiling_bytes)
             updated.append(
                 replace(
                     batch,
                     prompt_bytes=measured_bytes,
-                    input_window_bytes=prompt_ceiling_bytes
-                    if use_serialized_sizing
-                    else None,
+                    input_window_bytes=prompt_ceiling_bytes if unified_wire else None,
                     sized_request_bytes=(
                         measured_input
-                        if use_serialized_sizing
-                        and measured_input <= prompt_ceiling_bytes
+                        if unified_wire and measured_input <= prompt_ceiling_bytes
                         else None
                     ),
                 )
@@ -4224,7 +4237,10 @@ def prepare_v6_fresh_analysis_context(
         incremental_diff_covered_paths=prior_history.incremental_diff_covered_paths,
         incremental_renames=prior_history.incremental_renames,
         batch_inventory_max_bytes=inventory_budget_bytes,
-        request_window_bytes=prompt_ceiling_bytes if use_serialized_sizing else None,
+        request_window_bytes=prompt_ceiling_bytes if unified_wire else None,
+        legacy_prompt_ceiling_bytes=(
+            prompt_ceiling_bytes if use_serialized_sizing and not unified_wire else None
+        ),
     )
     if exception_eligible:
         from review_sensei.review_decision_evidence import DecisionEvidenceSession
@@ -4534,12 +4550,28 @@ def execute_v6_batch(
             raise V6FreshAnalysisError(
                 "v6_batch_request_window_mismatch", provider_calls=0
             )
-        if context.request_window_bytes is not None:
+        dispatch_ceiling = (
+            context.request_window_bytes
+            if context.request_window_bytes is not None
+            else context.legacy_prompt_ceiling_bytes
+        )
+        if dispatch_ceiling is not None:
             budget_kwargs["max_prompt_bytes"] = min(
-                budget_kwargs.get("max_prompt_bytes", context.request_window_bytes),
-                context.request_window_bytes,
+                budget_kwargs.get("max_prompt_bytes", dispatch_ceiling),
+                dispatch_ceiling,
             )
         budget = ResourceBudget.create(**budget_kwargs)
+        if (
+            context.legacy_prompt_ceiling_bytes is not None
+            and isinstance(context.service, _REAL_REVIEW_SERVICE)
+            and any(lens.documents for lens in req.lens_contexts)
+        ):
+            try:
+                req, _ = admit_legacy_batch(
+                    context.service, req, window=budget.max_prompt_bytes
+                )
+            except PromptContextOverflow as exc:
+                raise V6FreshAnalysisError("prompt_budget", provider_calls=0) from exc
         budgeted_discovery = context.budgeted_discovery
         batch_wall_clock = (
             (lambda: int(window.now() * 1000))

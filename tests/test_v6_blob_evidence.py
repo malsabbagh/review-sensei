@@ -3,22 +3,29 @@
 from __future__ import annotations
 
 import hashlib
+import io
+import json
 import re
 import unittest
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
+from unittest.mock import patch as mock_patch
 
 from review_sensei_github.v6_credential_matrix import WORKFLOW_READ_ONLY_SCOPES
 from review_sensei_github.v6_fresh_analysis import (
     V6FreshAnalysisContext,
+    V6FreshAnalysisError,
+    execute_v6_batch,
     prepare_v6_fresh_analysis_context,
     verify_expected_hunks_reviewed,
 )
 
 from review_sensei.diff import analyze_diff, analyze_materialized_file_diff
 from review_sensei.errors import ReviewInputError
+from tests.provider_common_flow_contract import assert_transport_admission
 from tests.test_v6_one_writer_runner import HEAD_A, OWNER, PR_NUMBER, REPO
 from tests.test_v6_restartable_batching_and_delivery import BASE_SHA, _DictGitTransport
 
@@ -27,7 +34,9 @@ HEADER = f"diff --git a/{PATH} b/{PATH}\n--- a/{PATH}\n+++ b/{PATH}\n"
 EOF = "\\ No newline at end of file\n"
 
 
-def plan(base: str, head: str, patch: str) -> V6FreshAnalysisContext:
+def plan(
+    base: str, head: str, patch: str, *, batch_prompt_bytes: int | None = None
+) -> V6FreshAnalysisContext:
     trees = {}
     blobs = {}
     for revision, source in ((BASE_SHA, base), (HEAD_A, head)):
@@ -69,6 +78,7 @@ def plan(base: str, head: str, patch: str) -> V6FreshAnalysisContext:
             workflow_token_transport=transport,
             granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
             policy_root=Path(policy),
+            batch_prompt_bytes=batch_prompt_bytes,
         )
     assert all(method == "GET" for method, _ in transport.calls)
     return context
@@ -162,6 +172,59 @@ class BlobEvidenceTests(unittest.TestCase):
         ):
             with self.subTest(diff=incorrect), self.assertRaises(ReviewInputError):
                 analyze_materialized_file_diff(incorrect)
+
+    def test_legacy_batches_fit_the_encoded_post_and_recheck_at_dispatch(self) -> None:
+        for override, width in ((None, 25_000), (32_768, 3_500)):
+            with self.subTest(override=override):
+                ceiling = override or 262_144
+                lines = ["é" * width, "ñ" * width]
+                source = "\n".join(lines) + "\n"
+                # The raw diff fits in one batch. JSON escaping alone exceeds its window.
+                self.assertLess(len(source.encode()), ceiling)
+                self.assertGreater(len(json.dumps(source).encode()), ceiling)
+                ctx = plan("old\n", source, "", batch_prompt_bytes=override)
+                self.assertEqual(ctx.service.work_budgets.mode, "legacy")
+                self.assertIsNone(ctx.request_window_bytes)
+                self.assertFalse(ctx.has_unsupported)
+                self.assertEqual(len(ctx.planned_batches), 2)
+                posts = []
+
+                def respond(request, **_):
+                    assert_transport_admission(request)
+                    posts.append(request.data)
+                    return io.BytesIO(
+                        json.dumps(
+                            {
+                                "model": ctx.model_name,
+                                "response": '{"summary":"Reviewed","comments":[]}',
+                                "done": True,
+                                "done_reason": "stop",
+                                "eval_count": 1,
+                            }
+                        ).encode()
+                    )
+
+                with mock_patch.object(ctx.service.provider, "_opener", respond):
+                    for batch in ctx.planned_batches:
+                        self.assertIsNone(batch.input_window_bytes)
+                        execute_v6_batch(ctx, batch, remaining_provider_calls=1)
+                    self.assertEqual(len(posts), 2)
+                    for line, body in zip(lines, posts, strict=True):
+                        self.assertLessEqual(len(body), ceiling)
+                        self.assertGreater(len(body), ceiling // 2)
+                        self.assertIn("+" + line, json.loads(body)["prompt"])
+                    if override:
+                        # A late instruction still fits as text but overflows the actual POST.
+                        larger = replace(ctx, instructions="é" * 3_000)
+                        with self.assertRaises(V6FreshAnalysisError) as held:
+                            execute_v6_batch(
+                                larger,
+                                ctx.planned_batches[0],
+                                remaining_provider_calls=1,
+                            )
+                        self.assertEqual(held.exception.diagnostic, "prompt_budget")
+                        self.assertEqual(held.exception.provider_calls, 0)
+                        self.assertEqual(len(posts), 2)
 
     def test_more_than_one_request_of_one_file_materializes_in_order(self) -> None:
         before, after, patch = [], [], []

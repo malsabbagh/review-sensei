@@ -37,10 +37,10 @@ reassessment responses remain at most 16 KiB. JSON escaping, finding text, instr
 correction reserve count toward admission. A trusted library integration may
 pass `ProviderCapabilities` after qualifying an exact provider/model and the
 UTF-8-byte token upper bound, framing, output reservation and safety margin.
-The CLI does not accept a self-declared qualification from YAML or a PR: larger
-prompt admission requires trusted library-supplied capabilities for the exact
-provider/model. This change qualifies no production model or hosted routing
-profile.
+Operators can set a larger prompt target within the resource and public limits.
+Only a trusted library integration can supply qualified provider limits, which
+can further reduce the effective window. YAML and PR content cannot qualify a
+provider or model.
 
 The shared run envelope defaults to eight actual provider dispatches, two
 transport retries, two structural retries and 600 seconds. Failed dispatches
