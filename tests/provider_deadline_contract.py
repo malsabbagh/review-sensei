@@ -16,6 +16,8 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from socketserver import TCPServer
+from unittest.mock import patch
+from urllib.error import URLError
 
 import review_sensei
 from review_sensei import ReviewService
@@ -442,13 +444,80 @@ class ProviderDeadlineContractTests(unittest.TestCase):
     def test_real_ollama_socket_obeys_remaining_review_deadline(self):
         with self.blocked_transport() as (endpoint, entered):
             provider = OllamaProvider(base_url=endpoint, timeout_seconds=10)
-            started = time.monotonic()
-            run = ReviewService(provider).run(
-                ReviewRequest(diff=DIFF), budget=ResourceBudget.create(timeout_ms=150)
-            )
+            service = ReviewService(provider)
+            tracker = ResourceBudgetTracker(ResourceBudget.create(timeout_ms=150))
+            opener = provider._safe_opener
+            original_open = opener.open
+            timeout_observations = []
+
+            def observe_timeout(request, *, timeout):
+                try:
+                    return original_open(request, timeout=timeout)
+                except (TimeoutError, URLError) as exc:
+                    timeout_observations.append(
+                        (
+                            exc.reason if isinstance(exc, URLError) else exc,
+                            tracker.remaining_seconds(),
+                        )
+                    )
+                    raise
+
+            with patch.object(opener, "open", side_effect=observe_timeout) as transport:
+                run = service.run(ReviewRequest(diff=DIFF), tracker=tracker)
             self.assertTrue(entered.is_set())
-            self.assertLess(time.monotonic() - started, 1.5)
-            self.assert_pending(run, "legacy", "deadline_exceeded")
+            self.assertLess(time.monotonic() - tracker.started, 1.5)
+            transport.assert_called_once()
+            self.assertGreater(transport.call_args.kwargs["timeout"], 0)
+            self.assertLessEqual(transport.call_args.kwargs["timeout"], 0.15)
+            self.assertEqual(run.outcome.provider_calls, 1)
+            self.assertEqual(run.outcome.status, "budget_exhausted")
+            self.assertIsNone(run.result)
+            self.assertEqual(tracker.response_bytes, 0)
+            self.assertEqual(
+                tracker.response_bytes_reserved,
+                service.work_budgets.max_total_output_bytes,
+            )
+            [(cause, remaining)] = timeout_observations
+            self.assertIsInstance(cause, TimeoutError)
+            if run.outcome.diagnostic == "output_budget":
+                # A socket timer can return before the monotonic review clock
+                # expires. An unresolved response prevents another dispatch.
+                self.assertGreater(remaining, 0)
+                self.assertEqual(tracker.transport_retries, 1)
+            else:
+                self.assert_pending(run, "legacy", "deadline_exceeded")
+                self.assertEqual(tracker.remaining_seconds(), 0)
+
+    def test_socket_timeout_deadline_and_remaining_reservation_are_distinct(self):
+        for shorter_by, diagnostic in (
+            (0.001, "output_budget"),
+            (0, "deadline_exceeded"),
+        ):
+            with self.subTest(shorter_by=shorter_by):
+                clock = Clock()
+                tracker = ResourceBudgetTracker(
+                    ResourceBudget.create(timeout_ms=1000), monotonic=clock
+                )
+                calls = []
+
+                def opener(request, *, timeout, context):
+                    calls.append(timeout)
+                    clock.value += timeout - shorter_by
+                    raise TimeoutError("synthetic socket timeout")
+
+                service = ReviewService(
+                    OllamaProvider(timeout_seconds=10, opener=opener)
+                )
+                run = service.run(ReviewRequest(diff=DIFF), tracker=tracker)
+                self.assert_pending(run, "legacy", diagnostic)
+                self.assertEqual(calls, [1.0])
+                self.assertEqual(run.outcome.provider_calls, 1)
+                self.assertEqual(tracker.transport_retries, int(bool(shorter_by)))
+                self.assertEqual(tracker.response_bytes, 0)
+                self.assertEqual(
+                    tracker.response_bytes_reserved,
+                    service.work_budgets.max_total_output_bytes,
+                )
 
     def cli_process(self, endpoint, root, *, timeout_seconds="10", bootstrap_prefix=""):
         (root / "input.patch").write_text(DIFF, encoding="utf-8", newline="\n")

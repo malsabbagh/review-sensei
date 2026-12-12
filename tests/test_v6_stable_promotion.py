@@ -251,7 +251,10 @@ class StablePromotionTests(unittest.TestCase):
             destination = Path(args[-1])
             destination.mkdir()
             (destination / "publication.json").write_text(json.dumps(self.receipt))
-        elif args[0].endswith("/review-sensei-github"):
+        elif Path(args[0]).name == "review-sensei-github":
+            self.assertEqual(
+                Path(args[0]), kwargs["cwd"] / "runtime/bin/review-sensei-github"
+            )
             self.assertEqual(args[1:], ["v6-run", "--help"])
         elif "--stable-published" in args:
             self.assertEqual(
