@@ -2,7 +2,7 @@
 
 Status: Proposed
 Date: 2026-09-26
-Last amended: 2026-09-27
+Last amended: 2026-12-09
 GitHub Issue: #181
 Pull Request: [#187](https://github.com/malsabbagh/review-sensei/pull/187)
 Owners/Reviewers: Maintainers
@@ -101,6 +101,15 @@ review decision is not bound to one commit. Incomplete reviews stay
 `action_required` in `auto-approve` and `blocking`, so a review that did not
 finish does not look clean.
 
+The v6 Actions job reports execution success for a verified clean verdict or
+a verified change request. Its check still represents merge eligibility.
+The finding-bearing write intent records `REQUEST_CHANGES` when selected,
+and older intents retain their `COMMENTED` readback contract. Recovery binds
+the live App review to that intent, receipt, operation and head. The installed
+workflow qualification exercises both verdicts, replay, permission denial and
+stale publication. Rollback uses the prior workflow and matching runner on a
+quiescent PR. An older runner encountering a new intent field holds for review.
+
 Approval is emitted only in the default `auto-approve` mode, and only for an
 eligible exact head: trusted complete review evidence for that head, no
 unresolved required finding, required human decision, or incomplete-review obligation, verified provider
@@ -169,30 +178,38 @@ Positive:
 
 Tradeoffs:
 
-- Enforcement is opt-in at the host: until an administrator requires
-  `ReviewSensei`, the check is informative rather than blocking, and a
-  misconfigured repository can believe it is gated when it is not. `doctor`
-  reports the identity to reduce that risk; it cannot remove it.
+- The `ReviewSensei` App check gates merging where an administrator configures
+  it as required. `review-sensei doctor` reports the check name and producing App.
 - If `Checks: write` or `check_publish` is unavailable, eligible exact-head
   reviews can still be approved while the merge gate is absent. A repository
   that requires the gate must provision both before relying on it; the
   `check_permission` diagnostic makes this degraded enforcement state visible.
 - App-authored pull requests can never be gated by their own check, so they are
   reported and never approved rather than silently ungated.
-- `auto-approve` submits `REQUEST_CHANGES` when required fixes remain and
-  keeps the check successful. That GitHub review state lasts until a later
-  review from the App replaces it, including across a new head. A repository
-  that only requires the ReviewSensei check will not stop that pull request.
+- In `auto-approve`, a completed review with required fixes can give the v6
+  Actions job a successful conclusion after the runner verifies the native
+  `REQUEST_CHANGES` review and the App's `failure` check for the current head.
+  GitHub can retain the App's review decision across head changes.
 
 ## Alternatives Considered
 
 ### Keep `REQUEST_CHANGES` alongside the check
 
-Adopted for `auto-approve`, and that mode no longer fails the check when the
-review completed with required fixes. Changes requested and Approve are the
-pull request decision. The review state is still not head-bound. `blocking`
-keeps the failing check and does not submit `REQUEST_CHANGES`. `advisory`
-does not submit `REQUEST_CHANGES` and does not fail the check.
+Adopted for `auto-approve`. The change request carries the findings, and the
+check records the verdict for the reviewed head. When required fixes remain,
+`blocking` pairs a `COMMENT` review with a `failure` check. `advisory` pairs a
+`COMMENT` review with a `neutral` check.
+
+The finding review's exact native state is bound to its write intent:
+legacy intents without an event remain `COMMENTED`, and the explicit
+`REQUEST_CHANGES` event expects `CHANGES_REQUESTED`. Approval has its own
+write operation and cannot substitute for the finding review or its continuation
+receipt. In-flight legacy writes retain their old state and digest; if replay
+now proposes a different native payload, the runner holds rather than treating
+it as the already-authorized write.
+
+The earlier policy paired `REQUEST_CHANGES` with a passing check. The current
+Decision supersedes that policy. [PR #197](https://github.com/malsabbagh/review-sensei/pull/197)
 
 ### Encode non-passing enforcement as `neutral` or `skipped`
 

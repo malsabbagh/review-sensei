@@ -146,7 +146,7 @@ class InstalledPRCase(unittest.TestCase):
         self.git("commit", "-qm", name)
         return self.git("rev-parse", "HEAD")
 
-    def run_head(self, label, head, scenario, *, run_id):
+    def run_head(self, label, head, scenario, *, run_id, expect_hold=False):
         self.assertEqual(self.git("status", "--porcelain"), "")
         output = run_installed(
             launcher=self.launcher,
@@ -178,8 +178,16 @@ class InstalledPRCase(unittest.TestCase):
                 "coordinator": dict(Counter(output["coordinator_calls"])),
             }
         )
-        self.assertEqual(output["rc"], 0, (out, counts))
-        self.assertEqual(out["status"], "completed", (out, counts))
+        if expect_hold:
+            self.assertEqual(output["rc"], 1, (out, counts))
+            self.assertEqual(out["status"], "hold", (out, counts))
+            self.assertEqual(
+                out.get("diagnostic"), "v6_published_verdict_unverified", (out, counts)
+            )
+            self.assertNotIn("published_review_verdict", out)
+        else:
+            self.assertEqual(output["rc"], 0, (out, counts))
+            self.assertEqual(out["status"], "completed", (out, counts))
         self.assertNotIn("other", counts)
         pr = output["pr"]
         (check,) = (c for c in pr["check_runs"] if c["id"] == out["check_run_id"])
@@ -217,7 +225,13 @@ class InstalledPRCase(unittest.TestCase):
         )
         self.assertEqual(intent.payload_sha256, review.payload_sha256)
         (native,) = (r for r in pr["reviews"] if r["id"] == receipt.github_effect_id)
-        self.assertEqual((native["state"], native["commit_id"]), ("COMMENTED", head))
+        expected_state = (
+            "CHANGES_REQUESTED"
+            if out["check_conclusion"] == "failure"
+            and "reviews: auto-approve" in self.policy
+            else "COMMENTED"
+        )
+        self.assertEqual((native["state"], native["commit_id"]), (expected_state, head))
         env = review.findings_payload[0]
         self.evidence[-1].update(
             operation=review.operation_id,

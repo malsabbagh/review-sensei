@@ -481,6 +481,15 @@ class WriteIntentRecord:
     generation: int | None = None
     target_location: str | None = None
     schema: str = INTENT_SCHEMA
+    review_event: str | None = None
+
+    @property
+    def finding_review_state(self) -> str:
+        return (
+            "CHANGES_REQUESTED"
+            if self.review_event == "REQUEST_CHANGES"
+            else "COMMENTED"
+        )
 
     def __post_init__(self) -> None:
         if self.schema != INTENT_SCHEMA:
@@ -493,6 +502,13 @@ class WriteIntentRecord:
         _require_strict_int(self.writer_epoch, name="writer_epoch", minimum=0)
         _require_sha1_40(self.pr_head_sha, name="pr_head_sha")
         _require_non_empty_str(self.effect_kind, name="effect_kind")
+        if self.review_event is not None and (
+            self.effect_kind != "pr_review_publish"
+            or self.review_event != "REQUEST_CHANGES"
+        ):
+            raise ReviewInputError(
+                "Invalid finding review intent event", diagnostic="v6_malformed_marker"
+            )
         _require_sha256_64(self.payload_sha256, name="payload_sha256")
         _require_non_empty_str(self.target_digest, name="target_digest")
         if self.generation is not None:
@@ -1621,6 +1637,8 @@ def record_to_dict(record: V6LedgerRecord) -> dict[str, Any]:
             intent_dict["generation"] = record.generation
         if record.target_location is not None:
             intent_dict["target_location"] = record.target_location
+        if record.review_event is not None:
+            intent_dict["review_event"] = record.review_event
         return intent_dict
     if isinstance(record, CompletionReceiptRecord):
         return {
@@ -1999,7 +2017,7 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 "payload_sha256",
                 "target_digest",
             }
-            optional_keys = {"generation", "target_location"}
+            optional_keys = {"generation", "target_location", "review_event"}
             keys = set(payload.keys())
             if not required_keys.issubset(keys) or not keys.issubset(
                 required_keys | optional_keys
@@ -2029,6 +2047,9 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 target_digest=_require_mapping_str(payload, "target_digest"),
                 generation=generation,
                 target_location=target_location,
+                review_event=_require_mapping_str(payload, "review_event")
+                if "review_event" in payload
+                else None,
             )
 
         if schema == NON_SUBMISSION_SCHEMA:

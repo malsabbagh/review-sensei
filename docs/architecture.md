@@ -793,6 +793,12 @@ open/non-draft state, a same-repository non-fork head and a title within its byt
 bound. A PR can therefore pass routing and still fail lifecycle validation.
 Routing success is not a review or approval eligibility result.
 
+The v6 review job reports successful execution after it verifies the exact-head
+finding review, the App's check and any policy-selected approval. Its recorded
+`published_review_verdict` is 0 for clean and 1 for required fixes. The latter
+accompanies a submitted change request and a failing `ReviewSensei` check.
+The local CLI also returns 2 for holds or errors.
+
 The automatic-review and GitHub-writes caller path defaults to automatic
 approval. Review publication is one exact-head review, and
 enforcement is one stable `ReviewSensei` check run bound to that head and to

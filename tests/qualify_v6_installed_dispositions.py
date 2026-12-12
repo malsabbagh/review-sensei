@@ -53,7 +53,8 @@ class InstalledPriorFindingNegatives(InstalledPRCase):
         counts["issue_comment"] += 2 * self.expect_check_ledger
         self.assertEqual(Counter(e["kind"] for e in result["events"]), counts)
         self.assertEqual(
-            [e["event"] for e in result["events"] if e["kind"] == "review"], ["COMMENT"]
+            [e["event"] for e in result["events"] if e["kind"] == "review"],
+            ["REQUEST_CHANGES"],
         )
         self.assertTrue(
             all(not t["isResolved"] for t in result["pr"]["review_threads"])

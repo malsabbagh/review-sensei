@@ -13,6 +13,7 @@ import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, BinaryIO, Literal, NoReturn
 from urllib.error import HTTPError, URLError
@@ -66,6 +67,8 @@ from .v6_pagination import NoProgressGuard
 from .v6_post_delivery import (
     V6ApprovalWriter,
     V6ReviewBinding,
+    _live_settlement_scope,
+    finding_review_requests_changes,
     load_latest_v6_review_envelope,
     run_v6_post_delivery,
 )
@@ -520,6 +523,7 @@ class V6PilotRunConfig:
     effect_endpoint_id: str = "pr_review_publish"
     effect_path: str | None = None
     observed_evidence_digests: tuple[str, ...] | None = None
+    require_published_verdict: bool = False
     affirmative_non_submission: bool = False
     graphql_query: str | None = None
     mac_verifier: Callable[[OwnerMarkerRecord], bool] | None = None
@@ -670,6 +674,7 @@ class V6PilotRunOutcome:
     resolved_thread_ids: tuple[str, ...] = ()
     post_delivery_diagnostics: tuple[str, ...] = ()
     analyzed_head_sha: str | None = None
+    published_review_verdict: int | None = None
     workflow_resume_attempted: bool = False
     throttle_rerun: ThrottleRerunTarget | None = None
     _details: Mapping[str, Any] = field(default_factory=dict, repr=False)
@@ -741,6 +746,8 @@ class V6PilotRunOutcome:
             payload["workflow_resume_attempted"] = True
         if self.check_run_id is not None:
             payload["check_run_id"] = self.check_run_id
+        if self.published_review_verdict is not None:
+            payload["published_review_verdict"] = self.published_review_verdict
         if self.check_conclusion is not None:
             payload["check_conclusion"] = self.check_conclusion
         if self.approval_review_id is not None:
@@ -2657,7 +2664,11 @@ class V6PilotRunner:
             )
 
         pre_loaded_maintainer_state: V6MaintainerState | None = None
-        if config.event == GitHubEventKind.PULL_REQUEST or resume is not None:
+        if (
+            config.event == GitHubEventKind.PULL_REQUEST
+            or resume is not None
+            or config.require_published_verdict
+        ):
             try:
                 pre_loaded_maintainer_state = read_maintainer_state(
                     admission_comments if takeover_recon is None else None
@@ -2770,6 +2781,7 @@ class V6PilotRunner:
         receipt_verified_before_release = False
         post_check_run_id: int | None = None
         post_check_conclusion: str | None = None
+        published_verdict: int | None = None
         post_approval_review_id: int | None = None
         post_resolved_thread_ids: tuple[str, ...] = ()
         post_delivery_diagnostics: tuple[str, ...] = ()
@@ -2947,6 +2959,35 @@ class V6PilotRunner:
                 affirmative_non_submission=config.affirmative_non_submission,
                 has_active_write_lease=True,
                 fresh_pull_request_review=fresh_pull_request_review,
+                requests_changes=partial(
+                    finding_review_requests_changes,
+                    head_sha=config.head_sha,
+                    repository_id=config.repository_id,
+                    configuration=effective_configuration,
+                    current_binding=current_binding,
+                    maintainer_state=pre_loaded_maintainer_state,
+                    author=config.workflow_operation.review_author
+                    if config.workflow_operation
+                    else None,
+                    expected_bot_login=config.expected_bot_login,
+                    expected_bot_user_id=config.expected_bot_user_id,
+                    live_exception_scope=lambda envelope, base: _live_settlement_scope(
+                        dual_client,
+                        owner=config.owner,
+                        repo=config.repo,
+                        repository_id=config.repository_id,
+                        pull_request=config.pull_request,
+                        head_sha=config.head_sha,
+                        base_sha=base,
+                        envelope=envelope,
+                        event=config.event,
+                        visibility=config.visibility,
+                        granted_scopes=config.granted_scopes,
+                        now_epoch=self.clock(),
+                    ),
+                )
+                if config.require_published_verdict
+                else None,
                 emit_durable_hold_on_pr=True,
                 step_summary_sink=config.step_summary_sink,
                 part_result_loader=config.part_result_loader,
@@ -3575,7 +3616,9 @@ class V6PilotRunner:
                         extra_resolved_fingerprints=post_extra_resolved_fps,
                         approval_writer=approval_writer,
                         current_binding=current_binding,
+                        require_published_verdict=config.require_published_verdict,
                     )
+                    published_verdict = post_outcome.published_review_verdict
                     post_check_run_id = post_outcome.check_run_id
                     post_check_conclusion = post_outcome.check_conclusion
                     post_approval_review_id = post_outcome.approval_review_id
@@ -3797,6 +3840,26 @@ class V6PilotRunner:
                     )
                 except Exception:
                     operation_model_calls_total = "unknown"
+        if config.require_published_verdict and outcome_status == "completed":
+            if (
+                published_verdict is not None
+                and lease_released
+                and diag_code is None
+                and config.workflow_operation is not None
+            ):
+                try:
+                    config.workflow_operation.verify()
+                except (ReviewSenseiError, OSError) as exc:
+                    published_verdict = None
+                    diag_code = (
+                        getattr(exc, "diagnostic", None)
+                        or "v6_review_binding_unverified"
+                    )
+            else:
+                published_verdict = None
+            if published_verdict is None:
+                diag_code = diag_code or "v6_published_verdict_unverified"
+                outcome_status = "hold"
         return self._write_outcome(
             config,
             V6PilotRunOutcome(
@@ -3813,6 +3876,9 @@ class V6PilotRunner:
                 operation_model_calls_total=operation_model_calls_total,
                 check_run_id=post_check_run_id,
                 check_conclusion=post_check_conclusion,
+                published_review_verdict=published_verdict
+                if outcome_status == "completed"
+                else None,
                 approval_review_id=post_approval_review_id,
                 resolved_thread_ids=post_resolved_thread_ids,
                 post_delivery_diagnostics=post_delivery_diagnostics,
@@ -3913,6 +3979,11 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
     parser.add_argument("--step-summary-path", type=Path, default=None)
     parser.add_argument("--initial-findings-json", type=Path, default=None)
     parser.add_argument("--analyze-fresh-pr", action="store_true", default=False)
+    parser.add_argument(
+        "--require-published-verdict",
+        action="store_true",
+        help="Require a verified native outcome for hosted review operations.",
+    )
     parser.add_argument("--workflow-event-path", type=Path)
     parser.add_argument("--policy-root", type=Path, default=None)
     parser.add_argument("--provider", default=None)
@@ -3968,6 +4039,10 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
         api_url=options.github_api_url,
     )
     operation = None
+    if options.require_published_verdict and options.workflow_event_path is None:
+        raise ReviewInputError(
+            "--require-published-verdict requires a verified workflow event"
+        )
     if options.workflow_event_path is not None:
         if (
             options.policy_root is None
@@ -4087,6 +4162,11 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
         outcome_path=options.outcome,
         initial_findings_path=options.initial_findings_json,
         analyze_fresh_pr=options.analyze_fresh_pr,
+        require_published_verdict=bool(
+            options.require_published_verdict
+            and operation
+            and operation.operation == "review"
+        ),
         policy_root=options.policy_root,
         provider=options.provider,
         model=options.model,
@@ -4174,4 +4254,8 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
         github_api_url=options.github_api_url,
     )
     sys.stdout.write(json.dumps(outcome.to_dict(), indent=2, sort_keys=True) + "\n")
+    if config.require_published_verdict:
+        if outcome.status == "completed":
+            return 0 if outcome.published_review_verdict in (0, 1) else 1
+        return 0 if outcome.status in {"analyzed", "paused", "skipped"} else 1
     return 0 if outcome.status in {"analyzed", "completed", "paused", "skipped"} else 1

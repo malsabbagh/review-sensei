@@ -129,6 +129,7 @@ class _Wave2BHarness(unittest.TestCase):
             "number": PR_NUMBER,
             "draft": False,
             "title": "Wave 2B integration change",
+            "user": {"type": "User", "id": 42, "login": "maintainer"},
             "base": {"repo": self.repo_info, "sha": BASE_SHA, "ref": "main"},
             "head": {"repo": self.repo_info, "sha": HEAD_A, "ref": "feature"},
         }
@@ -392,7 +393,11 @@ class _Wave2BHarness(unittest.TestCase):
         return copy.deepcopy(ev)
 
     def _invoke_cli(
-        self, kind: str, payload: dict[str, Any] | None = None
+        self,
+        kind: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        require_published_verdict: bool = False,
     ) -> tuple[int, dict[str, Any]]:
         event_path = self.tmp / "event.json"
         event_path.write_text(
@@ -440,6 +445,11 @@ class _Wave2BHarness(unittest.TestCase):
                     "--head-sha",
                     head,
                     "--analyze-fresh-pr",
+                    *(
+                        ["--require-published-verdict"]
+                        if require_published_verdict
+                        else []
+                    ),
                     "--workflow-event-path",
                     str(event_path),
                     "--policy-root",
@@ -2934,6 +2944,169 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             model_name="fixture",
             service=service,
         )
+
+    def _run_workflow_verdict(
+        self, context: V6FreshAnalysisContext
+    ) -> tuple[int, dict[str, Any]]:
+        with patch(
+            "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
+            return_value=context,
+        ):
+            return self._invoke_cli("pull_request", require_published_verdict=True)
+
+    def test_workflow_fails_incomplete_coverage(self) -> None:
+        context = self._fresh_context()
+        context.service.review.return_value = replace(
+            context.service.review.return_value, review_status="partial"
+        )
+        rc, out = self._run_workflow_verdict(context)
+        self.assertNotEqual(rc, 0, out)
+        self.assertEqual(out["check_conclusion"], "action_required")
+        self.assertNotIn("published_review_verdict", out)
+        self.assertEqual(self.pr.reviews, [])
+
+    def test_workflow_cannot_treat_human_hold_with_blocker_as_verdict_one(self) -> None:
+        context = self._fresh_context()
+        context.service.review.return_value = replace(
+            context.service.review.return_value,
+            comments=(
+                ReviewComment(
+                    path="src/a.py",
+                    line=1,
+                    side="RIGHT",
+                    severity="high",
+                    category="correctness",
+                    body="Confirm the intended return value.",
+                    blocking=True,
+                    effective_blocking=True,
+                    needs_human=True,
+                ),
+            ),
+        )
+        rc, out = self._run_workflow_verdict(context)
+        self.assertNotEqual(rc, 0, out)
+        self.assertEqual(out["check_conclusion"], "failure")
+        self.assertNotIn("published_review_verdict", out)
+        self.assertEqual([r["state"] for r in self.pr.reviews], ["COMMENTED"])
+
+    def _run_blocking_verdict(self) -> tuple[int, dict[str, Any]]:
+        context = self._fresh_context()
+        context.service.review.return_value = replace(
+            context.service.review.return_value,
+            comments=(
+                ReviewComment(
+                    path="src/a.py",
+                    line=1,
+                    side="RIGHT",
+                    severity="high",
+                    category="correctness",
+                    body="Check the input before computing the value.",
+                    blocking=True,
+                    effective_blocking=True,
+                ),
+            ),
+        )
+        return self._run_workflow_verdict(context)
+
+    def _assert_no_change_request(self) -> None:
+        rc, out = self._run_blocking_verdict()
+        self.assertNotEqual(rc, 0, out)
+        self.assertEqual(out["status"], "hold")
+        self.assertEqual(out["check_conclusion"], "failure")
+        self.assertNotIn("published_review_verdict", out)
+        self.assertEqual([r["state"] for r in self.pr.reviews], ["COMMENTED"])
+
+    def test_missing_pr_author_cannot_authorize_a_change_request(self) -> None:
+        self.pull.pop("user")
+        self._assert_no_change_request()
+
+    def test_nonpositive_pr_author_id_cannot_authorize_a_change_request(self) -> None:
+        self.pull["user"]["id"] = 0
+        self._assert_no_change_request()
+
+    def test_blank_pr_author_login_cannot_authorize_a_change_request(self) -> None:
+        self.pull["user"]["login"] = " "
+        self._assert_no_change_request()
+
+    def test_valid_pr_author_allows_a_verified_change_request(self) -> None:
+        rc, out = self._run_blocking_verdict()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out["published_review_verdict"], 1)
+        self.assertEqual(out["check_conclusion"], "failure")
+        self.assertEqual([r["state"] for r in self.pr.reviews], ["CHANGES_REQUESTED"])
+
+    def test_workflow_does_not_reuse_a_superseded_approval(self) -> None:
+        context = self._fresh_context()
+        rc, clean = self._run_workflow_verdict(context)
+        self.assertEqual((rc, clean["published_review_verdict"]), (0, 0))
+        newer = self.pr.add_review(
+            "Newer changes requested", commit_id=HEAD_A, state="CHANGES_REQUESTED"
+        )
+        for reviewed_commit, state in (
+            (HEAD_A, "CHANGES_REQUESTED"),
+            (BASE_SHA, "CHANGES_REQUESTED"),
+            (HEAD_A, "DISMISSED"),
+        ):
+            with (
+                self.subTest(commit=reviewed_commit, state=state),
+                patch.dict(newer, commit_id=reviewed_commit, state=state),
+            ):
+                rc, out = self._run_workflow_verdict(context)
+                self.assertNotEqual(rc, 0, out)
+                self.assertIn(
+                    "v6_native_verdict_unconfirmed", out["post_delivery_diagnostics"]
+                )
+                self.assertNotIn("published_review_verdict", out)
+        self.assertEqual(len(self.pr.reviews), 3)
+        self.assertEqual(context.service.review.call_count, 1)
+
+    def test_workflow_does_not_treat_approval_as_the_finding_receipt(self) -> None:
+        context = self._fresh_context()
+        rc, clean = self._run_workflow_verdict(context)
+        self.assertEqual((rc, clean["published_review_verdict"]), (0, 0))
+        finding_review, _ = self.pr.reviews
+        self.assertEqual(finding_review["state"], "COMMENTED")
+        # A matching body/id/head is not proof of the recorded finding event.
+        with patch.dict(finding_review, state="APPROVED"):
+            rc, out = self._run_workflow_verdict(context)
+        self.assertNotEqual(rc, 0, out)
+        self.assertNotIn("published_review_verdict", out)
+        self.assertEqual(len(self.pr.reviews), 2)
+        self.assertEqual(context.service.review.call_count, 1)
+
+    def test_final_review_read_failure_preserves_the_verified_check(self) -> None:
+        from review_sensei_github import v6_post_delivery
+
+        scan = v6_post_delivery._scan_existing_reviews
+
+        def unavailable_after_approval(*args, **kwargs):
+            if any(r["state"] == "APPROVED" for r in self.pr.reviews):
+                raise OSError("Synthetic readback failure")
+            return scan(*args, **kwargs)
+
+        with patch.object(
+            v6_post_delivery, "_scan_existing_reviews", unavailable_after_approval
+        ):
+            rc, out = self._run_workflow_verdict(self._fresh_context())
+        self.assertNotEqual(rc, 0, out)
+        self.assertEqual(out["check_run_id"], self.pr.check_runs[0]["id"])
+        self.assertIn("v6_native_verdict_unconfirmed", out["post_delivery_diagnostics"])
+        self.assertNotIn("published_review_verdict", out)
+
+    def test_workflow_paused_pr_skips_cleanly_with_exit_zero(self) -> None:
+        paused_rec = MaintainerStateRecord(
+            record_id="maintainer-state:seed-pause",
+            operation_id="op-seed-pause",
+            pr_head_sha=HEAD_A,
+            paused=True,
+            actor="maintainer",
+            updated_at="2025-11-29T00:10:00Z",
+        )
+        self.pr.add_comment(format_v6_record_marker(paused_rec), is_app=True)
+        rc, out = self._invoke_cli("pull_request", require_published_verdict=True)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(out["diagnostic"], "v6_paused_by_maintainer")
 
     def test_verify_without_a_complete_review_runs_fresh_verification(self) -> None:
         context = self._fresh_context()
