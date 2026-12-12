@@ -11,6 +11,7 @@ from unittest.mock import patch
 from review_sensei.budgets import ReviewWorkBudgets
 from review_sensei.context import admit_prompt_context
 from review_sensei.diff import analyze_diff
+from review_sensei.discovery_work import _BRIDGE_OUTPUT_CORRECTION
 from review_sensei.errors import ReviewInputError
 from review_sensei.evidence import (
     EvidenceRecord,
@@ -21,7 +22,7 @@ from review_sensei.evidence import (
 from review_sensei.models import ReviewDocument, ReviewLensContext, ReviewRequest
 from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.request_packing import probe_primary_wire
-from review_sensei.service import _PROVIDER_OUTPUT_CORRECTION, ReviewService
+from review_sensei.service import ReviewService
 from review_sensei.stages import ReviewCategory, Stage
 from review_sensei.work_recovery import WorkRecoveryStore
 
@@ -126,7 +127,7 @@ class FinalEvidenceAdmissionTests(unittest.TestCase):
         def capture(request):
             encoded = encode(request)
             if MARKER in request.prompt and request.prompt.endswith(
-                _PROVIDER_OUTPUT_CORRECTION
+                _BRIDGE_OUTPUT_CORRECTION
             ):
                 self.probes.append(encoded.body)
             return encoded
@@ -200,7 +201,7 @@ class FinalEvidenceAdmissionTests(unittest.TestCase):
                 pretty = json.loads(self.probes[0])["prompt"]
                 self.assertLess(len(pretty.encode()), WINDOW)
                 selected = json.loads(self.sent[1])["prompt"]
-                corrected = selected + "\n\n" + _PROVIDER_OUTPUT_CORRECTION
+                corrected = selected + "\n\n" + _BRIDGE_OUTPUT_CORRECTION
                 self.assertEqual(corrected, json.loads(self.probes[-1])["prompt"])
                 self.assertLessEqual(len(self.probes[-1]), WINDOW)
                 if not extra:

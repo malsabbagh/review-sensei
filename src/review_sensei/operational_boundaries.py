@@ -964,7 +964,7 @@ def inspect_indivisible_boundary_contracts() -> tuple[IndivisibleBoundaryContrac
     if (
         limits.max_diff_bytes != 1_048_576
         or limits.max_prompt_bytes != 4_194_304
-        or work_budgets.batch_diff_bytes != 131_072
+        or work_budgets.batch_diff_bytes != 262_144
         or work_budgets.batch_prompt_bytes != 262_144
         or MAX_TOTAL_PROMPT_BYTES != 2_097_152
         or MAX_TOTAL_OUTPUT_BYTES != 1_048_576

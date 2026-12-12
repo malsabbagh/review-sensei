@@ -19,6 +19,11 @@ candidates. All use the selected adapter's encoder to measure requests.
 final host instructions, single-writer fencing, ledger persistence, restart
 accounting and approval eligibility. [ADR 0147](adr/0147-serialized-review-request-admission.md)
 
+A new packed v6 plan may carry an explicit primary call reserve. The
+coordinator counts attempts across restarts and reports reserve use in the
+Actions summary. The base allowance still determines Decision defaults.
+See [ADR 0150](adr/0150-hosted-provider-call-reserve.md).
+
 See [hosted discovery prior findings](shared-review-work.md#hosted-discovery-prior-findings)
 for the scope used by sizing and dispatch.
 
@@ -276,7 +281,7 @@ ReviewBaseline -------------> IncrementalReviewPlan + late classification
                                (C4 verification scope; C2 admits)
 ```
 
-ReviewService.run emits versioned RunOutcome. Hard budgets cap provider calls, transport retries, prompt/output bytes and elapsed time. One structural-correction retry differs from transport retry. Opt-in RecoveryArtifact republishes validated results without models or trusted learnings/configuration changes (ADR 0043).
+ReviewService.run emits versioned RunOutcome. Hard budgets cap provider calls, transport retries, prompt/output bytes and elapsed time. Primary review allows up to three structural corrections. Transport retries have a separate limit. Opt-in RecoveryArtifact republishes validated results without models or trusted learnings/configuration changes (ADR 0043).
 
 Reference: [ADR 0043](adr/0043-structured-run-outcomes-budgets-and-publication-recovery.md).
 
@@ -488,7 +493,7 @@ or grant approval. Rendering/sink failure preserves the original exit. See
 [ADR 0123](adr/0123-review-lifecycle-diagnostics.md).
 
 - Provider transport or envelope failures raise ProviderError.
-- Invalid JSON, stage output, categories, or learning proposals receive one sanitized provider correction attempt. The rejected attempt is discarded transactionally; a second invalid response raises ReviewFormatError.
+- Repairable primary output can receive up to three sanitized corrections. Each attempt is independently validated. Rejected output is discarded and an invalid fourth response leaves that work incomplete.
 - Provider transport failures, oversized responses, invalid provider protocol objects, prompt-limit failures, and aggregate result-limit failures are not retried by the structured-output recovery policy.
 - Empty or malformed stage pipelines raise ReviewInputError before a provider is called.
 - A model-supplied comment category outside a stage's declared ids raises ReviewFormatError.

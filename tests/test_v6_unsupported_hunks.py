@@ -109,7 +109,7 @@ class V6UnsupportedHunkTests(_Wave2BHarness):
     ) -> None:
         transport = self._install_git_and_provider(
             {"mixed.py": "value = 1\n"},
-            {"mixed.py": "value = 2\n" + "X" * 70_000 + "\n"},
+            {"mixed.py": "value = 2\n" + "X" * 270_000 + "\n"},
         )
         context = prepare_v6_fresh_analysis_context(
             owner=OWNER,
@@ -158,7 +158,7 @@ class V6UnsupportedHunkTests(_Wave2BHarness):
         self._install_git_and_provider(
             {path: "value = 1\n" for path in counts},
             {
-                path: "value = 2\n" + ("X" * 70_000 + "\n") * n
+                path: "value = 2\n" + ("X" * 270_000 + "\n") * n
                 for path, n in counts.items()
             },
         )
@@ -272,7 +272,7 @@ class V6UnsupportedHunkTests(_Wave2BHarness):
 
     def test_status_shows_saved_ranges_when_no_text_fits_a_batch(self) -> None:
         self._install_git_and_provider(
-            {}, {"generated.txt": ("X" * 70_000 + "\n") * 11}
+            {}, {"generated.txt": ("X" * 270_000 + "\n") * 11}
         )
         code, review = self._invoke_cli("pull_request")
         self.assertEqual(code, 0, review)
@@ -367,7 +367,7 @@ class V6UnsupportedHunkTests(_Wave2BHarness):
             "src/moved name.py": "old/first.py",
             "src/moved.py": "old/second.py",
         }
-        long_line = "X" * 70_000
+        long_line = "X" * 270_000
         # Most of each renamed file is unchanged and distinct from its sibling.
         tails = {path: f"# unchanged {path}\n" * 3_000 for path in previous_paths}
         transport = self._install_git_and_provider(
@@ -446,7 +446,7 @@ class V6UnsupportedHunkTests(_Wave2BHarness):
         base = [f"setting_{i} = {i}" for i in range(1, 32)]
         head = base.copy()
         head[1] = "first_change = 22"
-        head[15] = "oversized_setting = " + "X" * 70_000
+        head[15] = "oversized_setting = " + "X" * 270_000
         head[29] = "last_change = 300"
         self._install_git_and_provider(
             {"src/mixed.py": "\n".join(base) + "\n"},
@@ -573,7 +573,7 @@ class V6UnsupportedHunkTests(_Wave2BHarness):
     ) -> None:
         self._install_git_and_provider(
             {"a.py": "a = 1\n"},
-            {"a.py": "a = 2\n", "z.py": "X" * 70_000 + "\n"},
+            {"a.py": "a = 2\n", "z.py": "X" * 270_000 + "\n"},
         )
         code, outcome = self._invoke_cli("pull_request")
         self.assertEqual(code, 0, outcome)

@@ -55,6 +55,7 @@ from review_sensei.scope import (
     ContextRequest,
     RequestedHeadRange,
     ScopeRequestDenied,
+    ScopeValueInvalid,
     TargetedScopeValidator,
     parse_context_requests,
 )
@@ -140,12 +141,15 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
 
     def run_review(self, replies, *, fenced=False):
         responses = iter(replies)
+        attempts = 0
 
         def respond(request):
+            nonlocal attempts
             self.prompts.append(request.prompt)
             self.reads_at_dispatch.append(tuple(self.reassessment_reads))
             output = {"summary": "Reviewed.", "comments": []}
             if "+price = cents * 100" in request.prompt:
+                attempts += 1
                 reply = next(responses)
                 if isinstance(reply, str):
                     return ProviderResponse(reply, "ollama")
@@ -157,7 +161,8 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
 
         with recording_ollama(respond):
             rc, outcome = self._invoke_cli("pull_request")
-        self.assertIsNone(next(responses, None), outcome)
+        # An unexpected extra dispatch must not pass by exhausting the fixture.
+        self.assertEqual(attempts, len(replies), outcome)
         return rc, outcome
 
     def test_wire_packed_hosted_plan_and_inventory_survive_cold_recovery(self):
@@ -531,7 +536,7 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
         if budget or lines != (2, 3):
             extract.assert_not_called()
             self.assertNotEqual(outcome["status"], "completed")
-            self.assertEqual(len(self.prompts), 1 if budget else 2)
+            self.assertEqual(len(self.prompts), 1 if budget else 4)
             self.assertTrue(
                 all(
                     caller.strip() not in p and "new caller marker" not in p
@@ -765,11 +770,11 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
             ]
         )
 
-    def test_file_comment_format_and_json_share_the_format_slot(self):
+    def test_file_comment_format_and_json_share_three_primary_retries(self):
         self.check_failed_repairs(
-            [self.invalid_file_comment(), "PRIVATE_MALFORMED_OUTPUT"],
-            ["comment_file_has_line", "json_decode_error"],
-            "correction_class_used",
+            [self.invalid_file_comment(), "PRIVATE_MALFORMED_OUTPUT"] * 2,
+            ["comment_file_has_line", "json_decode_error"] * 2,
+            "structural_retry_limit",
         )
 
     def test_file_comment_then_scope_cannot_drop_a_validated_path(self):
@@ -777,13 +782,14 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
         denied = request_for("unchanged.txt")
         denied["context_requests"][0]["required_paths"].append("units.py")
         self.check_failed_repairs(
-            [bad_format, denied, request_for("notes.txt")],
+            [bad_format, denied, request_for("notes.txt"), {}],
             [
                 "comment_file_has_line",
                 "scope_request_out_of_scope",
                 "scope_request_obligations_not_preserved",
+                "scope_request_obligations_not_preserved",
             ],
-            "correction_class_used",
+            "structural_retry_limit",
         )
         self.assertTrue(all("+cents = 100" not in p for p in self.prompts))
 
@@ -879,28 +885,29 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
         original = request_for("unchanged.txt")
         original["context_requests"][0]["required_paths"].append("units.py")
         self.check_failed_repairs(
-            [original, "PRIVATE_MALFORMED_OUTPUT", {}],
+            [original, "PRIVATE_MALFORMED_OUTPUT", {}, {}],
             [
                 "scope_request_out_of_scope",
                 "json_decode_error",
                 "scope_request_obligations_not_preserved",
+                "scope_request_obligations_not_preserved",
             ],
-            "correction_class_used",
+            "structural_retry_limit",
         )
         self.assertTrue(all("+cents = 100" not in p for p in self.prompts))
 
-    def test_repeated_malformed_json_cannot_spend_the_scope_correction(self):
+    def test_repeated_malformed_json_stops_after_four_attempts(self):
         self.check_failed_repairs(
-            ["PRIVATE_MALFORMED_OUTPUT"] * 2,
-            ["json_decode_error"] * 2,
-            "correction_class_used",
+            ["PRIVATE_MALFORMED_OUTPUT"] * 4,
+            ["json_decode_error"] * 4,
+            "structural_retry_limit",
         )
 
-    def test_unrelated_schema_error_has_no_extra_correction(self):
+    def test_unrelated_schema_errors_share_the_primary_retry_limit(self):
         self.check_failed_repairs(
-            [{"unexpected_field": 1}, "PRIVATE_MALFORMED_OUTPUT"],
-            ["unexpected_top_level_fields", "json_decode_error"],
-            "incompatible_correction_class",
+            [{"unexpected_field": 1}, "PRIVATE_MALFORMED_OUTPUT"] * 2,
+            ["unexpected_top_level_fields", "json_decode_error"] * 2,
+            "structural_retry_limit",
         )
 
     def test_second_correction_cannot_exceed_provider_call_budget(self):
@@ -913,8 +920,10 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
 
     def check_denial(self, last_reply):
         with self.assertLogs("review_sensei.execution") as logs:
-            _, outcome = self.run_review([request_for("unchanged.txt"), last_reply])
-        self.assertEqual(len(self.prompts), 2, outcome)
+            _, outcome = self.run_review(
+                [request_for("unchanged.txt")] + [last_reply] * 3
+            )
+        self.assertEqual(len(self.prompts), 4, outcome)
         self.assertEqual(self.reads_at_dispatch[0], self.reads_at_dispatch[1])
         self.assertTrue(
             all("UNREQUESTED_UNCHANGED_BYTES" not in p for p in self.prompts)
@@ -936,9 +945,9 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
         mixed = request_for("unchanged.txt")
         mixed["context_requests"][0]["required_paths"].append("units.py")
         with self.assertLogs("review_sensei.execution"):
-            _, outcome = self.run_review([mixed, request_for("app.py")])
+            _, outcome = self.run_review([mixed] + [request_for("app.py")] * 3)
         self.assertNotEqual(outcome["status"], "completed")
-        self.assertEqual(len(self.prompts), 2)
+        self.assertEqual(len(self.prompts), 4)
         self.assertNotIn("+cents = 100", self.prompts[-1])
 
     def test_stateless_correction_receives_only_exact_approved_scope(self):
@@ -993,9 +1002,9 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
         first = request_for("units.py")
         first["comments"] = [None]
         with self.assertLogs("review_sensei.execution") as logs:
-            rc, outcome = self.run_review([first, {}])
+            rc, outcome = self.run_review([first, {}, {}, {}])
         self.assertEqual((rc, outcome["status"]), (1, "hold"), outcome)
-        self.assertEqual(len(self.prompts), 2, outcome)
+        self.assertEqual(len(self.prompts), 4, outcome)
         self.assertIsNone(outcome.get("approval_review_id"))
         self.assertFalse(self.pr.reviews)
         self.assertFalse(self.decisions)
@@ -1021,9 +1030,9 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
         first = request_for("units.py")
         first["unexpected_field"] = "Untrusted extra field."
         with self.assertLogs("review_sensei.execution") as logs:
-            rc, outcome = self.run_review([first, {}])
+            rc, outcome = self.run_review([first, {}, {}, {}])
         self.assertEqual((rc, outcome["status"]), (1, "hold"), outcome)
-        self.assertEqual((len(self.prompts), outcome["model_calls_started"]), (2, 2))
+        self.assertEqual((len(self.prompts), outcome["model_calls_started"]), (4, 4))
         self.assertFalse(self.pr.reviews)
         self.assertFalse(self.decisions)
         self.assertIn("<scope-repair-obligations>", self.prompts[1])
@@ -1079,6 +1088,66 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
         self.assertFalse(self.decisions)
         self.assertIn('"reason":"scope_request_invalid"', str(logs.output))
         self.assertIn('"retrying":false', str(logs.output))
+
+    def test_invalid_scope_value_recovers_on_fourth_attempt_before_lookup(self):
+        valid = request_for("units.py")
+        item = valid["context_requests"][0]
+        item["head_ranges"] = {"units.py": [1, 1]}
+        bad_kind = {"context_requests": [{**item, "kind": "PRIVATE_BAD_KIND"}]}
+        bad_reason = {"context_requests": [{**item, "reason": "PRIVATE" * 100}]}
+        extracted_after = []
+
+        def extract(*args):
+            extracted_after.append(len(self.prompts))
+            return original_head_range(*args)
+
+        with (
+            patch("review_sensei.discovery_work.original_head_range", extract),
+            self.assertLogs("review_sensei.execution") as logs,
+        ):
+            rc, outcome = self.run_review(
+                [bad_kind, bad_reason, "PRIVATE_MALFORMED_OUTPUT", valid, {}]
+            )
+        self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
+        self.assertEqual(extracted_after, [4])
+        self.assertEqual(len(set(self.reads_at_dispatch[:4])), 1)
+        self.assertEqual(str(logs.output).count('"reason":"scope_request_invalid"'), 2)
+        self.assertNotIn("PRIVATE", str(self.prompts) + str(logs.output))
+        for prompt in self.prompts[1:4]:
+            self.assertEqual(prompt.count("<review-output-correction>"), 1)
+            self.assertIn('"head_ranges":{"units.py":[1,1]}', prompt)
+            self.assertNotIn("cents = 100", prompt)
+            self.assertNotIn("Check the units used by the caller.", prompt)
+        self.assertIn("cents = 100", self.prompts[4])
+
+    def test_invalid_scope_cannot_add_or_shift_evidence_through_retries(self):
+        self.reassessment_head["units.py"] = "cents = 100\nscale = 2\n"
+        self.materialize_changes()
+        item = request_for("units.py")["context_requests"][0]
+        item["head_ranges"] = {"units.py": [1, 1]}
+        replies = [
+            {"context_requests": [{**item, "kind": "PRIVATE_MALFORMED_OUTPUT"}]},
+            {
+                "context_requests": [
+                    {**item, "required_paths": ["units.py", "notes.txt"]}
+                ]
+            },
+            {"context_requests": [{**item, "head_ranges": {"units.py": [2, 2]}}]},
+            request_for("units.py"),
+        ]
+        with patch("review_sensei.discovery_work.original_head_range") as extract:
+            self.check_failed_repairs(
+                replies,
+                ["scope_request_invalid"]
+                + ["scope_request_obligations_not_preserved"] * 3,
+                "structural_retry_limit",
+            )
+        extract.assert_not_called()
+        self.assertEqual(len(set(self.reads_at_dispatch)), 1)
+        for prompt in self.prompts[1:]:
+            self.assertIn('"head_ranges":{"units.py":[1,1]}', prompt)
+            self.assertNotIn("cents = 100", prompt)
+            self.assertNotIn("UNRELATED_DIFF_BYTES", prompt)
 
     def test_oversized_scope_witness_does_not_send_a_partial_correction(self):
         paths = [f"fixture/{'a' * 220}/{'b' * 180}{i}.py" for i in range(7)]
@@ -1145,7 +1214,7 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
         replaced = request_for("units.py")
         replaced["context_requests"][0]["head_ranges"] = {"units.py": [2, 2]}
         with self.assertLogs("review_sensei.execution"):
-            _, outcome = self.run_review([original, replaced])
+            _, outcome = self.run_review([original] + [replaced] * 3)
         self.assertNotEqual(outcome["status"], "completed")
         self.assertIsNone(outcome.get("approval_review_id"))
         self.assertTrue(all("+cents = 100" not in prompt for prompt in self.prompts))
@@ -1158,10 +1227,10 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
         narrowed = request_for("units.py")
         narrowed["context_requests"][0]["head_ranges"] = {"units.py": [1, 1]}
         with self.assertLogs("review_sensei.execution"):
-            _, outcome = self.run_review([original, narrowed])
+            _, outcome = self.run_review([original] + [narrowed] * 3)
         self.assertNotEqual(outcome["status"], "completed")
         self.assertIsNone(outcome.get("approval_review_id"))
-        self.assertEqual(len(self.prompts), 2)
+        self.assertEqual(len(self.prompts), 4)
         self.assertTrue(all("+cents = 100" not in prompt for prompt in self.prompts))
 
     def test_configured_path_filter_applies_even_with_symbol_crawl_off(self):
@@ -1170,22 +1239,22 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
             "      enabled: false\n      allowed_paths:\n        - app.py\n"
         )
         with self.assertLogs("review_sensei.execution"):
-            _, outcome = self.run_review([request_for("units.py")] * 2)
+            _, outcome = self.run_review([request_for("units.py")] * 4)
         self.assertNotEqual(outcome["status"], "completed")
-        self.assertEqual(len(self.prompts), 2)
+        self.assertEqual(len(self.prompts), 4)
         self.assertTrue(all("+cents = 100" not in p for p in self.prompts))
 
     def test_sibling_cannot_be_the_reference_for_another_batch(self):
         with self.assertLogs("review_sensei.execution"):
             _, outcome = self.run_review(
-                [request_for("units.py", reference="units.py")] * 2
+                [request_for("units.py", reference="units.py")] * 4
             )
         self.assertNotEqual(outcome["status"], "completed")
         self.assertTrue(all("+cents = 100" not in p for p in self.prompts))
 
     def test_wildcard_cannot_select_changed_files(self):
         with self.assertLogs("review_sensei.execution"):
-            _, outcome = self.run_review([request_for("*.py")] * 2)
+            _, outcome = self.run_review([request_for("*.py")] * 4)
         self.assertNotEqual(outcome["status"], "completed")
         self.assertTrue(all("+cents = 100" not in p for p in self.prompts))
 
@@ -1211,14 +1280,83 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
         finding = {"path": "units.py", "line": 1, "body": "A sibling-only finding."}
         with self.assertLogs("review_sensei.execution") as logs:
             _, outcome = self.run_review(
-                [request_for("units.py"), {"comments": [finding]}]
+                [request_for("units.py")] + [{"comments": [finding]}] * 4
             )
+        self.assertEqual((len(self.prompts), outcome["model_calls_started"]), (5, 5))
         self.assertIn('"reason":"targeted_finding_out_of_scope"', str(logs.output))
         self.assertNotIn(finding["body"], str(logs.output))
         self.assertNotIn(finding["path"], str(logs.output))
         self.assertNotEqual(outcome["status"], "completed")
         self.assertIsNone(outcome.get("approval_review_id"))
         self.assertFalse(self.decisions)
+
+    def test_sibling_finding_can_recover_only_on_assigned_evidence(self):
+        rejected = {"path": "units.py", "line": 1, "body": "PRIVATE_FINDING"}
+        corrected = {
+            "path": "app.py",
+            "line": 1,
+            "body": "The caller multiplies cents twice.",
+            "blocking": True,
+            "severity": "high",
+        }
+        with self.assertLogs("review_sensei.execution") as logs:
+            rc, outcome = self.run_review(
+                [request_for("units.py")]
+                + [{"comments": [rejected]}] * 3
+                + [{"comments": [corrected]}]
+            )
+        self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
+        self.assertEqual(len(set(self.reads_at_dispatch[1:5])), 1)
+        self.assertEqual(len(set(self.prompts[2:5])), 1)
+        self.assertEqual(
+            str(logs.output).count('"reason":"targeted_finding_out_of_scope"'), 3
+        )
+        self.assertNotIn(
+            "PRIVATE_FINDING",
+            str(self.prompts) + str(logs.output) + str(self.pr.reviews),
+        )
+        for prompt in self.prompts[2:5]:
+            original, correction = prompt.split("<review-output-correction>")
+            self.assertEqual(original.rstrip(), self.prompts[1].rstrip())
+            self.assertIn("originally assigned reference locations", correction)
+            self.assertNotIn("units.py", correction)
+            self.assertNotIn("UNRELATED_DIFF_BYTES", prompt)
+        self.assertTrue(
+            any(corrected["body"] in review["body"] for review in self.pr.reviews)
+        )
+        self.assertIsNone(outcome.get("approval_review_id"))
+
+    def test_sibling_finding_may_be_unrelated_after_revalidation(self):
+        with self.assertLogs("review_sensei.execution"):
+            rc, outcome = self.run_review(
+                [
+                    request_for("units.py"),
+                    {
+                        "comments": [
+                            {"path": "units.py", "line": 1, "body": "Unrelated."}
+                        ]
+                    },
+                    {},
+                ]
+            )
+        self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
+        self.assertNotIn("Unrelated.", str(self.pr.reviews))
+        self.assertEqual(self.pr.reviews[-1]["state"], "APPROVED")
+
+    def test_sibling_correction_cannot_request_another_scope_wave(self):
+        with self.assertLogs("review_sensei.execution") as logs:
+            rc, outcome = self.run_review(
+                [
+                    request_for("units.py"),
+                    {"comments": [{"path": "units.py", "line": 1, "body": "Sibling."}]},
+                    request_for("notes.txt"),
+                ]
+            )
+        self.assertEqual((rc, outcome["status"]), (1, "hold"), outcome)
+        self.assertEqual(len(self.prompts), 3)
+        self.assertIn('"reason":"scope_expansion_exhausted"', str(logs.output))
+        self.assertNotIn("UNRELATED_DIFF_BYTES", str(self.prompts))
+        self.assertFalse(self.pr.reviews)
 
     def test_final_scope_wave_exhaustion_cannot_spend_a_format_retry(self):
         initial = request_for("units.py")
@@ -1298,13 +1436,13 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
 
         with self.assertLogs("review_sensei.execution") as logs:
             _, denied_outcome = self.run_review(
-                [request_for(".github/workflows/ci.yml")] * 2
+                [request_for(".github/workflows/ci.yml")] * 4
             )
         self.assertNotEqual(denied_outcome["status"], "completed")
         self.assertIsNone(denied_outcome.get("approval_review_id"))
         self.assertIn('"reason":"scope_request_out_of_scope"', str(logs.output))
         app_prompts = [p for p in self.prompts if "+price = cents * 100" in p]
-        self.assertEqual(len(app_prompts), 2)
+        self.assertEqual(len(app_prompts), 4)
         self.assertTrue(
             all(
                 "Targeted diff evidence for the final context wave." not in p
@@ -1810,7 +1948,7 @@ class TargetedInventoryTests(unittest.TestCase):
         )
         with self.assertLogs("review_sensei.execution"):
             service.run(request)
-        self.assertEqual(len(prompts), 2)
+        self.assertEqual(len(prompts), 4)
         self.assertIn('Omit "head_ranges" unless exact inclusive', prompts[0])
         self.assertIn(paths[-1], prompts[1])
 
@@ -2557,6 +2695,87 @@ class TargetedInventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ReviewInputError, "identities conflict"):
             parse(invalid_path, legal)
         self.assertEqual(len(parse(legal, separate_legal)), 2)
+
+    def test_repairable_metadata_never_authenticates_unsupported_selectors(self):
+        validator = TargetedScopeValidator({"units.py"}, lambda _r: False)
+        ref, batch = {"app.py"}, "batch"
+        valid = request_for("units.py")["context_requests"][0]
+        invalid = {**valid, "kind": "invalid"}
+        for item in (
+            {**invalid, "required_paths": ["other.py"]},
+            {**invalid, "required_paths": []},
+            {**invalid, "reference": "sibling.py"},
+            {**invalid, "head_ranges": {"units.py": [1, 1]}},
+            {**invalid, "extra": True},
+            {**invalid, "kind": []},
+            {**invalid, "reason": None},
+        ):
+            with self.subTest(item=item), self.assertRaises(ReviewInputError) as err:
+                validator.parse([item], batch, ref)
+            self.assertNotIsInstance(err.exception, ScopeValueInvalid)
+            self.assertNotIsInstance(err.exception, ScopeRequestDenied)
+            self.assertIsNone(validator.repair_witness(batch))
+        with self.assertRaises(ReviewInputError) as err:
+            validator.parse([invalid], batch, ref, live_response=False)
+        self.assertNotIsInstance(err.exception, ScopeValueInvalid)
+        self.assertIsNone(validator.repair_witness(batch))
+
+    def test_unknown_kind_never_pins_the_selector_probe_placeholder(self):
+        validator = TargetedScopeValidator({"units.py"}, lambda _r: True)
+        refs, batch = {"app.py"}, "batch"
+        item = request_for("units.py")["context_requests"][0]
+        invalid = {**item, "kind": "invalid"}
+        with self.assertRaises(ScopeValueInvalid):
+            validator.parse([invalid], batch, refs)
+        witness = validator.repair_witness(batch)
+        self.assertNotIn("kind", witness["references"]["app.py"])
+
+        discovery = {**item, "kind": "discovery"}
+        for rejected in ({**discovery, "reason": ""}, invalid):
+            with self.assertRaises(ScopeValueInvalid):
+                validator.parse([rejected], batch, refs)
+            witness = validator.repair_witness(batch)
+            self.assertEqual(witness["references"]["app.py"]["kind"], "discovery")
+        with self.assertRaises(ScopeRequestDenied):
+            validator.parse([item], batch, refs)
+        (accepted,) = validator.parse([discovery], batch, refs)
+        self.assertEqual(accepted.kind, "discovery")
+
+    def test_invalid_scope_value_pins_count_kind_and_selectors_across_readback(self):
+        validator = TargetedScopeValidator({"units.py", "notes.txt"}, lambda _r: True)
+        refs, batch = {"app.py", "other.py"}, "batch"
+        item = request_for("units.py")["context_requests"][0]
+        for invalid in ({**item, "reason": ""}, {**item, "kind": "invalid"}):
+            with self.assertRaises(ScopeValueInvalid):
+                validator.parse([invalid], batch, refs)
+        witness = validator.repair_witness(batch)
+        self.assertEqual(witness["references"]["app.py"]["kind"], "joint")
+        for replacement in (
+            [],
+            [item, {**item, "reference": "other.py"}],
+            [{**item, "reference": "other.py"}],
+            [{**item, "kind": "discovery"}],
+            [{**item, "required_paths": ["units.py", "notes.txt"]}],
+            [{**item, "head_ranges": {"units.py": [1, 1]}}],
+        ):
+            for live in (True, False):
+                with (
+                    self.subTest(replacement=replacement, live=live),
+                    self.assertRaisesRegex(
+                        ScopeRequestDenied, "did not preserve obligations"
+                    ),
+                ):
+                    validator.parse(replacement, batch, refs, live_response=live)
+                self.assertEqual(validator.repair_witness(batch), witness)
+        # A subsequent denial must not poison the next approved correction.
+        with self.assertRaises(ScopeRequestDenied):
+            validator.parse(
+                [{**item, "required_paths": ["notes.txt", "outside.txt"]}],
+                batch,
+                refs,
+            )
+        self.assertEqual(validator.repair_witness(batch), witness)
+        self.assertEqual(len(validator.parse([item], batch, refs)), 1)
 
     def test_scope_correction_preserves_denied_and_validated_obligations(self):
         validator = TargetedScopeValidator(

@@ -101,6 +101,11 @@ per allotted Decision call, bounded by the whole-review deadline.
 | 16 | 8 | 60 seconds |
 | 64 (ceiling) | 8 | 60 seconds |
 
+A trusted repository can add a [hosted primary call reserve](shared-review-work.md#optional-hosted-call-reserve).
+The reserve leaves the Decision defaults above and the aggregate input budget
+unchanged. An LLM verifier spends primary calls even when a Decision request
+triggered it.
+
 Discovery, targeted follow-ups, retries, and any verification that calls the
 LLM all draw from the same LLM quota. Actual Decision API requests do not
 consume that quota and have no separate review-wide call cap. This applies
@@ -240,6 +245,10 @@ OpenAI (400). Responses are matched by the echoed question name, not array
 position. A refused or missing sibling makes that whole batch unresolved.
 
 The pass runs once after complete aggregate analysis, including chunked analysis.
+Decision and verification requests share `decision.max_input_bytes`, which
+defaults to 65,536 bytes (64 KiB) across the pass. You can configure this
+allowance independently of the 256 KiB primary diff and prompt targets.
+
 Zero candidates cause zero decision calls. The host packs whole candidates in the
 original order under the 16-question bound. The default request contract is
 16 KiB of UTF-8 state; authenticated exact triage can use a larger, bounded

@@ -183,6 +183,7 @@ def reconstruct_split_batch_plan(
         or reconstructed.configuration_digest != manifest_rec.configuration_digest
         or reconstructed.max_provider_calls != manifest_rec.max_provider_calls
         or reconstructed.primary_call_budget != manifest_rec.primary_call_budget
+        or reconstructed.provider_call_reserve != manifest_rec.provider_call_reserve
         or len(reconstructed.batches) != manifest_rec.batch_count
     ):
         raise ReviewInputError(
@@ -507,18 +508,12 @@ def inspect_retained_batch_coverage(
 
     # Anchor on the canonical plan structure of the latest verified matching plan.
     anchor_plan, _, anchor_content_sha = valid_candidates[-1]
-    consistent_candidates = [
-        (plan_rec, rec_sha)
+    plans_by_op = {
+        plan_rec.operation_id: (plan_rec, rec_sha)
         for plan_rec, rec_sha, content_sha in valid_candidates
         if content_sha == anchor_content_sha
-    ]
-
-    plan_sha_by_op: dict[str, str] = {}
-    ordered_ops: list[str] = []
-    for plan_rec, rec_sha in consistent_candidates:
-        if plan_rec.operation_id not in plan_sha_by_op:
-            ordered_ops.append(plan_rec.operation_id)
-        plan_sha_by_op[plan_rec.operation_id] = rec_sha
+    }
+    ordered_ops = list(plans_by_op)
 
     ordered_batch_ids = tuple(str(b["batch_id"]) for b in anchor_plan.batches)
     expected_hunks_by_batch: dict[str, set[str]] = {
@@ -527,14 +522,13 @@ def inspect_retained_batch_coverage(
     }
 
     # Check if any matching operation already completed publication via CompletionReceiptRecord.
-    matching_op_ids = set(plan_sha_by_op)
     intents_by_op: dict[str, list[WriteIntentRecord]] = {}
     for intent in all_intents:
         intents_by_op.setdefault(intent.operation_id, []).append(intent)
 
     already_complete = False
     for receipt in all_receipts:
-        if receipt.operation_id not in matching_op_ids:
+        if receipt.operation_id not in plans_by_op:
             continue
         op_intents = intents_by_op.get(receipt.operation_id)
         if op_intents:
@@ -552,9 +546,22 @@ def inspect_retained_batch_coverage(
     # Collect valid completed BatchOutputRecords bound to each verified plan's (operation_id, plan_sha256).
     outputs_by_batch_attempt: dict[tuple[str, str, int], list[BatchOutputRecord]] = {}
     for out_rec in all_outputs:
-        expected_op_plan_sha = plan_sha_by_op.get(out_rec.operation_id)
-        if expected_op_plan_sha is None or out_rec.plan_sha256 != expected_op_plan_sha:
+        if out_rec.operation_id not in plans_by_op:
             continue
+        source_plan, expected_op_plan_sha = plans_by_op[out_rec.operation_id]
+        if out_rec.plan_sha256 != expected_op_plan_sha:
+            continue
+        # A later operation with the same partition cannot fund an earlier output.
+        if source_plan.provider_call_reserve and out_rec.accounting is None:
+            continue
+        if out_rec.accounting is not None:
+            usage = out_rec.accounting.usage
+            if (
+                (usage.decision_api_calls is not None)
+                != source_plan.primary_call_budget
+                or usage.metered_calls > source_plan.effective_provider_calls
+            ):
+                continue
         if out_rec.batch_id not in expected_hunks_by_batch:
             continue
         if primary_coverage_only:

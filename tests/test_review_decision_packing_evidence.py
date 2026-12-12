@@ -175,6 +175,7 @@ def _real_adapters() -> list[tuple[str, DecisionConfiguration, object]]:
 
 class ReviewDecisionPackingEvidenceTests(unittest.TestCase):
     def test_default_request_bound_remains_16384_for_non_triage_callers(self) -> None:
+        self.assertEqual(MAX_PACKET_BYTES, 16_384)
         q = (
             ReviewDecisionQuestion(
                 "same",
@@ -244,7 +245,7 @@ class ReviewDecisionPackingEvidenceTests(unittest.TestCase):
         self.assertLess(wire_by_provider["gemini"], wire_by_provider["ollama"])
 
     def test_route_limit_one_byte_boundary_and_adapter_framing_enforced(self) -> None:
-        hunk = "@@ -1 +1 @@\n-old\n+" + ("a\\" * 8_000) + "\n"
+        hunk = "@@ -1 +1 @@\n-old\n+" + ("a\\" * 22_000) + "\n"
         diff = f"diff --git a/src/mod.py b/src/mod.py\n--- a/src/mod.py\n+++ b/src/mod.py\n{hunk}"
         c0 = ReviewComment(
             path="src/mod.py",
@@ -281,7 +282,25 @@ class ReviewDecisionPackingEvidenceTests(unittest.TestCase):
         assert m_clef.wire_bytes is not None and m_loc.wire_bytes is not None
         self.assertGreater(m_loc.wire_bytes, m_clef.wire_bytes)
 
-        # Exact route_limit == m_clef.wire_bytes dispatches for cloud-ollama...
+        # Only an explicit Decision allowance can admit this larger exact state.
+        self.assertGreater(m_clef.state_bytes, 65_536)
+        self.assertLess(m_clef.state_bytes, m_clef.wire_bytes - 1)
+        budget = ResourceBudget.create(max_provider_calls=8, max_prompt_bytes=262_144)
+        default = _AdapterHarness(clef_adp)
+        held = run_decisions(
+            req,
+            res,
+            provider=default,
+            review_provider=_DummyReviewProvider(),
+            settings=clef_cfg,
+            tracker=ResourceBudgetTracker(budget),
+        )
+        self.assertEqual(
+            held.decision_pass["unprocessed_reasons"], {"packet_too_large": 1}
+        )
+        self.assertEqual(default.recorded_wire, [])
+
+        # The full serialized request fits exactly at the opted-in limit.
         h_clef = _AdapterHarness(clef_adp)
         out_fit = run_decisions(
             req,
@@ -289,9 +308,11 @@ class ReviewDecisionPackingEvidenceTests(unittest.TestCase):
             provider=h_clef,
             review_provider=_DummyReviewProvider(),
             settings=replace(clef_cfg, max_input_bytes=m_clef.wire_bytes),
-            tracker=ResourceBudgetTracker(ResourceBudget.create(max_provider_calls=8)),
+            tracker=ResourceBudgetTracker(budget),
         )
         self.assertEqual(out_fit.decision_pass["calls"], 1)
+        [wire] = h_clef.recorded_wire
+        self.assertEqual(len(wire.encode("utf-8")), m_clef.wire_bytes)
         self.assertEqual(out_fit.decision_pass["input_bytes"], m_clef.wire_bytes)
         self.assertEqual(out_fit.decision_pass["candidates"][0]["status"], "assessed")
 
@@ -313,7 +334,7 @@ class ReviewDecisionPackingEvidenceTests(unittest.TestCase):
             provider=drift,
             review_provider=_DummyReviewProvider(),
             settings=replace(clef_cfg, max_input_bytes=m_clef.wire_bytes + 100),
-            tracker=ResourceBudgetTracker(ResourceBudget.create(max_provider_calls=8)),
+            tracker=ResourceBudgetTracker(budget),
         )
         self.assertEqual(drift.serializations, 2)
         self.assertEqual(mismatched.decision_pass["calls"], 0)
@@ -330,7 +351,7 @@ class ReviewDecisionPackingEvidenceTests(unittest.TestCase):
             provider=h_over,
             review_provider=_DummyReviewProvider(),
             settings=replace(clef_cfg, max_input_bytes=m_clef.wire_bytes - 1),
-            tracker=ResourceBudgetTracker(ResourceBudget.create(max_provider_calls=8)),
+            tracker=ResourceBudgetTracker(budget),
         )
         self.assertEqual(out_over.decision_pass["calls"], 0)
         self.assertEqual(
@@ -347,7 +368,7 @@ class ReviewDecisionPackingEvidenceTests(unittest.TestCase):
             provider=h_loc,
             review_provider=_DummyReviewProvider(),
             settings=replace(loc_cfg, max_input_bytes=m_clef.wire_bytes),
-            tracker=ResourceBudgetTracker(ResourceBudget.create(max_provider_calls=8)),
+            tracker=ResourceBudgetTracker(budget),
         )
         self.assertEqual(out_loc.decision_pass["calls"], 0)
         self.assertEqual(

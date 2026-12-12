@@ -364,17 +364,13 @@ class ReviewServiceTests(unittest.TestCase):
     def test_provider_output_retry_is_bounded(self):
         invalid = "not valid JSON"
         provider = SequenceProvider(
-            [
-                invalid,
-                invalid,
-                '{"summary":"Too late.","comments":[]}',
-            ]
+            [invalid] * 4 + ['{"summary":"Too late.","comments":[]}']
         )
 
         with self.assertRaises(ReviewFormatError):
             ReviewService(provider).review(ReviewRequest(diff=DIFF))
 
-        self.assertEqual(len(provider.requests), 2)
+        self.assertEqual(len(provider.requests), 4)
         self.assertEqual(len(provider.responses), 1)
 
     def test_rejects_missing_summary(self):

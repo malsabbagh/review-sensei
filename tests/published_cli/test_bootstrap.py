@@ -54,18 +54,20 @@ from qualify_published_cli import (
 
 class BootstrapContracts(unittest.TestCase):
     def test_review_resources_distinguish_same_version_wheels(self):
-        for version, source, calls, default, ceiling in (
-            (HISTORICAL_PAIR[0], "published", 32, 120, 600),
-            ("0.8.14", "published", 32, 120, 600),
-            ("0.9.0", "published", 32, 120, 600),
-            ("0.9.3", "published", 64, 120, 600),
-            ("0.9.3", "called-source", 64, 600, 1800),
-            ("0.9.3", "signed-v6-baseline", 64, 600, 900),
+        for version, source, calls, default, ceiling, attempts, rejections in (
+            (HISTORICAL_PAIR[0], "published", 32, 120, 600, 2, 1),
+            ("0.8.14", "published", 32, 120, 600, 2, 1),
+            ("0.9.0", "published", 32, 120, 600, 2, 1),
+            ("0.9.3", "published", 64, 120, 600, 2, 1),
+            ("0.9.3", "called-source", 64, 600, 1800, 4, 2),
+            ("0.9.3", "signed-v6-baseline", 64, 600, 900, 2, 1),
         ):
             with self.subTest(version=version, source=source):
                 self.assertEqual(
                     expected_review_resources(version, wheel_source=source),
-                    ReviewResourceContract(calls, default, ceiling),
+                    ReviewResourceContract(
+                        calls, default, ceiling, attempts, rejections
+                    ),
                 )
         for version, source in (
             ("0.9.4", "published"),
@@ -93,7 +95,7 @@ class BootstrapContracts(unittest.TestCase):
                 for source in ("published", "called-source", "stable-published"):
                     self.assertEqual(
                         expected_review_resources("0.9.4", wheel_source=source),
-                        ReviewResourceContract(64, 600, 1800),
+                        ReviewResourceContract(64, 600, 1800, 4, 2),
                     )
                 with self.assertRaisesRegex(ValueError, "No review resource contract"):
                     expected_review_resources("0.9.5", wheel_source="stable-published")
@@ -126,8 +128,8 @@ class BootstrapContracts(unittest.TestCase):
             self.assertEqual(result.exception.code, 2)
             self.assertIn("requires both wheel digests", out.getvalue())
 
-    def test_only_deadline_suites_get_the_expected_ceiling(self):
-        for suite in ("qualify", "seam_boundaries", "operations"):
+    def test_resource_suites_receive_wheel_source(self):
+        for suite in ("qualify", "seam_boundaries", "transports", "operations"):
             with self.subTest(suite=suite):
                 self.assertEqual(
                     deadline_suite_options(suite, wheel_source="called-source"),
@@ -138,7 +140,7 @@ class BootstrapContracts(unittest.TestCase):
         with self.assertRaisesRegex(argparse.ArgumentTypeError, "exact X.Y.Z"):
             expected_review_resources("0.9", wheel_source="called-source")
 
-    def test_valid_deadline_contracts_reach_wheel_check_in_both_suites(self):
+    def test_valid_resource_contracts_reach_wheel_check(self):
         # Exercise each real parser, stopping at the first package lookup so
         # this bootstrap test never needs to install or execute a wheel. Use
         # the driver's pin so a drifted standalone baseline fails this test.
@@ -150,7 +152,7 @@ class BootstrapContracts(unittest.TestCase):
             ("0.9.3", "0.3.38", "signed-v6-baseline", 900),
         )
         for suite, (version, github, source, ceiling) in product(
-            ("qualify", "seam_boundaries"), contracts
+            ("qualify", "seam_boundaries", "transports"), contracts
         ):
             with (
                 self.subTest(suite=suite, version=version, source=source),

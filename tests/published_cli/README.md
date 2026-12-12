@@ -57,13 +57,16 @@ See the [complete old-to-current oracle mapping](../../docs/validation/published
 `seam_boundaries.py` supplements console tests with installed
 model/budget constructor boundaries; those are not evidence of live inference.
 The launcher supplies the wheel's provenance (`published`, `called-source`, or
-`signed-v6-baseline`) to both `qualify.py` and `seam_boundaries.py`.
-Both use the same explicit resource-contract catalog in the launcher and
+`signed-v6-baseline`) to `qualify.py`, `seam_boundaries.py` and `transports.py`.
+All three use the same explicit resource-contract catalog in the launcher and
 independently validate the installed engine. The published 0.9.3 wheel uses a
 120-second default and 600-second ceiling. The exact signed v6 source
 `fbfb7e628b76a972d50f289207fb1f43bdce1010` uses 600/900 seconds; the updated
 called source uses 600/1,800 seconds. The immutable 0.6.23 PyPI baseline remains
-at 120/600 seconds and at most 32 provider calls.
+at 120/600 seconds and at most 32 provider calls. The frozen transport
+fixtures expect two attempts for malformed JSON and one HTTP 503 attempt
+with a two-call unified cap. Current source expects four and two respectively.
+Both versions stop after three transient failures with the default call cap.
 
 Source qualification selects that legacy contract only by its exact commit.
 Otherwise it reads `source-resource-profile.txt` from the selected commit and
@@ -72,7 +75,7 @@ is no version-only or working-tree fallback. This profile selects expectations,
 not release eligibility. The signed-channel gate, source checkout, installed
 wheel version/digest checks, and real CLI boundary assertions still apply.
 
-When running either suite directly, select the artifact's actual source lane.
+When running a suite directly, select the artifact's actual source lane.
 `--review-deadline-ceiling-seconds` is an optional assertion, not an override.
 An unknown version/source pair or a disagreement with the installed boundary
 fails before cases run. A new version needs an explicit, independently reviewed

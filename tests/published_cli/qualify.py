@@ -30,7 +30,7 @@ NUMERIC = {
     "advanced.context.symbol_context.max_bytes": (131072, 131072, "int"),
     "advanced.context.symbol_context.max_depth": (1, 1, "int"),
     "advanced.resources.timeout_seconds": (900, 3600, "float"),
-    "advanced.review_work.batch_diff_bytes": (131072, 1048576, "int"),
+    "advanced.review_work.batch_diff_bytes": (262144, 1048576, "int"),
     "advanced.review_work.batch_prompt_bytes": (262144, 4194304, "int"),
     "advanced.review_work.max_total_prompt_bytes": (2097152, 2097152, "int"),
     "advanced.review_work.max_total_output_bytes": (1048576, 1048576, "int"),
@@ -125,6 +125,7 @@ def cases(
     max_provider_calls_ceiling: int,
     review_deadline_default: int,
     review_deadline_ceiling: int,
+    primary_output_attempts: int,
 ):
     out = []
 
@@ -413,7 +414,7 @@ def cases(
             "retries",
             response_raw=raw,
             expected=2,
-            expect_max_calls=3,
+            expect_max_calls=primary_output_attempts,
         )
     for option in [
         "timeout-seconds",
@@ -471,7 +472,7 @@ def cases(
             expected=0,
             expect_max_calls=calls,
         )
-    for n in [131071, 131072, 131073, 1048577]:
+    for n in [262143, 262144, 262145, 1048577]:
         add(
             "unified-chunk-bytes-" + str(n),
             "chunking",
@@ -1044,6 +1045,7 @@ def main():
         max_provider_calls_ceiling=resources.provider_calls_ceiling,
         review_deadline_default=resources.deadline_default_seconds,
         review_deadline_ceiling=resources.deadline_ceiling_seconds,
+        primary_output_attempts=resources.primary_output_attempts,
     )
     selected = [
         c

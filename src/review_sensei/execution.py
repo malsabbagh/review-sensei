@@ -13,7 +13,12 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Generic, Protocol, TypeVar
 
 from .budgets import EffectiveWorkBudget
-from .errors import ProviderError, ReviewFormatError, ReviewInputError
+from .errors import (
+    ProviderError,
+    ProviderHTTPRejected,
+    ReviewFormatError,
+    ReviewInputError,
+)
 from .evidence import evidence_digest
 from .models import ProviderRequest, ProviderResponse
 from .outcomes import ResourceBudgetTracker
@@ -135,7 +140,7 @@ def _correction_class(reason: str) -> str:
         "json_decode_fenced",
         "comment_file_has_line",
     }:
-        # These failures share one format repair. Dropping a FILE locator
+        # These failures share the format class. Dropping a FILE locator
         # does not change its path, finding, or any authenticated scope.
         return "format"
     if reason in _CORRECTABLE_SCOPE_REASONS.values():
@@ -518,6 +523,7 @@ def execute_call(
     correction_context: Callable[[], str | None] | None = None,
     repairable_validation: Callable[[Exception], bool] | None = None,
     allow_mixed_scope_json_repair: bool = False,
+    primary_output_retries: bool = False,
     before_dispatch: Callable[[str], None] | None = None,
     after_accounting: Callable[[], None] | None = None,
     output_accounting: OutputAccounting | None = None,
@@ -541,8 +547,14 @@ def execute_call(
         tracker.response_bytes_reserved, output_accounting.unknown_response_bytes
     )
     evidence_ids = planned_request.evidence_ids if planned_request is not None else ()
-    # Per logical call, not per transport attempt. Never pool classes across
-    # batches or give other schema/semantic errors a second correction.
+    # One logical primary response can use the remaining structural allowance.
+    # Transport backoff and reassessment corrections keep their original limits.
+    correction_pending = False
+    retry_limit = (
+        tracker.budget.primary_output_retry_limit
+        if primary_output_retries
+        else tracker.budget.max_retry_attempts
+    )
     validation_reasons: list[str] = []
 
     def stopped(diagnostic: str, *, stopped_by: str | None = None) -> CallResult[T]:
@@ -574,6 +586,30 @@ def execute_call(
             ) or provider.model
             budgets.capabilities.require_provider(provider, model=selected_model)
 
+    def admit_attempt(plan: PlannedRequest, window: int) -> tuple[str | None, int]:
+        """Probe under the dispatch lock, before backoff and again before charging."""
+        if reason := tracker.admit_call(request.prompt):
+            return reason, 0
+        if (
+            plan.input_bytes > window
+            or not budgets.fits_prompt(
+                request.prompt, output_tokens=request.max_output_tokens
+            )
+            or tracker.charged_input_bytes + plan.input_bytes
+            > budgets.max_total_prompt_bytes
+        ):
+            return "prompt_budget", 0
+        output_limit = min(
+            request.max_response_bytes,
+            budgets.batch_output_bytes,
+            budgets.max_total_output_bytes
+            - tracker.response_bytes
+            - tracker.response_bytes_reserved,
+        )
+        if output_limit <= 0:
+            return "output_budget", 0
+        return None, output_limit
+
     while True:
         require_binding()
         native_ceiling = budgets.effective_prompt_ceiling_bytes(
@@ -588,27 +624,9 @@ def execute_call(
             return stopped(exc.diagnostic or "request_encoding_unavailable")
         planned_request = None
         with tracker.dispatch_lock:
-            diagnostic = tracker.admit_call(request.prompt)
+            diagnostic, output_limit = admit_attempt(plan, window)
             if diagnostic:
                 return stopped(diagnostic)
-            if (
-                plan.input_bytes > window
-                or not budgets.fits_prompt(
-                    request.prompt, output_tokens=request.max_output_tokens
-                )
-                or tracker.charged_input_bytes + plan.input_bytes
-                > budgets.max_total_prompt_bytes
-            ):
-                return stopped("prompt_budget")
-            output_limit = min(
-                request.max_response_bytes,
-                budgets.batch_output_bytes,
-                budgets.max_total_output_bytes
-                - tracker.response_bytes
-                - tracker.response_bytes_reserved,
-            )
-            if output_limit <= 0:
-                return stopped("output_budget")
             timeout = tracker.remaining_seconds()
             if request.timeout_seconds is not None:
                 timeout = min(timeout, request.timeout_seconds)
@@ -620,6 +638,9 @@ def execute_call(
             tracker.record_packed_request(
                 plan.source_bytes, plan.input_bytes if plan.wire is not None else None
             )
+            if correction_pending:
+                tracker.structural_retries += 1
+                correction_pending = False
             output_accounting.inflight_response_bytes = output_limit
             tracker.response_bytes_reserved += output_limit
         if before_dispatch is not None:
@@ -681,7 +702,14 @@ def execute_call(
                 after_accounting()
             return stopped(exc.diagnostic or "request_encoding_unavailable")
         except ProviderError as exc:
-            output_accounting.uncertain()
+            # Match dispatch_primary: an HTTP status rejected before the body
+            # was opened has no model output. The attempt and input stay charged.
+            if plan.wire is not None and isinstance(exc, ProviderHTTPRejected):
+                with tracker.dispatch_lock:
+                    tracker.response_bytes_reserved -= output_limit
+                    output_accounting.inflight_response_bytes = 0
+            else:
+                output_accounting.uncertain()
             if after_accounting is not None:
                 after_accounting()
             if tracker.remaining_seconds() <= 0:
@@ -689,6 +717,11 @@ def execute_call(
             if not exc.transient:
                 return stopped("provider_failed")
             reason = tracker.admit_transport_retry(exc.retry_after_seconds)
+            if reason:
+                return stopped(reason)
+            # A failed attempt may have spent the last call or byte allowance.
+            with tracker.dispatch_lock:
+                reason, _ = admit_attempt(plan, window)
             if reason:
                 return stopped(reason)
             tracker.sleep_transport_retry(exc.retry_after_seconds)
@@ -761,19 +794,19 @@ def execute_call(
                 }
                 == {"scope", "format"}
             )
-            # Only a repairable failure, an unused correction and remaining
-            # structural retries can reach the retry branch.
+            # Primary reviews may repeat a correction class. All work
+            # shares the structural retry limit of its tracker.
             stop_reason: str | None
             if not repairable:
                 stop_reason = "validation_not_repairable"
-            elif validation_reasons and not mixed_pair:
+            elif validation_reasons and not primary_output_retries and not mixed_pair:
                 stop_reason = (
                     "correction_class_used"
                     if _correction_class(reason)
                     in map(_correction_class, validation_reasons)
                     else "incompatible_correction_class"
                 )
-            elif tracker.structural_retries >= tracker.budget.max_retry_attempts:
+            elif tracker.structural_retries >= retry_limit:
                 stop_reason = "structural_retry_limit"
             else:
                 stop_reason = None
@@ -832,9 +865,13 @@ def execute_call(
                 )
             # Eligible is not yet dispatched: the loop reapplies the original
             # call, time, prompt and response gates before sending anything.
-            tracker.structural_retries += 1
-            if after_accounting is not None:
-                after_accounting()
+            if primary_output_retries:
+                # Count only the first admitted dispatch of the correction.
+                correction_pending = True
+            else:
+                tracker.structural_retries += 1
+                if after_accounting is not None:
+                    after_accounting()
             request = replace(original, prompt=correction_prompt)
             continue
         if tracker.elapsed_ms() >= tracker.budget.timeout_ms:
@@ -857,6 +894,7 @@ def execute_plan(
     correction_context: Callable[[WorkBatch], str | None] | None = None,
     repairable_validation: Callable[[Exception], bool] | None = None,
     allow_mixed_scope_json_repair: bool = False,
+    primary_output_retries: bool = False,
     recovery: WorkRecoveryStore | None = None,
     encode_recovery: Callable[[T], object] | None = None,
     decode_recovery: Callable[[object, WorkBatch], T] | None = None,
@@ -1235,6 +1273,7 @@ def execute_plan(
             ),
             repairable_validation=repairable_validation,
             allow_mixed_scope_json_repair=allow_mixed_scope_json_repair,
+            primary_output_retries=primary_output_retries,
             before_dispatch=before_dispatch,
             after_accounting=(
                 (

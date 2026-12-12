@@ -7,6 +7,7 @@ import unittest
 from typing import Any
 from unittest import mock
 
+from review_sensei.budgets import MIN_PROMPT_BYTES, ReviewWorkBudgets
 from review_sensei.context import PromptContextOverflow, admit_prompt_context
 from review_sensei.diff import analyze_materialized_file_diff
 from review_sensei.errors import ReviewInputError
@@ -16,6 +17,7 @@ from review_sensei.models import (
     ReviewRequest,
 )
 from review_sensei.primary_diff_planner import (
+    DEFAULT_PRIMARY_BATCH_MAX_BYTES,
     PrimaryDiffUnit,
     compute_hunk_id,
     pack_units_into_batches,
@@ -338,6 +340,80 @@ class CorePrimaryDiffPlannerTests(unittest.TestCase):
                 default_req, stages=DEFAULT_STAGES, max_prompt_bytes=32_000
             ),
             0,
+        )
+
+    def test_default_raw_diff_boundary_in_utf8_bytes(self) -> None:
+        self.assertEqual(DEFAULT_PRIMARY_BATCH_MAX_BYTES, 262_144)
+        self.assertEqual(ReviewWorkBudgets().batch_diff_bytes, 262_144)
+        prefix = (
+            "diff --git a/wide.py b/wide.py\n--- a/wide.py\n+++ b/wide.py\n"
+            "@@ -1 +1 @@\n-old\n+" + "é" * (64 * 1024) + "\n"
+            "@@ -3 +3 @@\n-old\n+"
+        )
+        for size, hunks in ((262_143, [2]), (262_144, [2]), (262_145, [1, 1])):
+            with self.subTest(size=size):
+                diff = prefix + "x" * (size - len(prefix.encode()) - 1) + "\n"
+                self.assertEqual(len(diff.encode()), size)
+                # Keep the prompt gate above all three cases to isolate the diff cap.
+                plan = plan_primary_diff(
+                    [diff],
+                    prompt_ceiling_bytes=512 * 1024,
+                    measure_prompt_fn=lambda text: len(text.encode()),
+                )
+                self.assertEqual(
+                    [len(batch.primary_hunk_ids) for batch in plan.batches], hunks
+                )
+
+    def test_default_diff_cap_follows_the_prompt_floor(self) -> None:
+        self.assertEqual(DEFAULT_PRIMARY_BATCH_MAX_BYTES, MIN_PROMPT_BYTES)
+        hunks = []
+        line = 1
+        for number in range(1, 21):
+            replacement = f"unit_{number:02} " + "x" * 3500
+            hunks.append(f"@@ -{line} +{line} @@\n-old\n+{replacement}\n")
+            line += 2
+        diff = (
+            "diff --git a/wide.py b/wide.py\n--- a/wide.py\n+++ b/wide.py\n"
+            + "".join(hunks)
+        )
+        encoded = len(diff.encode())
+        self.assertGreater(encoded, 64 * 1024)
+        self.assertLess(encoded, MIN_PROMPT_BYTES)
+        plan = plan_primary_diff(
+            [diff],
+            prompt_ceiling_bytes=MIN_PROMPT_BYTES,
+            measure_prompt_fn=lambda text: len(text.encode()),
+        )
+        self.assertEqual([len(batch.primary_hunk_ids) for batch in plan.batches], [20])
+        tighter = plan_primary_diff(
+            [diff],
+            batch_max_bytes=64 * 1024,
+            prompt_ceiling_bytes=MIN_PROMPT_BYTES,
+            measure_prompt_fn=lambda text: len(text.encode()),
+        )
+        self.assertGreater(len(tighter.batches), 1)
+        self.assertTrue(
+            all(len(b.diff_text.encode()) <= 64 * 1024 for b in tighter.batches)
+        )
+
+        oversized = []
+        line = 1
+        for _number in range(80):
+            oversized.append(f"@@ -{line} +{line} @@\n-old\n+{'y' * 4000}\n")
+            line += 2
+        wide = (
+            "diff --git a/wider.py b/wider.py\n--- a/wider.py\n+++ b/wider.py\n"
+            + "".join(oversized)
+        )
+        self.assertGreater(len(wide.encode()), MIN_PROMPT_BYTES)
+        split = plan_primary_diff(
+            [wide],
+            prompt_ceiling_bytes=MIN_PROMPT_BYTES,
+            measure_prompt_fn=lambda text: len(text.encode()),
+        )
+        self.assertGreater(len(split.batches), 1)
+        self.assertEqual(
+            sum(len(batch.primary_hunk_ids) for batch in split.batches), 80
         )
 
 

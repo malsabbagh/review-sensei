@@ -359,7 +359,11 @@ class WorkRecoveryStore:
             maxima = {
                 "provider_calls": tracker.budget.max_provider_calls,
                 "transport_retries": tracker.budget.max_retry_attempts,
-                "structural_retries": tracker.budget.max_retry_attempts,
+                "structural_retries": (
+                    tracker.budget.primary_output_retry_limit
+                    if plan.mode == "discovery"
+                    else tracker.budget.max_retry_attempts
+                ),
                 "prompt_bytes": budgets.max_total_prompt_bytes,
                 "response_bytes": budgets.max_total_output_bytes,
             }

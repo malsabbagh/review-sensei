@@ -303,8 +303,8 @@ def run_batch_pass(
             raise BatchProgressError(0)
         window.accounting.usage.apply(tracker)
     if (
-        max(tracker.structural_retries, tracker.transport_retries)
-        > budget.max_retry_attempts
+        tracker.structural_retries > budget.primary_output_retry_limit
+        or tracker.transport_retries > budget.max_retry_attempts
     ):
         raise BatchProgressError(0)
     tracker.call_stop = min(

@@ -413,10 +413,10 @@ a stable fingerprint from path, symbol, defect kind, and optional evidence id
 so a moved or rephrased concern does not open a duplicate ReviewSensei thread,
 and a later pass that omits a finding is not treated as a fix. Expected failures are sanitized
 and never include a prompt, diff, provider body, credential, or supplied secret
-marker. Invalid structured provider output receives one fresh, sanitized
-correction attempt per stage; the rejected attempt is discarded completely and
-a second invalid response fails closed. Transport and resource-limit failures
-are not retried by this policy.
+marker. A repairable primary response can receive up to three fresh corrections
+after the initial request. Each correction spends a call and uses the original
+evidence. The runner discards rejected responses. Invalid output after the last
+attempt leaves the work incomplete. [Retry limits and scope](docs/shared-review-work.md#primary-output-corrections)
 
 Migration is code-free: canonicalize paths before constructing requests, replace
 context-source `path: "."` with explicit root-level files/directories, and split

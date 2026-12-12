@@ -61,6 +61,26 @@ class ReviewWorkBudgetTests(unittest.TestCase):
         self.assertEqual(unified.advanced.review_work.mode, "unified")
         self.assertEqual(unified.advanced.review_work.batch_diff_bytes, 65536)
 
+    def test_yaml_diff_target_preserves_defaults_and_smaller_explicit_caps(self):
+        self.assertEqual(ReviewWorkBudgets().batch_diff_bytes, 262_144)
+        for override, expected in (
+            (None, 262_144),
+            (262_144, 262_144),
+            (65_536, 65_536),
+        ):
+            with self.subTest(override=override):
+                text = "schema: 1\nadvanced:\n  review_work:\n    mode: unified\n"
+                if override is not None:
+                    text += f"    batch_diff_bytes: {override}\n"
+                budgets = parse_configuration_text(text).advanced.review_work
+                self.assertEqual(budgets.batch_diff_bytes, expected)
+                effective = budgets.effective(
+                    limits=ReviewLimits(),
+                    resource=ResourceBudget.create(),
+                    mode="discovery",
+                )
+                self.assertEqual(effective.batch_diff_bytes, expected)
+
     def test_unknown_provider_uses_configured_reassessment_prompt_target(self):
         budgets = ReviewWorkBudgets(mode="unified")
         effective = budgets.effective(
@@ -1527,7 +1547,7 @@ class InvalidProviderOutputDiagnosticTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     run.outcome.provider_calls,
-                    1 if reason == "scope_request_array_invalid" else 2,
+                    1 if reason == "scope_request_array_invalid" else 4,
                 )
 
     def test_discovery_logs_sanitized_retry_and_terminal_validation_reasons(self):
@@ -1578,13 +1598,13 @@ class InvalidProviderOutputDiagnosticTests(unittest.TestCase):
 
         self.assertEqual(run.outcome.status, "partial")
         self.assertEqual(run.outcome.diagnostic, "partial_coverage")
-        self.assertEqual(run.outcome.provider_calls, 2)
-        self.assertEqual(run.outcome.structural_retries, 1)
+        self.assertEqual(run.outcome.provider_calls, 4)
+        self.assertEqual(run.outcome.structural_retries, 3)
         self.assertFalse(run.result.coverage.fully_reviewed)
         self.assertIn("invalid_provider_output", run.result.summary)
 
         parsed = self._parse_diagnostic_logs(captured.output)
-        self.assertEqual(len(parsed), 2)
+        self.assertEqual(len(parsed), 4)
         self.assertEqual(
             parsed[0],
             {
@@ -1596,17 +1616,18 @@ class InvalidProviderOutputDiagnosticTests(unittest.TestCase):
                 "stage": "output_validation",
             },
         )
-        self.assertEqual(
-            parsed[1],
-            {
-                "call": 2,
-                "reason": "comment_file_has_line",
-                "repairable": True,
-                "response_bytes": len(file_line_zero_payload.encode("utf-8")),
-                "retrying": False,
-                "stage": "output_validation",
-            },
-        )
+        for call in (2, 3, 4):
+            self.assertEqual(
+                parsed[call - 1],
+                {
+                    "call": call,
+                    "reason": "comment_file_has_line",
+                    "repairable": True,
+                    "response_bytes": len(file_line_zero_payload.encode("utf-8")),
+                    "retrying": call < 4,
+                    "stage": "output_validation",
+                },
+            )
         joined = "\n".join(captured.output)
         for canary in (
             "SYNTHETIC_FENCED_MARKER",

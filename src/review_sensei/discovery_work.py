@@ -71,6 +71,7 @@ from .scope import (
     ContextRequest,
     RequestedHeadRange,
     ScopeRequestDenied,
+    ScopeValueInvalid,
     TargetedScopeValidator,
     parse_context_requests,
 )
@@ -88,24 +89,32 @@ class DiscoveryBatchOutput(_ValidatedStageOutput):
     context_requests: tuple[ContextRequest, ...] = ()
 
 
+class _TargetedFindingOutOfScope(ReviewInputError):
+    """The final wave can re-evaluate the assigned targets without expanding."""
+
+
 PENDING_APPENDIX_RESERVE = 2048
 _MAX_SCOPE_REPAIR_CONTEXT_BYTES = 2048
 
 _TARGETED_OUTPUT_CORRECTION = """<review-output-correction>
-Return exactly one valid stage JSON object, without Markdown fences or prose.
-Keep findings bound to the assigned diff. For a denied context request,
-replace each request with one anchored to an assigned
-path and literal, permitted changed paths that answer the same concern. Preserve
-each approved path-only request as a full diff and keep each approved line range.
-Omit head_ranges unless preserving an already-approved range (never emit {{}} or
-null, never guess sibling line numbers, and never put reference in head_ranges;
-an unavailable range on a sibling path cannot be widened to a full diff of that
-same path, so narrow it or replace it with another permitted path or the assigned
-reference path). You may request the assigned diff itself if it contains the
-necessary evidence. If no permitted evidence suffices, keep requesting the missing
-evidence so the review stays incomplete. Do not omit an unresolved request or
-infer a clean result.
+Return one valid stage JSON object without Markdown fences or prose.
+Report findings on the assigned diff. For invalid kind or reason, correct only
+those fields (joint or discovery, nonempty reason up to 512 UTF-8 bytes).
+Keep each approved reference, full diff and exact head range. For denied paths,
+replace each request using an assigned reference and permitted literal paths
+for the same concern. Omit head_ranges unless preserving an approved range.
+Never guess lines or select a range on the reference. Narrow unavailable ranges
+or use another permitted path, including the assigned diff if sufficient.
+Never widen a range to a full diff. Keep unresolved requests if evidence
+is missing. Do not infer a clean result.
 Permitted literal changed paths (bounded list): {paths}
+</review-output-correction>"""
+
+_BRIDGE_OUTPUT_CORRECTION = """<review-output-correction>
+Return fresh stage JSON using only this final wave's evidence. Report findings
+only at originally assigned reference locations, never on sibling paths.
+Use FILE without a line for file findings. If more context is necessary,
+keep the request unresolved. Do not invent a finding or infer a clean result.
 </review-output-correction>"""
 
 _SCOPE_REPAIR_CONTEXT = """Keep at least the stated number of context requests.
@@ -901,7 +910,7 @@ def discover(
                 )
             )
             is_bridge = targeted is not None and bool(requested)
-            active_correction = _PROVIDER_OUTPUT_CORRECTION if is_bridge else correction
+            active_correction = _BRIDGE_OUTPUT_CORRECTION if is_bridge else correction
             active_suffix = (
                 "\nThis is the final context wave: report findings only on the "
                 "assigned reference path(s) (never on sibling context diff paths).\n"
@@ -1261,6 +1270,7 @@ def discover(
                 )
                 == value
             ),
+            primary_output_retries=True,
             allow_mixed_scope_json_repair=targeted is not None,
             correction_context=(
                 (lambda batch: _scope_repair_context(scope_validator, batch.batch_id))
@@ -1269,7 +1279,10 @@ def discover(
             ),
             repairable_validation=lambda exc: (
                 isinstance(exc, (ReviewFormatError, json.JSONDecodeError))
-                or (targeted is not None and isinstance(exc, ScopeRequestDenied))
+                or (
+                    targeted is not None
+                    and isinstance(exc, (ScopeRequestDenied, ScopeValueInvalid))
+                )
             ),
         )
         analysis_accounted &= (
@@ -1438,7 +1451,7 @@ def discover(
                     bridge_records.clear()
                     bridge_requirements.clear()
                 bridge_correction = (
-                    _PROVIDER_OUTPUT_CORRECTION if targeted is not None else correction
+                    _BRIDGE_OUTPUT_CORRECTION if targeted is not None else correction
                 )
                 bridge_bundle = EvidenceBundle(
                     snapshot,
@@ -1551,7 +1564,7 @@ def discover(
                             )
                             for comment in output.comments
                         ):
-                            raise ReviewInputError(
+                            raise _TargetedFindingOutOfScope(
                                 "targeted finding exceeds its assigned paths"
                             )
                     return output
@@ -1565,8 +1578,14 @@ def discover(
                     budgets=budgets,
                     correction=bridge_correction,
                     accept=accept,
+                    primary_output_retries=True,
                     repairable_validation=lambda exc: isinstance(
-                        exc, (ReviewFormatError, json.JSONDecodeError)
+                        exc,
+                        (
+                            ReviewFormatError,
+                            json.JSONDecodeError,
+                            _TargetedFindingOutOfScope,
+                        ),
                     ),
                     recovery=recovery,
                     encode_recovery=encode_output,

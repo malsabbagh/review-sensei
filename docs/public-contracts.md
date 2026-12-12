@@ -426,9 +426,10 @@ failure remains ambiguous; reconciliation does not authorize a blind POST loop.
 
 Closed diagnostic tokens are enumerated by `PUBLIC_DIAGNOSTICS` in
 `review_sensei.outcomes`; `cancelled` is reserved for host-layer cancellation
-and is not emitted by `ReviewService` today. Structural correction remains one
-bounded retry and is counted separately from transport retries via the
-`structural_retries` field. Publication recovery loads an opt-in
+and is not emitted by `ReviewService` today. The `structural_retries` field counts admitted corrections separately from
+transport retries. Primary review permits up to three corrections on the shared
+tracker. Discovery recovery records can retain all three. Reassessment retains
+its existing limit. See [primary output corrections](shared-review-work.md#primary-output-corrections). Publication recovery loads an opt-in
 `RecoveryArtifact`, revalidates
 identity, expiry, integrity, and current publication policy, and never invokes
 a model or writes trusted learnings or configuration.
