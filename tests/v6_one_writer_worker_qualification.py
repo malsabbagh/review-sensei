@@ -4492,7 +4492,8 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         first_scope, last_scope = set(range(1, 29)), {37}
         self.assertEqual(seen, [first_scope, middle_scope, last_scope, middle_scope])
         self.assertEqual(len(provider.request_sizes), len(seen))
-        self.assertGreater(min(provider.request_sizes[:2]), 128 * 1024)
+        self.assertGreater(provider.request_sizes[0], 240 * 1024)
+        self.assertGreater(provider.request_sizes[1], 232 * 1024)
         self.assertEqual(first["operation_model_calls_total"], 4)
         first_id, middle_id, third_id = [b["batch_id"] for b in plan.batches]
         self.assertEqual(

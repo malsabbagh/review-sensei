@@ -92,19 +92,17 @@ class LegacyJointAdmissionTests(unittest.TestCase):
         self.assertEqual(caught.exception.mandatory_doc_paths, ("docs/000.md",))
         self.assertEqual(self.bodies, [])
 
-    def test_final_selection_must_fit_every_stage_in_either_order(self):
+    def test_oversized_final_selection_signals_split_in_either_stage_order(self):
         # The second stage drops the shared optional document. This gives
         # the first stage room for a larger, JSON-escaped dependency note.
         for mixed in (False, True):
             for stages in ((self.first, self.second), (self.second, self.first)):
                 with self.subTest(mixed=mixed, first=stages[0].name):
                     service = self.service(*stages, mixed=mixed)
-                    try:
-                        _, size = service.admit_legacy_batch(
-                            self.request, window=WINDOW
-                        )
-                    except PromptContextOverflow:
-                        continue  # Mandatory context cannot fit. The caller must split.
+                    selected, size = service.admit_legacy_batch(
+                        self.request, window=WINDOW
+                    )
+                    self.assertFalse(selected.lens_contexts[0].documents)
                     self.assertGreater(size, WINDOW)
         self.assertFalse(self.bodies)
 

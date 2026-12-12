@@ -199,10 +199,12 @@ class BlobEvidenceTests(unittest.TestCase):
         # Only the escaped line exceeds the complete request window.
         allowed = plan("old\n", "x" * 70_000 + "\n", "")
         self.assertFalse(allowed.has_unsupported)
-        self.assertEqual(len(allowed.planned_batches), 1)
+        (admitted,) = allowed.planned_batches
+        self.assertIn("+" + "x" * 70_000 + "\n", admitted.diff_text)
         held = plan("old\n", "é" * 50_000 + "\n", "")
         self.assertTrue(held.has_unsupported)
-        self.assertEqual(len(held.non_text_changes[0]["unsupported_hunks"]), 1)
+        (oversized,) = held.non_text_changes[0]["unsupported_hunks"]
+        self.assertEqual(oversized["reason"], "single-line-oversized")
         self.assertTrue(
             all("é" not in batch.diff_text for batch in held.planned_batches)
         )
@@ -210,7 +212,11 @@ class BlobEvidenceTests(unittest.TestCase):
         tighter = plan("old\n", "x" * 70_000 + "\n", "", batch_prompt_bytes=49_152)
         self.assertTrue(tighter.has_unsupported)
         self.assertEqual(tighter.inventory[0]["disposition"], "partial_text")
-        self.assertEqual(len(tighter.non_text_changes[0]["unsupported_hunks"]), 1)
+        (change,) = tighter.non_text_changes
+        self.assertEqual(change["path"], tighter.inventory[0]["path"])
+        (oversized,) = change["unsupported_hunks"]
+        self.assertEqual(oversized["reason"], "single-line-oversized")
+        self.assertIn(oversized["parent_hunk_id"], tighter.inventory[0]["hunk_ids"])
         self.assertTrue(
             all("+x" not in batch.diff_text for batch in tighter.planned_batches)
         )

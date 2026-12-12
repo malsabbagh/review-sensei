@@ -7,7 +7,7 @@ import unittest
 from typing import Any
 from unittest import mock
 
-from review_sensei.budgets import MIN_PROMPT_BYTES
+from review_sensei.budgets import MIN_PROMPT_BYTES, ReviewWorkBudgets
 from review_sensei.context import PromptContextOverflow, admit_prompt_context
 from review_sensei.diff import analyze_materialized_file_diff
 from review_sensei.errors import ReviewInputError
@@ -341,6 +341,28 @@ class CorePrimaryDiffPlannerTests(unittest.TestCase):
             ),
             0,
         )
+
+    def test_default_raw_diff_boundary_in_utf8_bytes(self) -> None:
+        self.assertEqual(DEFAULT_PRIMARY_BATCH_MAX_BYTES, 262_144)
+        self.assertEqual(ReviewWorkBudgets().batch_diff_bytes, 262_144)
+        prefix = (
+            "diff --git a/wide.py b/wide.py\n--- a/wide.py\n+++ b/wide.py\n"
+            "@@ -1 +1 @@\n-old\n+" + "é" * (64 * 1024) + "\n"
+            "@@ -3 +3 @@\n-old\n+"
+        )
+        for size, hunks in ((262_143, [2]), (262_144, [2]), (262_145, [1, 1])):
+            with self.subTest(size=size):
+                diff = prefix + "x" * (size - len(prefix.encode()) - 1) + "\n"
+                self.assertEqual(len(diff.encode()), size)
+                # Keep the prompt gate above all three cases to isolate the diff cap.
+                plan = plan_primary_diff(
+                    [diff],
+                    prompt_ceiling_bytes=512 * 1024,
+                    measure_prompt_fn=lambda text: len(text.encode()),
+                )
+                self.assertEqual(
+                    [len(batch.primary_hunk_ids) for batch in plan.batches], hunks
+                )
 
     def test_default_diff_cap_follows_the_prompt_floor(self) -> None:
         self.assertEqual(DEFAULT_PRIMARY_BATCH_MAX_BYTES, MIN_PROMPT_BYTES)
