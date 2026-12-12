@@ -471,7 +471,7 @@ def cases(
             expected=0,
             expect_max_calls=calls,
         )
-    for n in [131071, 131072, 131073, 1048577]:
+    for n in [262143, 262144, 262145, 1048577]:
         add(
             "unified-chunk-bytes-" + str(n),
             "chunking",
