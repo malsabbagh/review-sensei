@@ -56,33 +56,47 @@ class LegacyDecisionCompletenessTests(unittest.TestCase):
             .result
         )
 
-    def test_legacy_partial_reason_is_not_cleared_by_disposition(self):
-        result = self._run(decision=DecisionFixture(answers={"next": "human_review"}))
-        receipt = result.decision_pass
-        self.assertEqual(receipt["schema_version"], "1.2")
-        self.assertEqual(receipt["head_sha"], HEAD)
-        self.assertIs(receipt["primary_complete"], True)
-        self.assertEqual(receipt["partial_reasons"], ["human_review_required"])
-        self.assertEqual(result.review_status, "partial")
-        self.assertEqual(ReviewResult.from_dict(result.to_dict()), result)
-
+    def test_disposition_preserves_receipt_bytes_for_each_legacy_schema(self):
         from review_sensei.human_assessment import finding_instance_fingerprint
 
-        target = finding_instance_fingerprint(result.comments[0])
-        for saved in (receipt, strip_legacy_completeness(receipt)):
-            original = ReviewResult.from_dict(
-                {**result.to_dict(), "decision_pass": saved}
-            )
-            settled = _apply_maintainer_clearances(
-                original,
-                original.to_dict()["comments"],
-                disposed_fps=frozenset((target,)),
-                cleared_human_fps=frozenset(),
-            )
-            self.assertFalse(settled.comments[0].blocks_approval)
-            self.assertEqual(settled.review_status, "partial")
-            self.assertEqual(settled.decision_pass, saved)
-            self.assertEqual(canonical_decision_receipt(settled.decision_pass), saved)
+        cases = (
+            (
+                DecisionFixture(answers={"next": "human_review"}),
+                "1.0",
+                "human_review_required",
+            ),
+            (DecisionFixture(failure="transport"), "1.1", "unassessed_candidate"),
+        )
+        for decision, old_schema, reason in cases:
+            result = self._run(decision=decision)
+            receipt = result.decision_pass
+            self.assertEqual(receipt["schema_version"], "1.2")
+            self.assertEqual(receipt["head_sha"], HEAD)
+            self.assertIs(receipt["primary_complete"], True)
+            self.assertEqual(receipt["partial_reasons"], [reason])
+            older = strip_legacy_completeness(receipt)
+            self.assertEqual(older["schema_version"], old_schema)
+            target = finding_instance_fingerprint(result.comments[0])
+            for saved in (receipt, older):
+                with self.subTest(schema=saved["schema_version"], reason=reason):
+                    original = ReviewResult.from_dict(
+                        {**result.to_dict(), "decision_pass": saved}
+                    )
+                    self.assertEqual(original.review_status, "partial")
+                    self.assertTrue(original.comments[0].blocks_approval)
+                    before = canonical(original.decision_pass)
+                    settled = _apply_maintainer_clearances(
+                        original,
+                        original.to_dict()["comments"],
+                        disposed_fps=frozenset((target,)),
+                        cleared_human_fps=frozenset(),
+                    )
+                    self.assertFalse(settled.comments[0].blocks_approval)
+                    self.assertEqual(settled.review_status, "partial")
+                    reloaded = ReviewResult.from_dict(settled.to_dict())
+                    self.assertEqual(reloaded.review_status, "partial")
+                    self.assertEqual(canonical(reloaded.decision_pass), before)
+                    self.assertEqual(canonical(original.decision_pass), before)
 
     def test_missing_invalid_or_budget_stopped_calls_are_not_human_only(self):
         for name, decision, settings, expected_reason in (
@@ -219,6 +233,12 @@ class LegacyDecisionCompletenessTests(unittest.TestCase):
                 legacy = strip_legacy_completeness(diagnostic)
                 self.assertTrue(validator.is_valid(legacy))
                 self.assertTrue(validator.is_valid(diagnostic))
+                unknown = {**diagnostic, "reason_codes": diagnostic["partial_reasons"]}
+                self.assertFalse(validator.is_valid(unknown))
+                with self.assertRaisesRegex(
+                    ReviewInputError, "receipt identity is invalid"
+                ):
+                    canonical_decision_receipt(unknown)
                 self.assertFalse(
                     validator.is_valid({**legacy, "schema_version": "1.3"})
                 )
@@ -305,9 +325,14 @@ class LegacyDecisionCompletenessTests(unittest.TestCase):
 
     def test_deferred_pass_preserves_provenance_and_reports_expiry(self):
         run, original, _ = self._deferred_diagnostic_case()
+        initial = canonical(original.decision_pass)
+        self.assertEqual(
+            original.decision_pass["partial_reasons"], ["unassessed_candidate"]
+        )
         for moment, expected_calls in ((1_042.0, 0), (1_005.0, 1)):
             with self.subTest(moment=moment):
                 outcome = run(original, moment)
+                self.assertEqual(canonical(original.decision_pass), initial)
                 self.assertEqual(outcome.new_calls, expected_calls)
                 updated = outcome.batch_results[1].decision_pass
                 self.assertEqual(updated["schema_version"], "1.2")
@@ -396,21 +421,17 @@ class LegacyDecisionCompletenessTests(unittest.TestCase):
             ):
                 run(original)
 
-    def test_aggregate_optional_size_fallback_preserves_exact_hold(self):
+    def test_mixed_schema_and_size_fallback_keep_exact_legacy_hold(self):
         fixture = decision_engine.ReviewDecisionEngineTests()
-        batches = tuple(
-            fixture.service(
-                ReviewFixture(), DecisionFixture(answers={"next": next_choice})
-            )
-            .run(fixture.request(path, head_sha=HEAD))
-            .result
-            for next_choice, path in (
-                ("human_review", "src/a.py"),
-                ("continue", "src/b.py"),
-            )
-        )
 
-        def merge(limits):
+        def review(path, decision):
+            return (
+                fixture.service(ReviewFixture(), decision)
+                .run(fixture.request(path, head_sha=HEAD))
+                .result
+            )
+
+        def merge(*batches, limits=ReviewLimits()):
             return _merge_batch_results(
                 batches,
                 provider_name="ollama",
@@ -419,18 +440,48 @@ class LegacyDecisionCompletenessTests(unittest.TestCase):
                 limits=limits,
             )
 
-        normal = merge(ReviewLimits())
-        self.assertEqual(normal.decision_pass["schema_version"], "1.2")
-        self.assertEqual(normal.review_status, "partial")
-        legacy = replace(
-            normal, decision_pass=strip_legacy_completeness(normal.decision_pass)
-        )
-        cap = len(canonical(legacy.to_dict()).encode("utf-8"))
-        self.assertEqual(
-            merge(ReviewLimits(max_result_bytes=cap)).to_dict(), legacy.to_dict()
-        )
-        with self.assertRaises(ReviewResultSizeError):
-            merge(ReviewLimits(max_result_bytes=cap - 1))
+        first = review("src/a.py", DecisionFixture(answers={"next": "human_review"}))
+        for decision, schema, reasons in (
+            (DecisionFixture(), "1.0", None),
+            (DecisionFixture(failure="transport"), "1.1", {"unclassified": 1}),
+        ):
+            with self.subTest(downgrade=schema):
+                second = review("src/b.py", decision)
+                self.assertEqual(second.decision_pass["head_sha"], HEAD)
+                self.assertEqual(
+                    second.decision_pass["policy_digest"],
+                    first.decision_pass["policy_digest"],
+                )
+                normal = merge(first, second)
+                self.assertEqual(normal.decision_pass["schema_version"], "1.2")
+                self.assertEqual(normal.review_status, "partial")
+                legacy = replace(
+                    normal,
+                    decision_pass=strip_legacy_completeness(normal.decision_pass),
+                )
+                self.assertEqual(legacy.decision_pass["schema_version"], schema)
+                self.assertEqual(
+                    legacy.decision_pass.get("unprocessed_reasons"), reasons
+                )
+                self.assertNotIn("partial_reasons", legacy.decision_pass)
+                self.assertNotIn("primary_complete", legacy.decision_pass)
+                mixed = merge(
+                    first,
+                    replace(
+                        second,
+                        decision_pass=strip_legacy_completeness(second.decision_pass),
+                    ),
+                )
+                self.assertEqual(mixed.to_dict(), legacy.to_dict())
+                cap = len(canonical(legacy.to_dict()).encode("utf-8"))
+                self.assertEqual(
+                    merge(
+                        first, second, limits=ReviewLimits(max_result_bytes=cap)
+                    ).to_dict(),
+                    legacy.to_dict(),
+                )
+                with self.assertRaises(ReviewResultSizeError):
+                    merge(first, second, limits=ReviewLimits(max_result_bytes=cap - 1))
 
     def test_diagnostic_overall_result_capacity_falls_back_to_exact_receipt(self):
         fixture = decision_engine.ReviewDecisionEngineTests()

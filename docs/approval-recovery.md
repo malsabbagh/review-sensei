@@ -331,12 +331,15 @@ from other hold causes. Seeing every planned hunk in progress receipts does
 not on its own prove that the latest authenticated result has no other unknowns.
 
 New pinned reviews may record Decision receipt 1.2 with the exact head, the
-original primary-completeness observation, and bounded reason codes. Assessed
+original primary-completeness observation, and `partial_reasons`. Assessed
 human questions are distinct from unassessed candidates, unavailable or
 unsettled verification, changed candidate inventories, and unexplained partial
-status. The original review and disposition receipts remain unchanged; this
-diagnostic is not approval authority. Older receipts, rerouted or unmatched
-batches, and unavailable diagnostics must not receive an inferred completion.
+status. A maintainer's disposition does not change the saved receipt or its
+reasons. When a deferred provider call changes the candidate assessments, the
+new receipt derives reasons from those updated rows and preserves the original
+same-head observations. A mix of older and newer batch receipts cannot prove
+1.2 diagnostics for the whole review. These diagnostics are not approval
+authority, and missing or incompatible evidence cannot prove completion.
 Use a runner that understands the new receipt before relying on its diagnostics.
 If the optional fields would exceed the receipt or result byte limit, the
 runner keeps the exact 1.0 or 1.1 assessment when possible, including after
