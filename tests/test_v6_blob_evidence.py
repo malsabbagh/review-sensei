@@ -207,6 +207,34 @@ class BlobEvidenceTests(unittest.TestCase):
             all("é" not in batch.diff_text for batch in held.planned_batches)
         )
 
+        tighter = plan("old\n", "x" * 70_000 + "\n", "", batch_prompt_bytes=49_152)
+        self.assertTrue(tighter.has_unsupported)
+        self.assertEqual(tighter.inventory[0]["disposition"], "partial_text")
+        self.assertEqual(len(tighter.non_text_changes[0]["unsupported_hunks"]), 1)
+
+    def test_legacy_default_window_includes_the_full_encoded_post(self) -> None:
+        def single_post(width: int) -> bytes:
+            ctx = plan("old\n", "x" * width + "\n", "")
+            self.assertFalse(ctx.has_unsupported)
+            (batch,) = ctx.planned_batches
+            bodies = []
+            with mock_patch.object(
+                ctx.service.provider, "_opener", _record_posts(bodies)
+            ):
+                execute_v6_batch(ctx, batch, remaining_provider_calls=1)
+            (body,) = bodies
+            self.assertIn("+" + "x" * width, json.loads(body)["prompt"])
+            return body
+
+        # Vary a single ASCII line so one extra character costs one POST byte.
+        overhead = len(single_post(1)) - 1
+        width = 262_144 - overhead
+        self.assertEqual(len(single_post(width - 1)), 262_143)
+        self.assertEqual(len(single_post(width)), 262_144)
+        held = plan("old\n", "x" * (width + 1) + "\n", "")
+        self.assertTrue(held.has_unsupported)
+        self.assertEqual(len(held.non_text_changes[0]["unsupported_hunks"]), 1)
+
     def test_legacy_window_covers_largest_encoded_stage_in_either_order(self) -> None:
         ctx = plan("old\n", "new\n", "")
         request = ReviewRequest(
