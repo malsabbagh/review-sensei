@@ -66,6 +66,7 @@ MIN_RATIONALE_CHARS = 20
 MAX_RATIONALE_BYTES = 1024
 MIN_EVIDENCE_EXCERPT_CHARS = 10
 MAX_EVIDENCE_EXCERPT_BYTES = 512
+EXACT_PRIOR_THREAD_PROOF = "reviewsensei:v6:exact-prior-thread-fixes:v1"
 
 _STOPWORDS = frozenset(
     {
@@ -444,6 +445,119 @@ def fixed_prior_rows(
     }
 
 
+def exact_prior_thread_key(prior: PriorFinding, head_sha: str) -> str | None:
+    """An exact historical blocking thread, never a lifecycle alias."""
+    if (
+        not _is_40_hex(head_sha)
+        or not _is_40_hex(prior.prior_head_sha)
+        or prior.prior_head_sha == head_sha
+        or not prior.thread_id
+        or not prior.thread_id.strip()
+        or not prior.blocks_approval
+        or prior.needs_human
+    ):
+        return None
+    return "thread:" + canonical_sha256(
+        [prior.prior_head_sha, prior.instance, prior.thread_id]
+    )
+
+
+def exact_fixed_prior_threads(
+    envelope: Mapping[str, Any], head_sha: str
+) -> dict[str, Mapping[str, Any]]:
+    """Read exact proof from an authenticated result without changing its hold."""
+    proof = envelope.get("verified_prior_thread_fixes")
+    decision = envelope.get("decision_pass")
+    inventory = envelope.get("file_inventory")
+    coverage = envelope.get("coverage")
+    if (
+        envelope.get("review_status") != "partial"
+        or envelope.get("persistence_status") is not None
+        or envelope.get("coverage_only_partial", False) is not False
+        or (
+            coverage is not None
+            and (
+                not isinstance(coverage, Mapping)
+                or coverage.get("fully_reviewed") is not True
+                or coverage.get("enumeration_complete") is not True
+            )
+        )
+        or not isinstance(decision, Mapping)
+        or decision.get("schema_version") not in ("1.0", "1.1")
+        or decision.get("status") != "incomplete"
+        or not _is_40_hex(head_sha)
+        or not isinstance(inventory, (list, tuple))
+        or not inventory
+        or not all(
+            isinstance(item, Mapping)
+            and isinstance(item.get("path"), str)
+            and item.get("disposition") == "text"
+            for item in inventory
+        )
+        or not isinstance(proof, Mapping)
+        or set(proof) != {"schema", "rows"}
+        or proof.get("schema") != EXACT_PRIOR_THREAD_PROOF
+        or not isinstance(rows := proof.get("rows"), (list, tuple))
+        or not 0 < len(rows) <= DEFAULT_REVIEW_LIMITS.max_comments
+    ):
+        return {}
+
+    from .v6_fresh_analysis import (
+        require_classified_review_findings,
+        restore_v6_finding,
+    )
+
+    try:
+        require_classified_review_findings(envelope)
+        current = {
+            finding_instance_fingerprint(restore_v6_finding(f))
+            for f in envelope["findings"]
+        }
+    except (ReviewInputError, TypeError):
+        return {}
+    carried_threads = {
+        prior.thread_id
+        for prior, _ in parse_carried_forward_findings(
+            envelope.get("carried_forward_findings")
+        )
+    }
+    paths = {row["path"] for row in inventory}
+    result: dict[str, Mapping[str, Any]] = {}
+    seen_instances: set[str] = set()
+    for row in rows:
+        if (
+            not isinstance(row, Mapping)
+            or not isinstance(thread := row.get("thread_id"), str)
+            or not thread.strip()
+            or thread in result
+            or thread in carried_threads
+            or not isinstance(instance := row.get("instance"), str)
+            or not _HEX_64_RE.fullmatch(instance)
+            or instance in current
+            or instance in seen_instances
+            or not isinstance(fingerprint := row.get("fingerprint"), str)
+            or not _HEX_64_RE.fullmatch(fingerprint)
+            or row.get("head_sha") != head_sha
+            or not _is_40_hex(row.get("prior_head_sha"))
+            or row["prior_head_sha"] != envelope.get("prior_head_sha")
+            or row["prior_head_sha"] == head_sha
+            or row.get("status") != "fixed"
+            or row.get("new_finding_id") is not None
+            or not isinstance(path := row.get("prior_path"), str)
+            or path not in paths
+            or row.get("evidence_path") != path
+            or read_prior_evidence(path, row.get("evidence_excerpt"), row.get("reason"))
+            is None
+            or not any(
+                line.startswith("+") for line in row["evidence_excerpt"].splitlines()
+            )
+        ):
+            return {}
+        result[thread] = row
+        seen_instances.add(instance)
+    return result
+
+
 @dataclass(frozen=True)
 class FindingHistoryReconciliation:
     """Complete cross-push reconciliation output for the current review."""
@@ -453,6 +567,7 @@ class FindingHistoryReconciliation:
     resolved_finding_fingerprints: tuple[str, ...]
     carried_forward_findings: tuple[PriorFinding, ...]
     finding_lifecycles: tuple[FindingLifecycleRecord, ...]
+    exact_thread_fixes: tuple[Mapping[str, Any], ...] = ()
 
 
 def _reconstruct_partitioned_unresolved_record(
@@ -1531,6 +1646,7 @@ def reconcile_prior_findings(
     head_sha: str = "",
     assessments: Mapping[str, PriorFindingResolution] | None = None,
     partial_link_only: bool = False,
+    exact_partial_thread_fixes: bool = False,
     unsupported_paths: Collection[str] = (),
     incremental_renames: Mapping[str, str] = MappingProxyType({}),
     review_renames: Mapping[str, str] = MappingProxyType({}),
@@ -1560,6 +1676,7 @@ def reconcile_prior_findings(
     resolutions: list[PriorFindingResolution] = []
     carried: list[PriorFinding] = []
     resolved: list[str] = []
+    exact_fixes: list[Mapping[str, Any]] = []
     states = {
         record.fingerprint: record.state for record in merged_result.finding_lifecycles
     }
@@ -1568,6 +1685,9 @@ def reconcile_prior_findings(
         for comment in merged_result.comments
     }
     states.update(dict.fromkeys(current, "new"))
+    current_instances = {
+        finding_instance_fingerprint(c) for c in merged_result.comments
+    }
     for prior in prior_findings:
         fp = prior.fingerprint
         target_path = renames.get(prior.path, prior.path)
@@ -1575,6 +1695,35 @@ def reconcile_prior_findings(
             replace(prior, path=target_path) if target_path != prior.path else prior
         )
         assessment = (assessments or {}).get(fp)
+        key = (
+            exact_prior_thread_key(prior, head_sha)
+            if exact_partial_thread_fixes and merged_result.review_status == "partial"
+            else None
+        )
+        exact = (assessments or {}).get(key) if key is not None else None
+        if (
+            exact is not None
+            and prior.thread_id is not None
+            and prior_threads[prior.thread_id] == 1
+            and prior.prior_head_sha == prior_head_sha
+            and prior.instance not in current_instances
+            and exact.fingerprint == fp
+            and exact.head_sha == head_sha
+            and exact.status == "fixed"
+            and exact.new_finding_id is None
+            and exact.evidence_path == prior.path == target_path
+            and prior.path not in unsupported_paths
+            and read_prior_evidence(
+                exact.evidence_path, exact.evidence_excerpt, exact.reason
+            )
+            and any(
+                line.startswith("+") for line in exact.evidence_excerpt.splitlines()
+            )
+        ):
+            resolutions.append(exact)
+            exact_fixes.append({**exact.ledger_row(prior), "prior_path": prior.path})
+            # Leave the lifecycle alias alone: a sibling or current finding may use it.
+            continue
         reason = "No current-head assessment established the disposition."
         if counts[fp] != 1:
             reason = "Multiple published findings share this fingerprint."
@@ -1643,6 +1792,7 @@ def reconcile_prior_findings(
         tuple(FindingLifecycleRecord(fp, state) for fp, state in states.items())[
             : merged_result.limits.max_comments
         ],
+        tuple(exact_fixes),
     )
 
 

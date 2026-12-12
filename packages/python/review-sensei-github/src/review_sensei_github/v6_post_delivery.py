@@ -63,6 +63,7 @@ from .v6_credential_matrix import (
 from .v6_finding_history import (
     PriorFinding,
     _reconstruct_partitioned_unresolved_record,
+    exact_fixed_prior_threads,
     fixed_prior_rows,
     parse_carried_forward_findings,
 )
@@ -73,6 +74,11 @@ from .v6_fresh_analysis import (
     require_saved_review_classification,
     v6_inline_comment_body,
     v6_review_envelope_from_payloads,
+)
+from .v6_legacy_settlement import (
+    LEGACY_SETTLEMENT_BINDING,
+    project_legacy_settlement,
+    verify_legacy_settlement_binding,
 )
 from .v6_maintainer_commands import (
     V6MaintainerState,
@@ -126,6 +132,7 @@ _THREADS_QUERY = """query V6PostDeliveryThreads($owner: String!, $name: String!,
  repository(owner: $owner, name: $name) {
   pullRequest(number: $number) {
    headRefOid
+   baseRefOid
    reviewThreads(first: $first, after: $after) {
     nodes {
      id
@@ -166,6 +173,7 @@ class V6PostDeliveryOutcome:
     resolved_thread_ids: tuple[str, ...] = ()
     diagnostics: tuple[str, ...] = ()
     throttle_pause: RecoveryPaused | None = None
+    settled_decision_reusable: bool = False
 
 
 @dataclass(frozen=True)
@@ -672,6 +680,7 @@ def _scan_review_threads(
     granted_scopes: Collection[str],
     now_epoch: float | None,
     expected_head: str | None = None,
+    expected_base: str | None = None,
 ) -> list[Mapping[str, Any]] | None:
     """Paginate PR review threads via read-only workflow token. Returns None on failure."""
 
@@ -713,8 +722,14 @@ def _scan_review_threads(
         if not isinstance(repository_data, Mapping):
             return None
         pr_data = repository_data.get("pullRequest")
-        if not isinstance(pr_data, Mapping) or (
-            expected_head is not None and pr_data.get("headRefOid") != expected_head
+        if (
+            not isinstance(pr_data, Mapping)
+            or (
+                expected_head is not None and pr_data.get("headRefOid") != expected_head
+            )
+            or (
+                expected_base is not None and pr_data.get("baseRefOid") != expected_base
+            )
         ):
             return None
         threads_conn = pr_data.get("reviewThreads")
@@ -782,6 +797,7 @@ def _resolve_threads(
     targets: FindingTargets,
     automatic_thread_before_write: Callable[[], None] | None,
     carried_threads: frozenset[tuple[str, str, str]] = frozenset(),
+    exact_prior_base: str | None = None,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Resolve App-authored threads requested by inline reply or resolved fingerprints."""
 
@@ -791,6 +807,7 @@ def _resolve_threads(
     command_fps = _normalized_fingerprints(extra_resolved_fingerprints) & disposed_fps
     reply_human_fps: set[str] = set()
     fixed: dict[str, Mapping[str, Any]] = {}
+    exact_fixed: dict[str, Mapping[str, Any]] = {}
     review_resolved_fps: set[str] = set()
     diagnostics: list[str] = []
 
@@ -834,12 +851,21 @@ def _resolve_threads(
                 review_resolved_fps.update(
                     fp for fp, row in fixed.items() if row.get("thread_id")
                 )
+        elif exact_prior_base is not None and "verified_prior_thread_fixes" in item:
+            exact_fixed = exact_fixed_prior_threads(item, evidence.head_sha)
+            if not exact_fixed:
+                diagnostics.append("prior_finding_verification_unconfirmed")
 
     command_instances = targets.cleared_instances(command_fps)
     reply_instances = targets.cleared_instances(reply_human_fps)
     targeted_instances = command_instances | reply_instances
     fingerprint_targets = command_fps | reply_human_fps | review_resolved_fps
-    if target_root_id is None and not fingerprint_targets and not targeted_instances:
+    if (
+        target_root_id is None
+        and not fingerprint_targets
+        and not targeted_instances
+        and not exact_fixed
+    ):
         return (), tuple(diagnostics)
 
     resolved_ids: list[str] = []
@@ -853,7 +879,10 @@ def _resolve_threads(
             visibility=visibility,
             granted_scopes=granted_scopes,
             now_epoch=now_epoch,
-            expected_head=evidence.head_sha if review_resolved_fps else None,
+            expected_head=evidence.head_sha
+            if review_resolved_fps or exact_fixed
+            else None,
+            expected_base=exact_prior_base if exact_fixed else None,
         )
     except (GitHubHTTPError, ReviewSenseiError):
         return (), (*diagnostics, "thread_resolution_lookup_failed")
@@ -862,6 +891,7 @@ def _resolve_threads(
 
     candidate_ids: list[str] = []
     verified_targets: dict[str, str] = {}
+    verified_exact_targets: set[str] = set()
     ambiguous: set[str] = set()
     seen_review_fps: set[str] = set()
     for node in nodes:
@@ -895,6 +925,7 @@ def _resolve_threads(
         )
         if not (
             root_targeted
+            or thread_id in exact_fixed
             or (marker_fps & fingerprint_targets)
             or (possible_instances & targeted_instances)
             or (not marker_fps and (fingerprint_targets or targeted_instances))
@@ -923,6 +954,23 @@ def _resolve_threads(
         original_oid = (
             original_commit.get("oid") if isinstance(original_commit, Mapping) else None
         )
+        exact = exact_fixed.get(thread_id)
+        if (
+            exact is not None
+            and finding.classified
+            and finding.receipted
+            and not finding.instance_unverified
+            and not finding.current_head
+            and finding.blocking
+            and not finding.needs_human
+            and finding.instance == exact["instance"]
+            and exact["fingerprint"] in finding.fingerprints
+            and original_oid == exact["prior_head_sha"]
+            and node.get("path") == exact["prior_path"]
+        ):
+            verified_exact_targets.add(thread_id)
+            candidate_ids.append(thread_id)
+            continue
         carried_targeted = (
             not finding.current_head
             and finding.classified
@@ -1009,7 +1057,7 @@ def _resolve_threads(
     for thread_id in dict.fromkeys(candidate_ids):
         if verified_targets.get(thread_id) in ambiguous:
             continue
-        if thread_id in verified_targets:
+        if thread_id in verified_targets or thread_id in verified_exact_targets:
             # The scan and original-review authentication may predate a push.
             # GitHub's mutation accepts a thread ID, not an expected PR head.
             if automatic_thread_before_write is None:
@@ -1018,6 +1066,32 @@ def _resolve_threads(
             try:
                 automatic_thread_before_write()
             except (ReviewSenseiError, OSError):
+                diagnostics.append("thread_resolution_write_fence_unverified")
+                break
+        if thread_id in verified_exact_targets:
+            try:
+                pr = dual_client.execute(
+                    "pr_metadata",
+                    method="GET",
+                    path=f"/repos/{owner}/{repo}/pulls/{pull_request}",
+                    event=event,
+                    visibility=visibility,
+                    granted_scopes=granted_scopes,
+                    credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
+                    now_epoch=now_epoch,
+                )
+            except (GitHubHTTPError, ReviewSenseiError, OSError):
+                diagnostics.append("thread_resolution_write_fence_unverified")
+                break
+            if (
+                pr.status != 200
+                or not isinstance(pr.body, Mapping)
+                or pr.body.get("state") != "open"
+                or not isinstance(head := pr.body.get("head"), Mapping)
+                or head.get("sha") != evidence.head_sha
+                or not isinstance(base := pr.body.get("base"), Mapping)
+                or base.get("sha") != exact_prior_base
+            ):
                 diagnostics.append("thread_resolution_write_fence_unverified")
                 break
         try:
@@ -2856,6 +2930,7 @@ class _VerifiedReviewEnvelope:
     payloads: tuple[Mapping[str, Any], ...]
     inventory_sha256: str | None
     native_review_id: int | None = None
+    legacy_settlement_authenticated: bool = False
 
 
 def load_latest_v6_review_envelope(
@@ -2917,6 +2992,7 @@ def _load_verified_v6_review_envelope(
     reviews: Sequence[Mapping[str, Any]] | None = None,
     replayed_receipt: CompletionReceiptRecord | None = None,
     current_binding: V6ReviewBinding | None = None,
+    legacy_settlement_repository_id: int | None = None,
 ) -> _VerifiedReviewEnvelope:
     if comments is None:
         resolved_comments = read_maintainer_surface(
@@ -3086,8 +3162,15 @@ def _load_verified_v6_review_envelope(
         )
     latest_payloads = tuple(latest_result.findings_payload)
     is_exception_review = _has_exception_receipt(latest_payloads)
+    is_legacy_settlement_review = _has_legacy_settlement_binding(latest_payloads)
+    has_thread_fix = _has_exact_prior_thread_proof(latest_payloads)
+    if has_thread_fix and not exact_fixed_prior_threads(latest_payloads[0], head_sha):
+        raise ReviewInputError(
+            "The exact historical thread proof does not match the saved review.",
+            diagnostic="prior_finding_verification_unconfirmed",
+        )
     if (
-        is_exception_review
+        (is_exception_review or has_thread_fix)
         and replayed_receipt is not None
         and (
             latest_result.operation_id != replayed_receipt.operation_id
@@ -3096,11 +3179,13 @@ def _load_verified_v6_review_envelope(
         )
     ):
         raise ReviewInputError(
-            "The latest native review is not the replayed exception review.",
+            "The latest native review is not the replayed proof-bound review.",
             diagnostic="approval_review_receipt_unverified",
         )
     if (
         is_exception_review
+        or is_legacy_settlement_review
+        or has_thread_fix
         or _has_detail_records(all_records, latest_result.operation_id)
         or latest_result.record_id.startswith("result-manifest:")
     ):
@@ -3162,7 +3247,38 @@ def _load_verified_v6_review_envelope(
     raw_inv = latest_payloads[0].get("inventory_sha256")
     if isinstance(raw_inv, str) and raw_inv.strip():
         latest_inv_sha = raw_inv.strip()
-    return _VerifiedReviewEnvelope(latest_payloads, latest_inv_sha, latest_review_id)
+    legacy_settlement_authenticated = (
+        is_legacy_settlement_review
+        and current_binding is not None
+        and legacy_settlement_repository_id is not None
+        and latest_plan is not None
+        and latest_plan_position
+        < first_result_position[
+            (latest_result.operation_id, latest_result.payload_sha256)
+        ]
+        and verify_legacy_settlement_binding(
+            result=latest_result,
+            plan=latest_plan,
+            records=all_records[
+                : first_result_position[
+                    (latest_result.operation_id, latest_result.payload_sha256)
+                ]
+            ],
+            repository_id=legacy_settlement_repository_id,
+        )
+    )
+    return _VerifiedReviewEnvelope(
+        latest_payloads,
+        latest_inv_sha,
+        latest_review_id,
+        legacy_settlement_authenticated,
+    )
+
+
+def _has_legacy_settlement_binding(
+    payloads: Sequence[Mapping[str, Any]] | None,
+) -> bool:
+    return bool(payloads and any(LEGACY_SETTLEMENT_BINDING in row for row in payloads))
 
 
 def _has_exception_receipt(payloads: Sequence[Mapping[str, Any]] | None) -> bool:
@@ -3179,7 +3295,15 @@ def _has_exception_receipt(payloads: Sequence[Mapping[str, Any]] | None) -> bool
     )
 
 
-def _live_exception_review_scope(
+def _has_exact_prior_thread_proof(
+    payloads: Sequence[Mapping[str, Any]] | None,
+) -> bool:
+    return bool(
+        payloads and any("verified_prior_thread_fixes" in row for row in payloads)
+    )
+
+
+def _live_settlement_scope(
     dual_client: DualCredentialGitHubClient,
     *,
     owner: str,
@@ -3193,6 +3317,7 @@ def _live_exception_review_scope(
     visibility: RepositoryVisibility,
     granted_scopes: Collection[str],
     now_epoch: float | None,
+    legacy_settlement: bool = False,
 ) -> bool:
     from .v6_exception_policy import eligible_repository_change
 
@@ -3223,7 +3348,17 @@ def _live_exception_review_scope(
         and meta["head"].get("sha") == head_sha
         and isinstance(meta.get("base"), Mapping)
         and meta["base"].get("sha") == base_sha
-        and eligible_repository_change(meta, inventory, repository_id)
+        and (
+            eligible_repository_change(meta, inventory, repository_id)
+            if not legacy_settlement
+            else meta.get("draft") is False
+            and all(
+                isinstance(side.get("repo"), Mapping)
+                and type(side["repo"].get("id")) is int
+                and side["repo"]["id"] == repository_id
+                for side in (meta["head"], meta["base"])
+            )
+        )
     )
 
 
@@ -3255,8 +3390,13 @@ def run_v6_post_delivery(
     extra_resolved_fingerprints: Collection[str] = (),
     approval_writer: V6ApprovalWriter | None = None,
     current_binding: V6ReviewBinding | None = None,
+    probe_settled_decision: bool = False,
 ) -> V6PostDeliveryOutcome:
-    """Execute v6 post-delivery thread resolution, check-run publishing, and auto-approval."""
+    """Execute v6 post-delivery actions, or only qualify saved evidence for reuse.
+
+    The probe never writes. A positive result selects the normal finalizer,
+    which must independently revalidate the evidence and every native gate.
+    """
 
     effective_config = (
         configuration if configuration is not None else default_configuration()
@@ -3345,7 +3485,13 @@ def run_v6_post_delivery(
     )
 
     confirmed_native_review_id = None
+    exact_prior_base = None
     claimed_exception = _has_exception_receipt(effective_review_payloads)
+    claimed_legacy_settlement = _has_legacy_settlement_binding(
+        effective_review_payloads
+    )
+    legacy_settlement_authenticated = False
+    claimed_exact_prior = _has_exact_prior_thread_proof(effective_review_payloads)
     approval_evidence_diagnostic = None
     if head_mismatch:
         effective_review_payloads = ()
@@ -3355,7 +3501,13 @@ def run_v6_post_delivery(
         outcome_status == "completed"
         and allow_check_and_approval
         and (
-            (claimed_exception and current_binding is not None)
+            (
+                (claimed_exception or claimed_legacy_settlement)
+                and current_binding is not None
+            )
+            or (
+                claimed_exact_prior and current_binding is not None and not reply_effect
+            )
             or (
                 review_published_payloads is None
                 and effective_review_outcome is not None
@@ -3395,6 +3547,7 @@ def run_v6_post_delivery(
                 ),
                 current_binding=current_binding,
                 comments=evidence.comments,
+                legacy_settlement_repository_id=repository_id,
             )
             if verified.payloads and (
                 review_published_payloads is None
@@ -3405,12 +3558,27 @@ def run_v6_post_delivery(
                     verified.payloads,
                     verified.inventory_sha256,
                 )
+                legacy_settlement_authenticated = (
+                    verified.legacy_settlement_authenticated
+                )
                 if current_binding is not None and _has_exception_receipt(
                     verified.payloads
                 ):
                     # The exact native review ID comes from its typed write intent,
                     # ledger receipt and visible App review, not a generic effect ID.
                     confirmed_native_review_id = verified.native_review_id
+                if (
+                    claimed_exact_prior
+                    and not reply_effect
+                    and current_binding is not None
+                    and current_binding.base_sha
+                    and effective_review_outcome is not None
+                    and verified.native_review_id
+                    == effective_review_outcome.github_effect_id
+                    and effective_review_outcome.receipt.payload_sha256
+                    == canonical_sha256(verified.payloads)
+                ):
+                    exact_prior_base = current_binding.base_sha
             else:
                 approval_evidence_diagnostic = "approval_review_receipt_unverified"
         except (ReviewSenseiError, OSError) as exc:
@@ -3424,6 +3592,7 @@ def run_v6_post_delivery(
             diagnostics.append(approval_evidence_diagnostic)
             if (
                 claimed_exception
+                or claimed_exact_prior
                 or (
                     effective_review_outcome is not None
                     and effective_review_outcome.reconciled_from_existing_effect
@@ -3562,7 +3731,7 @@ def run_v6_post_delivery(
             and dec.verdict_mode == "enforce"
             and current_binding.base_sha
             and current_binding.configuration_digest
-            and _live_exception_review_scope(
+            and _live_settlement_scope(
                 dual_client,
                 owner=owner,
                 repo=repo,
@@ -3609,6 +3778,52 @@ def run_v6_post_delivery(
                 approval_evidence_diagnostic = "v6_review_binding_unverified"
                 diagnostics.append(approval_evidence_diagnostic)
             cleared = replace(cleared, review_status="incomplete")
+        if (
+            outcome_status == "completed"
+            and allow_check_and_approval
+            and legacy_settlement_authenticated
+            and current_binding is not None
+            and current_binding.base_sha
+            and approval_evidence_diagnostic is None
+            and not head_mismatch
+            and maintainer_state is not None
+            and _live_settlement_scope(
+                dual_client,
+                owner=owner,
+                repo=repo,
+                repository_id=repository_id,
+                pull_request=pull_request,
+                head_sha=head_sha,
+                base_sha=current_binding.base_sha,
+                envelope=envelope,
+                event=event,
+                visibility=visibility,
+                granted_scopes=granted_scopes,
+                now_epoch=now_epoch,
+                legacy_settlement=True,
+            )
+        ):
+            # Accept only separately recorded, exact-instance outcomes. The
+            # legacy alias map and deferred maintainer actions aren't proof.
+            settled = project_legacy_settlement(
+                result,
+                authenticated=True,
+                head_sha=head_sha,
+                accepted_instances=frozenset(
+                    d.fingerprint
+                    for d in maintainer_state.dispositions_for_head(head_sha)
+                    if d.action in {"accept-risk", "dismiss"}
+                ),
+                has_carried_obligation=cf_blocking or cf_needs_human,
+            )
+            if settled is not result:
+                cleared = _apply_maintainer_clearances(
+                    settled,
+                    rows,
+                    disposed_fps=disposed_fps,
+                    cleared_human_fps=cleared_human_fps,
+                    targets=targets,
+                )
         prepared = _PreparedReview(
             cleared,
             targets,
@@ -3621,6 +3836,22 @@ def run_v6_post_delivery(
             carried_threads=carried_threads,
             cleared_fresh_instances=exception_instances,
             cleared_fresh_review_id=exception_review_id,
+        )
+
+    if probe_settled_decision:
+        # Routing is not verdict authority. Measure the actual authenticated
+        # projection, without changing the saved partial review or its receipt.
+        return V6PostDeliveryOutcome(
+            settled_decision_reusable=(
+                prepared is not None
+                and prepared.has_envelope
+                and prepared.approval_evidence_diagnostic is None
+                and result.review_status == "partial"
+                and result.decision_pass is not None
+                and result.decision_pass.get("status") == "incomplete"
+                and prepared.result.review_status == "complete"
+                and prepared.result.decision_pass is None
+            )
         )
 
     if (
@@ -3658,6 +3889,9 @@ def run_v6_post_delivery(
             if approval_writer is not None
             else None,
             carried_threads=prepared.carried_threads,
+            exact_prior_base=exact_prior_base
+            if approval_evidence_diagnostic is None
+            else None,
         )
         diagnostics.extend(thread_diags)
 

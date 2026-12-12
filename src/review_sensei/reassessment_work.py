@@ -254,39 +254,23 @@ def reassess(
     if selected_ids is not None:
         eligible = []
         requirements_by_id = {item.identity: item for item in requirements}
-        evidence_by_id = bundle.by_id()
         for identity in selected_ids:
-            required = requirements_by_id[identity]
-            if not bundle.enumeration_complete or any(
-                key not in evidence_by_id or not evidence_by_id[key].complete
-                for key in required.evidence_ids
-            ):
-                admission_failures[identity] = "required-evidence-missing"
-                continue
-            batch = WorkBatch(
+            singleton = plan_work(
                 "reassessment",
-                (required,),
-                tuple(
-                    sorted(
-                        (evidence_by_id[key] for key in required.evidence_ids),
-                        key=lambda item: item.path,
-                    )
-                ),
+                bundle,
+                (requirements_by_id[identity],),
+                budgets=budgets,
+                render=render,
+                correction=_CORRECTION,
+                max_batches=1,
+                provider=provider,
+                window=tracker.input_window(),
+                authority_digest=authority_digest,
             )
-            try:
-                request = render(batch)
-                fits = len(
-                    batch.diff_context.encode("utf-8")
-                ) <= budgets.batch_diff_bytes and budgets.fits_prompt(
-                    request.prompt + "\n\n" + _CORRECTION,
-                    output_tokens=request.max_output_tokens,
-                )
-            except ReviewInputError:
-                fits = False
-            if not fits:
-                admission_failures[identity] = "required-evidence-oversized"
-                continue
-            eligible.append(identity)
+            if singleton.unprocessed:
+                admission_failures.update(singleton.unprocessed)
+            else:
+                eligible.append(identity)
         # Admission-blocked obligations remain unvisited in the complete queue,
         # but cannot occupy a dispatch window and starve admissible late work.
         selected_ids = tuple(
@@ -307,6 +291,8 @@ def reassess(
         render=render,
         max_batches=max(1, tracker.budget.max_provider_calls),
         correction=_CORRECTION,
+        provider=provider,
+        window=tracker.input_window(),
         authority_digest=authority_digest,
     )
 

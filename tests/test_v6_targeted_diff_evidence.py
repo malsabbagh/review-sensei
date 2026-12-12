@@ -29,7 +29,7 @@ from review_sensei_github.v6_recovery_ledger import (
 from review_sensei.configuration import ReviewWorkBudgets
 from review_sensei.diff import analyze_diff
 from review_sensei.discovery_work import _targeted_work_fits
-from review_sensei.errors import ReviewInputError
+from review_sensei.errors import ReviewFormatError, ReviewInputError
 from review_sensei.evidence import (
     EvidenceRecord,
     EvidenceSnapshot,
@@ -44,7 +44,7 @@ from review_sensei.models import (
     ReviewLensContext,
     ReviewRequest,
 )
-from review_sensei.outcomes import ResourceBudget
+from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.review_decision_evidence import (
     PinnedEvidenceExcerpt,
@@ -56,10 +56,12 @@ from review_sensei.scope import (
     RequestedHeadRange,
     ScopeRequestDenied,
     TargetedScopeValidator,
+    parse_context_requests,
 )
 from review_sensei.service import ReviewService
 from review_sensei.validation import DEFAULT_TOTAL_WORK_BUDGET
 from review_sensei.work_recovery import WorkRecoveryStore
+from tests.provider_common_flow_contract import recording_ollama
 from tests.qualify_v6_installed_convergence import POLICY
 from tests.test_service import FakeProvider
 from tests.test_v6_wave2b_integration import BASE_SHA, HEAD_A, _Wave2BHarness
@@ -136,7 +138,7 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
 
         self.git = v6_pilot_runner.UrllibGitHubTransport()
 
-    def run_review(self, replies):
+    def run_review(self, replies, *, fenced=False):
         responses = iter(replies)
 
         def respond(request):
@@ -147,10 +149,13 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
                 reply = next(responses)
                 if isinstance(reply, str):
                     return ProviderResponse(reply, "ollama")
-                output.update(reply)
-            return ProviderResponse(json.dumps(output), "ollama")
+                output.update(reply(request.prompt) if callable(reply) else reply)
+            text = json.dumps(output)
+            if fenced:
+                text = f"```json\n{text}\n```"
+            return ProviderResponse(text, "ollama")
 
-        with patch.object(OllamaProvider, "complete", side_effect=respond):
+        with recording_ollama(respond):
             rc, outcome = self._invoke_cli("pull_request")
         self.assertIsNone(next(responses, None), outcome)
         return rc, outcome
@@ -516,7 +521,7 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
             return ProviderResponse(json.dumps(reply), "ollama")
 
         with (
-            patch.object(OllamaProvider, "complete", side_effect=respond),
+            recording_ollama(respond),
             patch(
                 "review_sensei.discovery_work.original_head_range",
                 wraps=original_head_range,
@@ -641,6 +646,26 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
             len(self.prompts) + len(self.decisions),
         )
 
+    def test_final_evidence_wave_reports_a_hold_without_another_call(self):
+        with self.assertLogs("review_sensei.execution") as logs:
+            rc, outcome = self.run_review(
+                [request_for("units.py"), request_for("notes.txt")]
+            )
+        self.assertEqual((rc, outcome["status"]), (1, "hold"), outcome)
+        self.assertEqual((len(self.prompts), outcome["model_calls_started"]), (2, 2))
+        self.assertIn("This is the final context wave", self.prompts[1])
+        self.assertIn(
+            "If more evidence is necessary, return a context request to keep this review incomplete.",
+            self.prompts[1],
+        )
+        self.assertNotIn("omit context_requests", self.prompts[1])
+        self.assertNotIn("UNRELATED_DIFF_BYTES", self.prompts[1])
+        self.assertIn('"reason":"scope_expansion_exhausted"', str(logs.output))
+        self.assertIn('"retrying":false', str(logs.output))
+        self.assertFalse(self.decisions)
+        self.assertFalse(self.pr.reviews)
+        self.assertIsNone(outcome.get("approval_review_id"))
+
     def test_denied_request_can_recover_with_a_literal_approved_alternative(self):
         with self.assertLogs("review_sensei.execution") as logs:
             rc, outcome = self.run_review(
@@ -684,7 +709,14 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
         self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
         self.assertEqual(self.pr.reviews[-1]["state"], "APPROVED")
         self.assertEqual(self.pr.reviews[-1]["commit_id"], HEAD_A)
-        self.assertEqual(self.prompts[1], self.prompts[2])  # Never stack retry text.
+        # The second repair may retain validated scope, but must not stack
+        # the generic correction or replace the original evidence.
+        for prompt in self.prompts[1:3]:
+            self.assertEqual(prompt.count("<review-output-correction>"), 1)
+        marker = "\n\nKeep at least the stated number"
+        self.assertEqual(
+            self.prompts[1].split(marker)[0], self.prompts[2].split(marker)[0]
+        )
         self.assertIn("without Markdown fences or prose", self.prompts[1])
         self.assertEqual(len(set(self.reads_at_dispatch[:3])), 1)
         self.assertIn("+cents = 100", self.prompts[3])
@@ -852,6 +884,197 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
         self.assertEqual(len(self.prompts), 2)
         self.assertNotIn("+cents = 100", self.prompts[-1])
 
+    def test_stateless_correction_receives_only_exact_approved_scope(self):
+        first = request_for("units.py")
+        first["context_requests"][0].update(
+            required_paths=["units.py", "notes.txt", "unchanged.txt"],
+            head_ranges={"units.py": [1, 1], "unchanged.txt": [703, 703]},
+            reason="Original untrusted explanation.",
+        )
+        tag = "<scope-repair-obligations>"
+
+        def answer(prompt):
+            if tag not in prompt:
+                return {}
+            payload = json.loads(prompt.split(tag, 1)[1].split("</", 1)[0])
+            self.assertEqual(
+                payload,
+                {
+                    "minimum_requests": 1,
+                    "references": {
+                        "app.py": {
+                            "full_paths": ["notes.txt"],
+                            "head_ranges": {"units.py": [1, 1]},
+                        }
+                    },
+                },
+            )
+            self.assertNotIn("unchanged.txt", prompt)
+            self.assertNotIn("703,703", prompt)
+            self.assertNotIn("Original untrusted explanation.", prompt)
+            self.assertNotIn("+cents = 100", prompt)
+            reply = request_for("units.py")
+            reply["context_requests"][0].update(
+                required_paths=["units.py", "notes.txt"],
+                head_ranges={"units.py": [1, 1]},
+            )
+            return reply
+
+        with self.assertLogs("review_sensei.execution") as logs:
+            rc, outcome = self.run_review([first, answer, {}])
+        self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
+        self.assertEqual(len(self.prompts), 5, outcome)
+        self.assertEqual(self.reads_at_dispatch[0], self.reads_at_dispatch[1])
+        self.assertEqual(self.pr.reviews[-1]["state"], "APPROVED")
+        self.assertIn(
+            "Targeted diff evidence for the final context wave.", self.prompts[2]
+        )
+        self.assertNotIn("unchanged.txt", str(logs.output))
+        self.assertNotIn(tag, str(logs.output))
+
+    def test_stage_format_correction_cannot_omit_a_validated_scope_request(self):
+        first = request_for("units.py")
+        first["comments"] = [None]
+        with self.assertLogs("review_sensei.execution") as logs:
+            rc, outcome = self.run_review([first, {}])
+        self.assertEqual((rc, outcome["status"]), (1, "hold"), outcome)
+        self.assertEqual(len(self.prompts), 2, outcome)
+        self.assertIsNone(outcome.get("approval_review_id"))
+        self.assertFalse(self.pr.reviews)
+        self.assertFalse(self.decisions)
+        self.assertIn('"reason":"comment_not_object"', str(logs.output))
+        self.assertIn(
+            '"reason":"scope_request_obligations_not_preserved"', str(logs.output)
+        )
+        self.assertIn("<scope-repair-obligations>", self.prompts[-1])
+        self.assertNotIn("+cents = 100", self.prompts[-1])
+
+    def test_stage_format_correction_can_keep_original_validated_scope(self):
+        first = request_for("units.py")
+        first["comments"] = [None]
+        with self.assertLogs("review_sensei.execution"):
+            rc, outcome = self.run_review([first, request_for("units.py"), {}])
+        self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
+        self.assertEqual(len(self.prompts), 5, outcome)
+        self.assertIn("<scope-repair-obligations>", self.prompts[1])
+        self.assertIn("+cents = 100", self.prompts[2])
+        self.assertEqual(self.pr.reviews[-1]["state"], "APPROVED")
+
+    def test_unexpected_output_field_cannot_hide_an_authenticated_scope(self):
+        first = request_for("units.py")
+        first["unexpected_field"] = "Untrusted extra field."
+        with self.assertLogs("review_sensei.execution") as logs:
+            rc, outcome = self.run_review([first, {}])
+        self.assertEqual((rc, outcome["status"]), (1, "hold"), outcome)
+        self.assertEqual((len(self.prompts), outcome["model_calls_started"]), (2, 2))
+        self.assertFalse(self.pr.reviews)
+        self.assertFalse(self.decisions)
+        self.assertIn("<scope-repair-obligations>", self.prompts[1])
+        self.assertNotIn("Untrusted extra field.", self.prompts[1])
+        self.assertIn('"reason":"unexpected_top_level_fields"', str(logs.output))
+        self.assertIn(
+            '"reason":"scope_request_obligations_not_preserved"', str(logs.output)
+        )
+
+    def test_format_correction_without_scope_does_not_add_a_witness(self):
+        with self.assertLogs("review_sensei.execution") as logs:
+            rc, outcome = self.run_review([{"comments": [None]}, {}])
+        self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
+        self.assertIn("<review-output-correction>", self.prompts[1])
+        self.assertNotIn("<scope-repair-obligations>", self.prompts[1])
+        self.assertIn('"retrying":true', str(logs.output))
+
+    def test_initial_scope_field_error_never_uses_a_correction(self):
+        malformed = request_for("units.py")
+        malformed["context_requests"][0]["unexpected"] = "Unrecognized scope field."
+        with self.assertLogs("review_sensei.execution") as logs:
+            rc, outcome = self.run_review([malformed])
+        self.assertEqual((rc, outcome["status"]), (1, "hold"), outcome)
+        self.assertEqual(len(self.prompts), 1, outcome)
+        self.assertFalse(self.pr.reviews)
+        self.assertFalse(self.decisions)
+        self.assertIn('"reason":"scope_request_fields_invalid"', str(logs.output))
+        self.assertIn('"retrying":false', str(logs.output))
+        self.assertNotIn("Unrecognized scope field.", str(logs.output))
+
+    def test_scope_field_error_after_a_denied_path_is_still_nonrepairable(self):
+        first = request_for("unchanged.txt")
+        first["context_requests"].append(
+            {"reference": "app.py", "required_paths": ["units.py"]}
+        )
+        with self.assertLogs("review_sensei.execution") as logs:
+            rc, outcome = self.run_review([first])
+        self.assertEqual((rc, outcome["status"]), (1, "hold"), outcome)
+        self.assertEqual((len(self.prompts), outcome["model_calls_started"]), (1, 1))
+        self.assertFalse(self.pr.reviews)
+        self.assertIn('"reason":"scope_request_fields_invalid"', str(logs.output))
+
+    def test_scope_value_error_after_a_denied_path_is_still_nonrepairable(self):
+        first = request_for("unchanged.txt")
+        malformed = request_for("units.py")["context_requests"][0]
+        malformed["kind"] = "invalid"
+        first["context_requests"].append(malformed)
+        with self.assertLogs("review_sensei.execution") as logs:
+            rc, outcome = self.run_review([first])
+        self.assertEqual((rc, outcome["status"]), (1, "hold"), outcome)
+        self.assertEqual((len(self.prompts), outcome["model_calls_started"]), (1, 1))
+        self.assertFalse(self.pr.reviews)
+        self.assertFalse(self.decisions)
+        self.assertIn('"reason":"scope_request_invalid"', str(logs.output))
+        self.assertIn('"retrying":false', str(logs.output))
+
+    def test_oversized_scope_witness_does_not_send_a_partial_correction(self):
+        paths = [f"fixture/{'a' * 220}/{'b' * 180}{i}.py" for i in range(7)]
+        self.reassessment_base.update(dict.fromkeys(paths, "value = 1\n"))
+        self.reassessment_head.update(dict.fromkeys(paths, "value = 2\n"))
+        self.materialize_changes()
+        first = request_for("unchanged.txt")
+        first["context_requests"][0]["required_paths"].extend(paths)
+        with self.assertLogs("review_sensei.execution") as logs:
+            rc, outcome = self.run_review([first])
+        self.assertEqual((rc, outcome["status"]), (1, "hold"), outcome)
+        self.assertEqual(outcome["diagnostic"], "v6_batch_unverified:prompt_budget")
+        self.assertEqual((len(self.prompts), outcome["model_calls_started"]), (1, 1))
+        self.assertFalse(self.pr.reviews)
+        self.assertFalse(self.decisions)
+        self.assertIn('"retrying":false', str(logs.output))
+        self.assertNotIn("<scope-repair-obligations>", self.prompts[0])
+
+    def test_deadline_expiring_during_scope_correction_never_dispatches(self):
+        from review_sensei import discovery_work
+
+        first = request_for("unchanged.txt")
+        first["context_requests"][0]["required_paths"].append("units.py")
+        original_scope_context = discovery_work._scope_repair_context
+        original_elapsed_ms = ResourceBudgetTracker.elapsed_ms
+        expired = False
+
+        def prepare_witness_and_expire(validator, batch_id):
+            nonlocal expired
+            context = original_scope_context(validator, batch_id)
+            expired = True
+            return context
+
+        def elapsed_ms(tracker):
+            return (
+                tracker.budget.timeout_ms if expired else original_elapsed_ms(tracker)
+            )
+
+        with (
+            patch.object(
+                discovery_work, "_scope_repair_context", prepare_witness_and_expire
+            ),
+            patch.object(ResourceBudgetTracker, "elapsed_ms", elapsed_ms),
+            self.assertLogs("review_sensei.execution"),
+        ):
+            rc, outcome = self.run_review([first])
+        self.assertTrue(expired)
+        self.assertEqual((rc, outcome["status"]), (1, "hold"), outcome)
+        self.assertEqual(outcome["diagnostic"], "v6_batch_unverified:deadline_exceeded")
+        self.assertEqual((len(self.prompts), outcome["model_calls_started"]), (1, 1))
+        self.assertFalse(self.pr.reviews)
+        self.assertFalse(self.decisions)
+
     def test_correction_cannot_shift_an_approved_line_range(self):
         # A different field in the first request is denied. The original
         # permitted range remains an obligation through the retry.
@@ -909,15 +1132,53 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
         self.assertNotEqual(outcome["status"], "completed")
         self.assertTrue(all("+cents = 100" not in p for p in self.prompts))
 
+    def test_fenced_discovery_and_evidence_wave_preserve_blocking_findings(self):
+        finding = {
+            "path": "app.py",
+            "line": 1,
+            "body": "Wrong units.",
+            "blocking": True,
+            "severity": "high",
+        }
+        rc, outcome = self.run_review(
+            [request_for("units.py"), {"comments": [finding]}], fenced=True
+        )
+        self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
+        self.assertEqual(len(self.prompts), 4)  # Three primary, one evidence wave.
+        self.assertIn("+cents = 100", self.prompts[1])
+        self.assertEqual(self.pr.check_runs[-1]["conclusion"], "failure")
+        self.assertIsNone(outcome.get("approval_review_id"))
+        self.assertTrue(any(finding["body"] in r["body"] for r in self.pr.reviews))
+
     def test_borrowed_evidence_cannot_publish_a_finding_on_the_sibling(self):
         finding = {"path": "units.py", "line": 1, "body": "A sibling-only finding."}
-        with self.assertLogs("review_sensei.execution"):
+        with self.assertLogs("review_sensei.execution") as logs:
             _, outcome = self.run_review(
                 [request_for("units.py"), {"comments": [finding]}]
             )
+        self.assertIn('"reason":"targeted_finding_out_of_scope"', str(logs.output))
+        self.assertNotIn(finding["body"], str(logs.output))
+        self.assertNotIn(finding["path"], str(logs.output))
         self.assertNotEqual(outcome["status"], "completed")
         self.assertIsNone(outcome.get("approval_review_id"))
         self.assertFalse(self.decisions)
+
+    def test_final_scope_wave_exhaustion_cannot_spend_a_format_retry(self):
+        initial = request_for("units.py")
+        final = request_for("units.py")
+        final["comments"] = [None]
+        with self.assertLogs("review_sensei.execution") as logs:
+            rc, outcome = self.run_review([initial, final])
+        self.assertEqual((rc, outcome["status"]), (1, "hold"), outcome)
+        self.assertEqual((len(self.prompts), outcome["model_calls_started"]), (2, 2))
+        self.assertIn(
+            "Targeted diff evidence for the final context wave.", self.prompts[-1]
+        )
+        self.assertIsNone(outcome.get("approval_review_id"))
+        self.assertFalse(self.pr.reviews)
+        self.assertFalse(self.decisions)
+        self.assertIn('"reason":"scope_expansion_exhausted"', str(logs.output))
+        self.assertIn('"retrying":false', str(logs.output))
 
     def test_unfunded_correction_withholds_approval(self):
         self.policy.write_text(POLICY + "  resources:\n    max_provider_calls: 1\n")
@@ -958,7 +1219,7 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
                 )
             return ProviderResponse(json.dumps(output), "ollama")
 
-        with patch.object(OllamaProvider, "complete", side_effect=respond):
+        with recording_ollama(respond):
             rc, outcome = self._invoke_cli("pull_request")
         self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
         self.assertIsNotNone(outcome.get("approval_review_id"))
@@ -1022,7 +1283,7 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
 
         with (
             self.assertLogs("review_sensei.execution"),
-            patch.object(OllamaProvider, "complete", side_effect=respond),
+            recording_ollama(respond),
         ):
             rc, outcome = self._invoke_cli("pull_request")
         self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
@@ -1663,9 +1924,26 @@ class TargetedInventoryTests(unittest.TestCase):
 
             first = run()
             sent = list(requests)
-            replay = run()
+            original_parse = TargetedScopeValidator.parse
+            readback_modes = []
+
+            def observe_readback(
+                validator, value, batch_id, references, *, live_response=True
+            ):
+                readback_modes.append((bool(value), live_response))
+                return original_parse(
+                    validator, value, batch_id, references, live_response=live_response
+                )
+
+            with patch.object(TargetedScopeValidator, "parse", observe_readback):
+                replay = run()
         self.assertEqual(requests, sent)
         self.assertEqual(first.result, replay.result)
+        self.assertFalse(any(live for _, live in readback_modes), readback_modes)
+        if not whole_reference and max_calls == 4:
+            self.assertEqual(
+                {requested for requested, _ in readback_modes}, {True, False}
+            )
         self.assertEqual(sent[:2], [(False, True), (False, False)])
         if whole_reference:
             self.assertEqual((first.outcome.status, len(sent)), ("partial", 2))
@@ -2075,9 +2353,14 @@ class TargetedInventoryTests(unittest.TestCase):
         ]
         self.assertEqual(len(bridge_prompts), 1)
         self.assertIn(
-            "This is the final context wave: omit context_requests",
+            "This is the final context wave: report findings only",
             bridge_prompts[0],
         )
+        self.assertIn(
+            "return a context request to keep this review incomplete.",
+            bridge_prompts[0],
+        )
+        self.assertNotIn("omit context_requests", bridge_prompts[0])
         self.assertNotIn(
             "You may optionally return context_requests", bridge_prompts[0]
         )
@@ -2144,6 +2427,196 @@ class TargetedInventoryTests(unittest.TestCase):
         self.assertEqual(len(retried), 1)
         self.assertEqual(retried[0].required_paths, ("units.py",))
         self.assertEqual(retried[0].head_ranges, ())
+
+    def test_readback_cannot_seed_or_bypass_live_scope_repair_obligations(self):
+        validator = TargetedScopeValidator(
+            {"notes.txt", "units.py"},
+            lambda item: item == RequestedHeadRange("units.py", 1, 1),
+        )
+        batch, references = "batch-1", {"app.py"}
+
+        readback = request_for("unchanged.txt")["context_requests"]
+        readback[0]["required_paths"].append("notes.txt")
+        with self.assertRaisesRegex(ScopeRequestDenied, "host-approved evidence"):
+            validator.parse(readback, batch, references, live_response=False)
+        self.assertIsNone(validator.repair_witness(batch))
+
+        live = request_for("unchanged.txt")["context_requests"]
+        live[0].update(
+            required_paths=["unchanged.txt", "notes.txt", "units.py"],
+            head_ranges={"units.py": [1, 1]},
+        )
+        with self.assertRaisesRegex(ScopeRequestDenied, "host-approved evidence"):
+            validator.parse(live, batch, references)
+        witness = {
+            "minimum_requests": 1,
+            "references": {
+                "app.py": {
+                    "full_paths": ["notes.txt"],
+                    "head_ranges": {"units.py": [1, 1]},
+                }
+            },
+        }
+        self.assertEqual(validator.repair_witness(batch), witness)
+
+        with self.assertRaisesRegex(ScopeRequestDenied, "host-approved evidence"):
+            validator.parse(readback, batch, references, live_response=False)
+        allowed_but_incomplete = request_for("notes.txt")["context_requests"]
+        with self.assertRaisesRegex(ScopeRequestDenied, "did not preserve obligations"):
+            validator.parse(
+                allowed_but_incomplete, batch, references, live_response=False
+            )
+        self.assertEqual(validator.repair_witness(batch), witness)
+
+        corrected = request_for("units.py")["context_requests"]
+        corrected[0].update(
+            required_paths=["notes.txt", "units.py"],
+            head_ranges={"units.py": [1, 1]},
+        )
+        [accepted] = validator.parse(corrected, batch, references)
+        self.assertEqual(accepted.required_paths, ("notes.txt", "units.py"))
+        self.assertEqual(accepted.head_ranges, (RequestedHeadRange("units.py", 1, 1),))
+
+    def test_basic_scope_keeps_invalid_values_distinct_from_denied_paths(self):
+        def parse(*values):
+            return parse_context_requests(
+                list(values),
+                references={"app.py", "notes.txt"},
+                allowed_paths={"units.py"},
+            )
+
+        legal = request_for("units.py")["context_requests"][0]
+        malformed_reference = {**legal, "reference": ""}
+        with self.assertRaises(ReviewInputError) as raised:
+            parse(malformed_reference)
+        self.assertNotIsInstance(raised.exception, ScopeRequestDenied)
+
+        invalid_path = {**legal, "required_paths": [""]}
+        with self.assertRaises(ScopeRequestDenied):
+            parse(invalid_path)
+        separate_legal = {**legal, "reference": "notes.txt"}
+        with self.assertRaises(ScopeRequestDenied):
+            parse(invalid_path, separate_legal)
+        with self.assertRaisesRegex(ReviewInputError, "identities conflict"):
+            parse(invalid_path, legal)
+        self.assertEqual(len(parse(legal, separate_legal)), 2)
+
+    def test_scope_correction_preserves_denied_and_validated_obligations(self):
+        validator = TargetedScopeValidator(
+            {"notes.txt", "units.py"},
+            lambda item: item == RequestedHeadRange("units.py", 1, 1),
+        )
+        batch, references = "batch-1", {"app.py"}
+        denied = request_for("notes.txt")["context_requests"]
+        denied[0]["required_paths"].append("outside.txt")
+        with self.assertRaises(ScopeRequestDenied):
+            validator.parse(denied, batch, references)
+        accepted = request_for("units.py")["context_requests"]
+        accepted[0].update(
+            required_paths=["notes.txt", "units.py"],
+            head_ranges={"units.py": [1, 1]},
+        )
+
+        def invalid_output(_scope):
+            raise ReviewFormatError("Unrelated invalid finding fields")
+
+        with self.assertRaises(ReviewFormatError):
+            validator.parse_with_output_validation(
+                accepted, batch, references, invalid_output
+            )
+        self.assertEqual(
+            validator.repair_witness(batch),
+            {
+                "minimum_requests": 1,
+                "references": {
+                    "app.py": {
+                        "full_paths": ["notes.txt"],
+                        "head_ranges": {"units.py": [1, 1]},
+                        "kind": "joint",
+                    }
+                },
+            },
+        )
+        intersection = request_for("notes.txt")["context_requests"]
+        changed_kind = [{**accepted[0], "kind": "discovery"}]
+        for replacement in (intersection, changed_kind):
+            with (
+                self.subTest(replacement=replacement),
+                self.assertRaisesRegex(
+                    ScopeRequestDenied, "did not preserve obligations"
+                ),
+            ):
+                validator.parse(replacement, batch, references)
+        self.assertEqual(len(validator.parse(accepted, batch, references)), 1)
+
+    def test_only_authenticated_live_scope_can_survive_format_rejection(self):
+        allowed_range = RequestedHeadRange("units.py", 1, 1)
+        current_ranges = {allowed_range}
+        validator = TargetedScopeValidator(
+            {"notes.txt", "units.py"}, current_ranges.__contains__
+        )
+        references = {"app.py"}
+        raw = request_for("units.py")["context_requests"]
+        raw[0].update(
+            required_paths=["notes.txt", "units.py"],
+            head_ranges={"units.py": [1, 1]},
+            reason="Provider text must not enter the witness.",
+        )
+        validation_calls = 0
+
+        def invalid_fields(_scope):
+            nonlocal validation_calls
+            validation_calls += 1
+            raise ReviewFormatError("Unrelated invalid finding fields")
+
+        denied = request_for("outside.txt", reference="unassigned.py")
+        with self.assertRaises(ScopeRequestDenied):
+            validator.parse_with_output_validation(
+                denied["context_requests"], "denied", references, invalid_fields
+            )
+        self.assertEqual(validation_calls, 0)
+        self.assertEqual(
+            validator.repair_witness("denied"),
+            {"minimum_requests": 1, "references": {}},
+        )
+
+        with self.assertRaises(ReviewFormatError):
+            validator.parse_with_output_validation(
+                raw, "readback", references, invalid_fields, live_response=False
+            )
+        self.assertIsNone(validator.repair_witness("readback"))
+        with self.assertRaises(ReviewFormatError):
+            validator.parse_with_output_validation(
+                raw, "live", references, invalid_fields
+            )
+        self.assertEqual(validation_calls, 2)
+        self.assertEqual(
+            validator.repair_witness("live"),
+            {
+                "minimum_requests": 1,
+                "references": {
+                    "app.py": {
+                        "full_paths": ["notes.txt"],
+                        "head_ranges": {"units.py": [1, 1]},
+                        "kind": "joint",
+                    }
+                },
+            },
+        )
+        current_ranges.clear()
+        self.assertEqual(
+            validator.repair_witness("live"),
+            {
+                "minimum_requests": 1,
+                "references": {
+                    "app.py": {
+                        "full_paths": ["notes.txt"],
+                        "head_ranges": {},
+                        "kind": "joint",
+                    }
+                },
+            },
+        )
 
     def test_scope_validator_distinguishes_range_and_obligation_denials(self) -> None:
         validator = TargetedScopeValidator({"app.py", "units.py"}, lambda r: False)

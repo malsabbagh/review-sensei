@@ -57,13 +57,26 @@ An unverified match, an open blocking finding, or a pending human decision
 withholds approval. After a lost approval response, the active writer reads back
 the exact App approval and records its receipt, or holds the unresolved intent.
 
+A new v6 review with verified text coverage may prove an individual prior App
+thread fixed even when Decision API work stays incomplete. The proof compares
+the original full finding and its current related claims against added lines
+on the same path. The publisher verifies the original native thread, the
+current review receipt and the unchanged head and base before resolving it.
+This does not clear a current finding, waive coverage or human decisions, or
+make the partial review eligible for approval. Existing partial receipts do
+not acquire this proof retroactively.
+
 - A normal review performs analysis. Resolving a GitHub thread by hand does not
   itself trigger a new workflow or prove the finding was independently fixed.
 - `review status` inspects the saved review without starting analysis.
 - With authenticated complete current review evidence, `verify` reloads decisions
-  and reconciles approval and thread cleanup without model calls. A partial
-  result or missing complete current review can trigger fresh bounded analysis;
-  unauthenticated evidence is not accepted.
+  and reconciles approval and thread cleanup without model calls. This includes
+  an otherwise complete review whose saved Decision receipt and exact-head
+  human dispositions already satisfy the normal settlement checks. Verification
+  rechecks the original evidence and native gates without changing the saved
+  receipt. A partial result that cannot be settled, or a missing complete
+  current review, can still trigger fresh bounded analysis; unauthenticated
+  evidence is not accepted.
 - `review continue` unpauses a review or admits the separately authorized bounded
   failed-attempt window. It does not currently mean “review every remaining file
   of a published partial result.”
@@ -233,6 +246,14 @@ comment ID, which must precede the HOLD's. A missing or out-of-order record,
 retains the old HOLD record and call history. Previously published open findings still
 apply on the new head.
 
+In unified discovery (unreleased), a single complete Markdown code fence with
+the `json` label or no label around a JSON object no longer consumes a retry.
+The full response still counts toward byte limits, and the same stage and
+evidence rules apply inside the fence. A malformed fence or invalid JSON can
+still report `json_decode_fenced`. A finding anchored to a borrowed sibling
+instead of its assigned diff reports `targeted_finding_out_of_scope` and
+leaves coverage incomplete. Neither diagnostic identifies the raw response.
+
 When read-only analysis fails without a more specific diagnostic, the Actions
 summary names the stage, for example `v6_read_only_analysis_failed:merge_base`
 or `v6_read_only_analysis_failed:prior_findings`. A run that stops during
@@ -362,13 +383,18 @@ the verdict or the saved call charges. An older receipt and one saved without
 room for diagnostics have the same shape. Neither can establish why a partial
 review stopped.
 
-A future approval projection needs separate authenticated proof that the exact
-published result belongs to the current head, base, policy, and original
-normalized primary hunk plan; that all candidates were assessed without a lost
-or unavailable obligation; and that each remaining human question has a durable
-disposition on its exact instance. A lifecycle fingerprint can be shared by
-multiple findings, so it cannot stand in for that last proof. Recording reasons
-does not authorize replay as a complete review.
+A newly evaluated same-repository legacy review can settle a human-only hold
+after the authenticated publication and original primary plan establish every
+reviewed hunk and exact candidate instance. Each remaining human question must
+have an explicit, durably recorded exact-head disposition on its own instance.
+A shared lifecycle fingerprint and a deferred finding do not stand in for that
+proof. Missing, unavailable, stale, changed, or unassessed results still hold.
+If exact candidate digests do not fit, the runner retains the diagnostic
+reasons when possible. Reasons alone cannot settle a human-only hold.
+The approval projection does not rewrite the saved partial review or its
+Decision evidence and does not bypass normal required findings or thread gates.
+Legacy results created by older runners do not contain this proof. After a
+compatible runner is active, a fresh review is needed to produce it.
 
 ## Record legitimate maintainer decisions in batches
 

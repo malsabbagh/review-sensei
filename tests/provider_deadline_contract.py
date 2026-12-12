@@ -349,7 +349,8 @@ class ProviderDeadlineContractTests(unittest.TestCase):
                     provider.complete(
                         ProviderRequest(prompt="synthetic", timeout_seconds=remaining)
                     )
-                self.assertEqual(calls[-1], expected)
+                self.assertGreater(calls[-1], 0)
+                self.assertLessEqual(calls[-1], expected)
                 self.assertTrue(math.isfinite(calls[-1]))
             for invalid in (True, 0, -1, float("nan"), float("inf"), 1e100, "1"):
                 provider.timeout_seconds = invalid
@@ -402,7 +403,8 @@ class ProviderDeadlineContractTests(unittest.TestCase):
                     provider.complete(
                         ProviderRequest(prompt="synthetic", timeout_seconds=0.125)
                     )
-                self.assertEqual(calls[-1], 0.125)
+                self.assertGreater(calls[-1], 0)
+                self.assertLessEqual(calls[-1], 0.125)
 
     @contextmanager
     def blocked_transport(self):

@@ -16,7 +16,7 @@ Planner roles across ``review_sensei``:
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from typing import Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Callable, Iterator, Mapping, Sequence
 
 from .budgets import EffectiveWorkBudget
 from .context import PromptContextOverflow
@@ -37,6 +37,7 @@ from .evidence import (
     evidence_digest,
     evidence_order,
 )
+from .request_packing import RequestHeld, pack_primary, plan_atomic_batches
 from .validation import (
     DEFAULT_REVIEW_LIMITS,
     DEFAULT_TOTAL_WORK_BUDGET,
@@ -47,6 +48,9 @@ from .validation import (
     validate_bounded_text,
     validate_repository_path,
 )
+
+if TYPE_CHECKING:
+    from .providers.base import ReviewProvider
 
 
 @dataclass(frozen=True)
@@ -324,6 +328,8 @@ def plan_work(
     render: Callable[[WorkBatch], object],
     max_batches: int = 8,
     correction: str = "",
+    provider: ReviewProvider | None = None,
+    window: int | None = None,
     authority_digest: str = "",
     subdivision_stop_reasons: Mapping[str, str] | None = None,
 ) -> ReviewWorkPlan:
@@ -371,7 +377,6 @@ def plan_work(
     batches: list[WorkBatch] = []
     unprocessed: list[tuple[str, str]] = []
     unprocessed_diagnostics: list[PromptOverflowDetail] = []
-    current: tuple[WorkRequirement, ...] = ()
     failure_reason = "required-evidence-oversized"
     last_overflow: PromptContextOverflow | None = None
     planning_expired = False
@@ -386,15 +391,17 @@ def plan_work(
         )
         return WorkBatch(mode, candidates, selected)
 
-    def fits(candidates: tuple[WorkRequirement, ...]) -> bool:
+    def fits(batch: WorkBatch) -> bool:
         nonlocal failure_reason, last_overflow, planning_expired
         last_overflow = None
         if planning_expired:
             failure_reason = "planning-deadline-exceeded"
             return False
         failure_reason = "required-evidence-oversized"
-        batch = batch_for(candidates)
-        if mode == "reassessment" and len(candidates) > budgets.max_findings_per_batch:
+        if (
+            mode == "reassessment"
+            and len(batch.requirements) > budgets.max_findings_per_batch
+        ):
             return False
         if (
             utf8_size(batch.diff_context, label="batch evidence")
@@ -420,7 +427,23 @@ def plan_work(
         if not isinstance(request, ProviderRequest):
             raise ReviewInputError("work renderer must return a ProviderRequest")
         prompt = request.prompt + ("\n\n" + correction if correction else "")
-        return budgets.fits_prompt(prompt, output_tokens=request.max_output_tokens)
+        if not budgets.fits_prompt(prompt, output_tokens=request.max_output_tokens):
+            return False
+        if provider is not None:
+            native_ceiling, _ = budgets.effective_prompt_ceiling_bytes(
+                output_tokens=request.max_output_tokens
+            )
+            try:
+                pack_primary(
+                    provider,
+                    replace(request, prompt=prompt),
+                    window=min(native_ceiling, window)
+                    if window is not None
+                    else native_ceiling,
+                )
+            except RequestHeld:
+                return False
+        return True
 
     def _overflow_detail(
         item: WorkRequirement,
@@ -481,41 +504,45 @@ def plan_work(
             subdivision_stop_reason=stop_reason,
         )
 
-    def flush() -> None:
-        nonlocal current
-        if current:
-            if len(batches) < max_batches:
-                batches.append(batch_for(current))
-            else:
-                unprocessed.extend(
-                    (item.identity, "provider-call-budget") for item in current
+    def admit(
+        candidates: tuple[WorkRequirement, ...],
+    ) -> tuple[WorkBatch | None, str | None]:
+        # Validate each unit before allowing its evidence into a shared batch.
+        if len(candidates) == 1:
+            required = [records.get(key) for key in candidates[0].evidence_ids]
+            if any(record is None for record in required) or (
+                mode == "reassessment"
+                and (
+                    not bundle.enumeration_complete
+                    or any(
+                        record is not None and not record.complete
+                        for record in required
+                    )
                 )
-            current = ()
+            ):
+                return None, "required-evidence-missing"
+        batch = batch_for(candidates)
+        if not fits(batch):
+            return None, failure_reason
+        return batch, None
 
-    for item in items:
-        required = [records.get(key) for key in item.evidence_ids]
-        if any(record is None for record in required) or (
-            mode == "reassessment"
-            and (
-                not bundle.enumeration_complete
-                or any(
-                    record is not None and not record.complete for record in required
-                )
-            )
-        ):
-            unprocessed.append((item.identity, "required-evidence-missing"))
-            continue
-        if not fits((item,)):
-            unprocessed.append((item.identity, failure_reason))
-            if failure_reason == "mandatory-context-and-evidence-oversized":
+    for group, admitted, reason in plan_atomic_batches(
+        items, admit, standalone_required=True, live_budget=False
+    ):
+        if admitted is None:
+            assert reason is not None
+            item = group[0]
+            unprocessed.append((item.identity, reason))
+            if reason == "mandatory-context-and-evidence-oversized":
                 unprocessed_diagnostics.append(
-                    _overflow_detail(item, failure_reason, last_overflow)
+                    _overflow_detail(item, reason, last_overflow)
                 )
-            continue
-        if current and not fits(current + (item,)):
-            flush()
-        current += (item,)
-    flush()
+        elif len(batches) < max_batches:
+            batches.append(admitted)
+        else:
+            unprocessed.extend(
+                (item.identity, "provider-call-budget") for item in group
+            )
     return ReviewWorkPlan(
         mode,
         bundle,
@@ -537,6 +564,8 @@ def plan_continuation(
     budgets: EffectiveWorkBudget,
     render: Callable[[WorkBatch], object],
     correction: str = "",
+    provider: ReviewProvider | None = None,
+    window: int | None = None,
     deferred: dict[str, str] | None = None,
 ) -> ReviewWorkPlan:
     """Keep compatible receipts fixed and pack remaining work with plan_work."""
@@ -572,6 +601,8 @@ def plan_continuation(
         budgets=budgets,
         render=render,
         correction=correction,
+        provider=provider,
+        window=window,
         authority_digest=previous.authority_digest,
     )
     return ReviewWorkPlan(
@@ -896,51 +927,38 @@ def _pack_records(
     """
 
     chunks: list[ReviewChunk] = []
-    current: tuple[DiffFileRecord, ...] = ()
     overflow: list[DiffFileRecord] = []
     overflow_reason: str | None = None
-    chunk_budget_exhausted = False
 
-    def flush() -> None:
-        nonlocal current, chunk_budget_exhausted, overflow_reason
-        if not current:
-            return
-        if len(chunks) >= work_budget.max_chunks:
-            overflow_reason = overflow_reason or "provider-call-budget"
-            overflow.extend(current)
-            current = ()
-            chunk_budget_exhausted = True
-            return
-        chunks.append(
-            _chunk_from_records(len(chunks) + 1, current, changed_paths=changed_paths)
-        )
-        current = ()
-
-    for record in records:
-        if chunk_budget_exhausted:
-            overflow.append(record)
-            continue
-        pieces: tuple[DiffFileRecord, ...]
-        if _fits((), record, limits=limits):
-            pieces = (record,)
-        elif record.hunks and not record.binary:
-            pieces = tuple(_hunk_record(record, hunk) for hunk in record.hunks)
-            if any(not _fits((), piece, limits=limits) for piece in pieces):
-                overflow.append(record)
+    def atomic_records() -> Iterator[DiffFileRecord]:
+        for record in records:
+            if _fits((), record, limits=limits):
+                yield record
                 continue
-        else:
+            if record.hunks and not record.binary:
+                pieces = tuple(_hunk_record(record, hunk) for hunk in record.hunks)
+                if all(_fits((), piece, limits=limits) for piece in pieces):
+                    yield from pieces
+                    continue
             overflow.append(record)
-            continue
-        for piece in pieces:
-            if current and not _fits(current, piece, limits=limits):
-                flush()
-            if len(chunks) >= work_budget.max_chunks:
-                overflow_reason = "provider-call-budget"
-                overflow.append(piece)
-                chunk_budget_exhausted = True
-                break
-            current = current + (piece,)
-    flush()
+
+    def admit(group: tuple[DiffFileRecord, ...]) -> tuple[bool | None, str | None]:
+        if _fits(group[:-1], group[-1], limits=limits):
+            return True, None
+        return None, "diff-budget"
+
+    for group, admitted, _ in plan_atomic_batches(
+        atomic_records(), admit, live_budget=False
+    ):
+        if len(chunks) >= work_budget.max_chunks:
+            overflow_reason = "provider-call-budget"
+            overflow.extend(group)
+        elif admitted is None:
+            overflow.extend(group)
+        else:
+            chunks.append(
+                _chunk_from_records(len(chunks) + 1, group, changed_paths=changed_paths)
+            )
     return tuple(chunks), tuple(overflow), overflow_reason
 
 

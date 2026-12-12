@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from review_sensei.budgets import MAX_TOTAL_OUTPUT_BYTES, MAX_TOTAL_PROMPT_BYTES
 from review_sensei.decision_configuration import DecisionConfiguration
 from review_sensei.decision_execution import DecisionExecution
 from review_sensei.decision_provider import canonical
@@ -15,13 +16,20 @@ from review_sensei.errors import ReviewSenseiError
 from review_sensei.human_assessment import finding_instance_fingerprint
 from review_sensei.models import ReviewComment, ReviewResult
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
+from review_sensei.request_packing import (
+    PlannedRequest,
+    dispatch_decision,
+    pack_decision,
+    plan_atomic_batches,
+)
 from review_sensei.review_decision_contract import (
+    ReviewDecisionProvider,
     ReviewDecisionQuestion,
     ReviewDecisionRequest,
 )
 
 from .v6_exception_policy import verified_open_link_claims
-from .v6_finding_history import PriorFindingResolution
+from .v6_finding_history import PriorFinding, PriorFindingResolution
 
 if TYPE_CHECKING:
     from .v6_fresh_analysis import V6FreshAnalysisContext, V6PlannedBatch
@@ -64,6 +72,88 @@ def _current_excerpt(comment: ReviewComment, batches: Sequence[V6PlannedBatch]) 
     return ""
 
 
+def _association_batches(
+    context: V6FreshAnalysisContext,
+    comment: ReviewComment,
+    new_id: str,
+    excerpt: str,
+    witnesses: dict[str, str],
+    provider: ReviewDecisionProvider,
+    work: DecisionExecution,
+) -> Iterator[tuple[dict[str, PriorFinding], ReviewDecisionRequest, PlannedRequest]]:
+    def admit(
+        group: tuple[PriorFinding, ...],
+    ) -> tuple[
+        tuple[dict[str, PriorFinding], ReviewDecisionRequest, PlannedRequest] | None,
+        str | None,
+    ]:
+        if len(group) > _BATCH_SIZE:
+            return None, "comparison_count"
+        subjects = {f"old{j}": pf for j, pf in enumerate(group)}
+        state = {
+            "repository": f"{context.owner}/{context.repo}",
+            "pull_request": context.pull_request,
+            "head_sha": context.head_sha,
+            "new_finding": {
+                "id": new_id,
+                "path": comment.path,
+                "line": comment.line,
+                "claim": comment.body,
+                "current_code": excerpt,
+                "witnesses": witnesses,
+            },
+            "prior_findings": {
+                key: {
+                    "id": pf.fingerprint,
+                    "instance": pf.instance,
+                    "claim": pf.body,
+                    "path": pf.path,
+                    "line": pf.line,
+                    "thread_id": pf.thread_id,
+                    "prior_head_sha": pf.prior_head_sha,
+                }
+                for key, pf in subjects.items()
+            },
+        }
+        try:
+            request = ReviewDecisionRequest(
+                canonical(state),
+                tuple(
+                    ReviewDecisionQuestion(
+                        key,
+                        key,
+                        f"Do new_finding and {key} concern the same operation, failure condition and consequence? Select its code witness from new_finding.witnesses only if it demonstrates that shared failure. Select distinct_operations for different defects or uncertain otherwise.",
+                        (*witnesses, "distinct_operations", "uncertain"),
+                    )
+                    for key in subjects
+                ),
+                work.settings.provider or "",
+                work.settings.model or "",
+            )
+            packed = pack_decision(
+                provider,
+                request,
+                window=work.remaining_input_bytes(),
+                evidence_ids=tuple(pf.instance for pf in group),
+                require_wire=context.request_window_bytes is not None,
+            )
+        except (ReviewSenseiError, OSError, TypeError, ValueError):
+            return None, "comparison_unavailable"
+        return (subjects, request, packed), None
+
+    for _, admitted, _ in plan_atomic_batches(context.prior_findings, admit):
+        if (
+            work.calls >= work.settings.max_calls
+            or work.tracker.provider_calls >= work.total_call_limit
+            or work.remaining_seconds() <= 0
+        ):
+            break
+        # One unavailable candidate cannot establish uniqueness. The caller
+        # still requires comparisons against the full original inventory.
+        if admitted is not None:
+            yield admitted
+
+
 def assess_associations(
     context: V6FreshAnalysisContext,
     result: ReviewResult,
@@ -72,6 +162,9 @@ def assess_associations(
     remaining_calls: int,
     timeout_seconds: float,
     partial_link_only: bool = False,
+    tracker: ResourceBudgetTracker | None = None,
+    total_input_limit: int = MAX_TOTAL_PROMPT_BYTES,
+    total_output_limit: int = MAX_TOTAL_OUTPUT_BYTES,
 ) -> tuple[dict[str, PriorFindingResolution], int]:
     prior = context.prior_findings
     if not prior or not result.comments:
@@ -116,15 +209,22 @@ def assess_associations(
         return retained, 0
     if timeout_seconds < 0.001:
         return retained, 0
-    work = DecisionExecution(
-        ResourceBudgetTracker(
-            replace(
-                budget, timeout_ms=min(budget.timeout_ms, int(timeout_seconds * 1000))
-            )
-        ),
-        settings,
-        min(remaining_calls, budget.max_provider_calls),
+    tracker = tracker or ResourceBudgetTracker(
+        replace(budget, timeout_ms=min(budget.timeout_ms, int(timeout_seconds * 1000)))
     )
+    work = DecisionExecution(
+        tracker,
+        settings,
+        min(
+            tracker.provider_calls + remaining_calls, tracker.budget.max_provider_calls
+        ),
+        total_input_limit=total_input_limit,
+        total_output_limit=total_output_limit,
+    )
+    if context.request_window_bytes is not None:
+        work.tracker.request_window_bytes = tracker.input_window(
+            context.request_window_bytes
+        )
     previous = result.decision_pass or {}
     counters = {
         key: previous.get(key, 0)
@@ -179,57 +279,18 @@ def assess_associations(
         }
         if not witnesses:
             continue
-        for i in range(0, len(prior), _BATCH_SIZE):
-            if (
-                work.calls >= settings.max_calls
-                or work.tracker.provider_calls >= work.total_call_limit
-                or work.remaining_seconds() <= 0
-            ):
-                break
-            group = prior[i : i + _BATCH_SIZE]
-            subjects = {f"old{j}": pf for j, pf in enumerate(group)}
-            state = {
-                "repository": f"{context.owner}/{context.repo}",
-                "pull_request": context.pull_request,
-                "head_sha": context.head_sha,
-                "new_finding": {
-                    "id": new_id,
-                    "path": comment.path,
-                    "line": comment.line,
-                    "claim": comment.body,
-                    "current_code": excerpt,
-                    "witnesses": witnesses,
-                },
-                "prior_findings": {
-                    key: {
-                        "id": pf.fingerprint,
-                        "instance": pf.instance,
-                        "claim": pf.body,
-                        "path": pf.path,
-                        "line": pf.line,
-                        "thread_id": pf.thread_id,
-                        "prior_head_sha": pf.prior_head_sha,
-                    }
-                    for key, pf in subjects.items()
-                },
-            }
+        for subjects, request, packed in _association_batches(
+            context, comment, new_id, excerpt, witnesses, provider, work
+        ):
             before = work.calls
             try:
-                request = ReviewDecisionRequest(
-                    canonical(state),
-                    tuple(
-                        ReviewDecisionQuestion(
-                            key,
-                            key,
-                            f"Do new_finding and {key} concern the same operation, failure condition and consequence? Select its code witness from new_finding.witnesses only if it demonstrates that shared failure. Select distinct_operations for different defects or uncertain otherwise.",
-                            (*witnesses, "distinct_operations", "uncertain"),
-                        )
-                        for key in subjects
-                    ),
-                    settings.provider or "",
-                    settings.model,
+                response = dispatch_decision(
+                    provider,
+                    request,
+                    work,
+                    plan=packed,
+                    require_wire=context.request_window_bytes is not None,
                 )
-                response = provider.evaluate(request, work)
                 response.validate(request)
                 if (
                     work.calls != before + 1

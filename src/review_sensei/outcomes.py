@@ -15,10 +15,12 @@ import sys
 import time
 import unicodedata
 import uuid
+from _thread import LockType
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Lock
 from typing import Mapping
 
 from .broker_diagnostics import outcome_broker_diagnostic
@@ -58,7 +60,7 @@ DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS = 600_000
 DEFAULT_RESOURCE_BUDGET_MAX_PROMPT_BYTES = 1_048_576
 DEFAULT_RESOURCE_BUDGET_MAX_OUTPUT_BYTES = 1_048_576
 RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING = TOTAL_WORK_MAX_PROVIDER_CALLS_CEILING
-RESOURCE_BUDGET_TIMEOUT_MS_CEILING = 900_000
+RESOURCE_BUDGET_TIMEOUT_MS_CEILING = 1_800_000
 DEFAULT_RECOVERY_TTL_SECONDS = 6 * 60 * 60
 MAX_RECOVERY_TTL_SECONDS = 24 * 60 * 60
 PUBLIC_SCHEMA_VERSION = "1.0"
@@ -303,7 +305,7 @@ class ResourceBudget:
 
     Defaults are public ceilings, except that ``max_provider_calls`` (default
     8) and ``timeout_ms`` (default 600 seconds) may be raised to 64 calls and
-    900 seconds.  Direct construction validates
+    1,800 seconds.  Direct construction validates
     field types only; ``create(limits=...)`` is the fail-closed entry point that
     enforces both the public profile and the active ``ReviewLimits`` profile.
     Published result size is governed separately by ``ReviewLimits.max_result_bytes``.
@@ -914,8 +916,15 @@ class ResourceBudgetTracker:
 
     # A caller continuing unified discovery in the same execution can carry the
     # original per-stage planner allowances forward independently of dispatches.
+    # The legacy prompt counter remains available to callers and old receipts.
+    request_body_bytes: int | None = field(default=None, init=False)
     remaining_discovery_chunks: dict[str, int] | None = None
+    request_window_bytes: int | None = field(default=None, init=False)
+    dispatch_lock: LockType = field(
+        default_factory=Lock, init=False, repr=False, compare=False
+    )
     discovery_expansion_used: bool = field(default=False, init=False)
+    discovery_subdivision_remaining: int | None = field(default=None, init=False)
     # Unresolved response allowances share the same lifetime as observed bytes.
     response_bytes_reserved: int = field(default=0, init=False)
 
@@ -930,6 +939,13 @@ class ResourceBudgetTracker:
         # time down would grant a request more than the original allowance.
         elapsed = max(0.0, self.monotonic() - self.started)
         return max(0.0, self.budget.timeout_ms / 1000 - elapsed)
+
+    def input_window(self, ceiling: int | None = None) -> int:
+        """Only narrow the review-wide input window, never replenish a budget."""
+        limit = self.budget.max_prompt_bytes
+        if self.request_window_bytes is not None:
+            limit = min(limit, self.request_window_bytes)
+        return min(limit, ceiling) if ceiling is not None else limit
 
     @property
     def discovery_call_limit(self) -> int:
@@ -962,6 +978,22 @@ class ResourceBudgetTracker:
         self.record_prompt_attempt(prompt)
         self.record_provider_call()
         self.record_response(response_text)
+
+    @property
+    def charged_input_bytes(self) -> int:
+        return (
+            self.prompt_bytes
+            if self.request_body_bytes is None
+            else self.request_body_bytes
+        )
+
+    def record_packed_request(self, source_bytes: int, body_bytes: int | None) -> None:
+        if body_bytes is not None or self.request_body_bytes is not None:
+            self.request_body_bytes = self.charged_input_bytes + (
+                source_bytes if body_bytes is None else body_bytes
+            )
+        self.prompt_bytes += source_bytes
+        self.record_provider_call()
 
     def admit_transport_retry(self, retry_after_seconds: float | None) -> str | None:
         if self.transport_retries >= self.budget.max_retry_attempts:

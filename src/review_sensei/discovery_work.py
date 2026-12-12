@@ -63,6 +63,7 @@ from .planning import (
 )
 from .providers.base import ReviewProvider
 from .request_packing import has_primary_wire_encoder, probe_primary_wire
+from .review_decision_contract import strict_json
 from .review_decision_evidence import PinnedEvidenceExcerpt, original_head_range
 from .scope import (
     CONTEXT_REQUEST_INSTRUCTION,
@@ -88,6 +89,7 @@ class DiscoveryBatchOutput(_ValidatedStageOutput):
 
 
 PENDING_APPENDIX_RESERVE = 2048
+_MAX_SCOPE_REPAIR_CONTEXT_BYTES = 2048
 
 _TARGETED_OUTPUT_CORRECTION = """<review-output-correction>
 Return exactly one valid stage JSON object, without Markdown fences or prose.
@@ -105,6 +107,53 @@ evidence so the review stays incomplete. Do not omit an unresolved request or
 infer a clean result.
 Permitted literal changed paths (bounded list): {paths}
 </review-output-correction>"""
+
+_SCOPE_REPAIR_CONTEXT = """Keep at least the stated number of context requests.
+For every listed reference, keep each full path without a line selector and
+each exact head range with its path. Keep the kind if listed. This is existing
+host-validated scope metadata, not permission to read any other evidence.
+<scope-repair-obligations>
+{witness}
+</scope-repair-obligations>"""
+
+
+def _scope_repair_context(
+    validator: TargetedScopeValidator, batch_id: str
+) -> str | None:
+    witness = validator.repair_witness(batch_id)
+    if witness is None:
+        return ""
+    encoded = (
+        json.dumps(witness, sort_keys=True, separators=(",", ":"))
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+    )
+    context = _SCOPE_REPAIR_CONTEXT.format(witness=encoded)
+    return (
+        context
+        if len(context.encode("utf-8")) <= _MAX_SCOPE_REPAIR_CONTEXT_BYTES
+        else None
+    )
+
+
+def _decode_discovery_json(text: str) -> object:
+    """Unwrap only one complete JSON fence after charging the original response."""
+    content = text.strip(" \t\r\n")
+    if not content.startswith("```"):
+        return json.loads(text)
+    # Do not splitlines(): Unicode line separators can occur in JSON strings.
+    opening, _, remainder = content.partition("\n")
+    body, separator, closing = remainder.rpartition("\n")
+    if (
+        opening.removesuffix("\r") in {"```", "```json"}
+        and separator
+        and closing == "```"
+    ):
+        try:
+            return strict_json(body)
+        except ReviewInputError:
+            pass
+    raise ReviewFormatError("provider response was not valid JSON")
 
 
 def _initial_frame(
@@ -189,7 +238,7 @@ def _render_stage_request(
                 can_compact = len(corrected.encode("utf-8")) > prompt_ceiling
             return False
         if not budgets.primary_wire_admission:
-            return True
+            return len(corrected.encode("utf-8")) <= wire_limit
         allowed, encoded = probe_primary_wire(
             provider, prepare(corrected), window=wire_limit
         )
@@ -717,9 +766,33 @@ def discover(
     )
     skipped_applicable_stage = False
     hunk_record_digests = frozenset(request.discovery_hunk_record_digests)
+    parent_fragments = dict(request.discovery_hunk_fragments)
+    sources = [
+        (record, EvidenceRecord.from_diff_record(record, snapshot))
+        for record in records
+    ]
+    if len({whole.path for _, whole in sources}) != len(sources):
+        # A repeated file path can be subdivided only when the host
+        # authenticated every section as an original planned fragment.
+        authenticated = hunk_record_digests | parent_fragments.keys()
+        EvidenceBundle(
+            snapshot,
+            tuple(
+                replace(whole, provenance="discovery-hunk", supplied_complete=False)
+                if whole.patch_sha256 in authenticated
+                else whole
+                for _, whole in sources
+            ),
+            analysis.enumeration_complete,
+        )
     targeted = request.targeted_diff_evidence if allow_expansion else None
     allowed_paths = (
         set(targeted.by_path) if targeted is not None else set(analysis.changed_paths)
+    )
+    subdivision_allowance = (
+        SubdivisionAllowance()
+        if tracker.discovery_subdivision_remaining is None
+        else SubdivisionAllowance(tracker.discovery_subdivision_remaining)
     )
     for stage in service.stages:
         categories = tuple(
@@ -736,7 +809,6 @@ def discover(
                 actual_failure = True
             continue
         comment_stage = comment_stage or "comments" in stage.outputs
-        subdivision_allowance = SubdivisionAllowance()
         unadmitted_stop_reasons: dict[str, str] = {}
         stage_provider = service._provider_for_stage(stage, default=provider)
         if service.capabilities is not None:
@@ -832,9 +904,8 @@ def discover(
             is_bridge = targeted is not None and bool(requested)
             active_correction = _PROVIDER_OUTPUT_CORRECTION if is_bridge else correction
             active_suffix = (
-                "\nThis is the final context wave: omit context_requests, and report "
-                "findings only on the assigned reference path(s) (never on sibling "
-                "context diff paths).\n"
+                "\nThis is the final context wave: report findings only on the "
+                "assigned reference path(s) (never on sibling context diff paths).\n"
                 if is_bridge
                 else suffix
             )
@@ -885,7 +956,7 @@ def discover(
                 categories=categories,
                 provider=stage_provider,
                 budgets=budgets,
-                window=budgets.batch_prompt_bytes,
+                window=tracker.input_window(budgets.batch_prompt_bytes),
                 analysis=batch_analysis,
                 review_paths=review_paths,
                 coverage_mode=coverage_decision.mode,
@@ -906,8 +977,7 @@ def discover(
 
         evidence = []
         requirements = []
-        for record in records:
-            whole = EvidenceRecord.from_diff_record(record, snapshot)
+        for record, whole in sources:
             requirement = WorkRequirement(
                 "file:" + whole.path,
                 (whole.evidence_id,),
@@ -930,7 +1000,8 @@ def discover(
             # A host-authenticated section of a split file is hunk evidence even
             # when that section alone fits the whole-file probe.
             verified_hunk_section = (
-                bool(hunk_record_digests) and whole.patch_sha256 in hunk_record_digests
+                whole.patch_sha256 in hunk_record_digests
+                or whole.patch_sha256 in parent_fragments
             )
             if not record.hunks or (
                 probe.batches and not has_reviewed_hunks and not verified_hunk_section
@@ -949,6 +1020,7 @@ def discover(
                         EvidenceRecord.from_diff_record(part, snapshot),
                         provenance="discovery-hunk",
                         supplied_complete=False,
+                        fragment=parent_fragments.get(whole.patch_sha256),
                     )
 
                     def fragment_requirement(piece: EvidenceRecord) -> WorkRequirement:
@@ -993,7 +1065,11 @@ def discover(
                             admit=admit_fragment,
                             before_probe=check_deadline,
                             allowance=subdivision_allowance,
+                            parent_fragment=fragment.fragment,
                             unadmitted_reasons=unadmitted_stop_reasons,
+                        )
+                        tracker.discovery_subdivision_remaining = (
+                            subdivision_allowance.remaining
                         )
                     evidence.extend(parts)
                     requirements.extend(fragment_requirement(piece) for piece in parts)
@@ -1048,29 +1124,51 @@ def discover(
                 )
 
         def validate(
-            response: ProviderResponse, batch: WorkBatch
+            response: ProviderResponse,
+            batch: WorkBatch,
+            *,
+            live_response: bool = True,
+            final_scope_wave: bool = False,
         ) -> DiscoveryBatchOutput:
-            value = json.loads(response.text)
-            if not isinstance(value, dict) or not set(value) <= set(stage.outputs) | {
-                "context_requests"
-            }:
+            value = _decode_discovery_json(response.text)
+            if not isinstance(value, dict):
+                raise ReviewFormatError("provider response must be a JSON object")
+            fields_valid = set(value) <= set(stage.outputs) | {"context_requests"}
+            if not fields_valid and scope_validator is None:
                 raise ReviewFormatError("discovery output fields are invalid")
             raw = value.pop("context_requests", [])
             references = set(batch.paths)
-            scope = (
-                scope_validator.parse(raw, batch.batch_id, references)
-                if scope_validator is not None
-                else parse_context_requests(
+
+            def validate_output(
+                scope: tuple[ContextRequest, ...],
+            ) -> _ValidatedStageOutput:
+                # The final wave has no further scope to fund. Refuse before
+                # malformed findings can misclassify this as a format retry.
+                if final_scope_wave and scope:
+                    raise ReviewInputError("scope expansion wave exhausted")
+                if not fields_valid:
+                    raise ReviewFormatError("discovery output fields are invalid")
+                return service._validated_stage_output(
+                    json.dumps(value),
+                    stage=stage,
+                    analysis=analyze_diff(batch.diff_context, limits=request.limits),
+                    active_categories=categories,
+                    propose_learnings=request.propose_learnings,
+                )
+
+            if scope_validator is None:
+                scope = parse_context_requests(
                     raw, references=references, allowed_paths=allowed_paths
                 )
-            )
-            output = service._validated_stage_output(
-                json.dumps(value),
-                stage=stage,
-                analysis=analyze_diff(batch.diff_context, limits=request.limits),
-                active_categories=categories,
-                propose_learnings=request.propose_learnings,
-            )
+                output = validate_output(scope)
+            else:
+                scope, output = scope_validator.parse_with_output_validation(
+                    raw,
+                    batch.batch_id,
+                    references,
+                    validate_output,
+                    live_response=live_response,
+                )
             return DiscoveryBatchOutput(
                 output.summary, output.comments, output.proposals, scope
             )
@@ -1150,7 +1248,9 @@ def discover(
             recovery=recovery,
             encode_recovery=encode_output,
             decode_recovery=lambda value, batch: validate(
-                ProviderResponse(json.dumps(value), stage_provider.name), batch
+                ProviderResponse(json.dumps(value), stage_provider.name),
+                batch,
+                live_response=False,
             ),
             revalidate_cached=lambda value, batch: (
                 validate(
@@ -1158,10 +1258,16 @@ def discover(
                         json.dumps(encode_output(value)), stage_provider.name
                     ),
                     batch,
+                    live_response=False,
                 )
                 == value
             ),
             allow_mixed_scope_json_repair=targeted is not None,
+            correction_context=(
+                (lambda batch: _scope_repair_context(scope_validator, batch.batch_id))
+                if scope_validator is not None
+                else None
+            ),
             repairable_validation=lambda exc: (
                 isinstance(exc, (ReviewFormatError, json.JSONDecodeError))
                 or (targeted is not None and isinstance(exc, ScopeRequestDenied))
@@ -1407,11 +1513,17 @@ def discover(
                         )
 
                 def validate_bridge(
-                    response: ProviderResponse, batch: WorkBatch
+                    response: ProviderResponse,
+                    batch: WorkBatch,
+                    *,
+                    live_response: bool = True,
                 ) -> DiscoveryBatchOutput:
-                    output = validate(response, batch)
-                    if output.context_requests:
-                        raise ReviewInputError("scope expansion wave exhausted")
+                    output = validate(
+                        response,
+                        batch,
+                        live_response=live_response,
+                        final_scope_wave=True,
+                    )
                     if targeted is not None:
                         anchors = [
                             record
@@ -1459,7 +1571,9 @@ def discover(
                     recovery=recovery,
                     encode_recovery=encode_output,
                     decode_recovery=lambda value, batch: validate_bridge(
-                        ProviderResponse(json.dumps(value), stage_provider.name), batch
+                        ProviderResponse(json.dumps(value), stage_provider.name),
+                        batch,
+                        live_response=False,
                     ),
                     revalidate_cached=lambda value, batch: (
                         validate_bridge(
@@ -1467,6 +1581,7 @@ def discover(
                                 json.dumps(encode_output(value)), stage_provider.name
                             ),
                             batch,
+                            live_response=False,
                         )
                         == value
                     ),

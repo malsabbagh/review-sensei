@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import tempfile
@@ -82,11 +83,17 @@ from review_sensei.models import (
     ReviewComment,
     ReviewResult,
 )
-from review_sensei.outcomes import ResourceBudget, RunOutcome
+from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker, RunOutcome
+from review_sensei.providers.decision import OllamaDecisionProvider
+from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.review_decision_contract import (
     ReviewDecisionAnswer,
     ReviewDecisionRequest,
     ReviewDecisionResponse,
+)
+from tests.provider_common_flow_contract import (
+    assert_transport_admission,
+    ollama_recording_opener,
 )
 from tests.test_v6_finding_history import (
     APP_ID,
@@ -248,6 +255,68 @@ def _fence_verifier(proof_arg: WriterOwnershipProof) -> dict[str, Any]:
 class V6PriorFindingVerificationTests(unittest.TestCase):
     """Verify explicit diff-grounded verification and all fail-closed invariants."""
 
+    def test_current_window_splits_prior_claims_before_call_but_never_clears_without_proof(
+        self,
+    ):
+        prior = tuple(
+            _make_prior_finding(
+                path="src/flush.py",
+                line=120 + i,
+                symbol=f"flush_{i}",
+                body=f"Missing guard {i} for buffered values",
+            )
+            for i in range(2)
+        )
+        diff = (
+            "diff --git a/src/flush.py b/src/flush.py\n"
+            "--- a/src/flush.py\n+++ b/src/flush.py\n"
+            "@@ -1 +1 @@\n-old\n+assert len(items) <= max_items\n"
+        )
+        bodies = []
+
+        def opener(request, **kwargs):
+            assert_transport_admission(request)
+            bodies.append(request.data)
+            return io.BytesIO(
+                json.dumps(
+                    {"response": json.dumps({"head_sha": HEAD_A, "assessments": []})}
+                ).encode()
+            )
+
+        def run(claims, window, calls):
+            bodies.clear()
+            tracker = ResourceBudgetTracker(ResourceBudget.create(max_provider_calls=4))
+            tracker.request_window_bytes = window
+            verified, charged = verify_carried_forward_prior_findings(
+                head_sha=HEAD_A,
+                prior_head_sha=PRIOR_HEAD_SHA,
+                prior_findings=claims,
+                merged_result=_clean_complete_result(),
+                incremental_changed_paths=("src/flush.py",),
+                incremental_diff_text=diff,
+                provider=OllamaProvider(model="fixture", opener=opener),
+                model="fixture",
+                tracker=tracker,
+                remaining_provider_calls=calls,
+            )
+            self.assertEqual(verified, {})
+            self.assertEqual(charged, len(bodies))
+            self.assertEqual(tracker.charged_input_bytes, sum(map(len, bodies)))
+
+        run(prior[:1], 49_152, 2)
+        [first] = bodies
+        run(prior, len(first), 2)
+        self.assertEqual(len(bodies), 2)
+        for claim, body in zip(prior, bodies, strict=True):
+            self.assertLessEqual(len(body), len(first))
+            prompt = json.loads(body)["prompt"]
+            self.assertIn(claim.body, prompt)
+            self.assertIn(diff, prompt)
+        run(prior, len(first), 1)
+        self.assertEqual(bodies, [first])
+        run(prior, len(first) - 1, 2)
+        self.assertEqual(bodies, [])
+
     def test_same_file_cross_hunk_fix_verified_and_reconciled(self) -> None:
         prior = _make_prior_finding(
             path="src/flush.py",
@@ -268,7 +337,7 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             "     return list(items)\n"
         )
         excerpt = '+    if len(items) > max_items:\n+        raise ValueError("flush item limit exceeded")'
-        provider = _RecordingProvider(
+        scripted = _RecordingProvider(
             [
                 ProviderResponse(
                     text=json.dumps(
@@ -291,6 +360,9 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             ]
         )
 
+        provider = OllamaProvider(
+            model="gpt-4o-mini", opener=ollama_recording_opener(scripted.complete)
+        )
         merged = _clean_complete_result()
         verified_fps, calls_used = verify_carried_forward_prior_findings(
             head_sha=HEAD_A,
@@ -306,8 +378,8 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
 
         self.assertEqual(calls_used, 1)
         self.assertEqual(set(verified_fps), frozenset({prior.fingerprint}))
-        self.assertEqual(len(provider.requests), 1)
-        prompt = provider.requests[0].prompt
+        self.assertEqual(len(scripted.requests), 1)
+        prompt = scripted.requests[0].prompt
         self.assertIn("<untrusted-candidate-findings>", prompt)
         self.assertIn("</untrusted-candidate-findings>", prompt)
         self.assertIn("<untrusted-incremental-diff>", prompt)
@@ -2992,13 +3064,35 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
 
         # Both same-digest publications are distinct from the new finding; the
         # separate, uniquely matching original remains a valid target.
-        dp_dup = _StubDecisionProvider(
-            lambda q, req: (
-                _same_witness(q, req) if q.name == "old0" else "distinct_operations"
+        def decide(request, **_transport):
+            assert_transport_admission(request)
+            payload = json.loads(request.data)
+            choices = payload["format"]["properties"]
+            answers = {
+                key: next(
+                    choice for choice in prop["enum"] if choice.startswith("same_at_")
+                )
+                if key == "old0"
+                else "distinct_operations"
+                for key, prop in choices.items()
+            }
+            return io.BytesIO(
+                json.dumps(
+                    {
+                        "model": payload["model"],
+                        "done": True,
+                        "done_reason": "stop",
+                        "response": json.dumps(answers),
+                    }
+                ).encode()
             )
-        )
+
+        dp_dup = OllamaDecisionProvider(decision_cfg, opener=decide)
         res_dup, calls_dup = assess_associations(
-            _make_ctx((prior_unique, dup_a, dup_b), dp_dup),
+            replace(
+                _make_ctx((prior_unique, dup_a, dup_b), dp_dup),
+                request_window_bytes=49_152,
+            ),
             merged,
             {},
             remaining_calls=4,

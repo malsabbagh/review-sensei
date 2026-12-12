@@ -22,7 +22,7 @@ from ..decision_diagnostics import (
 from ..decision_execution import DecisionExecution
 from ..decision_provider import canonical
 from ..errors import ProviderError, ReviewInputError
-from ..request_packing import EncodedRequest
+from ..request_packing import EncodedRequest, consume_transport, decision_adapter
 from ..review_decision_contract import (
     PROBABILITY_TOLERANCE,
     ReviewDecisionAnswer,
@@ -117,11 +117,12 @@ class _DecisionHTTP:
                             label=f"decision {self.name}",
                         ),
                     ).open
+            data, timeout = consume_transport(encoded, timeout)
             try:
                 with opener(
                     Request(
                         encoded.endpoint,
-                        data=encoded.body,
+                        data=data,
                         headers=headers,
                         method="POST",
                     ),
@@ -196,6 +197,7 @@ class OllamaDecisionProvider(_DecisionHTTP):
             "options": {"temperature": 0, "num_predict": 1024},
         }
 
+    @decision_adapter
     def evaluate(
         self, request: ReviewDecisionRequest, execution: DecisionExecution
     ) -> ReviewDecisionResponse:
@@ -317,6 +319,7 @@ class _SystemOneDecisionProvider(_RemoteDecisionHTTP):
             **self._routing(),
         }
 
+    @decision_adapter
     def evaluate(
         self, request: ReviewDecisionRequest, execution: DecisionExecution
     ) -> ReviewDecisionResponse:
@@ -422,6 +425,7 @@ class OpenAIDecisionProvider(_RemoteDecisionHTTP):
             ],
         }
 
+    @decision_adapter
     def evaluate(
         self, request: ReviewDecisionRequest, execution: DecisionExecution
     ) -> ReviewDecisionResponse:

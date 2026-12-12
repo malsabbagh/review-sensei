@@ -14,11 +14,7 @@ import certifi
 from ..decision_provider import canonical
 from ..errors import ProviderError, ReviewInputError
 from ..models import ProviderRequest, ProviderResponse, ProviderTokenUsage
-from ..request_packing import (
-    EncodedRequest,
-    primary_transport_body,
-    primary_wire_adapter,
-)
+from ..request_packing import EncodedRequest, consume_transport, primary_adapter
 from ..review_decision_contract import strict_json
 from .transport import (
     DestinationBoundHTTPSHandler,
@@ -209,7 +205,7 @@ class GeminiProvider:
             output_limit,
         )
 
-    @primary_wire_adapter
+    @primary_adapter
     def complete(self, request: ProviderRequest) -> ProviderResponse:
         model = self._effective_model(request)
         timeout = bounded_transport_timeout(
@@ -218,9 +214,10 @@ class GeminiProvider:
         encoded = self._encode_request(request, model)
         output_limit = encoded.output_tokens
         assert output_limit is not None
+        body, timeout = consume_transport(encoded, timeout)
         raw = self._api.post(
             encoded.endpoint.removeprefix(GEMINI_BASE_URL + "/"),
-            primary_transport_body(encoded),
+            body,
             timeout,
             request.max_response_bytes,
         )

@@ -378,7 +378,7 @@ class HostedExceptionTests(unittest.TestCase):
 
         # A never-sent observation may legally lack a per-row diagnostic.
         # Rebuilding the aggregate must neither invalidate the receipt nor admit it.
-        def never_sent(packets, request, provider, work, records, selected):
+        def never_sent(packets, request, provider, work, records, selected, *, plan):
             for packet in packets:
                 record_dispatch(
                     records[packet["candidate_id"]], None, "never_sent", None
@@ -456,6 +456,120 @@ class HostedExceptionTests(unittest.TestCase):
         self.assertEqual(merged["unprocessed_reasons"], dp["unprocessed_reasons"])
         self.assertIsNone(merged["candidates"][0]["dispatch_reason"])
 
+    def _verify_saved_receipt(self, gh, kwargs, *, route):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        from review_sensei_github.v6_maintainer_commands import (
+            _build_next_state_record,
+            format_maintainer_state_comment,
+        )
+        from review_sensei_github.v6_pilot_runner import V6PilotRunConfig, V6PilotRunner
+        from review_sensei_github.v6_recovery_engine import (
+            RecoveryHold,
+            RecoveryRequest,
+        )
+        from review_sensei_github.v6_workflow_event import WorkflowOperation
+
+        from tests import test_v6_post_delivery as host
+
+        head = kwargs["head_sha"]
+        state = kwargs.get("maintainer_state") or host.V6MaintainerState(head_sha=head)
+        record, _ = _build_next_state_record(
+            previous_state=state,
+            operation_id="current-dispositions",
+            head_sha=head,
+            paused=False,
+            actor="maintainer",
+            updated_at="2026-12-12T00:00:00Z",
+        )
+        gh.comments.append(
+            {
+                "id": 99,
+                "body": format_maintainer_state_comment(record),
+                **host._app_meta(),
+            }
+        )
+        scope = {
+            k: kwargs[k] for k in ("owner", "repo", "repository_id", "pull_request")
+        }
+        event = host.GitHubEventKind.ISSUE_COMMENT
+        binding = kwargs["current_binding"]
+        config = V6PilotRunConfig(
+            **scope,
+            event=event,
+            head_sha=head,
+            operation_id="verify-saved-receipt",
+            workflow_operation=WorkflowOperation(
+                head,
+                "command",
+                Mock(),
+                command_body="@reviewsensei verify",
+                command_actor="maintainer",
+            ),
+        )
+        ownership = Mock()
+        grant = SimpleNamespace(to_ownership_proof=Mock(return_value=ownership))
+        request = RecoveryRequest(
+            **scope,
+            operation_id=config.operation_id,
+            ownership_proof=ownership,
+            event=event,
+            visibility=config.visibility,
+            granted_scopes=config.granted_scopes,
+        )
+        runner = V6PilotRunner(coordinator=Mock(), workflow_token_transport=Mock())
+        engine = Mock()
+        engine.recover_and_publish.return_value = RecoveryHold(
+            operation_id="verify-saved-receipt:verify",
+            blocker="fixture_intercepted_analysis",
+            missing_evidence=(),
+        )
+        native_before = list(gh.reviews)
+        out = runner._execute_maintainer_command(
+            config=config,
+            grant=grant,
+            dual_client=kwargs["dual_client"],
+            engine=engine,
+            request=request,
+            expected_app_id=host.APP_ID,
+            current_binding=binding,
+            configuration=kwargs["configuration"],
+            owner_comment_id=99,
+        )
+        # Routing may acknowledge the command, but the proof probe cannot
+        # publish a check, approve or enter the provider path itself.
+        self.assertEqual(gh.reviews, native_before)
+        self.assertEqual(gh.check_runs, [])
+        self.assertTrue(all(not t["isResolved"] for t in gh.threads))
+        if route == "fresh":
+            self.assertEqual(engine.recover_and_publish.call_count, 1, out[2:3])
+            selected = engine.recover_and_publish.call_args.args[0]
+            self.assertEqual(selected.operation_id, "verify-saved-receipt:verify")
+            self.assertFalse(selected.review_remaining)
+        else:
+            engine.recover_and_publish.assert_not_called()
+        if route == "hold":
+            self.assertEqual(out[7], ())
+            self.assertIsNotNone(out[2])
+        elif route == "reuse":
+            self.assertEqual(
+                tuple(out[7]), kwargs["recovery_outcome"].published_payloads
+            )
+            self.assertEqual(out[7][0]["review_status"], "partial")
+            self.assertEqual(out[7][0]["decision_pass"]["status"], "incomplete")
+            self.assertIn("Rechecking the recorded review", gh.comments[-1]["body"])
+            return {
+                **kwargs,
+                "event": event,
+                "recovery_outcome": None,
+                "effect_kind": "issue_reply",
+                "effect_endpoint_id": "issue_reply",
+                "review_published_payloads": out[7],
+                "maintainer_state": out[6],
+            }
+        return kwargs
+
     def test_confirmed_native_check_and_approval_use_the_same_view_of_current_proof(
         self,
     ):
@@ -486,6 +600,7 @@ class HostedExceptionTests(unittest.TestCase):
             "human_unanswered",
             "human_stale_reassessment",
             "human_wrong_instance",
+            "human_mixed_coverage",
             "human_missing_native_review",
             "reassessed_blocker",
             "same_head_retarget",
@@ -516,6 +631,22 @@ class HostedExceptionTests(unittest.TestCase):
                 )
                 if human or case == "reassessed_blocker":
                     self.assertEqual(result.review_status, "partial")
+                if case == "human_mixed_coverage":
+                    from review_sensei.coverage import CoverageManifest, FileCoverage
+
+                    result = replace(
+                        result,
+                        coverage=CoverageManifest(
+                            enumeration_complete=True,
+                            enumerated_paths=(claim.path, "fixture.bin"),
+                            files=(
+                                FileCoverage(claim.path, "reviewed"),
+                                FileCoverage(
+                                    "fixture.bin", "unsupported", reason="binary"
+                                ),
+                            ),
+                        ),
+                    )
                 recid, operation = 900, "result-test-operation"
 
                 class Repository(host._FakeGitHub):
@@ -569,6 +700,15 @@ class HostedExceptionTests(unittest.TestCase):
                         "hunk_ids": [hunk],
                     },
                 )
+                if case == "human_mixed_coverage":
+                    inv += (
+                        {
+                            "path": "fixture.bin",
+                            "status": "modified",
+                            "disposition": "binary",
+                            "hunk_ids": [],
+                        },
+                    )
                 plan = BatchPlanRecord(
                     "plan",
                     operation,
@@ -580,6 +720,7 @@ class HostedExceptionTests(unittest.TestCase):
                     "f" * 64,
                     64,
                     (batch.to_plan_dict(),),
+                    non_text_changes=inv[1:],
                 )
                 bind = {
                     "eligible": True,
@@ -743,6 +884,25 @@ class HostedExceptionTests(unittest.TestCase):
                     )
                 if case in {"missing_native_review", "human_missing_native_review"}:
                     gh.reviews.clear()
+                if case in {
+                    "human_reassessed",
+                    "human_unanswered",
+                    "human_stale_reassessment",
+                    "human_wrong_instance",
+                    "human_mixed_coverage",
+                    "human_missing_native_review",
+                }:
+                    kwargs = self._verify_saved_receipt(
+                        gh,
+                        kwargs,
+                        route=(
+                            "reuse"
+                            if case == "human_reassessed"
+                            else "hold"
+                            if case == "human_missing_native_review"
+                            else "fresh"
+                        ),
+                    )
                 out = host.run_v6_post_delivery(**kwargs)
                 if case in {
                     "witness",

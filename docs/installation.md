@@ -52,6 +52,44 @@ the receipt and the repository to `V6_NEW_INSTALL_ONBOARDING.activations` and
 verify the fence and drain. Compare the Actions run’s head SHA with the current
 PR head on GitHub, not with the installation activation.
 
+## Copy agent skills into another repository
+
+From a reviewed ReviewSensei source commit containing these skills, copy
+either complete folder into the target repository's agent skill directory.
+For an agent that discovers repository skills under `.agents/skills/`, the
+paths are:
+
+- Local CLI: copy `.agents/skills/local-reviewsensei/` to
+  `<target>/.agents/skills/local-reviewsensei/`.
+- GitHub App and Actions: copy `.agents/skills/github-reviewsensei/` to
+  `<target>/.agents/skills/github-reviewsensei/`. Keep its `references/`
+  directory alongside `SKILL.md`.
+
+Each folder works independently. Copying the GitHub skill does not copy the
+official V6 caller template or require installing the migration skill. Review
+rather than blindly overwrite any existing copy.
+Copying the folder only installs agent guidance; it does not install Python
+packages or a GitHub App, create workflows, set secrets, or run reviews. The
+pinned upstream links describe reviewed examples. Check the target's installed
+CLI version and resolved workflow commit before applying any example.
+
+## Manual setup for a complex V6 caller
+
+If an approved App installation does not produce a setup PR that fits your
+repository, obtain the [official V6 example](https://github.com/malsabbagh/review-sensei/blob/fbfb7e628b76a972d50f289207fb1f43bdce1010/.agents/skills/migrate-reviewsensei-v6/resources/review-sensei-review-v6.yml)
+directly from reviewed upstream ReviewSensei source, not from the copied skill
+folder. The pinned link is a reviewed example; compare it with the contract at
+the target's exact qualified workflow commit and use the matching upstream
+template. Prepare the caller in a normal setup PR. Keep the reusable call,
+trusted policy, same-repository
+non-draft guard, named secrets, and OIDC permissions. A manual caller does
+not install the App or bypass coordinator admission. Use only declared
+inputs; `with.hosted_runner` takes one trusted Linux runner label for the
+planner and hosted review, not a provider or a replacement for the local
+Ollama runner labels. See the
+[GitHub setup skill](../.agents/skills/github-reviewsensei/references/setup.md)
+for the exact checks, owner actions, and first-review smoke procedure.
+
 ## From npm (launcher)
 
 Node.js 22+ is required. The launcher introduced by this change is a thin, shell-free

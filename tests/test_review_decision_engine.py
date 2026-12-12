@@ -84,7 +84,10 @@ class ReviewFixture:
                         {
                             p["candidate_id"]: {
                                 "outcome": self.verification,
-                                "evidence_sha256": [e["sha256"] for e in p["evidence"]],
+                                "evidence_sha256": [
+                                    e if isinstance(e, str) else e["sha256"]
+                                    for e in p["evidence"][:1]
+                                ],
                             }
                             for p in packet["candidates"]
                         }
@@ -334,11 +337,16 @@ class ReviewDecisionEngineTests(unittest.TestCase):
             )
         self.assertIn("text", state["candidates"][3]["evidence"][0])
         [followup] = review.verification_requests
-        candidates = json.loads(followup.prompt)["candidates"]
+        verification = json.loads(followup.prompt)
+        candidates = verification["candidates"]
         checked = [p["candidate_id"] for p in candidates]
         self.assertEqual(checked, ["c0000", "c0001", "c0002", "c0003"])
         for packet in candidates[:3]:
-            self.assertEqual(packet["evidence"][0]["text"], shared_text)
+            self.assertEqual(packet["evidence"], [shared_hash])
+            self.assertEqual(
+                verification["shared_reviewed_diff_hunks"][path][shared_hash]["text"],
+                shared_text,
+            )
         self.assertEqual(run.result.decision_pass["calls"], 2)
         self.assertEqual(run.result.review_status, "complete")
         self.assertTrue(all(c.blocks_approval for c in run.result.comments))
@@ -600,7 +608,7 @@ class ReviewDecisionEngineTests(unittest.TestCase):
                                 raise ProviderError("synthetic unknown response")
                             return "x" * (maximum + 1)
 
-                        execution.execute(request.state, send)
+                        execution.execute(self.serialize_request(request), send)
                         raise AssertionError("oversized output must not be accepted")
 
                 expected_calls = 2 if unknown_first else 1
@@ -616,7 +624,7 @@ class ReviewDecisionEngineTests(unittest.TestCase):
                 receipt = run.result.decision_pass
                 self.assertEqual(receipt["calls"], expected_calls)
                 self.assertEqual(receipt["output_bytes"], 8193)
-                self.assertEqual(receipt["output_reserved"], expected_calls * 8192)
+                self.assertEqual(receipt["output_reserved"], expected_calls * 8192 + 1)
                 self.assertEqual(run.outcome.provider_calls, 1 + expected_calls)
                 self.assertEqual(
                     run.outcome.response_bytes, decision.before_response_bytes + 8193

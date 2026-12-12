@@ -140,23 +140,16 @@ class EffectiveModelContractTests(unittest.TestCase):
             service.context_cache_key(replace(self.request(), model="ignored"))
         )
 
-    def test_override_and_budget_wrapper_resolve_same_identity(self):
-        from review_sensei.service import _BudgetedProvider, _CallBudget
-
+    def test_override_resolves_the_same_identity_as_the_default_provider(self):
         default, override = _Provider("model-a"), _Provider("model-b")
         override.allow_model_override = False
         service = ReviewService(default)
         request = replace(self.request(), model="ignored")
-        wrapped = _BudgetedProvider(override, budget=_CallBudget(max_calls=3))
-        self.assertFalse(wrapped.allow_model_override)
         expected = ReviewService(override).context_cache_key(request)
         self.assertEqual(
             expected, service.context_cache_key(request, provider_override=override)
         )
-        self.assertEqual(
-            expected, service.context_cache_key(request, provider_override=wrapped)
-        )
-        run = service.run(request, current_key=expected, provider_override=wrapped)
+        run = service.run(request, current_key=expected, provider_override=override)
         self.assertEqual(run.outcome.status, "reviewed")
 
     def test_pure_helper_requires_known_model_and_exact_stage_bindings(self):

@@ -48,8 +48,10 @@ both opt-in CLI routes, up to 64, and raises the unified chunk cap to match.
 When Decision is enabled, the same setting derives its default call and time
 allowances within the original review budget. See [Decision budget defaults](review-decisions.md#shared-review-budget).
 `advanced.resources.review_deadline_seconds` sets the whole-review deadline, up
-to 900 seconds; planning counts against it. Adapter output limits and remaining deadline are tightened per request;
-adapter settings never expand. Total prompt/output accounting is separate from
+to 1,800 seconds; planning counts against it. Adapter output limits and remaining deadline are tightened per request;
+adapter settings never expand. Deploy a runner that supports the new ceiling
+before raising a GitHub repository's trusted policy above 900 seconds; older
+runners reject it. Total prompt/output accounting is separate from
 per-batch admission, GitHub transport and durable ledger capacity.
 
 Discovery prefers complete file records and may split oversized files into
@@ -167,6 +169,12 @@ within the original coordinates.
 An omitted request, a second denial or an unfunded follow-up leaves the batch
 incomplete and withholds approval. Set `advanced.context.targeted_diff_evidence`
 to `false` in the trusted configuration to use the original batch-local behavior.
+
+The final scope wave uses the original budget and cannot start another wave.
+A response that still requests valid additional context holds with scope exhaustion,
+even if its findings also have a format error. It does not get an extra
+format retry or a new scope witness. Format-only errors in that wave can
+still use the existing bounded correction.
 
 ### Hosted discovery prior findings
 

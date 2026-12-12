@@ -1,0 +1,137 @@
+name: Qualify ReviewSensei stable release
+
+on:
+  workflow_run:
+    workflows: ["Release", "Release review-sensei-github"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Immutable signed Python release tag (vX.Y.Z or github-vX.Y.Z)"
+        required: true
+        type: string
+      clean_pr:
+        description: "Ready clean synthetic canary PR number"
+        type: string
+      clean_run:
+        description: "Actions run ID for the clean canary"
+        type: string
+      required_pr:
+        description: "Ready required-fix synthetic canary PR number"
+        type: string
+      required_run:
+        description: "Actions run ID for the required-fix canary"
+        type: string
+      promoted:
+        description: "Verify the same release after moving v6-stable"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  qualify-published-pair:
+    if: >-
+      github.repository == 'malsabbagh/review-sensei' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        (github.event.workflow_run.path == '.github/workflows/release.yml' ||
+         github.event.workflow_run.path == '.github/workflows/release-github.yml')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Resolve and verify the immutable release source
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.event.workflow_run.head_branch }}
+          EVENT_SOURCE: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^(github-)?v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo '::error::Expected an immutable canonical release tag' >&2
+            exit 1
+          fi
+          repo="repos/malsabbagh/review-sensei"
+          ref=$(gh api "$repo/git/ref/tags/$RELEASE_TAG")
+          object=$(jq -er --arg tag "$RELEASE_TAG" 'select(.ref == ("refs/tags/" + $tag)) | .object | select(.type == "tag") | .sha' <<<"$ref")
+          [[ "$object" =~ ^[0-9a-f]{40}$ ]]
+          signed=$(gh api "$repo/git/tags/$object")
+          source=$(jq -er --arg tag "$RELEASE_TAG" --arg object "$object" 'select(.sha == $object and .tag == $tag and .verification.verified == true) | .object | select(.type == "commit") | .sha' <<<"$signed")
+          [[ "$source" =~ ^[0-9a-f]{40}$ ]]
+          [[ -z "$EVENT_SOURCE" || "$EVENT_SOURCE" == "$source" ]]
+          printf 'source=%s\n' "$source" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.release.outputs.source }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Verify and install only the exact published pair
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SOURCE: ${{ steps.release.outputs.source }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$RELEASE_SOURCE" ]]
+          bash scripts/install_v6_stable_runner.sh "$RELEASE_SOURCE" "$GITHUB_WORKSPACE" \
+            "$RUNNER_TEMP/stable-runtime" "$RUNNER_TEMP/stable-wheels"
+          "$RUNNER_TEMP/stable-runtime/bin/review-sensei-github" v6-run --help >/dev/null
+
+      - name: Qualify the installed release behavior
+        run: |
+          set -euo pipefail
+          receipt="$RUNNER_TEMP/stable-wheels/publication.json"
+          core=$(jq -er '.projects["review-sensei"].version' "$receipt")
+          github=$(jq -er '.projects["review-sensei-github"].version' "$receipt")
+          core_sha=$(jq -er --arg name "review_sensei-$core-py3-none-any.whl" '.projects["review-sensei"].artifacts[$name].sha256' "$receipt")
+          github_sha=$(jq -er --arg name "review_sensei_github-$github-py3-none-any.whl" '.projects["review-sensei-github"].artifacts[$name].sha256' "$receipt")
+          python scripts/qualify_published_cli.py --version "$core" --github-version "$github" \
+            --expected-wheel-sha256 "$core_sha" --expected-github-wheel-sha256 "$github_sha" \
+            --output "$RUNNER_TEMP/stable-installed"
+
+      - name: Verify both live canary PRs when evidence is supplied
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLEAN_PR: ${{ inputs.clean_pr }}
+          CLEAN_RUN: ${{ inputs.clean_run }}
+          REQUIRED_PR: ${{ inputs.required_pr }}
+          REQUIRED_RUN: ${{ inputs.required_run }}
+          PROMOTED: ${{ inputs.promoted }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$CLEAN_PR$CLEAN_RUN$REQUIRED_PR$REQUIRED_RUN" && "$PROMOTED" != "true" ]]; then
+            echo "Package preflight only. Stable promotion requires both live canary PRs."
+            exit 0
+          fi
+          for value in "$CLEAN_PR" "$CLEAN_RUN" "$REQUIRED_PR" "$REQUIRED_RUN"; do
+            if [[ ! "$value" =~ ^[1-9][0-9]*$ ]]; then
+              echo '::error::Live canary qualification requires both PR numbers and both run IDs' >&2
+              exit 1
+            fi
+          done
+          args=()
+          if [[ "$PROMOTED" == "true" ]]; then args+=(--promoted); fi
+          python scripts/qualify_v6_stable_canary.py \
+            --publication "$RUNNER_TEMP/stable-wheels/publication.json" \
+            --clean-pr "$CLEAN_PR" --clean-run "$CLEAN_RUN" \
+            --required-pr "$REQUIRED_PR" --required-run "$REQUIRED_RUN" \
+            "${args[@]}" | tee "$RUNNER_TEMP/stable-canary-proof.json"
+
+      - name: Retain exact package receipts and installed qualification
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stable-release-qualification-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/stable-wheels/publication.json
+            ${{ runner.temp }}/stable-installed/summary.json
+            ${{ runner.temp }}/stable-canary-proof.json
+          if-no-files-found: error
+          retention-days: 30

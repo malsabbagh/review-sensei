@@ -9,7 +9,7 @@ from review_sensei.coverage import (
     coverage_approval_state,
 )
 from review_sensei.diff import DiffFileRecord, analyze_diff
-from review_sensei.errors import ReviewFormatError, ReviewInputError
+from review_sensei.errors import ProviderError, ReviewInputError
 from review_sensei.evaluation import compare_chunked_against_baseline
 from review_sensei.models import (
     ProviderResponse,
@@ -497,28 +497,38 @@ class CoveragePlanningTests(unittest.TestCase):
         self.assertEqual(run.outcome.diagnostic, "no_validated_result")
         self.assertEqual(run.result.review_status, "incomplete")
 
-    def test_provider_budget_does_not_count_failed_attempts(self):
-        from review_sensei.service import _BudgetedProvider, _CallBudget
+    def test_provider_budget_charges_failed_dispatch_once(self):
+        from review_sensei.budgets import ReviewWorkBudgets
+        from review_sensei.execution import execute_call
+        from review_sensei.models import ProviderRequest
+        from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 
-        class FlakyProvider(FakeProvider):
+        class FailingProvider(FakeProvider):
             def complete(self, request):
                 self.requests.append(request)
-                if len(self.requests) == 1:
-                    raise ReviewInputError("transport failed")
-                return ProviderResponse(
-                    text='{"summary":"ok","comments":[]}',
-                    provider=self.name,
-                    model=self.model,
-                )
+                raise ProviderError("transport failed", transient=False)
 
-        provider = FlakyProvider([])
-        budget = _CallBudget(max_calls=1)
-        budgeted = _BudgetedProvider(provider, budget=budget)
-        with self.assertRaises(ReviewInputError):
-            budgeted.complete(None)
-        self.assertEqual(budget.calls, 1)
-        with self.assertRaises(ReviewFormatError):
-            budgeted.complete(None)
+        provider = FailingProvider([])
+        resource = ResourceBudget.create(max_provider_calls=1)
+        tracker = ResourceBudgetTracker(resource)
+        budgets = ReviewWorkBudgets(mode="unified").effective(
+            limits=ReviewLimits(), resource=resource, mode="reassessment"
+        )
+
+        def attempt():
+            return execute_call(
+                ProviderRequest(prompt="synthetic"),
+                provider=provider,
+                validate=lambda response: response.text,
+                tracker=tracker,
+                budgets=budgets,
+            )
+
+        self.assertEqual(attempt().diagnostic, "provider_failed")
+        self.assertEqual(tracker.provider_calls, 1)
+        self.assertIsNotNone(attempt().diagnostic)
+        self.assertEqual(tracker.provider_calls, 1)
+        self.assertEqual(len(provider.requests), 1)
 
     def test_provider_budget_stops_unbounded_calls(self):
         limits = ReviewLimits(max_diff_files=1)

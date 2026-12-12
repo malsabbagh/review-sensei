@@ -17,6 +17,7 @@ from typing import Any
 
 from review_sensei.errors import ReviewInputError
 from review_sensei.outcomes import ResourceBudgetTracker
+from review_sensei.request_packing import PlannedRequest, RequestHeld
 from review_sensei.unchanged_source import _excluded_path, _secret_like
 from review_sensei.validation import validate_repository_path
 
@@ -158,7 +159,10 @@ _READ = (
 
 
 def _pieces(
-    common: dict[str, Any], patches: Mapping[str, str], limit: int
+    common: dict[str, Any],
+    patches: Mapping[str, str],
+    limit: int,
+    size: Callable[[str], int],
 ) -> Iterator[tuple[str, str, str]]:
     for path, patch in patches.items():
         start = 0
@@ -181,12 +185,12 @@ def _pieces(
                 )
 
             lo, hi = 0, min(len(patch) - start, limit)
-            if len(render(hi)[1].encode()) <= limit:
+            if size(render(hi)[1]) <= limit:
                 lo = hi
             else:
                 while lo < hi:
                     mid = (lo + hi + 1) // 2
-                    if len(render(mid)[1].encode()) <= limit:
+                    if size(render(mid)[1]) <= limit:
                         lo = mid
                     else:
                         hi = mid - 1
@@ -206,11 +210,12 @@ def assess_group(
     reply: str,
     patches: Mapping[str, str],
     limit: int,
-    dispatch: Callable[[str, str], Mapping[str, Any]],
+    dispatch: Callable[[str, str, PlannedRequest | None], Mapping[str, Any]],
     available_calls: int,
     available_bytes: int,
     journal: PartJournal | None = None,
     tracker: ResourceBudgetTracker | None = None,
+    pack_request: Callable[[str], PlannedRequest] | None = None,
 ) -> Mapping[str, Any]:
     if journal is not None and tracker is None:
         raise refused()
@@ -227,27 +232,52 @@ def assess_group(
         "pending_findings": findings,
         "human_reply": reply,
     }
+
+    # Retain only selected attempts, never the binary-search probes. The
+    # restoration journal and transport must use the same admitted bytes.
+    plans: dict[str, PlannedRequest] = {}
+
+    def size(prompt: str, *, retain: bool = False) -> int:
+        if tracker is not None and tracker.remaining_seconds() <= 0:
+            raise _hold("deadline_exceeded")
+        if pack_request is None:
+            return len(prompt.encode())
+        try:
+            plan = pack_request(prompt)
+            if retain and plan.input_bytes <= limit:
+                plans[prompt] = plan
+            return plan.input_bytes
+        except RequestHeld as exc:
+            if exc.diagnostic != "prompt_budget":
+                raise
+            return limit + 1
+
     final = _REVIEW + _json({**common, "literal_patches": patches})
-    needs_parts = len(final.encode()) > limit
+    final_bytes = size(final, retain=True)
+    needs_parts = final_bytes > limit
     if needs_parts:
         final = _REVIEW + _json(
             {**common, "dictionary_patches": dictionary_patches(patches)}
         )
-        if len(final.encode()) > limit:
+        final_bytes = size(final, retain=True)
+        if final_bytes > limit:
             raise _hold("v6_reassessment_diff_does_not_fit")
     # Reserve the joint request before spending on any part. An invalid part
     # does not consume extra retries from this reservation.
     part_calls = available_calls - 1
-    part_bytes = available_bytes - len(final.encode())
+    part_bytes = available_bytes - final_bytes
     if part_calls < 0:
         raise _hold("provider_call_limit")
     if part_bytes < 0:
         raise _hold("prompt_budget")
     if needs_parts:
         parts: list[tuple[str, str, str]] = []
-        for identity, prompt, exact in _pieces(common, patches, limit):
+        for identity, prompt, exact in _pieces(common, patches, limit, size):
             part_calls -= 1
-            part_bytes -= len(prompt.encode())
+            measured = size(prompt, retain=True)
+            if measured > limit:
+                raise _hold("v6_reassessment_diff_does_not_fit")
+            part_bytes -= measured
             if part_calls < 0:
                 raise _hold("provider_call_limit")
             if part_bytes < 0:
@@ -256,12 +286,18 @@ def assess_group(
         skip = 0
         if journal is not None:
             assert tracker is not None
-            skip = journal.open(group, parts, final, tracker)
+            skip = journal.open(
+                group,
+                parts,
+                final,
+                tracker,
+                pack_request=plans.__getitem__ if pack_request is not None else None,
+            )
         for identity, prompt, exact in parts[skip:]:
             before = tracker.response_bytes if tracker is not None else 0
             if journal is not None:
                 journal.claim(identity)
-            checked = dispatch(prompt, "piece_sha256")
+            checked = dispatch(prompt, "piece_sha256", plans.get(prompt))
             excerpt = checked.get("read_excerpt")
             if (
                 set(checked)
@@ -286,7 +322,7 @@ def assess_group(
             journal.claim(group)
     elif journal is not None and journal.restoring:
         raise refused()
-    result = dispatch(final, "group_sha256")
+    result = dispatch(final, "group_sha256", plans.get(final))
     if result.get("group_sha256") != group:
         raise _hold("v6_reassessment_joint_unverified")
     return result

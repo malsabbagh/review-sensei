@@ -467,7 +467,7 @@ class HunkCheckpointTests(_Wave2BHarness):
     def test_upgrade_resumes_an_existing_whole_batch_plan(self):
         with patch(
             "review_sensei_github.v6_recovery_engine._checkpoint_context",
-            side_effect=lambda ledger, context: (context, None),
+            side_effect=lambda ledger, context, **_kw: (context, None),
         ):
             _, held = self._invoke_cli("pull_request")
         self.assertEqual(held["status"], "hold", held)

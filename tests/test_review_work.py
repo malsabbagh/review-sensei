@@ -19,12 +19,35 @@ from review_sensei.models import ProviderRequest, ProviderResponse, ReviewReques
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.planning import WorkRequirement, plan_work
 from review_sensei.reassessment_work import reassess, validate_work
+from review_sensei.request_packing import (
+    EncodedRequest,
+    consume_transport,
+    plan_atomic_batches,
+    primary_wire_adapter,
+)
 from review_sensei.service import ReviewService
 from review_sensei.stages import Stage
 from review_sensei.validation import ReviewLimits
 
 
 class ReviewWorkBudgetTests(unittest.TestCase):
+    def test_shared_planner_preserves_neighbours_and_rechecks_after_real_debit(self):
+        remaining = 5
+
+        def probe(group):
+            cost = sum(group)
+            return (cost, None) if cost <= remaining else (None, "held")
+
+        # An unavailable middle item cannot cost the adjacent work a call.
+        self.assertEqual(
+            list(plan_atomic_batches([3, 6, 2], probe)),
+            [((6,), None, "held"), ((3, 2), 5, None)],
+        )
+        batches = plan_atomic_batches([4, 3, 1], probe)
+        self.assertEqual(next(batches), ((4,), 4, None))
+        remaining -= 4
+        self.assertEqual(list(batches), [((3,), None, "held"), ((1,), 1, None)])
+
     def test_configuration_preserves_legacy_default_and_exposes_opt_in_targets(self):
         default = parse_configuration_text("schema: 1\n")
         self.assertEqual(default.advanced.review_work.mode, "legacy")
@@ -357,7 +380,8 @@ class SharedWorkTests(unittest.TestCase):
                     else ResourceBudgetTracker
                 )
                 tracker = tracker_type(budget, monotonic=lambda: now[0])
-                provider = Mock(name="fixture", model="fixture")
+                provider = Mock(spec=["name", "model", "complete"], model="fixture")
+                provider.name = "fixture"
                 provider.complete.return_value = ProviderResponse("{}", "fixture")
 
                 def validate(response):
@@ -442,6 +466,141 @@ class SharedWorkTests(unittest.TestCase):
                 )
                 self.assertFalse(run.completed)
                 self.assertEqual(run.pending_ids, ("0", "1"))
+
+    def test_correction_context_uses_original_per_request_and_aggregate_limits(self):
+        bundle, requirements, resource, budgets, render = self.fixture()
+
+        class Provider:
+            name = "fixture"
+            model = "fixture"
+            calls = 0
+
+            def complete(self, request):
+                self.calls += 1
+                return ProviderResponse("{}", self.name, self.model)
+
+        def invalid(*_args):
+            raise ReviewFormatError("synthetic stage format failure")
+
+        requested_correction = "Return strict JSON."
+        witness = "a" * 64
+        for per_request, aggregate in ((48, 1024), (1024, 80)):
+            with self.subTest(per_request=per_request, aggregate=aggregate):
+                effective = replace(budgets, max_total_prompt_bytes=aggregate)
+
+                def bounded_render(batch):
+                    return replace(render(batch), max_prompt_bytes=per_request)
+
+                plan = plan_work(
+                    "reassessment",
+                    bundle,
+                    requirements[:1],
+                    budgets=effective,
+                    render=bounded_render,
+                    correction=requested_correction,
+                )
+                provider = Provider()
+                tracker = ResourceBudgetTracker(resource)
+                with self.assertLogs("review_sensei.execution"):
+                    result = execute_plan(
+                        plan,
+                        provider=provider,
+                        render=bounded_render,
+                        validate=invalid,
+                        tracker=tracker,
+                        budgets=effective,
+                        correction=requested_correction,
+                        correction_context=lambda _batch: witness,
+                    )
+                self.assertEqual(result.pending, (("0", "prompt_budget"),))
+                self.assertEqual(provider.calls, 1)
+                self.assertEqual(tracker.provider_calls, 1)
+                self.assertEqual(tracker.structural_retries, 0)
+
+    def test_correction_context_checks_wire_bytes_before_charging_retry(self):
+        _, _, resource, budgets, _ = self.fixture()
+
+        class Provider:
+            name = "fixture"
+            model = "fixture"
+
+            def __init__(self):
+                self.bodies = []
+
+            def encode_request(self, request):
+                return EncodedRequest(
+                    self.name,
+                    self.model,
+                    "https://fixture.example/api",
+                    json.dumps({"prompt": request.prompt}).encode("utf-8"),
+                )
+
+            @primary_wire_adapter
+            def complete(self, request):
+                self.bodies.append(
+                    consume_transport(self.encode_request(request), 60)[0]
+                )
+                return ProviderResponse("{}", self.name, self.model)
+
+        def invalid(_response):
+            raise ReviewFormatError("synthetic stage format failure")
+
+        provider = Provider()
+        request = ProviderRequest(prompt="Review this.", max_prompt_bytes=80)
+        correction = "Return JSON."
+        witness = "Δ" * 21
+        corrected = replace(
+            request, prompt=f"{request.prompt}\n\n{correction}\n\n{witness}"
+        )
+        self.assertLess(len(corrected.prompt.encode("utf-8")), request.max_prompt_bytes)
+        self.assertGreater(
+            len(provider.encode_request(corrected).body), request.max_prompt_bytes
+        )
+        tracker = ResourceBudgetTracker(resource)
+        with self.assertLogs("review_sensei.execution") as logs:
+            result = execute_call(
+                request,
+                provider=provider,
+                validate=invalid,
+                tracker=tracker,
+                budgets=replace(budgets, primary_wire_admission=True),
+                correction=correction,
+                correction_context=lambda: witness,
+            )
+        self.assertEqual(result.diagnostic, "prompt_budget")
+        self.assertEqual(provider.bodies, [provider.encode_request(request).body])
+        self.assertEqual(tracker.provider_calls, 1)
+        self.assertEqual(tracker.structural_retries, 0)
+        self.assertIn('"retrying":false', str(logs.output))
+
+    def test_correction_respects_shared_route_even_without_extra_context(self):
+        _, _, resource, budgets, _ = self.fixture()
+
+        class Provider:
+            name = "fixture"
+            model = "fixture"
+
+            def complete(self, request):
+                return ProviderResponse("{}", self.name, self.model)
+
+        def invalid(_response):
+            raise ReviewFormatError("synthetic stage format failure")
+
+        tracker = ResourceBudgetTracker(resource)
+        tracker.request_window_bytes = 20
+        with self.assertLogs("review_sensei.execution") as logs:
+            result = execute_call(
+                ProviderRequest(prompt="Review this.", max_prompt_bytes=100),
+                provider=Provider(),
+                validate=invalid,
+                tracker=tracker,
+                budgets=budgets,
+                correction="Return JSON.",
+            )
+        self.assertEqual(result.diagnostic, "prompt_budget")
+        self.assertEqual(tracker.provider_calls, 1)
+        self.assertEqual(tracker.structural_retries, 0)
+        self.assertIn('"retrying":false', str(logs.output))
 
     def fixture(self):
         snapshot = EvidenceSnapshot(base_sha="a" * 40, head_sha="b" * 40)
@@ -1264,11 +1423,114 @@ class InvalidProviderOutputDiagnosticTests(unittest.TestCase):
                 records.append(json.loads(line[idx + len(prefix) :]))
         return records
 
+    @staticmethod
+    def _run_discovery(text: str, *, budget: ResourceBudget | None = None):
+        class Provider:
+            name = "fixture"
+            model = "fixture"
+
+            def complete(self, request: ProviderRequest) -> ProviderResponse:
+                return ProviderResponse(text, self.name, self.model)
+
+        snapshot = EvidenceSnapshot(base_sha="a" * 40, head_sha="b" * 40)
+        record = EvidenceRecord(
+            "src/app.py", "@@ -1 +1,2 @@\n keep\n+return value", snapshot
+        )
+        service = ReviewService(
+            Provider(), work_budgets=ReviewWorkBudgets(mode="unified")
+        )
+        return service.run(ReviewRequest(diff=record.diff), budget=budget)
+
+    def test_unified_discovery_accepts_only_a_complete_json_fence(self):
+        payload = json.dumps(
+            {
+                "summary": "Checked.",
+                "comments": [
+                    {
+                        "path": "src/app.py",
+                        "line": 2,
+                        "body": "Preserve Ω and \u2028 here.",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        )
+        for opener, newline in (("```json", "\n"), ("```", "\r\n")):
+            with self.subTest(opener=opener):
+                text = newline.join((opener, payload, "```"))
+                with self.assertNoLogs("review_sensei.execution", level="WARNING"):
+                    run = self._run_discovery(text)
+                self.assertEqual(run.outcome.status, "reviewed")
+                self.assertEqual(run.outcome.provider_calls, 1)
+                self.assertEqual(run.outcome.structural_retries, 0)
+                self.assertEqual(run.outcome.response_bytes, len(text.encode()))
+                self.assertEqual(
+                    [c.body for c in run.result.comments],
+                    ["Preserve Ω and \u2028 here."],
+                )
+
+    def test_discovery_counts_the_fence_against_response_limit(self):
+        text = '```json\n{"summary":"Checked.","comments":[]}\n```'
+        with self.assertLogs("review_sensei.execution") as logs:
+            run = self._run_discovery(
+                text,
+                budget=ResourceBudget.create(max_output_bytes=len(text.encode()) - 1),
+            )
+        self.assertEqual(run.outcome.status, "partial")
+        self.assertEqual(run.outcome.provider_calls, 1)
+        self.assertEqual(run.outcome.response_bytes, len(text.encode()))
+        self.assertIn('"reason":"response_oversized"', str(logs.output))
+
+    def test_discovery_fences_do_not_bypass_json_or_stage_validation(self):
+        data = '{"summary":"SYNTHETIC_MARKER","comments":[]}'
+        fenced = f"```json\n{data}\n```"
+        for text, reason in (
+            (f"```json\n{data}", "json_decode_fenced"),
+            (f"```text\n{data}\n```", "json_decode_fenced"),
+            (f"```json extra\n{data}\n```", "json_decode_fenced"),
+            (f"{fenced}\ntrailer", "json_decode_fenced"),
+            (f"prose\n{fenced}", "json_decode_error"),
+            (f"{fenced}\n{fenced}", "json_decode_fenced"),
+            (f"```json\n{data}{data}\n```", "json_decode_fenced"),
+            (f"```json\n[{data}]\n```", "non_object_json"),
+            ('```json\n{"summary":"x","summary":"y"}\n```', "json_decode_fenced"),
+            ('```json\n{"summary":NaN}\n```', "json_decode_fenced"),
+            (
+                '```json\n{"summary":"SYNTHETIC_MARKER","extra":true}\n```',
+                "unexpected_top_level_fields",
+            ),
+            (
+                '```json\n{"summary":"SYNTHETIC_MARKER","comments":{}}\n```',
+                "comments_not_array",
+            ),
+            (
+                '```json\n{"summary":"SYNTHETIC_MARKER","context_requests":{}}\n```',
+                "scope_request_array_invalid",
+            ),
+        ):
+            with self.subTest(reason=reason, text=text):
+                with self.assertLogs(
+                    "review_sensei.execution", level="WARNING"
+                ) as logs:
+                    run = self._run_discovery(text)
+                self.assertEqual(run.outcome.status, "partial")
+                self.assertFalse(run.result.coverage.fully_reviewed)
+                self.assertNotIn("SYNTHETIC_MARKER", str(logs.output))
+                records = self._parse_diagnostic_logs(logs.output)
+                self.assertEqual(
+                    [r["reason"] for r in records],
+                    [reason] * run.outcome.provider_calls,
+                )
+                self.assertEqual(
+                    run.outcome.provider_calls,
+                    1 if reason == "scope_request_array_invalid" else 2,
+                )
+
     def test_discovery_logs_sanitized_retry_and_terminal_validation_reasons(self):
         snapshot = EvidenceSnapshot(base_sha="a" * 40, head_sha="b" * 40)
         record = EvidenceRecord("src/a.py", "@@ -1 +1 @@\n-old\n+new", snapshot)
         fenced_payload = (
-            '```json\n{"summary":"SYNTHETIC_FENCED_MARKER","comments":[]}\n```'
+            '```json\n{"summary":"SYNTHETIC_FENCED_MARKER","comments":[],}\n```'
         )
         file_line_zero_payload = json.dumps(
             {

@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -28,6 +29,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from html import unescape
 from pathlib import Path
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -35,8 +37,18 @@ README = ROOT / "README.md"
 INSTALLATION = ROOT / "docs" / "installation.md"
 PUBLIC_CONTRACTS = ROOT / "docs" / "public-contracts.md"
 GETTING_STARTED = ROOT / "docs" / "site" / "getting-started" / "index.html"
+AGENT_SKILLS = ROOT / ".agents" / "skills"
+LOCAL_SKILL = AGENT_SKILLS / "local-reviewsensei" / "SKILL.md"
+GITHUB_SETUP = AGENT_SKILLS / "github-reviewsensei" / "references" / "setup.md"
+GITHUB_COMMANDS = AGENT_SKILLS / "github-reviewsensei" / "references" / "commands.md"
+CANONICAL_V6_CALLER = (
+    AGENT_SKILLS
+    / "migrate-reviewsensei-v6"
+    / "resources"
+    / "review-sensei-review-v6.yml"
+)
 
-FENCE = re.compile(r"^```([A-Za-z0-9_-]*)\s*$")
+FENCE = re.compile(r"^ {0,3}```([A-Za-z0-9_-]*)\s*$")
 COMMAND_BLOCK = re.compile(r'<pre class="command"[^>]*>(.*?)</pre>', re.DOTALL)
 REVIEW_SENSEI_LINE = "review-sensei "
 
@@ -70,10 +82,17 @@ PLACEHOLDERS = {
 }
 
 
-def _fenced_blocks(path: Path, tag: str):
-    """Yield the bodies of fenced code blocks tagged ``tag``."""
+def _fenced_blocks(path: Path, tag: str, *, section: str | None = None):
+    """Yield fenced blocks of the requested language, optionally in one section."""
 
     lines = path.read_text(encoding="utf-8").splitlines()
+    if section is not None:
+        start = lines.index(f"## {section}") + 1
+        end = next(
+            (i for i in range(start, len(lines)) if lines[i].startswith("## ")),
+            len(lines),
+        )
+        lines = lines[start:end]
     index = 0
     while index < len(lines):
         match = FENCE.match(lines[index])
@@ -123,7 +142,7 @@ def _documented_commands(path: Path, blocks):
 def _documented_command_lines():
     """Every documented ``review-sensei`` invocation, by source document."""
 
-    for path in (README, INSTALLATION, PUBLIC_CONTRACTS):
+    for path in (README, INSTALLATION, PUBLIC_CONTRACTS, LOCAL_SKILL, GITHUB_SETUP):
         for command in _documented_commands(path, _fenced_blocks(path, "bash")):
             yield path, command
     for command in _documented_commands(
@@ -135,7 +154,7 @@ def _documented_command_lines():
 def _configuration_snippets():
     """Yield (document path, snippet text) for every configuration snippet."""
 
-    for path in (README, INSTALLATION):
+    for path in (README, INSTALLATION, GITHUB_SETUP):
         for body in _fenced_blocks(path, "yaml"):
             yield path, body
     for body in _command_blocks(GETTING_STARTED):
@@ -166,7 +185,13 @@ def _installed_cli():
 
 
 def _documented_command_environment() -> dict[str, str]:
-    environment = dict(os.environ)
+    # Test the documented defaults, not a machine's configured routes or credentials.
+    provider_prefixes = ("REVIEWSENSEI_", "OLLAMA_", "OPENROUTER_", "OPENAI_")
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(provider_prefixes)
+    }
     source_root = os.pathsep.join(
         (
             str(ROOT / "src"),
@@ -248,6 +273,17 @@ class DocumentedConfigurationSnippetTests(unittest.TestCase):
                     if stripped.startswith("reviews:"):
                         declared = stripped.split(":", 1)[1].split("#", 1)[0].strip()
                         self.assertEqual(configuration.github.reviews, declared)
+
+    def test_documented_first_review_policies_do_not_publish(self) -> None:
+        policies = list(
+            _fenced_blocks(
+                GITHUB_SETUP, "yaml", section="Example read-only first-review policies"
+            )
+        )
+        self.assertTrue(policies, "no first-review policies were extracted")
+        for snippet in policies:
+            with self.subTest(policy=snippet):
+                self.assertFalse(_load_snippet(snippet).github.writes)
 
     def test_configuration_snippet_assertions_are_exercised(self) -> None:
         """Guard the extractor: the checked snippets must carry real fields."""
@@ -368,6 +404,169 @@ class DocumentedCommandExecutionTests(unittest.TestCase):
             patch = (directory / "pr.patch").read_text(encoding="utf-8")
             self.assertIn("diff --git", patch)
             self.assertIn("+head", patch)
+
+
+class DocumentedV6SkillTests(unittest.TestCase):
+    def test_each_review_skill_is_usable_as_an_independent_copy(self) -> None:
+        pinned_upstream = re.compile(
+            r"\Ahttps://github\.com/malsabbagh/review-sensei/blob/"
+            r"[0-9a-f]{40}/[^?#]+(?:#[a-z0-9-]+)?\Z"
+        )
+        links_in_markdown = re.compile(r"\[[^]\r\n]+\]\(([^)\s]+)\)")
+        for name in ("local-reviewsensei", "github-reviewsensei"):
+            with self.subTest(skill=name), tempfile.TemporaryDirectory() as tmp:
+                # No upstream docs, other skills, or editable config in this repo.
+                skill = Path(tmp) / "customer-repo" / ".agents" / "skills" / name
+                shutil.copytree(AGENT_SKILLS / name, skill)
+                pinned_links = []
+                for doc in sorted(skill.rglob("*.md")):
+                    for link in links_in_markdown.findall(
+                        doc.read_text(encoding="utf-8")
+                    ):
+                        with self.subTest(doc=str(doc.relative_to(skill)), link=link):
+                            parsed = urlsplit(link)
+                            if parsed.scheme or parsed.netloc:
+                                if link != "https://github.com/apps/reviewsensei":
+                                    self.assertRegex(link, pinned_upstream)
+                                    pinned_links.append(link)
+                                continue
+                            target = (
+                                (doc.parent / parsed.path).resolve()
+                                if parsed.path
+                                else doc
+                            )
+                            self.assertTrue(
+                                target.is_relative_to(skill.resolve()),
+                                f"link escapes the independently installed skill: {link}",
+                            )
+                            self.assertTrue(
+                                target.is_file(), f"missing copied reference: {link}"
+                            )
+                self.assertTrue(pinned_links, "missing versioned upstream reference")
+                if name == "github-reviewsensei":
+                    self.assertTrue(
+                        any(
+                            link.endswith("/review-sensei-review-v6.yml")
+                            for link in pinned_links
+                        ),
+                        "missing canonical caller reference",
+                    )
+
+    def test_installation_and_portable_skill_link_to_same_upstream_caller(self) -> None:
+        resource = re.escape(CANONICAL_V6_CALLER.relative_to(ROOT).as_posix())
+        reference = re.compile(
+            rf"https://github\.com/malsabbagh/review-sensei/blob/[0-9a-f]{{40}}/{resource}"
+        )
+        links = [
+            reference.findall(path.read_text(encoding="utf-8"))
+            for path in (INSTALLATION, GITHUB_SETUP)
+        ]
+        self.assertEqual(len(links[0]), 1)
+        self.assertEqual(links[1], links[0])
+
+    def test_setup_examples_inspect_the_canonical_caller_without_mutating_it(self):
+        examples = [
+            shlex.split(line.strip())[1:]
+            for block in _fenced_blocks(GITHUB_SETUP, "bash")
+            for line in block.splitlines()
+            if line.strip().startswith("review-sensei-github setup ")
+        ]
+        self.assertTrue(any("--check" in arguments for arguments in examples))
+        self.assertTrue(any("--diff" in arguments for arguments in examples))
+        original = CANONICAL_V6_CALLER.read_bytes()
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            path = directory / ".github" / "workflows" / "review-sensei-review.yml"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(original)
+            for arguments in examples:
+                with self.subTest(arguments=arguments):
+                    self.assertNotIn("--write", arguments)
+                    self.assertNotIn("--migrate", arguments)
+                    self.assertEqual(arguments.count("--public-workflow-tag"), 1)
+                    tag = arguments.index("--public-workflow-tag") + 1
+                    self.assertEqual(arguments[tag], "v6")
+                    result = subprocess.run(
+                        [sys.executable, "-m", "review_sensei_github", *arguments],
+                        cwd=directory,
+                        env=_documented_command_environment(),
+                        capture_output=True,
+                        text=True,
+                        timeout=120,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    if "--check" in arguments:
+                        report = json.loads(result.stdout)
+                        self.assertTrue(report["is_current"])
+                        self.assertEqual(report["contract_version"], "v6")
+                    self.assertEqual(path.read_bytes(), original)
+
+    def test_comment_examples_route_to_current_v6_operations(self):
+        from review_sensei_github.trigger import (
+            issue_comment_requests_remaining,
+            issue_comment_requests_rescan,
+            resolve_issue_comment,
+        )
+        from review_sensei_github.v6_reassessment_target import V6ReassessmentTarget
+
+        from review_sensei.disposition import parse_maintainer_command
+
+        actor = "example-maintainer"
+        head = "0123456789abcdef0123456789abcdef01234567"
+        pull = {
+            "number": 42,
+            "head": {"sha": head, "ref": "feature"},
+            "base": {"sha": "a" * 40, "ref": "main"},
+        }
+        examples = re.findall(
+            r"`(@reviewsensei [^`\n]+)`", GITHUB_COMMANDS.read_text(encoding="utf-8")
+        )
+        expected_operations = {
+            "@reviewsensei review status": ("command", "status"),
+            "@reviewsensei verify": ("command", "verify"),
+            f"@reviewsensei rescan commit {head}": ("review", "rescan"),
+            f"@reviewsensei review remaining commit {head}": ("review", "remaining"),
+            "@reviewsensei review pause": ("command", "pause"),
+            "@reviewsensei review continue": ("command", "continue"),
+            "@reviewsensei override RS-ABC123 acceptable risk": (
+                "command",
+                "accept-risk",
+            ),
+        }
+        self.assertEqual(set(examples), set(expected_operations))
+        for comment, (operation, action) in expected_operations.items():
+            with self.subTest(comment=comment):
+                route = resolve_issue_comment(comment, pull)
+                self.assertEqual((route.operation, route.head_sha), (operation, head))
+                self.assertEqual(
+                    issue_comment_requests_rescan(comment), action == "rescan"
+                )
+                self.assertEqual(
+                    issue_comment_requests_remaining(comment), action == "remaining"
+                )
+                if operation == "review":
+                    moved = {**pull, "head": {**pull["head"], "sha": "b" * 40}}
+                    with self.assertRaisesRegex(ValueError, "does not match"):
+                        resolve_issue_comment(comment, moved)
+                else:
+                    parsed = parse_maintainer_command(
+                        comment, actor=actor, head_sha=head
+                    )
+                    self.assertIsNotNone(parsed)
+                    assert parsed is not None
+                    self.assertEqual((parsed.action, parsed.head_sha), (action, head))
+        cases = [
+            block
+            for block in _fenced_blocks(GITHUB_COMMANDS, "text")
+            if block.startswith("@reviewsensei reassess finding ")
+        ]
+        self.assertEqual(len(cases), 1)
+        parsed_target = V6ReassessmentTarget.parse(cases[0])
+        self.assertIsNotNone(parsed_target)
+        assert parsed_target is not None
+        target, evidence = parsed_target
+        self.assertEqual(target.head_sha, head)
+        self.assertTrue(evidence.strip())
 
 
 if __name__ == "__main__":

@@ -13,11 +13,23 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from qualify_published_cli import (
+    CALLED_SOURCE,
     HOSTED_MANIFEST,
+    SIGNED_V6_BASELINE,
     exact_version,
     hosted_version,
     qualify_installed,
 )
+
+# This append-only compatibility catalog selects an independent test oracle.
+# It does not admit a commit to a channel or change how its wheels are built.
+# The verified v6 tag object c0d4110ce8d4241e4d82e3c8343309f3f95365d5
+# peeled to this source before the profile marker existed.
+SIGNED_V6_BASELINE_SOURCE_SHA = "fbfb7e628b76a972d50f289207fb1f43bdce1010"
+REVIEW_RESOURCE_PROFILE = "tests/published_cli/source-resource-profile.txt"
+REVIEW_RESOURCE_PROFILE_BLOBS = {
+    "9ec5ce6672b620e2984a55d2829b02b1f16a7257": CALLED_SOURCE,
+}
 
 
 @dataclass(frozen=True)
@@ -32,6 +44,44 @@ class WorkflowSource:
     @property
     def git(self):
         return ["git", "--no-replace-objects", "-C", str(self.checkout)]
+
+    def _require_selected_checkout(self, env):
+        head = subprocess.check_output(
+            [*self.git, "rev-parse", "--verify", "HEAD^{commit}"],
+            env=env,
+            text=True,
+            timeout=15,
+        ).strip()
+        if head != self.sha:
+            raise ValueError("v6 checkout differs from the selected workflow commit")
+
+    def review_resource_wheel_source(self, env):
+        self._require_selected_checkout(env)
+        if self.sha == SIGNED_V6_BASELINE_SOURCE_SHA:
+            return SIGNED_V6_BASELINE
+
+        # Resolve the committed profile, not the working tree, tag, or wheel.
+        identity = subprocess.run(
+            [
+                *self.git,
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                f"{self.sha}:{REVIEW_RESOURCE_PROFILE}",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if identity.returncode != 0:
+            raise ValueError("selected v6 source lacks a review resource profile")
+        try:
+            return REVIEW_RESOURCE_PROFILE_BLOBS[identity.stdout.strip()]
+        except KeyError:
+            raise ValueError(
+                "selected v6 source has an unknown review resource profile"
+            ) from None
 
     def versions(self, env):
         def manifest(path):
@@ -49,14 +99,7 @@ class WorkflowSource:
         return version, hosted_version(manifest(HOSTED_MANIFEST), version)
 
     def build_wheels(self, python, wheels, env):
-        head = subprocess.check_output(
-            [*self.git, "rev-parse", "--verify", "HEAD^{commit}"],
-            env=env,
-            text=True,
-            timeout=15,
-        ).strip()
-        if head != self.sha:
-            raise ValueError("v6 checkout differs from the selected workflow commit")
+        self._require_selected_checkout(env)
         # As in the runner, build the committed archive. Untracked, ignored or
         # locally edited files in the checkout cannot become build inputs.
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile() as archive:

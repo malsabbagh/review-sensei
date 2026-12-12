@@ -110,7 +110,10 @@ class _DummyReviewProvider:
                 {
                     c["candidate_id"]: {
                         "outcome": self.verification_outcome,
-                        "evidence_sha256": [e["sha256"] for e in c["evidence"]],
+                        "evidence_sha256": [
+                            e if isinstance(e, str) else e["sha256"]
+                            for e in c["evidence"][:1]
+                        ],
                     }
                     for c in payload["candidates"]
                 }
@@ -291,6 +294,33 @@ class ReviewDecisionPackingEvidenceTests(unittest.TestCase):
         self.assertEqual(out_fit.decision_pass["calls"], 1)
         self.assertEqual(out_fit.decision_pass["input_bytes"], m_clef.wire_bytes)
         self.assertEqual(out_fit.decision_pass["candidates"][0]["status"], "assessed")
+
+        # Changing the serialized body after admission cannot replace the
+        # original plan with a freshly encoded, differently charged one.
+        class Drifting(_AdapterHarness):
+            serializations = 0
+
+            def serialize_request(self, request):
+                self.serializations += 1
+                return super().serialize_request(request) + (
+                    " " if self.serializations > 1 else ""
+                )
+
+        drift = Drifting(clef_adp)
+        mismatched = run_decisions(
+            req,
+            res,
+            provider=drift,
+            review_provider=_DummyReviewProvider(),
+            settings=replace(clef_cfg, max_input_bytes=m_clef.wire_bytes + 100),
+            tracker=ResourceBudgetTracker(ResourceBudget.create(max_provider_calls=8)),
+        )
+        self.assertEqual(drift.serializations, 2)
+        self.assertEqual(mismatched.decision_pass["calls"], 0)
+        self.assertNotEqual(
+            mismatched.decision_pass["candidates"][0]["status"], "assessed"
+        )
+        self.assertTrue(mismatched.comments[0].blocks_approval)
 
         # ...while 1 byte lower holds with packet_too_large without calling provider!
         h_over = _AdapterHarness(clef_adp)

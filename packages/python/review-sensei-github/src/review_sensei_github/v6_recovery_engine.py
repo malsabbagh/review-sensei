@@ -30,6 +30,11 @@ from review_sensei.bounded_evidence import (
     partition_evidence,
     read_partitioned_evidence,
 )
+from review_sensei.budgets import (
+    MAX_TOTAL_OUTPUT_BYTES,
+    MAX_TOTAL_PROMPT_BYTES,
+    ReviewWorkBudgets,
+)
 from review_sensei.configuration import default_configuration
 from review_sensei.diff import DiffFileRecord, analyze_diff
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
@@ -37,6 +42,7 @@ from review_sensei.models import ReviewResult
 from review_sensei.outcomes import (
     DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS,
     RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING,
+    ResourceBudget,
 )
 from review_sensei.review_decision_receipt import canonical_decision_receipt
 
@@ -49,8 +55,13 @@ from .errors import (
     GitHubResponseTooLargeError,
 )
 from .review_guidance import unsupported_hunk_guidance
-from .v6_batch_checkpoint import prepare_checkpoint, read_checkpoint
-from .v6_batch_progress import BatchProgress, BatchWindow
+from .v6_batch_checkpoint import (
+    prepare_checkpoint,
+    read_checkpoint,
+    restore_batch_accounting,
+)
+from .v6_batch_progress import BatchProgress, BatchWindow, new_batch_tracker
+from .v6_batch_usage import BatchAccounting, BatchUsage, unverified_accounting
 from .v6_credential_matrix import (
     CredentialKind,
     GitHubEventKind,
@@ -78,6 +89,7 @@ from .v6_fresh_analysis import (
     V6FreshAnalysisContext,
     V6FreshAnalysisError,
     V6PartialBatchError,
+    V6PlannedBatch,
     batch_has_complete_analysis_coverage,
     compute_trusted_policy_and_config_digests,
     execute_v6_batch,
@@ -1057,6 +1069,10 @@ class _PriorBatchWindow:
     latest: dict[str, BatchAttemptRecord | BatchOutputRecord] = field(
         default_factory=dict
     )
+    paid_dispatches: list[BatchDispatchRecord] = field(default_factory=list)
+    paid_outcomes: list[BatchAttemptRecord | BatchOutputRecord] = field(
+        default_factory=list
+    )
 
     def add_outcomes(
         self,
@@ -1109,20 +1125,31 @@ def _snapshot_plans(
 
 
 def _checkpoint_context(
-    ledger: _CollectedLedger, context: V6FreshAnalysisContext
+    ledger: _CollectedLedger,
+    context: V6FreshAnalysisContext,
+    *,
+    operation_id: str | None = None,
 ) -> tuple[V6FreshAnalysisContext, str | None]:
-    """Keep a snapshot's plan format stable across upgrades and rollbacks."""
-    if not context.budgeted_discovery or not context.planned_batches:
+    """Keep a snapshot's plan format stable across upgrades."""
+    if not context.planned_batches or (
+        not context.budgeted_discovery and context.request_window_bytes is None
+    ):
         return context, None
-    hunk_context = replace(
-        context,
-        planned_batches=tuple(
-            replace(batch, hunk_checkpoints=True) for batch in context.planned_batches
-        ),
+    hunk_context = (
+        replace(
+            context,
+            planned_batches=tuple(
+                replace(batch, hunk_checkpoints=True)
+                for batch in context.planned_batches
+            ),
+        )
+        if context.budgeted_discovery
+        else context
     )
     legacy_layout = tuple(batch.to_plan_dict() for batch in context.planned_batches)
     hunk_layout = tuple(batch.to_plan_dict() for batch in hunk_context.planned_batches)
     formats: set[bool] = set()
+    legacy_packing: tuple[V6PlannedBatch, ...] | None = None
     for candidate in _snapshot_plans(ledger, context):
         try:
             plan = (
@@ -1140,8 +1167,39 @@ def _checkpoint_context(
                 formats.add(False)
             elif plan.batches == hunk_layout:
                 formats.add(True)
-        if len(formats) > 1:
+            elif (
+                context.request_window_bytes is not None
+                and plan.operation_id == operation_id
+                and len(plan.batches) == len(context.planned_batches)
+                and all(
+                    "request_packing" not in entry
+                    and type(entry.get("prompt_bytes")) is int
+                    and 0 <= entry["prompt_bytes"] <= 4_194_304
+                    for entry in plan.batches
+                )
+            ):
+                original = tuple(
+                    replace(
+                        batch,
+                        input_window_bytes=None,
+                        sized_request_bytes=None,
+                        prompt_bytes=entry["prompt_bytes"],
+                        hunk_checkpoints=entry.get("checkpoint_format") == "hunks-v1",
+                    )
+                    for batch, entry in zip(
+                        context.planned_batches, plan.batches, strict=True
+                    )
+                )
+                if plan.batches == tuple(batch.to_plan_dict() for batch in original):
+                    if legacy_packing is not None and legacy_packing != original:
+                        return hunk_context, plan.record_id
+                    legacy_packing = original
+        if len(formats) > 1 or (formats and legacy_packing is not None):
             return hunk_context, plan.record_id
+    if legacy_packing is not None:
+        # Keep exact v1 batch identity for output adoption. The current
+        # operation window remains available to enforce verified allowances.
+        return replace(context, planned_batches=legacy_packing), None
     # A pre-upgrade reader could resume a legacy plan using whole batches.
     # Keep that plan's semantics for every operation on its exact layout.
     return (context if False in formats else hunk_context), None
@@ -1197,6 +1255,22 @@ def _retain_prior_window(
             context.non_text_changes
         ):
             continue
+        if context.request_window_bytes is not None and not review_remaining:
+            # A follow-on allowance can replay bounded primary receipts. Post-
+            # batch receipts belong to their original output and operation.
+            # Adopting primary coverage cannot reopen already-spent post work.
+            deferred_calls, deferred_unknown, _ = deferred_decision_call_summary(
+                ledger.assessment_parts, op
+            )
+            post_calls, post_unknown = _retained_post_batch_cost(ledger, op)
+            if (
+                deferred_calls
+                or deferred_unknown
+                or post_calls
+                or post_unknown
+                or _carried_finding_intents(ledger, op)
+            ):
+                return plan.record_id
         for out in outputs:
             if not _batch_output_has_complete_analysis_coverage(out) or set(
                 out.hunk_ids_reviewed
@@ -1216,6 +1290,10 @@ def _retain_prior_window(
                     window.started_at = min(acquired, window.started_at or acquired)
             window.calls += sum(r.provider_calls for r in outcomes)
             window.call_limit = min(window.call_limit, plan.max_provider_calls)
+            window.paid_dispatches.extend(
+                d for d in ledger.batch_dispatches if d.operation_id == op
+            )
+            window.paid_outcomes.extend(outcomes)
 
     if review_remaining and window.latest:
         # A completed review closes its window. A later independently verified
@@ -1385,6 +1463,20 @@ _POST_BATCH_COST_WITNESSES = {
 }
 
 
+_CARRIED_FINDING_PREFIX = "carried-finding-intent:"
+
+
+def _carried_finding_intents(
+    collected: _CollectedLedger, operation_id: str
+) -> tuple[str, ...]:
+    return tuple(
+        part.record_id
+        for part in collected.assessment_parts
+        if part.operation_id == operation_id
+        and part.record_id.startswith(f"{_CARRIED_FINDING_PREFIX}{operation_id}:")
+    )
+
+
 def _retained_post_batch_cost(
     collected: _CollectedLedger, operation_id: str
 ) -> tuple[int, bool]:
@@ -1543,11 +1635,21 @@ def _summarize_operation_provider_calls(
     else:
         post_calls, post_unknown = 0, False
         known_sum += deferred_calls
-    if unknown_dispatch_keys or post_unknown or deferred_unknown:
+    carried_unknown = (
+        bool(_carried_finding_intents(collected, operation_id))
+        and not any(
+            r.operation_id == operation_id for r in collected.unresolved_results
+        )
+        and not any(r.operation_id == operation_id for r in collected.result_manifests)
+    )
+    if unknown_dispatch_keys or post_unknown or deferred_unknown or carried_unknown:
         return (
             None,
             True,
-            known_sum + len(unknown_dispatch_keys) + (1 if deferred_unknown else 0),
+            known_sum
+            + len(unknown_dispatch_keys)
+            + int(deferred_unknown)
+            + int(carried_unknown),
         )
     return known_sum, False, known_sum
 
@@ -7714,7 +7816,9 @@ class V6RecoveryEngine:
                 ),
             )
 
-        context, conflicting_plan_id = _checkpoint_context(collected, context)
+        context, conflicting_plan_id = _checkpoint_context(
+            collected, context, operation_id=scoped_request.operation_id
+        )
         prior_window = _PriorBatchWindow(context.max_provider_calls)
         incomplete_batches: dict[str, BatchAttemptRecord] = {}
         if not scoped_request.full_rescan:
@@ -7861,6 +7965,32 @@ class V6RecoveryEngine:
         input_digest = _request_input_digest(
             scoped_request, pr_head_sha=context.head_sha
         )
+        pending_carried = _carried_finding_intents(
+            collected, scoped_request.operation_id
+        )
+        if pending_carried:
+            return (
+                scoped_request,
+                None,
+                calls_started_this_run,
+                owners,
+                owner_cid,
+                unresolved_results,
+                result_parts,
+                result_manifests,
+                comment_ids_by_record_id,
+                self._finalize_hold(
+                    request=scoped_request,
+                    guard=guard,
+                    prior_hint=prior_hint,
+                    blocker="ambiguous_carried_finding_outcome",
+                    missing_evidence=pending_carried,
+                    model_calls_started=calls_started_this_run,
+                    operation_model_calls_total=None,
+                    operation_model_calls_unknown=True,
+                ),
+            )
+
         batch_results_by_id: dict[str, Any] = {}
         outputs_by_id: dict[str, BatchOutputRecord] = {}
         session_deferred_parts: list[ReassessmentPartRecord] = []
@@ -7872,6 +8002,8 @@ class V6RecoveryEngine:
         )
         verify_deadline_ms: int = int(self.now_fn() * 1000) + run_timeout_ms
         batch_window_calls_used: int | None = None
+        batch_accounting: BatchAccounting | None = None
+        accounting_unverified = False
         if context.planned_batches:
             plan_rec, plan_hold = self._ensure_pr_batch_plan(
                 request=scoped_request,
@@ -7932,6 +8064,9 @@ class V6RecoveryEngine:
                     ),
                 )
 
+            prior_window.call_limit = min(
+                prior_window.call_limit, plan_rec.max_provider_calls
+            )
             plan_sha256 = canonical_sha256(record_to_dict(plan_rec))
             plan_sha256_for_deferred = plan_sha256
             planned_by_id = {b.batch_id: b for b in context.planned_batches}
@@ -8279,6 +8414,28 @@ class V6RecoveryEngine:
                     deadline_ms + throttle_wait_ms,
                     int(now * 1000) + timeout_ms,
                 )
+            if context.request_window_bytes is not None:
+                try:
+                    restored_accounting = restore_batch_accounting(
+                        (*prior_window.paid_dispatches, *matching_dispatches),
+                        (
+                            *prior_window.paid_outcomes,
+                            *matching_attempts,
+                            *matching_outputs,
+                        ),
+                        collected.comment_ids_by_record_id,
+                        {
+                            item.batch_id: canonical_sha256(item.to_plan_dict())
+                            for item in context.planned_batches
+                        },
+                    )
+                    batch_accounting = restored_accounting or BatchAccounting(
+                        deadline_ms, BatchUsage()
+                    )
+                    if restored_accounting is not None:
+                        deadline_ms = restored_accounting.deadline_ms
+                except ReviewInputError:
+                    accounting_unverified = True
             verify_deadline_ms = deadline_ms
             pending_batches = deque(
                 b
@@ -8466,6 +8623,32 @@ class V6RecoveryEngine:
                     )
                     continue
 
+                if accounting_unverified or (
+                    batch_accounting is not None
+                    and batch_accounting.usage.provider_calls != used_provider_calls
+                ):
+                    return (
+                        scoped_request,
+                        None,
+                        calls_started_this_run,
+                        owners,
+                        owner_cid,
+                        unresolved_results,
+                        result_parts,
+                        result_manifests,
+                        comment_ids_by_record_id,
+                        self._finalize_hold(
+                            request=scoped_request,
+                            guard=guard,
+                            prior_hint=prior_hint,
+                            blocker="v6_batch_accounting_unverified",
+                            missing_evidence=(plan_rec.record_id,),
+                            model_calls_started=calls_started_this_run,
+                            operation_model_calls_total=known_op_calls,
+                            operation_model_calls_unknown=op_calls_unknown,
+                        ),
+                    )
+
                 if (
                     used_provider_calls >= prior_window.call_limit
                     or self.now_fn() * 1000 >= deadline_ms
@@ -8564,7 +8747,15 @@ class V6RecoveryEngine:
                     plan_sha256=plan_sha256,
                     prompt_sha256=batch_prompt_sha256,
                     generation=dispatch_gen,
+                    accounting=batch_accounting,
                 )
+                batch_accounting_after: BatchAccounting | None = None
+
+                def record_batch_usage(after: BatchAccounting) -> None:
+                    nonlocal batch_accounting_after
+                    if batch_accounting is None or batch_accounting_after is not None:
+                        raise unverified_accounting()
+                    batch_accounting_after = after
 
                 def _find_dispatch_cid(
                     ledger: _CollectedLedger,
@@ -8572,7 +8763,7 @@ class V6RecoveryEngine:
                     expected: BatchDispatchRecord = dispatch_rec,
                 ) -> int | None:
                     for cand in ledger.batch_dispatches:
-                        if cand.record_id == expected.record_id:
+                        if cand == expected:
                             return ledger.comment_ids_by_record_id.get(cand.record_id)
                     return None
 
@@ -8656,6 +8847,7 @@ class V6RecoveryEngine:
                         status=attempt_status,
                         provider_calls=attempt_calls,
                         diagnostic=safe_diag,
+                        accounting=batch_accounting_after,
                     )
 
                     parts: tuple[ResultPartRecord, ...] = ()
@@ -8872,8 +9064,21 @@ class V6RecoveryEngine:
                             context.max_provider_calls,
                             checkpoints.get(b.batch_id),
                             bool(prior_attempt and newly_funded(b.batch_id)),
+                            accounting=batch_accounting,
+                            settle=record_batch_usage
+                            if batch_accounting is not None
+                            else None,
                         ),
                     )
+                    if batch_accounting is not None:
+                        if batch_accounting_after is None or (
+                            batch_accounting_after.usage.provider_calls
+                            != batch_accounting.usage.provider_calls + batch_calls
+                        ):
+                            raise V6FreshAnalysisError(
+                                "v6_batch_accounting_unverified",
+                                provider_calls=batch_calls,
+                            )
                 except V6FreshAnalysisError as batch_exc:
                     attempt_diag = _sanitize_attempt_diagnostic(
                         batch_exc.diagnostic or "v6_batch_inference_failed"
@@ -8882,6 +9087,19 @@ class V6RecoveryEngine:
                         type(batch_exc.provider_calls) is int
                         and batch_exc.provider_calls >= 0
                     ):
+                        if batch_accounting is not None:
+                            if (
+                                batch_accounting_after is None
+                                and batch_exc.provider_calls == 0
+                            ):
+                                batch_accounting_after = batch_accounting
+                            if batch_accounting_after is None or (
+                                batch_accounting_after.usage.provider_calls
+                                != batch_accounting.usage.provider_calls
+                                + batch_exc.provider_calls
+                            ):
+                                batch_accounting_after = None
+                                attempt_diag = "v6_batch_accounting_unverified"
                         used_provider_calls += batch_exc.provider_calls
                         calls_started_this_run += batch_exc.provider_calls
                         if known_op_calls is not None and not op_calls_unknown:
@@ -8897,6 +9115,7 @@ class V6RecoveryEngine:
                             attempt_diag=attempt_diag,
                             progress=batch_exc.progress
                             if isinstance(batch_exc, V6PartialBatchError)
+                            and attempt_diag != "v6_batch_accounting_unverified"
                             else None,
                             run_calls=calls_started_this_run,
                             total_calls=known_op_calls,
@@ -8904,6 +9123,7 @@ class V6RecoveryEngine:
                         )
                         if terminal is not None:
                             return terminal
+                        batch_accounting = batch_accounting_after
                         continue
                     pause_accounting["op_calls_total"] = None
                     pause_accounting["op_calls_unknown"] = True
@@ -9019,6 +9239,7 @@ class V6RecoveryEngine:
                         review_status=batch_res.review_status,
                         attempt=attempt,
                         provider_calls=batch_calls,
+                        accounting=batch_accounting_after,
                         decision_pass=batch_res.decision_pass,
                     )
                     try:
@@ -9176,6 +9397,7 @@ class V6RecoveryEngine:
                         review_status=batch_res.review_status,
                         attempt=attempt,
                         provider_calls=batch_calls,
+                        accounting=batch_accounting_after,
                     )
 
                 def _find_output_cid(
@@ -9184,7 +9406,7 @@ class V6RecoveryEngine:
                     expected: BatchOutputRecord = output_rec,
                 ) -> int | None:
                     for cand in ledger.batch_outputs:
-                        if cand.record_id == expected.record_id:
+                        if cand == expected:
                             return ledger.comment_ids_by_record_id.get(cand.record_id)
                     return None
 
@@ -9213,6 +9435,7 @@ class V6RecoveryEngine:
                     )
                     comment_ids_by_record_id[output_rec.record_id] = ocid
                     outputs_by_id[b.batch_id] = output_rec
+                    batch_accounting = batch_accounting_after
                 except (
                     _AmbiguousWriteOutcomeError,
                     TimeoutError,
@@ -9390,6 +9613,14 @@ class V6RecoveryEngine:
                 ),
             )
         deferred_total_calls = 0
+        deferred_input_bytes = 0
+        deferred_output_liability = 0
+        work_budgets = getattr(context.service, "work_budgets", None)
+        total_input_limit = MAX_TOTAL_PROMPT_BYTES
+        total_output_limit = MAX_TOTAL_OUTPUT_BYTES
+        if isinstance(work_budgets, ReviewWorkBudgets):
+            total_input_limit = work_budgets.max_total_prompt_bytes
+            total_output_limit = work_budgets.max_total_output_bytes
         if context.planned_batches and plan_sha256_for_deferred:
             def_prefix = deferred_decision_prefix(scoped_request.operation_id)
             verified_deferred_parts: list[ReassessmentPartRecord] = []
@@ -9434,7 +9665,11 @@ class V6RecoveryEngine:
                     verified_ids.add(s_part.record_id)
 
             remaining_deferred_calls = 0
-            if not op_calls_unknown and known_op_calls is not None:
+            if (
+                not accounting_unverified
+                and not op_calls_unknown
+                and known_op_calls is not None
+            ):
                 in_window_deferred = known_op_calls + prior_window.calls
                 if batch_window_calls_used is not None:
                     in_window_deferred = max(
@@ -9486,6 +9721,9 @@ class V6RecoveryEngine:
                 now_fn=self.now_fn,
                 existing_parts=verified_deferred_parts,
                 persist_part=_persist_deferred_part,
+                total_input_limit=total_input_limit,
+                total_output_limit=total_output_limit,
+                primary_usage=batch_accounting.usage if batch_accounting else None,
             )
             if deferred_outcome.new_calls > 0:
                 calls_started_this_run += deferred_outcome.new_calls
@@ -9523,11 +9761,17 @@ class V6RecoveryEngine:
                 )
             ordered_batch_results = list(deferred_outcome.batch_results)
             deferred_total_calls = deferred_outcome.total_calls
+            deferred_input_bytes = deferred_outcome.input_bytes
+            deferred_output_liability = deferred_outcome.output_liability
 
         merged_result = merge_and_admit_v6_batch_results(context, ordered_batch_results)
         assessments: dict[str, PriorFindingResolution] = {}
         verify_calls = 0
-        if not op_calls_unknown and known_op_calls is not None:
+        if (
+            not accounting_unverified
+            and not op_calls_unknown
+            and known_op_calls is not None
+        ):
             in_window_calls_used = known_op_calls + prior_window.calls
             if batch_window_calls_used is not None:
                 in_window_calls_used = max(
@@ -9543,11 +9787,107 @@ class V6RecoveryEngine:
                     remaining_verify_calls = 0
                 else:
                     verify_timeout_seconds = min(3600.0, remaining_ms / 1000.0)
+            verification_tracker = None
+            if batch_accounting is not None:
+                usage = batch_accounting.usage
+                total_input_limit = max(
+                    0, total_input_limit - usage.input_bytes - deferred_input_bytes
+                )
+                total_output_limit = max(
+                    0,
+                    total_output_limit
+                    - usage.output_liability
+                    - deferred_output_liability,
+                )
+                if total_input_limit == 0 or total_output_limit == 0:
+                    remaining_verify_calls = 0
+                service_budget = getattr(context.service, "budget", None)
+                if (
+                    context.prior_findings
+                    and remaining_verify_calls > 0
+                    and verify_timeout_seconds is not None
+                    and isinstance(service_budget, ResourceBudget)
+                ):
+                    verification_tracker = new_batch_tracker(
+                        service_budget,
+                        BatchWindow(
+                            deadline_ms=verify_deadline_ms,
+                            now=self.now_fn,
+                            max_calls=remaining_verify_calls,
+                        ),
+                    )
+                    verification_tracker.request_window_bytes = (
+                        context.request_window_bytes
+                    )
+                    claim = {
+                        "kind": "packed-carried-finding-intent-v1",
+                        "input_digest": input_digest,
+                        "plan_sha256": plan_sha256_for_deferred,
+                        "deadline_ms": verify_deadline_ms,
+                        "remaining_calls": remaining_verify_calls,
+                        "remaining_input_bytes": total_input_limit,
+                        "remaining_output_bytes": total_output_limit,
+                    }
+                    binding = canonical_sha256(claim)
+                    carried_intent = ReassessmentPartRecord(
+                        record_id=(
+                            f"{_CARRIED_FINDING_PREFIX}{scoped_request.operation_id}:"
+                            f"{binding[:24]}"
+                        ),
+                        operation_id=scoped_request.operation_id,
+                        pr_head_sha=context.head_sha,
+                        binding=binding,
+                        part_payload=claim,
+                    )
+                    try:
+                        self._post_ledger_marker_with_rescan(
+                            request=scoped_request,
+                            guard=guard,
+                            prior_hint=prior_hint,
+                            record=carried_intent,
+                            effect_kind_label="carried_finding_intent",
+                            find_existing_cid=lambda ledger: (
+                                ledger.comment_ids_by_record_id.get(
+                                    carried_intent.record_id
+                                )
+                            ),
+                        )
+                    except (
+                        _AmbiguousWriteOutcomeError,
+                        TimeoutError,
+                        ConnectionError,
+                        GitHubHTTPTransientError,
+                    ):
+                        return (
+                            scoped_request,
+                            None,
+                            calls_started_this_run,
+                            owners,
+                            owner_cid,
+                            unresolved_results,
+                            result_parts,
+                            result_manifests,
+                            comment_ids_by_record_id,
+                            self._finalize_hold(
+                                request=scoped_request,
+                                guard=guard,
+                                prior_hint=prior_hint,
+                                blocker="ambiguous_write_outcome",
+                                missing_evidence=(carried_intent.record_id,),
+                                model_calls_started=calls_started_this_run,
+                                operation_model_calls_total=known_op_calls,
+                                operation_model_calls_unknown=op_calls_unknown,
+                            ),
+                        )
             assessments, verify_calls = verify_context_carried_forward_fixes(
                 context,
                 merged_result=merged_result,
+                batch_results=ordered_batch_results,
                 remaining_provider_calls=remaining_verify_calls,
                 timeout_seconds=verify_timeout_seconds,
+                tracker=verification_tracker,
+                total_input_limit=total_input_limit,
+                total_output_limit=total_output_limit,
             )
             if verify_calls > 0:
                 calls_started_this_run += verify_calls
@@ -9560,6 +9900,8 @@ class V6RecoveryEngine:
             ordered_batch_results,
             assessments=assessments,
             merged_result=merged_result,
+            legacy_settlement_plan_sha256=plan_sha256_for_deferred,
+            legacy_settlement_covered_hunks=reviewed_hunk_ids,
             **(
                 {"exception_plan_sha256": plan_sha256_for_deferred}
                 if context.exception_eligible

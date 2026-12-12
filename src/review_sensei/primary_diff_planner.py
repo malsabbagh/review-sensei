@@ -14,8 +14,8 @@ Planner roles across ``review_sensei``:
 - ``review_sensei.planning.plan_change``:
   Serves the existing CLI and legacy large-change chunking path.
 - ``review_sensei.review_decision``:
-  Execution-time Decision API and verification batching using live provider
-  wire-byte budgets (kept separate from primary diff prompt planning).
+  Execution-time Decision API and verification use the same atomic planner
+  with live provider wire-byte budgets and their own evidence boundaries.
 """
 
 from __future__ import annotations
@@ -31,6 +31,7 @@ from .diff import DiffFileRecord, DiffHunk, analyze_diff, analyze_materialized_f
 from .errors import ReviewInputError, ReviewSenseiError
 from .evidence import EvidenceSnapshot, HunkFragment
 from .hunk_subdivision import subdivide_hunk
+from .request_packing import plan_atomic_batches
 from .validation import DEFAULT_REVIEW_LIMITS
 
 DEFAULT_PRIMARY_BATCH_MAX_BYTES = 64 * 1024
@@ -383,11 +384,10 @@ def pack_units_into_batches(
         return ()
 
     planned: list[PlannedDiffBatch] = []
-    cur_units: list[PrimaryDiffUnit] = []
-    cur_files: set[str] = set()
     measure_input = measure_input_fn or measure_prompt_fn
 
-    def _flush(batch_idx: int) -> None:
+    def _flush(cur_units: tuple[PrimaryDiffUnit, ...]) -> None:
+        batch_idx = len(planned)
         diff_text = render_batch_diff_text(cur_units)
         prompt_bytes = measure_prompt_fn(diff_text)
         diff_sha = hashlib.sha256(diff_text.encode("utf-8")).hexdigest()
@@ -418,38 +418,31 @@ def pack_units_into_batches(
             )
         )
 
-    for unit in units:
-        if cur_units:
-            # Keep a fragmented file's tail separate from the next unrelated group so
-            # source+test pairs start together cleanly instead of being split across batches.
-            switching_from_fragment_group = (
-                cur_units[-1].is_fragment
-                and cur_units[-1].group_key[:2] != unit.group_key[:2]
+    def admit(group: tuple[PrimaryDiffUnit, ...]) -> tuple[bool | None, str | None]:
+        # Keep a fragment's tail separate from the next unrelated source/test group.
+        if len(group) > 1 and (
+            (
+                group[-2].is_fragment
+                and group[-2].group_key[:2] != group[-1].group_key[:2]
             )
-            candidate_units = [*cur_units, unit]
-            candidate_files = cur_files | {unit.file_path}
-            if (
-                switching_from_fragment_group
-                or len(candidate_files) > batch_max_files
-                or len(candidate_units) > batch_max_hunks
-            ):
-                _flush(len(planned))
-                cur_units = []
-                cur_files = set()
-            else:
-                candidate_diff = render_batch_diff_text(candidate_units)
-                if (
-                    len(candidate_diff.encode("utf-8")) > batch_max_bytes
-                    or measure_input(candidate_diff) > prompt_ceiling_bytes
-                ):
-                    _flush(len(planned))
-                    cur_units = []
-                    cur_files = set()
-        cur_units.append(unit)
-        cur_files.add(unit.file_path)
+            or len({u.file_path for u in group}) > batch_max_files
+            or len(group) > batch_max_hunks
+        ):
+            return None, "group_boundary"
+        diff = render_batch_diff_text(group)
+        if (
+            len(diff.encode("utf-8")) > batch_max_bytes
+            or measure_input(diff) > prompt_ceiling_bytes
+        ):
+            return None, "v6_batch_partition_invalid"
+        return True, None
 
-    if cur_units:
-        _flush(len(planned))
+    for group, admitted, reason in plan_atomic_batches(units, admit, live_budget=False):
+        if admitted is None:
+            raise ReviewInputError(
+                "primary diff unit exceeds its admission limit", diagnostic=reason
+            )
+        _flush(group)
 
     # Assert strict partition invariant: every expected unit appears in exactly one batch.
     seen_ids: list[str] = []

@@ -16,6 +16,7 @@ from review_sensei_github.v6_fresh_analysis import (
     _merge_decision_passes,
     scope_v6_batch_result_to_paths,
 )
+from review_sensei_github.v6_legacy_settlement import project_legacy_settlement
 from review_sensei_github.v6_post_delivery import _apply_maintainer_clearances
 from test_review_decision_engine import (
     DecisionFixture,
@@ -161,6 +162,7 @@ class LegacyDecisionCompletenessTests(unittest.TestCase):
                         legacy,
                         head_sha=HEAD,
                         primary_complete=True,
+                        claims=receipt["candidate_claims"],
                     ),
                     receipt,
                 )
@@ -515,6 +517,46 @@ class LegacyDecisionCompletenessTests(unittest.TestCase):
         self.assertEqual(limited.review_status, "complete")
         self.assertEqual(limited.decision_pass["schema_version"], "1.0")
         self.assertEqual(limited.comments, baseline.comments)
+
+    def test_optional_claims_do_not_evict_result_diagnostics_or_settle_a_hold(self):
+        fixture = decision_engine.ReviewDecisionEngineTests()
+
+        def run(**kwargs):
+            return fixture.service(
+                ReviewFixture(), DecisionFixture(answers={"next": "human_review"})
+            ).review(
+                fixture.request(
+                    repository="org/repo",
+                    pull_request_number=1,
+                    base_sha="a" * 40,
+                    head_sha=HEAD,
+                    **kwargs,
+                ),
+                monotonic=lambda: 0.0,
+            )
+
+        full = run()
+        diagnostic = dict(full.decision_pass)
+        claims = diagnostic.pop("candidate_claims")
+        exact = replace(
+            full, summary="Reviewed synthetic changes.", decision_pass=diagnostic
+        )
+        size = len(canonical(exact.to_dict()).encode("utf-8"))
+        limited = run(limits=decision_engine.ReviewLimits(max_result_bytes=size))
+        self.assertEqual(limited.decision_pass, diagnostic)
+        self.assertEqual(diagnostic["partial_reasons"], ["human_review_required"])
+        self.assertEqual(limited.comments, full.comments)
+        self.assertEqual(limited.review_status, "partial")
+        self.assertIs(
+            project_legacy_settlement(
+                limited,
+                authenticated=True,
+                head_sha=HEAD,
+                accepted_instances=frozenset(claims),
+                has_carried_obligation=False,
+            ),
+            limited,
+        )
 
     def test_receipt_capacity_uses_exact_utf8_bytes_not_characters(self):
         original = dict(

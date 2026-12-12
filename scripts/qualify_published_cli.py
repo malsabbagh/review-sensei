@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+import importlib.metadata
 import json
 import os
 import re
@@ -12,11 +13,14 @@ import time
 import tomllib
 import venv
 from pathlib import Path
+from typing import NamedTuple
 
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:rc[0-9]+)?\Z")
 ENGINE = "review-sensei"
 HOSTED = "review-sensei-github"
 HOSTED_MANIFEST = "packages/python/review-sensei-github/pyproject.toml"
+CALLED_SOURCE = "called-source"
+SIGNED_V6_BASELINE = "signed-v6-baseline"
 # Suites that exercise the hosted runtime also verify its exact version.
 HOSTED_SUITES = frozenset({"qualify", "operations", "operation_state", "lifecycle"})
 
@@ -37,6 +41,103 @@ HISTORICAL_DIGESTS = (
 HISTORICAL_SUITES = SUITES[:-1]
 
 
+class ReviewResourceContract(NamedTuple):
+    provider_calls_ceiling: int
+    deadline_default_seconds: int
+    deadline_ceiling_seconds: int
+
+
+_ORIGINAL_RELEASE = ReviewResourceContract(32, 120, 600)
+# Independent expectations from the named release artifacts and called source.
+# Add an explicit entry when qualifying another artifact; do not extrapolate.
+REVIEW_RESOURCE_CONTRACTS = {
+    "published": {
+        HISTORICAL_PAIR[0]: _ORIGINAL_RELEASE,
+        "0.8.14": _ORIGINAL_RELEASE,
+        "0.9.0": _ORIGINAL_RELEASE,
+        "0.9.3": ReviewResourceContract(64, 120, 600),
+    },
+    CALLED_SOURCE: {"0.9.3": ReviewResourceContract(64, 600, 1800)},
+    SIGNED_V6_BASELINE: {"0.9.3": ReviewResourceContract(64, 600, 900)},
+}
+
+
+def expected_review_resources(version, *, wheel_source):
+    version = exact_version(version)
+    try:
+        return REVIEW_RESOURCE_CONTRACTS[wheel_source][version]
+    except KeyError:
+        raise ValueError(
+            f"No review resource contract for {wheel_source} {version}"
+        ) from None
+
+
+def add_resource_contract_arguments(parser):
+    parser.add_argument("--expected-version", required=True, type=exact_version)
+    parser.add_argument(
+        "--wheel-source", choices=tuple(REVIEW_RESOURCE_CONTRACTS), default="published"
+    )
+    parser.add_argument(
+        "--review-deadline-ceiling-seconds",
+        type=int,
+        help="Optional assertion; must match the qualified artifact contract",
+    )
+
+
+def require_installed_review_resources(parser, args):
+    """Bind suite inputs to independently specified and installed boundaries."""
+    try:
+        contract = expected_review_resources(
+            args.expected_version, wheel_source=args.wheel_source
+        )
+    except ValueError as error:
+        parser.error(str(error))
+    if args.review_deadline_ceiling_seconds not in (
+        None,
+        contract.deadline_ceiling_seconds,
+    ):
+        parser.error(
+            f"{args.wheel_source} {args.expected_version} requires a "
+            f"{contract.deadline_ceiling_seconds}-second review deadline ceiling"
+        )
+    if importlib.metadata.version(ENGINE) != args.expected_version:
+        parser.error("installed distribution does not match exact expected version")
+
+    from review_sensei import outcomes
+
+    distribution = importlib.metadata.distribution(ENGINE)
+    installed = Path(distribution.locate_file("review_sensei/outcomes.py")).resolve()
+    if Path(outcomes.__file__).resolve() != installed or not {
+        "site-packages",
+        "dist-packages",
+    }.intersection(installed.parts):
+        parser.error(
+            "qualification requires the selected installed wheel, not source code"
+        )
+
+    if (
+        outcomes.RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING
+        != contract.provider_calls_ceiling
+        or outcomes.ResourceBudget().timeout_ms
+        != contract.deadline_default_seconds * 1000
+        or outcomes.RESOURCE_BUDGET_TIMEOUT_MS_CEILING
+        != contract.deadline_ceiling_seconds * 1000
+    ):
+        parser.error(
+            f"installed ResourceBudget differs from the {args.wheel_source} "
+            f"{args.expected_version} contract (expected {contract.deadline_default_seconds}s default, "
+            f"{contract.deadline_ceiling_seconds}s ceiling, {contract.provider_calls_ceiling} calls maximum)"
+        )
+    return contract
+
+
+def deadline_suite_options(suite, *, wheel_source):
+    # Only these suites assert whole-review deadlines, including the historical lane.
+    if suite in {"qualify", "seam_boundaries"}:
+        return ["--wheel-source", wheel_source]
+    return []
+
+
 def qualification_mode(args, suites):
     """An explicit pinned regression is never a fallback for a current release."""
     if not args.historical_baseline:
@@ -48,7 +149,8 @@ def qualification_mode(args, suites):
         or suites != HISTORICAL_SUITES
     ):
         raise ValueError(
-            "historical baseline requires exactly 0.6.23 / 0.1.1, both pinned wheel digests and all five explicit historical suites"
+            f"historical baseline requires exactly {' / '.join(HISTORICAL_PAIR)}, "
+            "both pinned wheel digests and all five explicit historical suites"
         )
     return "historical-regression", "historical_operations.py"
 
@@ -361,11 +463,18 @@ def qualify_installed(
         )
     exit_code = 1
     try:
+        wheel_source = "published"
         if workflow_source is not None:
+            wheel_source = workflow_source.review_resource_wheel_source(env)
             version, github_version = workflow_source.versions(env)
             report.update(
                 requested_version=version, requested_github_version=github_version
             )
+        resources = expected_review_resources(version, wheel_source=wheel_source)
+        report["review_resource_wheel_source"] = wheel_source
+        report["expected_review_deadline_ceiling_seconds"] = (
+            resources.deadline_ceiling_seconds
+        )
         child = (
             "operation_child.py" if mode == "historical-regression" else "run_child.py"
         )
@@ -494,6 +603,7 @@ def qualify_installed(
                 "--report",
                 str(destination),
             ]
+            command += deadline_suite_options(name, wheel_source=wheel_source)
             if name in HOSTED_SUITES:
                 command += ["--expected-github-version", github_version]
             try:

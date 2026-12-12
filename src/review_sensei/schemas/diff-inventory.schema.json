@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://reviewsensei.dev/schemas/v1/diff-inventory.schema.json",
+  "title": "ReviewSensei original text diff inventory v1",
+  "description": "Pre-review input identity only. This record does not prove review coverage or authorize an operation.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "diff_sha256", "paths", "hunks"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "diff_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "minLength": 64, "maxLength": 64},
+    "paths": {
+      "description": "Canonical repository-relative file paths in patch order, including removed text files.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 500,
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/path"}
+    },
+    "hunks": {
+      "description": "Original contiguous 1-based hunk indices in patch order, each on a path in paths. Consumers must check those cross-field invariants.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 5000,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["index", "path"],
+        "properties": {
+          "index": {"type": "integer", "minimum": 1, "maximum": 5000},
+          "path": {"$ref": "#/$defs/path"}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "path": {"type": "string", "minLength": 1, "maxLength": 4096}
+  }
+}

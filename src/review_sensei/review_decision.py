@@ -23,6 +23,15 @@ from .errors import ProviderError, ReviewInputError
 from .models import ProviderRequest, ReviewComment, ReviewRequest, ReviewResult
 from .outcomes import ResourceBudgetTracker
 from .providers.base import ReviewProvider
+from .request_packing import (
+    PlannedRequest,
+    RequestHeld,
+    dispatch_decision,
+    encode_decision,
+    pack_decision,
+    plan_atomic_batches,
+    verify_primary,
+)
 from .review_decision_contract import (
     MAX_AUTHENTICATED_TRIAGE_STATE_BYTES,
     MAX_PACKET_BYTES,
@@ -34,13 +43,21 @@ from .review_decision_contract import (
     strict_json,
 )
 from .review_decision_receipt import (
+    LEGACY_CLAIMS,
     LEGACY_COMPLETENESS_SCHEMA,
     MAX_RECEIPT_BYTES,
     strip_legacy_completeness,
     validate_decision_receipt,
     with_legacy_completeness,
 )
-from .validation import utf8_size
+from .review_verification import (
+    VerificationHold,
+    apply_verification_hold,
+    build_verification_prompt_context,
+    execute_verification,
+    plan_verification_batches,
+)
+from .validation import DEFAULT_REVIEW_LIMITS, utf8_size
 
 if TYPE_CHECKING:
     from .context import IncrementalReviewPlan
@@ -311,10 +328,8 @@ def measure_decision_request(
         provider.model,
         max_state_bytes=max_state_bytes,
     )
-    serialize = getattr(provider, "serialize_request", None)
-    wire_bytes: int | None = None
-    if serialize is not None:
-        wire_bytes = len(serialize(request).encode("utf-8"))
+    encoded = encode_decision(provider, request)
+    wire_bytes = len(encoded.body) if encoded is not None else None
     return DecisionRequestMeasurement(
         evidence_bytes=evidence_bytes,
         state_bytes=state_bytes,
@@ -391,7 +406,8 @@ def _plan_request(
     work: DecisionExecution,
     *,
     route_limit: int = MAX_PACKET_BYTES,
-) -> tuple[ReviewDecisionRequest | None, DecisionReason | None]:
+    require_wire: bool = False,
+) -> tuple[tuple[ReviewDecisionRequest, PlannedRequest] | None, DecisionReason | None]:
     if route_limit < 1 or len(batch) * len(_QUESTIONS) > MAX_QUESTIONS:
         return None, DecisionReason.PACKET
     state = _decision_state(batch, context)
@@ -421,17 +437,24 @@ def _plan_request(
         provider.model,
         max_state_bytes=route_limit,
     )
-    # Existing extensions need not expose their encoder; their actual bytes are
-    # still checked by execute. Built-in routes all expose the encoder they send.
-    serialize = getattr(provider, "serialize_request", None)
-    payload_size = state_bytes
-    if serialize is not None:
-        try:
-            payload_size = len(serialize(request).encode("utf-8"))
-        except (ProviderError, ReviewInputError, ValueError, TypeError, AttributeError):
-            return None, DecisionReason.UNKNOWN
-        if payload_size > route_limit:
-            return None, DecisionReason.PACKET
+    wire_limit = work.tracker.request_window_bytes
+    if wire_limit is None:
+        wire_limit = route_limit
+    try:
+        planned = pack_decision(
+            provider,
+            request,
+            window=wire_limit,
+            require_wire=require_wire,
+            evidence_ids=tuple(p["candidate_id"] for p in batch),
+        )
+    except RequestHeld as exc:
+        return None, (
+            DecisionReason.PACKET
+            if exc.diagnostic == "prompt_budget"
+            else DecisionReason.UNKNOWN
+        )
+    payload_size = planned.input_bytes
     if (
         work.remaining_seconds() <= 0
         or work.tracker.elapsed_ms() >= work.tracker.budget.timeout_ms
@@ -446,7 +469,7 @@ def _plan_request(
         or payload_size > work.remaining_input_bytes()
     ):
         return None, DecisionReason.BUDGET
-    return request, None
+    return (request, planned), None
 
 
 def _decision_batches(
@@ -459,251 +482,63 @@ def _decision_batches(
     *,
     route_limit: int = MAX_PACKET_BYTES,
     skipped_by_id: dict[str, str] | None = None,
-) -> Iterator[tuple[list[dict], ReviewDecisionRequest]]:
-    batch: list[dict] = []
-    planned = None
-    for packet in packets:
-        cid = packet["candidate_id"]
-        reason = withheld.get(cid)
-        if reason is not None:
-            reasons[reason.value] += 1
-            if skipped_by_id is not None:
-                skipped_by_id[cid] = reason.value
-            continue
-        proposed, reason = _plan_request(
-            [*batch, packet], context, provider, work, route_limit=route_limit
+    require_wire: bool = False,
+) -> Iterator[tuple[list[dict], ReviewDecisionRequest, PlannedRequest]]:
+    def hold(cid: str, reason: DecisionReason) -> None:
+        reasons[reason.value] += 1
+        if skipped_by_id is not None:
+            skipped_by_id[cid] = reason.value
+
+    def eligible() -> Iterator[dict]:
+        for packet in packets:
+            cid = packet["candidate_id"]
+            if cid in withheld:
+                hold(cid, withheld[cid])
+            else:
+                yield packet
+
+    def admit(
+        group: tuple[dict, ...],
+    ) -> tuple[
+        tuple[ReviewDecisionRequest, PlannedRequest] | None, DecisionReason | None
+    ]:
+        return _plan_request(
+            list(group),
+            context,
+            provider,
+            work,
+            route_limit=route_limit,
+            require_wire=require_wire,
         )
-        if proposed is None and batch:
-            # A candidate that cannot fit by itself must not force a split of
-            # its neighbors, which could needlessly use up a call.
-            singleton, singleton_reason = _plan_request(
-                [packet], context, provider, work, route_limit=route_limit
-            )
-            if singleton is None:
-                assert singleton_reason is not None
-                reasons[singleton_reason.value] += 1
-                if skipped_by_id is not None:
-                    skipped_by_id[cid] = singleton_reason.value
-                continue
-            assert planned is not None
-            yield batch, planned
-            # Dispatch consumed real bytes from the same tracker; measure again.
-            batch = []
-            planned = None
-            proposed, reason = _plan_request(
-                [packet], context, provider, work, route_limit=route_limit
-            )
-        if proposed is None:
+
+    for group, admitted, reason in plan_atomic_batches(eligible(), admit):
+        if admitted is None:
             assert reason is not None
-            reasons[reason.value] += 1
-            if skipped_by_id is not None:
-                skipped_by_id[cid] = reason.value
-            continue
-        batch.append(packet)
-        planned = proposed
-    if batch:
-        assert planned is not None
-        yield batch, planned
+            hold(group[0]["candidate_id"], reason)
+        else:
+            yield list(group), *admitted
 
 
-def _record_for_packet(
-    packet: Mapping[str, Any], records: Sequence[dict] | Mapping[str, dict]
-) -> dict:
-    cid = packet["candidate_id"]
-    if isinstance(records, Mapping):
-        return records[cid]
-    return records[int(cid[1:])]
-
-
-def _withhold_verification(
-    packet: Mapping[str, Any], records: Sequence[dict] | Mapping[str, dict]
-) -> None:
-    record = _record_for_packet(packet, records)
-    record["action"] = "human_review"
-    record["verification"] = "unavailable"
-
-
-def withhold_verification(
-    packet: Mapping[str, Any], records_by_id: Mapping[str, dict]
-) -> None:
-    """Withhold verification without clearing candidate findings or blockers."""
-    _withhold_verification(packet, records_by_id)
-
-
-def build_verification_prompt_context(context: Mapping[str, Any]) -> dict[str, Any]:
-    """Return the verification stage prompt header context."""
-    return {
-        "instructions": (
-            "Verify only these candidate IDs against supplied evidence. Return exactly "
-            "an object keyed by candidate ID, each with outcome (supported, contradicted, "
-            "insufficient_evidence) and evidence_sha256 (array of supplied hunk hashes). "
-            "No new findings, commands, dispositions or prose. Model agreement is not "
-            "independent proof."
-        ),
-        **context,
-    }
-
-
-def _verification_batches(
-    packets: list[dict],
-    context: dict,
-    prompt_cap: int,
-    work: DecisionExecution,
-    records: Sequence[dict] | Mapping[str, dict],
-) -> Iterator[tuple[list[dict], str]]:
-    # Only verifiable facts about this candidate belong in the follow-up.
-    # Preserve every exact hunk and the full original finding. Similarity
-    # matches and prior lifecycle suggestions are inputs to triage, not proof.
-    batch: list[dict] = []
-    planned = ""
-    for packet in packets:
-        focused = {
-            key: packet[key]
-            for key in (
-                "candidate_id",
-                "fingerprint",
-                "original",
-                "evidence",
-                "missing",
-            )
-        }
-        singleton = canonical({**context, "candidates": [focused]})
-        singleton_size = len(singleton.encode("utf-8"))
-        if singleton_size > prompt_cap:
-            _withhold_verification(packet, records)
-            yield [], DecisionReason.PACKET.value
-            continue
-        if (
-            work.remaining_seconds() <= 0
-            or work.tracker.elapsed_ms() >= work.tracker.budget.timeout_ms
-        ):
-            _withhold_verification(packet, records)
-            yield [], DecisionReason.DEADLINE.value
-            continue
-        limit = min(prompt_cap, work.remaining_input_bytes())
-        if (
-            singleton_size > limit
-            or work.calls >= work.settings.max_calls
-            or work.tracker.provider_calls >= work.total_call_limit
-            or work.remaining_response_bytes() <= 0
-            or work._output_bound_exceeded
-            or work.tracker.transport_retries > 0
-        ):
-            _withhold_verification(packet, records)
-            yield [], DecisionReason.BUDGET.value
-            continue
-        proposed = canonical({**context, "candidates": [*batch, focused]})
-        if len(proposed.encode("utf-8")) > limit:
-            assert batch
-            yield batch, planned
-            batch = []
-            # The original tracker now includes the just-dispatched work; above
-            # already verified singleton_size <= prompt_cap.
-            if (
-                work.remaining_seconds() <= 0
-                or work.tracker.elapsed_ms() >= work.tracker.budget.timeout_ms
-            ):
-                _withhold_verification(packet, records)
-                yield [], DecisionReason.DEADLINE.value
-                continue
-            if (
-                singleton_size > work.remaining_input_bytes()
-                or work.calls >= work.settings.max_calls
-                or work.tracker.provider_calls >= work.total_call_limit
-                or work.remaining_response_bytes() <= 0
-                or work._output_bound_exceeded
-                or work.tracker.transport_retries > 0
-            ):
-                _withhold_verification(packet, records)
-                yield [], DecisionReason.BUDGET.value
-                continue
-            proposed = singleton
-        batch.append(focused)
-        planned = proposed
-    if batch:
-        yield batch, planned
-
-
-def plan_verification_batches(
-    packets: list[dict],
-    context: Mapping[str, Any],
-    prompt_cap: int,
-    work: DecisionExecution,
-    records_by_id: Mapping[str, dict],
-) -> Iterator[tuple[list[dict], str]]:
-    """Plan follow-up verification batches for assessed candidates."""
-    return _verification_batches(
-        packets, dict(context), prompt_cap, work, records_by_id
-    )
-
-
-def parse_and_apply_verification_response(
-    batch: Sequence[Mapping[str, Any]],
-    raw: str,
-    records: Sequence[dict] | Mapping[str, dict],
-) -> None:
-    """Validate and apply one follow-up verification response JSON string."""
-    value = strict_json(raw)
-    if not isinstance(value, dict) or set(value) != {p["candidate_id"] for p in batch}:
-        raise ReviewInputError("verification candidate inventory conflicts")
-    for packet in batch:
-        answer = value[packet["candidate_id"]]
-        if (
-            not isinstance(answer, dict)
-            or set(answer) != {"outcome", "evidence_sha256"}
-            or answer["outcome"]
-            not in {"supported", "contradicted", "insufficient_evidence"}
-            or not isinstance(answer["evidence_sha256"], list)
-            or len(answer["evidence_sha256"]) > 8
-            or any(
-                not isinstance(h, str)
-                or h not in {e["sha256"] for e in packet["evidence"]}
-                for h in answer["evidence_sha256"]
-            )
-        ):
-            raise ReviewInputError("verification evidence is invalid")
-    for packet in batch:
-        answer = value[packet["candidate_id"]]
-        record = _record_for_packet(packet, records)
-        record["verification"] = answer["outcome"]
-        record["action"] = (
-            "continue"
-            if answer["outcome"] == "supported" and answer["evidence_sha256"]
-            else "human_review"
-        )
-
-
-def _verify_batch(
-    batch: list[dict],
+def verification_request(
     prompt: str,
-    request: ReviewRequest,
-    review_provider: ReviewProvider,
-    work: DecisionExecution,
-    records: Sequence[dict] | Mapping[str, dict],
+    *,
+    model: str | None,
+    provider: ReviewProvider,
     prompt_cap: int,
-) -> None:
-    try:
-
-        def send(timeout: float, maximum: int) -> str:
-            return review_provider.complete(
-                ProviderRequest(
-                    prompt=prompt,
-                    model=(request.model or review_provider.model)
-                    if getattr(review_provider, "allow_model_override", True)
-                    else review_provider.model,
-                    max_prompt_bytes=prompt_cap,
-                    max_response_bytes=maximum,
-                    max_output_tokens=1024,
-                    timeout_seconds=timeout,
-                    limits=request.limits,
-                )
-            ).text
-
-        raw = work.execute(prompt, send)
-        parse_and_apply_verification_response(batch, raw, records)
-    except (ProviderError, ReviewInputError, ValueError, TypeError):
-        for packet in batch:
-            _withhold_verification(packet, records)
+    max_response_bytes: int,
+    request: ReviewRequest | None = None,
+    output_tokens: int = 1024,
+) -> ProviderRequest:
+    return ProviderRequest(
+        prompt=prompt,
+        model=(model or provider.model)
+        if getattr(provider, "allow_model_override", True)
+        else provider.model,
+        max_prompt_bytes=prompt_cap,
+        max_response_bytes=max_response_bytes,
+        max_output_tokens=output_tokens,
+        limits=request.limits if request is not None else DEFAULT_REVIEW_LIMITS,
+    )
 
 
 def _apply_decision_response(
@@ -746,7 +581,7 @@ def _apply_decision_response(
     return verify
 
 
-def plan_authenticated_decision_batches(
+def plan_authenticated_decision_requests(
     packets: list[dict],
     withheld: dict[str, DecisionReason],
     context: dict,
@@ -755,7 +590,8 @@ def plan_authenticated_decision_batches(
     reasons: Counter[str],
     *,
     skipped_by_id: dict[str, str] | None = None,
-) -> Iterator[tuple[list[dict], ReviewDecisionRequest]]:
+    require_wire: bool = True,
+) -> Iterator[tuple[list[dict], ReviewDecisionRequest, PlannedRequest]]:
     """Plan grouped requests for pre-authenticated packets using route wire limits."""
     route_limit = decision_route_input_limit(
         work.settings, work.tracker, total_input_limit=work.total_input_limit
@@ -769,7 +605,32 @@ def plan_authenticated_decision_batches(
         reasons,
         route_limit=route_limit,
         skipped_by_id=skipped_by_id,
+        require_wire=require_wire,
     )
+
+
+def plan_authenticated_decision_batches(
+    packets: list[dict],
+    withheld: dict[str, DecisionReason],
+    context: dict,
+    provider: ReviewDecisionProvider,
+    work: DecisionExecution,
+    reasons: Counter[str],
+    *,
+    skipped_by_id: dict[str, str] | None = None,
+) -> Iterator[tuple[list[dict], ReviewDecisionRequest]]:
+    """Compatibility view for callers that only need the request, not its POST."""
+    for batch, request, _ in plan_authenticated_decision_requests(
+        packets,
+        withheld,
+        context,
+        provider,
+        work,
+        reasons,
+        skipped_by_id=skipped_by_id,
+        require_wire=False,
+    ):
+        yield batch, request
 
 
 def apply_decision_response_to_records(
@@ -791,6 +652,7 @@ def dispatch_exception_batch(
     comments: Mapping[str, ReviewComment],
     *,
     new_evidence: bool = False,
+    plan: PlannedRequest | None = None,
 ) -> tuple[ReviewDecisionResponse | None, str | None]:
     """Charge the actual admitted boundary, not creation of a Python request."""
     from .review_decision_exception import record_dispatch
@@ -816,7 +678,7 @@ def dispatch_exception_batch(
             raise ReviewInputError("decision candidate is not eligible for redispatch")
     refused = None
     try:
-        response = provider.evaluate(decision_request, work)
+        response = dispatch_decision(provider, decision_request, work, plan=plan)
         response.validate(decision_request)
         if work.calls != before + 1:
             raise ReviewInputError("decision adapter did not use one admitted dispatch")
@@ -921,27 +783,18 @@ def _verify_exception_once(
         ):
             record["reason"] = "budget_exhausted"
             return False
-        raw = work.execute(
+        verify_request = verification_request(
             prompt,
-            lambda timeout, maximum: (
-                review_provider.complete(
-                    ProviderRequest(
-                        prompt=prompt,
-                        model=(request.model or review_provider.model)
-                        if getattr(review_provider, "allow_model_override", True)
-                        else review_provider.model,
-                        max_prompt_bytes=min(
-                            request.limits.max_prompt_bytes,
-                            work.tracker.budget.max_prompt_bytes,
-                        ),
-                        max_response_bytes=maximum,
-                        max_output_tokens=512,
-                        timeout_seconds=timeout,
-                        limits=request.limits,
-                    )
-                ).text
+            model=request.model,
+            provider=review_provider,
+            prompt_cap=min(
+                request.limits.max_prompt_bytes, work.tracker.budget.max_prompt_bytes
             ),
+            max_response_bytes=min(request.limits.max_provider_response_bytes, 8192),
+            request=request,
+            output_tokens=512,
         )
+        raw = verify_primary(review_provider, verify_request, work)
         answer = strict_json(raw)
         proof = verify_claim_answer(
             answer,
@@ -1083,12 +936,13 @@ def run_exception_followups(
                 try:
                     response, failure = dispatch_exception_batch(
                         [packet],
-                        planned,
+                        planned[0],
                         provider,
                         work,
                         records_by_id,
                         comments_by_id,
                         new_evidence=True,
+                        plan=planned[1],
                     )
                 except (
                     ReviewInputError,
@@ -1315,7 +1169,7 @@ def run_decisions(
                 "dispatched": False,
                 "reason": DecisionReason.ANALYSIS.value,
             }
-    for batch, decision_request in _decision_batches(
+    for batch, decision_request, packed in _decision_batches(
         candidates,
         withheld,
         context,
@@ -1327,7 +1181,13 @@ def run_decisions(
     ):
         if exception_mode:
             response, why = dispatch_exception_batch(
-                batch, decision_request, provider, work, records_by_id, comments_by_id
+                batch,
+                decision_request,
+                provider,
+                work,
+                records_by_id,
+                comments_by_id,
+                plan=packed,
             )
             if response is not None:
                 native.append(response.metadata())
@@ -1338,7 +1198,7 @@ def run_decisions(
         for packet in batch:
             candidate_provenance[packet["candidate_id"]]["dispatched"] = True
         try:
-            response = provider.evaluate(decision_request, work)
+            response = dispatch_decision(provider, decision_request, work, plan=packed)
             response.validate(decision_request)
             if work.calls != before + 1:
                 raise ReviewInputError(
@@ -1398,17 +1258,23 @@ def run_decisions(
     verification_budget_held = 0
     prompt_context = build_verification_prompt_context(context)
     prompt_cap = min(request.limits.max_prompt_bytes, tracker.budget.max_prompt_bytes)
-    batches = _verification_batches(verify, prompt_context, prompt_cap, work, records)
-    for selected, prompt in batches:
-        if not selected:
-            if prompt == DecisionReason.PACKET.value:
+    for item in plan_verification_batches(
+        verify,
+        prompt_context,
+        prompt_cap,
+        work,
+        provider=review_provider,
+        model=request.model,
+        limits=request.limits,
+    ):
+        if isinstance(item, VerificationHold):
+            apply_verification_hold(item, records)
+            if item.reason is DecisionReason.PACKET:
                 verification_did_not_fit += 1
             else:
                 verification_budget_held += 1
-            continue
-        _verify_batch(
-            selected, prompt, request, review_provider, work, records, prompt_cap
-        )
+        else:
+            execute_verification(item, review_provider, work, records)
     verification_called = verified_exception or work.calls > verification_start
     decisions_complete = all(
         r["action"] in {"continue", "optional_suggestion"} for r in records
@@ -1495,10 +1361,13 @@ def run_decisions(
         if utf8_size(canonical(diagnostic_receipt)) <= MAX_RECEIPT_BYTES:
             receipt = diagnostic_receipt
     if not exception_mode and isinstance(request.head_sha, str):
+        from .human_assessment import finding_instance_fingerprint
+
         receipt = with_legacy_completeness(
             receipt,
             head_sha=request.head_sha,
             primary_complete=primary_complete,
+            claims=tuple(finding_instance_fingerprint(c) for c in result.comments),
             byte_limit=MAX_RECEIPT_BYTES,
         )
     if receipt.get("schema_version") == LEGACY_COMPLETENESS_SCHEMA:
@@ -1597,22 +1466,33 @@ def run_decisions(
                 bounded_work_receipt=None,
                 coverage_only_partial=preserve_coverage_only_partial,
             )
-        except ReviewInputError:
+        except ReviewInputError as exc:
             if receipt.get("schema_version") == LEGACY_COMPLETENESS_SCHEMA:
-                # Keep the bounded v1 Decision receipt. A primary-only work
-                # receipt cannot witness the execution after Decision calls;
-                # the service also clears bounded_stop_execution for this run.
-                try:
-                    return replace(
-                        result,
-                        decision_pass=strip_legacy_completeness(receipt),
-                        decision_origin_provenance=origin_provenance,
-                        review_status=result.review_status if complete else "partial",
-                        bounded_work_receipt=None,
-                        coverage_only_partial=preserve_coverage_only_partial,
-                    )
-                except ReviewInputError:
-                    pass
+                # Lose optional settlement proof before explanatory diagnostics.
+                # Neither downgrade may convert invalid data into approval.
+                size_error = "review result exceeds the configured size limit"
+                if str(exc) != size_error:
+                    raise
+                fallbacks = [strip_legacy_completeness(receipt)]
+                if LEGACY_CLAIMS in receipt:
+                    diagnostic = dict(receipt)
+                    del diagnostic[LEGACY_CLAIMS]
+                    fallbacks.insert(0, diagnostic)
+                for fallback in fallbacks:
+                    try:
+                        return replace(
+                            result,
+                            decision_pass=fallback,
+                            decision_origin_provenance=origin_provenance,
+                            review_status=result.review_status
+                            if complete
+                            else "partial",
+                            bounded_work_receipt=None,
+                            coverage_only_partial=preserve_coverage_only_partial,
+                        )
+                    except ReviewInputError as fallback_error:
+                        if str(fallback_error) != size_error:
+                            raise
             return replace(
                 result,
                 decision_origin_provenance=origin_provenance,
