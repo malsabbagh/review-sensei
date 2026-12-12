@@ -3,6 +3,7 @@ import os
 import tempfile
 import unittest
 from contextlib import redirect_stderr
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -231,13 +232,23 @@ class ConfigurationDocumentTests(unittest.TestCase):
         self.assertEqual(advanced.resources.timeout_seconds, 120.0)
         self.assertFalse(advanced.egress.allow_data_egress)
 
-    def test_provider_calls_and_review_deadline_accept_their_ceilings(self):
-        resources = parse(
-            "schema: 1\nadvanced:\n  resources:\n"
-            "    max_provider_calls: 64\n    review_deadline_seconds: 900\n"
-        ).advanced.resources
-        self.assertEqual(resources.max_provider_calls, 64)
-        self.assertEqual(resources.review_deadline_seconds, 900)
+    def test_provider_calls_and_review_deadline_accept_supported_ceilings(self):
+        for seconds in (600, 900, 1800):
+            with self.subTest(seconds=seconds):
+                configuration = parse(
+                    "schema: 1\nadvanced:\n  resources:\n"
+                    "    timeout_seconds: 60\n    max_provider_calls: 64\n"
+                    f"    review_deadline_seconds: {seconds}\n"
+                )
+                resources = configuration.advanced.resources
+                self.assertEqual(resources.timeout_seconds, 60.0)
+                self.assertEqual(resources.max_provider_calls, 64)
+                self.assertEqual(resources.review_deadline_seconds, seconds)
+                budget = _configured_resource_budget(
+                    ResourceBudget.create(), configuration
+                )
+                self.assertEqual(budget.timeout_ms, seconds * 1000)
+                budget.validate_against_limits()
         self.assertIsNone(parse(MINIMAL).advanced.resources.review_deadline_seconds)
 
     def test_advanced_hard_ceilings_are_not_configurable(self):
@@ -251,7 +262,7 @@ class ConfigurationDocumentTests(unittest.TestCase):
         self.assertIn("packaged ceiling", str(timeout.exception))
         for field, value in (
             ("max_provider_calls", 65),
-            ("review_deadline_seconds", 901),
+            ("review_deadline_seconds", 1801),
         ):
             with (
                 self.subTest(field=field),
@@ -1063,14 +1074,30 @@ class RaisedResourceCeilingTests(unittest.TestCase):
         self.assertEqual((work.max_chunks, work.max_provider_calls), (8, 8))
 
     def test_calls_chunks_and_deadline_may_rise_to_their_ceilings_only(self):
-        ResourceBudget.create(max_provider_calls=64, timeout_ms=900_000)
+        for timeout_ms in (600_000, 900_000, 900_001, 1_800_000):
+            with self.subTest(timeout_ms=timeout_ms):
+                budget = ResourceBudget.create(
+                    max_provider_calls=64, timeout_ms=timeout_ms
+                )
+                self.assertEqual(budget.timeout_ms, timeout_ms)
+                budget.validate_against_limits()
         TotalWorkBudget(max_chunks=64, max_provider_calls=64)
-        for overrides in ({"max_provider_calls": 65}, {"timeout_ms": 900_001}):
+        for overrides in ({"max_provider_calls": 65}, {"timeout_ms": 1_800_001}):
             with self.subTest(overrides=overrides), self.assertRaises(ReviewInputError):
                 ResourceBudget.create(**overrides)
         for overrides in ({"max_chunks": 65}, {"max_provider_calls": 65}):
             with self.subTest(overrides=overrides), self.assertRaises(ReviewInputError):
                 TotalWorkBudget(**overrides)
+
+    def test_programmatic_review_deadline_above_ceiling_fails_budget_validation(self):
+        # Python callers can construct a policy without the YAML loader.
+        configuration = default_configuration()
+        advanced = configuration.advanced
+        resources = replace(advanced.resources, review_deadline_seconds=1801)
+        policy = replace(configuration, advanced=replace(advanced, resources=resources))
+        budget = _configured_resource_budget(ResourceBudget.create(), policy)
+        with self.assertRaisesRegex(ReviewInputError, "timeout_ms exceeds"):
+            budget.validate_against_limits()
 
     def test_configured_call_cap_applies_only_to_unified_work(self):
         for mode, expected_calls in (("unified", 64), ("legacy", 8)):
@@ -1079,13 +1106,13 @@ class RaisedResourceCeilingTests(unittest.TestCase):
                     "schema: 1\nadvanced:\n"
                     f"  review_work:\n    mode: {mode}\n"
                     "  resources:\n"
-                    "    max_provider_calls: 64\n    review_deadline_seconds: 900\n"
+                    "    max_provider_calls: 64\n    review_deadline_seconds: 1800\n"
                 )
                 budget = _configured_resource_budget(
                     ResourceBudget.create(), configuration
                 )
                 self.assertEqual(budget.max_provider_calls, expected_calls)
-                self.assertEqual(budget.timeout_ms, 900_000)
+                self.assertEqual(budget.timeout_ms, 1_800_000)
                 budget.validate_against_limits()
 
 

@@ -4,33 +4,37 @@
 import argparse
 import dataclasses
 import hashlib
-import importlib.metadata
 import json
 import sys
 from pathlib import Path
-
-from review_sensei.budgets import ProviderCapabilities, ReviewWorkBudgets
-from review_sensei.human_assessment import HumanAssessmentDecision, HumanAssessmentReply
-from review_sensei.models import (
-    ConversationContext,
-    ConversationMessage,
-    ConversationReply,
-    ReviewDocument,
-    ReviewRequest,
-)
-from review_sensei.outcomes import ResourceBudget
-from review_sensei.validation import ReviewLimits, TotalWorkBudget
+from runpy import run_path
 
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--expected-version", required=True)
+    contracts = run_path(
+        str(Path(__file__).resolve().parents[2] / "scripts/qualify_published_cli.py")
+    )
+    contracts["add_resource_contract_arguments"](p)
     p.add_argument("--report", type=Path, required=True)
     a = p.parse_args()
-    assert importlib.metadata.version("review-sensei") == a.expected_version
-    # scripts/qualify_published_cli.py pins 0.6.23 as the sole historical regression baseline.
-    max_calls_ceiling = 32 if a.expected_version == "0.6.23" else 64
-    timeout_ms_ceiling = 600000 if a.expected_version == "0.6.23" else 900000
+    resources = contracts["require_installed_review_resources"](p, a)
+
+    from review_sensei.budgets import ProviderCapabilities, ReviewWorkBudgets
+    from review_sensei.human_assessment import (
+        HumanAssessmentDecision,
+        HumanAssessmentReply,
+    )
+    from review_sensei.models import (
+        ConversationContext,
+        ConversationMessage,
+        ConversationReply,
+        ReviewDocument,
+        ReviewRequest,
+    )
+    from review_sensei.outcomes import ResourceBudget
+    from review_sensei.validation import ReviewLimits, TotalWorkBudget
+
     a.report.mkdir(parents=True, exist_ok=True)
     rows = []
     inventory = []
@@ -60,13 +64,13 @@ def main():
         ceilings = {**defaults}
         if cls is TotalWorkBudget:
             ceilings.update(
-                max_chunks=max_calls_ceiling,
-                max_provider_calls=max_calls_ceiling,
+                max_chunks=resources.provider_calls_ceiling,
+                max_provider_calls=resources.provider_calls_ceiling,
             )
         if cls is ResourceBudget:
             ceilings.update(
-                max_provider_calls=max_calls_ceiling,
-                timeout_ms=timeout_ms_ceiling,
+                max_provider_calls=resources.provider_calls_ceiling,
+                timeout_ms=resources.deadline_ceiling_seconds * 1000,
                 max_prompt_bytes=4194304,
             )
         for field, default in defaults.items():
