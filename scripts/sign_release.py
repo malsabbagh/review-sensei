@@ -158,51 +158,15 @@ def valid_signature(status: str, fingerprint: str) -> None:
         raise ValueError("tag is not validly signed by the dedicated release key")
 
 
-def sign(
+@contextmanager
+def local_signed_tags(
     root: Path,
     sha: str,
-    version: str,
-    date: str,
-    github_version: str | None = None,
-) -> dict[str, str]:
-    prep.workflow_context()
-    fingerprint, email = signing_identity()
-    if git(root, "remote", "get-url", "origin").removesuffix(".git") != (
-        f"https://github.com/{docs.REPOSITORY}"
-    ):
-        raise ValueError("signing origin must be the fixed release repository")
-    bot.check(
-        os.environ.get("RELEASE_DOCS_APP_ID", ""),
-        os.environ.get("RELEASE_DOCS_APP_SLUG", ""),
-    )
-    registered_identity(fingerprint, email)
-    qualify(root, sha, version, date)
-    if github_version is None:
-        selected = [("v" + version, f"ReviewSensei {version}")]
-    else:
-        receipt = prep.receipt_record(root)
-        if receipt["github_version"] != github_version:
-            raise ValueError("hosted release intent differs from the prepared receipt")
-        selected = []
-        if receipt["engine_tag"]:
-            selected.append((receipt["engine_tag"], f"ReviewSensei {version}"))
-        if receipt["github_tag"]:
-            selected.append(
-                (
-                    receipt["github_tag"],
-                    f"review-sensei-github {receipt['github_version']}",
-                )
-            )
-            publication_gates("pypi-github")
-        if not selected:
-            raise ValueError("prepared release has no tag")
-    # Deliberately refuse even a same-version existing tag. Publication retry
-    # belongs to the existing Release run, never a second signing operation.
-    for tag, _message in selected:
-        if tag.startswith("github-v"):
-            prep.unused_github(tag.removeprefix("github-v"))
-        else:
-            prep.unused(tag.removeprefix("v"))
+    selected: list[tuple[str, str]],
+    fingerprint: str,
+    email: str,
+) -> Iterator[tuple[dict[str, str], list[tuple[str, str]]]]:
+    """Create and verify local annotations; callers retain all remote authority."""
     with signing_home() as home:
         home.chmod(0o700)
         key = home / "key.asc"
@@ -307,62 +271,7 @@ def sign(
                     )
                 )
                 signed.append((tag, tag_object))
-            # Refresh every authority after importing/signing, just before write.
-            qualify(root, sha, version, date)
-            for tag, _message in selected:
-                if tag.startswith("github-v"):
-                    prep.unused_github(tag.removeprefix("github-v"))
-                else:
-                    prep.unused(tag.removeprefix("v"))
-            if any(tag.startswith("github-v") for tag, _message in selected):
-                publication_gates("pypi-github")
-            bot.check(
-                os.environ["RELEASE_DOCS_APP_ID"], os.environ["RELEASE_DOCS_APP_SLUG"]
-            )
-            registered_identity(fingerprint, email)
-            if prep.remote_main() != sha or prep.ci_once(sha) is None:
-                raise ValueError("main/CI advanced before immutable tag push")
-            for tag, tag_object in signed:
-                pushed = subprocess.run(
-                    [
-                        "git",
-                        "-C",
-                        str(root),
-                        "-c",
-                        "credential.helper=",
-                        "-c",
-                        "credential.helper=!gh auth git-credential",
-                        "push",
-                        "origin",
-                        f"{tag_object}:refs/tags/{tag}",
-                    ],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                )
-                # Reconcile a dropped push response only against this exact
-                # verified object. Never delete, update or force a remote tag.
-                remote_object, remote_source = docs.signed_python_tag_identity(tag)
-                if (remote_object, remote_source) != (tag_object, sha):
-                    raise ValueError(
-                        "remote signed tag does not match the exact created object"
-                    )
-                if pushed.returncode:
-                    print(
-                        "git push release tag returned exit code "
-                        f"{pushed.returncode}; exact GitHub-verified object reconciled"
-                    )
-            first_tag, first_object = signed[0]
-            result = {
-                "tag": first_tag,
-                "source_sha": sha,
-                "tag_object_sha": first_object,
-                "fingerprint": fingerprint,
-            }
-            if len(signed) > 1:
-                result["github_tag"] = signed[1][0]
-                result["github_tag_object_sha"] = signed[1][1]
-            return result
+            yield env, signed
         finally:
             # Ephemeral runner keyring; no private artifact/cache is uploaded.
             actions: list[tuple[str, Callable[[], Any]]] = [
@@ -388,6 +297,110 @@ def sign(
                     for tag in created
                 )
             cleanup(actions)
+
+
+def sign(
+    root: Path,
+    sha: str,
+    version: str,
+    date: str,
+    github_version: str | None = None,
+) -> dict[str, str]:
+    prep.workflow_context()
+    fingerprint, email = signing_identity()
+    if git(root, "remote", "get-url", "origin").removesuffix(".git") != (
+        f"https://github.com/{docs.REPOSITORY}"
+    ):
+        raise ValueError("signing origin must be the fixed release repository")
+    bot.check(
+        os.environ.get("RELEASE_DOCS_APP_ID", ""),
+        os.environ.get("RELEASE_DOCS_APP_SLUG", ""),
+    )
+    registered_identity(fingerprint, email)
+    qualify(root, sha, version, date)
+    if github_version is None:
+        selected = [("v" + version, f"ReviewSensei {version}")]
+    else:
+        receipt = prep.receipt_record(root)
+        if receipt["github_version"] != github_version:
+            raise ValueError("hosted release intent differs from the prepared receipt")
+        selected = []
+        if receipt["engine_tag"]:
+            selected.append((receipt["engine_tag"], f"ReviewSensei {version}"))
+        if receipt["github_tag"]:
+            selected.append(
+                (
+                    receipt["github_tag"],
+                    f"review-sensei-github {receipt['github_version']}",
+                )
+            )
+            publication_gates("pypi-github")
+        if not selected:
+            raise ValueError("prepared release has no tag")
+    # Deliberately refuse even a same-version existing tag. Publication retry
+    # belongs to the existing Release run, never a second signing operation.
+    for tag, _message in selected:
+        if tag.startswith("github-v"):
+            prep.unused_github(tag.removeprefix("github-v"))
+        else:
+            prep.unused(tag.removeprefix("v"))
+    with local_signed_tags(root, sha, selected, fingerprint, email) as (env, signed):
+        # Refresh every authority after importing/signing, just before write.
+        qualify(root, sha, version, date)
+        for tag, _message in selected:
+            if tag.startswith("github-v"):
+                prep.unused_github(tag.removeprefix("github-v"))
+            else:
+                prep.unused(tag.removeprefix("v"))
+        if any(tag.startswith("github-v") for tag, _message in selected):
+            publication_gates("pypi-github")
+        bot.check(
+            os.environ["RELEASE_DOCS_APP_ID"], os.environ["RELEASE_DOCS_APP_SLUG"]
+        )
+        registered_identity(fingerprint, email)
+        if prep.remote_main() != sha or prep.ci_once(sha) is None:
+            raise ValueError("main/CI advanced before immutable tag push")
+        for tag, tag_object in signed:
+            pushed = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(root),
+                    "-c",
+                    "credential.helper=",
+                    "-c",
+                    "credential.helper=!gh auth git-credential",
+                    "push",
+                    "origin",
+                    f"{tag_object}:refs/tags/{tag}",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            # Reconcile a dropped push response only against this exact
+            # verified object. Never delete, update or force a remote tag.
+            remote_object, remote_source = docs.signed_python_tag_identity(tag)
+            if (remote_object, remote_source) != (tag_object, sha):
+                raise ValueError(
+                    "remote signed tag does not match the exact created object"
+                )
+            if pushed.returncode:
+                print(
+                    "git push release tag returned exit code "
+                    f"{pushed.returncode}; exact GitHub-verified object reconciled"
+                )
+        first_tag, first_object = signed[0]
+        result = {
+            "tag": first_tag,
+            "source_sha": sha,
+            "tag_object_sha": first_object,
+            "fingerprint": fingerprint,
+        }
+        if len(signed) > 1:
+            result["github_tag"] = signed[1][0]
+            result["github_tag_object_sha"] = signed[1][1]
+        return result
 
 
 def main() -> int:

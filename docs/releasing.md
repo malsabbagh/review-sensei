@@ -575,6 +575,35 @@ The same object-bound default-branch dispatch can revalidate the current v6
 independently of this pre-move procedure. A workflow-only update can retain
 both Python package versions.
 
+### Automatic bare v6 source updates
+
+`promote-v6-source.yml` listens for a successful completion of exact protected
+`main` push CI. It is **read-only by default**. Setting the repository variable
+`V6_SOURCE_AUTO_PROMOTION=true` enables the existing `release-docs-main`
+signer job. Once enabled, **every eligible exact latest-main CI pass** can move
+bare `v6` without waiting for any PyPI release. Existing callers on `@v6` keep
+building both wheels from the qualified source; `v6-stable`, immutable version
+tags, PyPI publication and new-install defaults are not changed by this workflow.
+
+Admission checks the canonical repository, CI workflow and current successful
+run/attempt, all required CI jobs, the installed v6 entry smoke step, and the
+existing owner-signed tag. The release docs App and existing dedicated signing
+key are used only by the separate promotion job; no new key, permission or
+review exception is required. The job checks the exact main commit again
+immediately before a one-ref push with the old tag object as its lease. It
+requires GitHub to verify the same new annotated object and source afterwards.
+The App push starts the normal downstream major-channel validator; its green
+result is separate from the signed readback. A failure or uncertain write never
+permits a retry with another source or a lease reset.
+
+This initial automatic lane is for forward, source-only updates. An unchanged
+source is a no-op. Changes to either public workflow or package manifest, a
+missing or invalid signed old `v6`, and a rollback require the manual owner
+procedure above. Keep the flag unset until read-only admission has been observed
+on a green main push. Turn it off and let any active promotion finish before a
+manual cutover, cohort/drain operation or rollback. Protected approvals and
+provider/Worker validation still apply to such operations.
+
 ### Verify the candidate before an authorized move
 
 From a trusted checkout containing this policy, use the automatic

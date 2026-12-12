@@ -11,21 +11,8 @@ from prepare_release import ci_once
 from release_channels import latest_jobs
 
 
-def qualify(source, old_object, output):
-    receipt = gate.qualify(
-        {
-            "channel": "v6",
-            "mode": "v6-candidate",
-            "source_sha": gate.sha(source),
-            "tag_object": gate.sha(old_object),
-        },
-        output,
-    )
-    if receipt["status"] != "PASS":
-        raise ValueError("candidate v6 workflow surface did not qualify")
-    run = ci_once(source)
-    if run is None or run["status"] != "completed" or run["conclusion"] != "success":
-        raise ValueError("v6 candidate requires successful exact-main CI")
+def installed_entry_smoke(run, source):
+    """Bind the named successful installed v6 step to the selected CI run."""
     jobs = [
         j
         for j in latest_jobs(run)
@@ -53,6 +40,30 @@ def qualify(source, old_object, output):
         raise ValueError(
             "installed v6 candidate smoke failed or belongs to another source"
         )
+    return {
+        "run_id": run["id"],
+        "attempt": run["run_attempt"],
+        "job_id": job["id"],
+        "job_attempt": job["run_attempt"],
+    }
+
+
+def qualify(source, old_object, output):
+    receipt = gate.qualify(
+        {
+            "channel": "v6",
+            "mode": "v6-candidate",
+            "source_sha": gate.sha(source),
+            "tag_object": gate.sha(old_object),
+        },
+        output,
+    )
+    if receipt["status"] != "PASS":
+        raise ValueError("candidate v6 workflow surface did not qualify")
+    run = ci_once(source)
+    if run is None or run["status"] != "completed" or run["conclusion"] != "success":
+        raise ValueError("v6 candidate requires successful exact-main CI")
+    installed = installed_entry_smoke(run, source)
     fresh = ci_once(source)
     if fresh is None or any(
         fresh.get(key) != run[key]
@@ -60,12 +71,7 @@ def qualify(source, old_object, output):
     ):
         raise ValueError("v6 candidate CI changed during qualification")
     gate.assert_current(receipt, before_move=True)
-    receipt["installed_ci"] = {
-        "run_id": run["id"],
-        "attempt": run["run_attempt"],
-        "job_id": job["id"],
-        "job_attempt": job["run_attempt"],
-    }
+    receipt["installed_ci"] = installed
     (output / "v6-candidate.json").write_text(json.dumps(receipt, indent=2) + "\n")
     return receipt
 
