@@ -120,7 +120,7 @@ Collect hosted evidence for overlapping same-head executions after rollout.
 - Related issue: #86
 - Pull request: draft PR to be linked
 - Supersedes: none
-- Superseded by: [ADR 0057](0057-one-check-run-as-the-single-merge-authority.md)
+- Superseded by: [ADR 0057](../0057-one-check-run-as-the-single-merge-authority.md)
 - Related: [ADR 0032](0032-blocking-finding-classification-for-approvals.md)
 
 The `REQUEST_CHANGES` review event described above is superseded: enforcement

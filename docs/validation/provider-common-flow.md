@@ -101,9 +101,10 @@ The preceding 86-method observations identify the earlier helper. Frozen source
 `28ceeeae9203ca6942fb8fe733f96c0aac82f499` expands it to 116 methods with
 the five additional ingress/control methods described in
 [the provider-flow matrix](provider-flows.md). The
-[exact expanded receipt](provider-ingress-candidate.json) records 3,741 checkout
-tests, four complete coverage workers at 82.77% (unchanged 80% floor), and all 16
-required local gates. All 871 tracked build inputs matched the Git archive.
+historical candidate receipt (`provider-ingress-candidate.json`, purged in
+repository cleanup) recorded 3,741 checkout tests, four complete coverage
+workers at 82.77% (unchanged 80% floor), and all 16 required local gates. All
+871 tracked build inputs matched the Git archive.
 
 The exact installed wheels passed 234 dist-safe tests, 11 downstream tests and 18
 OpenAI configuration cases outside checkout. All six post-package suites passed

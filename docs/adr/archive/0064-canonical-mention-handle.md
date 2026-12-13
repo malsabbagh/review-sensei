@@ -40,7 +40,7 @@ then monitor the draft PR's complete CI matrix.
 
 ## Rollout and rollback
 
-See [the rollout guide](../mention-handle-rollout.md). Promotion and consumer PRs
+See [the rollout guide](../../mention-handle-rollout.md). Promotion and consumer PRs
 are separate actions. No immutable release, permission or App-name changes are
 part of this PR. Roll back the product and consumer alias changes together if
 needed; `@sensei` remains available throughout.

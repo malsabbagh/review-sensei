@@ -117,7 +117,7 @@ trigger subscriptions, background polling, authority for synthetic queue SHAs,
 or even more attempts at a permanently indivisible operation are not recovery
 of the existing bounded PR operation.
 
-For historical counterexamples, see [ADR 0133](adr/0133-historical-review-recovery-and-nonterminal-boundaries.md).
+For historical counterexamples, see [ADR 0133](adr/archive/0133-historical-review-recovery-and-nonterminal-boundaries.md).
 Its #443, SiteVault #142/#153, #408 and TaskAlong #41 examples are distinct.
 Neither fixture success nor fixing a forward-looking guard establishes the
 cause or outcome of any old attempt.

@@ -275,7 +275,7 @@ directions, so a rollback does not duplicate or revoke an approval by itself.
 ## Amendment 2026-09-26: branch-surface reads
 
 The Decision section said ReviewSensei "never reads or changes branch
-protection". [ADR 0056](0056-host-fact-placement-and-honest-approval-presentation.md),
+protection". [ADR 0056](archive/0056-host-fact-placement-and-honest-approval-presentation.md),
 adopted in the same slice, has the publisher read the branch's
 conversation-resolution requirement - branch rules, then classic branch
 protection - before it opens optional inline threads, treating an unreadable or
@@ -333,11 +333,11 @@ reconciled to match the updated persisted eligibility state.
 ## Links
 
 - [Epic #181](https://github.com/malsabbagh/review-sensei/issues/181)
-- [ADR 0030](0030-gate-app-approvals-on-resolved-review-threads-and-exact-head-review-safety.md)
-- [ADR 0032](0032-blocking-finding-classification-for-approvals.md)
-- [ADR 0035](0035-request-changes-for-blocking-findings.md) (superseded by this record)
-- [ADR 0043](0043-structured-run-outcomes-budgets-and-publication-recovery.md)
-- [ADR 0055](0055-merge-focused-default-and-legacy-retirement.md)
+- [ADR 0030](archive/0030-gate-app-approvals-on-resolved-review-threads-and-exact-head-review-safety.md)
+- [ADR 0032](archive/0032-blocking-finding-classification-for-approvals.md)
+- [ADR 0035](archive/0035-request-changes-for-blocking-findings.md) (superseded by this record)
+- [ADR 0043](archive/0043-structured-run-outcomes-budgets-and-publication-recovery.md)
+- [ADR 0055](archive/0055-merge-focused-default-and-legacy-retirement.md)
 
 ### Diagnostic accuracy correction
 

@@ -121,4 +121,4 @@ repository access for their exact human authors. The same read transport and
 deadline are required for every revalidation. A successful read returns the
 existing `FeedbackSelection`; it adds no wire schema, grant or authoritative
 receipt. Target inventory, prompt and finalization integration remain explicitly
-separate. See the [v6 read-only handoff](../human-assessment.md#v6-read-only-selection-handoff).
+separate. See the [v6 read-only handoff](../../human-assessment.md#v6-read-only-selection-handoff).

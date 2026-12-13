@@ -140,10 +140,10 @@ PyPI package is not yet available.
 ## Links
 
 - Related private tracker: #64
-- [Setup installation guidance](../installation.md)
-- [GitHub App registration](../github-app-registration.md)
-- [Public contracts](../public-contracts.md)
-- [Cloudflare Worker package](../../deploy/cloudflare/README.md)
+- [Setup installation guidance](../../installation.md)
+- [GitHub App registration](../../github-app-registration.md)
+- [Public contracts](../../public-contracts.md)
+- [Cloudflare Worker package](../../../deploy/cloudflare/README.md)
 - [ADR 0025](0025-cloud-local-feature-parity-and-conversation-reactions.md)
 
 ## Amendment - public channel `v5`

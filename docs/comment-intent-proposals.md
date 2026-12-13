@@ -53,7 +53,7 @@ Risk/coverage/media dispositions and recovery remain explicit-only; approval
 prose can propose status, not approval. Even maintain/admin and admitted
 extraction do not bypass current-head, evidence, native-effect or accounting
 gates. Model quality, speed and cost have not been measured. See
-[ADR 0121](adr/0121-proposal-only-comment-intent.md) for boundaries and follow-ups.
+[ADR 0121](adr/archive/0121-proposal-only-comment-intent.md) for boundaries and follow-ups.
 
 ## Multi-item batch proposals
 

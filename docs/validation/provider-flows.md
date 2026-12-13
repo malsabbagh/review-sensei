@@ -108,7 +108,8 @@ approval requirement is weakened to qualify a provider.
 
 ## Integrated candidate observation
 
-The [exact-source receipt](combined-lifecycle-provider-candidate.json) records
+The historical exact-source receipt (`combined-lifecycle-provider-candidate.json`,
+purged in repository cleanup) recorded
 unpublished source `b2bf03400788ad2a507cecded65b2b912c3cd2e3`, including the
 PR315 storage and duplicate replay fixes. All 3,710 checkout tests passed in
 normal discovery and four disjoint coverage workers, with 82.71% coverage and

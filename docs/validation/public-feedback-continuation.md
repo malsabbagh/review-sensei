@@ -56,7 +56,8 @@ These safeguards preserve original absolute deadline/expiry and max elapsed age.
 
 ## Earlier exact source and package evidence
 
-The [candidate receipt](public-feedback-continuation-candidate.json) binds frozen
+The historical candidate receipt (`public-feedback-continuation-candidate.json`,
+purged in repository cleanup) bound frozen
 source `8be565aa8c27d39d54e7ce7863ecb09710fd9995`. All 16 local gates pass,
 including 3,766 normal tests, four complete coverage workers and 82.79% coverage
 at the unchanged 80% floor. Exact installed wheels pass 248 distribution tests,
@@ -72,7 +73,7 @@ requires new exact-head source, package, CI and hosted-review evidence.
 
 ## Explicit bounded prepared-context 100-finding profile
 
-ADR [0085](../adr/0085-bounded-complete-selected-feedback-reports.md) adds two
+ADR [0085](../adr/archive/0085-bounded-complete-selected-feedback-reports.md) adds two
 independent trusted-library opt-ins: an authenticated exact-inventory reference
 for `pack_queue_state`/`unpack_queue_state`, and the `shared-guidance-v1` pending
 report layout. The unchanged 100-finding fixture retains varied SHA-256 IDs and

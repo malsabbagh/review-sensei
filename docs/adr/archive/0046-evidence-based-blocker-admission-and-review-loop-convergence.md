@@ -239,7 +239,7 @@ thread mutation requires migration.
 - Pull request: [#138](https://github.com/malsabbagh/review-sensei/pull/138) (C2); C1: [#137](https://github.com/malsabbagh/review-sensei/pull/137)
 - Related: [ADR 0032](0032-blocking-finding-classification-for-approvals.md),
   [ADR 0035](0035-request-changes-for-blocking-findings.md),
-  [ADR 0039](0039-verify-candidate-findings-before-publication.md),
+  [ADR 0039](../0039-verify-candidate-findings-before-publication.md),
   [ADR 0042](0042-incremental-reviews-and-finding-lifecycle.md),
   [ADR 0043](0043-structured-run-outcomes-budgets-and-publication-recovery.md)
 - Supersedes: none

@@ -6,7 +6,7 @@ result bytes were unavailable; its finding count is unknown. Representative
 fixtures reproduce the legacy 24 KiB inventory refusal without claiming to
 reconstruct that run. Its incomplete coverage remains an approval blocker.
 
-[ADR 0094](adr/0094-default-human-inventory-reference.md) defines the proposed
+[ADR 0094](adr/archive/0094-default-human-inventory-reference.md) defines the proposed
 schema 5 composition. This document is a test map, not release or rollout
 approval. Existing schema 4 component work is not activated wholesale.
 

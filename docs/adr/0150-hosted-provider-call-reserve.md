@@ -11,9 +11,9 @@ Related issue: User request during [PR #727](https://github.com/malsabbagh/revie
 Implementation in [PR #728](https://github.com/malsabbagh/review-sensei/pull/728).
 
 Amends [ADR 0147](0147-serialized-review-request-admission.md) and the primary
-correction limits in [ADR 0028](0028-bounded-review-output-recovery.md),
-[ADR 0043](0043-structured-run-outcomes-budgets-and-publication-recovery.md)
-and [ADR 0067](0067-shared-review-work-mechanics.md).
+correction limits in [ADR 0028](archive/0028-bounded-review-output-recovery.md),
+[ADR 0043](archive/0043-structured-run-outcomes-budgets-and-publication-recovery.md)
+and [ADR 0067](archive/0067-shared-review-work-mechanics.md).
 
 ## Context
 

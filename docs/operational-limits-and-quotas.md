@@ -1,7 +1,7 @@
 # Operational Limits, Policy Drift, and Quota Recovery Guide
 
 This guide documents the fail-closed operational boundaries formalized in
-[ADR 0137](adr/0137-operational-limits-title-policy-and-quota-boundaries.md),
+[ADR 0137](adr/archive/0137-operational-limits-title-policy-and-quota-boundaries.md),
 together with the exact deterministic recovery steps for each boundary.
 
 ## Summary of Boundaries

@@ -262,7 +262,7 @@ Inject the same authority into `ReviewPublisher` and standalone
 `recover_review` accepts the same context without a model call. The authority
 covers one exact effective runtime configuration with a single stage provider;
 changed configuration requires a separately checked authority. See
-[ADR 0083](adr/0083-trusted-runtime-openrouter-qualification.md) for the complete
+[ADR 0083](adr/archive/0083-trusted-runtime-openrouter-qualification.md) for the complete
 composition, trust and migration contract.
 
 Every public finalizer call requires matching App-owned exact-head eligibility

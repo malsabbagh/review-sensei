@@ -38,7 +38,7 @@ See [ADR 0144](adr/0144-github-governed-recovery.md) and [data handling](data-ha
 
 ## Quarantined review lineage
 
-[ADR 0115](adr/0115-quarantined-review-lineage.md) proposes an explicit isolated
+[ADR 0115](adr/archive/0115-quarantined-review-lineage.md) proposes an explicit isolated
 successor for a recognized unresolved predecessor. The predecessor root, history,
 uncertainty and accounting remain immutable evidence. The successor preserves all
 historical assessment obligations and uses a genuinely new run's finite allowance;
@@ -52,7 +52,7 @@ context. Partial coverage and all raw candidates remain evidence. A separate
 installed registration binds the complete original/refused execution census,
 source/broker provenance and per-surface exposure. The literal-path contract
 keeps its original complete-result predicate. Published-tail isolation carries
-both publication origins independently; see [ADR 0116](adr/0116-published-tail-quarantine.md).
+both publication origins independently; see [ADR 0116](adr/archive/0116-published-tail-quarantine.md).
 
 Retain future storage; admit full native tails before effects. Unknown writes never refund. Guarded readers share a cold cursor.
 
@@ -85,7 +85,7 @@ Quarantine registry: append-only, empty; workflow disabled until reviewed exact 
 
 One caller HTTP allowance: root api_request_limit (default 512). Only v3 purpose/source/repo/PR/head/run/attempt/job/workflow authority enables work. Successors prove cessation; uncertain/abandoned capacity stays charged. Archive predecessors unchanged: terminal or confirmed historical v2 receipt. Settle holds explicitly. Only exact results/proven pre-entry aborts close actions; unknown work stays pending. Historical readers require exact review/archive evidence, fresh authority and no writes. Finite operation/page limits can refuse with caller capacity unused.
 
-The unconnected [observed ancestry reader](adr/0127-observed-action-result-ancestry.md)
+The unconnected [observed ancestry reader](adr/archive/0127-observed-action-result-ancestry.md)
 authenticates each linked archive and returned action result under the original
 read allowance. Its bounded immutable output supplies no settlement, latest-root,
 writer or recovery authority.
@@ -103,7 +103,7 @@ separate limits. `run_authority` authenticates current bindings, and
 `prior_rescan_publication` supplies historical evidence without write authority.
 A media receipt alone does not provide typed terminal-result proof.
 Offline historical packets require positive terminal-result authentication; absent producer/result proof never establishes settlement. Positive-cost continuation requires known sufficient original allowance; zero-request checks leave unavailable allowance unknown (ADR 0133).
-See [ADR 0111](adr/0111-caller-api-work-allowance.md).
+See [ADR 0111](adr/archive/0111-caller-api-work-allowance.md).
 
 ## Default human inventory references
 
@@ -124,7 +124,7 @@ and one original command read allowance.
 ## G17 private recovery-store platform boundary
 
 Optional original-context handoff requires POSIX ownership/mode enforcement; non-POSIX opt-in refuses before key access/storage, while unconfigured operation remains available. Require bounded reads, exact HMAC encoding and preservation of unauthenticated/malformed cache evidence during expiry pruning. No ACL qualification, writer authority, schema migration, budget expansion or historical settlement follows (ADR 0131; ADR 0135 stabilization addendum).
-References: [ADR 0131](adr/0131-provenance-retention-representability-and-capacity-envelope.md) and [ADR 0135 stabilization addendum](adr/0135-branch-state-lifecycle.md#g17-private-store-stabilization-on-pr-451).
+References: [ADR 0131](adr/archive/0131-provenance-retention-representability-and-capacity-envelope.md) and [ADR 0135 stabilization addendum](adr/archive/0135-branch-state-lifecycle.md#g17-private-store-stabilization-on-pr-451).
 
 ## Explicit human file review (local, opt-in)
 
@@ -136,7 +136,7 @@ comments use HTTP 201. Existing owned readback and current snapshot fences
 stay in place. Protocol failures expose fixed operation/status fields without raw bodies.
 Fresh source, permission, root, request, thread, qualification and full PR facts gate approval. Current finding facts require an exact-result index and positive resolution proof; never infer resolution from false flags. Never complete AI coverage/result/baseline/cache or carry across heads. Unknown writes need exact owned readback; unproven entered actions refuse replay (Proposed ADR 0103; ADR 0077).
 
-Reference: [Proposed ADR 0103](adr/0103-bounded-hosted-media-confirmation.md); [ADR 0077](adr/0077-explicit-human-file-review.md).
+Reference: [Proposed ADR 0103](adr/archive/0103-bounded-hosted-media-confirmation.md); [ADR 0077](adr/archive/0077-explicit-human-file-review.md).
 
 For the operational flows and separate analysis, persistence, reassessment and
 approval bounds, see [Review pipelines and customization](review-pipelines.md).
@@ -167,7 +167,7 @@ provider and `bounded-complete-text-v1` adapter contract. Shared discovery and
 reassessment check that identity before planning and dispatch. Ollama advertises the contract only with explicit fixed-model `require_completion_metadata=True`: it requires normal completion, exact model and bounded integer token usage before returning text. Present incomplete, length-terminated or over-cap metadata also refuses in legacy mode; absent legacy metadata retains its prior disposition.
 This change activates no qualified profile or workflow. Remote tokenizer mapping,
 producer authority and full lifecycle qualification remain separate gates. See
-[ADR 0075](adr/0075-complete-provider-response-contract.md).
+[ADR 0075](adr/archive/0075-complete-provider-response-contract.md).
 
 ## Inactive comment intent proposals
 
@@ -283,17 +283,17 @@ ReviewBaseline -------------> IncrementalReviewPlan + late classification
 
 ReviewService.run emits versioned RunOutcome. Hard budgets cap provider calls, transport retries, prompt/output bytes and elapsed time. Primary review allows up to three structural corrections. Transport retries have a separate limit. Opt-in RecoveryArtifact republishes validated results without models or trusted learnings/configuration changes (ADR 0043).
 
-Reference: [ADR 0043](adr/0043-structured-run-outcomes-budgets-and-publication-recovery.md).
+Reference: [ADR 0043](adr/archive/0043-structured-run-outcomes-budgets-and-publication-recovery.md).
 
 An operator-ledger analysis checkpoint commits the logical review round before
 GitHub publication. An identical retry whose publication is pending or failed
 reports `publication_recovery_required` without another provider call or ledger
 charge. It requires the original validated result and trusted admission contexts;
 ledger baseline/digests cannot reconstruct them. Reusable runners publish new or independently validated retained results. Opt-in publication-failure diagnostics retain reviewed diff and trusted configuration/admission contexts up to 7 days, disabled by `artifacts: none`. Local analysis-only duplicates remain unchanged. PR223 amendment to
-[ADR 0052](adr/0052-logical-review-transaction-across-analysis-and-publication.md).
+[ADR 0052](adr/archive/0052-logical-review-transaction-across-analysis-and-publication.md).
 
 Opt-in recovery binds original trusted policy, exact base/head diff and authenticated prior baseline. Configuration/evidence/policy/reservation must match committed transaction. Missing admission/ordinary retries refuse. Both lanes skip provider credentials/inference; retain one read budget, broker/accepted-result/ledger/head guards and writer slot.
-See [ADR 0097](adr/0097-explicit-trusted-publication-recovery.md).
+See [ADR 0097](adr/archive/0097-explicit-trusted-publication-recovery.md).
 
 The review service owns the business invariants. Provider adapters own protocol,
 authentication, timeout, and response-envelope details. Publishers own GitHub
@@ -481,7 +481,7 @@ invocation-private proof binds the original debit, response, source transaction,
 approval decision and completed cleanup. An unsuccessful check stays visible and
 the workflow exits 1. Unknown effects and historical transactions are outside
 this proof; existing funding, deadline and terminal guards remain in force. See
-[ADR 0130](adr/0130-known-check-rejection-accounting.md).
+[ADR 0130](adr/archive/0130-known-check-rejection-accounting.md).
 
 Hosted lifecycle entry points emit a bounded versioned stderr observation from
 existing in-memory facts, independently of optional artifacts. Requested,
@@ -490,7 +490,7 @@ separate; missing values stay unknown. No authority path consumes the collector.
 It performs no additional requests, writes or retries and cannot close accounting
 or grant approval. Rendering/sink failure preserves the original exit. See
 [the lifecycle guide](review-lifecycle-diagnostics.md) and
-[ADR 0123](adr/0123-review-lifecycle-diagnostics.md).
+[ADR 0123](adr/archive/0123-review-lifecycle-diagnostics.md).
 
 - Provider transport or envelope failures raise ProviderError.
 - Repairable primary output can receive up to three sanitized corrections. Each attempt is independently validated. Rejected output is discarded and an invalid fourth response leaves that work incomplete.
@@ -601,13 +601,13 @@ the two build graphs and run/retry lifecycles stay independent. An early npm
 publisher holds until the public release is ready, then uses its original
 bundle on retry. Public release metadata fits the existing Contents read grant;
 draft visibility and Contents write are unnecessary. See
-[ADR 0100](adr/0100-independent-release-channel-runs.md).
+[ADR 0100](adr/archive/0100-independent-release-channel-runs.md).
 
 Release helpers expose fixed internal phase/outcome/timing observations without
 raw exceptions or remote response bodies. Bounded numeric command/HTTP statuses
 help separate source, artifact, API and Python-publication holds. These records
 grant no authority and change no publication predicate or recovery behavior;
-see the safe-diagnostics amendment in [ADR 0069](adr/0069-verified-draft-github-release.md).
+see the safe-diagnostics amendment in [ADR 0069](adr/archive/0069-verified-draft-github-release.md).
 
 For future signed releases containing this policy, npm channel completion also
 depends on a separate five-target registry-installed consumer matrix after
@@ -617,7 +617,7 @@ native launcher executes credential-free fixture and exit-code checks without
 a Python fallback. All five latest verification jobs participate in channel
 acceptance. A verification failure leaves published packages immutable and the
 channel incomplete; recovery retries verification in its original run. See
-[Proposed ADR 0104](adr/0104-published-npm-consumer-verification.md).
+[Proposed ADR 0104](adr/archive/0104-published-npm-consumer-verification.md).
 
 For the next release, Python/docs builds produce the verified GitHub draft
 without waiting for native/npm assembly; PyPI approval and publication release
@@ -629,7 +629,7 @@ npm remains an independently attested native-binary
 distribution with its own protected approval and integrity readback. Both
 complete successful channel runs at the same signed tag/source remain a Pages
 condition, outside v5 admission. See
-[ADR 0095](adr/0095-pypi-qualified-major-channel.md).
+[ADR 0095](adr/archive/0095-pypi-qualified-major-channel.md).
 
 Publisher aliases require original run/source/ref/runner/complete-step equality. Missing/ambiguous facts or newer distinct executions block qualification.
 The current API attempt and original publishing attempt are separate receipt
@@ -644,13 +644,13 @@ generates escaped commit-title notes from the exact first-parent range since the
 previous version's signed annotated tag. Notes, version metadata and generated
 docs share the existing allowlisted direct App commit and receipt digest. Exact
 prepared-source CI still precedes signing and owner publisher approval. See
-[ADR 0071](adr/0071-generated-release-notes.md).
+[ADR 0071](adr/archive/0071-generated-release-notes.md).
 
 Supported release combinations are bound by a versioned compatibility
 manifest: workflow commit, Python distribution digest, npm artifact digests,
 public schema version, and Worker identity. Build output is valid only when every named artifact is present with an exact SHA-256 digest and an explicit trusted provenance mechanism. Missing or extra artifacts fail closed. The PyPI-primary and executing-commit install paths prove that identity in review_sensei.release_manifest; live disposable-repository canary and v5 tag movement remain operator-only (ADR 0038).
 
-Reference: [ADR 0038](adr/0038-release-compatibility-manifest.md).
+Reference: [ADR 0038](adr/archive/0038-release-compatibility-manifest.md).
 
 ## Public landing-page analytics boundary
 
@@ -711,7 +711,7 @@ is superseded for now. The Cloudflare package is only an optional installation b
 
 Optional OIDC brokers stay outside review logic. oidc.py verifies Actions identity; broker.py gates GitHubAppAuth. Keys stay managed; no diffs/provider output. Reject forks, missing/suspended installations, rate limits and failed evidence. Worker exchanges/upstreams stop at 25s/10s or earlier caller/control deadlines. Abort I/O; cache completed JWKS only. No POST replay; allowlisted diagnostics only, never secrets or remote text.
 
-[Proposed ADR 0129](adr/0129-bounded-pull-request-lookup-diagnostics.md) adds
+[Proposed ADR 0129](adr/archive/0129-bounded-pull-request-lookup-diagnostics.md) adds
 optional bounded PR-lookup evidence to token-error responses and caller outcomes.
 Status, failure class and requested capability remain observations; an optional
 platform version UUID is absent without a genuine runtime binding. Source refs
@@ -732,7 +732,7 @@ GitHub Actions OIDC id_token (audience=sts.reviewsensei.dev, id-token: write)
 
 ## Issue-64 setup-v4 tagged publication architecture
 
-The proposed [feedback mutation protocol](adr/0073-authenticated-feedback-mutation-grants.md)
+The proposed [feedback mutation protocol](adr/archive/0073-authenticated-feedback-mutation-grants.md)
 adds a distinct version-2 session grant. The Worker transiently reloads complete human sources to verify numeric actors, exact snapshot and selection digests; credentials and ledger records retain metadata and hashes. It does not receive
 review diffs or provider responses. This grant alone cannot authenticate original
 attempt accounting or authorize the disabled richer hosted queue route.
@@ -779,7 +779,7 @@ the existing reviewable setup PR path.
 Independent retained TrustedOpenRouterQualification evidence gates OpenRouter approval. Evaluation/runtime digests differ; profile/caller/old not-required proves nothing. Facts v2 keep provider provenance/bounded exact-head/result receipts. All finalizers require matching App-owned eligibility readback and configured authority rechecks. Legacy facts parse without exemption; other providers' new reviews retain policy.
 Default CLI/hosted composition withholds until a trusted host explicitly wires
 the evidence authority. See [the runtime boundary](openrouter-qualification.md#runtime-approval-boundary-115)
-and [ADR 0083](adr/0083-trusted-runtime-openrouter-qualification.md) for scope,
+and [ADR 0083](adr/archive/0083-trusted-runtime-openrouter-qualification.md) for scope,
 independent inputs and legacy recovery limits.
 
 Live reports must bind actual requested routing-policy digest/base URL to selected target; missing bindings or changed suffix/endpoint refuse support creation/loading. Old reports parse but cannot newly authorize unbound live support; historical targets remain eligible. Runtime approval binding remains missing (ADR 0081).
@@ -850,7 +850,7 @@ or wholly failed analysis remains fail-closed.
 
 Reference: [ADR 0059](adr/0059-dependency-review-and-partial-publication.md).
 
-[ADR 0060](adr/0060-stale-baseline-full-review-recovery.md) permits bounded
+[ADR 0060](adr/archive/0060-stale-baseline-full-review-recovery.md) permits bounded
 fresh full analysis when a valid durable baseline loses incremental reuse
 compatibility. The analysis attempt is deterministic for the exact current
 base/head, configuration and context, so a same-head base change runs once. The prior baseline stays in trusted publication admission inputs; fallback findings retain human adjudication. Only a validated complete checkpoint replaces the baseline. Missing, malformed, foreign or future history stays blocked, and partial or failed work preserves the last complete baseline. Closed operational diagnostic tokens reach stderr and Actions summaries without requiring retained artifacts.
@@ -888,10 +888,10 @@ from genuine legacy finding authority through bounded review-specific reads.
 Only confirmed owned replies or a complete empty comment list permit fallback. Genuine top-level legacy findings retain their exact-head inventory authority. Unknown, malformed, conflicting or unreadable roots refuse fallback. The metadata walk retains one shared 10-request, 60-second bound.
 Fetched candidate inventory is reused rather than read twice. Nonempty newer
 records and other review states keep their existing fail-closed behavior; see the
-amendment to [ADR 0050](adr/0050-maintainer-disposition-and-handoff-status.md).
+amendment to [ADR 0050](adr/archive/0050-maintainer-disposition-and-handoff-status.md).
 
 Pending `needs_human` findings follow the separate evidence-backed reassessment
-path in [ADR 0061](adr/0061-human-reply-reassessment.md). A new review records a
+path in [ADR 0061](adr/archive/0061-human-reply-reassessment.md). A new review records a
 complete bounded inventory in its App eligibility document. An authorized explicit `@reviewsensei` explanation and validated provider assessment can refresh only the human flag for that exact base/head and result. Literal human/diff
 citations establish provenance; the model supplies semantic judgment. Fresh
 source authorization, latest persisted eligibility and all existing approval
@@ -900,7 +900,7 @@ inventories keep withholding; no session baseline or cross-head disposition
 changes. Supported resolution uses the existing review publication capability,
 with the issue-reply token kept on conversation operations.
 
-[ADR 0065](adr/0065-complete-human-inventory-and-approval-retry.md) distinguishes
+[ADR 0065](adr/archive/0065-complete-human-inventory-and-approval-retry.md) distinguishes
 assessment identities from lifecycle concern fingerprints. Colliding concerns retain separate identities derived from their validated v1 comments; identical comments coalesce. Invalid or oversized inventories fail before
 publication instead of silently disappearing. A missing legacy inventory or a
 malformed latest authority record returns an actionable full-review error,
@@ -925,7 +925,7 @@ within the original resource tracker, provider token limit, 256 KiB per-request
 prompt and 16 KiB per-response bounds. The application passes its existing tracker through preparation and both calls; counters and deadlines are never reset. Schema/citation rejection and provider transport/completion failures do not trigger this syntax correction. Safe parser diagnostics contain only fixed reason labels, numeric line/column/offset, response byte count, correction status and a closed budget reason. Raw output is neither echoed in the correction nor
 logged. This does not add durable replay authority to the legacy path.
 
-[ADR 0067](adr/0067-shared-review-work-mechanics.md) introduces the opt-in
+[ADR 0067](adr/archive/0067-shared-review-work-mechanics.md) introduces the opt-in
 `advanced.review_work.mode: unified` mechanism. Both full discovery and human
 reassessment use immutable snapshot-bound evidence, one deterministic rendered
 request planner, and one executor for provider calls, retries and aggregate
@@ -962,12 +962,12 @@ Same-input serialized continuation works.
 Nested chunk runs bind their aggregate to the outer request.
 The digest remains separate from the frozen v1 content digest and existing
 transaction fences, and consumes bytes under the original result ceiling. See
-[ADR 0102](adr/0102-bind-partial-continuation-to-review-input.md).
+[ADR 0102](adr/archive/0102-bind-partial-continuation-to-review-input.md).
 
 Unified review derives the default Decision allowance from the same
 configured provider call limit as primary analysis. The Decision pass uses the
 original run tracker and deadline. Effective limits enter the Decision policy
-identity used for continuation and recovery. [ADR 0124](adr/0124-review-engine-decision-providers.md)
+identity used for continuation and recovery. [ADR 0124](adr/archive/0124-review-engine-decision-providers.md)
 
 Closed context requests permit one host-validated joint or discovery wave using
 the same planner and tracker. Broader discovery uses configured full-review policy and its normal publisher; the merged eligibility retains exact prior findings, blockers, coverage and qualification. Source reply, latest authority
@@ -1003,7 +1003,7 @@ that source as proprietary. Package identities and runtime contracts are
 unchanged by that documentation.
 
 Authenticated abandoned analysis recovery is described in
-[ADR 0063](adr/0063-authenticated-reservation-recovery.md). The broker can bind a
+[ADR 0063](adr/archive/0063-authenticated-reservation-recovery.md). The broker can bind a
 held reservation to its OIDC run. `@reviewsensei review continue` requires live Actions
 completion evidence before reclaiming analysis, including a constrained origin
 proof for older PR-triggered runs. Recovery preserves session budgets and saved
@@ -1020,7 +1020,7 @@ approval while reporting analysis coverage accurately. All shared readers must b
 text is budgeted separately from the input overview, while the framed review
 body remains bounded to 65,536 bytes.
 
-Reference: [ADR 0072](adr/0072-lossless-inline-review-evidence.md).
+Reference: [ADR 0072](adr/archive/0072-lossless-inline-review-evidence.md).
 
 Only confirmed archives enable narrative excerpts; all finding prose and authority stay intact.
 Complete-profile fitting can use a labelled UTF-8 provider-narrative excerpt
@@ -1028,7 +1028,7 @@ with digest and links to the complete original transaction-bound result parts.
 The original result stays unchanged, and all confirmation reads share the
 current caller budget. The final frame includes links and future disposition
 reserves within its existing ceiling. Unconfirmed carriers prevent this fallback.
-See [ADR 0113](adr/0113-archive-backed-provider-narrative-excerpts.md).
+See [ADR 0113](adr/archive/0113-archive-backed-provider-narrative-excerpts.md).
 
 ### Explicit incomplete-review reanalysis
 
@@ -1043,7 +1043,7 @@ The caller and package recognize a bounded standalone rescan command, rather
 than treating a mention plus a keyword anywhere in prose as authority. Current
 CLI/web setup generators share that grammar; exact frozen prior caller bytes
 permit managed upgrades while operator edits fail closed. See
-[ADR 0080](adr/0080-explicit-incomplete-review-rescans.md).
+[ADR 0080](adr/archive/0080-explicit-incomplete-review-rescans.md).
 
 ConversationService.reply uses generic execution and optional original ResourceBudgetTracker: retain time/calls/aggregate prompt/output across transport retries and one JSON/non-object correction under bounded defaults; no semantic correction. GitHub tracks before context preparation through operation entry/generation. Expiry/exhaustion/cancellation forbid publication. Adapters get remaining deadline/configured output cap; no backend policy.
 
@@ -1052,7 +1052,7 @@ ConversationService.reply uses generic execution and optional original ResourceB
 Hosted REST lists and review-thread GraphQL queries use adaptive page sizes
 within their existing read, item and response-byte limits. Prepaid ledger plans
 fix the selected fence size before activation. The retry rules and finite
-qualification matrix are in [ADR 0096](adr/0096-bounded-hosted-history-readers.md)
+qualification matrix are in [ADR 0096](adr/archive/0096-bounded-hosted-history-readers.md)
 and [hosted history acceptance](validation/hosted-history-readers.md).
 
 Same-operation inventory handoff must retain budget/transport/token/scope, fresh complete intent/parts reads and fresh ledger/Bot/PR/root/index/full-prose fences. Canonical admission is evidence only (ADR 0098).
@@ -1064,7 +1064,7 @@ routes selectors into the existing complete finding/evidence/source composition
 instead of loading unused generic discussion context. Its compact report path
 uses exact owned POST-ID readback followed by the complete report scan; the
 ordinary conversation route remains available. See
-[Proposed ADR 0087](adr/0087-selected-assessment-context-and-owned-page-readback.md).
+[Proposed ADR 0087](adr/archive/0087-selected-assessment-context-and-owned-page-readback.md).
 
 Worker bounds are independent; receipts never refund caller POSTs or grant authority. Reject redirects and mismatched receipts; isolate requests (ADR 0111).
 
@@ -1082,14 +1082,14 @@ Hosted-only reuse requires core-input proof and per-package signed provenance (A
 
 ### Durable maintainer decision recovery (unreleased)
 
-[ADR0106](adr/0106-durable-decision-snapshots-and-metadata-phases.md) describes
+[ADR0106](adr/archive/0106-durable-decision-snapshots-and-metadata-phases.md) describes
 exclusive authenticated decision snapshots and explicit analysis metadata phases.
 They preserve full audit records and current authority while keeping request,
 codec and storage limits. See [the recovery protocol](approval-recovery.md)
 for supported commands and version applicability.
 
 Explicit remaining-coverage admission and checkpoint accounting are specified in
-[Proposed ADR 0107](adr/0107-bounded-remaining-coverage.md). Productive windows
+[Proposed ADR 0107](adr/archive/0107-bounded-remaining-coverage.md). Productive windows
 keep their partial status and independent approval obligations. Strict progress
 receipts affect checkpoint accounting.
 
@@ -1110,7 +1110,7 @@ The occupancy digest authenticates no state on its own: an independent complete
 host inventory and original criteria remain required. A contingent reservation
 records count liability, not authority to reopen. Native revision/readback,
 reopening proof, numeric capacity certification and activation remain unfinished.
-See the proposed [ADR 0119](adr/0119-high-signal-review-verdict.md).
+See the proposed [ADR 0119](adr/archive/0119-high-signal-review-verdict.md).
 
 Never execute inactive selection.
 
@@ -1130,7 +1130,7 @@ ordinary TLS libraries, trigger-shim compatibility and native parity (ADR 0078).
 A missing or malformed inventory cannot establish the engine boundary.
 
 Opt-in aggregate review triage is described in [review decisions](review-decisions.md)
-and proposed [ADR 0124](adr/0124-review-engine-decision-providers.md).
+and proposed [ADR 0124](adr/archive/0124-review-engine-decision-providers.md).
 
 
 ## Check projection receipts are not artifact authority
@@ -1139,7 +1139,7 @@ Ordinary, replayed and explicit partitioned publishers bind check observations t
 immutable numeric repository/PR, base/head and result identity. A successful native
 response survives optional observation failure without duplicate dispatch; later
 approval is held for that invocation. The projection receipt expressly does not
-evaluate durable authority. See [ADR 0134](adr/0134-bounded-active-findings-and-artifact-authority.md).
+evaluate durable authority. See [ADR 0134](adr/archive/0134-bounded-active-findings-and-artifact-authority.md).
 
 
 ## Durable finding inventory at the session boundary
@@ -1165,11 +1165,11 @@ carrier/native-publication readback; a historical record is not fabricated
 current-root authority. Unsupported shared-base dependencies and missing native
 proof remain held. These changes add no census, storage allowance, activation
 or historical settlement. See
-[ADR 0134](adr/0134-bounded-active-findings-and-artifact-authority.md).
+[ADR 0134](adr/archive/0134-bounded-active-findings-and-artifact-authority.md).
 
 ### Candidate epoch contention preserves durable evidence
 
 On failure, revoke own grant only; preserve shared epochs.
 Partial epochs stay held, not reset. Independent-process tests cover winner
 preservation and post-persistence failure, not deployed all-writer containment.
-The contained-writer candidate remains disabled. See [ADR 0132](adr/0132-writer-fencing-and-unstarted-action-recovery.md).
+The contained-writer candidate remains disabled. See [ADR 0132](adr/archive/0132-writer-fencing-and-unstarted-action-recovery.md).

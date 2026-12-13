@@ -77,5 +77,5 @@ parts, rewrite immutable versions or run an old writer over activated records.
 Explicit cumulative coverage continuation and finalization diagnostics were
 delivered separately in PRs 362 and 363 and the same published package pair.
 See [ADR 0107](0107-bounded-remaining-coverage.md) and the
-[recovery guide](../approval-recovery.md). Component qualification and publication
+[recovery guide](../../approval-recovery.md). Component qualification and publication
 do not establish a completed live approval canary.

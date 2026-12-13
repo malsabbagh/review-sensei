@@ -333,11 +333,9 @@ class V6CredentialMatrixTests(unittest.TestCase):
         )
         self.assertEqual(wrangler["vars"]["PUBLIC_WORKFLOW_TAG"], "v5")
 
-        proposal_path = ROOT / "docs" / "proposals" / "v6-github-governed-recovery.md"
         adr_path = ROOT / "docs" / "adr" / "0144-github-governed-recovery.md"
         adr_index_path = ROOT / "docs" / "adr" / "README.md"
 
-        self.assertTrue(proposal_path.is_file())
         self.assertTrue(adr_path.is_file())
         self.assertIn(
             "[0144](0144-github-governed-recovery.md)",
@@ -345,7 +343,7 @@ class V6CredentialMatrixTests(unittest.TestCase):
         )
 
         link_pattern = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
-        for doc_path in (proposal_path, adr_path):
+        for doc_path in (adr_path,):
             content = doc_path.read_text(encoding="utf-8")
             self.assertNotIn("file://", content)
             self.assertNotIn("/Users/", content)

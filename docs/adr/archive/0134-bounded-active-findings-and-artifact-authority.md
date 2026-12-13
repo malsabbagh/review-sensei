@@ -268,7 +268,7 @@ hosted repository-visible evidence are different access boundaries. Hosted
 issue-comment carriers remain readable to readers allowed by that repository;
 compression/base64 is not encryption. “Internal” means excluded from public
 status projections, not an added confidentiality guarantee. See
-[data handling](../data-handling.md); enabling this lifecycle must not silently
+[data handling](../../data-handling.md); enabling this lifecycle must not silently
 change an operator's approved evidence-storage destination or visibility.
 
 ## Validation and source qualification

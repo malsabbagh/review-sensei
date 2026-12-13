@@ -94,7 +94,7 @@ component or synthetic tests do not establish deployed provider qualification.
 
 ## Rollout and rollback
 
-See [the runbook](../validation/default-publication-recovery.md). Release updated
+See [the runbook](../../validation/default-publication-recovery.md). Release updated
 readers and install them for every publication, command, reassessment, delayed
 verify and recovery consumer before activating larger emission. Keep repository
 configuration on `legacy` until exact installed compatibility is verified and the

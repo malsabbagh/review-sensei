@@ -34,9 +34,6 @@ CONTRACT_PATH = (
 DIAGNOSTICS_PATH = (
     ROOT / "src" / "review_sensei" / "schemas" / "broker-diagnostics.json"
 )
-PROPOSAL_PATH = (
-    ROOT / "docs" / "proposals" / "v6-one-writer-per-pr-audit-and-contract.md"
-)
 ADR_PATH = ROOT / "docs" / "adr" / "0145-v6-one-writer-per-pr-coordinator.md"
 ADR_INDEX_PATH = ROOT / "docs" / "adr" / "README.md"
 
@@ -601,7 +598,6 @@ class V6CoordinatorContractTests(unittest.TestCase):
         for item in blockers:
             self.assertEqual(item["status"], "OPEN")
 
-        self.assertTrue(PROPOSAL_PATH.is_file())
         self.assertTrue(ADR_PATH.is_file())
         self.assertIn(
             "[0145](0145-v6-one-writer-per-pr-coordinator.md)",
@@ -610,16 +606,11 @@ class V6CoordinatorContractTests(unittest.TestCase):
 
         link_pattern = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
         scheme_pattern = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.-]*):")
-        for doc_path in (PROPOSAL_PATH, ADR_PATH):
+        for doc_path in (ADR_PATH,):
             content = doc_path.read_text(encoding="utf-8")
             self.assertNotIn("file://", content)
             self.assertNotIn("/Users/", content)
-            expected_phrase = (
-                "16 Codes: 1 Pilot Code + 15"
-                if doc_path == PROPOSAL_PATH
-                else "16 sanitized diagnostic codes"
-            )
-            self.assertIn(expected_phrase, content)
+            self.assertIn("16 sanitized diagnostic codes", content)
             for target in link_pattern.findall(content):
                 scheme = scheme_pattern.match(target)
                 if scheme is not None:

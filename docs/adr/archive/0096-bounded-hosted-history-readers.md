@@ -46,7 +46,7 @@ bounds; this change does not activate or qualify those separate hosted flows.
 
 ## Qualification and rollout
 
-See [the acceptance matrix](../validation/hosted-history-readers.md). Shared tests
+See [the acceptance matrix](../../validation/hosted-history-readers.md). Shared tests
 run from checkout, extracted sdist against installed wheels, and the published
 CLI qualification inventory. Synthetic fixtures reproduce the exact captured
 record sizes without retaining review text or credentials. Failure preserves

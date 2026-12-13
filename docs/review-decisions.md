@@ -382,7 +382,7 @@ Without that hook, the host can preflight the shared state/question bounds only;
 `execute` still applies all original limits. There is
 no automatic plugin discovery or default adapter for an unknown provider.
 
-See [ADR 0124](adr/0124-review-engine-decision-providers.md) and the
+See [ADR 0124](adr/archive/0124-review-engine-decision-providers.md) and the
 [frozen evaluation plan](review-decisions-evaluation.md). Relevant wire contracts:
 [Ollama structured outputs](https://docs.ollama.com/capabilities/structured-outputs),
 [Ollama generate](https://docs.ollama.com/api/generate), [Ollama Cloud decision API](https://docs.ollama.com/capabilities/decision),

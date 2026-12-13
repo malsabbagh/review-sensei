@@ -72,7 +72,7 @@ than silently changed; additional combinations need explicit workflow work.
 The Gemini core CLI adapter uses Google's native Decisions API. Its typed
 questions, independent credential, fixed Google origin and unreported serving
 revision map into the existing receipt and work tracker. The engine owns the
-evidence and verdict policy. [Gemini wire and configuration contract](../gemini.md).
+evidence and verdict policy. [Gemini wire and configuration contract](../../gemini.md).
 
 ## Alternatives considered
 
@@ -109,7 +109,7 @@ Decisions API, not a System One proxy or generative Structured Outputs. Every
 adapter returns the same validated named choices. Current-head witness checks
 and publication authority remain outside the adapters. The hosted runner rejects
 cross-origin credential reuse; this does not add a secret or activate a route.
-See [configuration and offline qualification](../review-decisions.md).
+See [configuration and offline qualification](../../review-decisions.md).
 
 ## Follow-up work
 

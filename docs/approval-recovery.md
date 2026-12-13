@@ -478,7 +478,7 @@ No check is deleted or neutralized to get a passing result.
 ### Separate cleanup capability (unreleased candidate)
 
 Hosted 0.3.15 stops a cleanup batch after a permission denial. It does not include
-the new `thread_resolve` capability described in [ADR 0110](adr/0110-repository-bound-thread-cleanup.md).
+the new `thread_resolve` capability described in [ADR 0110](adr/archive/0110-repository-bound-thread-cleanup.md).
 The candidate adds a separate App token for `verify` and disposition
 re-finalization, requesting Contents: write and Pull requests: write for the
 authenticated requesting repository and installation. Ordinary review and check
@@ -675,7 +675,7 @@ publication, corrupt receipt or unverified security requirement.
 
 Historical incidents and interrupted workflows must be classified from retained
 session, accounting, and native GitHub witnesses before any replay or restart is
-selected ([ADR 0133](adr/0133-historical-review-recovery-and-nonterminal-boundaries.md)).
+selected ([ADR 0133](adr/archive/0133-historical-review-recovery-and-nonterminal-boundaries.md)).
 Use the [PR recovery state matrix](pr-recovery-state-matrix.md) to distinguish
 in-place recovery from a hold, a separately authorized successor, and an
 original attempt that cannot be proved from retained evidence.

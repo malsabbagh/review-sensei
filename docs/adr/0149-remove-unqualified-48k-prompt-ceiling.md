@@ -5,8 +5,8 @@ Date: 2026-12-12
 Decision owner: ReviewSensei maintainers
 Related issue: none; user-directed follow-up to the PR #692 review hold
 Related PR: #726, #727
-Amends: [ADR 0067](0067-shared-review-work-mechanics.md),
-[ADR 0137](0137-operational-limits-title-policy-and-quota-boundaries.md) and
+Amends: [ADR 0067](archive/0067-shared-review-work-mechanics.md),
+[ADR 0137](archive/0137-operational-limits-title-policy-and-quota-boundaries.md) and
 [ADR 0147](0147-serialized-review-request-admission.md).
 
 ## Context

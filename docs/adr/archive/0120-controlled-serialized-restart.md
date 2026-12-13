@@ -86,7 +86,7 @@ and explicit compatibility review; this ADR does not silently authorize it.
   self-hosted runner must supply an empty private retained directory outside
   its workspace/temp paths. Archive fsync and exact readback precede successor
   admission there; path validation does not certify actual storage retention.
-  See [launch integration](../controlled-restart-launch.md).
+  See [launch integration](../../controlled-restart-launch.md).
 - The proposed source-only launcher uses a protected prerequisite with no
   permissions, checkout, package installation, OIDC or provider credential of
   its own. The existing read-only frozen-package planning and identity preflight

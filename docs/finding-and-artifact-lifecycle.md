@@ -4,7 +4,7 @@ This reference describes the current source contracts for **G10**, **G16** and
 **G14**, with the separate **G15** trust hooks. The versioned lifecycle and native
 union implementations are under final exact-head test/CI qualification, not a
 production deployment or historical-settlement claim. See
-[ADR 0134](adr/0134-bounded-active-findings-and-artifact-authority.md) for the
+[ADR 0134](adr/archive/0134-bounded-active-findings-and-artifact-authority.md) for the
 acceptance boundary and unchanged limits.
 
 ---
@@ -462,7 +462,7 @@ installation. The corresponding decision/evidence gates remain visible even when
 this bounded ordinary lifecycle passes.
 
 Pending shared-base checkpoints are specified in
-[ADR 0138](adr/0138-bounded-shared-base-lifecycle-checkpoints.md). They reconstruct
+[ADR 0138](adr/archive/0138-bounded-shared-base-lifecycle-checkpoints.md). They reconstruct
 the complete journal from an authenticated immutable full-snapshot base, never a
 chain of partial inventories. Current-root fencing follows dependent reads even
 when the outer carrier is inline. Unknown and final checkpoints remain

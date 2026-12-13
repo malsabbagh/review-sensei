@@ -416,7 +416,7 @@ network/authentication failure or installed-version mismatch stops installation;
 there is no core Git source fallback or alternate version. The separately pinned
 `review-sensei-github` package retains fallback to its own signed workflow source,
 without replacing the exact installed core. See
-[ADR 0109](adr/0109-registry-bound-core-installation.md).
+[ADR 0109](adr/archive/0109-registry-bound-core-installation.md).
 
 If exact core installation fails, inspect the publication and registry
 availability for the selected version. Do not trigger new PR analysis, change
@@ -546,7 +546,7 @@ without `--session-ledger` or `--github-session-ledger` reports `doctor`
 `status=action` (exit 2) and `plan` lists `session-ledger-required`, and an
 unadmitted round is skipped with zero provider calls rather than silently
 downgraded. See [`docs/diagnostics.md`](diagnostics.md) and
-[ADR 0055](adr/0055-merge-focused-default-and-legacy-retirement.md).
+[ADR 0055](adr/archive/0055-merge-focused-default-and-legacy-retirement.md).
 
 To enable automatic same-repository analysis, set
 `github.automatic_reviews: true` (the default). Draft pull requests skip that
@@ -625,7 +625,7 @@ a run for thread resolution alone. Classification metadata
 explicit `false` does not prevent approval, while an omitted flag is
 blocking only for case-insensitive `critical` or `high` severity; missing,
 lower-severity, and legacy free-form values are non-blocking. See
-[ADR 0032](adr/0032-blocking-finding-classification-for-approvals.md)
+[ADR 0032](adr/archive/0032-blocking-finding-classification-for-approvals.md)
 for the full criteria and rollback procedure.
 
 For local Ollama, install and pull `qwen3.5:4b` on the labelled self-hosted
@@ -717,7 +717,7 @@ engine keeps it:
   transaction (`test_publication_suppression_is_terminal_and_idempotent`).
 - Rolling the code back does not reset counters, grants, or identity, and it
   does not reintroduce the retired count policy; that requires a forward
-  version change ([ADR 0056](adr/0056-remove-pr-wide-review-count-caps.md)).
+  version change ([ADR 0056](adr/archive/0056-remove-pr-wide-review-count-caps.md)).
 
 ### In-flight runs
 
@@ -947,7 +947,7 @@ An older pending review needs a fresh 0.6.14 review to record the bounded findin
 inventory. Missing or oversized inventories keep approval withheld. A later
 source review may reopen a concern; permanent explicit dispositions continue to
 use the documented maintainer-command contract. See
-[ADR 0061](adr/0061-human-reply-reassessment.md) for evidence bounds and races.
+[ADR 0061](adr/archive/0061-human-reply-reassessment.md) for evidence bounds and races.
 
 ## Canonical mention handle and caller upgrades
 
