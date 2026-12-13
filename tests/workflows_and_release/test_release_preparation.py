@@ -419,12 +419,12 @@ class PreparationRenderingTests(unittest.TestCase):
 
     def test_changed_payload_outside_allowlist_and_git_filters_are_rejected(self):
         self.generated()
-        path = self.root / "src/review_sensei/cli.py"
+        path = self.root / "src/review_sensei/cli/__init__.py"
         path.write_text(path.read_text() + "\n# Unreviewed source\n")
         self.run_git("add", ".")
         with self.assertRaisesRegex(ValueError, "non-generated"):
             PREP.validate_index(self.root)
-        self.run_git("reset", "--", "src/review_sensei/cli.py")
+        self.run_git("reset", "--", "src/review_sensei/cli/__init__.py")
         attributes = self.root / ".git/info/attributes"
         attributes.write_text("README.md text eol=crlf\n")
         readme = self.root / "README.md"
