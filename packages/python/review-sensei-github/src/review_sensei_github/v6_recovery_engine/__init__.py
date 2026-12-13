@@ -654,13 +654,13 @@ from .ledger_window import (
     _HOLD_BLOCKER_CODE_RE as _HOLD_BLOCKER_CODE_RE,
 )
 from .ledger_window import (
+    _MAX_POST_BATCH_CALL_COUNT_DIGITS as _MAX_POST_BATCH_CALL_COUNT_DIGITS,
+)
+from .ledger_window import (
     _MENTION_COST_WITNESSES as _MENTION_COST_WITNESSES,
 )
 from .ledger_window import (
     _MISSING_MENTION_AFTER_CALLS as _MISSING_MENTION_AFTER_CALLS,
-)
-from .ledger_window import (
-    _MAX_POST_BATCH_CALL_COUNT_DIGITS as _MAX_POST_BATCH_CALL_COUNT_DIGITS,
 )
 from .ledger_window import (
     _POST_BATCH_CALLS as _POST_BATCH_CALLS,
