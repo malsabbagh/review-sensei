@@ -141,7 +141,7 @@ class InstalledFindingLifecycle(InstalledPRCase):
         head = self.edited_head()
         ledger = self.state / "host.json"
         before_c = ledger.read_bytes()
-        for boundary in ("COMMENT", "resolve_thread"):
+        for boundary in ("REQUEST_CHANGES", "resolve_thread"):
             with self.subTest(boundary=boundary):
                 ledger.write_bytes(before_c)
                 killed = run_installed(
@@ -169,7 +169,7 @@ class InstalledFindingLifecycle(InstalledPRCase):
                 (c_review,) = [
                     r for r in killed["pr"]["reviews"] if r["commit_id"] == head
                 ]
-                if boundary == "COMMENT":
+                if boundary == "REQUEST_CHANGES":
                     self.assertEqual(killed["interrupted"]["id"], c_review["id"])
                     self.assertFalse(
                         any(t["isResolved"] for t in killed["pr"]["review_threads"])
@@ -223,7 +223,7 @@ class InstalledFindingLifecycle(InstalledPRCase):
                 self.assertEqual(
                     replay["outcome"]["operation_model_calls_total"], len(actual_calls)
                 )
-                if boundary == "COMMENT":
+                if boundary == "REQUEST_CHANGES":
                     # Emulate the pre-witness result, without changing native findings,
                     # its payload digest, receipts or owner. Old charges are unknowable.
                     saved = json.loads(ledger.read_text())
@@ -455,7 +455,11 @@ class InstalledHumanFinding(InstalledPRCase):
     def test_only_a_human_can_clear_a_human_required_finding(self):
         self.first = self.commit(BUGS, "Introduce stock calculation")
         initial, env = self.run_head(
-            "human-required B", self.first, {"findings": [finding(B, 8)]}, run_id=5101
+            "human-required B",
+            self.first,
+            {"findings": [finding(B, 8)]},
+            run_id=5101,
+            expect_hold=True,
         )
         (original,) = env["findings"]
         self.assertTrue(original["needs_human"])
@@ -473,6 +477,7 @@ class InstalledHumanFinding(InstalledPRCase):
             head,
             {"assessments": [fix(B, stock_fix, "Subtracting the sale reduces stock.")]},
             run_id=5102,
+            expect_hold=True,
         )
         self.assertFalse(
             any(e["kind"] in {"infer_verify", "resolve_thread"} for e in out["events"])

@@ -111,7 +111,11 @@ class InstalledColdRecovery(InstalledPRCase):
     def effect_ids(job, name):
         if name == "check":
             return [r["id"] for r in job["pr"]["check_runs"]]
-        state = {"COMMENT": "COMMENTED", "APPROVE": "APPROVED"}[name]
+        state = {
+            "COMMENT": "COMMENTED",
+            "REQUEST_CHANGES": "CHANGES_REQUESTED",
+            "APPROVE": "APPROVED",
+        }[name]
         return [r["id"] for r in job["pr"]["reviews"] if r["state"] == state]
 
     def assert_interrupted(self, killed, stage):
@@ -259,7 +263,9 @@ class InstalledColdRecovery(InstalledPRCase):
     def assert_order_limit_blocks(self, job, head):
         self.assertEqual((job["rc"], job["outcome"]["status"]), (0, "completed"))
         (review,) = job["pr"]["reviews"]
-        self.assertEqual((review["commit_id"], review["state"]), (head, "COMMENTED"))
+        self.assertEqual(
+            (review["commit_id"], review["state"]), (head, "CHANGES_REQUESTED")
+        )
         (inline,) = job["pr"]["review_comments"]
         self.assertIn(D, inline["body"])
         self.assertEqual(inline["original_commit_id"], head)
@@ -371,7 +377,8 @@ class InstalledColdRecovery(InstalledPRCase):
         self.assertNotEqual(recovered["pid"], killed["pid"])
         self.assert_no_new_inference(recovered, original_calls)
         self.assertEqual(self.selected(recovered, UnresolvedResultRecord), [result])
-        self.assertEqual(len(self.effect_ids(recovered, "COMMENT")), 1)
+        review_stage = "REQUEST_CHANGES" if findings else "COMMENT"
+        self.assertEqual(len(self.effect_ids(recovered, review_stage)), 1)
         self.assertEqual(len(self.effect_ids(recovered, "check")), 1)
         self.assertEqual(
             recovered["outcome"]["check_conclusion"],

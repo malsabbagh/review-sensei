@@ -30,7 +30,7 @@ from .v6_fresh_analysis import (
 from .v6_post_delivery import (
     _complete_visible_review_details,
     _completed_effect_id,
-    _completed_review_id,
+    _completed_finding_review,
     _has_detail_records,
     _owned_native_review,
     _receipted_inline_findings,
@@ -315,21 +315,22 @@ def published_prior_findings(
         ):
             continue
         env = result.findings_payload[0]
-        review_id = _completed_review_id(records, result, review_path)
+        completed = _completed_finding_review(records, result, review_path)
+        review_id = completed[0] if completed else None
         details = (
             _confirmed_detail_text(result, records, detail_bodies, detail_path)
             if detail_bodies
             else []
         )
         native = None
-        if review_id is not None:
+        if completed is not None:
             if reviews is None:
                 reviews = {
                     r["id"]: r
                     for r in read_collection("pr_reviews", review_path)
                     if type(r.get("id")) is int
                 }
-            candidate = reviews.get(review_id)
+            candidate = reviews.get(completed[0])
             if (
                 candidate
                 and _owned_native_review(
@@ -346,7 +347,7 @@ def published_prior_findings(
                     ),
                 )
                 and candidate.get("commit_id") == origin
-                and candidate.get("state") == "COMMENTED"
+                and candidate.get("state") == completed[1].finding_review_state
                 and (
                     str(candidate.get("body") or "")
                     .rstrip()

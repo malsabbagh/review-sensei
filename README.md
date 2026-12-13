@@ -190,7 +190,7 @@ is the validated `review-result` document containing `summary`, `comments`,
 `provider`, `model`, and `learning_proposals`; learning proposals are not
 stored or used automatically.
 
-The review exit contract is stable:
+The local `review-sensei` CLI uses these exit codes for scripts.
 
 | Code | Meaning |
 | --- | --- |
@@ -202,6 +202,18 @@ A non-zero exit prints a `review-sensei: reason=<token>` line naming the cause,
 and the exit codes are unchanged by the selected output format. Hosts and
 launchers that select a lane from the historical 0/1 contract pass
 `--exit-semantics operational`.
+
+The v6 GitHub Actions review job succeeds for either completed verdict once
+ReviewSensei verifies publication for the current PR head. A clean review
+records the policy's check and, in auto-approve mode, its eligible native
+approval. Required fixes produce one native `REQUEST_CHANGES` review with the
+summary and inline findings. The job then succeeds while the required
+`ReviewSensei` check reports `failure`. Incomplete coverage, human decisions,
+a changed head, or an unconfirmed write leave the job unsuccessful. An
+ordinary runner or provider error also fails the job regardless of its
+process exit code. A replay verifies the recorded review and check on GitHub.
+If a previous workflow already posted a comment-only review for required
+fixes, an authorized `@reviewsensei rescan` starts a fresh review operation.
 
 A local review is a bounded one-shot and needs no GitHub identity, OIDC token,
 broker, or hosted state. `--local-session` is the one explicit
@@ -783,14 +795,17 @@ When automatic review and GitHub writes are enabled, automatic approval is on by
 default; `github.reviews: blocking` (publish and enforce, never automatically
 approve) or `github.reviews: advisory` (no ReviewSensei merge gate and no
 approval) in `.reviewsensei.yml` selects another policy.
-ReviewSensei publishes one exact-head `COMMENT` review with its summary and
-valid inline findings, and enforces through one stable `ReviewSensei` check run
+ReviewSensei publishes one exact-head finding review with its summary and
+valid inline comments. The v6 workflow uses `REQUEST_CHANGES` in auto-approve
+mode for a complete verdict with required fixes and `COMMENT` for other
+finding reviews. Blocking and advisory policies select comment publication.
+Required fixes under either policy leave the review job unsuccessful because
+the native change request is unavailable. ReviewSensei enforces through one stable `ReviewSensei` check run
 bound to that head and to the App that produced it: `success` for a complete
 review with no required fixes, `failure` when required fixes remain, and
 `action_required` for a partial, incomplete, or unpublished review. An earlier
 conclusion on the same head is superseded by a pending `in_progress` write, so
-a finished review cannot stand in for one that is still running. No persistent
-`REQUEST_CHANGES` is emitted as a second gate. A repository administrator must
+a finished review cannot stand in for one that is still running. A repository administrator must
 mark `ReviewSensei` required for it to gate merges; `review-sensei doctor`
 reports the check identity and producing App, and nothing reads or changes
 branch protection.

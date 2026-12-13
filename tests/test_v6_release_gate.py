@@ -538,6 +538,7 @@ class V6ReleaseGateTests(unittest.TestCase):
                 inline_comments=(),
                 payload_sha256="f" * 64,
                 detail_links=((0, detail_url),),
+                review_event="COMMENT",
             )
             return review["body"]
 

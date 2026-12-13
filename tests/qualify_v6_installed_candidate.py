@@ -11,6 +11,7 @@ from tests.qualify_v6_installed_finding_lifecycle import (
     InstalledFindingLifecycle,
     InstalledHumanFinding,
 )
+from tests.qualify_v6_installed_verdicts import InstalledWorkflowVerdicts
 
 
 def _digest(length):
@@ -37,6 +38,12 @@ def main(argv=None):
     )
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument(
+        "--workflow-verdict-only",
+        dest="scope",
+        action="store_const",
+        const="workflow-verdict-only",
+    )
+    selection.add_argument(
         "--finding-lifecycle-only",
         dest="scope",
         action="store_const",
@@ -54,7 +61,9 @@ def main(argv=None):
     if args.scope and args.check_contract != "ledger":
         parser.error(f"--{args.scope} requires --check-contract ledger")
     tests = unittest.TestSuite()
-    if args.scope == "finding-lifecycle-only":
+    if args.scope == "workflow-verdict-only":
+        checks = [InstalledWorkflowVerdicts]
+    elif args.scope == "finding-lifecycle-only":
         checks = [InstalledFindingLifecycle, InstalledHumanFinding]
     elif args.scope == "cold-write-recovery-only":
         checks = [InstalledColdRecovery]

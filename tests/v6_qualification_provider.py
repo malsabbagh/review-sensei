@@ -14,6 +14,8 @@ def install(stack, scenario, events):
     def respond(request, **kwargs):
         if request.full_url != "http://127.0.0.1:11434/api/generate":
             raise AssertionError("unexpected fixture destination")
+        if scenario.get("unavailable"):
+            raise ConnectionRefusedError("Synthetic provider unavailable")
         query = json.loads(request.data)
         prompt = query["prompt"]
         event = {"model": query["model"]}

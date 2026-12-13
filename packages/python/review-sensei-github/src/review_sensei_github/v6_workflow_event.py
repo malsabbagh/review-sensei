@@ -148,6 +148,9 @@ class WorkflowOperation:
     base_sha: str | None = None
     full_rescan: bool = False
     targeted_reassessment: bool = False
+    review_author: Mapping[str, Any] | None = field(
+        default=None, repr=False, compare=False
+    )
     targeted_feedback: (
         Callable[
             [str, ResourceBudgetTracker], tuple[FeedbackSelection, Callable[[], None]]
@@ -272,6 +275,9 @@ def resolve_workflow_event(
         }:
             raise refuse("v6_event_binding_invalid")
     pull = live_pr()
+    review_author = pull.get("user")
+    if not isinstance(review_author, Mapping):
+        review_author = None
     head = _object(pull.get("head")).get("sha")
     raw_base = _object(pull.get("base")).get("sha")
     base = raw_base if isinstance(raw_base, str) and _SHA.fullmatch(raw_base) else None
@@ -314,6 +320,7 @@ def resolve_workflow_event(
             head,
             "review",
             verify_review,
+            review_author=review_author,
             review_remaining=review_remaining,
             base_sha=base,
             full_rescan=event is GitHubEventKind.WORKFLOW_DISPATCH
@@ -425,6 +432,7 @@ def resolve_workflow_event(
                 route,
                 verify_rescan,
                 source_id,
+                review_author=review_author,
                 review_remaining=is_remaining,
                 base_sha=base,
                 full_rescan=not is_remaining,
