@@ -2,7 +2,7 @@
 
 import json
 
-from tests.qualify_v6_installed_convergence import (
+from tests.qualification.qualify_v6_installed_convergence import (
     A_FIX,
     BASE,
     BUGS,
@@ -12,8 +12,8 @@ from tests.qualify_v6_installed_convergence import (
     InstalledPRCase,
     finding,
 )
-from tests.qualify_v6_installed_finding_lifecycle import PRICE_FIXED
-from tests.v6_qualification_transport import run_installed
+from tests.qualification.qualify_v6_installed_finding_lifecycle import PRICE_FIXED
+from tests.qualification.v6_qualification_transport import run_installed
 
 
 class InstalledWorkflowVerdicts(InstalledPRCase):

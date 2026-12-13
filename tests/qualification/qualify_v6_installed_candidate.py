@@ -13,7 +13,9 @@ from tests.qualification.qualify_v6_installed_finding_lifecycle import (
     InstalledFindingLifecycle,
     InstalledHumanFinding,
 )
-from tests.qualify_v6_installed_verdicts import InstalledWorkflowVerdicts
+from tests.qualification.qualify_v6_installed_verdicts import (
+    InstalledWorkflowVerdicts,
+)
 
 
 def _digest(length):
