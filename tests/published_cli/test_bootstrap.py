@@ -70,9 +70,9 @@ class BootstrapContracts(unittest.TestCase):
                     ),
                 )
         for version, source in (
-            ("0.9.4", "published"),
-            ("0.9.4", "called-source"),
-            ("0.9.4", "signed-v6-baseline"),
+            ("0.9.5", "published"),
+            ("0.9.5", "called-source"),
+            ("0.9.5", "signed-v6-baseline"),
             ("0.6.23", "called-source"),
             ("0.9.3", "other"),
         ):
@@ -87,21 +87,21 @@ class BootstrapContracts(unittest.TestCase):
             root = Path(d)
             (root / "tests/published_cli").mkdir(parents=True)
             (root / "pyproject.toml").write_text(
-                '[project]\nname = "review-sensei"\nversion = "0.9.4"\n'
+                '[project]\nname = "review-sensei"\nversion = "0.9.5"\n'
             )
             profile = root / "tests/published_cli/source-resource-profile.txt"
             profile.write_bytes(b"review-resource-profile:v1:deadline-1800\n")
             with patch("qualify_published_cli.SOURCE_ROOT", root):
                 for source in ("published", "called-source", "stable-published"):
                     self.assertEqual(
-                        expected_review_resources("0.9.4", wheel_source=source),
+                        expected_review_resources("0.9.5", wheel_source=source),
                         ReviewResourceContract(64, 600, 1800, 4, 2),
                     )
                 with self.assertRaisesRegex(ValueError, "No review resource contract"):
-                    expected_review_resources("0.9.5", wheel_source="stable-published")
+                    expected_review_resources("0.9.6", wheel_source="stable-published")
                 profile.write_bytes(b"arbitrary profile")
                 with self.assertRaisesRegex(ValueError, "No review resource contract"):
-                    expected_review_resources("0.9.4", wheel_source="called-source")
+                    expected_review_resources("0.9.5", wheel_source="called-source")
 
     def test_stable_cli_requires_both_digest_pins_before_running(self):
         with tempfile.TemporaryDirectory() as d, redirect_stderr(io.StringIO()) as out:
@@ -114,9 +114,9 @@ class BootstrapContracts(unittest.TestCase):
                         "qualify_published_cli.py",
                         "--stable-published",
                         "--version",
-                        "0.9.4",
+                        "0.9.5",
                         "--github-version",
-                        "0.3.39",
+                        "0.3.40",
                         "--output",
                         d + "/out",
                         "--expected-wheel-sha256",
@@ -196,7 +196,7 @@ class BootstrapContracts(unittest.TestCase):
                 ("0.9.3", "published", "1800", "requires a 600-second"),
                 ("0.6.23", "published", "900", "requires a 600-second"),
                 ("0.6.23", "called-source", "600", "No review resource contract"),
-                ("0.9.4", "published", "1800", "No review resource contract"),
+                ("0.9.5", "published", "1800", "No review resource contract"),
             ):
                 with self.subTest(
                     suite=suite, version=version, source=source, ceiling=ceiling
@@ -294,9 +294,9 @@ class BootstrapContracts(unittest.TestCase):
                     [
                         "qualify_published_cli.py",
                         "--version",
-                        "0.9.4",
+                        "0.9.5",
                         "--github-version",
-                        "0.3.39",
+                        "0.3.40",
                         "--output",
                         str(output),
                     ],
@@ -308,7 +308,7 @@ class BootstrapContracts(unittest.TestCase):
             install.assert_not_called()
             report = json.loads((output / "summary.json").read_text())
             self.assertIn(
-                "No review resource contract for published 0.9.4", report["error"]
+                "No review resource contract for published 0.9.5", report["error"]
             )
             self.assertFalse((output / "environment").exists())
 

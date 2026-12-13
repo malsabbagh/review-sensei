@@ -1562,6 +1562,8 @@ def _held_mention_calls(
 # and confers no authority to submit, clear a finding, retry or approve.
 _POST_BATCH_CALLS = "v6:post_batch_provider_calls:"
 _POST_BATCH_PRIMARY_CALLS = "v6:post_batch_primary_calls:"
+# Bound the decimal digit width of serialized post-batch call counts.
+_MAX_POST_BATCH_CALL_COUNT_DIGITS = 7
 _POST_BATCH_COST_WITNESSES = {
     f"{_POST_BATCH_CALLS}{n}": n
     for n in range(RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING + 1)
@@ -1664,7 +1666,7 @@ def _retained_post_batch_cost(
                 or len(primary_tags) != 1
                 # Every admitted request has at least one wire byte. Use a
                 # storage bound, not a second call cap for the Decision API.
-                or len(raw_total) > 7
+                or len(raw_total) > _MAX_POST_BATCH_CALL_COUNT_DIGITS
                 or not re.fullmatch(r"0|[1-9][0-9]*", raw_total)
                 or not re.fullmatch(r"0|[1-9][0-9]?", primary_tags[0])
             ):

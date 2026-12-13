@@ -488,35 +488,38 @@ class LegacyDecisionCompletenessTests(unittest.TestCase):
     def test_diagnostic_overall_result_capacity_falls_back_to_exact_receipt(self):
         fixture = decision_engine.ReviewDecisionEngineTests()
         no_summary_appendix = "Reviewed synthetic changes."
-        baseline = self._run()
-        legacy = strip_legacy_completeness(baseline.decision_pass)
-        exact_size = len(
-            json.dumps(
-                replace(
-                    baseline,
-                    summary=no_summary_appendix,
-                    decision_pass=legacy,
-                ).to_dict(),
-                separators=(",", ":"),
-                ensure_ascii=False,
-            ).encode("utf-8")
-        )
-        limited = (
-            fixture.service(ReviewFixture(), DecisionFixture())
-            .run(
-                fixture.request(
-                    repository="org/repo",
-                    pull_request_number=1,
-                    base_sha="a" * 40,
-                    head_sha=HEAD,
-                    limits=decision_engine.ReviewLimits(max_result_bytes=exact_size),
-                )
+        with patch.object(ResourceBudgetTracker, "elapsed_ms", return_value=0):
+            baseline = self._run()
+            legacy = strip_legacy_completeness(baseline.decision_pass)
+            exact_size = len(
+                json.dumps(
+                    replace(
+                        baseline,
+                        summary=no_summary_appendix,
+                        decision_pass=legacy,
+                    ).to_dict(),
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                ).encode("utf-8")
             )
-            .result
-        )
-        self.assertEqual(limited.review_status, "complete")
-        self.assertEqual(limited.decision_pass["schema_version"], "1.0")
-        self.assertEqual(limited.comments, baseline.comments)
+            limited = (
+                fixture.service(ReviewFixture(), DecisionFixture())
+                .run(
+                    fixture.request(
+                        repository="org/repo",
+                        pull_request_number=1,
+                        base_sha="a" * 40,
+                        head_sha=HEAD,
+                        limits=decision_engine.ReviewLimits(
+                            max_result_bytes=exact_size
+                        ),
+                    )
+                )
+                .result
+            )
+            self.assertEqual(limited.review_status, "complete")
+            self.assertEqual(limited.decision_pass["schema_version"], "1.0")
+            self.assertEqual(limited.comments, baseline.comments)
 
     def test_optional_claims_do_not_evict_result_diagnostics_or_settle_a_hold(self):
         fixture = decision_engine.ReviewDecisionEngineTests()

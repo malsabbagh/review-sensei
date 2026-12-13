@@ -214,6 +214,11 @@ class IncidentCommandFixture(CommandEntryFixture):
                     ),
                     patch.object(review_run, "GitHubHttp", side_effect=http_factory),
                     patch("review_sensei.session.datetime", _IncidentClock),
+                    patch("review_sensei_github.application.datetime", _IncidentClock),
+                    patch(
+                        "review_sensei_github.trust_disposition.datetime",
+                        _IncidentClock,
+                    ),
                     patch.object(
                         EvidenceReadBudget,
                         "__init__",
