@@ -2212,6 +2212,7 @@ class V6PilotRunner:
                     current_head_sha=config.head_sha,
                     fresh_pull_request_review=fresh_pull_request_review,
                     allow_same_head_rescan=explicit_full_rescan,
+                    allow_same_head_review_remaining=same_head_review_remaining,
                     token_cleared=token_cleared,
                 )
             except _ThrottlePausedSignal as paused:

@@ -116,6 +116,7 @@ from .v6_reassessment_progress import is_zero_call_deferral
 from .v6_recovery_ledger import (
     MAX_MARKER_ENCODED_BYTES,
     PARTIAL_BATCH_REASONS,
+    RESUMABLE_ANALYSIS_HOLD_REASON_CODES,
     VALID_BATCH_ATTEMPT_STATUSES,
     VALID_NON_SUBMISSION_PROOF_KINDS,
     AdvisoryProgressHint,
@@ -144,6 +145,7 @@ from .v6_recovery_ledger import (
     canonical_json_dumps,
     canonical_sha256,
     extract_v6_record_markers,
+    format_hold_guidance,
     format_v6_record_comment,
     format_v6_record_marker,
     reconcile_immutable_records,
@@ -784,6 +786,7 @@ class _CollectedLedger:
         operation_id: str,
         fresh_pull_request_review: bool,
         allow_same_head_rescan: bool = False,
+        allow_same_head_review_remaining: bool = False,
     ) -> bool:
         """Scope an old analysis stop to its own plan. Native writes reconcile separately.
 
@@ -801,6 +804,10 @@ class _CollectedLedger:
             or hold.operation_id == operation_id
         ):
             return False
+        same_head_resumable = (
+            allow_same_head_review_remaining
+            and hold.reason_code in RESUMABLE_ANALYSIS_HOLD_REASON_CODES
+        )
         superseded_by_same_head_rescan = hold.pr_head_sha == head_sha and any(
             owner.slot_key == slot_key
             and hold.generation < owner.generation <= generation
@@ -812,6 +819,7 @@ class _CollectedLedger:
         if (
             hold.pr_head_sha == head_sha
             and not allow_same_head_rescan
+            and not same_head_resumable
             and not superseded_by_same_head_rescan
         ):
             return False
@@ -831,6 +839,7 @@ class _CollectedLedger:
         if (
             not fresh_pull_request_review
             and not allow_same_head_rescan
+            and not same_head_resumable
             and not superseded_by_same_head_rescan
             and not any(
                 owner.slot_key == slot_key
@@ -5382,6 +5391,10 @@ class V6RecoveryEngine:
             step_summary_detail = _ambiguous_batch_dispatch_guidance(
                 batch_execution_error
             )
+        if step_summary_detail is None:
+            step_summary_detail = format_hold_guidance(
+                blocker, pr_head_sha=request.ownership_proof.pr_head_sha
+            )
         if (
             step_summary_detail is not None
             or not request.has_active_write_lease
@@ -6397,6 +6410,7 @@ class V6RecoveryEngine:
         current_head_sha: str | None = None,
         fresh_pull_request_review: bool = False,
         allow_same_head_rescan: bool = False,
+        allow_same_head_review_remaining: bool = False,
         token_cleared: bool = False,
     ) -> TakeoverReconciliationResult:
         """Execute read-only takeover reconciliation strictly on ``GITHUB_TOKEN``."""
@@ -6647,6 +6661,7 @@ class V6RecoveryEngine:
                     operation_id=operation_id,
                     fresh_pull_request_review=fresh_pull_request_review,
                     allow_same_head_rescan=allow_same_head_rescan,
+                    allow_same_head_review_remaining=allow_same_head_review_remaining,
                 )
             ):
                 if same_generation:
@@ -11130,6 +11145,7 @@ class V6RecoveryEngine:
                             operation_id=request.operation_id,
                             fresh_pull_request_review=request.fresh_pull_request_review,
                             allow_same_head_rescan=request.full_rescan,
+                            allow_same_head_review_remaining=request.review_remaining,
                         )
                         or _lost_write_hold_settled_by_ledger(
                             h,

@@ -1115,6 +1115,14 @@ class RaisedResourceCeilingTests(unittest.TestCase):
                 self.assertEqual(budget.timeout_ms, 1_800_000)
                 budget.validate_against_limits()
 
+    def test_repo_config_raises_review_deadline_to_ceiling(self):
+        root = Path(__file__).resolve().parents[1]
+        configuration = load_configuration(root / ".reviewsensei.yml")
+        self.assertEqual(configuration.advanced.resources.review_deadline_seconds, 1800)
+        budget = _configured_resource_budget(ResourceBudget.create(), configuration)
+        self.assertEqual(budget.timeout_ms, 1_800_000)
+        budget.validate_against_limits()
+
     def test_review_work_prompt_target_defaults_to_256_kib_and_stays_configurable(
         self,
     ):
