@@ -143,8 +143,8 @@ provider-neutral `@reviewsensei/cli` launcher:
 
 <!-- release-installation:package-npm-1:start -->
 ```bash
-npx --yes @reviewsensei/cli@0.9.3 --version
-npx --yes @reviewsensei/cli@0.9.3 --help
+npx --yes @reviewsensei/cli@0.9.4 --version
+npx --yes @reviewsensei/cli@0.9.4 --help
 ```
 <!-- release-installation:package-npm-1:end -->
 
