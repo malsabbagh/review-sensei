@@ -123,6 +123,17 @@ class ReviewDecisionConfigurationTests(unittest.TestCase):
         )
         self.assertEqual(configuration.decision, parse(values).decision)
 
+    def test_explicit_256kib_decision_input_limit_parses_with_unified_mode(self):
+        values = {**LOCAL, "max_input_bytes": 262_144}
+        configuration = parse_configuration_text(
+            configuration_text(values)
+            + "advanced:\n  review_work:\n    mode: unified\n  resources:\n"
+            + "    max_provider_calls: 64\n"
+        )
+        self.assertEqual(configuration.decision.max_input_bytes, 262_144)
+        self.assertEqual(configuration.decision.max_calls, 8)
+        self.assertEqual(configuration.decision.timeout_ms, 60_000)
+
     def test_remote_configuration_requires_independent_explicit_route(self):
         configuration = parse(REMOTE)
         self.assertEqual(configuration.decision.model, "decision/model")
