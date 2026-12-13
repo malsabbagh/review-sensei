@@ -496,6 +496,26 @@ def _build_registry():
         for cls in module_classes[module]:
             require_class(cls)
 
+    def is_sealed_class_origin(original_module, expected_module, expected_name, cls):
+        if original_module is expected_module:
+            return True
+        if (
+            type(original_module) is not ModuleType
+            or original_module not in registered
+            or expected_module not in registered
+        ):
+            return False
+        orig_namespace = vars(original_module)
+        expected_pkg_name = vars(expected_module).get("__name__")
+        orig_name = orig_namespace.get("__name__")
+        return (
+            type(expected_pkg_name) is str
+            and type(orig_name) is str
+            and sys.modules.get(orig_name) is original_module
+            and orig_name.startswith(f"{expected_pkg_name}.")
+            and orig_namespace.get(expected_name) is cls
+        )
+
     def require_original_class_identity(instance, *, module, name):
         """Check defining class identity only, never executable source authority.
 
@@ -512,7 +532,7 @@ def _build_registry():
         original = classes.get(cls)
         if (
             original is None
-            or original[0] is not module
+            or not is_sealed_class_origin(original[0], module, name, cls)
             or original[1] != name
             or type(vars(module).get("__name__")) is not str
             or sys.modules.get(vars(module)["__name__"]) is not module
@@ -531,7 +551,7 @@ def _build_registry():
         original = classes.get(cls)
         if (
             original is None
-            or original[0] is not module
+            or not is_sealed_class_origin(original[0], module, name, cls)
             or original[1] != name
             or type(namespace.get("__name__")) is not str
             or sys.modules.get(namespace["__name__"]) is not module
