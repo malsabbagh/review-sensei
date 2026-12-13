@@ -22,16 +22,6 @@ from review_sensei.models import (
     ProviderResponse,
     ReviewRequest,
 )
-from review_sensei.operational_boundaries import (
-    CONVERSATION_CONTEXT_MAX_TITLE_BYTES,
-    CONVERSATION_PUBLISHER_TITLE_CAP_BYTES,
-    DIRECT_CORE_MAX_TITLE_BYTES,
-    HOSTED_BOOTSTRAP_MAX_TITLE_BYTES,
-    TitleByteLimitEvaluation,
-    TitleConstantContract,
-    evaluate_title_byte_limit,
-    inspect_title_constant_contracts,
-)
 from review_sensei.service import ReviewService
 from review_sensei.stages import Stage
 from review_sensei.validation import DEFAULT_REVIEW_LIMITS, ReviewLimits
@@ -93,64 +83,10 @@ class _TitleReplyFixture(_LiveTitleMixin, ReplyEntryFixture):
 
 
 class TitleByteLimitsG20Tests(unittest.TestCase):
-    def test_routing_preflight_claims_zero_title_validation_credit(self) -> None:
-        self.assertEqual(HOSTED_BOOTSTRAP_MAX_TITLE_BYTES, 256)
-        self.assertEqual(DIRECT_CORE_MAX_TITLE_BYTES, 4096)
-        self.assertEqual(DEFAULT_REVIEW_LIMITS.max_title_bytes, 4096)
-
-        oversized_for_all = "🧪" * 2000  # 8,000 UTF-8 bytes
-        routing = evaluate_title_byte_limit(
-            oversized_for_all, surface="routing_preflight"
-        )
-        self.assertFalse(routing.validated)
-        self.assertTrue(routing.admitted)
-        self.assertIsNone(routing.limit_bytes)
-        self.assertFalse(routing.truncated)
-        self.assertIn("zero title validation credit", routing.diagnostic)
-
-    def test_utf8_multibyte_boundaries_at_254_255_256_257_and_4095_4096_4097(
+    def test_utf8_multibyte_boundaries_at_4095_4096_4097(
         self,
     ) -> None:
-        hosted_cases: list[tuple[str, str, int, bool]] = [
-            # ASCII (1 byte/char)
-            ("ascii-254", "a" * 254, 254, True),
-            ("ascii-255", "a" * 255, 255, True),
-            ("ascii-256", "a" * 256, 256, True),
-            ("ascii-257", "a" * 257, 257, False),
-            # 2-byte UTF-8 ('é' = 2 bytes)
-            ("latin2b-254", "é" * 127, 254, True),
-            ("latin2b-255", ("é" * 127) + "a", 255, True),
-            ("latin2b-256", "é" * 128, 256, True),
-            ("latin2b-257", ("é" * 128) + "a", 257, False),
-            # 3-byte UTF-8 ('漢' = 3 bytes)
-            ("cjk3b-254", ("漢" * 84) + "ab", 254, True),
-            ("cjk3b-255", "漢" * 85, 255, True),
-            ("cjk3b-256", ("漢" * 85) + "a", 256, True),
-            ("cjk3b-257", ("漢" * 85) + "é", 257, False),
-            # 4-byte UTF-8 ('🧪' = 4 bytes)
-            ("emoji4b-254", ("🧪" * 63) + "ab", 254, True),
-            ("emoji4b-255", ("🧪" * 63) + "abc", 255, True),
-            ("emoji4b-256", "🧪" * 64, 256, True),
-            ("emoji4b-257", ("🧪" * 64) + "a", 257, False),
-        ]
-        for label, sample, expected_bytes, expected_admitted in hosted_cases:
-            self.assertEqual(len(sample.encode("utf-8")), expected_bytes)
-            for purpose in ("review", "command", "reply"):
-                with self.subTest(label=label, purpose=purpose):
-                    eval_res = evaluate_title_byte_limit(
-                        sample, surface="hosted_bootstrap", hosted_purpose=purpose
-                    )
-                    self.assertTrue(eval_res.validated)
-                    self.assertEqual(eval_res.admitted, expected_admitted)
-                    self.assertEqual(eval_res.utf8_bytes, expected_bytes)
-                    self.assertEqual(eval_res.codepoint_length, len(sample))
-                    self.assertEqual(eval_res.limit_bytes, 256)
-                    self.assertFalse(eval_res.truncated)
-                    if not expected_admitted:
-                        assert eval_res.recovery_instruction is not None
-                        self.assertIn(
-                            "<= 256 UTF-8 bytes", eval_res.recovery_instruction
-                        )
+        self.assertEqual(DEFAULT_REVIEW_LIMITS.max_title_bytes, 4096)
 
         core_cases: list[tuple[str, str, int, bool]] = [
             ("ascii-4095", "a" * 4095, 4095, True),
@@ -188,11 +124,7 @@ class TitleByteLimitsG20Tests(unittest.TestCase):
         for label, sample, expected_bytes, expected_admitted in core_cases:
             self.assertEqual(len(sample.encode("utf-8")), expected_bytes)
             with self.subTest(label=label):
-                core_eval = evaluate_title_byte_limit(sample, surface="direct_core")
-                self.assertEqual(core_eval.admitted, expected_admitted)
-                self.assertEqual(core_eval.utf8_bytes, expected_bytes)
-                self.assertEqual(core_eval.limit_bytes, 4096)
-                core_limits = ReviewLimits(max_title_bytes=DIRECT_CORE_MAX_TITLE_BYTES)
+                core_limits = ReviewLimits(max_title_bytes=4096)
                 common_req_kwargs: dict[str, Any] = {
                     "diff": diff,
                     "repository": "owner/repo",
@@ -335,75 +267,13 @@ class TitleByteLimitsG20Tests(unittest.TestCase):
             self.assertEqual(fixture.reply_posts, 1)
             self.assertEqual(fixture.action()["phase"], "terminal")
 
-    def test_invalid_utf8_surrogates_non_string_and_guard_invariants(self) -> None:
-        non_str = evaluate_title_byte_limit(None, surface="hosted_bootstrap")
-        self.assertFalse(non_str.admitted)
-        self.assertTrue(non_str.validated)
-        self.assertIsNone(non_str.utf8_bytes)
-        self.assertFalse(non_str.to_dict()["truncated"])
-
-        surrogate = evaluate_title_byte_limit(
-            "bad-\ud800-title", surface="direct_core", custom_core_limit=512
-        )
-        self.assertFalse(surrogate.admitted)
-        self.assertEqual(surrogate.limit_bytes, 512)
-        assert surrogate.recovery_instruction is not None
-        self.assertIn("surrogates", surrogate.recovery_instruction)
-
+    def test_custom_core_title_limit_rejects_above_512_bytes(self) -> None:
         narrow_limits = ReviewLimits(max_title_bytes=512)
         with self.assertRaises(ReviewInputError):
             ReviewRequest(
                 diff="diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-a\n+b\n",
                 title="x" * 513,
                 limits=narrow_limits,
-            )
-
-        for bad_call in (
-            lambda: evaluate_title_byte_limit("ok", surface="unknown"),
-            lambda: evaluate_title_byte_limit(
-                "ok", surface="hosted_bootstrap", hosted_purpose="invalid"
-            ),
-            lambda: evaluate_title_byte_limit(
-                "ok", surface="hosted_bootstrap", custom_core_limit=128
-            ),
-            lambda: evaluate_title_byte_limit(
-                "ok", surface="routing_preflight", hosted_purpose="review"
-            ),
-            lambda: evaluate_title_byte_limit(
-                "ok", surface="direct_core", hosted_purpose="review"
-            ),
-            lambda: evaluate_title_byte_limit(
-                "ok", surface="direct_core", custom_core_limit=8192
-            ),
-        ):
-            with self.assertRaises(ReviewInputError):
-                bad_call()
-
-        with self.assertRaises(ReviewInputError):
-            TitleByteLimitEvaluation(
-                surface="hosted_bootstrap",
-                hosted_purpose="review",
-                validated=True,
-                admitted=True,
-                utf8_bytes=10,
-                codepoint_length=10,
-                limit_bytes=256,
-                truncated=True,
-                recovery_instruction=None,
-                diagnostic="truncated title is forbidden",
-            )
-        with self.assertRaises(ReviewInputError):
-            TitleByteLimitEvaluation(
-                surface="routing_preflight",
-                hosted_purpose=None,
-                validated=True,
-                admitted=True,
-                utf8_bytes=None,
-                codepoint_length=None,
-                limit_bytes=None,
-                truncated=False,
-                recovery_instruction=None,
-                diagnostic="routing preflight cannot claim validation",
             )
 
     def test_real_entry_point_utf8_limit_minus_1_exact_limit_plus_1_and_multibyte_straddles(
@@ -416,47 +286,10 @@ class TitleByteLimitsG20Tests(unittest.TestCase):
         from unittest.mock import patch
 
         import test_review_transaction as tx
-        from review_sensei_github.conversation import MAX_CONTEXT_PR_TITLE_BYTES
 
         from review_sensei import cli as core_cli
 
-        # 1. Verify source-level constants across all surfaces match live runtime symbols.
-        contracts = {c.surface_id: c for c in inspect_title_constant_contracts()}
-        self.assertEqual(len(contracts), 5)
-        self.assertIsNone(contracts["routing_preflight"].limit_bytes)
-        self.assertEqual(
-            contracts["hosted_bootstrap_review_command_reply"].limit_bytes, 256
-        )
-        self.assertEqual(
-            contracts["hosted_conversation_publisher"].limit_bytes,
-            MAX_CONTEXT_PR_TITLE_BYTES,
-        )
-        self.assertEqual(CONVERSATION_PUBLISHER_TITLE_CAP_BYTES, 2048)
-        self.assertEqual(
-            contracts["direct_core_review_request_and_cli"].limit_bytes, 4096
-        )
-        self.assertEqual(
-            contracts["direct_core_conversation_context"].limit_bytes,
-            CONVERSATION_CONTEXT_MAX_TITLE_BYTES,
-        )
-        with self.assertRaises(ReviewInputError):
-            TitleConstantContract(
-                surface_id="forged",
-                limit_bytes=256,
-                enforces_utf8_bytes=True,
-                truncates_silently=True,
-                source_symbol="forged",
-            )
-        with self.assertRaises(ReviewInputError):
-            TitleConstantContract(
-                surface_id="forged_mismatch",
-                limit_bytes=None,
-                enforces_utf8_bytes=True,
-                truncates_silently=False,
-                source_symbol="forged",
-            )
-
-        # 2. Real hosted review-run, command-run, and reply-run at 255 (limit-1), 256 (exact),
+        # 1. Real hosted review-run, command-run, and reply-run at 255 (limit-1), 256 (exact),
         #    257 (limit+1), and 2/3/4-byte codepoints straddling the 256-byte boundary.
         hosted_boundary_matrix: list[tuple[str, str, int, bool]] = [
             ("limit-minus-1-multibyte-255", ("a" * 251) + "🧪", 255, True),

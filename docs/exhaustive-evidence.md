@@ -43,7 +43,4 @@ Regression fixtures cover large Unicode and multi-hunk patches, giant atomic
 refusal, missing records/count conflicts, 1/4/5/8-path finding packing,
 deletions/zero-length adjacent insertions/renames, literal paths, 999/1000/1001
 items, exact response-byte boundaries, every late-offset fallback, fences and
-shared read/deadline exhaustion. Cross-cutting hosted wiring is supplied in
-`handoff/issue-244-conversation.patch` for the coordinator; it is not applied to
-the lane's checkout. The coordinator owns the shared ADR/index and activation
-decision. Reverting these source changes writes or deletes no stored authority.
+shared read/deadline exhaustion. Reverting these source changes writes or deletes no stored authority.

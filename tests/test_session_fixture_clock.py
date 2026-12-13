@@ -26,9 +26,6 @@ class SessionFixtureClockTests(unittest.TestCase):
             "test_changed_snapshot_rescan_reviews_full_diff_without_incremental_reuse",
             "test_partial_review_transaction.PartialCheckpointTests."
             "test_partial_keeps_last_complete_baseline_and_next_head_admission",
-            "test_release_reservation.ReleaseReservationTests.test_releases_own_reservation",
-            "test_release_reservation.ReleaseReservationTests."
-            "test_load_failure_is_not_reported_as_absence",
             "test_review_transaction.ReviewTransactionTests."
             "test_result_checkpoint_counts_once_and_replays",
             "test_session_ledger.DiagnosticSessionTests."

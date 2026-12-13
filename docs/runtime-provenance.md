@@ -149,34 +149,17 @@ terminal carrier *before* staging business mutations or external GitHub writes:
   post-effect loss because earlier command-body and coverage-scope guards
   intercept single-command inline admissions before terminal settlement.
 
-## Combined capacity inventory and cross-stage interruption envelope (G12)
+## Combined capacity envelope (G12)
 
-`review_sensei.combined_capacity` inventories all `41` representation limits
-across `session_root`, `bounded_evidence`, `recovery_context`,
-`terminal_action`, and `publication_and_api`, cross-verifying them against live
-runtime constants (`verify_inventory_against_runtime_constants`):
+Runtime representation limits across `session_root`, `bounded_evidence`,
+`recovery_context`, `terminal_action`, and `publication_and_api` enforce:
 
-- Measures exact UTF-8 byte expansion vs. Unicode codepoint length across 1-,
-  2-, 3-, and 4-byte sequences (`measure_utf8_text`) while rejecting NUL bytes
-  and lone UTF-16 surrogates.
-- Decomposes actual retained `ReviewResult` payloads and complete
-  `SessionRecord` state (`decompose_session_and_result_footprint`,
-  `evaluate_live_session_envelope`)—including retained `disposition_snapshot`
-  part reads, `quarantined_state`, `historical_assessments`,
-  `convergence_history`, `assessment_queue`, `publication_staging`,
-  `api_run_accounting` (failing closed on malformed accounting payloads),
-  maximum intermediate staging/replacement states
-  (`max_intermediate_record_bytes`, `max_intermediate_comment_bytes`), and
-  future lifecycle growth (`estimate_lifecycle_future_growth_bytes`)—detecting
-  combined overflows across `32,768`B `SessionRecord`, `65,536`B session
-  comment, `65,536`B published review body, `256` parts / `8` MiB part pool,
-  `60` ordinary evidence reads (`4` reserved fence reads out of `64`), and
-  physical API request allowances (`4` protected tail requests).
-- Qualifies interruption and fresh-process replay invariants across all nine
-  retained, publication, and terminal stages (`qualify_retained_interruption_replay`
-  and `simulate_interruption_and_fresh_replay` across `before_dispatch`,
-  `in_flight_not_stored`, `in_flight_stored_response_lost`, and
-  `definite_rejection`), retaining prior and in-flight unknown charges, ignoring
-  unreferenced orphan parts, verifying fresh-process `LocalSessionLedger` and
-  `RecoveryContextStore` reloads without duplicate effects or fresh inference,
-  and preserving `authority: false` on all evaluations.
+- Exact UTF-8 byte measurement across 1-, 2-, 3-, and 4-byte sequences while
+  rejecting NUL bytes and lone UTF-16 surrogates.
+- Bounded footprints across `SessionRecord` (`32,768`B), session comments
+  (`65,536`B), published review bodies (`65,536`B), part pools (`256` parts /
+  `8` MiB), ordinary evidence reads (`60` + `4` reserved fence reads out of
+  `64`), and physical API request allowances (`4` protected tail requests).
+- Fresh-process `LocalSessionLedger` and `RecoveryContextStore` reloads
+  retaining prior and in-flight charges without duplicate effects or fresh
+  inference.

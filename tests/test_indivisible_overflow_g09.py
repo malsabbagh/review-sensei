@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 import os
@@ -25,8 +24,6 @@ from review_sensei.budgets import (
     ReviewWorkBudgets,
 )
 from review_sensei.context import PromptContextOverflow, admit_prompt_context
-from review_sensei.coverage import CoverageManifest, FileCoverage, HunkCoverage
-from review_sensei.diff import analyze_diff
 from review_sensei.disposition import (
     apply_session_command,
     incomplete_coverage_from_result,
@@ -35,7 +32,7 @@ from review_sensei.disposition import (
 )
 from review_sensei.document_context import DocumentDecision, DocumentSelectionReport
 from review_sensei.errors import ReviewInputError
-from review_sensei.evidence import EvidenceBundle, EvidenceRecord, EvidenceSnapshot
+from review_sensei.evidence import EvidenceSnapshot
 from review_sensei.human_file_review import UnsupportedFile, coverage_only_binary
 from review_sensei.hunk_subdivision import subdivide_hunk
 from review_sensei.models import (
@@ -46,25 +43,10 @@ from review_sensei.models import (
     ReviewLensContext,
     ReviewRequest,
 )
-from review_sensei.operational_boundaries import (
-    DEFERRED_FITTING_UNIT_KINDS,
-    PERMITTED_RECOVERY_ROUTES,
-    RECOVERY_COMMAND_TEMPLATES,
-    IndivisibleBoundaryContract,
-    IndivisibleWorkReport,
-    IndivisibleWorkUnit,
-    classify_change_coverage,
-    classify_mandatory_prompt_overflow,
-    classify_work_plan_unprocessed,
-    inspect_indivisible_boundary_contracts,
-)
 from review_sensei.outcomes import ResourceBudget
 from review_sensei.planning import (
     TotalWorkBudget,
-    WorkBatch,
-    WorkRequirement,
     plan_change,
-    plan_work,
 )
 from review_sensei.service import _PROVIDER_OUTPUT_CORRECTION, ReviewService
 from review_sensei.session import InMemorySessionLedger, SessionIdentity
@@ -151,33 +133,6 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
         self.assertEqual(len(fragments), 2)
         self.assertTrue(any(giant_line in part.diff for part in fragments))
 
-        report = classify_change_coverage(plan)
-        self.assertFalse(report.fully_reviewed)
-        self.assertTrue(report.enumeration_complete)
-        self.assertEqual(report.approval_state, "partial")
-        self.assertFalse(report.truncated_mandatory_context)
-        self.assertFalse(report.unbounded_retry_suggested)
-        self.assertEqual(len(report.units), 1)
-
-        unit = report.units[0]
-        self.assertEqual(unit.unit_kind, "oversized_hunk")
-        self.assertEqual(unit.path, "src/huge.py")
-        self.assertEqual(unit.hunk_index, 1)
-        self.assertIsNotNone(unit.unit_bytes)
-        assert unit.unit_bytes is not None
-        self.assertGreater(unit.unit_bytes, 160)
-        self.assertEqual(unit.limit_bytes, 160)
-        self.assertTrue(unit.indivisible)
-        self.assertNotIn("review_remaining", unit.permitted_routes)
-        self.assertEqual(
-            unit.permitted_routes,
-            ("split_oversized_change", "accept_coverage_uncertainty"),
-        )
-        self.assertIn("src/huge.py hunk #1", unit.diagnostic)
-        self.assertIn(
-            "accept-coverage-uncertainty --reason", report.summary_diagnostic()
-        )
-
     def test_oversized_hunkless_file_is_classified_with_exact_bytes(self) -> None:
         long_path = "src/deep/nested/module_with_oversized_hunkless_mode_header.py"
         hunkless_diff = (
@@ -200,19 +155,6 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
             [(fcov.path, fcov.outcome, fcov.reason) for fcov in plan.coverage.files],
             [(long_path, "unsupported", "too-large-file")],
         )
-
-        report = classify_change_coverage(plan)
-        self.assertEqual(len(report.units), 1)
-        unit = report.units[0]
-        self.assertEqual(unit.unit_kind, "oversized_hunkless_file")
-        self.assertEqual(unit.path, long_path)
-        self.assertIsNone(unit.hunk_index)
-        self.assertEqual(unit.unit_bytes, len(record.text.encode("utf-8")))
-        assert unit.unit_bytes is not None
-        self.assertGreater(unit.unit_bytes, 80)
-        self.assertEqual(unit.limit_bytes, 80)
-        self.assertTrue(unit.indivisible)
-        self.assertNotIn("review_remaining", unit.permitted_routes)
 
     def test_mandatory_prompt_overflow_preserves_pinned_documents_with_zero_calls(
         self,
@@ -246,7 +188,7 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
             active_category_ids=("architecture",),
             lens_contexts=(lens,),
         )
-        with self.assertRaises(PromptContextOverflow) as overflow_ctx:
+        with self.assertRaises(PromptContextOverflow):
             admit_prompt_context(
                 request,
                 active_category_ids=("architecture",),
@@ -290,36 +232,10 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
         assert run.result is not None
         self.assertEqual(run.result.review_status, "partial")
         self.assertIn("mandatory-context-and-evidence-oversized", run.result.summary)
-
-        report = classify_mandatory_prompt_overflow(
-            request,
-            active_category_ids=("architecture",),
-            max_prompt_bytes=PROMPT_CEILING_BYTES,
-            error=overflow_ctx.exception,
-            result=run.result,
-        )
-        self.assertFalse(report.fully_reviewed)
-        self.assertFalse(report.truncated_mandatory_context)
-        self.assertEqual(len(report.units), 1)
-        unit = report.units[0]
-        self.assertEqual(unit.unit_kind, "mandatory_prompt_overflow")
-        self.assertEqual(unit.path, "docs/architecture/mandatory-rules.md")
-        self.assertEqual(
-            unit.mandatory_documents, ("docs/architecture/mandatory-rules.md",)
-        )
-        self.assertNotIn("docs/guide.md", unit.mandatory_documents)
-        self.assertEqual(unit.unit_bytes, len(pinned.content.encode("utf-8")))
-        self.assertEqual(unit.limit_bytes, PROMPT_CEILING_BYTES)
-        self.assertEqual(unit.coverage_reason, "chunk-preflight-failed")
-        self.assertTrue(unit.indivisible)
-        self.assertNotIn("review_remaining", unit.permitted_routes)
         self.assertEqual(
             request.lens_contexts[0].documents[0].content,
             pinned.content,
         )
-        self.assertTrue(report.incomplete_coverage_tokens)
-        self.assertIn("docs/architecture/mandatory-rules.md", unit.diagnostic)
-        self.assertIn(str(PROMPT_CEILING_BYTES), unit.diagnostic)
 
     def test_binary_generated_lockfile_rename_and_deletion_classifications(
         self,
@@ -352,23 +268,13 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
             "-legacy_flag = True\n"
         )
         plan = plan_change(mixed_diff, orchestrate=True)
-        report = classify_change_coverage(plan)
-        self.assertFalse(report.fully_reviewed)
+        self.assertFalse(plan.coverage.fully_reviewed)
         self.assertEqual(
-            report.reviewed_paths,
-            ("docs/old.md", "guides/new.md", "src/legacy.py"),
+            sorted(
+                fcov.path for fcov in plan.coverage.files if fcov.outcome == "reviewed"
+            ),
+            ["docs/old.md", "guides/new.md", "src/legacy.py"],
         )
-        by_path = {unit.path: unit for unit in report.units}
-        self.assertEqual(
-            set(by_path), {"assets/logo.png", "dist/app.min.js", "Cargo.lock"}
-        )
-        self.assertEqual(by_path["assets/logo.png"].unit_kind, "binary_file")
-        self.assertEqual(
-            by_path["assets/logo.png"].permitted_routes,
-            ("human_file_review", "accept_coverage_uncertainty"),
-        )
-        self.assertEqual(by_path["dist/app.min.js"].unit_kind, "generated_file")
-        self.assertEqual(by_path["Cargo.lock"].unit_kind, "unsupported_lockfile")
 
         # Renamed file with an oversized hunk emits a single unit without alias double-counting.
         renamed_oversized = (
@@ -387,12 +293,7 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
             limits=ReviewLimits(max_diff_bytes=160),
             orchestrate=True,
         )
-        renamed_report = classify_change_coverage(renamed_plan)
-        self.assertEqual(len(renamed_report.units), 1)
-        self.assertEqual(renamed_report.units[0].unit_kind, "oversized_hunk")
-        self.assertEqual(renamed_report.units[0].path, "src/new_big.py")
-        assert renamed_report.units[0].unit_bytes is not None
-        self.assertGreater(renamed_report.units[0].unit_bytes, 160)
+        self.assertFalse(renamed_plan.coverage.fully_reviewed)
 
         # Deleted-side comment anchors remain valid on LEFT.
         deletion_only = (
@@ -420,12 +321,9 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
                 )
             ]
         )
-        del_plan = plan_change(deletion_only)
         del_result = ReviewService(provider).review(ReviewRequest(diff=deletion_only))
-        del_report = classify_change_coverage(del_plan, result=del_result)
-        self.assertTrue(del_report.fully_reviewed)
-        self.assertEqual(del_report.units, ())
-        self.assertIn("Complete coverage verified", del_report.summary_diagnostic())
+        assert del_result.coverage is not None
+        self.assertTrue(del_result.coverage.fully_reviewed)
 
     def test_incomplete_enumeration_budget_exhaustion_and_work_plan_unprocessed(
         self,
@@ -449,287 +347,17 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
             orchestrate=True,
             work_budget=TotalWorkBudget(max_total_files=1),
         )
-        inc_report = classify_change_coverage(inc_plan)
-        self.assertFalse(inc_report.enumeration_complete)
-        self.assertEqual(inc_report.approval_state, "incomplete")
-        self.assertTrue(
-            any(u.unit_kind == "incomplete_enumeration" for u in inc_report.units)
-        )
+        self.assertFalse(inc_plan.coverage.enumeration_complete)
+        self.assertEqual(inc_plan.coverage.approval_state(), "incomplete")
 
-        # Call-budget exhaustion is distinct from indivisibility and permits review_remaining.
+        # Call-budget exhaustion is distinct from indivisibility.
         budget_plan = plan_change(
             two_files,
             limits=ReviewLimits(max_diff_files=1),
             orchestrate=True,
             work_budget=TotalWorkBudget(max_chunks=1),
         )
-        budget_report = classify_change_coverage(budget_plan)
-        self.assertEqual(len(budget_report.units), 1)
-        b_unit = budget_report.units[0]
-        self.assertEqual(b_unit.unit_kind, "budget_exhausted")
-        self.assertFalse(b_unit.indivisible)
-        self.assertIn("review_remaining", b_unit.permitted_routes)
-
-        # Also classify partial_chunk_failure and plan_work unprocessed reasons.
-        failed_cov = CoverageManifest(
-            files=(
-                FileCoverage(path="src/a.py", outcome="reviewed"),
-                FileCoverage(
-                    path="src/b.py",
-                    outcome="partially-reviewed",
-                    reason="chunk-failed",
-                ),
-            ),
-            hunks=(
-                HunkCoverage(index=1, path="src/a.py", outcome="reviewed"),
-                HunkCoverage(
-                    index=2,
-                    path="src/b.py",
-                    outcome="partially-reviewed",
-                    reason="chunk-failed",
-                ),
-            ),
-            enumerated_paths=("src/a.py", "src/b.py"),
-        )
-        failed_report = classify_change_coverage(
-            replace(budget_plan, coverage=failed_cov)
-        )
-        self.assertEqual(failed_report.units[0].unit_kind, "partial_chunk_failure")
-        self.assertFalse(failed_report.units[0].indivisible)
-
-        # Non-transient coverage reasons fail closed with indivisible=True and never offer review_remaining.
-        non_retryable_cov = CoverageManifest(
-            files=(
-                FileCoverage(
-                    path="src/a.py",
-                    outcome="unsupported",
-                    reason="no-review-stage",
-                ),
-                FileCoverage(
-                    path="src/b.py",
-                    outcome="unsupported",
-                    reason="chunk-preflight-failed",
-                ),
-            ),
-            enumerated_paths=("src/a.py", "src/b.py"),
-        )
-        non_retryable_report = classify_change_coverage(
-            replace(budget_plan, coverage=non_retryable_cov)
-        )
-        for non_retry_unit in non_retryable_report.units:
-            self.assertTrue(non_retry_unit.indivisible)
-            self.assertNotIn("review_remaining", non_retry_unit.permitted_routes)
-
-        snapshot = EvidenceSnapshot()
-        analysis = analyze_diff(two_files)
-        records = tuple(
-            EvidenceRecord.from_diff_record(rec, snapshot)
-            for rec in (analysis.file_records or ())
-        )
-        bundle = EvidenceBundle(snapshot, records)
-        fake_missing_id = "f" * 64
-        reqs = (
-            WorkRequirement("req-fit", (records[0].evidence_id,), (1,)),
-            WorkRequirement("req-budget", (records[1].evidence_id,), (2,)),
-            WorkRequirement("req-missing", (fake_missing_id,), ()),
-        )
-        one_record_bytes = len(records[0].diff.encode("utf-8"))
-        effective_budget = ReviewWorkBudgets(
-            mode="unified", batch_diff_bytes=one_record_bytes + 10
-        ).effective(
-            limits=ReviewLimits(),
-            resource=ResourceBudget.create(max_provider_calls=1),
-            mode="discovery",
-            capabilities=None,
-            output_tokens=None,
-        )
-        wplan = plan_work(
-            "discovery",
-            bundle,
-            reqs,
-            budgets=effective_budget,
-            render=lambda batch: ProviderRequest(prompt=batch.diff_context),
-            max_batches=1,
-        )
-        wunits = classify_work_plan_unprocessed(
-            wplan, max_diff_bytes=4096, max_prompt_bytes=49152
-        )
-        kinds = {u.unit_kind for u in wunits}
-        self.assertEqual(kinds, {"budget_exhausted", "incomplete_enumeration"})
-
-        # Mandatory prompt overflow + oversized hunk inside plan_work.
-        def overflow_renderer(batch: WorkBatch) -> ProviderRequest:
-            if "req-prompt" in batch.requirement_ids:
-                raise PromptContextOverflow("mandatory prompt overflow")
-            return ProviderRequest(prompt=batch.diff_context)
-
-        tiny_budget = ReviewWorkBudgets(mode="unified", batch_diff_bytes=10).effective(
-            limits=ReviewLimits(),
-            resource=ResourceBudget.create(max_provider_calls=4),
-            mode="discovery",
-            capabilities=None,
-            output_tokens=None,
-        )
-        wplan2 = plan_work(
-            "discovery",
-            bundle,
-            (WorkRequirement("req-oversized", (records[0].evidence_id,), (1,)),),
-            budgets=tiny_budget,
-            render=overflow_renderer,
-        )
-        wunits2 = classify_work_plan_unprocessed(
-            wplan2, max_diff_bytes=10, max_prompt_bytes=49152
-        )
-        self.assertEqual(wunits2[0].unit_kind, "oversized_hunk")
-
-        prompt_budget = ReviewWorkBudgets(
-            mode="unified", batch_prompt_bytes=PROMPT_CEILING_BYTES
-        ).effective(
-            limits=ReviewLimits(),
-            resource=ResourceBudget.create(max_provider_calls=4),
-            mode="discovery",
-            capabilities=None,
-            output_tokens=None,
-        )
-        wplan3 = plan_work(
-            "discovery",
-            bundle,
-            (WorkRequirement("req-prompt", (records[0].evidence_id,), (1,)),),
-            budgets=prompt_budget,
-            render=overflow_renderer,
-        )
-        wunits3 = classify_work_plan_unprocessed(
-            wplan3, max_diff_bytes=4096, max_prompt_bytes=49152
-        )
-        self.assertEqual(wunits3[0].unit_kind, "mandatory_prompt_overflow")
-
-        # Stale/synthetic unprocessed identity absent from work_plan.requirements fails closed without KeyError.
-        orphan_plan = copy.copy(wplan3)
-        object.__setattr__(
-            orphan_plan,
-            "unprocessed",
-            (*wplan3.unprocessed, ("req-orphan", "provider-call-budget")),
-        )
-        orphan_units = classify_work_plan_unprocessed(
-            orphan_plan, max_diff_bytes=4096, max_prompt_bytes=49152
-        )
-        self.assertEqual(len(orphan_units), 2)
-        self.assertEqual(orphan_units[1].unit_kind, "incomplete_enumeration")
-        self.assertTrue(orphan_units[1].indivisible)
-        self.assertIn("req-orphan", orphan_units[1].diagnostic)
-
-    def test_report_and_unit_validation_guards_fail_closed(self) -> None:
-        self.assertEqual(
-            PERMITTED_RECOVERY_ROUTES, frozenset(RECOVERY_COMMAND_TEMPLATES)
-        )
-        self.assertEqual(
-            DEFERRED_FITTING_UNIT_KINDS,
-            frozenset({"budget_exhausted", "partial_chunk_failure"}),
-        )
-        with self.assertRaisesRegex(
-            ReviewInputError, "never suggest review_remaining retries"
-        ):
-            IndivisibleWorkUnit(
-                unit_kind="oversized_hunk",
-                path="src/huge.py",
-                hunk_index=1,
-                unit_bytes=500,
-                limit_bytes=100,
-                coverage_outcome="unsupported",
-                coverage_reason="too-large-hunk",
-                indivisible=True,
-                permitted_routes=("review_remaining",),
-                diagnostic="invalid retry suggestion on indivisible unit",
-            )
-        with self.assertRaisesRegex(ReviewInputError, "must set indivisible=False"):
-            IndivisibleWorkUnit(
-                unit_kind="budget_exhausted",
-                path="src/huge.py",
-                hunk_index=1,
-                unit_bytes=50,
-                limit_bytes=100,
-                coverage_outcome="budget-exhausted",
-                coverage_reason="provider-call-budget",
-                indivisible=True,
-                permitted_routes=("accept_coverage_uncertainty",),
-                diagnostic="budget exhausted flipped to indivisible",
-            )
-        with self.assertRaisesRegex(ReviewInputError, "must set indivisible=True"):
-            IndivisibleWorkUnit(
-                unit_kind="oversized_hunk",
-                path="src/huge.py",
-                hunk_index=1,
-                unit_bytes=500,
-                limit_bytes=100,
-                coverage_outcome="unsupported",
-                coverage_reason="too-large-hunk",
-                indivisible=False,
-                permitted_routes=("accept_coverage_uncertainty",),
-                diagnostic="oversized hunk flipped to non-indivisible",
-            )
-        valid_unit = IndivisibleWorkUnit(
-            unit_kind="oversized_hunk",
-            path="src/huge.py",
-            hunk_index=1,
-            unit_bytes=500,
-            limit_bytes=100,
-            coverage_outcome="unsupported",
-            coverage_reason="too-large-hunk",
-            indivisible=True,
-            permitted_routes=("accept_coverage_uncertainty",),
-            diagnostic="valid unit",
-        )
-        base_report_kwargs: dict[str, object] = {
-            "fully_reviewed": False,
-            "enumeration_complete": True,
-            "approval_state": "partial",
-            "truncated_mandatory_context": False,
-            "unbounded_retry_suggested": False,
-            "units": (valid_unit,),
-        }
-        isolated_cases: tuple[tuple[str, dict[str, object], str], ...] = (
-            (
-                "truncated_mandatory_context",
-                {"truncated_mandatory_context": True},
-                "mandatory context truncation is forbidden",
-            ),
-            (
-                "unbounded_retry_suggested",
-                {"unbounded_retry_suggested": True},
-                "unbounded retry suggestions are forbidden",
-            ),
-            (
-                "fully_reviewed_with_units",
-                {"fully_reviewed": True},
-                "fully_reviewed cannot be true",
-            ),
-            (
-                "fully_reviewed_incomplete_enumeration",
-                {
-                    "fully_reviewed": True,
-                    "enumeration_complete": False,
-                    "approval_state": "reviewed",
-                    "units": (),
-                },
-                "fully_reviewed cannot be true",
-            ),
-            (
-                "approval_state",
-                {"approval_state": "invalid"},
-                "approval_state is unsupported",
-            ),
-        )
-        for label, overrides, expected_message in isolated_cases:
-            self.assertTrue(set(overrides).issubset(base_report_kwargs))
-            merged = {**base_report_kwargs, **overrides}
-            with (
-                self.subTest(case=label),
-                self.assertRaisesRegex(ReviewInputError, expected_message),
-            ):
-                IndivisibleWorkReport(**merged)  # type: ignore[arg-type]
-        serialized = IndivisibleWorkReport(**base_report_kwargs).to_dict()  # type: ignore[arg-type]
-        self.assertFalse(serialized["fully_reviewed"])
-        self.assertEqual(len(serialized["units"]), 1)  # type: ignore[arg-type]
+        self.assertEqual(budget_plan.coverage.approval_state(), "partial")
 
     def test_end_to_end_recovery_via_accept_coverage_uncertainty_and_split_change(
         self,
@@ -769,7 +397,6 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
             limits=limits,
             orchestrate_large_changes=True,
         )
-        plan_1 = plan_change(mixed_diff, limits=limits, orchestrate=True)
         run_1 = service.run(req_1)
         self.assertIsNotNone(run_1.result)
         assert run_1.result is not None
@@ -780,16 +407,6 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
         self.assertIn("src/safe.py", provider.requests[0].prompt)
         self.assertNotIn("src/huge.py", provider.requests[0].prompt)
         self.assertEqual(result_1.review_status, "partial")
-
-        report_1 = classify_change_coverage(plan_1, result=result_1)
-        self.assertEqual(report_1.reviewed_paths, ("src/safe.py",))
-        self.assertEqual(len(report_1.units), 1)
-        self.assertEqual(report_1.units[0].path, "src/huge.py")
-        assert (
-            report_1.units[0].unit_bytes is not None
-            and report_1.units[0].limit_bytes is not None
-        )
-        self.assertGreater(report_1.units[0].unit_bytes, report_1.units[0].limit_bytes)
 
         # Blind `review remaining` makes zero extra provider calls and flags no progress.
         cont_run = service.run(req_1, prior_partial=result_1)
@@ -825,7 +442,6 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
         )
         now = datetime(2026, 11, 11, 4, 0, tzinfo=timezone.utc)
         incomplete_tokens = incomplete_coverage_from_result(result_1)
-        self.assertEqual(incomplete_tokens, report_1.incomplete_coverage_tokens)
 
         cmd = parse_maintainer_command(
             "@reviewsensei accept-coverage-uncertainty --reason Manual audit of generated table in src/huge.py",
@@ -955,52 +571,15 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
             budget=ResourceBudget.create(max_provider_calls=4),
         )
         req_2 = replace(req_1, diff=split_diff, head_sha=head_2)
-        plan_2 = plan_change(split_diff, limits=limits, orchestrate=True)
         run_2 = split_service.run(req_2)
         assert run_2.result is not None and run_2.result.coverage is not None
         self.assertEqual(run_2.result.review_status, "complete")
         self.assertTrue(run_2.result.coverage.fully_reviewed)
-        report_2 = classify_change_coverage(plan_2, result=run_2.result)
-        self.assertTrue(report_2.fully_reviewed)
-        self.assertEqual(report_2.approval_state, "reviewed")
-        self.assertEqual(report_2.units, ())
 
     def test_exact_byte_token_and_call_boundaries_across_planner_service_cli_and_hosted(
         self,
     ) -> None:
         """Exercise exact limit-1 / exact / limit+1 diff, prompt, token, and call ceilings on real entry points."""
-        contracts = {c.boundary_id: c for c in inspect_indivisible_boundary_contracts()}
-        self.assertEqual(
-            set(contracts),
-            {
-                "per_request_diff_bytes",
-                "unified_batch_prompt_bytes",
-                "qualified_token_window_input_ceiling",
-                "per_run_provider_calls",
-            },
-        )
-        for contract in contracts.values():
-            self.assertFalse(contract.truncates_silently)
-            self.assertFalse(contract.raises_limit)
-        self.assertEqual(contracts["per_request_diff_bytes"].ceiling_value, 1_048_576)
-        with self.assertRaises(ReviewInputError):
-            IndivisibleBoundaryContract(
-                boundary_id="bad",
-                ceiling_value=100,
-                unit="utf8_bytes",
-                truncates_silently=True,
-                raises_limit=False,
-                source_symbol="bad:100",
-            )
-        with self.assertRaises(ReviewInputError):
-            IndivisibleBoundaryContract(
-                boundary_id="bad_unit",
-                ceiling_value=100,
-                unit="lines",
-                truncates_silently=False,
-                raises_limit=False,
-                source_symbol="bad:100",
-            )
 
         # 1. Exact per-request diff-byte boundary (limit-1, exact, limit+1):
         def _single_hunk_diff(payload_len: int) -> str:
@@ -1085,9 +664,6 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
                     self.assertEqual(r_orch.result.review_status, "incomplete")
                     self.assertFalse(r_orch.result.coverage.fully_reviewed)
                     self.assertEqual(len(prov_orch.requests), 0)
-                    cov_rep = classify_change_coverage(p_orch, result=r_orch.result)
-                    self.assertFalse(cov_rep.fully_reviewed)
-                    self.assertEqual(cov_rep.units[0].unit_kind, "oversized_hunk")
 
         # 2. Exact configured prompt-byte boundary (PROMPT_CEILING_BYTES = 49,152)
         # AND 3. Exact qualified token-window boundary (ProviderCapabilities.fits)

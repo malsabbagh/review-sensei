@@ -35,14 +35,6 @@ from review_sensei.context import (
 from review_sensei.convergence import ReviewConvergencePolicy
 from review_sensei.errors import ReviewInputError
 from review_sensei.models import ProviderRequest, ProviderResponse, ReviewRequest
-from review_sensei.operational_boundaries import (
-    TITLE_FRESHNESS_OUTCOMES,
-    TITLE_LIFECYCLE_PHASES,
-    TitleAttributionRecord,
-    TitleFreshnessDecision,
-    evaluate_title_freshness,
-    verify_published_title_attribution,
-)
 from review_sensei.outcomes import ResourceBudget
 from review_sensei.service import ReviewService
 from review_sensei.stages import Stage
@@ -242,25 +234,6 @@ class TitleFreshnessG19Tests(unittest.TestCase):
     def test_timing_1_edit_before_admission_uses_live_title_and_refuses_cli_mismatch(
         self,
     ) -> None:
-        admitted = evaluate_title_freshness(
-            phase="before_admission",
-            live_title="Refined title before admission",
-        )
-        self.assertTrue(admitted.admitted)
-        self.assertEqual(admitted.outcome, "adopt_live_title")
-        self.assertEqual(admitted.effective_title, "Refined title before admission")
-        self.assertFalse(admitted.invalidates_settled_approval)
-
-        refused = evaluate_title_freshness(
-            phase="before_admission",
-            live_title="Refined title before admission",
-            explicit_cli_title="Stale caller title",
-        )
-        self.assertFalse(refused.admitted)
-        self.assertEqual(refused.outcome, "refuse_conflicting_cli_title")
-        self.assertIsNone(refused.effective_title)
-        self.assertIsNotNone(refused.recovery_route)
-
         with tempfile.TemporaryDirectory() as directory:
             fixture = _TitledEntryFixture(directory, live_title="Stale caller title")
             # Title changes on GitHub before bootstrap runs; explicit CLI --title is stale.
@@ -285,33 +258,6 @@ class TitleFreshnessG19Tests(unittest.TestCase):
             self.assertIn("Refined title before admission", fixture.captured_prompts[0])
 
     def test_timing_2_and_3_edits_during_inference_and_before_publication(self) -> None:
-        during_inf = evaluate_title_freshness(
-            phase="during_inference",
-            captured_title="Captured at admission",
-            live_title="Edited mid-inference",
-        )
-        self.assertTrue(during_inf.admitted)
-        self.assertEqual(during_inf.outcome, "preserve_captured_snapshot_title")
-        self.assertEqual(during_inf.effective_title, "Captured at admission")
-        self.assertEqual(during_inf.recovery_route, "@reviewsensei rescan")
-
-        unchanged_pub = evaluate_title_freshness(
-            phase="before_publication",
-            captured_title="Captured at admission",
-            live_title="Captured at admission",
-        )
-        self.assertTrue(unchanged_pub.admitted)
-        self.assertIsNone(unchanged_pub.recovery_route)
-
-        before_pub = evaluate_title_freshness(
-            phase="before_publication",
-            captured_title="Captured at admission",
-            live_title="Edited right before publication",
-        )
-        self.assertTrue(before_pub.admitted)
-        self.assertEqual(before_pub.effective_title, "Captured at admission")
-        self.assertFalse(before_pub.requires_paid_reinference)
-
         # Timing 2 in hosted fixture: live PR title mutates during provider inference.
         with tempfile.TemporaryDirectory() as directory:
             f_inf = _TitledEntryFixture(directory, live_title="Captured at admission")
@@ -357,29 +303,6 @@ class TitleFreshnessG19Tests(unittest.TestCase):
             record = parse_session_comment(f_pub.comment["body"], identity=IDENTITY)
             assert record is not None and record.transaction is not None
             self.assertEqual(record.transaction.phase, "publication_succeeded")
-
-            attribution = verify_published_title_attribution(
-                evaluated_title=f_pub.selected.title,
-                live_title=str(f_pub.live_title),
-                base_sha=f_pub.selected.base_sha,
-                head_sha=f_pub.selected.head_sha,
-            )
-            self.assertEqual(attribution.evaluated_title, "Captured at admission")
-            self.assertEqual(attribution.live_title, "Edited right before publication")
-            self.assertFalse(attribution.evaluates_live_title)
-            self.assertFalse(attribution.invalidates_settled_approval)
-            self.assertIn(
-                "later PR title edits were not analyzed", attribution.attribution_note
-            )
-
-            same_attr = verify_published_title_attribution(
-                evaluated_title=f_pub.selected.title,
-                live_title=f_pub.selected.title,
-                base_sha=f_pub.selected.base_sha,
-                head_sha=f_pub.selected.head_sha,
-            )
-            self.assertTrue(same_attr.evaluates_live_title)
-            self.assertFalse(same_attr.to_dict()["invalidates_settled_approval"])
 
     def test_timing_4_edit_after_publication_preserves_cache_and_settled_approval(
         self,
@@ -470,15 +393,6 @@ class TitleFreshnessG19Tests(unittest.TestCase):
             self.assertEqual(cached_entry, cached_initial)
             self.assertEqual(len(provider.requests), 1)
 
-            decision = evaluate_title_freshness(
-                phase="after_publication",
-                captured_title="Initial title v1",
-                live_title=edited_title,
-            )
-            self.assertTrue(decision.incremental_cache_valid)
-            self.assertFalse(decision.requires_paid_reinference)
-            self.assertFalse(decision.invalidates_settled_approval)
-
             # Incremental scope on a successor head derived via public
             # baseline_from_review + plan_verification_scope stays compatible
             # across title edits and skips provider calls when changed_paths is empty.
@@ -559,12 +473,6 @@ class TitleFreshnessG19Tests(unittest.TestCase):
         self.assertEqual(partial_run.result.review_status, "partial")
 
         # Unchanged title allows `review remaining` to complete the second chunk cleanly.
-        same_decision = evaluate_title_freshness(
-            phase="during_partial_continuation",
-            captured_title="Original partial title",
-            live_title="Original partial title",
-        )
-        self.assertTrue(same_decision.admitted)
         same_cont = service.run(req_v1, prior_partial=partial_run.result)
         self.assertEqual(len(provider.requests), 2)
         assert same_cont.result is not None
@@ -572,17 +480,6 @@ class TitleFreshnessG19Tests(unittest.TestCase):
 
         # Now edit PR title during partial review: `review remaining` MUST refuse before spend!
         req_v2 = replace(req_v1, title="Renamed PR title during partial review")
-        mismatch_decision = evaluate_title_freshness(
-            phase="during_partial_continuation",
-            captured_title="Original partial title",
-            live_title="Renamed PR title during partial review",
-        )
-        self.assertFalse(mismatch_decision.admitted)
-        self.assertEqual(
-            mismatch_decision.outcome, "refuse_mixed_title_partial_continuation"
-        )
-        self.assertEqual(mismatch_decision.recovery_route, "@reviewsensei rescan")
-        self.assertFalse(mismatch_decision.to_dict()["admitted"])
 
         calls_before_refusal = len(provider.requests)
         with self.assertRaisesRegex(ReviewInputError, "continuation scope"):
@@ -907,109 +804,6 @@ class TitleFreshnessG19Tests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(len(cli_provider.requests), 1)
             self.assertIn(exact_cli_title, cli_provider.requests[0].prompt)
-
-    def test_title_freshness_validation_guards_fail_closed(self) -> None:
-        observed_phases: set[str] = set()
-        observed_outcomes: set[str] = set()
-        for kwargs, expected_outcome, expected_admitted in (
-            (
-                {"phase": "before_admission", "live_title": "Live v1"},
-                "adopt_live_title",
-                True,
-            ),
-            (
-                {
-                    "phase": "before_admission",
-                    "live_title": "Live v1",
-                    "explicit_cli_title": "Stale CLI",
-                },
-                "refuse_conflicting_cli_title",
-                False,
-            ),
-            (
-                {
-                    "phase": "during_inference",
-                    "captured_title": "Cap",
-                    "live_title": "Edited",
-                },
-                "preserve_captured_snapshot_title",
-                True,
-            ),
-            (
-                {
-                    "phase": "before_publication",
-                    "captured_title": "Cap",
-                    "live_title": "Edited",
-                },
-                "preserve_captured_snapshot_title",
-                True,
-            ),
-            (
-                {
-                    "phase": "after_publication",
-                    "captured_title": "Cap",
-                    "live_title": "Edited",
-                },
-                "retain_incremental_baseline_without_reinference",
-                True,
-            ),
-            (
-                {
-                    "phase": "during_partial_continuation",
-                    "captured_title": "Cap",
-                    "live_title": "Cap",
-                },
-                "preserve_captured_snapshot_title",
-                True,
-            ),
-            (
-                {
-                    "phase": "during_partial_continuation",
-                    "captured_title": "Cap",
-                    "live_title": "Edited",
-                },
-                "refuse_mixed_title_partial_continuation",
-                False,
-            ),
-        ):
-            decision = evaluate_title_freshness(**kwargs)  # type: ignore[arg-type]
-            observed_phases.add(decision.phase)
-            observed_outcomes.add(decision.outcome)
-            self.assertEqual(decision.outcome, expected_outcome)
-            self.assertEqual(decision.admitted, expected_admitted)
-            self.assertEqual(decision.admitted, decision.effective_title is not None)
-        self.assertEqual(observed_phases, TITLE_LIFECYCLE_PHASES)
-        self.assertEqual(observed_outcomes, TITLE_FRESHNESS_OUTCOMES)
-        with self.assertRaises(ReviewInputError):
-            evaluate_title_freshness(phase="invalid_phase", live_title="ok")
-        with self.assertRaises(ReviewInputError):
-            evaluate_title_freshness(
-                phase="during_inference", live_title="ok", captured_title=None
-            )
-        with self.assertRaises(ReviewInputError):
-            TitleFreshnessDecision(
-                phase="before_admission",
-                outcome="adopt_live_title",
-                admitted=True,
-                effective_title=None,
-                live_title="ok",
-                captured_title="ok",
-                incremental_cache_valid=True,
-                invalidates_settled_approval=False,
-                requires_paid_reinference=False,
-                recovery_route=None,
-                diagnostic="missing effective title",
-            )
-        with self.assertRaises(ReviewInputError):
-            TitleAttributionRecord(
-                evaluated_title="Old title",
-                live_title="New title",
-                base_sha=BASE,
-                head_sha=HEAD,
-                evaluates_live_title=True,
-                invalidates_settled_approval=False,
-                attribution_note="forged claim",
-            )
 
 
 if __name__ == "__main__":

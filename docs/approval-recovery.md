@@ -753,40 +753,24 @@ native receipts are recorded:
   `no_transaction_unknown_dispatch`, or `no_transaction_unconfirmed_predecessor`,
   retaining its full non-startup caller liability upper bound into
   `controlled-restart-registry-v1`.
-- **Zero-decision human reassessment vs failed finalizer (`pending_reassessment_recovery`, G30):**
-  `PendingReassessmentAttemptPacket` (`authority=False`, `offline_only=True`,
-  `zero_decision_is_completion_witness=False`) binds original pending-work
-  identity, pending reason, immutable accepted-result digests, and exact source
-  revision while keeping merged historical pull requests such as ReviewSensei
-  `#408` strictly offline (zero live reruns and zero repeated inference). A
-  maintainer explanation with zero cleared findings (`zero_decisions_recorded=True`)
-  persists durable `pending_reply_pages` receipts bound to the exact comment ID,
-  actor, body digest, and head SHA. Recovery distinguishes
-  `unfinished_zero_decision_assessment` (`finalizer_entered=False`) from
-  `failed_finalizer_after_reassessment` (`finalizer_entered=True`, including
-  after `override`/`accept-risk` pending-set reductions, where unmerged same-head
-  continuation can resume finalization with zero new funding and zero repeated
-  inference). Duplicate receipt replay, changed head/base, and repeated
+- **Zero-decision human reassessment vs failed finalizer (G30):**
+  Historical merged pull requests such as ReviewSensei `#408` stay strictly
+  offline (zero live reruns and zero repeated inference). A maintainer explanation
+  with zero cleared findings persists durable `pending_reply_pages` receipts bound
+  to the exact comment ID, actor, body digest, and head SHA. Recovery distinguishes
+  unfinished zero-decision assessment from a failed finalizer after reassessment
+  (including after `override`/`accept-risk` pending-set reductions, where unmerged
+  same-head continuation can resume finalization with zero new funding and zero
+  repeated inference). Duplicate receipt replay, changed head/base, and repeated
   zero-delta explanations reaching `NO_PROGRESS_ZERO_DECISION_LIMIT` fail closed.
-  Positive-cost offline continuation requires known sufficient original caller
-  allowance; absent accounting yields `original_caller_allowance_unknown`. A
-  zero-request offline check can require no funding while leaving the original
-  allowance unknown. Neither case supplies live recovery authority.
-- **Nonterminal publication overflow and response-loss controls (`publication_overflow_recovery`, G31):**
-  `PublicationOverflowAttemptPacket` (`authority=False`,
-  `formatter_fit_is_not_settlement=True`) binds exact original candidate/hold
-  selection, publisher context, narrative-archive and installed provenance, and
-  cessation proof for TaskAlong `#41` (`be1` executor) shapes. Prepublication
-  body-limit overflows keep the retained `ReviewResult` and
+- **Nonterminal publication overflow and response-loss controls (G31):**
+  Prepublication body-limit overflows keep the retained `ReviewResult` and
   `ReviewConvergencePolicy` digests immutable, preserve the `65,536`-byte
   review-body ceiling, `512`-call caller allowance, `64`/`60` evidence-read
-  ceilings, and `32`-part result ceiling without enlargement, require
-  `archive_excerpt_fits_ceiling`, and never auto-enroll non-`c7` executors into
-  `body-limit-prepublication-v1`. Demonstrating offline that a
-  `ConfirmedNarrativeArchive` excerpt fits `65,536` bytes does not supply a
-  historical live settlement receipt. Confirmed failure-before-write
-  (`confirmed_failure_before_write=True`) remains strictly separated from
-  unceased-owner holds (`predecessor_owner_active_hold`) and lost-response states
+  ceilings, and `32`-part result ceiling without enlargement, and never auto-enroll
+  non-`c7` executors into `body-limit-prepublication-v1`. Confirmed
+  failure-before-write remains strictly separated from unceased-owner holds
+  (`predecessor_owner_active_hold`) and lost-response states
   (`response_loss_unobserved_remote_hold` and
   `response_loss_echo_observed_reconcilable`), which route to
   `reconcile_observed_exact_review` or `reconcile_observed_review_hold` and

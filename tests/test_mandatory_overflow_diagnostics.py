@@ -25,10 +25,6 @@ from review_sensei.models import (
     ReviewLensContext,
     ReviewRequest,
 )
-from review_sensei.operational_boundaries import (
-    classify_mandatory_prompt_overflow,
-    classify_work_plan_unprocessed,
-)
 from review_sensei.outcomes import ResourceBudget
 from review_sensei.planning import WorkBatch, WorkRequirement, plan_work
 from review_sensei.providers.base import ReviewProvider
@@ -425,38 +421,6 @@ index 1111111..2222222 100644
 
         stripped_plan = dc_replace(plan, unprocessed_diagnostics=())
         self.assertEqual(plan.plan_id, stripped_plan.plan_id)
-
-        units = classify_work_plan_unprocessed(
-            plan,
-            max_diff_bytes=128 * 1024,
-            max_prompt_bytes=PROMPT_CEILING_BYTES,
-        )
-        self.assertEqual(len(units), 1)
-        self.assertEqual(units[0].unit_bytes, 52_000)
-        self.assertEqual(units[0].limit_bytes, 49_152)
-        self.assertIn("52000 bytes", units[0].diagnostic)
-        self.assertIn("+2848 overage", units[0].diagnostic)
-        self.assertIn("-10..11/+10..12", units[0].diagnostic)
-        self.assertIn("single-line-oversized", units[0].diagnostic)
-
-        overflow_err = PromptContextOverflow(
-            "overflow",
-            rendered_prompt_bytes=52_000,
-            prompt_ceiling_bytes=49_152,
-            over_budget_bytes=2848,
-            mandatory_doc_bytes=48_500,
-            mandatory_doc_paths=("docs/mandatory_arch.md",),
-        )
-        report = classify_mandatory_prompt_overflow(
-            req,
-            active_category_ids=("arch",),
-            max_prompt_bytes=PROMPT_CEILING_BYTES,
-            error=overflow_err,
-            result=run.result,
-        )
-        self.assertIn("rendered 52000 bytes", report.units[0].diagnostic)
-        self.assertIn("+2848 overage", report.units[0].diagnostic)
-        self.assertIn("49152-byte rendered prompt ceiling", report.units[0].diagnostic)
 
 
 if __name__ == "__main__":

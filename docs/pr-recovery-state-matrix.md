@@ -103,7 +103,6 @@ readback or an explicit durable hold at every interruption point.
 Relevant source fixtures include `test_no_transaction_abort_g29`,
 `test_review_run`, `test_ordinary_native_recovery_cold`,
 `test_ordinary_native_recovery_crash`, `test_historical_recovery_matrix_g03`,
-`test_pending_reassessment_g30`, `test_publication_overflow_recovery_g31`,
 `test_hosted_disposition_snapshots`, `test_recovery_context_g17`,
 `test_durable_finding_lifecycle_restart`, `test_source_lifecycle_process_matrix`,
 `test_writer_epoch_contention`, and `test_invocation_provenance_g11`.

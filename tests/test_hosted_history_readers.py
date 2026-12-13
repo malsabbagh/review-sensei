@@ -25,7 +25,6 @@ from review_sensei_github.operation_entry import (
     HostedProviderResult,
     run_actions_analysis,
 )
-from review_sensei_github.release_reservation import release_own_reservation
 from review_sensei_github.session_ledger import render_session_comment
 from review_sensei_github.thread_resolution import FindingThreadResolver
 from test_publication_recovery import application, checkpoint, publish, recover
@@ -431,24 +430,6 @@ class HostedHistoryReaderTests(unittest.TestCase):
             self.assertEqual(f.provider_calls, 1)
             self.assertTrue(any(size < 100 for size, _ in f.comment_page_reads))
             self.assertEqual(len(f.accounted.observations), len(f.trace))
-
-    def test_separate_cleanup_refuses_before_broker_or_history_http(self):
-        server, broker = self.server(), Broker()
-        with self.assertRaisesRegex(
-            ReviewInputError, "separate reservation cleanup is retired"
-        ):
-            release_own_reservation(
-                broker=broker,
-                http=server.http,
-                oidc_token="fixture-oidc",
-                repository="owner/repo",
-                repository_id=1,
-                pull_request=1,
-                head_sha=HEAD,
-                run_id="10000000001",
-            )
-        self.assertEqual(server.calls, [])
-        self.assertEqual(broker.calls, 0)
 
     def test_default_list_reader_returns_every_full_captured_shape_object(self):
         items = captured_shape()

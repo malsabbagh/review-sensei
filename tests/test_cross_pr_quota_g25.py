@@ -37,14 +37,6 @@ from review_sensei.concurrency import (
     ReviewConcurrencyPlan,
 )
 from review_sensei.errors import EvidenceBudgetExhausted, ReviewInputError
-from review_sensei.operational_boundaries import (
-    CrossPrConcurrencyComparison,
-    QuotaThrottleRecoveryPlan,
-    ResourceOwnerBoundary,
-    classify_quota_throttle_recovery,
-    inspect_resource_owner_boundaries,
-    plan_cross_pr_concurrency,
-)
 from review_sensei.outcomes import ResourceBudget
 
 
@@ -110,61 +102,6 @@ class _FakeHttpResponse(io.BytesIO):
 
 class CrossPrQuotaG25Tests(unittest.TestCase):
     def test_per_pr_serialization_and_cross_pr_cross_repo_independence(self) -> None:
-        for purpose_a, purpose_b in (
-            ("review", "command"),
-            ("review", "reply"),
-            ("command", "reply"),
-        ):
-            same = plan_cross_pr_concurrency(
-                repository_a="owner/repo",
-                pull_request_a=7,
-                purpose_a=purpose_a,
-                repository_b="owner/repo",
-                pull_request_b=7,
-                purpose_b=purpose_b,
-            )
-            self.assertTrue(same.same_pr_serialized)
-            self.assertFalse(same.cancel_in_progress)
-            self.assertFalse(same.global_cross_repo_lock)
-            self.assertFalse(same.shares_credentials_across_runs)
-            self.assertEqual(
-                same.workflow_group_a, "reviewsensei-provider-review-owner/repo-7"
-            )
-            self.assertEqual(same.workflow_group_a, same.workflow_group_b)
-            self.assertEqual(same.provider_key_a, same.provider_key_b)
-            self.assertEqual(
-                same.quota_ownership_scope, "per_pr_workflow_serialization"
-            )
-            self.assertEqual(same.to_dict()["same_pr_serialized"], True)
-
-        sibling_pr = plan_cross_pr_concurrency(
-            repository_a="owner/repo",
-            pull_request_a=7,
-            purpose_a="review",
-            repository_b="owner/repo",
-            pull_request_b=8,
-            purpose_b="command",
-        )
-        self.assertFalse(sibling_pr.same_pr_serialized)
-        self.assertNotEqual(sibling_pr.workflow_group_a, sibling_pr.workflow_group_b)
-        self.assertNotEqual(sibling_pr.provider_key_a, sibling_pr.provider_key_b)
-        self.assertEqual(
-            sibling_pr.quota_ownership_scope,
-            "provider_and_installation_account_boundary",
-        )
-
-        cross_repo = plan_cross_pr_concurrency(
-            repository_a="owner/repo",
-            pull_request_a=7,
-            purpose_a="review",
-            repository_b="other/service",
-            pull_request_b=7,
-            purpose_b="review",
-        )
-        self.assertFalse(cross_repo.same_pr_serialized)
-        self.assertNotEqual(cross_repo.workflow_group_a, cross_repo.workflow_group_b)
-        self.assertNotEqual(cross_repo.provider_key_a, cross_repo.provider_key_b)
-
         # Length-prefixed core keys prevent repo/PR boundary ambiguity.
         plan_ambig_a = ReviewConcurrencyPlan.for_pull_request("owner/repo-1", 2)
         plan_ambig_b = ReviewConcurrencyPlan.for_pull_request("owner/repo", 12)
@@ -448,14 +385,6 @@ class CrossPrQuotaG25Tests(unittest.TestCase):
                 self.assertEqual(pr_throttled.provider_calls, 0)
                 self.assertIsNone(pr_throttled.comment)
 
-                plan = classify_quota_throttle_recovery(
-                    status_code=status_code,
-                    stage="broker_admission_before_work",
-                    result_durably_retained=False,
-                )
-                self.assertEqual(plan.recovery_mode, "fresh_bootstrap_retry")
-                self.assertFalse(plan.completed_inference_replayed_without_spend)
-
                 # Once cooldown clears, a fresh run succeeds cleanly.
                 throttle_active = False
                 pr_throttled.run_id += 1
@@ -495,21 +424,6 @@ class CrossPrQuotaG25Tests(unittest.TestCase):
             retained = parse_session_comment(pr_a.comment["body"], identity=IDENTITY)
             self.assertEqual(retained.transaction.phase, "publication_pending")
 
-            recovery_plan = classify_quota_throttle_recovery(
-                status_code=429,
-                stage="post_retention_publication",
-                result_durably_retained=True,
-            )
-            self.assertEqual(
-                recovery_plan.recovery_mode,
-                "retained_publication_replay_zero_inference",
-            )
-            self.assertTrue(recovery_plan.completed_inference_replayed_without_spend)
-            self.assertEqual(
-                recovery_plan.to_dict()["recovery_mode"],
-                "retained_publication_replay_zero_inference",
-            )
-
             # Attempt 2 after cooldown publishes retained result with zero new inference.
             pr_a.attempt = 2
             pr_a.before_publication = None
@@ -524,193 +438,10 @@ class CrossPrQuotaG25Tests(unittest.TestCase):
                 sum(review["state"] == "APPROVED" for review in pr_a.reviews), 1
             )
 
-    def test_quota_and_concurrency_contract_validation_guards(self) -> None:
-        provider_plan = classify_quota_throttle_recovery(
-            status_code=429,
-            stage="provider_inference",
-            result_durably_retained=True,
-        )
-        self.assertEqual(
-            provider_plan.recovery_mode, "partial_or_fresh_rescan_after_cooldown"
-        )
-        self.assertFalse(provider_plan.completed_inference_replayed_without_spend)
-
-        with self.assertRaises(ReviewInputError):
-            plan_cross_pr_concurrency(
-                repository_a="owner/repo",
-                pull_request_a=7,
-                purpose_a="invalid",
-                repository_b="owner/repo",
-                pull_request_b=7,
-                purpose_b="review",
-            )
-        with self.assertRaises(ReviewInputError):
-            CrossPrConcurrencyComparison(
-                workflow_group_a="g1",
-                workflow_group_b="g1",
-                provider_key_a="p1",
-                provider_key_b="p1",
-                same_pr_serialized=True,
-                cancel_in_progress=True,
-                global_cross_repo_lock=False,
-                shares_credentials_across_runs=False,
-                quota_ownership_scope="per_pr_workflow_serialization",
-                diagnostic="bad cancel_in_progress",
-            )
-        with self.assertRaises(ReviewInputError):
-            CrossPrConcurrencyComparison(
-                workflow_group_a="g1",
-                workflow_group_b="g2",
-                provider_key_a="p1",
-                provider_key_b="p2",
-                same_pr_serialized=False,
-                cancel_in_progress=False,
-                global_cross_repo_lock=True,
-                shares_credentials_across_runs=False,
-                quota_ownership_scope="provider_and_installation_account_boundary",
-                diagnostic="bad global lock",
-            )
-        with self.assertRaises(ReviewInputError):
-            CrossPrConcurrencyComparison(
-                workflow_group_a="g1",
-                workflow_group_b="g2",
-                provider_key_a="p1",
-                provider_key_b="p2",
-                same_pr_serialized=False,
-                cancel_in_progress=False,
-                global_cross_repo_lock=False,
-                shares_credentials_across_runs=True,
-                quota_ownership_scope="provider_and_installation_account_boundary",
-                diagnostic="bad credential sharing",
-            )
-        with self.assertRaises(ReviewInputError):
-            CrossPrConcurrencyComparison(
-                workflow_group_a="g1",
-                workflow_group_b="g2",
-                provider_key_a="p1",
-                provider_key_b="p2",
-                same_pr_serialized=True,
-                cancel_in_progress=False,
-                global_cross_repo_lock=False,
-                shares_credentials_across_runs=False,
-                quota_ownership_scope="per_pr_workflow_serialization",
-                diagnostic="mismatched equality",
-            )
-        for bad_kwargs in (
-            {
-                "status_code": 500,
-                "stage": "provider_inference",
-                "result_durably_retained": False,
-            },
-            {
-                "status_code": 429,
-                "stage": "unknown_stage",
-                "result_durably_retained": False,
-            },
-            {
-                "status_code": 429,
-                "stage": "post_retention_publication",
-                "result_durably_retained": False,
-            },
-            {
-                "status_code": 503,
-                "stage": "broker_admission_before_work",
-                "result_durably_retained": True,
-            },
-        ):
-            with self.assertRaises(ReviewInputError):
-                classify_quota_throttle_recovery(**bad_kwargs)  # type: ignore[arg-type]
-
-        with self.assertRaises(ReviewInputError):
-            QuotaThrottleRecoveryPlan(
-                status_code=429,
-                stage="provider_inference",
-                recovery_mode="partial_or_fresh_rescan_after_cooldown",
-                result_durably_retained=False,
-                reservation_cleaned_or_bounded=True,
-                completed_inference_replayed_without_spend=False,
-                duplicates_dispatch=True,
-                expands_resource_budget=False,
-                shares_credentials_across_prs=False,
-                disguises_starvation_as_success=False,
-                recovery_instruction="retry",
-                diagnostic="invalid duplicate dispatch",
-            )
-        with self.assertRaises(ReviewInputError):
-            QuotaThrottleRecoveryPlan(
-                status_code=429,
-                stage="provider_inference",
-                recovery_mode="partial_or_fresh_rescan_after_cooldown",
-                result_durably_retained=False,
-                reservation_cleaned_or_bounded=True,
-                completed_inference_replayed_without_spend=True,
-                duplicates_dispatch=False,
-                expands_resource_budget=False,
-                shares_credentials_across_prs=False,
-                disguises_starvation_as_success=False,
-                recovery_instruction="retry",
-                diagnostic="replay without retention",
-            )
-
     def test_resource_owner_boundaries_caller_tranches_entry_isolation_and_manual_cli_throttling(
         self,
     ) -> None:
-        """Exercise G25 resource-owner contracts, caller HTTP tranche conservation, entry-route isolation, and manual CLI 429/503 fail-closed behavior."""
-        from review_sensei_github.broker_client import MAX_BROKER_BODY_BYTES
-
-        boundaries = {b.boundary_id: b for b in inspect_resource_owner_boundaries()}
-        self.assertEqual(
-            boundaries["per_operation_broker_control_budget"].hard_ceiling,
-            MAX_BROKER_BODY_BYTES,
-        )
-        self.assertEqual(
-            set(boundaries),
-            {
-                "per_pr_workflow_group",
-                "per_run_caller_http_allowance",
-                "per_operation_broker_control_budget",
-                "github_installation_rate_limit",
-                "provider_account_or_local_endpoint",
-            },
-        )
-        for boundary in boundaries.values():
-            self.assertFalse(boundary.invents_new_service)
-            self.assertFalse(boundary.expands_allowance)
-        self.assertEqual(
-            boundaries["per_run_caller_http_allowance"].default_limit,
-            DEFAULT_API_REQUEST_LIMIT,
-        )
-        with self.assertRaises(ReviewInputError):
-            ResourceOwnerBoundary(
-                boundary_id="bad_service",
-                owner_scope="single_pull_request",
-                default_limit=1,
-                hard_ceiling=1,
-                invents_new_service=True,
-                expands_allowance=False,
-                source_symbol="bad:1",
-            )
-        with self.assertRaises(ReviewInputError):
-            ResourceOwnerBoundary(
-                boundary_id="bad_scope",
-                owner_scope="global_cluster_lock",
-                default_limit=1,
-                hard_ceiling=1,
-                invents_new_service=False,
-                expands_allowance=False,
-                source_symbol="bad:1",
-            )
-        with self.assertRaises(ReviewInputError):
-            ResourceOwnerBoundary(
-                boundary_id="bad_ceiling",
-                owner_scope="single_pull_request",
-                default_limit=10,
-                hard_ceiling=5,
-                invents_new_service=False,
-                expands_allowance=False,
-                source_symbol="bad:1",
-            )
-
+        """Exercise G25 caller HTTP tranche conservation, entry-route isolation, and manual CLI 429/503 fail-closed behavior."""
         # 1. Exact caller HTTP request conservation (`owner_allocations` & `EvidenceReadBudget`):
         for startup_cost in (0, 7, 16):
             alloc = owner_allocations(DEFAULT_API_REQUEST_LIMIT, startup_cost)

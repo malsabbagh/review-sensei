@@ -164,8 +164,6 @@ and are explicitly reported as failures. Such timings can understate successful
 paths and never qualify a candidate. Obsolete cost hints are reported and omitted;
 unmeasured classes remain in normal discovery with the runner's fallback estimate.
 Keep the artifact, source, platform and inventory provenance with a refresh.
-See [the November 14 runtime audit](docs/ci-runtime-audit-2026-11-14.md) for the
-current measurement limits and preserved CI contracts.
 
 The installed v6 provider-routing check uses synthetic PRs and credentials.
 It checks the destination, model and credential on automatic and manual reviews
