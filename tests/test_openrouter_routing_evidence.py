@@ -3,8 +3,7 @@
 import copy
 import unittest
 
-from review_sensei.errors import ReviewInputError
-from review_sensei.openrouter_qualification import (
+from review_sensei_github.openrouter_qualification import (
     CURRENT_HOSTED_OPENROUTER_QUALIFICATION_TARGET,
     INITIAL_OPENROUTER_QUALIFICATION_TARGET,
     evidence_reference_digest,
@@ -12,6 +11,8 @@ from review_sensei.openrouter_qualification import (
     qualification_record_from_reports,
     routing_policy_digest,
 )
+
+from review_sensei.errors import ReviewInputError
 from review_sensei.providers.openrouter import OpenRouterRoutingPolicy
 from review_sensei.schemas import validate_public_document
 from tests.test_openrouter_qualification import (

@@ -11,17 +11,17 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from jsonschema import Draft202012Validator, ValidationError
-
-from review_sensei.cli import main
-from review_sensei.errors import ProviderError, ReviewInputError
-from review_sensei.evaluation import MeasuredProvider, configuration_digest, load_corpus
-from review_sensei.models import ProviderRequest, ProviderResponse, ProviderTokenUsage
-from review_sensei.openrouter_qualification import (
+from review_sensei_github.openrouter_qualification import (
     CURRENT_HOSTED_OPENROUTER_QUALIFICATION_TARGET,
     OpenRouterQualificationTarget,
     qualification_record_from_reports,
     routing_policy_digest,
 )
+
+from review_sensei.cli import main
+from review_sensei.errors import ProviderError, ReviewInputError
+from review_sensei.evaluation import MeasuredProvider, configuration_digest, load_corpus
+from review_sensei.models import ProviderRequest, ProviderResponse, ProviderTokenUsage
 from review_sensei.provider_config import (
     HOSTED_OPENROUTER_DEFAULTS,
     hosted_openrouter_upstream,

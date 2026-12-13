@@ -17,7 +17,6 @@
       "src/review_sensei/schemas/evaluation-report.schema.json",
       "src/review_sensei/schemas/promotion-record.schema.json",
       "src/review_sensei/schemas/work-recovery-artifact.schema.json",
-      "evaluation/v1/corpus.json",
       "src/review_sensei/schemas/human-file-review.schema.json",
       "src/review_sensei/schemas/human-file-receipt.schema.json",
       "src/review_sensei/schemas/human-file-review-group.schema.json",
@@ -38,13 +37,20 @@
       "src/review_sensei/schemas/review-verdict.schema.json",
       "src/review_sensei/schemas/decision-response.schema.json"
     ],
-    "description": "Required entries are these paths plus lanes.dist_safe.helpers and every module under lanes.dist_safe.discover. Forbidden entries are lanes.checkout_only.modules. The verifier reads this contract so MANIFEST.in and this file are the only places a lane asset is declared."
+    "forbidden_prefixes": [
+      "docs/",
+      "examples/",
+      "evaluation/",
+      "scripts/",
+      "tests/",
+      ".github/"
+    ],
+    "description": "Required entries are packaged runtime schemas; docs/, examples/, evaluation/, scripts/, tests/, and .github/ are excluded from the lean sdist. The verifier reads this contract so MANIFEST.in and this file remain synchronized."
   },
   "supported_command": {
     "build": "python -m build --outdir dist",
     "record_digests": "sha256sum dist/*.tar.gz dist/*.whl",
     "install_wheel": "python -m pip install dist/*.whl",
-    "extract_sdist_tests": "tar -xzf dist/*.tar.gz",
     "run_dist_safe": "python -I -m unittest discover -s tests/dist_safe -v",
     "run_downstream": "python -I -m unittest discover -s tests/downstream -v",
     "install_editable_hosted": "python -m pip install -e packages/python/review-sensei-github --no-deps",
@@ -60,7 +66,7 @@
   },
   "lanes": {
     "dist_safe": {
-      "packaged": true,
+      "packaged": false,
       "discover": [
         "tests/dist_safe",
         "tests/downstream"
@@ -242,7 +248,7 @@
       ]
     },
     "launcher_qualification": {
-      "packaged": true,
+      "packaged": false,
       "discover": [
         "tests/launcher_qualification"
       ],
@@ -271,7 +277,7 @@
     ],
     "armed": "Armed by default, with no arming variable. REVIEWSENSEI_ALLOW_CHECKOUT_IMPORT=1 is the only opt-out. The checkout lane is separated by test discovery rather than by disarming: unittest discover skips the non-package lane directories and tests/conftest.py makes pytest match it.",
     "rule": "review_sensei.__file__ must resolve under sys.prefix. When REVIEWSENSEI_CHECKOUT_ROOT is set it adds a second rule, that the package must not resolve under that checkout's src/, and the variable must name a directory containing src/ so misconfiguration fails closed.",
-    "lane_marker": "REVIEWSENSEI_DIST_SAFE_LANE=1 marks the suite as the packaged one extracted from the sdist. It no longer arms the guard and is used only to assert checkout-only modules are absent."
+    "lane_marker": "REVIEWSENSEI_DIST_SAFE_LANE=1 marks the installed-wheel verification run executed from the checkout's tests/ outside src/. It no longer arms the guard."
   },
   "reproduction": {
     "baseline_commit": "3f9ca4ecdd49a398645561daf403f0569b07ddcc",

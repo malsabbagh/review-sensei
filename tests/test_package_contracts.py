@@ -39,13 +39,22 @@ class PackageContractTests(unittest.TestCase):
                 with self.assertRaises(Exception):
                     Draft202012Validator(schema).validate({})
 
-    def test_manifest_includes_evaluation_corpus(self):
+    def test_manifest_includes_package_assets_and_prunes_repo_directories(self):
         root = Path(__file__).resolve().parents[1]
         manifest = (root / "MANIFEST.in").read_text(encoding="utf-8")
-        self.assertIn("graft evaluation", manifest)
-        self.assertIn("prune tests", manifest)
-        self.assertIn("graft tests/dist_safe", manifest)
-        self.assertIn("graft tests/downstream", manifest)
+        self.assertIn("include src/review_sensei/default_categories/*.json", manifest)
+        self.assertIn("include src/review_sensei/default_stages/*.json", manifest)
+        self.assertIn("include src/review_sensei/schemas/*.json", manifest)
+        for excluded in (
+            "docs",
+            "examples",
+            "evaluation",
+            "scripts",
+            "tests",
+            ".github",
+        ):
+            self.assertIn(f"prune {excluded}", manifest)
+        self.assertNotIn("graft tests", manifest)
         self.assertTrue((root / "evaluation" / "v1" / "corpus.json").is_file())
         self.assertTrue(
             (root / "tests" / "fixtures" / "distribution-contract.json").is_file()

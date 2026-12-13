@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import fnmatch
 import importlib.util
 import io
 import json
@@ -37,9 +38,12 @@ def _manifest_directives() -> list[str]:
 
 def _manifest_covers(relative: str) -> bool:
     directives = _manifest_directives()
-    if f"include {relative}" in directives:
-        return True
     for directive in directives:
+        if directive.startswith("include "):
+            pattern = directive.removeprefix("include ").strip()
+            if fnmatch.fnmatchcase(relative, pattern):
+                return True
+            continue
         if not directive.startswith("graft "):
             continue
         grafted = directive.removeprefix("graft ").strip()
@@ -90,9 +94,17 @@ class DistributionLaneTests(unittest.TestCase):
         self.assertIn('-I "$GITHUB_WORKSPACE/scripts/run_installed_test_suites.py"', ci)
         self.assertIn('--start-directory "$suite/dist_safe"', ci)
         self.assertIn('unittest discover -s "$suite/downstream" -v', ci)
-        self.assertIn("prune tests", manifest)
-        self.assertIn("graft tests/dist_safe", manifest)
-        self.assertIn("graft tests/downstream", manifest)
+        for excluded in (
+            "docs",
+            "examples",
+            "evaluation",
+            "scripts",
+            "tests",
+            ".github",
+        ):
+            self.assertIn(f"prune {excluded}", manifest)
+        self.assertNotIn("graft tests/dist_safe", manifest)
+        self.assertNotIn("graft tests/downstream", manifest)
         canary = ROOT / CONTRACT["canary"]["workflow"]
         self.assertTrue(canary.is_file())
         canary_text = canary.read_text(encoding="utf-8")
@@ -212,7 +224,7 @@ class DistributionLaneTests(unittest.TestCase):
     def test_installed_launcher_qualification_is_required_after_bare_wheel_checks(self):
         ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         lane = CONTRACT["lanes"]["launcher_qualification"]
-        self.assertTrue(lane["packaged"])
+        self.assertFalse(lane["packaged"])
         self.assertEqual(lane["requirements"], "requirements/major-tag-validation.txt")
         bare = ci.index('"$wheel_venv/bin/python" -m pip check')
         tools = ci.index(
@@ -225,9 +237,7 @@ class DistributionLaneTests(unittest.TestCase):
         self.assertLess(tools, qualification)
         for relative in lane["helpers"]:
             self.assertTrue((ROOT / relative).is_file(), relative)
-            self.assertTrue(_manifest_covers(relative), relative)
         for directory in lane["discover"]:
-            self.assertTrue(_manifest_covers(directory), directory)
             self.assertTrue(list((ROOT / directory).glob("test_*.py")))
 
     def test_ci_verifies_the_sdist_through_the_contract_verifier(self):
@@ -239,32 +249,18 @@ class DistributionLaneTests(unittest.TestCase):
         self.assertIn(f"python {verifier}", ci)
         self.assertNotIn("tar -tzf dist/*.tar.gz | grep", ci)
 
-    def test_manifest_covers_every_packaged_lane_asset(self):
-        """A helper added to the contract but not MANIFEST.in fails here first.
+    def test_manifest_covers_required_assets_and_prunes_excluded_directories(self):
+        """Every required runtime schema stays in MANIFEST.in while repo bloat is pruned."""
 
-        Without this the omission would only surface as a ModuleNotFoundError or
-        FileNotFoundError in the CI dist-safe lane, after the wheel install.
-        """
-
-        for relative in CONTRACT["lanes"]["dist_safe"]["helpers"]:
-            with self.subTest(helper=relative):
-                self.assertTrue(_manifest_covers(relative), relative)
-        for relative in CONTRACT["lanes"]["dist_safe"]["discover"]:
-            with self.subTest(discover=relative):
-                self.assertTrue(_manifest_covers(relative), relative)
         for relative in CONTRACT["sdist_entries"]["required"]:
             with self.subTest(required=relative):
                 self.assertTrue((ROOT / relative).is_file())
+                self.assertTrue(_manifest_covers(relative), relative)
         directives = _manifest_directives()
-        grafts = [
-            index
-            for index, directive in enumerate(directives)
-            if directive.startswith("graft tests/")
-        ]
-        self.assertTrue(grafts)
-        # MANIFEST.in applies directives in order, so the prune must come first
-        # or it would discard the re-grafted lane directories.
-        self.assertLess(directives.index("prune tests"), min(grafts))
+        for prefix in CONTRACT["sdist_entries"]["forbidden_prefixes"]:
+            directory = prefix.rstrip("/")
+            self.assertIn(f"prune {directory}", directives)
+        self.assertFalse(any(d.startswith("graft ") for d in directives))
 
     def test_dist_safe_lane_imports_only_declared_helpers(self):
         """Every tests-root import in the lane must be a packaged helper."""
@@ -334,8 +330,7 @@ class DistributionLaneTests(unittest.TestCase):
         verifier = _load_script(Path(CONTRACT["sdist_entries"]["verifier"]).name)
         required = verifier.required_entries(CONTRACT)
         forbidden = verifier.forbidden_entries(CONTRACT)
-        self.assertIn("tests/packaging_guard.py", required)
-        self.assertIn("tests/downstream/test_acceptance.py", required)
+        self.assertIn("src/review_sensei/schemas/review-category.schema.json", required)
         self.assertIn("tests/test_ci_policy.py", forbidden)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -346,18 +341,31 @@ class DistributionLaneTests(unittest.TestCase):
                 self.assertEqual(verifier.main([str(complete)]), 0)
             self.assertIn("required entries present", stdout.getvalue())
 
-            dropped = sorted(set(required) - {"tests/packaging_guard.py"})
+            dropped = sorted(
+                set(required)
+                - {"src/review_sensei/schemas/review-category.schema.json"}
+            )
             incomplete = self._write_archive(root / "incomplete.tar.gz", dropped)
             problems = verifier.check(incomplete, CONTRACT)
-            self.assertEqual(problems, ["missing from sdist: tests/packaging_guard.py"])
+            self.assertEqual(
+                problems,
+                [
+                    "missing from sdist: src/review_sensei/schemas/review-category.schema.json"
+                ],
+            )
             self.assertEqual(verifier.main([str(incomplete)]), 1)
 
             leaked = self._write_archive(
-                root / "leaked.tar.gz", [*required, "tests/test_ci_policy.py"]
+                root / "leaked.tar.gz",
+                [*required, "docs/README.md", "tests/test_ci_policy.py"],
             )
             self.assertEqual(
                 verifier.check(leaked, CONTRACT),
-                ["checkout-only module packaged in sdist: tests/test_ci_policy.py"],
+                [
+                    "excluded repository path packaged in sdist: docs/README.md",
+                    "excluded repository path packaged in sdist: tests/test_ci_policy.py",
+                    "checkout-only module packaged in sdist: tests/test_ci_policy.py",
+                ],
             )
 
     def test_sdist_verifier_resolves_one_archive_and_rejects_stale_archives(self):

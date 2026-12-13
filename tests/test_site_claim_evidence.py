@@ -12,10 +12,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from review_sensei.openrouter_qualification import (
+from review_sensei_github.openrouter_qualification import (
     CURRENT_HOSTED_OPENROUTER_QUALIFICATION_TARGET as TARGET,
 )
-from review_sensei.openrouter_qualification import qualification_record_from_reports
+from review_sensei_github.openrouter_qualification import (
+    qualification_record_from_reports,
+)
+
 from tests.test_openrouter_qualification import _make_openrouter_report
 from tests.test_site_manifest import MANIFEST_PATH, ROOT, _load_module, validate_module
 

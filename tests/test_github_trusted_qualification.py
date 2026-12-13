@@ -338,10 +338,11 @@ class TrustedQualificationTests(unittest.TestCase):
                     synthetic_authority(**changes)
 
     def test_runtime_target_endpoint_policy_and_suffix_do_not_inherit_support(self):
-        from review_sensei.errors import ReviewInputError
-        from review_sensei.openrouter_qualification import (
+        from review_sensei_github.openrouter_qualification import (
             CURRENT_HOSTED_OPENROUTER_QUALIFICATION_TARGET,
         )
+
+        from review_sensei.errors import ReviewInputError
 
         for field, changed in (
             ("base_url", "https://other.example.com/api/v1"),

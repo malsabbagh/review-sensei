@@ -10,15 +10,7 @@ import json
 import unittest
 from datetime import datetime, timezone
 
-from review_sensei.errors import ReviewInputError
-from review_sensei.evaluation import (
-    PromotionRecord,
-    engine_digest,
-    promotion_record_from_reports,
-    prompt_digest,
-    require_supported_promotion,
-)
-from review_sensei.openrouter_qualification import (
+from review_sensei_github.openrouter_qualification import (
     _PROMOTION_RECORD_KEYS,
     EVIDENCE_REFERENCE_KIND,
     INITIAL_OPENROUTER_QUALIFICATION_TARGET,
@@ -31,6 +23,15 @@ from review_sensei.openrouter_qualification import (
     routing_policy_digest,
     validate_openrouter_qualification_against_report,
     validate_openrouter_qualification_record,
+)
+
+from review_sensei.errors import ReviewInputError
+from review_sensei.evaluation import (
+    PromotionRecord,
+    engine_digest,
+    promotion_record_from_reports,
+    prompt_digest,
+    require_supported_promotion,
 )
 from review_sensei.providers.openrouter import (
     DEFAULT_OPENROUTER_BASE_URL,

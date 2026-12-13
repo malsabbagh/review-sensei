@@ -74,8 +74,8 @@ repository context, configuration, and model output as untrusted input.
 The clean-wheel check is also required for package changes. It must run outside
 the checkout so the smoke test cannot import `src/`. After building
 distributions, first install only the core wheel to check the engine boundary,
-then install the matching hosted wheel before running the packaged dist-safe suite
-extracted from the sdist:
+then install the matching hosted wheel before running the dist-safe suite from
+the checkout's `tests/` directory:
 
 ```bash
 repository_root="$PWD"
@@ -85,11 +85,7 @@ sha256sum dist/*.tar.gz dist/*.whl dist/github/*.tar.gz dist/github/*.whl
 python -m venv /tmp/review-sensei-wheel-venv
 /tmp/review-sensei-wheel-venv/bin/python -m pip install dist/*.whl
 cd /tmp
-sdist_root=/tmp/review-sensei-sdist
-rm -rf "$sdist_root"
-mkdir -p "$sdist_root"
-tar -xzf "$repository_root"/dist/*.tar.gz -C "$sdist_root"
-suite="$(printf '%s\n' "$sdist_root"/review_sensei-*/tests | head -n 1)"
+suite="$repository_root/tests"
 export REVIEWSENSEI_CHECKOUT_ROOT="$repository_root"
 export REVIEWSENSEI_DIST_SAFE_LANE=1
 /tmp/review-sensei-wheel-venv/bin/python -I -m review_sensei --help
@@ -102,11 +98,9 @@ export REVIEWSENSEI_DIST_SAFE_LANE=1
 ```
 
 The supported command, archive SHA-256 identification, required sdist entries,
-and checkout-only lane are recorded in
+excluded repository prefixes, and lane metadata are recorded in
 `tests/fixtures/distribution-contract.json`, which
-`scripts/check_sdist_contract.py` enforces against the built sdist. Declaring a
-new lane helper or fixture means editing that contract and `MANIFEST.in`; CI and
-the checkout lane tests read the contract rather than repeating the allowlist.
+`scripts/check_sdist_contract.py` enforces against the built lean sdist.
 
 Do not make the clean-wheel environment import the checkout. The import guard is
 armed by default rather than by environment variable: `review_sensei.__file__`
@@ -117,8 +111,8 @@ readable through `importlib.resources`.
 
 Broad checkout tests remain `python -m unittest discover -s tests -v`, which
 skips `tests/dist_safe` and `tests/downstream` because they are not packages;
-`tests/conftest.py` makes `pytest` skip them too, so the packaged lanes only run
-the documented way, from an unpacked sdist against an installed wheel.
+`tests/conftest.py` makes `pytest` skip them too, so the installed-wheel lanes
+only run outside the checkout against an installed wheel.
 
 Linux, macOS and Windows CI run that same discovered checkout inventory through
 `python scripts/run_checkout_tests.py --workers 4`. It partitions sorted test IDs

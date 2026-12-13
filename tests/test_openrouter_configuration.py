@@ -11,11 +11,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 from review_sensei_github.cli import main as github_main
+from review_sensei_github.openrouter_qualification import OpenRouterQualificationTarget
 
 from review_sensei.cli import main
 from review_sensei.configuration import load_configuration, resolve_inference
 from review_sensei.errors import ReviewInputError
-from review_sensei.openrouter_qualification import OpenRouterQualificationTarget
 from review_sensei.providers.openrouter import (
     OpenRouterProvider,
     OpenRouterRoutingPolicy,

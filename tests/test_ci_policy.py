@@ -2306,7 +2306,8 @@ class ActionPinPolicyTests(InstalledAccountingChecks, unittest.TestCase):
         self.assertEqual(len(blocks), 2)
         for block in blocks:
             self.assertNotIn("requirements/ci.txt", block)
-            self.assertIn('test ! -e "$suite/test_ci_policy.py"', block)
+            self.assertIn('suite="$GITHUB_WORKSPACE/tests"', block)
+            self.assertNotIn("tar -xzf", block)
         installed = _run_block_containing(text, "run_installed_test_suites.py")
         self.assertEqual(
             installed.strip().splitlines()[0], "sha256sum -c dist/SHA256SUMS"

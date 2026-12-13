@@ -15,11 +15,11 @@ from review_sensei_github.approval import (
     qualification_state_for_configuration,
     qualification_state_for_publication,
 )
-from review_sensei_github.publication import approval_eligibility_from_body
-
-from review_sensei.openrouter_qualification import (
+from review_sensei_github.openrouter_qualification import (
     INITIAL_OPENROUTER_QUALIFICATION_TARGET as TARGET,
 )
+from review_sensei_github.publication import approval_eligibility_from_body
+
 from review_sensei.outcomes import RecoveryArtifact
 from review_sensei.providers.profiles import PROVIDER_PROFILES
 from tests import test_github_publication as publication_tests

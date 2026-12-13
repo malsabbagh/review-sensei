@@ -74,12 +74,18 @@ class ReleaseMetadataTests(unittest.TestCase):
 
     def test_manifest_covers_release_documents_without_generated_output(self):
         source = (ROOT / "MANIFEST.in").read_text(encoding="utf-8")
-        self.assertIn("graft docs", source)
-        self.assertIn("graft examples", source)
+        for excluded in (
+            "docs",
+            "examples",
+            "evaluation",
+            "scripts",
+            "tests",
+            ".github",
+        ):
+            self.assertIn(f"prune {excluded}", source)
         self.assertIn("prune src/review_sensei.egg-info", source)
-        self.assertIn("prune tests", source)
-        self.assertIn("graft tests/dist_safe", source)
-        self.assertIn("graft tests/downstream", source)
+        self.assertNotIn("graft docs", source)
+        self.assertNotIn("graft tests", source)
 
 
 class ReleaseVersionTests(unittest.TestCase):
@@ -141,7 +147,9 @@ def _add_tar_file(archive: tarfile.TarFile, name: str, content: bytes = b"x") ->
     archive.addfile(info, io.BytesIO(content))
 
 
-def _write_sdist(directory: Path, *, traversal: bool = False) -> Path:
+def _write_sdist(
+    directory: Path, *, traversal: bool = False, leaked_docs: bool = False
+) -> Path:
     path = directory / "review_sensei-0.1.0.tar.gz"
     root = "review_sensei-0.1.0/"
     with tarfile.open(path, "w:gz") as archive:
@@ -150,8 +158,6 @@ def _write_sdist(directory: Path, *, traversal: bool = False) -> Path:
             "README.md",
             "LICENSE",
             "CHANGELOG.md",
-            "docs/releasing.md",
-            "examples/stages/example.json",
             "src/review_sensei/default_categories/01-correctness.json",
             "src/review_sensei/default_categories/02-security.json",
             "src/review_sensei/default_categories/03-architecture.json",
@@ -160,6 +166,8 @@ def _write_sdist(directory: Path, *, traversal: bool = False) -> Path:
             "src/review_sensei/default_stages/01-default-review.json",
         ):
             _add_tar_file(archive, root + name)
+        if leaked_docs:
+            _add_tar_file(archive, root + "docs/releasing.md")
         if traversal:
             _add_tar_file(archive, root + "../escape.txt")
     return path
@@ -282,6 +290,13 @@ class ReleaseArtifactTests(unittest.TestCase):
             directory = Path(temporary)
             _write_sdist(directory)
             _write_wheel(directory, metadata_version="0.2.0")
+            with self.assertRaises(ARTIFACT_CHECK.ReleaseArtifactError):
+                ARTIFACT_CHECK.validate_release_directory(directory, "0.1.0")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            _write_sdist(directory, leaked_docs=True)
+            _write_wheel(directory)
             with self.assertRaises(ARTIFACT_CHECK.ReleaseArtifactError):
                 ARTIFACT_CHECK.validate_release_directory(directory, "0.1.0")
 

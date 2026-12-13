@@ -89,6 +89,10 @@ def forbidden_entries(contract: dict) -> list[str]:
     return sorted(contract["lanes"]["checkout_only"]["modules"])
 
 
+def forbidden_prefixes(contract: dict) -> list[str]:
+    return sorted(contract["sdist_entries"].get("forbidden_prefixes", []))
+
+
 def check(archive: Path, contract: dict) -> list[str]:
     entries = archive_entries(archive)
     problems = [
@@ -96,6 +100,12 @@ def check(archive: Path, contract: dict) -> list[str]:
         for relative in required_entries(contract)
         if relative not in entries
     ]
+    prefixes = forbidden_prefixes(contract)
+    problems.extend(
+        f"excluded repository path packaged in sdist: {relative}"
+        for relative in sorted(entries)
+        if any(relative.startswith(prefix) for prefix in prefixes)
+    )
     problems.extend(
         f"checkout-only module packaged in sdist: {relative}"
         for relative in forbidden_entries(contract)
@@ -122,10 +132,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {problem}", file=sys.stderr)
         return 1
     required = len(required_entries(contract))
-    forbidden = len(forbidden_entries(contract))
+    excluded = len(forbidden_prefixes(contract))
     print(
         f"{archive.name}: {required} required entries present, "
-        f"{forbidden} checkout-only modules excluded"
+        f"{excluded} excluded repository prefixes absent"
     )
     return 0
 

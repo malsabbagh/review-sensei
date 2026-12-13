@@ -25,6 +25,12 @@ from review_sensei_github import (  # noqa: E402
     TrustedOpenRouterQualification,
 )
 from review_sensei_github.approval import approval_eligibility_from_result  # noqa: E402
+from review_sensei_github.openrouter_qualification import (  # noqa: E402
+    CURRENT_HOSTED_OPENROUTER_QUALIFICATION_TARGET as TARGET,
+)
+from review_sensei_github.openrouter_qualification import (  # noqa: E402
+    qualification_record_from_reports,
+)
 from review_sensei_github.publication import (  # noqa: E402
     ReviewApprovalFinalizer,
     approval_eligibility_from_body,
@@ -43,12 +49,6 @@ from review_sensei.models import (  # noqa: E402
     ReviewResult,
     build_transaction_configuration_context,
     transaction_stage_identity,
-)
-from review_sensei.openrouter_qualification import (  # noqa: E402
-    CURRENT_HOSTED_OPENROUTER_QUALIFICATION_TARGET as TARGET,
-)
-from review_sensei.openrouter_qualification import (  # noqa: E402
-    qualification_record_from_reports,
 )
 from review_sensei.service import DEFAULT_STAGES  # noqa: E402
 

@@ -41,7 +41,7 @@ The candidate policy digest is
 A changed upstream suffix produces a different digest and requires new evidence.
 
 Record the routing policy digest with
-`review_sensei.openrouter_qualification.routing_policy_digest`. Mutable model
+`review_sensei_github.openrouter_qualification.routing_policy_digest`. Mutable model
 aliases and unavailable revision metadata must be recorded honestly in
 `observed_revision`.
 
@@ -122,7 +122,7 @@ Emit from Python:
 ```python
 import json
 
-from review_sensei.openrouter_qualification import (
+from review_sensei_github.openrouter_qualification import (
     CURRENT_HOSTED_OPENROUTER_QUALIFICATION_TARGET,
     qualification_record_from_reports,
     require_supported_openrouter_qualification,

@@ -411,14 +411,10 @@ jobs:
               raise SystemExit("engine help still exposes hosted commands")
           PY
           "$wheel_venv/bin/python" -m pip install --disable-pip-version-check "$GITHUB_WORKSPACE"/dist/*.whl "$GITHUB_WORKSPACE"/dist/github/*.whl
-          sdist_root="$RUNNER_TEMP/review-sensei-sdist"
-          mkdir -p "$sdist_root"
-          tar -xzf "$GITHUB_WORKSPACE"/dist/*.tar.gz -C "$sdist_root"
-          suite="$(printf '%s\n' "$sdist_root"/review_sensei-*/tests | head -n 1)"
+          suite="$GITHUB_WORKSPACE/tests"
           test -d "$suite/dist_safe"
           test -d "$suite/downstream"
           test -f "$suite/fake_github_http.py"
-          test ! -e "$suite/test_ci_policy.py"
           export REVIEWSENSEI_CHECKOUT_ROOT="$GITHUB_WORKSPACE"
           export REVIEWSENSEI_DIST_SAFE_LANE=1
           REVIEWSENSEI_EXPECTED_VERSION="$(cd "$GITHUB_WORKSPACE" && python -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')"
@@ -504,13 +500,9 @@ jobs:
           python -m venv "$wheel_venv"
           "$wheel_venv/bin/python" -m pip install --disable-pip-version-check "$GITHUB_WORKSPACE"/dist/*.whl "$GITHUB_WORKSPACE"/dist/github/*.whl
           cd "$RUNNER_TEMP"
-          sdist_root="$RUNNER_TEMP/review-sensei-sdist"
-          mkdir -p "$sdist_root"
-          tar -xzf "$GITHUB_WORKSPACE"/dist/*.tar.gz -C "$sdist_root"
-          suite="$(printf '%s\n' "$sdist_root"/review_sensei-*/tests | head -n 1)"
+          suite="$GITHUB_WORKSPACE/tests"
           test -d "$suite/dist_safe"
           test -f "$suite/fake_github_http.py"
-          test ! -e "$suite/test_ci_policy.py"
           export REVIEWSENSEI_CHECKOUT_ROOT="$GITHUB_WORKSPACE"
           export REVIEWSENSEI_DIST_SAFE_LANE=1
           REVIEWSENSEI_EXPECTED_VERSION="$(cd "$GITHUB_WORKSPACE" && python -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')"

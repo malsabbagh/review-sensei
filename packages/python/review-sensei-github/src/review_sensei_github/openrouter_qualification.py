@@ -16,8 +16,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from .errors import ReviewInputError
-from .evaluation import (
+from review_sensei.errors import ReviewInputError
+from review_sensei.evaluation import (
     MAX_JSON_FILE_BYTES,
     PromotionRecord,
     _report_promotion_fields,
@@ -26,11 +26,11 @@ from .evaluation import (
     validate_promotion_against_report,
     validate_promotion_record,
 )
-from .providers.openrouter import (
+from review_sensei.providers.openrouter import (
     DEFAULT_OPENROUTER_BASE_URL,
     OpenRouterRoutingPolicy,
 )
-from .schemas import validate_public_document
+from review_sensei.schemas import validate_public_document
 
 _SHA256 = re.compile(r"^[a-f0-9]{64}$")
 _RFC3339_UTC = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$")

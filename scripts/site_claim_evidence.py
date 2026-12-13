@@ -55,7 +55,9 @@ def _read(path: Path, digest: str, maximum: int) -> bytes:
 
 
 def _blob(folder: Path, digest: str) -> bytes:
-    from review_sensei.openrouter_qualification import MAX_EVIDENCE_ARTIFACT_BYTES
+    from review_sensei_github.openrouter_qualification import (
+        MAX_EVIDENCE_ARTIFACT_BYTES,
+    )
 
     if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
         raise EvidenceError("invalid retained report address")
@@ -112,11 +114,12 @@ def _check_origins(snapshot, lock, folder):
 
 def _verify_quality(folder, package, expected):
     # Only the primary OpenRouter path currently has an independent quality gate.
-    from review_sensei.errors import ReviewInputError
-    from review_sensei.openrouter_qualification import (
+    from review_sensei_github.openrouter_qualification import (
         OpenRouterQualificationTarget,
         load_supported_openrouter_qualification,
     )
+
+    from review_sensei.errors import ReviewInputError
 
     obs = package["observation"]
     if (obs["role"], obs["adapter"]) != ("primary", "openrouter"):
