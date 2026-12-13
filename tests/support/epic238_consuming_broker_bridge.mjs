@@ -7,12 +7,12 @@ import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { createServer } from "node:http";
 
-const typescript = createRequire(import.meta.url)("../deploy/cloudflare/node_modules/typescript");
+const typescript = createRequire(import.meta.url)("../../deploy/cloudflare/node_modules/typescript");
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === "cloudflare:workers") {
-      specifier = new URL("../deploy/cloudflare/test/shims/cloudflare-workers.ts", import.meta.url).href;
+      specifier = new URL("../../deploy/cloudflare/test/shims/cloudflare-workers.ts", import.meta.url).href;
     } else if (specifier.startsWith(".") && context.parentURL) {
       const candidate = new URL(specifier + ".ts", context.parentURL);
       if (existsSync(fileURLToPath(candidate))) specifier = candidate.href;
@@ -37,11 +37,11 @@ registerHooks({
   },
 });
 
-const { brokerDiagnostic } = await import("../deploy/cloudflare/src/broker-diagnostics.ts");
-const { BrokerDispatchControl } = await import("../deploy/cloudflare/src/broker-dispatch-control.ts");
-const { GitHubApi } = await import("../deploy/cloudflare/src/github-api.ts");
-const { verifyOidcAssertion, resetOidcJwksCacheForTesting } = await import("../deploy/cloudflare/src/oidc.ts");
-const { consumingBroker } = await import("../deploy/cloudflare/test/epic238-consuming-broker-fixture.ts");
+const { brokerDiagnostic } = await import("../../deploy/cloudflare/src/broker-diagnostics.ts");
+const { BrokerDispatchControl } = await import("../../deploy/cloudflare/src/broker-dispatch-control.ts");
+const { GitHubApi } = await import("../../deploy/cloudflare/src/github-api.ts");
+const { verifyOidcAssertion, resetOidcJwksCacheForTesting } = await import("../../deploy/cloudflare/src/oidc.ts");
+const { consumingBroker } = await import("../../deploy/cloudflare/test/epic238-consuming-broker-fixture.ts");
 const fixture = await consumingBroker(process.argv[2], process.argv[3]);
 const physicalFetch = globalThis.fetch;
 globalThis.fetch = async (input, init) => {

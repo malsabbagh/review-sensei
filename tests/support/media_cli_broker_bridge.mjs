@@ -6,12 +6,12 @@ import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 
-const require = createRequire(new URL("../deploy/cloudflare/package.json", import.meta.url));
+const require = createRequire(new URL("../../deploy/cloudflare/package.json", import.meta.url));
 const typescript = require("typescript");
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === "cloudflare:workers") {
-      specifier = new URL("../deploy/cloudflare/test/shims/cloudflare-workers.ts", import.meta.url).href;
+      specifier = new URL("../../deploy/cloudflare/test/shims/cloudflare-workers.ts", import.meta.url).href;
     } else if (specifier.startsWith(".") && context.parentURL) {
       const candidate = new URL(specifier + ".ts", context.parentURL);
       if (existsSync(fileURLToPath(candidate))) specifier = candidate.href;
@@ -26,12 +26,12 @@ registerHooks({
   },
 });
 
-const { consumingBroker, SHA, WORKFLOW } = await import("../deploy/cloudflare/test/epic238-consuming-broker-fixture.ts");
-const { TokenBroker } = await import("../deploy/cloudflare/src/token-broker.ts");
-const { GitHubApi } = await import("../deploy/cloudflare/src/github-api.ts");
-const { resetOidcJwksCacheForTesting } = await import("../deploy/cloudflare/src/oidc.ts");
-const { brokerDiagnostic } = await import("../deploy/cloudflare/src/broker-diagnostics.ts");
-const { BrokerDispatchControl } = await import("../deploy/cloudflare/src/broker-dispatch-control.ts");
+const { consumingBroker, SHA, WORKFLOW } = await import("../../deploy/cloudflare/test/epic238-consuming-broker-fixture.ts");
+const { TokenBroker } = await import("../../deploy/cloudflare/src/token-broker.ts");
+const { GitHubApi } = await import("../../deploy/cloudflare/src/github-api.ts");
+const { resetOidcJwksCacheForTesting } = await import("../../deploy/cloudflare/src/oidc.ts");
+const { brokerDiagnostic } = await import("../../deploy/cloudflare/src/broker-diagnostics.ts");
+const { BrokerDispatchControl } = await import("../../deploy/cloudflare/src/broker-dispatch-control.ts");
 const fixture = await consumingBroker();
 // The existing fixture owns a generated test-only private key and real signer.
 // Its environment is copied only to change the synthetic repository projection.

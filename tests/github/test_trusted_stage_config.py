@@ -32,13 +32,13 @@ RUNNER = ROOT / ".github" / "workflows" / "review-sensei-run.yml"
 REPO_CALLER = ROOT / ".github" / "workflows" / "review-sensei-review.yml"
 EXAMPLE_CALLER = ROOT / "examples" / "github-actions" / "review-sensei-review.yml"
 
-TRUSTED_MARKER = "TRUSTED_BASE_STAGE_MARKER"
+BASELINE_MARKER = "BASELINE_STAGE_MARKER"
 HOSTILE_MARKER = "HOSTILE_PR_HEAD_STAGE_MARKER"
 
-TRUSTED_STAGE = {
-    "name": "Trusted summary",
+BASELINE_STAGE = {
+    "name": "Baseline summary",
     "outputs": ["summary", "comments"],
-    "prompt_template": f"{TRUSTED_MARKER} Review {{diff}}",
+    "prompt_template": f"{BASELINE_MARKER} Review {{diff}}",
 }
 HOSTILE_STAGE = {
     "name": "Hostile summary",
@@ -185,7 +185,7 @@ def _init_review_repository(root: Path) -> Path:
     _write(
         repository,
         "stages/01-summary.json",
-        json.dumps(TRUSTED_STAGE, indent=2) + "\n",
+        json.dumps(BASELINE_STAGE, indent=2) + "\n",
     )
     _git(repository, "add", ".")
     _git(repository, "commit", "-m", "trusted base")
@@ -362,7 +362,7 @@ class TrustedStageIntegrationTests(IsolatedWorkingDirectoryMixin, unittest.TestC
             working_stage = (repository / "stages" / "01-summary.json").read_text(
                 encoding="utf-8"
             )
-            self.assertIn(TRUSTED_MARKER, working_stage)
+            self.assertIn(BASELINE_MARKER, working_stage)
             self.assertNotIn(HOSTILE_MARKER, working_stage)
 
             patch_path = repository / "pr.patch"
@@ -408,7 +408,7 @@ class TrustedStageIntegrationTests(IsolatedWorkingDirectoryMixin, unittest.TestC
             self.assertEqual(len(registry.provider.requests), 1)
             prompt = registry.provider.requests[0].prompt
             instruction_prefix, _, diff_body = prompt.partition("diff --git")
-            self.assertIn(TRUSTED_MARKER, instruction_prefix)
+            self.assertIn(BASELINE_MARKER, instruction_prefix)
             self.assertNotIn(HOSTILE_MARKER, instruction_prefix)
             self.assertIn(HOSTILE_MARKER, diff_body)
 
@@ -429,7 +429,7 @@ class TrustedStageIntegrationTests(IsolatedWorkingDirectoryMixin, unittest.TestC
             (unknown / "01-summary.json").write_text(
                 json.dumps(
                     {
-                        **TRUSTED_STAGE,
+                        **BASELINE_STAGE,
                         "unexpected_budget": 999999,
                     }
                 ),
@@ -439,7 +439,7 @@ class TrustedStageIntegrationTests(IsolatedWorkingDirectoryMixin, unittest.TestC
             linked = root / "linked"
             linked.mkdir()
             target = linked / "real.json"
-            target.write_text(json.dumps(TRUSTED_STAGE), encoding="utf-8")
+            target.write_text(json.dumps(BASELINE_STAGE), encoding="utf-8")
             os.symlink(target.name, linked / "01-summary.json")
 
             cases = (

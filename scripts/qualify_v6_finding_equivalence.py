@@ -49,7 +49,7 @@ def main() -> None:
         cases,
         import_module("tests.github.test_v6_one_writer_runner"),
     ):
-        if Path(fixture.__file__).resolve().parent != fixtures:
+        if not Path(fixture.__file__).resolve().is_relative_to(fixtures):
             raise SystemExit(
                 f"{fixture.__name__} must come from the checkout test harness"
             )

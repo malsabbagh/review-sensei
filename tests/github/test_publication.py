@@ -278,13 +278,15 @@ class PublishScriptTests(unittest.TestCase):
             _init_git_repo(tmp_path)
             excl_path = tmp_path / ".publication" / "exclusions.json"
             _write_exclusions(excl_path, [])
-            _secret_header = "-" * 5
-            key_blob = (
-                f"{_secret_header}BEGIN RSA PRIVATE KEY{_secret_header}\n"
+            _pem_dashes = "-" * 5
+            synthetic_pem_fixture = (
+                f"{_pem_dashes}BEGIN RSA PRIVATE KEY{_pem_dashes}\n"
                 "not a real key\n"
-                f"{_secret_header}END RSA PRIVATE KEY{_secret_header}\n"
+                f"{_pem_dashes}END RSA PRIVATE KEY{_pem_dashes}\n"
             )
-            (tmp_path / "credentials.txt").write_text(key_blob, encoding="utf-8")
+            (tmp_path / "credentials.txt").write_text(
+                synthetic_pem_fixture, encoding="utf-8"
+            )
             subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
             subprocess.run(
                 ["git", "commit", "-q", "-m", "add credentials"],

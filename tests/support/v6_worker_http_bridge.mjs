@@ -37,14 +37,14 @@ for (const level of ["log", "info", "warn", "error", "debug"]) {
 }
 
 const typescript = createRequire(import.meta.url)(
-  "../deploy/cloudflare/node_modules/typescript",
+  "../../deploy/cloudflare/node_modules/typescript",
 );
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === "cloudflare:workers") {
       specifier = new URL(
-        "../deploy/cloudflare/test/shims/cloudflare-workers.ts",
+        "../../deploy/cloudflare/test/shims/cloudflare-workers.ts",
         import.meta.url,
       ).href;
     } else if (specifier.startsWith(".") && context.parentURL) {
@@ -142,9 +142,9 @@ globalThis.fetch = async (input, init) => {
   throw new Error(`unexpected_external_fetch:${parsed.origin}`);
 };
 
-const { default: worker } = await import("../deploy/cloudflare/src/worker.ts");
+const { default: worker } = await import("../../deploy/cloudflare/src/worker.ts");
 const { V6PrCoordinator } = await import(
-  "../deploy/cloudflare/src/v6-pr-coordinator.ts"
+  "../../deploy/cloudflare/src/v6-pr-coordinator.ts"
 );
 
 function makeSqlStorage(db) {

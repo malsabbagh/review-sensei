@@ -333,24 +333,28 @@ class ProviderConformanceTests(unittest.TestCase):
         self.assertNotIn(prompt, str(raised.exception))
 
     def test_resource_limit_rejects_oversized_bodies(self) -> None:
-        secret = "oversized-response-secret"
+        oversized_marker = "oversized-response-marker"
         limits = ReviewLimits(max_provider_response_bytes=8)
         request = ProviderRequest(prompt="review", limits=limits)
         for factory, label, body in (
             (
                 _ollama,
                 "Ollama",
-                b'{"response":"' + secret.encode() + b'"}',
+                b'{"response":"' + oversized_marker.encode() + b'"}',
             ),
             (
                 _openai,
                 "OpenAI-compatible",
-                b'{"choices":[{"message":{"content":"' + secret.encode() + b'"}}]}',
+                b'{"choices":[{"message":{"content":"'
+                + oversized_marker.encode()
+                + b'"}}]}',
             ),
             (
                 _openrouter,
                 "OpenRouter",
-                b'{"choices":[{"message":{"content":"' + secret.encode() + b'"}}]}',
+                b'{"choices":[{"message":{"content":"'
+                + oversized_marker.encode()
+                + b'"}}]}',
             ),
         ):
             with self.subTest(adapter=label):
@@ -361,14 +365,14 @@ class ProviderConformanceTests(unittest.TestCase):
                     ProviderError, "exceeded the configured size limit"
                 ) as raised:
                     provider.complete(request)
-                self.assertNotIn(secret, str(raised.exception))
+                self.assertNotIn(oversized_marker, str(raised.exception))
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / "big.json"
-            path.write_text(secret, encoding="utf-8")
+            path.write_text(oversized_marker, encoding="utf-8")
             with self.assertRaises(ProviderError) as raised:
                 FixtureProvider(path).complete(request)
             self.assertFalse(raised.exception.transient)
-            self.assertNotIn(secret, str(raised.exception))
+            self.assertNotIn(oversized_marker, str(raised.exception))
             self.assertRegex(str(raised.exception), "size|read safely")
 
     def test_fixture_provider_does_not_use_transient_transport(self) -> None:
