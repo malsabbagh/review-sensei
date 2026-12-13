@@ -17,8 +17,6 @@ from ..bounded_evidence import (
     INLINE_ENCODING,
     MAX_PART_BYTES,
     MAX_PART_READS,
-    MAX_STORED_PART_BYTES,
-    MAX_STORED_PARTS,
     PARTITION_ENCODING,
     ActivationTailPlan,
     AuthenticatedPart,
@@ -476,7 +474,7 @@ class LocalSessionLedger:
             for entry in entries:
                 self.evidence_budget.consume()  # metadata/stat per retained entry
                 if (
-                    len(sizes) >= MAX_STORED_PARTS
+                    len(sizes) >= _facade().MAX_STORED_PARTS
                     or entry.is_symlink()
                     or not entry.is_file()
                     or not re.fullmatch(
@@ -487,7 +485,7 @@ class LocalSessionLedger:
                         "partition retention scan exceeded finite bounds"
                     )
                 sizes[entry.name] = entry.stat().st_size
-        if sum(sizes.values()) > MAX_STORED_PART_BYTES:
+        if sum(sizes.values()) > _facade().MAX_STORED_PART_BYTES:
             raise ReviewInputError("partition retention byte capacity exceeded")
         return directory, sizes
 
@@ -498,8 +496,8 @@ class LocalSessionLedger:
         storage_id = hashlib.sha256(raw).hexdigest()
         if storage_id not in sizes:
             if (
-                len(sizes) >= MAX_STORED_PARTS
-                or sum(sizes.values()) + len(raw) > MAX_STORED_PART_BYTES
+                len(sizes) >= _facade().MAX_STORED_PARTS
+                or sum(sizes.values()) + len(raw) > _facade().MAX_STORED_PART_BYTES
             ):
                 raise ReviewInputError("partition retention capacity exceeded")
             # One durable immutable write includes temp write, mandatory
@@ -618,10 +616,10 @@ class LocalSessionLedger:
             key: part for key, part in prepared.parts.items() if key not in sizes
         }
         if (
-            len(sizes) + len(missing) > MAX_STORED_PARTS
+            len(sizes) + len(missing) > _facade().MAX_STORED_PARTS
             or sum(sizes.values())
             + sum(len(canonical_bytes(part)) for part in missing.values())
-            > MAX_STORED_PART_BYTES
+            > _facade().MAX_STORED_PART_BYTES
         ):
             raise ReviewInputError(
                 "partition whole retention capacity exceeded before staging"
@@ -724,8 +722,9 @@ class LocalSessionLedger:
             if hashlib.sha256(canonical_bytes(part)).hexdigest() not in sizes
         ]
         if (
-            len(sizes) + len(missing_sizes) > MAX_STORED_PARTS
-            or sum(sizes.values()) + sum(missing_sizes) > MAX_STORED_PART_BYTES
+            len(sizes) + len(missing_sizes) > _facade().MAX_STORED_PARTS
+            or sum(sizes.values()) + sum(missing_sizes)
+            > _facade().MAX_STORED_PART_BYTES
         ):
             raise ReviewInputError(
                 "partition whole retention capacity exceeded before staging"

@@ -22,6 +22,7 @@ def _build_registry():
 
     classes: dict[type, Any] = {}
     module_classes: dict[ModuleType, tuple[type, ...]] = {}
+    module_submodules: dict[ModuleType, tuple[ModuleType, ...]] = {}
     function_definitions: dict[Any, Any] = {}
     binding_tables: dict[Any, Any] = {}
     no_wrapper = object()
@@ -290,6 +291,7 @@ def _build_registry():
             raise ReviewInputError("original source seal requires its defining module")
         bindings: list[tuple[Any, str, Any, Any]] = []
         defined_classes: dict[type, None] = {}
+        submodules_seen: dict[ModuleType, None] = {}
         for key, value in tuple(vars(module).items()):
             if key.isupper() and isinstance(
                 value, (str, int, float, bool, tuple, frozenset)
@@ -301,6 +303,21 @@ def _build_registry():
             ).startswith("review_sensei"):
                 continue
             bindings.append((module, key, value, getattr(value, "__code__", None)))
+            value_mod_name = getattr(value, "__module__", "")
+            if inspect.isfunction(value) and value_mod_name.startswith(f"{name}."):
+                submod = sys.modules.get(value_mod_name)
+                if submod is not None and submod in registered:
+                    submodules_seen[submod] = None
+            if inspect.isclass(value) and value_mod_name.startswith(f"{name}."):
+                submod = sys.modules.get(value_mod_name)
+                if (
+                    submod is not None
+                    and submod in registered
+                    and value in classes
+                    and classes[value][0] is submod
+                ):
+                    defined_classes[value] = None
+                    submodules_seen[submod] = None
             if inspect.isclass(value) and value.__module__ == name:
                 # copy.copy lazily materializes this stdlib metadata on the
                 # class. Compute it at definition time, without constructing or
@@ -357,6 +374,7 @@ def _build_registry():
         # a cached successful validation: every request rechecks current source.
         registered[module] = tuple(row for row in bindings if row[0] is module)
         module_classes[module] = tuple(defined_classes)
+        module_submodules[module] = tuple(submodules_seen)
         binding_tables[module] = binding_table(registered[module], module)
         for cls in defined_classes:
             binding_tables[cls] = binding_table(classes[cls][4], cls)
@@ -495,6 +513,8 @@ def _build_registry():
             require_bindings(table[8], owner_snapshot=(module, namespace))
         for cls in module_classes[module]:
             require_class(cls)
+        for submod in module_submodules.get(module, ()):
+            require_module_seal(submod)
 
     def is_sealed_class_origin(original_module, expected_module, expected_name, cls):
         if original_module is expected_module:
